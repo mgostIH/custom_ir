@@ -759,27 +759,32 @@ fn refutation<W>(reach: Reach<W>) -> Option<Proof> {
     }
 }
 
+fn below_entry() -> Result<ir_sat::receipt::Predicate,String> {
+    use ir_sat::receipt::{Moment,Predicate,ValueSource};
+    let body = parse("fn @below(%out:bv8,%in:bv8) -> bv1 { entry: %ok:bv1 = ult %out,%in\n ret %ok }")?;
+    Predicate::check(ir_core::verified::OwnedVerifiedFunction::verify(body).map_err(|e| e.to_string())?.into(),
+        Box::new([ValueSource::Register { when:Moment::Exit,reg:RegId(0) },ValueSource::Register { when:Moment::Entry,reg:RegId(1) }]),
+        Moment::Exit,&[(RegId(0),Width::B8),(RegId(1),Width::B8)].into(),&[])
+}
+
 #[test]
 fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(), String> {
-    use ir_analysis::project::GuardedReturnBound;
-    use ir_sat::spec::observe_guarded_return;
     let contract = |lo| Contract {
         registers: [(RegId(1), WordInit::Range { width: Width::B8, lo, hi: 255 })].into(),
-        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        postcondition: Some(below_entry().expect("typed snapshot predicate")),
         ..Contract::default()
     };
     let spec = parse("fn @spec() -> bv8 { entry: ret 1:bv8 }")?;
-    let run = |value, min, contract: Contract| {
-        let mut f = parse(&format!("fn @f() -> () {{
+    let run = |value, contract: Contract| {
+        let f = parse(&format!("fn @f() -> () {{
             entry:
                 write_reg[0, bv8] {value}:bv8
                 write_reg[1, bv8] 0:bv8
                 ret
         }}"))?;
-        observe_guarded_return(&mut f, &contract, GuardedReturnBound { result: 0, divisor: 1, min })?;
         exact(&f, &spec, &contract, ExactLimits { drat: true, ..Default::default() })
     };
-    let Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) } = run(3, 4, contract(4))? else {
+    let Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) } = run(3, contract(4))? else {
         return Err("guarded bound did not prove".into());
     };
     let cnf = sat_types::dimacs::parse_dimacs(&proof.dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
@@ -787,15 +792,15 @@ fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(
     let drat = std::str::from_utf8(&proof.drat).map_err(|error| error.to_string())?;
     sat_testkit::rup::check_drat(&cnf, drat)?;
     assert!(sat_testkit::rup::check_drat(&cnf, drat.strip_suffix("0\n").ok_or("missing empty clause")?).is_err());
-    assert!(matches!(run(4, 4, contract(4))?, Verdict::Counterexample(_)));
-    assert!(matches!(run(3, 1, contract(1))?, Verdict::Counterexample(_)));
-    assert!(run(3, 1, contract(4)).is_err());
+    assert!(matches!(run(4, contract(4))?, Verdict::Counterexample(_)));
+    assert!(matches!(run(3, contract(1))?, Verdict::Counterexample(_)));
+    assert!(run(3,contract(256)).is_err());
     Ok(())
 }
 
 #[test]
 fn guarded_return_rejects_reentry_after_divisor_changes() -> Result<(), String> {
-    let mut body = parse("fn @reentered() -> () {
+    let body = parse("fn @reentered() -> () {
         entry:
             %divisor: bv8 = read_reg[1, bv8]
             %first: bv1 = ult %divisor, 8:bv8
@@ -809,11 +814,11 @@ fn guarded_return_rejects_reentry_after_divisor_changes() -> Result<(), String> 
     }")?;
     let contract = Contract {
         registers: [(RegId(1), WordInit::Range { width: Width::B8, lo: 4, hi: 255 })].into(),
-        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        postcondition: Some(below_entry().expect("typed snapshot predicate")),
         ..Contract::default()
     };
-    let bound = ir_analysis::project::GuardedReturnBound { result: 0, divisor: 1, min: 4 };
-    let error = ir_sat::spec::observe_guarded_return(&mut body, &contract, bound).expect_err("entry capture is not one-shot");
-    assert!(error.contains("bb0 has a predecessor"), "{error}");
+    let spec = parse("fn @true() -> () { entry: ret }")?;
+    let Verdict::Counterexample(item) = exact(&body,&spec,&contract,Default::default())? else { return Err("reentry overwrote entry snapshot".into()); };
+    assert!(item.inputs.registers[&RegId(1)].low_u64() < 8);
     Ok(())
 }

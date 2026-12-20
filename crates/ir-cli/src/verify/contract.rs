@@ -241,6 +241,7 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
         binary_bus: bus(input.binary_bus),
         spec_bus: bus(input.spec_bus),
         loops: input.loops.into_iter().map(|l| loop_annotation(l, abi)).collect::<Result<_, _>>()?,
+        ..Default::default()
     })
 }
 
@@ -274,6 +275,26 @@ fn cut_value(value: JsonCutValue, abi: GuestAbi) -> Result<CutValue, String> {
         JsonCutValue::Memory(w) => CutValue::Memory(word(w, abi)?),
         JsonCutValue::EntryMemory(w) => CutValue::EntryMemory(word(w, abi)?),
     })
+}
+
+pub(super) fn failure_record(f: &InvariantFailure, c:&Contract) -> Value {
+    let state = |s:&Case| json!({
+        "registers":s.registers.iter().map(|(r,b)|json!({"id":r.0,"value":format_bits(b)})).collect::<Vec<_>>(),
+        "memory":s.memory.iter().zip(&c.regions).map(|(data,r)|json!({"base":r.base,"bytes":format_bytes(data)})).collect::<Vec<_>>()
+    });
+    let cut = |v:&ir_sat::spec::CutState|json!({"header":v.header,"state":state(&v.state),
+        "params":v.params.iter().map(format_bits).collect::<Vec<_>>()});
+    let replay = match &f.replay {
+        StepReplay::Arrived{header,state,invariant,measure_before,measure_after} => json!({"kind":"Arrived","header":header,
+            "state":cut(state),"invariant":invariant,"measure_before":measure_before.as_ref().map(format_bits),"measure_after":measure_after.as_ref().map(format_bits)}),
+        StepReplay::Exited{binary,spec} => json!({"kind":"Exited","binary":observations(binary),"spec":observations(spec)}),
+        StepReplay::Failed(error) => json!({"kind":"Failed","error":error}),
+        StepReplay::SpecFailed{binary,error} => json!({"kind":"SpecFailed","binary":observations(binary),"error":error}),
+        StepReplay::UncutCycle{from,to} => json!({"kind":"UncutCycle","from":from,"to":to}),
+        StepReplay::Start{invariant} => json!({"kind":"Start","invariant":invariant}),
+    };
+    json!({"obligation":format!("{:?}",f.obligation),"inputs":state(&f.inputs),"from":f.from.as_ref().map(cut),
+        "case":f.case,"replay":replay})
 }
 
 /// A readable account of a failed inductive obligation.

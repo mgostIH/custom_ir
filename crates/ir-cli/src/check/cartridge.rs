@@ -111,33 +111,8 @@ fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address,
     calls
 }
 
-/// The canonical discovery L1 of `symbol`, with direct calls to small acyclic callees
-/// (and theirs) inlined `inline_depth` levels deep, or with `summaries` substituted at
-/// direct calls.
-pub(crate) fn lift<'a, 'i>(
-    cartridge: &ExecutableRom<'_, 'i>,
-    selector: ElfRoot<'_>,
-    memory: Memory<'a, 'i>,
-    inline_depth: usize,
-    summaries: Option<&BoundSummaries>,
-    trampolines: bool,
-) -> Result<Subject<'a, 'i>, String> {
-    let validated =
-        summaries.map(|bound| ValidatedSummaries::new(bound, memory.readonly, cartridge.image_bytes())).transpose()?;
-    lift_with_receipts(
-        cartridge,
-        selector,
-        memory,
-        inline_depth,
-        validated.as_ref(),
-        trampolines,
-        LiftMode { receipts: ReceiptUse::AbiComposition, solver: None, bounded: false, phase: false },
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReceiptUse {
-    AbiComposition,
     Check,
     Project,
 }
@@ -177,7 +152,7 @@ pub(super) fn lift_with_receipts<'a, 'i>(
         return Err("select one executable entry".into());
     };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
-    let observe_terminators = summaries.is_some() && receipt_use != ReceiptUse::AbiComposition;
+    let observe_terminators = summaries.is_some();
     let (discovered, mut function, mut provenance) = discover(root, observe_terminators)?;
     let expanded = expand_calls(&mut function, &mut provenance, &selection.names, inline_depth, |callee| {
         discover(callee, false).ok().map(|(_, f, p)| (f, p))
@@ -216,11 +191,10 @@ pub(super) fn lift_with_receipts<'a, 'i>(
             source,
             summarized: Vec::new(),
             retained: over_budget,
-            windows: Vec::new(),
             guarded_calls: None,
         }
     };
-    let ReceiptProjection { prepared, source, summarized, retained, windows, guarded_calls } = projection;
+    let ReceiptProjection { prepared, source, summarized, retained, guarded_calls } = projection;
     let recognized = if trampolines {
         recognize_trampolines(prepared.function(), &selection.names, &callees, |callee| {
             discover(callee, false).ok().map(|(_, body, _)| body)
@@ -242,7 +216,6 @@ pub(super) fn lift_with_receipts<'a, 'i>(
         inlined,
         summarized,
         retained,
-        windows,
         reentry_call: discovered.discovery().reentry_call(root),
         redirected_calls: Vec::new(),
         trampolines: recognized,
@@ -333,7 +306,6 @@ struct ReceiptProjection<'a, 'i> {
     source: Provenance,
     summarized: Vec<SummaryCall>,
     retained: Vec<KeptCall>,
-    windows: Vec<Range<i64>>,
     guarded_calls: Option<GuardedCalls>,
 }
 
@@ -349,19 +321,14 @@ fn project_receipts<'a, 'i>(
     let Memory { private_stack, ordinary_ram, .. } = memory;
     let bound = validated.bound();
     let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
-    // GBA's physical register identifiers are dense. Verify composition
-    // separately enforces an ABI-only observation contract.
-    let registers: Vec<_> = if receipt_use == ReceiptUse::AbiComposition {
-        Vec::new()
-    } else {
-        (0..).map_while(|id| Gba.register(RegId(id))).collect()
-    };
+    // GBA's physical register identifiers are dense.
+    let registers: Vec<_> = (0..).map_while(|id| Gba.register(RegId(id))).collect();
     let contract = CheckContract { frame, ordinary_ram, registers: &registers };
     let (proof, source, log) = discovered.proof_function(root, 100_000, Some(validated), contract)?;
     let log = log.ok_or("summary projection kept no log")?;
     let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
     let kept = log.retained.into_iter().map(|(_, call)| call);
-    let windows = if private_stack {
+    if private_stack {
         // An erased call may write its private window below the caller's SP at the
         // call: no slot there may become private once the call is gone.
         let before = discovered.discovery().functions.get(&root).ok_or("the canonical function is missing")?;
@@ -373,10 +340,7 @@ fn project_receipts<'a, 'i>(
                  write them (they lie in its window below SP at the call); rerun without --callee-summary"
             ));
         }
-        erased
-    } else {
-        Vec::new()
-    };
+    }
     let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
     for application in &applied {
         // The receipt's proof returns through a same-mode BL link from outside the
@@ -401,7 +365,7 @@ fn project_receipts<'a, 'i>(
         .collect();
     let (prepared, guarded_calls) =
         if receipt_use == ReceiptUse::Project { GuardedCalls::from_receipts(proof, validated)? } else { (proof, None) };
-    Ok(ReceiptProjection { prepared, source, summarized, retained, windows, guarded_calls })
+    Ok(ReceiptProjection { prepared, source, summarized, retained, guarded_calls })
 }
 
 // The final body may have new block IDs after inlining or receipt substitution.

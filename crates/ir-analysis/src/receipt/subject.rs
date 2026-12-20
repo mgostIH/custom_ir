@@ -581,6 +581,17 @@ impl Program {
             })),
         })
     }
+    /// Select only a machine ABI known to this checker, never an ABI proposed
+    /// by the package. The fingerprint includes the live register bank.
+    pub fn stack_abi(&self) -> Option<&'static Abi<'static>> {
+        let abi = match self.machine {
+            MachineKind::X86SysVElf64 => &arch_x86::SYSV,
+            MachineKind::X86Win64Pe32Plus => &arch_x86::WIN64,
+            MachineKind::GbaAapcs | MachineKind::MipsO32N64 => return None,
+        };
+        let bank: Vec<_> = self.machine_body()?.registers.iter().map(|(&r,&w)| (r,w)).collect();
+        (abi_key(abi,&bank) == self.abi).then_some(abi)
+    }
     pub fn machine_body(&self) -> Option<&MachineBody> {
         self.body.as_deref()
     }

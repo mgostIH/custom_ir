@@ -275,8 +275,8 @@ fn help_and_unknown_commands() {
 fn json_verdict_commands_envelope_argument_errors() {
     for (command, format, extra) in [
         ("check", "custom-ir-check-v3", &[][..]),
-        ("verify", "custom-ir-verify-v2", &[][..]),
-        ("verify", "custom-ir-verify-v2", &["--scaffold-contract"][..]),
+        ("verify", "custom-ir-verify-v3", &[][..]),
+        ("verify", "custom-ir-verify-v3", &["--scaffold-contract"][..]),
     ] {
         let args = [&[command][..], extra, &["--bogus", "--format", "json"]].concat();
         let output = custom_ir(&args);
@@ -299,7 +299,7 @@ fn json_verdict_commands_envelope_argument_errors() {
 #[test]
 fn json_verdict_commands_envelope_non_utf8_arguments() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    for (command, schema) in [("check", "custom-ir-check-v3"), ("verify", "custom-ir-verify-v2")] {
+    for (command, schema) in [("check", "custom-ir-check-v3"), ("verify", "custom-ir-verify-v3")] {
         let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
             .args([OsStr::new(command), OsStr::from_bytes(b"\xff"), OsStr::new("--format"), OsStr::new("json")])
             .output().expect("custom-ir runs");
@@ -322,7 +322,7 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
         ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
         ("scorecard", &["Usage: custom-ir scorecard INDEX", "--per-function", "--output PATH"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
-            "--export-summary DIR", "an exact proof (--sat)", "--symbol NAME (lossless GBA lift; no --proof-dir)"], &["--who-touches"]),
+            "--export-summary DIR", "v3 receipt DAG", "--callee-summary DIR"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
             "inspect callees for transitive effects"], &["--demo"]),
         ("n64", &["custom-ir n64", "--n64 PATH", "--index-all --index-out FILE", "--query-index FILE",

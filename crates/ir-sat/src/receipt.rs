@@ -99,16 +99,20 @@ use std::{
 };
 mod admit;
 mod bind;
+mod interface;
+mod stack;
+pub use stack::stack_obligation;
 mod frame;
 mod transition;
-pub use bind::{BindingDecision, ControlClosure, Transition};
+pub(crate) use bind::SiteBinding;
+pub use bind::{BindingDecision, CallPlan, ControlClosure, Transition};
 pub use frame::checked_interval;
 pub use transition::{ScalarOutput, compile_scalar};
 mod evidence;
 mod host;
 mod obligation;
 mod replay;
-pub use admit::{Plan, admit, publish};
+pub use admit::{Plan, admit, invalidate, proposals, publish, publish_sample};
 pub use evidence::*;
 pub use host::*;
 pub use replay::*;
@@ -163,16 +167,11 @@ pub struct Request {
     pub method: ExactMethod,
     pub loops: Vec<crate::spec::LoopAnnotation>,
     pub premises: Vec<Axiom>,
+    interface: Option<interface::Interface>,
 }
 impl Request {
-    pub fn new(
-        program: Program,
-        model: Function,
-        domain: wire::Domain,
-        method: ExactMethod,
-    ) -> Result<Self, Refusal> {
-        let model =
-            OwnedVerifiedFunction::verify(model).map_err(|e| Refusal::Invalid(e.to_string()))?;
+    pub fn new(program: Program, model: Function, domain: wire::Domain, method: ExactMethod) -> Result<Self, Refusal> {
+        let model = OwnedVerifiedFunction::verify(model).map_err(|e| Refusal::Invalid(e.to_string()))?;
         Ok(Self {
             program,
             model: Arc::new(model),
@@ -180,6 +179,7 @@ impl Request {
             method,
             loops: Vec::new(),
             premises: Vec::new(),
+            interface: None,
         })
     }
 }

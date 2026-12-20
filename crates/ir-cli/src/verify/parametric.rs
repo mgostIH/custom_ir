@@ -310,7 +310,7 @@ impl Checker<'_> {
                 self.exit(block, &state)?;
                 Ok(Vec::new())
             }
-            Term::Call { .. } => Err(format!("bb{} makes a call; exact export expects the linked guest", block.0)),
+            Term::Call { .. } => Err(format!("bb{} makes a call; no local SP/link generalization", block.0)),
             Term::TrapExit(_) => Ok(Vec::new()),
         }
     }

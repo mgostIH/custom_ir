@@ -1,15 +1,5 @@
 use super::*;
 
-/// The exact callee summaries of project `dir` bound to this cartridge image; a
-/// differential (fuzz) receipt is refused: it is a sample, not a proof.
-pub(crate) fn exact_summaries<'a>(
-    dir: &Path,
-    cartridge: &'a ExecutableRom<'_, 'a>,
-    rom: &'a [u8],
-) -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
-    load_summaries(dir, cartridge, rom, true)
-}
-
 pub(super) fn load_summaries<'a>(
     dir: &Path,
     cartridge: &'a ExecutableRom<'_, 'a>,

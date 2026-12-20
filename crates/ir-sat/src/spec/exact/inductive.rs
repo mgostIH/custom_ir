@@ -72,6 +72,23 @@ fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, 
                 writes[index].insert(reg);
             }
         }
+        if let Some(calls) = &contract.calls {
+            for body in calls.effects(ast::BlockId(index as u32)) {
+                for inst in body.blocks.iter().flat_map(|b| &b.insts) {
+                    if let Op::WriteReg(reg,w) = inst.op && *widths.entry(reg).or_insert(w) != w {
+                        return Err(format!("r{} has inconsistent application widths", reg.0));
+                    }
+                }
+                // Entry-block writes dominate every successful continuation.
+                // Other writes may be conditional, never definite assignments.
+                for inst in &body.blocks[0].insts {
+                    if let Op::WriteReg(reg,_) = inst.op && calls.site(calls.root(),ast::BlockId(index as u32))
+                        .is_some_and(|site| std::ptr::eq(site.program.original().function(), body)) {
+                        writes[index].insert(reg);
+                    }
+                }
+            }
+        }
         for to in successors(block) {
             preds[to].push(index);
         }
@@ -157,13 +174,23 @@ impl<'a> Plan<'a> {
             }
             work.extend(successors(&binary.blocks[block]));
         }
-        let writes_after_cuts = binary.blocks.iter().zip(&after)
+        let mut writes_after_cuts = binary.blocks.iter().zip(&after)
             .any(|(block, &after)| after && block.insts.iter().any(|i| matches!(i.op, Op::WriteMem(_))));
-        let registers_after_cuts = binary.blocks.iter().zip(&after)
+        let mut registers_after_cuts: BTreeSet<_> = binary.blocks.iter().zip(&after)
             .filter(|&(_, &after)| after)
             .flat_map(|(block, _)| block.insts.iter().filter_map(|i| if let Op::WriteReg(reg, _) = i.op { Some(reg) } else { None }))
             .collect();
-        let termination = loops.values().all(|a| a.variant.is_some());
+        if let Some(calls) = &contract.calls {
+            for (index,_) in after.iter().enumerate().filter(|(_,v)| **v) {
+                for f in calls.effects(ast::BlockId(index as u32)) {
+                    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                        if let Op::WriteReg(reg,_) = inst.op { registers_after_cuts.insert(reg); }
+                        writes_after_cuts |= matches!(inst.op,Op::WriteMem(_));
+                    }
+                }
+            }
+        }
+        let termination = loops.values().all(|a| a.variant.is_some()) && !contract.calls.as_ref().is_some_and(|p| p.partial());
         let (defined, widths) = defined_registers(binary, contract)?;
         let mut reached_from = vec![BTreeSet::new(); n];
         for &cut in loops.keys() {
@@ -279,7 +306,7 @@ fn pure_acyclic(function: &Function) -> Result<(), String> {
 /// The return values of a pure acyclic function applied to `args`, as terms: blocks in
 /// reverse postorder, each reached under a condition, parameters merged over incoming
 /// edges, returns merged over the returning blocks.
-fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result<Vec<Term>, String> {
+pub(super) fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result<Vec<Term>, String> {
     let rank = rpo_ranks(function);
     let mut order: Vec<usize> = (0..function.blocks.len()).filter(|&b| rank[b] < function.blocks.len()).collect();
     order.sort_by_key(|&b| rank[b]);
@@ -906,7 +933,7 @@ fn inconclusive_at(reason: Reason, from: Option<usize>) -> String {
 }
 
 /// A pure function's return values in the IR interpreter.
-fn evaluate(function: &Function, args: &[Bits]) -> Result<Vec<Bits>, String> {
+pub(in crate::spec) fn evaluate(function: &Function, args: &[Bits]) -> Result<Vec<Bits>, String> {
     struct NoEvents;
     impl ir_eval::MachineEnv for NoEvents {
         fn event(&mut self, _: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {

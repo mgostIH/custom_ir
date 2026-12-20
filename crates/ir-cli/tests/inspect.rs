@@ -362,14 +362,61 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let proof = verify("receipt_leaf")?;
     assert!(proof.status.success(), "{}\n{}", String::from_utf8_lossy(&proof.stdout), String::from_utf8_lossy(&proof.stderr));
     let proof = String::from_utf8(proof.stdout)?;
-    assert!(proof.contains("exit SP = entry SP + 8") && proof.contains("DRAT refutation (independently checked)"), "{proof}");
+    assert!(proof.contains("exit SP = entry SP + 8") && proof.contains("ExactSatDrat"), "{proof}");
     println!("{proof}");
 
+    let raw = fs::read(&path)?;
+    let image = ir_cli::elf::Executable::load(&raw, None)?;
+    let mappings = image.mappings();
+    let abi = &arch_x86::SYSV;
+    let (&leaf, (_,len)) = image.functions.iter().find(|(_, (name,_))| name=="receipt_leaf").ok_or("leaf")?;
+    let code = mappings.iter().find_map(|m| {
+        let d = leaf.pc.checked_sub(m.guest.pc)?;
+        if d.checked_add(*len)? > m.len { return None; }
+        let start = usize::try_from(m.file_offset + d).ok()?;
+        raw.get(start..start.checked_add(usize::try_from(*len).ok()?)?)
+    }).ok_or("leaf bytes")?;
+    let starts: Vec<_> = arch_x86::instruction_starts(code,leaf.pc).map(|pc| ir_core::provenance::Address {pc,..leaf}).collect();
+    use ir_sat::receipt::{self, MachineKind, Program};
+    let subject = Program::linked(MachineKind::X86SysVElf64, abi,
+        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, code, leaf, &starts)?;
+    let requests = receipt::proposals(&receipts,&subject,|_| Ok(subject.clone()))?;
+    let admitted = receipt::admit(&receipts,&requests)?;
+    assert!(admitted.receipt(leaf).is_some());
+    let artifact = |ext:&str| -> Result<_,Box<dyn std::error::Error>> {
+        fs::read_dir(receipts.join("artifacts"))?.filter_map(Result::ok).map(|e|e.path())
+            .find(|p| p.extension().is_some_and(|s|s==ext)).ok_or_else(||"missing proof".into())
+    };
+    let cnf_bytes=fs::read(artifact("cnf")?)?;
+    let proof_file=artifact("drat")?;
+    let proof_bytes=fs::read(&proof_file)?;
+    fs::write(&proof_file, b"0\n0\n")?;
+    assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");
+
+    // TODO(r50-p5/p8): migrate/remove once why/inspect cut over to v3
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, VerifiedSummary};
+    let receipts = dir.0.join("project");
+    let digest=|data:&[u8]| arch_common::image_sha1(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let (cnf_sha1,drat_sha1)=(digest(&cnf_bytes),digest(&proof_bytes));
+    let text=fs::read_to_string(spec)?;
+    let legacy=VerifiedSummary::seal_stack_return(leaf.into(),&raw,code,"specs/leaf.ir".into(),&text,SummaryContract {
+        domain:"scalar ABI".into(),test_domain:"fixture".into(),parameters:vec![RegisterBinding {register:7,width:64}],
+        results:vec![RegisterBinding {register:0,width:64}],preserved:abi.callee_saved.iter().filter(|&&r| r!=abi.stack_pointer).map(|r|r.0).chain([2]).collect(),
+        clobbers:vec![],preconditions:vec![],stack:SummaryStack::AbiPrivate{below_sp:8},bus:SummaryBus::OrdinaryMemory,
+    },Verification::ExactSatDrat {cnf_sha1:cnf_sha1.clone(),drat_sha1:drat_sha1.clone()},
+        SummaryFootprint {register_reads:vec![7],register_writes:vec![0],..Default::default()},abi)?.record;
+    fs::create_dir_all(receipts.join("facts/specs"))?;
+    fs::create_dir_all(receipts.join("facts/proofs"))?;
+    fs::write(receipts.join("manifest.json"),json!({"version":1,"sha1":legacy.image_sha1,"isa":"x86","abi":"sysv"}).to_string())?;
+    fs::write(receipts.join("facts/specs/leaf.ir"),text)?;
+    fs::write(receipts.join(format!("facts/proofs/{cnf_sha1}.cnf")),cnf_bytes)?;
+    fs::write(receipts.join(format!("facts/proofs/{drat_sha1}.drat")),proof_bytes)?;
+    fs::write(receipts.join("facts/summaries.jsonl"),serde_json::to_string(&legacy)?)?;
     let project_path = receipts.to_str().ok_or("non-UTF8 receipt path")?;
     let live = String::from_utf8(run(&["--elf", elf_path, "--symbol", "receipt_caller", "--project", project_path,
         "--use-summaries", "--format", "brief"])?)?;
-    assert!(live.contains("1 scalar inlines; 0 stateful interfaces; 0 retained call sites")
-        && live.contains("strict frame proof of SP + 8 and return-slot integrity"), "{live}");
+    assert!(live.contains("specs/leaf.ir: 1 scalar inlines; 0 stateful interfaces; 0 retained call sites")
+        && live.contains("exact_sat_drat"), "{live}");
     let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp", "--elf", elf_path, "--project", project_path]).output()?;
     assert!(!startup.status.success() && startup.stdout.is_empty(), "{startup:?}");
@@ -399,10 +446,6 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let cnf = sat_types::dimacs::parse_dimacs(&dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
         .map_err(|error| format!("{error:?}"))?.cnf;
     sat_testkit::rup::check_drat(&cnf, &drat)?;
-    let raw = fs::read(&path)?;
-    let image = ir_cli::elf::Executable::load(&raw, None)?;
-    let mappings = image.mappings();
-    let abi = &arch_x86::SYSV;
     let bound = project.bind_summaries(&raw, "x86", "sysv", abi, |at, len| {
         mappings.iter().find_map(|m| {
             let delta = at.pc.checked_sub(m.guest.pc)?;

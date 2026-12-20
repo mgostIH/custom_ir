@@ -20,11 +20,7 @@ pub(super) struct Task<'a> {
 }
 
 fn guard(domain: &wire::Domain) -> Result<Precondition, Refusal> {
-    let widths = domain
-        .registers
-        .iter()
-        .map(|&(r, w, _, _)| (r, w))
-        .collect();
+    let widths = domain.registers.iter().map(|&(r, w, _, _)| (r, w)).collect();
     let mut conjuncts = Vec::new();
     for &(reg, width, lo, hi) in &domain.registers {
         if lo == 0 && hi == u64::MAX >> (64 - width.bits()) {
@@ -38,8 +34,7 @@ fn guard(domain: &wire::Domain) -> Result<Precondition, Refusal> {
             ret %ok
         }}"
         ))?;
-        let body = OwnedVerifiedFunction::verify(predicate)
-            .map_err(|e| Refusal::Invalid(e.to_string()))?;
+        let body = OwnedVerifiedFunction::verify(predicate).map_err(|e| Refusal::Invalid(e.to_string()))?;
         let source = ValueSource::Register {
             when: Moment::Entry,
             reg,
@@ -62,9 +57,10 @@ fn guard(domain: &wire::Domain) -> Result<Precondition, Refusal> {
 // constant target/context pairs after explicitly checking the exit contract.
 fn lower_model(r: &Request) -> Result<Cow<'_, Function>, Refusal> {
     let f = r.model.function();
-    if f.blocks.iter().any(|b| {
-        matches!(b.term, Term::Call { .. }) || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_)))
-    }) {
+    if f.blocks
+        .iter()
+        .any(|b| matches!(b.term, Term::Call { .. }) || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_))))
+    {
         return Err(Refusal::UnsupportedOperation);
     }
     match (r.program.origin(), r.domain.target) {
@@ -76,21 +72,16 @@ fn lower_model(r: &Request) -> Result<Cow<'_, Function>, Refusal> {
                     Term::IndirectJump {
                         context: Operand::Imm(c),
                         target: Operand::Imm(t),
-                    } if c.low_u64() as u32 == pc.0 && t.low_u64() == pc.1 => {
-                        b.term = Term::Return(vec![])
-                    }
+                    } if c.low_u64() as u32 == pc.0 && t.low_u64() == pc.1 => b.term = Term::Return(vec![]),
                     Term::BranchIf { .. } | Term::Jump(_) => {}
-                    Term::IndirectJump { .. }
-                    | Term::Call { .. }
-                    | Term::TrapExit(_)
-                    | Term::Return(_) => return Err(Refusal::OpenControl),
+                    Term::IndirectJump { .. } | Term::Call { .. } | Term::TrapExit(_) | Term::Return(_) => {
+                        return Err(Refusal::OpenControl);
+                    }
                 }
             }
             Ok(Cow::Owned(model))
         }
-        (Origin::Machine(_), None) | (Origin::SuppliedIr { .. }, Some(_)) => {
-            Err(Refusal::HostMismatch)
-        }
+        (Origin::Machine(_), None) | (Origin::SuppliedIr { .. }, Some(_)) => Err(Refusal::HostMismatch),
     }
 }
 
@@ -100,11 +91,11 @@ impl<'a> Task<'a> {
         binary: &'a Function,
         links: &[wire::Dependency],
         premises: &mut BTreeSet<PremiseId>,
+        plan: &Plan,
+        stack_contract: Option<spec::Contract>,
     ) -> Result<Self, Refusal> {
         let domain = &r.domain;
-        if !domain.registers.is_sorted_by(|l, r| l.0 < r.0)
-            || !domain.regions.is_sorted_by(|l, r| l.base < r.base)
-        {
+        if !domain.registers.is_sorted_by(|l, r| l.0 < r.0) || !domain.regions.is_sorted_by(|l, r| l.base < r.base) {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }
         if domain
@@ -120,36 +111,43 @@ impl<'a> Task<'a> {
         {
             return Err(Refusal::Invalid("method and cuts disagree".into()));
         }
-        let model = lower_model(r)?;
-        if !binary.params.is_empty() || !model.params.is_empty() || model.returns != binary.returns
+        let model = match &r.interface {
+            Some(i) => {
+                if interface::domain(&i.contract)? != r.domain
+                    || ir_key(r.model.function())
+                        != ir_key(transition::residual(&r.program, i.spec.function(), &i.contract)?.function())
+                {
+                    return Err(Refusal::BodyMismatch);
+                }
+                Cow::Borrowed(i.spec.function())
+            }
+            None => lower_model(r)?,
+        };
+        if r.interface.is_none()
+            && (!binary.params.is_empty() || !model.params.is_empty() || model.returns != binary.returns)
         {
             return Err(Refusal::UnsupportedObservation);
         }
-        let bus = if domain.gba {
-            spec::Bus::Gba
-        } else {
-            spec::Bus::Flat
-        };
+        let bus = if domain.gba { spec::Bus::Gba } else { spec::Bus::Flat };
         let mut c = spec::Contract {
             binary_bus: bus,
             spec_bus: bus,
-            binary_exit: domain.target.map_or(spec::BinaryExit::Return, |p| {
-                spec::BinaryExit::Indirect(p.into())
-            }),
+            binary_exit: domain
+                .target
+                .map_or(spec::BinaryExit::Return, |p| spec::BinaryExit::Indirect(p.into())),
             loops: r.loops.clone(),
             ..Default::default()
         };
         let mut entries = BTreeMap::new();
         for &(reg, width, lo, hi) in &domain.registers {
-            c.registers
-                .insert(reg, spec::WordInit::Range { width, lo, hi });
-            c.outputs
-                .push((Output::Register(reg), Output::Register(reg)));
+            c.registers.insert(reg, spec::WordInit::Range { width, lo, hi });
+            c.outputs.push((Output::Register(reg), Output::Register(reg)));
             entries.insert(reg, RegisterEffect::Defined);
         }
         for f in [binary, model.as_ref()] {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Op::ReadReg(reg, w) | Op::WriteReg(reg, w) = i.op
+                if r.interface.is_none()
+                    && let Op::ReadReg(reg, w) | Op::WriteReg(reg, w) = i.op
                     && c.registers.get(&reg).map(spec::WordInit::width) != Some(w)
                 {
                     return Err(Refusal::UnsupportedObservation);
@@ -170,7 +168,7 @@ impl<'a> Task<'a> {
             if region.kind != RegionKind::ReadOnly {
                 writes.push(span);
             }
-            if matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) {
+            if r.interface.is_none() && matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) {
                 words.push(span);
                 for i in 0..region.bytes.len() {
                     let out = Output::Memory(spec::MemoryWord {
@@ -183,27 +181,67 @@ impl<'a> Task<'a> {
             }
             c.regions.push(super::region(region));
         }
-        c.validate(binary, &model)?;
-        let observation = Observation {
-            registers: entries.keys().copied().collect(),
-            words: words.into(),
-            returned: binary.returns.clone().into(),
-            exits: ExitObservation::ReturnAndTarget,
-            host: HostContract {
-                address: if domain.gba {
-                    AddressRule::GbaPhysical
-                } else {
-                    AddressRule::Flat64
+        let observation = if let Some(i) = &r.interface {
+            c = stack_contract.unwrap_or_else(|| i.contract.clone());
+            if i.stack_return {
+                let bytes = c.regions[0].bytes.len() as u64;
+                let below = bytes
+                    - u64::from(
+                        r.program
+                            .stack_abi()
+                            .ok_or(Refusal::AbiMismatch)?
+                            .call_return_stack_adjust,
+                    );
+                let mut span = ByteSpan::absolute(0, bytes)?;
+                span.base = Base::EntrySp;
+                span.displacement = -(below as i64);
+                reads.push(span);
+                if let Some(len) = std::num::NonZeroU64::new(below) {
+                    writes.push(ByteSpan { len, ..span });
+                }
+            }
+            c.loops.clone_from(&r.loops);
+            if !links.is_empty() {
+                c.calls = Some(Arc::new(plan.calls(&r.program, &c)?));
+            }
+            for f in std::iter::once(binary).chain(
+                c.calls
+                    .iter()
+                    .flat_map(|calls| (0..binary.blocks.len()).flat_map(|n| calls.effects(BlockId(n as u32)))),
+            ) {
+                for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                    if let Op::WriteReg(reg, _) = inst.op {
+                        entries.insert(reg, RegisterEffect::Defined);
+                    }
+                }
+            }
+            interface::observation(&c, domain, binary)?
+        } else {
+            Observation {
+                registers: entries.keys().copied().collect(),
+                words: words.into(),
+                returned: binary.returns.clone().into(),
+                exits: ExitObservation::ReturnAndTarget,
+                host: HostContract {
+                    address: if domain.gba {
+                        AddressRule::GbaPhysical
+                    } else {
+                        AddressRule::Flat64
+                    },
+                    immutable_write: ImmutableWrite::RejectContractViolation,
+                    fault: FaultPolicy::RequireCompletion,
+                    stack: StackPolicy::Flat,
+                    events: EventPolicy::OrderedStores,
+                    memory: MemoryObservation::Selected,
+                    mapping: domain.key(),
+                    policy_version: VERSION.memory,
                 },
-                immutable_write: ImmutableWrite::RejectContractViolation,
-                fault: FaultPolicy::RequireCompletion,
-                stack: StackPolicy::Flat,
-                events: EventPolicy::OrderedStores,
-                memory: MemoryObservation::Selected,
-                mapping: domain.key(),
-                policy_version: VERSION.memory,
-            },
+            }
         };
+        if r.interface.is_none() && !links.is_empty() {
+            c.calls = Some(Arc::new(plan.calls(&r.program, &c)?));
+        }
+        c.validate(binary, &model)?;
         let mut own = BTreeSet::new();
         for axiom in &r.premises {
             if !own.insert(PremiseId(premise_key(axiom))) {
@@ -229,14 +267,15 @@ impl<'a> Task<'a> {
             control: ControlEffect::Open,
         };
         effects.validate(true)?;
-        let termination = if r.loops.iter().all(|l| l.variant.is_some()) {
-            Termination::Total
-        } else {
-            Termination::Partial
-        };
+        let termination =
+            if r.loops.iter().all(|l| l.variant.is_some()) && !c.calls.as_ref().is_some_and(|p| p.partial()) {
+                Termination::Total
+            } else {
+                Termination::Partial
+            };
         let exits = ExitContract {
             boundary: r.program.boundary(),
-            finite: [if domain.target.is_some() {
+            finite: [if r.program.machine_body().is_some() {
                 FiniteExit::Indirect
             } else {
                 FiniteExit::Return
@@ -253,6 +292,11 @@ impl<'a> Task<'a> {
                 exits,
             },
         );
+        let statement = if let Some(i) = &r.interface {
+            i.record()?.bind(statement)
+        } else {
+            statement
+        };
         Ok(Self {
             request: r,
             binary,
@@ -282,12 +326,7 @@ impl<'a> Task<'a> {
                 args: vec![wire::CutValue::Entry(*reg)],
             });
         }
-        let mut declarations: Vec<_> = self
-            .request
-            .premises
-            .iter()
-            .map(wire::Declaration::from)
-            .collect();
+        let mut declarations: Vec<_> = self.request.premises.iter().map(wire::Declaration::from).collect();
         declarations.sort_by_key(|d| d.premise);
         let observation = wire::ObservationRecord {
             profile: if self.request.domain.gba {
@@ -300,6 +339,15 @@ impl<'a> Task<'a> {
             returned: self.observation.returned.to_vec(),
         };
         Ok(wire::ClaimRecord {
+            interface: if let Some(i) = &self.request.interface {
+                store.ir(i.spec.function())?;
+                if let Some(p) = &i.contract.postcondition {
+                    store.ir(p.body().function())?;
+                }
+                Some(i.record()?)
+            } else {
+                None
+            },
             id: *self.statement.id().bytes(),
             subject: *self.statement.subject().id().bytes(),
             model: *ir_key(self.request.model.function()).bytes(),
@@ -332,19 +380,14 @@ impl<'a> Task<'a> {
         let cases = cases as u64;
         let mut case = spec::Case {
             registers: BTreeMap::new(),
-            memory: domain
-                .regions
-                .iter()
-                .map(|r| vec![0; r.bytes.len()])
-                .collect(),
+            memory: domain.regions.iter().map(|r| vec![0; r.bytes.len()]).collect(),
         };
         // Mixed radix, one digit per independent register and per free bit.
         for index in 0..cases {
             let mut digits = index;
             for &(reg, width, lo, hi) in &domain.registers {
                 let radix = hi - lo + 1;
-                case.registers
-                    .insert(reg, Bits::from_u64(width, lo + digits % radix));
+                case.registers.insert(reg, Bits::from_u64(width, lo + digits % radix));
                 digits /= radix;
             }
             for (region, bytes) in domain.regions.iter().zip(&mut case.memory) {
@@ -388,6 +431,16 @@ impl<'a> Task<'a> {
             obligation(ObligationKind::Frame, None, None),
             obligation(ObligationKind::Trace, None, None),
         ];
+        for link in &dependencies {
+            for kind in [ObligationKind::Guard, ObligationKind::Projection] {
+                obligations.push(Obligation {
+                    kind,
+                    source: Some(link.block),
+                    destination: None,
+                    case: None,
+                });
+            }
+        }
         let id = *obligations[0].id(self.statement.id()).bytes();
         let exact = if method == ExactExhaustive {
             ExactRecord::ExactExhaustive {
@@ -404,14 +457,13 @@ impl<'a> Task<'a> {
                 ..Default::default()
             };
             let result =
-                spec::exact_traced(self.binary, &self.model, &self.contract, limits, &mut trace)
-                    .map_err(|e| {
-                        if e.contains("budget") || e.contains("limit") {
-                            Refusal::Budget("exact solver")
-                        } else {
-                            Refusal::Invalid(e)
-                        }
-                    })?;
+                spec::exact_traced(self.binary, &self.model, &self.contract, limits, &mut trace).map_err(|e| {
+                    if e.contains("budget") || e.contains("limit") {
+                        Refusal::Budget("exact solver")
+                    } else {
+                        Refusal::Invalid(e)
+                    }
+                })?;
             let certificate = match result {
                 Verdict::ProvedEquivalent { certificate }
                     if self.statement.claim().exits.termination == Termination::Total =>
@@ -432,11 +484,9 @@ impl<'a> Task<'a> {
             match (method, certificate) {
                 (ExactSatDrat, Certificate::Drat(proof)) => {
                     let (cnf, drat) = match stored.map(|p| &p.evidence) {
-                        Some(EvidenceRecord::Exact(ExactRecord::ExactSatDrat {
-                            cnf,
-                            drat,
-                            ..
-                        })) => (Some(*cnf), Some(*drat)),
+                        Some(EvidenceRecord::Exact(ExactRecord::ExactSatDrat { cnf, drat, .. })) => {
+                            (Some(*cnf), Some(*drat))
+                        }
                         None => (None, None),
                         Some(_) => return Err(Refusal::UnavailableProof),
                     };
@@ -461,8 +511,7 @@ impl<'a> Task<'a> {
                         .iter()
                         .copied()
                         .ne(self.request.loops.iter().map(|l| l.header))
-                        || proof.termination
-                            != (self.statement.claim().exits.termination == Termination::Total)
+                        || proof.termination != (self.statement.claim().exits.termination == Termination::Total)
                         || proof.queries.len() != trace.len()
                         || proof
                             .queries
@@ -487,11 +536,7 @@ impl<'a> Task<'a> {
                                 obligations.push(obligation(kind, from, case));
                             }
                             if proof.termination {
-                                obligations.push(obligation(
-                                    ObligationKind::Termination,
-                                    from,
-                                    case,
-                                ));
+                                obligations.push(obligation(ObligationKind::Termination, from, case));
                             }
                         };
                         if let Some((_, cases)) = &cut.split {
@@ -511,9 +556,7 @@ impl<'a> Task<'a> {
                                     spec::Obligation::Initiation => ObligationKind::Initiation,
                                     spec::Obligation::Consecution => ObligationKind::Consecution,
                                     spec::Obligation::Termination => ObligationKind::Termination,
-                                    spec::Obligation::Postcondition => {
-                                        ObligationKind::Postcondition
-                                    }
+                                    spec::Obligation::Postcondition => ObligationKind::Postcondition,
                                     spec::Obligation::Fault => ObligationKind::Fault,
                                     spec::Obligation::SplitRange => ObligationKind::SplitRange,
                                     spec::Obligation::UncutCycle => ObligationKind::UncutCycle,
@@ -553,14 +596,12 @@ fn obligation(kind: ObligationKind, source: Option<BlockId>, case: Option<u64>) 
 }
 
 pub(super) fn check_drat(dimacs: &[u8], bytes: &[u8], work: u64) -> Result<(), Refusal> {
-    let formula = parse_dimacs(dimacs, ParseOptions { relaxed: false })
-        .map_err(|_| Refusal::UnavailableProof)?;
+    let formula = parse_dimacs(dimacs, ParseOptions { relaxed: false }).map_err(|_| Refusal::UnavailableProof)?;
     if bytes != b"0\n" && !bytes.ends_with(b"\n0\n") {
         return Err(Refusal::UnavailableProof);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::UnavailableProof)?;
-    sat_testkit::rup::check_drat_bounded(&formula.cnf, text, work)
-        .map_err(|e| Refusal::Invalid(e.to_string()))?;
+    sat_testkit::rup::check_drat_bounded(&formula.cnf, text, work).map_err(|e| Refusal::Invalid(e.to_string()))?;
     Ok(())
 }
 fn cut_value(value: spec::CutValue) -> Result<wire::CutValue, Refusal> {
@@ -568,25 +609,16 @@ fn cut_value(value: spec::CutValue) -> Result<wire::CutValue, Refusal> {
     Ok(match value {
         Entry(r) => wire::CutValue::Entry(r),
         Register(r) => wire::CutValue::Register(r),
-        Param(i) => {
-            wire::CutValue::Param(u32::try_from(i).map_err(|_| Refusal::UnsupportedOperation)?)
-        }
+        Param(i) => wire::CutValue::Param(u32::try_from(i).map_err(|_| Refusal::UnsupportedOperation)?),
         Memory(w) => wire::CutValue::Memory(w.address, w.width, w.endian),
         EntryMemory(w) => wire::CutValue::EntryMemory(w.address, w.width, w.endian),
     })
 }
-fn annotations(
-    loops: &[spec::LoopAnnotation],
-    store: &mut Store<'_>,
-) -> Result<Vec<wire::Cut>, Refusal> {
+fn annotations(loops: &[spec::LoopAnnotation], store: &mut Store<'_>) -> Result<Vec<wire::Cut>, Refusal> {
     let mut expression = |f: &Function, args: &[spec::CutValue]| {
         Ok::<_, Refusal>(wire::Expression {
             body: store.ir(f)?,
-            args: args
-                .iter()
-                .copied()
-                .map(cut_value)
-                .collect::<Result<_, _>>()?,
+            args: args.iter().copied().map(cut_value).collect::<Result<_, _>>()?,
         })
     };
     loops

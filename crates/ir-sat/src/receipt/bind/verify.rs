@@ -1,0 +1,213 @@
+//! Immutable site bindings for the spec backend. The checked projection has a
+//! residual: every original instruction executes, including nested calls and
+//! memory events. A transported output must equal its original at the actual
+//! site. This is a new miter obligation, never an assumption about SP or LR.
+use super::*;
+use crate::spec::Contract;
+use ir_core::ast::{ContextId, Operand, Term as Exit};
+
+#[derive(Debug)]
+pub struct CallPlan {
+    pub(crate) bodies: OriginalBodies,
+    sites: BTreeMap<(Address, BlockId), SiteBinding>,
+}
+#[derive(Debug)]
+pub(crate) struct SiteBinding {
+    pub invocation: Invocation,
+    pub program: Program,
+    pub model: Arc<OwnedVerifiedFunction>,
+    pub guards: Vec<(RegId, Width, u64, u64)>,
+    pub projected: usize,
+    pub decision: BindingDecision,
+    pub partial: bool,
+}
+impl SiteBinding {
+    /// A matching indirect destination alone is not a return. Require the
+    /// original transfer to consume the activation's complete captured token.
+    pub(crate) fn return_operand(&self, block: BlockId) -> Option<&Operand> {
+        use arch_common::call::ReturnBoundary;
+        use ir_core::verified::DefSite;
+        let original = self.program.original();
+        let f = original.function();
+        let Exit::IndirectJump { context, target } = &f.blocks.get(block.0 as usize)?.term else {
+            return None;
+        };
+        let def = |arg: &Operand| {
+            let Operand::Value(id) = arg else { return None };
+            let DefSite::InstResult { block, inst } = original.value_def(*id)?.site else {
+                return None;
+            };
+            Some(&f.blocks[block.0 as usize].insts[inst])
+        };
+        match self.invocation.boundary().return_boundary {
+            ReturnBoundary::Interwork { .. } => ir_passes::returns::interwork_token(context, target, def),
+            ReturnBoundary::Link { reg, .. } => def(target)
+                .is_some_and(|i| i.op == ir_core::ast::Op::ReadReg(reg, Width::B64))
+                .then_some(target),
+            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => None,
+        }
+    }
+}
+impl Plan {
+    pub fn calls(&self, root: &Program, c: &Contract) -> Result<CallPlan, Refusal> {
+        let d = interface::domain(c)?;
+        let obs = interface::observation(c, &d, root.original().function())?;
+        let mut selected = BTreeMap::new();
+        let mut pending = vec![root];
+        let mut sites = BTreeMap::new();
+        while let Some(p) = pending.pop() {
+            if selected.contains_key(&p.entry()) {
+                continue;
+            }
+            selected.insert(p.entry(), p.clone());
+            for (i, b) in p.original().function().blocks.iter().enumerate() {
+                let Exit::Call {
+                    context: Operand::Imm(cx),
+                    target: Operand::Imm(t),
+                    ..
+                } = &b.term
+                else {
+                    continue;
+                };
+                let target = Address {
+                    context: ContextId(cx.low_u64() as u32),
+                    pc: t.low_u64(),
+                };
+                if target == root.entry() {
+                    return Err(Refusal::CyclicDependency);
+                }
+                let Some(child) = self.programs.get(&target) else {
+                    continue;
+                };
+                if !child.original().function().params.is_empty() {
+                    return Err(Refusal::UnsupportedObservation);
+                }
+                pending.push(child);
+                sites.insert((p.entry(), BlockId(i as u32)), target);
+            }
+        }
+        let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
+        let mut bindings = BTreeMap::new();
+        for ((caller, block), target) in sites {
+            let invocation = bodies.invocation(caller, block, target)?;
+            let child = &self.programs[&target];
+            let receipt = &self.receipts[&target];
+            let (o, dom) = &self.contracts[&target];
+            if o.host.address != bodies.observation.host.address || o.host.events != bodies.observation.host.events {
+                return Err(Refusal::HostMismatch);
+            }
+            for segment in dom.regions.iter().filter(|r| r.kind == wire::RegionKind::ReadOnly) {
+                for (i, &byte) in segment.bytes.iter().enumerate() {
+                    let a = segment.base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
+                    let n = bodies.domain.regions.partition_point(|r| r.base <= a);
+                    if n == 0 {
+                        return Err(Refusal::MappingMismatch);
+                    }
+                    let parent = &bodies.domain.regions[n - 1];
+                    if parent.kind != wire::RegionKind::ReadOnly
+                        || parent.bytes.get((a - parent.base) as usize) != Some(&byte)
+                    {
+                        return Err(Refusal::MappingMismatch);
+                    }
+                }
+            }
+            let claim = receipt.statement().claim();
+            let checked = self.interfaces.get(&target);
+            let projected = if Arc::ptr_eq(&claim.model, &child.shared_original()) {
+                0
+            } else {
+                checked.map_or(0, |iface| iface.contract.outputs.len())
+            };
+            let model = if projected == 0 {
+                child.shared_original()
+            } else {
+                Arc::clone(&claim.model)
+            };
+            let guards = dom
+                .registers
+                .iter()
+                .copied()
+                // The scalar argument guard splits the application. Non-input
+                // facts (including fixed proof-point controls) are NOT assumed:
+                // the residual checks the projection again at this invocation.
+                .filter(|&(r, w, lo, hi)| {
+                    (lo != 0 || hi != u64::MAX >> (64 - w.bits()))
+                        && (projected == 0
+                            || checked.is_some_and(|i| {
+                                i.contract
+                                    .spec_args
+                                    .iter()
+                                    .any(|arg| matches!(arg,crate::spec::Source::Register(id) if *id == r))
+                            }))
+                })
+                .collect();
+            let decision = BindingDecision {
+                invocation: invocation.id(),
+                target,
+                applied: Some(receipt.statement().id()),
+                proof: Some(receipt.root()),
+                discharged: false,
+            };
+            bindings.insert(
+                (caller, block),
+                SiteBinding {
+                    invocation,
+                    program: child.clone(),
+                    model,
+                    guards,
+                    projected,
+                    decision,
+                    partial: claim.exits.termination == Termination::Partial,
+                },
+            );
+        }
+        Ok(CallPlan {
+            bodies,
+            sites: bindings,
+        })
+    }
+}
+impl CallPlan {
+    pub fn decisions(&self) -> impl Iterator<Item = &BindingDecision> {
+        self.sites.values().map(|b| &b.decision)
+    }
+    pub(crate) fn root(&self) -> Address {
+        self.bodies.entry
+    }
+    pub(crate) fn site(&self, at: Address, block: BlockId) -> Option<&SiteBinding> {
+        self.sites.get(&(at, block))
+    }
+    pub(crate) fn partial(&self) -> bool {
+        self.sites.values().any(|b| b.partial)
+    }
+    pub(crate) fn validate(&self, f: &Function, c: &Contract) -> Result<(), Refusal> {
+        if ir_key(f) != ir_key(self.bodies.programs[&self.root()].original().function()) {
+            return Err(Refusal::BodyMismatch);
+        }
+        let d = interface::domain(c)?;
+        if d != self.bodies.domain || interface::observation(c, &d, f)?.id() != self.bodies.observation.id() {
+            return Err(Refusal::HostMismatch);
+        }
+        Ok(())
+    }
+    pub(crate) fn effects(&self, block: BlockId) -> impl Iterator<Item = &Function> {
+        let mut visited = BTreeSet::new();
+        let mut work: Vec<_> = self
+            .site(self.root(), block)
+            .map(|b| b.program.entry())
+            .into_iter()
+            .collect();
+        while let Some(at) = work.pop() {
+            if visited.insert(at) {
+                work.extend(
+                    self.sites
+                        .range((at, BlockId(0))..=(at, BlockId(u32::MAX)))
+                        .map(|(_, b)| b.program.entry()),
+                );
+            }
+        }
+        visited
+            .into_iter()
+            .map(|at| self.bodies.programs[&at].original().function())
+    }
+}

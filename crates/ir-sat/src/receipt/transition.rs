@@ -88,6 +88,113 @@ pub fn compile_scalar(
     OwnedVerifiedFunction::verify(f).map_err(|e| Refusal::Invalid(e.to_string()))
 }
 
+/// A projected scalar theorem does not authorize discarding the other registers
+/// or scratch writes. Retain the entire residual machine transition and replace
+/// only proved outputs. Read-only scalar loads are evaluated on entry, before
+/// the first machine store. Calls and original SSA identifiers remain intact.
+pub(super) fn residual(
+    p: &Program,
+    scalar: &Function,
+    c: &spec::Contract,
+) -> Result<Arc<OwnedVerifiedFunction>, Refusal> {
+    let binary = p.original().function();
+    if binary
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.op, Op::Havoc(_)))
+    {
+        return Err(Refusal::UnsupportedOperation);
+    }
+    let [block] = scalar.blocks.as_slice() else {
+        return Ok(p.shared_original());
+    };
+    let ast::Term::Return(values) = &block.term else {
+        return Ok(p.shared_original());
+    };
+    if p.machine_body().is_none()
+        || c.binary_exit == spec::BinaryExit::Return
+        || c.postcondition.is_some()
+        || c.outputs.is_empty()
+        || c.spec_args.len() != scalar.params.len()
+        || !c.spec_args.iter().all(|i| matches!(i, spec::Source::Register(_)))
+        || !c
+            .outputs
+            .iter()
+            .all(|(a, b)| matches!((a,b),(spec::Output::Register(_),spec::Output::Return(n)) if *n < values.len()))
+        || binary
+            .blocks
+            .iter()
+            .flat_map(|b| b.term.edges())
+            .any(|e| e.block == BlockId(0))
+        || block.insts.iter().any(|i| {
+            !i.op.is_total_pure()
+                && !matches!(i.op, Op::ReadMem(a) if c.binary_bus == c.spec_bus || a.width == Width::B8)
+        })
+    {
+        return Ok(p.shared_original());
+    }
+    let mut model = binary.clone();
+    let mut next = binary
+        .blocks
+        .iter()
+        .flat_map(|b| b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results)))
+        .map(|r| r.id.0)
+        .max()
+        .unwrap_or(0);
+    let mut rename = BTreeMap::new();
+    for b in scalar.params.iter().chain(block.insts.iter().flat_map(|i| &i.results)) {
+        next = next.checked_add(1).ok_or(Refusal::Budget("scalar SSA"))?;
+        rename.insert(b.id, ValueId(next));
+    }
+    let operand = |v: &Operand| match v {
+        Operand::Value(id) => Operand::Value(rename[id]),
+        Operand::Imm(_) => v.clone(),
+    };
+    let mut prologue = Vec::new();
+    for (param, src) in scalar.params.iter().zip(&c.spec_args) {
+        let spec::Source::Register(reg) = src else {
+            unreachable!()
+        };
+        prologue.push(Inst {
+            op: Op::ReadReg(*reg, param.width),
+            args: vec![],
+            results: vec![ast::Binding {
+                id: rename[&param.id],
+                width: param.width,
+            }],
+        });
+    }
+    for i in &block.insts {
+        let mut inst = i.clone();
+        for r in &mut inst.results {
+            r.id = rename[&r.id];
+        }
+        for a in &mut inst.args {
+            *a = operand(a);
+        }
+        prologue.push(inst);
+    }
+    model.blocks[0].insts.splice(..0, prologue);
+    for b in &mut model.blocks {
+        if matches!(b.term, ast::Term::IndirectJump { .. }) {
+            for &(a, out) in &c.outputs {
+                let (spec::Output::Register(r), spec::Output::Return(n)) = (a, out) else {
+                    unreachable!()
+                };
+                b.insts.push(Inst {
+                    op: Op::WriteReg(r, scalar.returns[n]),
+                    args: vec![operand(&values[n])],
+                    results: vec![],
+                });
+            }
+        }
+    }
+    OwnedVerifiedFunction::verify(model)
+        .map(Arc::new)
+        .map_err(|e| Refusal::Invalid(e.to_string()))
+}
+
 pub(super) type Bank = BTreeMap<RegId, Term>;
 #[derive(Clone)]
 pub(super) struct State {
@@ -157,11 +264,7 @@ pub(super) fn eq64(s: &mut Terms, t: Term, v: u64) -> Term {
     let b = s.bv_u64(v, n);
     s.eq(t, b)
 }
-pub(super) fn operand(
-    s: &mut Terms,
-    locals: &BTreeMap<ValueId, Term>,
-    a: &Operand,
-) -> Result<Term, Refusal> {
+pub(super) fn operand(s: &mut Terms, locals: &BTreeMap<ValueId, Term>, a: &Operand) -> Result<Term, Refusal> {
     match a {
         Operand::Imm(v) => Ok(word::constant(s, v)),
         Operand::Value(id) => locals.get(id).copied().ok_or(Refusal::UnsupportedOperation),
@@ -210,18 +313,12 @@ impl<'a> Engine<'a> {
     pub fn require(&mut self, path: Term, property: Term, reason: Refusal) -> Result<(), Refusal> {
         let no = self.s.not(property);
         let bad = self.s.and2(path, no);
-        if self.feasible(bad)? {
-            Err(reason)
-        } else {
-            Ok(())
-        }
+        if self.feasible(bad)? { Err(reason) } else { Ok(()) }
     }
     pub fn entry(&mut self) -> Result<State, Refusal> {
         let b = self.plan.bodies;
         let d = &b.domain;
-        if !d.registers.is_sorted_by(|l, r| l.0 < r.0)
-            || !d.regions.is_sorted_by(|l, r| l.base < r.base)
-        {
+        if !d.registers.is_sorted_by(|l, r| l.0 < r.0) || !d.regions.is_sorted_by(|l, r| l.base < r.base) {
             return Err(Refusal::MappingMismatch);
         }
         let mut regs = Bank::new();
@@ -325,12 +422,7 @@ impl<'a> Engine<'a> {
         self.require(entry.path, covered, Refusal::UnavailableProof)
     }
     /// Check every feasible exit pair, not just paths on which both return.
-    pub fn compare(
-        &mut self,
-        entry: &State,
-        left: &[Outcome],
-        right: &[Outcome],
-    ) -> Result<(), Refusal> {
+    pub fn compare(&mut self, entry: &State, left: &[Outcome], right: &[Outcome]) -> Result<(), Refusal> {
         self.cover(entry, left)?;
         self.cover(entry, right)?;
         self.spend(left.len().saturating_mul(right.len()))?;
@@ -356,9 +448,7 @@ impl<'a> Engine<'a> {
                             equal(x, y)?
                         }
                     }
-                    (Stop::Fault(a, i, w), Stop::Fault(b, j, v)) if (i, w) == (j, v) => {
-                        equal(*a, *b)?
-                    }
+                    (Stop::Fault(a, i, w), Stop::Fault(b, j, v)) if (i, w) == (j, v) => equal(*a, *b)?,
                     (Stop::Indirect(a, b), Stop::Indirect(c, d)) => {
                         equal(*a, *c)?;
                         equal(*b, *d)?

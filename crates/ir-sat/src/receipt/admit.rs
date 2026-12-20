@@ -3,7 +3,6 @@
 use super::*;
 use arch_common::sha256::digest;
 use ir_core::ast::{ContextId, Operand, Term};
-use ir_passes::inline::{CalleeReturn, inline_call};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -13,13 +12,46 @@ use wire::{Digest, Manifest, Node, ProofRecord};
 
 #[derive(Debug)]
 pub struct Plan {
-    receipts: BTreeMap<Address, Admission>,
-    programs: BTreeMap<Address, Program>,
-    contracts: BTreeMap<Address, (Observation, wire::Domain)>,
+    pub(super) receipts: BTreeMap<Address, Admission>,
+    pub(super) programs: BTreeMap<Address, Program>,
+    pub(super) contracts: BTreeMap<Address, (Observation, wire::Domain)>,
+    pub(super) interfaces: BTreeMap<Address, interface::Interface>,
     declarations: BTreeMap<PremiseId, Declared>,
     roots: Vec<Key<ProofTag>>,
 }
 impl Plan {
+    pub fn entries(&self) -> impl Iterator<Item = (Address, &Admission)> {
+        self.receipts.iter().map(|(&at, r)| (at, r))
+    }
+    /// Only the exact postcondition included in the admitted interface may
+    /// be projected without another solver query (including loop proofs).
+    pub fn postcondition(&self, at: Address) -> Option<Checked<NormalReturns, Closed>> {
+        let Admission::Closed(source) = self.receipt(at)? else {
+            return None;
+        };
+        let predicate = self.interfaces.get(&at)?.contract.postcondition.clone()?;
+        let old = source.statement();
+        let mut effects = old.claim().effects.clone();
+        effects.registers.entries.clear();
+        let relation = Statement::relation(
+            old.subject().clone(),
+            old.domain().clone(),
+            NormalReturns {
+                predicate,
+                effects,
+                exits: old.claim().exits.clone(),
+            },
+        );
+        Some(evidence::project(
+            source,
+            relation,
+            &[
+                ObligationKind::Projection,
+                ObligationKind::Postcondition,
+                ObligationKind::Exit,
+            ],
+        ))
+    }
     pub fn receipt(&self, at: Address) -> Option<&Admission> {
         self.receipts.get(&at)
     }
@@ -177,6 +209,16 @@ impl<'a> Store<'a> {
         .map_err(|e| Refusal::Io(e.to_string()))?;
         let manifest = dir.join("manifest.json");
         if writing && regular(&manifest)? {
+            // Never retire an unrelated project's manifest when a user
+            // accidentally points --proof-dir at it.
+            let mut bytes = Vec::new();
+            acquire(&manifest, false)?
+                .take(wire::MAX_RECORD as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            let previous: Manifest = wire::decode(&bytes)?;
+            if previous.format != wire::PACKAGE {
+                return Err(Refusal::UnavailableProof);
+            }
             fs::remove_file(manifest)?;
         }
         for name in ["subjects", "claims", "proofs", "ir", "artifacts", "samples"] {
@@ -207,11 +249,7 @@ impl<'a> Store<'a> {
         let (used, limit, aggregate) = if artifact {
             (&mut self.artifacts, wire::MAX_PAYLOAD, wire::MAX_ARTIFACTS)
         } else {
-            (
-                &mut self.metadata,
-                wire::MAX_RECORD as u64,
-                wire::MAX_METADATA,
-            )
+            (&mut self.metadata, wire::MAX_RECORD as u64, wire::MAX_METADATA)
         };
         if bytes > limit || bytes > aggregate - *used {
             return Err(Refusal::Budget("package bytes"));
@@ -289,11 +327,7 @@ impl<'a> Store<'a> {
     }
     fn inventory(&mut self) -> Result<BTreeMap<Address, Stored>, Refusal> {
         let m: Manifest = wire::decode(&self.read(&self.dir.join("manifest.json"), false)?)?;
-        if m.format != wire::PACKAGE
-            || m.encoding != wire::ENCODING
-            || m.nodes.is_empty()
-            || m.roots.is_empty()
-        {
+        if m.format != wire::PACKAGE || m.encoding != wire::ENCODING || m.nodes.is_empty() || m.roots.is_empty() {
             return Err(Refusal::UnavailableProof);
         }
         if m.nodes.len() > wire::MAX_NODES || m.roots.len() > m.nodes.len() {
@@ -305,10 +339,8 @@ impl<'a> Store<'a> {
         for node in m.nodes {
             let subject: wire::SubjectRecord =
                 wire::decode(&self.read(&self.path("subjects", &node.subject, "json"), false)?)?;
-            let claim: wire::ClaimRecord =
-                wire::decode(&self.read(&self.path("claims", &node.claim, "json"), false)?)?;
-            let proof: ProofRecord =
-                wire::decode(&self.read(&self.path("proofs", &node.proof, "json"), false)?)?;
+            let claim: wire::ClaimRecord = wire::decode(&self.read(&self.path("claims", &node.claim, "json"), false)?)?;
+            let proof: ProofRecord = wire::decode(&self.read(&self.path("proofs", &node.proof, "json"), false)?)?;
             edges += proof.dependencies.len();
             if edges > wire::MAX_EDGES {
                 return Err(Refusal::Budget("edge count"));
@@ -325,16 +357,7 @@ impl<'a> Store<'a> {
             }
             let entry = Address::from(subject.entry);
             if proofs.insert(node.proof, entry).is_some()
-                || out
-                    .insert(
-                        entry,
-                        Stored {
-                            subject,
-                            claim,
-                            proof,
-                        },
-                    )
-                    .is_some()
+                || out.insert(entry, Stored { subject, claim, proof }).is_some()
             {
                 return Err(Refusal::Invalid("duplicate node".into()));
             }
@@ -348,10 +371,7 @@ impl<'a> Store<'a> {
                 let &target = proofs.get(&dep.proof).ok_or(Refusal::UnavailableProof)?;
                 links.push((dep.block, target));
                 let child = &out[&target];
-                if !sites.insert(dep.block)
-                    || child.subject.id != dep.subject
-                    || child.claim.id != dep.claim
-                {
+                if !sites.insert(dep.block) || child.subject.id != dep.subject || child.claim.id != dep.claim {
                     return Err(Refusal::UnavailableProof);
                 }
                 roots.remove(&dep.proof);
@@ -374,20 +394,11 @@ type Graph = BTreeMap<Address, Vec<(BlockId, Address)>>;
 fn graph(requests: &[Request]) -> Result<Graph, Refusal> {
     let mut graph = BTreeMap::new();
     let mut edges = 0;
+    let entries: BTreeSet<_> = requests.iter().map(|r| r.program.entry()).collect();
     for request in requests {
         let mut links = Vec::new();
-        for (i, b) in request
-            .program
-            .original()
-            .function()
-            .blocks
-            .iter()
-            .enumerate()
-        {
-            if let Term::Call {
-                context, target, ..
-            } = &b.term
-            {
+        for (i, b) in request.program.original().function().blocks.iter().enumerate() {
+            if let Term::Call { context, target, .. } = &b.term {
                 let (Operand::Imm(c), Operand::Imm(t)) = (context, target) else {
                     return Err(Refusal::UnresolvedTarget);
                 };
@@ -395,6 +406,11 @@ fn graph(requests: &[Request]) -> Result<Graph, Refusal> {
                     context: ContextId(c.low_u64() as u32),
                     pc: t.low_u64(),
                 };
+                // The exact miter retains missing edges as failed coverage,
+                // including a call inside a predicate-excluded branch.
+                if request.interface.is_some() && !entries.contains(&target) {
+                    continue;
+                }
                 links.push((BlockId(i as u32), target));
                 edges += 1;
                 if edges > wire::MAX_EDGES {
@@ -436,11 +452,7 @@ fn order(graph: &Graph) -> Result<Vec<Address>, Refusal> {
                     return Err(Refusal::Budget("dependency depth"));
                 }
             } else {
-                let depth = 1 + edges
-                    .iter()
-                    .filter_map(|(_, a)| colors[a])
-                    .max()
-                    .unwrap_or(0);
+                let depth = 1 + edges.iter().filter_map(|(_, a)| colors[a]).max().unwrap_or(0);
                 if depth > wire::MAX_DEPTH {
                     return Err(Refusal::Budget("dependency depth"));
                 }
@@ -451,45 +463,6 @@ fn order(graph: &Graph) -> Result<Vec<Address>, Refusal> {
         }
     }
     Ok(out)
-}
-
-/// Expand only original bodies under explicit supplied-IR `ret`. No machine
-/// transfer is reclassified and no receipt model is substituted into the miter.
-fn expand(
-    request: &Request,
-    edges: &[(BlockId, Address)],
-    expanded: &BTreeMap<Address, Arc<OwnedVerifiedFunction>>,
-) -> Result<Arc<OwnedVerifiedFunction>, Refusal> {
-    if edges.is_empty() {
-        return Ok(request.program.shared_original());
-    }
-    let mut f = request.program.original().function().clone();
-    for &(block, child) in edges {
-        let callee = expanded[&child].function();
-        if f.blocks.len() + callee.blocks.len() > 4096
-            || f.blocks
-                .iter()
-                .chain(&callee.blocks)
-                .map(|b| b.insts.len())
-                .sum::<usize>()
-                > 65536
-        {
-            return Err(Refusal::Budget("original expansion"));
-        }
-        let inlined = inline_call(&f, block, callee, CalleeReturn::Ret)?;
-        if inlined
-            .caller
-            .iter()
-            .enumerate()
-            .any(|(i, b)| *b != Some(BlockId(i as u32)))
-        {
-            return Err(Refusal::OpenControl);
-        }
-        f = inlined.function;
-    }
-    Ok(Arc::new(
-        OwnedVerifiedFunction::verify(f).map_err(|e| Refusal::Invalid(e.to_string()))?,
-    ))
 }
 
 fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
@@ -510,13 +483,13 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
     let mut plan = Plan {
         programs: BTreeMap::new(),
         contracts: BTreeMap::new(),
+        interfaces: BTreeMap::new(),
         receipts: BTreeMap::new(),
         declarations: BTreeMap::new(),
         roots: Vec::new(),
     };
     let mut roots: BTreeSet<_> = current.keys().copied().collect();
     let mut nodes = Vec::new();
-    let mut expanded = BTreeMap::new();
     let mut signatures = BTreeMap::new();
     for at in order {
         let r = current[&at];
@@ -527,11 +500,12 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         for &(block, target) in &graph[&at] {
             let child = &plan.receipts[&target];
             let p = &plan.programs[&target];
-            if !matches!(p.origin(), Origin::SuppliedIr { .. })
-                || !matches!(r.program.origin(), Origin::SuppliedIr { .. })
-                || p.abi() != r.program.abi()
+            if p.abi() != r.program.abi()
                 || p.machine() != r.program.machine()
-                || current[&target].domain != r.domain
+                || (r.interface.is_none()
+                    && (!matches!(p.origin(), Origin::SuppliedIr { .. })
+                        || !matches!(r.program.origin(), Origin::SuppliedIr { .. })
+                        || current[&target].domain != r.domain))
             {
                 return Err(Refusal::HostMismatch);
             }
@@ -551,14 +525,28 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
             });
             dependencies.push(dep);
         }
-        if files
-            .as_ref()
-            .is_some_and(|s| s.proof.dependencies != links)
-        {
+        if files.as_ref().is_some_and(|s| s.proof.dependencies != links) {
             return Err(Refusal::UnavailableProof);
         }
-        let body = expand(r, &graph[&at], &expanded)?;
-        let task = obligation::Task::new(r, body.function(), &links, &mut premises)?;
+        let mut stack_contract = None;
+        let body = if let Some(i) = &r.interface {
+            if i.stack_return {
+                let mut contract = i.contract.clone();
+                let f = stack_obligation(
+                    &r.program,
+                    i.spec.function(),
+                    &mut contract,
+                    crate::spec::ExactLimits::default().max_bytes,
+                )?;
+                stack_contract = Some(contract);
+                Arc::new(OwnedVerifiedFunction::verify(f).map_err(|e| Refusal::Invalid(e.to_string()))?)
+            } else {
+                r.program.shared_original()
+            }
+        } else {
+            r.program.shared_original()
+        };
+        let task = obligation::Task::new(r, body.function(), &links, &mut premises, &plan, stack_contract)?;
         let subject = task.statement.subject().record();
         let claim = task.claim_record(store)?;
         for d in &claim.declarations {
@@ -566,9 +554,7 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
                 .insert(d.symbol, d.premise)
                 .is_some_and(|prior| prior != d.premise)
             {
-                return Err(Refusal::Invalid(
-                    "inconsistent environment signature".into(),
-                ));
+                return Err(Refusal::Invalid("inconsistent environment signature".into()));
             }
         }
         if let Some(s) = &files {
@@ -613,23 +599,17 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
                 &wire::encode(&subject)?,
                 false,
             )?;
-            store.write(
-                store.path("claims", &node.claim, "json"),
-                &wire::encode(&claim)?,
-                false,
-            )?;
-            store.write(
-                store.path("proofs", &node.proof, "json"),
-                &wire::encode(&proof)?,
-                false,
-            )?;
+            store.write(store.path("claims", &node.claim, "json"), &wire::encode(&claim)?, false)?;
+            store.write(store.path("proofs", &node.proof, "json"), &wire::encode(&proof)?, false)?;
         }
         nodes.push(node);
         let receipt = evidence::issue(task.statement, &proof, r.method, dependencies, premises)?;
         plan.receipts.insert(at, receipt);
+        if let Some(i) = &r.interface {
+            plan.interfaces.insert(at, i.clone());
+        }
         plan.programs.insert(at, r.program.clone());
         plan.contracts.insert(at, (task.observation, claim.domain));
-        expanded.insert(at, body);
     }
     plan.roots = roots.iter().map(|a| plan.receipts[a].root()).collect();
     if store.writing {
@@ -641,6 +621,67 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         })?;
     }
     Ok(plan)
+}
+
+/// Recover *untrusted* requests. Reopening always obtains the program from the
+/// live image resolver. Only `admit` can turn this inventory into a plan.
+pub fn proposals(
+    dir: &Path,
+    root: &Program,
+    mut resolve: impl FnMut(Address) -> Result<Program, Refusal>,
+) -> Result<Vec<Request>, Refusal> {
+    let mut store = Store::open(dir, false)?;
+    let records = store.inventory()?;
+    let mut requests = Vec::with_capacity(records.len());
+    for (at, s) in records {
+        if let (Origin::Machine(m), Some((image, _, _))) = (root.origin(), s.subject.machine_bytes)
+            && m.image.bytes() != &image
+        {
+            return Err(Refusal::ImageMismatch);
+        }
+        let p = resolve(at)?;
+        if p.entry() != at {
+            return Err(Refusal::BodyMismatch);
+        }
+        if let (Origin::Machine(m), Some((image, _, _))) = (p.origin(), s.subject.machine_bytes)
+            && m.image.bytes() != &image
+        {
+            return Err(Refusal::ImageMismatch);
+        }
+        requests.push(interface::decode(p, &s.claim, &s.proof, |key| {
+            let bytes = store.read(&store.path("ir", key, "ir"), false)?;
+            let f = wire::parse_ir(&bytes)?;
+            if ir_key(f.function()).bytes() != key {
+                return Err(Refusal::BodyMismatch);
+            }
+            Ok(f.function().clone())
+        })?);
+    }
+    Ok(requests)
+}
+
+/// Retire an earlier run before verification. An unsuccessful invocation
+/// must not leave a stale manifest claiming this run was certified.
+pub fn invalidate(dir: &Path) -> Result<(), Refusal> {
+    if dir.try_exists()? {
+        Store::open(dir, true)?;
+    }
+    Ok(())
+}
+
+/// Samples have no DAG node and can never be resolved through admission.
+pub fn publish_sample(dir: &Path, sample: &EvidenceRecord) -> Result<PathBuf, Refusal> {
+    let EvidenceRecord::EmpiricalSample(s) = sample else {
+        return Err(Refusal::UnavailableProof);
+    };
+    if s.cases == 0 {
+        return Err(Refusal::Invalid("empty sample".into()));
+    }
+    let mut store = Store::open(dir, true)?;
+    let data = wire::encode(sample)?;
+    let path = store.path("samples", &digest(&data), "json");
+    store.write(path.clone(), &data, false)?;
+    Ok(path)
 }
 
 /// Generate and validate all content before making the manifest visible.

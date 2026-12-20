@@ -12,7 +12,7 @@ fn cli(args: &[&str], code: i32) -> Result<String> {
     Ok(String::from_utf8(run.stdout)?)
 }
 fn path(p: &Path) -> &str { p.to_str().expect("UTF-8 test path") }
-fn sha(bytes: &[u8]) -> String { arch_common::image_sha1(bytes).iter().map(|b|format!("{b:02x}")).collect() }
+fn key(bytes:&[u8])->String { bytes.iter().map(|b|format!("{b:02x}")).collect() }
 
 const BUILDS: [&str; 3] = ["A", "B", "C"]; // -O0, -O2, -Os
 
@@ -58,29 +58,29 @@ fn stack(count: usize) -> Value {
 
 fn exact_total(report: &str) -> Result<Value> {
     let result: Value = serde_json::from_str(report)?;
-    assert_eq!((&result["verdict"], &result["termination"]), (&json!("proved_equivalent"), &json!("proved")), "{result}");
+    assert_eq!((&result["verdict"], &result["termination"]), (&json!("proved_equivalent"), &json!("Total")), "{result}");
     Ok(result)
 }
 
 fn certify_manifest(proof: &Path, verdict: &Value) -> Result<()> {
-    let manifest: Value = serde_json::from_slice(&fs::read(proof.join("proof-manifest.json"))?)?;
-    assert_eq!(verdict["evidence_kind"], "exact_drat");
-    assert_eq!(manifest["guest_sha1"], verdict["guest_ir_sha1"]);
-    assert_eq!(manifest["spec_sha1"], verdict["spec_ir_sha1"]);
-    assert_eq!(manifest["receipts"], verdict["imported_receipts"]);
-    assert!(verdict["contract_sha1"].is_string());
-    assert_eq!(manifest["contract_sha1"], verdict["contract_sha1"]);
-    assert_eq!(manifest["receipts"].as_array().ok_or("expected receipts")?.len(), 1);
-    let refs = manifest["refutations"].as_array().ok_or("expected refutations")?;
-    assert!(refs.iter().any(|r| r["name"] == "miter"));
-    for r in refs {
-        let artifact = |kind| -> Result<_> {
-            let bytes = fs::read(proof.join(r[kind].as_str().ok_or("missing proof path")?))?;
-            assert_eq!(r[format!("{kind}_sha1")], sha(&bytes));
-            Ok(bytes)
+    use ir_sat::receipt::wire::{self,EvidenceRecord,ExactRecord};
+    let manifest:wire::Manifest = wire::decode(&fs::read(proof.join("manifest.json"))?)?;
+    assert_eq!(manifest.format,wire::PACKAGE);
+    assert_eq!(verdict["exact_method"],"ExactSatDrat");
+    assert_eq!(manifest.nodes.len(),2);
+    assert_eq!(verdict["proof_dag"]["roots"][0],key(&manifest.roots[0]));
+    for node in manifest.nodes.iter().filter(|n|manifest.roots.contains(&n.proof)) {
+        let record:wire::ProofRecord = wire::decode(&fs::read(proof.join(format!("proofs/{}.json",key(&node.proof))))?)?;
+        assert_eq!(record.format,wire::DAG);
+        assert_eq!(record.dependencies.len(),1);
+        let EvidenceRecord::Exact(ExactRecord::ExactSatDrat { cnf,drat,.. }) = record.evidence else { return Err("missing DRAT".into()) };
+        let artifact = |hash:&[u8;32], suffix:&str| -> Result<_> {
+            let data = fs::read(proof.join(format!("artifacts/{}.{suffix}",key(hash))))?;
+            assert_eq!(arch_common::sha256::digest(&data),*hash);
+            Ok(data)
         };
-        let cnf = artifact("cnf")?;
-        let drat = artifact("drat")?;
+        let cnf = artifact(&cnf,"cnf")?;
+        let drat = artifact(&drat,"drat")?;
         let parsed = parse_dimacs(&cnf, ParseOptions { relaxed: false }).map_err(|e| format!("invalid DIMACS: {e:?}"))?;
         sat_testkit::rup::check_drat_bounded(&parsed.cnf, std::str::from_utf8(&drat)?, 1 << 29)
             .map_err(|e| format!("invalid independent DRAT replay: {e}"))?;
@@ -99,19 +99,19 @@ fn refuse_unmatched_contract(build: &Build, caller_spec: &Path, contract: &Path,
     let negative_contract = build.dir.join("bad-caller-contract.json");
     let rejected_proof = build.dir.join("rejected-proof");
     fs::create_dir(&rejected_proof)?;
-    let manifest = rejected_proof.join("proof-manifest.json");
+    let manifest = rejected_proof.join("manifest.json");
     for (name, replacement, reason) in [
-        ("missing-table", None, "must map immutable receipt reads"),
-        ("short-table", Some(json!({"base":at,"kind":"read_only","from_rom":count-1})), "must map immutable receipt reads"),
-        ("mirrored-table", Some(json!({"base":at+0x0200_0000,"kind":"read_only","bytes":[{"hex":hex(bytes)}]})), "must map immutable receipt reads"),
-        ("incorrect-table", Some(json!({"base":at,"kind":"read_only","bytes":[{"hex":hex(&wrong)}]})), "does not fix"),
-        ("symbolic-table", Some(json!({"base":at,"kind":"read_only","bytes":[{"fill":{"count":count,"value":0,"free":255}}]})), "does not fix"),
+        ("missing-table", None, "MappingMismatch"),
+        ("short-table", Some(json!({"base":at,"kind":"read_only","from_rom":count-1})), "MappingMismatch"),
+        ("mirrored-table", Some(json!({"base":at+0x0200_0000,"kind":"read_only","bytes":[{"hex":hex(bytes)}]})), "MappingMismatch"),
+        ("incorrect-table", Some(json!({"base":at,"kind":"read_only","bytes":[{"hex":hex(&wrong)}]})), "MappingMismatch"),
+        ("symbolic-table", Some(json!({"base":at,"kind":"read_only","bytes":[{"fill":{"count":count,"value":0,"free":255}}]})), "MappingMismatch"),
     ] {
         let mut bad = original.clone();
         let regions = bad["regions"].as_array_mut().ok_or("missing contract regions")?;
         if let Some(replacement) = replacement { regions[1] = replacement; } else { regions.remove(1); }
         fs::write(&negative_contract, serde_json::to_vec(&bad)?)?;
-        fs::copy(build.dir.join("proof/proof-manifest.json"), &manifest)?;
+        fs::copy(build.dir.join("proof/manifest.json"), &manifest)?;
         let report = cli(&[&build.verify("caller")[..], &["--spec",path(caller_spec),"--contract",path(&negative_contract),
             "--format","json","--require","exact-total","--callee-summary",path(&build.receipt),"--proof-dir",path(&rejected_proof)]].concat(), 2)?;
         let verdict: Value = serde_json::from_str(&report)?;
@@ -120,26 +120,15 @@ fn refuse_unmatched_contract(build: &Build, caller_spec: &Path, contract: &Path,
         assert!(!manifest.exists(), "an incomplete run cannot leave a valid proof manifest");
         fs::write(build.dir.join(format!("{name}-refusal.json")), report)?;
     }
-    // `check` has no verify-domain JSON; its readonly contract is the
-    // matched cartridge narrowed by the receipt project's memory ranges.
+    // The untrusted package may not redefine the guest mapping.
     let manifest = build.receipt.join("manifest.json");
     let good = fs::read(&manifest)?;
-    let mut clipped: Value = serde_json::from_slice(&good)?;
+    let mut clipped:Value = serde_json::from_slice(&good)?;
     clipped["memory"] = json!([{"start":at,"end":at+count as u64,"kind":"mutable"}]);
-    fs::write(&manifest, serde_json::to_vec(&clipped)?)?;
-    let check = cli(&[&build.check("caller")[..], &["--callee-summary",path(&build.receipt),"--emit-ir"]].concat(), 0)?;
-    // The helper itself has no calls. Excluding its table must also prevent
-    // the *caller preparation* pass from folding the direct ROM load.
-    let helper = build.dir.join("helper-contract.json");
-    let mut symbolic: Value = serde_json::from_slice(&fs::read(&helper)?)?;
-    symbolic["regions"][1] = json!({"base":at,"kind":"read_only","bytes":[{"fill":{"count":count,"value":0,"free":255}}]});
-    fs::write(&negative_contract, serde_json::to_vec(&symbolic)?)?;
-    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build/helper.ir");
-    let direct = cli(&[&build.verify("helper")[..], &["--spec",path(&spec),"--contract",path(&negative_contract),
-        "--format","json","--callee-summary",path(&build.receipt)]].concat(), 1)?;
-    assert_eq!(serde_json::from_str::<Value>(&direct)?["verdict"], "counterexample", "{direct}");
-    fs::write(&manifest, good)?;
-    assert!(check.contains("0 applied, 1 calls kept") && check.contains("lack exact immutable image coverage"), "{check}");
+    fs::write(&manifest,serde_json::to_vec(&clipped)?)?;
+    let report = cli(&[&build.verify("caller")[..], &["--spec",path(caller_spec),"--contract",path(contract),"--format","json","--callee-summary",path(&build.receipt)]].concat(),2)?;
+    assert_eq!(serde_json::from_str::<Value>(&report)?["verdict"],"inconclusive");
+    fs::write(&manifest,good)?;
     Ok(())
 }
 
@@ -216,14 +205,8 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
         let contract = build.contract("helper", json!(regions))?;
         let report = cli(&[&build.verify("helper")[..], &["--spec",path(&helper_spec),"--contract",path(&contract),
             "--require","exact-total","--export-summary",path(&build.receipt)]].concat(), 0)?;
-        assert!(report.contains("Substitution: check/verify --callee-summary substitute")
-            && report.contains("same sealed immutable bytes"), "{name}: {report}");
-        assert_eq!(fs::read(build.receipt.join("facts/specs/helper.ir"))?, fs::read(&helper_spec)?);
-        fs::write(build.dir.join("helper-verdict.txt"), report)?;
-
-        let positive = cli(&[&build.check("caller")[..], &["--callee-summary",path(&build.receipt),"--private-stack","--emit-ir"]].concat(), 0)?;
-        assert!(positive.contains("callee summaries: 1 applied, 0 calls kept"), "{name}: {positive}");
-        fs::write(build.dir.join("check-summary.txt"), positive)?;
+        assert!(report.contains("Checked Executable") && report.contains("custom-ir-receipts-v3"),"{name}: {report}");
+        fs::write(build.dir.join("helper-verdict.txt"),report)?;
         let proof = build.dir.join("proof");
         let contract = build.contract("caller", json!([literal,table,stack(64)]))?;
         let report = cli(&[&build.verify("caller")[..], &["--spec",path(&caller_spec),"--contract",path(&contract),
@@ -232,23 +215,16 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
         fs::write(build.dir.join("caller-verdict.json"), report)?;
         if name == "B" {
             refuse_unmatched_contract(build, &caller_spec, &contract, &rom, &table)?;
-            let report = cli(&["inspect","--real","--checkout",path(&build.dir),"--symbol","caller",
-                "--project",path(&build.receipt),"--use-summaries","--format","brief"], 0)?;
-            assert!(report.contains("1 scalar inlines; 0 stateful interfaces; 0 retained call sites"), "{report}");
         }
     }
     for (name, build) in BUILDS.into_iter().zip(&builds) {
         let contract = build.dir.join("caller-contract.json");
         for (other, foreign) in BUILDS.into_iter().zip(&builds).filter(|(other, _)| *other != name) {
-            let check = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-                .args([&build.check("caller")[..], &["--callee-summary",path(&foreign.receipt),"--emit-ir"]].concat()).output()?;
-            assert_eq!(check.status.code(), Some(2), "{name} accepted {other}");
-            assert!(String::from_utf8_lossy(&check.stderr).contains("SHA-1 mismatch"));
             let refusal = cli(&[&build.verify("caller")[..], &["--spec",path(&caller_spec),"--contract",path(&contract),
                 "--format","json","--require","exact-total","--callee-summary",path(&foreign.receipt)]].concat(), 2)?;
             let negative: Value = serde_json::from_str(&refusal)?;
             assert_eq!(negative["verdict"], "inconclusive");
-            assert!(negative["error"].as_str().is_some_and(|s| s.contains("SHA-1 mismatch")), "{negative}");
+            assert_eq!(negative["refusal"]["kind"],"ImageMismatch","{negative}");
             fs::write(build.dir.join(format!("foreign-{other}-receipt.json")), refusal)?;
         }
     }

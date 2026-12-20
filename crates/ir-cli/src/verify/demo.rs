@@ -2,10 +2,6 @@ use std::{borrow::Cow, path::Path};
 
 use arch_gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
 use gba_image::{Elf, ExecutableRom, FOLDABLE_START, ROM, entry_address, parse_elf, read_images};
-use ir_analysis::project::{
-    ByteRange, RegisterBinding, RelativeRange, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack,
-    ValueConstraint, ValuePrecondition,
-};
 use ir_core::{
     ast::{Bits, Endian, Function, RegId, Width},
     provenance::Address,
@@ -20,7 +16,7 @@ use super::export;
 mod helpers;
 mod loops;
 pub(super) use loops::Style;
-use helpers::{ExtraResult, ItemTable, Kind, R0, R1};
+use helpers::{ ItemTable, Kind, R0, R1};
 pub(super) use helpers::SamplePlan;
 
 pub(super) const FIXTURE_ELF: &[u8] = include_bytes!("data/thumb.elf");
@@ -76,13 +72,6 @@ impl Demo {
     }
 }
 
-pub(super) fn check_export(name: &str) -> Result<(), String> {
-    match Demo::named(name)? {
-        Demo::Checksum | Demo::Helper(_) => Ok(()),
-        Demo::GetCamera | Demo::SetCamera | Demo::Search => Err(format!("{name} has no summary export projection")),
-    }
-}
-
 pub(super) fn domain(name: &str, assume_aligned_loads: bool) -> Result<(&'static str, &'static str), String> {
     let demo = Demo::named(name)?;
     let layer = if matches!(demo, Demo::Checksum) { "canonical L1" } else { "L0" };
@@ -102,7 +91,7 @@ pub(super) struct Loaded<B = Function> {
     pub spec: Function,
     pub contract: Contract,
     pub samples: SamplePlan,
-    pub export: Option<(export::Source, Vec<u8>)>,
+    pub export: Option<export::Prepared>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,36 +110,14 @@ impl ExtraResults {
     }
 }
 
-/// [`load_lifting`] with the demo's L0 lifted.
 #[cfg(test)]
-pub(super) fn load(
-    name: &str,
-    real: Option<&Path>,
-    mutant: bool,
-    assume_aligned_loads: bool,
-    lift_budget: usize,
-    export_summary: bool,
-    extra_results: bool,
-) -> Result<Loaded, String> {
-    let Loaded { binary, spec, contract, samples, export } =
-        load_lifting(name, real, mutant, assume_aligned_loads, Some(lift_budget), export_summary, ExtraResults::new(extra_results, None))?;
-    let binary = binary.ok_or("the demo's L0 was not lifted")?;
-    Ok(Loaded { binary, spec, contract, samples, export })
+fn load(name:&str,real:Option<&Path>,mutant:bool,aligned:bool,budget:usize,extra:bool)->Result<Loaded,String> {
+    load_lifting(name,real,mutant,aligned,budget,None,ExtraResults::new(extra,None)).map_err(|e|e.to_string())
 }
 
-/// [`load`], lifting the demo's L0 only with a `lift_budget` (`None`: composition
-/// supplies the binary, so only the spec and contract are built).
-pub(super) fn load_lifting(
-    name: &str,
-    real: Option<&Path>,
-    mutant: bool,
-    assume_aligned_loads: bool,
-    lift_budget: Option<usize>,
-    export_summary: bool,
-    extra_results: Option<ExtraResults>,
-) -> Result<Loaded<Option<Function>>, String> {
+pub(super) fn load_lifting(name:&str,real:Option<&Path>,mutant:bool,assume_aligned_loads:bool,lift_budget:usize,
+    package:Option<Option<&Path>>,extra_results:Option<ExtraResults>)->super::Result<Loaded> {
     let demo = Demo::named(name)?;
-    if export_summary { check_export(name)?; }
     let images = real.map(|dir| {
         read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))
     }).transpose()?;
@@ -171,13 +138,11 @@ pub(super) fn load_lifting(
         kind.extra_result(libgcc, scope).ok_or_else(|| format!("{name} in this image leaves no further result register exactly defined"))
     }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
-    let (entry, binary, code) = if let Some(budget) = lift_budget {
-        let entry = elf_entry(&cart, ElfEntry::Symbol(name), Some(THUMB))?;
-        let code = executable_map(&cart)?;
-        let binary = elf_guest(&code, entry, assume_aligned_loads, budget)?;
-        (entry, Some(binary), Some(code))
-    } else {
-        (entry_address(symbol.address(), THUMB)?, None, None)
+    let entry = elf_entry(&cart,ElfEntry::Symbol(name),Some(THUMB))?;
+    let export = package.map(|dir| export::prepare(&cart,entry,dir,lift_budget)).transpose()?;
+    let binary = match &export {
+        Some(p) => p.program.original().function().clone(),
+        None => elf_guest(&executable_map(&cart)?,entry,assume_aligned_loads,lift_budget)?,
     };
     let table = if matches!(demo, Demo::Helper(Kind::Item)) {
         Some(ItemTable::read(&elf, &cart, entry, body_len)?)
@@ -203,7 +168,7 @@ pub(super) fn load_lifting(
             checksum(&mut contract, entry.pc);
             samples = SamplePlan::Checksum;
             // Promote the ordinary-RAM guest to L1 without folding any image data.
-            binary.as_ref().map(ir_passes::canonicalize).transpose()?
+            if export.is_none() { ir_passes::canonicalize(&binary)? } else { binary }
         }
         Demo::Search => {
             search(&mut contract, assume_aligned_loads);
@@ -224,17 +189,6 @@ pub(super) fn load_lifting(
             samples = kind.plan();
             binary
         }
-    };
-    let export = if export_summary {
-        let executable_map = code.as_ref().ok_or("summary export requires the original ELF lift")?.fingerprint();
-        let (projection, footprint) = summary_contract(demo, table.as_ref(), &contract, samples, assume_aligned_loads, extra)?;
-        let catalog = cart.function_catalog();
-        let readonly = cart.readonly().iter().map(|&(base, bytes)| (base, bytes.len())).collect();
-        let rom = images.ok_or("summary export requires real paired ELF/ROM")?.rom;
-        Some((export::Source { name: name.to_owned(), entry, body_len, executable_map, catalog, readonly,
-            spec_text: spec_text.into_owned(), projection, footprint }, rom))
-    } else {
-        None
     };
     Ok(Loaded { binary, spec, contract, samples, export })
 }
@@ -289,69 +243,6 @@ fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[R
     contract.registers.insert(T, WordInit::Fixed(Bits::from_u64(Width::B1, 1)));
     contract.preserved.extend((1..=12).map(RegId).chain([LR, T]).filter(|r| !clobbers.contains(r)));
     contract.regions.push(Region { base: STACK_TOP - stack as u64, bytes: vec![Byte::ANY; stack], kind: RegionKind::Ram });
-}
-
-fn summary_contract(
-    demo: Demo, table: Option<&ItemTable<'_>>, contract: &Contract, plan: SamplePlan, aligned: bool, extra: Option<ExtraResult>,
-) -> Result<(SummaryContract, SummaryFootprint), String> {
-    let (mut params, clobbers, stack, meaning, preconditions, memory_reads, relative_reads) = match demo {
-        Demo::Helper(kind) => {
-            let params: &[RegId] = if matches!(plan, SamplePlan::Division) { &[R0, R1] } else { &[R0] };
-            let memory: Vec<ByteRange> = table.map_or_else(Vec::new, ItemTable::read_envelopes);
-            // The receipt's private window is the proof's stack region below entry SP.
-            let stack = contract.regions.iter().find(|r| r.base + r.bytes.len() as u64 == STACK_TOP).map_or(0, |r| r.bytes.len());
-            (params.to_vec(), kind.clobbers(), stack, kind.domain(), Vec::new(), memory, Vec::new())
-        }
-        Demo::Checksum => (
-            vec![R0, R1], CHECKSUM_CLOBBERS, 8,
-            "r0 is the fixed word-aligned readable EWRAM buffer at 0x02000000, r1 is byte length 0..4096 inclusive; read floor(length/4) little-endian words, ignore trailing bytes, observe r0, callee-saved registers, Thumb state and normal exit",
-            vec![bounded(R0, BUFFER, BUFFER), bounded(R1, 0, MAX_LENGTH as u64)], Vec::new(),
-            vec![RelativeRange { register: R0.0, start: 0, end: MAX_LENGTH as i64 }],
-        ),
-        Demo::GetCamera | Demo::SetCamera | Demo::Search => return Err("no summary projection for this demo".into()),
-    };
-    let layer = if matches!(demo, Demo::Checksum) {
-        "canonical L1 (no image data folded)"
-    } else {
-        "linked L0 (machine transfers guarded by context and PC)"
-    };
-    let table = table.map_or_else(String::new, ItemTable::test_layout);
-    let data = match plan {
-        SamplePlan::Checksum => "; r0 fixed to 0x02000000, r1 in 0..=4096, 4096 arbitrary read-only buffer bytes at 0x02000000",
-        SamplePlan::Item => "; r0 arbitrary bv32, r1 arbitrary incoming bv32 but not a spec parameter",
-        SamplePlan::Division => "; r0 and r1 arbitrary bv32",
-        SamplePlan::Default => unreachable!("only helper sample plans are exported"),
-    };
-    let test_domain = format!(
-        "{layer}, {} GBA lift; PC fixed to selected entry, Thumb fixed, LR={:#010x}, SP={STACK_TOP:#010x}; arbitrary incoming r2-r12 and NZCV; {stack} arbitrary private writable stack bytes{data}{table}; {}",
-        if aligned { "assume-aligned" } else { "lossless" }, RETURN.pc | 1, plan.schedule(),
-    );
-    let domain = format!(
-        "{meaning}{}; normal GBA ordinary-memory bus; the {stack} bytes directly below entry SP are aligned, writable, disjoint, ABI-private and unobserved (including transient spills); no MMIO, traps or async observers; remaining caller-saved state is not an output",
-        extra.map_or_else(String::new, |extra| format!("; {}", extra.meaning)),
-    );
-    let mut results = vec![R0];
-    if let Some(extra) = extra {
-        results.push(extra.register);
-        if extra.entry_input {
-            params.push(extra.register);
-        }
-    }
-    let binding = |&r: &RegId| RegisterBinding { register: r.0, width: 32 };
-    let register_writes = std::iter::once(R0.0).chain(clobbers.iter().map(|r| r.0)).collect();
-    Ok((SummaryContract {
-        domain, test_domain, parameters: params.iter().map(binding).collect(), results: results.iter().map(binding).collect(),
-        preserved: contract.preserved.iter().map(|r| r.0).collect(),
-        clobbers: clobbers.iter().filter(|r| !results.contains(r)).map(|r| r.0).collect(),
-        preconditions, stack: SummaryStack::AbiPrivate { below_sp: stack as u64 }, bus: SummaryBus::Gba,
-    }, SummaryFootprint {
-        register_reads: params.iter().map(|r| r.0).collect(), register_writes, memory_reads, relative_reads,
-        ..SummaryFootprint::default()
-    }))
-}
-
-fn bounded(reg: RegId, min: u64, max: u64) -> ValuePrecondition {
-    ValuePrecondition { register: reg.0, width: 32, constraint: ValueConstraint::UnsignedRange { min, max } }
 }
 
 pub(super) fn fixture_rom(elf: &Elf<'_>) -> Result<Vec<u8>, String> {

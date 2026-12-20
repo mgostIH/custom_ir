@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 
-use ir_analysis::project::ByteRange;
 
 use super::*;
 
@@ -92,31 +91,24 @@ impl Kind {
         Some(match (self, real, scope) {
             (Self::UnsignedDiv, true, NonzeroDivisor) => ExtraResult {
                 register: RegId(2), entry_input: false, spec: include_str!("../data/udivsi3_r2_nonzero.ir"),
-                meaning: "r2 returns the unsigned quotient",
             },
             (Self::SignedDiv, true, NonzeroDivisor) => ExtraResult {
                 register: RegId(2), entry_input: false, spec: include_str!("../data/divsi3_r2_nonzero.ir"),
-                meaning: "r2 returns the quotient's magnitude |r0| / |r1| (unsigned)",
             },
             (Self::UnsignedDiv, true, Full) => ExtraResult {
                 register: RegId(2), entry_input: true, spec: include_str!("../data/udivsi3_r2.ir"),
-                meaning: "r2 returns the unsigned quotient, and keeps its entry value for a zero divisor",
             },
             (Self::SignedDiv, true, Full) => ExtraResult {
                 register: RegId(2), entry_input: true, spec: include_str!("../data/divsi3_r2.ir"),
-                meaning: "r2 returns the quotient's magnitude |r0| / |r1| (unsigned), and keeps its entry value for a zero divisor",
             },
             (Self::UnsignedDiv, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_udivsi3_r1.ir"),
-                meaning: "r1 returns the unsigned remainder, and 0 for a zero divisor",
             },
             (Self::SignedDiv, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_divsi3_r1.ir"),
-                meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
             },
             (Self::SignedRem, false, _) => ExtraResult {
                 register: R1, entry_input: false, spec: include_str!("../data/fixture_modsi3_r1.ir"),
-                meaning: "r1 returns the remainder's magnitude |r0| % |r1| (unsigned), and 0 for a zero divisor",
             },
             (Self::SignedRem, true, _) | (Self::Sanitize | Self::Item, _, _) => return None,
         })
@@ -131,7 +123,6 @@ pub(super) struct ExtraResult {
     pub register: RegId,
     pub entry_input: bool,
     pub spec: &'static str,
-    pub meaning: &'static str,
 }
 
 pub(super) struct ItemTable<'a> {
@@ -172,21 +163,10 @@ impl<'a> ItemTable<'a> {
         }
     }
 
-    pub(super) fn read_envelopes(&self) -> Vec<ByteRange> {
-        self.regions().into_iter()
-            .map(|(start, bytes)| ByteRange { start, end: start + bytes.len() as u64 })
-            .collect()
-    }
-
     fn regions(&self) -> [(u64, &[u8]); 2] {
         [(self.literal, self.literal_bytes), (self.base + HOLD_EFFECT, self.table_bytes)]
     }
 
-    pub(super) fn test_layout(&self) -> String {
-        let [(literal, word), (start, bytes)] = self.regions();
-        format!("; fixed matched ROM literal [{literal:#010x},{:#010x}) and gItems hold-effect envelope [{start:#010x},{:#010x})",
-            literal + word.len() as u64, start + bytes.len() as u64)
-    }
 }
 
 // The generic edge scheduler visits equal-index edge values in each register.
@@ -214,7 +194,7 @@ impl SamplePlan {
         }.into_iter().flatten()
     }
 
-    pub(super) fn schedule(self) -> String {
+    pub(in crate::verify) fn schedule(self) -> String {
         let prefix = match self {
             Self::Division => format!("first {} r0/r1 cases are row-major Cartesian product of {DIV_EDGES:x?} (hex); ", DIV_EDGES.len().pow(2)),
             Self::Item => format!("initial r0 overrides are 0..={ITEM_LIMIT}, then {ITEM_EDGES:x?} (hex); "),

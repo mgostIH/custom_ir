@@ -135,19 +135,29 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     fs::copy(input.join("B.elf"), &elf_path).expect("paired ELF");
     fs::copy(input.join("B.gba"), &rom_path).expect("paired ROM");
     let elf = fs::read(&elf_path).expect("ELF bytes");
-    let elf = object::File::parse(elf.as_slice()).expect("ELF header");
-    let readonly = |name| {
-        let symbol = elf.symbol_by_name(name).expect("fixture symbol");
-        json!({"kind":"read_only", "base":symbol.address() & !1, "from_rom":symbol.size()})
-    };
-    let verify = ["verify", "--elf", path(&elf_path), "--rom", path(&rom_path), "--symbol", "helper"];
-    let mut contract: Value = serde_json::from_slice(&cli(&[verify.as_slice(), &["--scaffold-contract"]].concat())).expect("contract");
-    contract["regions"] = json!([readonly("helper"), readonly("key")]);
-    let contract_path = scratch.0.join("contract.json");
-    fs::write(&contract_path, contract.to_string()).expect("contract file");
+    let elf = gba_image::parse_elf(&elf).expect("ELF header");
+    // TODO(r50-p5/p8): migrate/remove once why/inspect cut over to v3
+    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
     let project = scratch.0.join("project");
-    cli(&[verify.as_slice(), &["--spec", path(&input.join("helper.ir")), "--contract", path(&contract_path),
-        "--require", "exact-total", "--export-summary", path(&project)]].concat());
+    let rom = fs::read(&rom_path).expect("ROM");
+    let cart = gba_image::ExecutableRom::new(&elf,&rom).expect("cartridge");
+    let fingerprint = ir_analysis::view::ExecutableMap::new(cart.image_bytes(),cart.code_windows()).expect("mapping").fingerprint();
+    let helper = elf.symbol_by_name("helper").expect("helper symbol");
+    let start = (helper.address() & !1) - 0x0800_0000;
+    let code = &rom[start as usize..(start+helper.size()) as usize];
+    let spec = fs::read_to_string(input.join("helper.ir")).expect("spec");
+    let abi = &arch_gba::AAPCS;
+    let lane=RegisterBinding { register:0, width:32 };
+    let legacy = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0,helper.address() & !1),&rom,code,"specs/helper.ir".into(),&spec,
+        SummaryContract { domain:"scalar ABI".into(), test_domain:"fixture".into(), parameters:vec![lane], results:vec![lane],
+            preserved:abi.callee_saved.iter().map(|r|r.0).collect(),clobbers:vec![1,2,3,16,17,18,19],preconditions:vec![],
+            stack:SummaryStack::None,bus:SummaryBus::Gba }, Verification::ExactSmtUnsat,
+        SummaryFootprint { register_reads:vec![0],register_writes:vec![0,1,2,3,16,17,18,19], ..Default::default() },abi)
+        .expect("fixture").with_executable_map(fingerprint).expect("map");
+    fs::create_dir_all(project.join("facts/specs")).expect("project");
+    fs::write(project.join("manifest.json"),json!({"version":1,"sha1":legacy.image_sha1,"isa":"gba","abi":"aapcs"}).to_string()).expect("manifest");
+    fs::write(project.join("facts/specs/helper.ir"),spec).expect("write spec");
+    fs::write(project.join("facts/summaries.jsonl"),serde_json::to_string(&legacy).expect("encode")).expect("write fixture");
 
     let args = ["--real", "--checkout", path(&scratch.0), "--symbol", "caller", "--project", path(&project)];
     let live = cli(&[&["inspect"][..], args.as_slice(), &["--use-summaries", "--format", "dossier"]].concat());

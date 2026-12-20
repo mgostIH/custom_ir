@@ -18,14 +18,18 @@ use self::{
     host::{Backing, Host, raw_word},
 };
 use super::{
-    BinaryExit, Bus, Case, Contract, Counterexample, CutState, DifferentialOptions, Observations, Output,
-    RegionKind, Source, Verdict, WordInit,
+    BinaryExit, Bus, Case, Contract, Counterexample, CutState, DifferentialOptions, Observations, Output, RegionKind,
+    Source, Verdict, WordInit,
 };
 
 /// Where one concrete step of the binary (see [`step`]) ended.
 pub(super) enum StepEnd {
     /// It entered cut block `block` with these parameter values, registers and memory.
-    Cut { block: usize, params: Vec<Bits>, state: Case },
+    Cut {
+        block: usize,
+        params: Vec<Bits>,
+        state: Case,
+    },
     /// It completed with these observations.
     Exit(Observations),
     /// It took the edge `from -> to`, which closes a cycle avoiding every cut point.
@@ -57,7 +61,9 @@ pub(super) fn step(
         .chain(live_ins)
         .filter_map(|id| values.remove(&id).map(|bits| (id, bits)))
         .collect();
-    let prepared = executable.prepare_resume(block_id, &bindings).map_err(|error| error.to_string())?;
+    let prepared = executable
+        .prepare_resume(block_id, &bindings)
+        .map_err(|error| error.to_string())?;
     let mut machine = Executable::resume_prepared(prepared);
     let mut memory = Backing::all(c);
     Backing::reset_all(&mut memory, state);
@@ -84,7 +90,14 @@ pub(super) fn step(
                             break 'blocks;
                         }
                         if cuts.get(to) == Some(&true) {
-                            end = Some(Err(StepEnd::Cut { block: to, params: Vec::new(), state: Case { registers: BTreeMap::new(), memory: Vec::new() } }));
+                            end = Some(Err(StepEnd::Cut {
+                                block: to,
+                                params: Vec::new(),
+                                state: Case {
+                                    registers: BTreeMap::new(),
+                                    memory: Vec::new(),
+                                },
+                            }));
                             break 'blocks;
                         }
                     }
@@ -95,15 +108,25 @@ pub(super) fn step(
     }
     match end.ok_or(OUT_OF_FUEL)? {
         Err(StepEnd::Cut { block: cut, .. }) => {
-            let params = binary.blocks[cut].params.iter()
+            let params = binary.blocks[cut]
+                .params
+                .iter()
                 .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
                 .collect::<Result<_, _>>()?;
             let memory = memory.iter().map(Backing::bytes).collect();
-            Ok(StepEnd::Cut { block: cut, params, state: Case { registers, memory } })
+            Ok(StepEnd::Cut {
+                block: cut,
+                params,
+                state: Case { registers, memory },
+            })
         }
         Err(other) => Ok(other),
         Ok(exit) => {
-            let mut observations = Observations { outputs: Vec::new(), preserved: Vec::new(), stores };
+            let mut observations = Observations {
+                outputs: Vec::new(),
+                preserved: Vec::new(),
+                stores,
+            };
             observe(c, Side::Binary, exit, &registers, &memory, entry, &mut observations)?;
             Ok(StepEnd::Exit(observations))
         }
@@ -114,10 +137,12 @@ pub(super) fn step(
 /// first, then seeded random values.
 pub(super) fn sample_cases(c: &Contract, seed: u64, count: usize) -> Vec<Case> {
     let mut cases = Cases::new(c, seed);
-    (0..count).map(|i| {
-        cases.fill(i);
-        cases.input.clone()
-    }).collect()
+    (0..count)
+        .map(|i| {
+            cases.fill(i);
+            cases.input.clone()
+        })
+        .collect()
 }
 
 pub(super) struct CutTrace {
@@ -148,11 +173,15 @@ pub(super) fn cut_trace(
     let executable = Executable::new(binary)?;
     let mut memory = Backing::all(c);
     Backing::reset_all(&mut memory, case);
-    let args = Side::Binary.arguments(c).iter().map(|source| match source {
-        Source::Constant(value) => Ok(value.clone()),
-        Source::Register(reg) => register(&case.registers, *reg),
-        Source::Memory(word) => raw_word(c, &memory, *word),
-    }).collect::<Result<Vec<_>, String>>()?;
+    let args = Side::Binary
+        .arguments(c)
+        .iter()
+        .map(|source| match source {
+            Source::Constant(value) => Ok(value.clone()),
+            Source::Register(reg) => register(&case.registers, *reg),
+            Source::Memory(word) => raw_word(c, &memory, *word),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut machine = executable.start(&args)?;
     let mut registers = case.registers.clone();
     let mut stores = Vec::new();
@@ -160,10 +189,21 @@ pub(super) fn cut_trace(
     let mut visits = Vec::new();
     if cuts.first() == Some(&true) {
         if max_visits == 0 {
-            return Ok(CutTrace { visits, end: CutTraceEnd::VisitLimit });
+            return Ok(CutTrace {
+                visits,
+                end: CutTraceEnd::VisitLimit,
+            });
         }
-        let params = binary.blocks[0].params.iter().map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter")).collect::<Result<_, _>>()?;
-        visits.push(CutState { header: 0, state: case.clone(), params });
+        let params = binary.blocks[0]
+            .params
+            .iter()
+            .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
+            .collect::<Result<_, _>>()?;
+        visits.push(CutState {
+            header: 0,
+            state: case.clone(),
+            params,
+        });
     }
     let end = 'trace: {
         for _ in 0..block_budget {
@@ -183,10 +223,15 @@ pub(super) fn cut_trace(
                         break 'trace CutTraceEnd::VisitLimit;
                     }
                     let header = next.0 as usize;
-                    let params = binary.blocks[header].params.iter()
+                    let params = binary.blocks[header]
+                        .params
+                        .iter()
                         .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
                         .collect::<Result<_, _>>()?;
-                    let state = Case { registers: host.registers().clone(), memory: memory.iter().map(Backing::bytes).collect() };
+                    let state = Case {
+                        registers: host.registers().clone(),
+                        memory: memory.iter().map(Backing::bytes).collect(),
+                    };
                     visits.push(CutState { header, state, params });
                 }
                 break;
@@ -200,7 +245,12 @@ pub(super) fn cut_trace(
 /// The spec's observations on the entry `case`, in the IR interpreter.
 /// The spec's observations on `case`; `None` when it runs out of `block_budget` (not a
 /// failure of the spec), an error when its run fails.
-pub(super) fn spec_observations(spec: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Option<Observations>, String> {
+pub(super) fn spec_observations(
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+) -> Result<Option<Observations>, String> {
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
     let mut state = State::new(c);
     let mut expected = empty_observations(c);
@@ -241,12 +291,41 @@ fn observe(
             Side::Spec => right,
         };
         out.outputs.push(match location {
-            Output::Return(index) => {
-                returns.get(index).cloned().ok_or_else(|| format!("missing return value {index}"))?
-            }
+            Output::Return(index) => returns
+                .get(index)
+                .cloned()
+                .ok_or_else(|| format!("missing return value {index}"))?,
             Output::Register(reg) => register(registers, reg)?,
             Output::Memory(word) => raw_word(c, memory, word)?,
         });
+    }
+    if let Some(predicate) = &c.postcondition {
+        use crate::receipt::{Moment, ValueSource};
+        let bit = match side {
+            Side::Spec => Bits::from_u64(ir_core::ast::Width::B1, 1),
+            Side::Binary => {
+                let args = predicate
+                    .arguments()
+                    .iter()
+                    .map(|arg| match arg {
+                        ValueSource::Register {
+                            when: Moment::Entry,
+                            reg,
+                        } => register(entry, *reg),
+                        ValueSource::Register {
+                            when: Moment::Exit,
+                            reg,
+                        } => register(registers, *reg),
+                        ValueSource::Constant(bits) => Ok(bits.clone()),
+                        ValueSource::Parameter(_) | ValueSource::Bytes { .. } => {
+                            Err("unsupported snapshot argument".into())
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                super::exact::inductive::evaluate(predicate.body().function(), &args)?.remove(0)
+            }
+        };
+        out.outputs.push(bit);
     }
     let preserved = match side {
         Side::Binary => registers,
@@ -286,13 +365,28 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
     let start = Instant::now();
     let binary_windows = window_count(binary, Side::Binary.bus(c), c);
     let spec_windows = window_count(spec, Side::Spec.bus(c), c);
-    let binary = Native::compile_with(
-        binary,
-        CompileOptions { fast_regions: binary_windows },
-    )
-    .map_err(|error| format!("compiling binary: {error}"))?;
-    let spec = Native::compile_with(spec, CompileOptions { fast_regions: spec_windows })
+    let originals = (binary, spec);
+    // Native lowering has no nested activation host. In that case run the
+    // original bodies directly. No sampled candidate can authorize a claim.
+    let native = if c.calls.is_none() {
+        let binary = Native::compile_with(
+            binary,
+            CompileOptions {
+                fast_regions: binary_windows,
+            },
+        )
+        .map_err(|error| format!("compiling binary: {error}"))?;
+        let spec = Native::compile_with(
+            spec,
+            CompileOptions {
+                fast_regions: spec_windows,
+            },
+        )
         .map_err(|error| format!("compiling spec: {error}"))?;
+        Some((binary, spec))
+    } else {
+        None
+    };
     let mut cases = Cases::new(c, options.seed);
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
@@ -304,19 +398,35 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
                 Some(WordInit::Range { width, lo, hi }) if (*lo..=*hi).contains(&value) => {
                     cases.input.registers.insert(reg, Bits::from_u64(*width, value));
                 }
-                _ => return Err(format!("case {i}: differential override for register {} is outside its declared range", reg.0)),
+                _ => {
+                    return Err(format!(
+                        "case {i}: differential override for register {} is outside its declared range",
+                        reg.0
+                    ));
+                }
             }
         }
-        state
-            .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
-                run_native(&binary, args, host, binary_windows, options.block_budget)
-            })
-            .map_err(|error| format!("binary case {i}: {error}"))?;
-        state
-            .run(&cases.input, Side::Spec, spec_windows, &mut expected, |args, host| {
-                run_native(&spec, args, host, spec_windows, options.block_budget)
-            })
-            .map_err(|error| format!("spec case {i}: {error}"))?;
+        if let Some((binary, spec)) = &native {
+            state
+                .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
+                    run_native(binary, args, host, binary_windows, options.block_budget)
+                })
+                .map_err(|error| format!("binary case {i}: {error}"))?;
+            state
+                .run(&cases.input, Side::Spec, spec_windows, &mut expected, |args, host| {
+                    run_native(spec, args, host, spec_windows, options.block_budget)
+                })
+                .map_err(|error| format!("spec case {i}: {error}"))?;
+            if actual == expected {
+                continue;
+            }
+            let (left, right) = replay(originals.0, originals.1, c, &cases.input, options.block_budget)?;
+            if left != actual || right != expected {
+                return Err("native candidate did not reproduce on the original bodies".into());
+            }
+        } else {
+            (actual, expected) = replay(binary, spec, c, &cases.input, options.block_budget)?;
+        }
         if actual != expected {
             return Ok(Verdict::Counterexample(Box::new(Counterexample {
                 inputs: cases.input,
@@ -343,16 +453,87 @@ pub fn replay(
 ) -> Result<(Observations, Observations), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
-    let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
-    state
-        .run(case, Side::Binary, 0, &mut actual, |args, host| {
-            interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
-        })
-        .map_err(|error| format!("binary replay: {error}"))?;
+    if let Some(plan) = &c.calls {
+        use crate::receipt::{InitialState, ReplayLimits, Witness};
+        let mut memory = Backing::all(c);
+        Backing::reset_all(&mut memory, case);
+        let params = c
+            .binary_args
+            .iter()
+            .map(|arg| match arg {
+                Source::Constant(v) => Ok(v.clone()),
+                Source::Register(r) => register(&case.registers, *r),
+                Source::Memory(w) => raw_word(c, &memory, *w),
+            })
+            .collect::<Result<_, String>>()?;
+        let initial = InitialState {
+            params,
+            registers: case.registers.clone(),
+            default_byte: None,
+            memory: c
+                .regions
+                .iter()
+                .zip(&case.memory)
+                .filter(|(r, _)| r.kind != RegionKind::MmioWrite)
+                .flat_map(|(r, bytes)| bytes.iter().enumerate().map(move |(i, &b)| (r.base + i as u64, b)))
+                .collect(),
+        };
+        let run = plan
+            .bodies
+            .replay(
+                Witness {
+                    subject: plan.bodies.subject(),
+                    initial,
+                    replies: Box::new([]),
+                },
+                None,
+                ReplayLimits {
+                    steps: block_budget.saturating_mul(1024),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("original-body replay: {e}"))?;
+        let observed = run.observation();
+        for (r, backing) in c.regions.iter().zip(&mut memory) {
+            if let Backing::Ram(bytes) = backing {
+                for (&a, &b) in observed
+                    .memory
+                    .range(r.base..)
+                    .take_while(|(a, _)| **a - r.base < r.bytes.len() as u64)
+                {
+                    bytes[(a - r.base) as usize].set(b);
+                }
+            }
+        }
+        actual.stores = observed.stores.to_vec();
+        let exit = match &observed.exit {
+            Some(crate::receipt::Exit::Returned) => observed
+                .target
+                .map_or_else(|| Exit::Return(observed.returned.to_vec()), Exit::IndirectJump),
+            Some(crate::receipt::Exit::Indirect(a)) => Exit::IndirectJump(*a),
+            _ => return Err("original invocation did not complete".into()),
+        };
+        observe(
+            c,
+            Side::Binary,
+            exit,
+            &observed.registers,
+            &memory,
+            &case.registers,
+            &mut actual,
+        )?;
+    } else {
+        let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
+        state
+            .run(case, Side::Binary, 0, &mut actual, |args, host| {
+                interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
+            })
+            .map_err(|error| format!("binary replay: {error}"))?;
+    }
     state
         .run(case, Side::Spec, 0, &mut expected, |args, host| {
             interpret(&spec, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
@@ -361,19 +542,45 @@ pub fn replay(
     Ok((actual, expected))
 }
 
-/// Replays only the binary side of a concrete case: `Err` says how the run left the
-/// contract (for example `got Call(..)` at a call the contract does not model).
-pub(super) fn replay_binary(binary: &Function, c: &Contract, case: &Case, block_budget: u64) -> Result<Observations, String> {
+/// A reachability witness must suspend at this exact original terminator.
+pub(super) fn replay_binary(
+    binary: &Function,
+    c: &Contract,
+    case: &Case,
+    mut budget: u64,
+    block: BlockId,
+) -> Result<(), String> {
     c.validate_case(case)?;
-    let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
-    let mut state = State::new(c);
-    let mut actual = empty_observations(c);
-    state
-        .run(case, Side::Binary, 0, &mut actual, |args, host| {
-            interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
+    let binary = Executable::new(binary)?;
+    let mut memory = Backing::all(c);
+    Backing::reset_all(&mut memory, case);
+    let mut regs = case.registers.clone();
+    let mut stores = Vec::new();
+    let args = c
+        .binary_args
+        .iter()
+        .map(|v| match v {
+            Source::Constant(v) => Ok(v.clone()),
+            Source::Register(r) => register(&regs, *r),
+            Source::Memory(w) => raw_word(c, &memory, *w),
         })
-        .map_err(|error| format!("binary replay: {error}"))?;
-    Ok(actual)
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut host = Host::new(c, c.binary_bus, &memory, &mut regs, &mut stores, 0);
+    let mut machine = binary.start(&args)?;
+    while budget > 0 {
+        let site = machine.site();
+        if matches!(site, Some(Site::Term(_))) {
+            budget -= 1;
+        }
+        if let Step::Exit(exit) = machine.step(&mut host)? {
+            return if matches!(exit, Exit::Call(_)) && site == Some(Site::Term(block)) {
+                Ok(())
+            } else {
+                Err("replay did not reach the modeled call".into())
+            };
+        }
+    }
+    Err(OUT_OF_FUEL.into())
 }
 
 fn run_native(
@@ -479,7 +686,9 @@ fn empty_observations(c: &Contract) -> Observations {
 }
 
 fn register(bank: &BTreeMap<RegId, Bits>, reg: RegId) -> Result<Bits, String> {
-    bank.get(&reg).cloned().ok_or_else(|| format!("undefined register {}", reg.0))
+    bank.get(&reg)
+        .cloned()
+        .ok_or_else(|| format!("undefined register {}", reg.0))
 }
 
 struct State<'a> {
@@ -530,11 +739,23 @@ impl<'a> State<'a> {
         }
         observations.stores.clear();
         let mut host = Host::new(
-            c, side.bus(c), &self.memory, &mut self.registers, &mut observations.stores,
+            c,
+            side.bus(c),
+            &self.memory,
+            &mut self.registers,
+            &mut observations.stores,
             fast_count,
         );
         let exit = execute(&self.args, &mut host)?;
-        observe(c, side, exit, &self.registers, &self.memory, &case.registers, observations)
+        observe(
+            c,
+            side,
+            exit,
+            &self.registers,
+            &self.memory,
+            &case.registers,
+            observations,
+        )
     }
 }
 
@@ -548,7 +769,10 @@ mod tests {
         let looping = parse("fn @looping() -> () { entry: jump again\n again: jump again }")?;
         let returning = parse("fn @returning() -> () { entry: ret }")?;
         let c = Contract::default();
-        let case = Case { registers: BTreeMap::new(), memory: Vec::new() };
+        let case = Case {
+            registers: BTreeMap::new(),
+            memory: Vec::new(),
+        };
         let trace = cut_trace(&looping, &c, &case, &[false, true], 1, 8)?;
         assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::VisitLimit, 1));
         let trace = cut_trace(&looping, &c, &case, &[false, true], 1, 1)?;

@@ -641,12 +641,12 @@ impl MachineEnv for Environment<'_> {
                 .map(Some)
                 .ok_or_else(|| format!("undeclared or wrong-width register {}", r.0)),
             Event::WriteReg(r, v) => {
-                let slot = self
-                    .regs
-                    .get_mut(&r)
-                    .filter(|b| b.width() == v.width())
-                    .ok_or_else(|| format!("undeclared or wrong-width register {}", r.0))?;
-                slot.clone_from(v);
+                if let Some(slot) = self.regs.get_mut(&r).filter(|b| b.width() == v.width()) {
+                    slot.clone_from(v);
+                } else if self.bodies.programs[&self.bodies.entry].machine_body()
+                    .is_some_and(|m| m.registers.get(&r) == Some(&v.width())) {
+                    self.regs.insert(r,v.clone());
+                } else { return Err(format!("undeclared or wrong-width register {}",r.0)); }
                 Ok(None)
             }
             Event::ReadMem(a, access) => self.access(a, access, None),

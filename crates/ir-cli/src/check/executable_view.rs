@@ -142,7 +142,6 @@ pub(super) fn with_executable_subject<T>(
         inlined: Vec::new(),
         summarized: Vec::new(),
         retained: Vec::new(),
-        windows: Vec::new(),
         trampolines: BTreeMap::new(),
         guarded_calls: None,
         receipts: Vec::new(),

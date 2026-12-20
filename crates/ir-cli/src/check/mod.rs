@@ -171,9 +171,6 @@ pub(crate) struct Subject<'a, 'i> {
     /// Scalar receipt applications and calls kept.
     pub(crate) summarized: Vec<SummaryCall>,
     pub(crate) retained: Vec<KeptCall>,
-    /// Entry-SP offset ranges the erased calls of applied summaries may write (their
-    /// private windows below SP at each call).
-    pub(crate) windows: Vec<Range<i64>>,
     pub(crate) guarded_calls: Option<GuardedCalls>,
     receipts: Vec<ReceiptIdentity>,
 }
@@ -310,12 +307,11 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cartridge::lift;
 pub(crate) use cfg::{check_alignment_at, open_transfer, open_transfer_except, pc_site};
 pub use cli::{USAGE, run_to};
 pub(crate) use lift::check_inline;
 pub(crate) use parse::{Operand2, assertion_atom, integer, register, register_name, resolve_operand};
-pub(crate) use receipts::{bind_summaries, exact_summaries};
+pub(crate) use receipts::bind_summaries;
 pub(crate) use render::{
     explain_steps, hex, tactic_steps, witness_json, write_analysis_error, write_error, write_text_error,
 };

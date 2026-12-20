@@ -1,7 +1,8 @@
 //! Opt-in binary-only test for exact export and composition on paired Emerald images.
 use std::{error::Error, fs, path::{Path, PathBuf}, process::Command};
 
-use ir_analysis::project::Project;
+use ir_sat::receipt::wire;
+fn key(k:&wire::Digest)->String { k.iter().map(|b|format!("{b:02x}")).collect() }
 use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 
@@ -43,11 +44,17 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
     fs::create_dir(&root)?;
     let root = Scratch(root);
     let receipts = root.0.join("receipts");
-    let out = verify(&["--demo", "GetItemHoldEffect", "--real", "--checkout", path(&checkout), "--export-summary", path(&receipts)])?;
-    assert!(out.contains("substitute this receipt"), "{out}");
-    let project = Project::load(&receipts)?;
-    let [receipt] = project.summaries.as_slice() else { return Err("expected one receipt".into()); };
-    assert!(receipt.verification.is_exact());
+    let child = root.0.join("sanitize");
+    let dag = root.0.join("proof");
+    verify(&["--demo","SanitizeItemId","--real","--checkout",path(&checkout),"--export-summary",path(&child)])?;
+    let out = verify(&["--demo", "GetItemHoldEffect", "--real", "--checkout", path(&checkout), "--callee-summary",path(&child),"--export-summary", path(&receipts),"--proof-dir",path(&dag)])?;
+    assert!(out.contains("Application:") && out.contains("ExactSatDrat"),"{out}");
+    let manifest:wire::Manifest = wire::decode(&fs::read(receipts.join("manifest.json"))?)?;
+    assert_eq!(manifest.format,wire::PACKAGE);
+    assert_eq!(manifest.nodes.len(),2);
+    let root_node = manifest.nodes.iter().find(|n| manifest.roots.contains(&n.proof)).ok_or("missing root")?;
+    let receipt:wire::ClaimRecord = wire::decode(&fs::read(receipts.join(format!("claims/{}.json",key(&root_node.claim))))?)?;
+    let child_node = manifest.nodes.iter().find(|n| n.proof != root_node.proof).ok_or("missing transitive proof")?;
 
     // Fixed pointers and two possible selectors exercise both direct call sites.
     // The local path reads a symbolic halfword; the other reads a symbolic byte.
@@ -63,7 +70,7 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
         fixed_ram(0x0200_0114, "0003000200020002"),          // result and remote row pointers
         symbolic_ram(0x0200_0245, 1, 255),                   // remote item
         symbolic_ram(0x0200_0308, 4, 255),                   // result word
-        symbolic_ram(0x0300_7eec, 20, 255),                  // caller and erased callee stack windows
+        symbolic_ram(0x0300_7eec, 20, 255),                  // shared caller and callee stack bytes
     ];
     let elf_path = checkout.join("pokeemerald.elf");
     let elf_bytes = fs::read(&elf_path)?;
@@ -71,10 +78,9 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
     let caller = elf.symbol_by_name("Cmd_get_hold_effect").ok_or("missing caller ELF symbol")?;
     // Not all caller literals must fold for composition. Keep them mapped for replay.
     regions.push(json!({"kind":"read_only", "base":caller.address() & !1, "from_rom":caller.size()}));
-    let table = receipt.footprint.memory_reads.iter().find(|r| r.end - r.start == 376 * 44 + 1)
-        .ok_or("expected the immutable hold-effect table envelope")?.start;
-    for r in &receipt.footprint.memory_reads {
-        regions.push(json!({"kind":"read_only", "base":r.start, "from_rom":r.end-r.start}));
+    let table = receipt.domain.regions.iter().find(|r| r.bytes.len()==376*44+1).ok_or("missing table")?.base;
+    for r in &receipt.domain.regions {
+        if r.kind == wire::RegionKind::ReadOnly { regions.push(json!({"kind":"read_only", "base":r.base, "from_rom":r.bytes.len()})); }
     }
     let contract = json!({
         "registers": [
@@ -109,12 +115,25 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
     }}");
     let spec_path = root.0.join("caller.ir");
     let contract_path = root.0.join("caller.json");
-    fs::write(&spec_path, spec)?;
+    fs::write(&spec_path, &spec)?;
     fs::write(&contract_path, serde_json::to_vec(&contract)?)?;
-    let out = verify(&["--elf", path(&checkout.join("pokeemerald.elf")), "--rom", path(&checkout.join("pokeemerald.gba")),
-        "--symbol", "Cmd_get_hold_effect", "--callee-summary", path(&receipts), "--spec", path(&spec_path), "--contract", path(&contract_path)])?;
-    assert_eq!(out.matches("summary of GetItemHoldEffect at").count(), 2, "{out}");
-    assert!(out.contains("Erased callee windows: no access"), "{out}");
+    let rom_path = checkout.join("pokeemerald.gba");
+    let args = ["--elf",path(&elf_path),"--rom",path(&rom_path),"--symbol","Cmd_get_hold_effect","--callee-summary",path(&receipts),"--spec",path(&spec_path),"--contract",path(&contract_path)];
+    let out = verify(&args)?;
+    assert_eq!(out.matches("Application:").count(),3,"{out}");
+    fs::write(&spec_path,spec.replace("0x02000002:bv32","0x02000003:bv32"))?;
+    let witness = root.0.join("witness.json");
+    for flag in ["--counterexample","--replay"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-ir")).arg("verify").args(args).args([flag,path(&witness),"--format","json"]).output()?;
+        let result:Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(output.status.code(),Some(1),"{result}");
+        assert_eq!(result["witness_provenance"],"ReplayedOriginalBodies");
+        assert_ne!(result["witness"]["binary"],result["witness"]["spec"]);
+    }
+    fs::write(&spec_path,spec)?;
+    fs::write(receipts.join(format!("proofs/{}.json",key(&child_node.proof))),b"{}")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_custom-ir")).arg("verify").args(args).output()?;
+    assert_eq!(output.status.code(),Some(2),"{output:?}");
     Ok(())
 }
 
@@ -171,7 +190,7 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
 
 /// Cut-point annotations for the reference ROM's lifted alignment and reduction
 /// loops. The solver checks each annotation against the actual instructions.
-fn remainder_cuts() -> Vec<Value> {
+fn remainder_cuts(heads:[u32;3]) -> Vec<Value> {
     let common = "
       %nonzero: bv1 = ne %bit, 0:bv32
       %mask: bv32 = sub %bit, 1:bv32
@@ -215,7 +234,7 @@ fn remainder_cuts() -> Vec<Value> {
       %twice: bv33 = shl %wide_scaled, 1:bv33
       %phase: bv1 = ult %wide_r, %twice
     ";
-    [(26, 2, phase_one.as_str()), (35, 1, phase_two.as_str()), (42, 0, reduce)].into_iter().map(|(header, rank, phase)| {
+    [(heads[0], 2, phase_one.as_str()), (heads[1], 1, phase_two.as_str()), (heads[2], 0, reduce)].into_iter().map(|(header, rank, phase)| {
         let next = if rank == 0 { "%bit".to_owned() } else { "%v".to_owned() };
         let decreasing = if rank == 0 { "" } else { "%v: bv32 = not %bit" };
         json!({
@@ -243,13 +262,29 @@ fn remainder_cuts() -> Vec<Value> {
 #[test]
 #[ignore = "requires the reference paired ELF and ROM in POKEEMERALD_DIR"]
 fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<()> {
-    use ir_analysis::value::{RemainderEvidence, RemainderObligations, RemainderTrust};
     let checkout = PathBuf::from(std::env::var("POKEEMERALD_DIR")?);
     let (elf_path, rom) = (checkout.join("pokeemerald.elf"), checkout.join("pokeemerald.gba"));
     let bytes = fs::read(&elf_path)?;
     let elf = gba_image::parse_elf(&bytes)?;
     let helper = elf.symbol_by_name("__umodsi3").ok_or("missing remainder helper")?;
     let entry = ir_analysis::Pc(arch_gba::THUMB.0, helper.address() & !1);
+    // Instruction provenance survives changes to the linker's call/resume
+    // blocks; their numeric block indices do not.
+    let image = fs::read(&rom)?;
+    let cart = gba_image::ExecutableRom::new(&elf,&image)?;
+    let program = ir_cli::verify::gba_program(&cart,entry.into(),4096)?;
+    let provenance = &program.machine_body().ok_or("missing machine provenance")?.provenance;
+    let mut heads = [0;3];
+    for (header,label) in heads.iter_mut().zip(["Loop1","Loop2","Loop3"]) {
+        let pc = elf.symbols().find(|s| s.name()==Ok(label) && (entry.1..entry.1+helper.size()).contains(&(s.address() & !1)))
+            .ok_or_else(|| format!("missing {label} in remainder helper"))?.address() & !1;
+        let mut blocks = (0..program.original().function().blocks.len() as u32).filter(|&n| {
+            let site = ir_core::provenance::Site::Inst(ir_core::ast::BlockId(n),0);
+            provenance.get(&site).and_then(|b|b.first()).is_some_and(|s|s.address.pc == pc)
+        });
+        *header = blocks.next().ok_or_else(||format!("no block at {pc:#x}"))?;
+        assert_eq!(blocks.next(),None,"ambiguous {label}");
+    }
     let root = Scratch(std::env::temp_dir().join(format!("emerald-guarded-receipt-{}", std::process::id())));
     fs::create_dir(&root.0)?;
     let spec = root.0.join("bound.ir");
@@ -274,106 +309,19 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
         "spec_args": [{"register":0},{"register":1}],
         "outputs": [{"binary":{"register":0},"spec":{"return":0}}],
         "binary_exit": {"indirect":{"address":"0x03007e00","mode":"thumb"}},
-        "binary_bus":"gba", "spec_bus":"flat", "loops": remainder_cuts(),
+        "binary_bus":"gba", "spec_bus":"flat", "loops": remainder_cuts(heads),
     }))?)?;
     let proof = verify(&["--elf", path(&elf_path), "--rom", path(&rom), "--symbol", "__umodsi3",
         "--spec", path(&spec), "--contract", path(&contract), "--guarded-return", "r0:r1:4",
         "--export-summary", path(&receipts)])?;
     assert!(proof.contains("termination proved") && proof.contains("Guarded postcondition"), "{proof}");
     println!("{proof}");
-    let why = |symbol| -> Result<Value> {
-        let run = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
-            "why", "--kind", "guarded-return", "--real", path(&checkout), "--symbol", symbol,
-            "--project", path(&receipts), "--format", "json",
-        ]).output()?;
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-        Ok(serde_json::from_slice(&run.stdout)?)
-    };
-    let nature = why("GetNatureFromPersonality")?;
-    let nature = nature["observations"].as_array().and_then(|rows| rows.iter().find(|r| r["callee"] == "__umodsi3"))
-        .ok_or("missing nature guarded receipt")?;
-    assert_eq!(nature["entry_divisor_min"], 4, "{nature}");
-    assert_eq!(nature["caller_divisor_facts"]["unsigned"], json!([25,25]), "{nature}");
-    assert_eq!(nature["discharge"], "discharged_in_lifted_cfg", "{nature}");
-    assert!(nature["guarded_result_outer_unsigned"].is_null(), "{nature}");
-    assert_eq!(nature["lifted_cfg_guarded_result_outer_unsigned"], json!([0,24]), "{nature}");
-    assert_eq!(nature["receipt"]["verification"]["kind"], "exact_inductive", "{nature}");
-    let random = why("ScrCmd_random")?;
-    let random = random["observations"].as_array().and_then(|rows| rows.iter().find(|r| r["callee"] == "__umodsi3"))
-        .ok_or("missing random guarded receipt")?;
-    assert_eq!(random["zero_divisor"], "may_be_zero", "{random}");
-    assert_eq!(random["discharge"], "not_discharged", "{random}");
-    assert!(random["guarded_result_outer_unsigned"].is_null(), "{random}");
-    println!("Emerald why nature: {nature}\nEmerald why random: {random}");
-    let result = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
-        "check", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
-        "--project", path(&receipts), "--bounds", "return:r0", "--format", "json",
-    ]).output()?;
-    assert_eq!(result.status.code(), Some(2), "{result:?}");
-    let check: Value = serde_json::from_slice(&result.stdout)?;
-    assert_eq!(check["observations"][0]["evidence_kind"], "inconclusive_open_cfg", "{check}");
-    assert_eq!(check["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([0,24]), "{check}");
-    assert!(!check["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.is_empty(), "{check}");
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp", "--real", path(&checkout), "--project", path(&receipts)])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
-    {
-        use std::io::Write;
-        let mut input = mcp.stdin.take().ok_or("MCP stdin")?;
-        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"check_bounds","arguments":{"target":"GetNatureFromPersonality","query":"return:r0"}}}))?;
-    }
-    let result = mcp.wait_with_output()?;
-    assert!(result.status.success(), "{result:?}");
-    let response: Value = serde_json::from_slice(&result.stdout)?;
-    let tool: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
-    let bounds: Value = serde_json::from_str(tool["output"].as_str().ok_or("tool output")?)?;
-    assert_eq!(bounds["observations"][0]["verdict"], "unknown", "{bounds}");
-    assert_eq!(bounds["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{bounds}");
-    assert_eq!(bounds["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([0,24]));
-    assert_eq!(bounds["guarded_receipts"][0]["entry_divisor_min"], 4);
-    println!("Emerald MCP check_bounds: {bounds}");
-    let pseudo = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args([
-        "inspect", "--real", path(&checkout), "--symbol", "GetNatureFromPersonality",
-        "--project", path(&receipts), "--root-only", "--max-functions", "1", "--format", "pseudo", "--smt-prune",
-    ]).output()?;
-    assert!(pseudo.status.success(), "{}", String::from_utf8_lossy(&pseudo.stderr));
-    println!("Emerald guarded-receipt pseudo:\n{}", String::from_utf8(pseudo.stdout)?);
-
-    let inspect = |out: &Path, project: Option<&Path>, jobs: &str| -> Result<()> {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_custom-ir"));
-        cmd.args(["inspect", "--real", "--checkout", path(&checkout), "--symbol", "GetNatureFromPersonality",
-            "--symbol", "ScrCmd_random", "--max-functions", "64", "--jobs", jobs, "--index-all", "--index-out", path(out)]);
-        if let Some(project) = project { cmd.args(["--project", path(project)]); }
-        let run = cmd.output()?;
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-        Ok(())
-    };
-    let baseline = root.0.join("baseline.index");
-    let after = root.0.join("guarded.index");
-    inspect(&baseline, None, "1")?;
-    inspect(&after, Some(&receipts), "1")?;
-    let bytes = fs::read(&after)?;
-    for jobs in ["4", "8", "12"] {
-        let parallel = root.0.join(format!("guarded-{jobs}.index"));
-        inspect(&parallel, Some(&receipts), jobs)?;
-        assert_eq!(fs::read(parallel)?, bytes, "jobs={jobs}");
-    }
-    let before = ir_index::Index::read(fs::read(baseline)?.as_slice())?;
-    let after = ir_index::Index::read(bytes.as_slice())?;
-    let nature = |index: &ir_index::Index| -> Result<_> {
-        let row = index.functions.iter().find(|row| row.name == "GetNatureFromPersonality").ok_or("missing nature caller")?;
-        Ok((row.returns.iter().find(|fact| fact.register == 0).ok_or("no r0 interval")?.unsigned, row.remainder_uses.clone()))
-    };
-    let (old, _) = nature(&before)?;
-    let (new, uses) = nature(&after)?;
-    assert_eq!((old, new), ((0, 255), (0, 24)));
-    let use_ = uses.iter().find(|site| site.callee == entry).ok_or("no discharged receipt at nature call")?;
-    assert_eq!(use_.claim.scoped.obligations, RemainderObligations::EntryDivisorAtLeast { min: 4 });
-    assert_eq!(use_.claim.scoped.basis.trust, RemainderTrust::ProvedReceipt);
-    assert_eq!(use_.claim.scoped.basis.evidence, RemainderEvidence::Exact);
-    let random = after.functions.iter().find(|row| row.name == "ScrCmd_random").ok_or("missing variable-divisor caller")?;
-    assert!(random.failure.is_none() && random.remainder_uses.iter().all(|site| site.callee != entry), "{random:?}");
-    println!("GetNatureFromPersonality r0: {old:?} -> {new:?}; ScrCmd_random: divisor may be zero, no guarded conclusion");
+    let manifest:wire::Manifest = wire::decode(&fs::read(receipts.join("manifest.json"))?)?;
+    let node = manifest.nodes.first().ok_or("missing induction")?;
+    let claim:wire::ClaimRecord = wire::decode(&fs::read(receipts.join(format!("claims/{}.json",key(&node.claim))))?)?;
+    let predicate = claim.interface.and_then(|i|i.predicate).ok_or("missing checked predicate")?;
+    assert_eq!(predicate.args,[wire::CutValue::Register(ir_core::ast::RegId(0)),wire::CutValue::Entry(ir_core::ast::RegId(1))]);
+    assert!(claim.exits.total);
+    assert!(proof.contains("ExactInductive"));
     Ok(())
 }

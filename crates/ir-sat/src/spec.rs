@@ -7,8 +7,6 @@ use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::A
 
 mod exact;
 mod native;
-mod guarded;
-pub use guarded::observe_guarded_return;
 mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
@@ -86,6 +84,10 @@ pub struct Contract {
     pub binary_bus: Bus,
     pub spec_bus: Bus,
     pub loops: Vec<LoopAnnotation>,
+    /// Optional pure observation of the original invocation's entry and normal exit.
+    pub postcondition: Option<crate::receipt::Predicate>,
+    /// Original bodies plus proof-bound site projections. Never serialized as authority.
+    pub calls: Option<std::sync::Arc<crate::receipt::CallPlan>>,
 }
 
 /// One cut point of the binary: a block whose entry state the invariant describes.

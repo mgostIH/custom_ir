@@ -46,7 +46,15 @@ records! {
     struct ClaimRecord {
         pub id:Digest, pub subject:Digest, pub model:Digest, pub domain:Domain,
         pub guards:Vec<Expression>, pub observation:ObservationRecord,
-        pub exits:ExitRecord, pub effects:EffectRecord, pub declarations:Vec<Declaration>
+        pub exits:ExitRecord, pub effects:EffectRecord, pub declarations:Vec<Declaration>,
+        pub interface:Option<Interface>
+    }
+    enum Input {Register(RegId),Memory(u64,Width,Endian),Constant(Width,Vec<u8>)}
+    enum Output {Register(RegId),Memory(u64,Width,Endian),Return(u32)}
+    struct Interface {
+        pub spec:Digest,pub spec_gba:bool,pub binary_args:Vec<Input>,pub spec_args:Vec<Input>,
+        pub outputs:Vec<(Output,Output)>,pub preserved:Vec<RegId>,pub predicate:Option<Expression>,
+        pub stack_return:bool
     }
     enum Profile {VerifyFlat,VerifyGbaPhysical}
     struct ObservationRecord {pub profile:Profile,pub registers:Vec<RegId>,pub words:Vec<ByteSpan>,pub returned:Vec<Width>}
@@ -281,6 +289,35 @@ impl Cut {
             x.encode(e);
             e.seq(cases, |e, c| e.u64(*c))
         })
+    }
+}
+impl Interface {
+    pub fn bind(&self, mut statement: Statement<Executable>) -> Statement<Executable> {
+        let mut e = Encoder::new(b"verify-interface");
+        e.key(statement.id);
+        e.bytes(&self.spec);
+        e.tag(self.spec_gba as u8);
+        for args in [&self.binary_args, &self.spec_args] {
+            e.seq(args, |e, source| match source {
+                Input::Register(r) => { e.tag(0); e.u16(r.0) }
+                Input::Memory(a,w,endian) => { e.tag(1); e.u64(*a); e.u16(w.bits()); e.endian(*endian) }
+                Input::Constant(w,b) => { e.tag(2); e.u16(w.bits()); e.bytes(b) }
+            });
+        }
+        e.seq(&self.outputs, |e,(a,b)| {
+            for out in [a,b] {
+                match out {
+                    Output::Register(r) => { e.tag(0); e.u16(r.0) }
+                    Output::Memory(a,w,endian) => { e.tag(1); e.u64(*a); e.u16(w.bits()); e.endian(*endian) }
+                    Output::Return(n) => { e.tag(2); e.u32(*n) }
+                }
+            }
+        });
+        e.regs(&self.preserved);
+        e.option(self.predicate.as_ref(), |e,p| p.encode(e));
+        e.tag(self.stack_return as u8);
+        statement.id = e.finish();
+        statement
     }
 }
 impl ProofRecord {

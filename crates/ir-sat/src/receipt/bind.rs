@@ -7,6 +7,9 @@ use sat_smt::Term;
 use std::rc::Rc;
 
 mod boundary;
+mod verify;
+pub use verify::CallPlan;
+pub(crate) use verify::SiteBinding;
 #[cfg(test)]
 mod tests;
 

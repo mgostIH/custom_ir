@@ -164,7 +164,24 @@ impl Contract {
             let right = self.output_width(b, spec, &rhs, BinaryExit::Return)?;
             if left != right { return Err(format!("output mapping {a:?} ({left}) vs {b:?} ({right}) has incompatible widths")); }
         }
-        if self.outputs.is_empty() && self.preserved.is_empty()
+        if let Some(plan) = &self.calls {
+            plan.validate(binary, self).map_err(|e| e.to_string())?;
+        }
+        if let Some(predicate) = &self.postcondition {
+            use crate::receipt::{Moment, ValueSource};
+            for (arg, param) in predicate.arguments().iter().zip(&predicate.body().function().params) {
+                let width = match arg {
+                    ValueSource::Register { when: Moment::Entry, reg } => self.registers.get(reg).map(WordInit::width),
+                    ValueSource::Register { when: Moment::Exit, reg } => lhs.get(reg).copied(),
+                    ValueSource::Constant(value) => Some(value.width()),
+                    ValueSource::Bytes { .. } | ValueSource::Parameter(_) => None,
+                };
+                if width != Some(param.width) {
+                    return Err("unavailable or wrong-width snapshot binding".into());
+                }
+            }
+        }
+        if self.postcondition.is_none() && self.outputs.is_empty() && self.preserved.is_empty()
             && !self.regions.iter().any(|r| matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite)) {
             return Err("empty observation contract: map an output, preserve a register, or monitor stores".into());
         }

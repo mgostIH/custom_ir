@@ -32,12 +32,7 @@ Options:\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
                                            for every check, default 65536)\n\
-  --proof-dir DIR                          DRAT-certified proof: write miter.cnf and proof.drat; with\n\
-                                           --callee-summary, every refutation (obligation-fallback-calls,\n\
-                                           obligation-erased-windows, miter) as NAME.cnf/NAME.drat,\n\
-                                           each checked by the in-repo DRAT checker, then\n\
-                                           proof-manifest.json binding them to the guest, spec, contract\n\
-                                           and receipts (written last; a stale one is removed first)\n\
+  --proof-dir DIR                          publish a checked v3 proof DAG, with bounded DRAT checking\n\
   --inductive                              demo loop proof from built-in invariants at cut points\n\
                                            (division helpers) instead of unrolling\n\
   --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
@@ -55,19 +50,8 @@ Options:\n\
                                            remainder's magnitude)\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
-  --callee-summary DIR                     (--sat or --replay) prove the ELF function's canonical discovery\n\
-                                           L1 with the exact callee receipts of project DIR substituted at\n\
-                                           its direct calls (no inlining); every other call refuses, and a\n\
-                                           receipt precondition guard becomes an obligation: a contract input\n\
-                                           reaching its fallback call is reported with a witness (exit 2)\n\
-  --export-summary DIR                     save a summary receipt to project DIR: an exact proof (--sat)\n\
-                                           of a real --demo helper, or --elf GAME.elf --rom GAME.gba\n\
-                                           --symbol NAME (lossless GBA lift; no --proof-dir)\n\
-                                           under its contract (each restriction on the entry state becomes a\n\
-                                           parameter precondition, is shown irrelevant, or refuses by name;\n\
-                                           SP/LR must be fixed and are checked parametric), or a real helper's\n\
-                                           passing differential test (>=10000 cases); prints whether\n\
-                                           check/verify --callee-summary can substitute it\n\
+  --callee-summary DIR                     reopen and admit v3 callee proofs against the live image\n\
+  --export-summary DIR                     publish a v3 receipt DAG, or an empirical-only fuzz report\n\
   --guarded-return rOUT:rIN:MIN            export a proved bound: on normal exit, rOUT < entry(rIN)\n\
                                            under entry(rIN) >= MIN. Supply a true (1) spec, matching\n\
                                            unsigned domain and register result observation.\n\
@@ -116,13 +100,12 @@ pub(super) struct Options<'a> {
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
     pub export_summary: Option<&'a Path>,
-    pub guarded_return: Option<ir_analysis::project::GuardedReturnBound>,
+    pub guarded_return: Option<GuardedReturn>,
     /// `--max-bytes`: the contract's region bytes, for every check.
     pub max_bytes: usize,
     pub houdini: bool,
     pub trace_obligations: bool,
-    /// `--callee-summary DIR`: prove the canonical L1 with the project's exact callee
-    /// receipts substituted at its direct calls (see `verify::compose`).
+    /// Reopen checked callee evidence against the same live image.
     pub callee_summary: Option<&'a Path>,
 }
 
@@ -261,6 +244,9 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 if fuzz_only || seen.contains("--block-budget") {
                     return Err("--seed, --cases, and --block-budget require --fuzz (replay also accepts --block-budget)".into());
                 }
+                // SAT-SMT's internal enumeration can cover only active variables;
+                // ExactExhaustive receipts enumerate the entire declared domain.
+                if export_summary.is_some() { exact.exhaustive_limit = 0; }
                 Check::Exact { limits: ExactLimits { drat: proof_dir.is_some(), ..exact }, proof_dir }
             }
             Engine::Fuzz => {
@@ -282,27 +268,9 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     }
     if export_summary.is_some() {
         if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
-        let (demo_name, entry_range) = match &input {
-            Input::Demo { name, real: Some(_), mutant: false, entry_range, .. } => (Some(*name), *entry_range),
-            Input::Files { guest: Guest::Elf { entry: ElfEntry::Symbol(_), .. }, .. } => (None, None),
-            Input::Files { guest: Guest::StackElf { .. }, .. } => (None, None),
-            Input::Demo { .. } | Input::Files { .. } => {
-                return Err("--export-summary requires a real, non-mutated --demo, or --elf and --rom with --symbol".into());
-            }
-        };
-        match check {
-            // An exact receipt records a narrowed entry range as a precondition.
-            Check::Exact { proof_dir: None, .. } => {}
-            Check::Exact { proof_dir: Some(_), .. } if stack_elf => {}
-            Check::Exact { proof_dir: Some(_), .. } => {
-                return Err("--export-summary records sat-smt certificates; DRAT proofs (--proof-dir) are not exported".into());
-            }
-            Check::Differential(test) if test.cases >= 10_000 && entry_range.is_none() && demo_name.is_some() => {}
-            Check::Differential(_) | Check::Replay { .. } => {
-                return Err("--export-summary requires --sat (or, for a real --demo helper, --fuzz with at least 10000 cases on the full domain)".into());
-            }
+        if !matches!(input,Input::Demo { real:Some(_),mutant:false,.. } | Input::Files { guest:Guest::Elf { entry:ElfEntry::Symbol(_),.. } | Guest::StackElf { .. },.. }) || matches!(check, Check::Replay { .. }) {
+            return Err("--export-summary requires a real demo or paired ELF symbol and a new verification run".into());
         }
-        if let Some(name) = demo_name { super::demo::check_export(name)?; }
     }
     if guarded_return.is_some() && (export_summary.is_none()
         || !matches!(input, Input::Files { guest: Guest::Elf { .. }, .. })
@@ -316,13 +284,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
             Input::Files { guest: Guest::StackElf { .. } | Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
-        if seen.contains("--mode") || seen.contains("--lift-budget") {
-            return Err("--callee-summary composes the canonical discovery L1 itself; --mode and --lift-budget do not apply".into());
-        }
-        if !supported || matches!(check, Check::Differential(_)) || houdini || export_summary.is_some() || aligned {
-            return Err("--callee-summary proves a real ELF function (a non-inductive --demo with --real, \
-                or --elf, --rom and --symbol) with --sat, or replays its counterexample with --replay, \
-                without --houdini, --export-summary or --assume-aligned-loads".into());
+        if !supported || houdini || aligned {
+            return Err("--callee-summary needs a lossless real ELF symbol".into());
         }
     }
     Ok(Some(Options {
@@ -352,12 +315,15 @@ pub(super) fn resolve_entry(entry: Option<ir_index::overlay::PcSelector>, mode: 
     Ok((Some(at), at.selector().context.map(ContextId).or(mode)))
 }
 
-fn parse_guarded_return(text: &str) -> Result<ir_analysis::project::GuardedReturnBound, String> {
+#[derive(Clone, Copy)]
+pub(super) struct GuardedReturn { pub result:u16, pub divisor:u16, pub min:u64 }
+
+fn parse_guarded_return(text: &str) -> Result<GuardedReturn, String> {
     let bad = || format!("--guarded-return expects rOUT:rIN:MIN, got {text:?}");
     let (result, tail) = text.split_once(':').ok_or_else(bad)?;
     let (divisor, min) = tail.split_once(':').ok_or_else(bad)?;
     let reg = |name: &str| name.strip_prefix('r').and_then(|index| index.parse::<u16>().ok()).ok_or_else(bad);
-    Ok(ir_analysis::project::GuardedReturnBound {
+    Ok(GuardedReturn {
         result: reg(result)?, divisor: reg(divisor)?, min: positive(min, "--guarded-return")?,
     })
 }

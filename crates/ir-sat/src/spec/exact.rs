@@ -2,14 +2,19 @@
 //! Each modeled region is a byte array over 64-bit physical addresses: fixed bytes are a
 //! ROM table, free bits an overlaid unconstrained array. A symbolic address therefore
 //! costs lazy read-over-write and ROM lemmas instead of a mux per mapped byte.
-use std::{collections::{BTreeMap, HashMap}, ops::Range};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 use ir_core::ast::{self, Access, Binary, BlockId, Edge, Endian, Function, Op, Operand, RegId, ValueId};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region, RegionKind,
-    Source, Verdict, native::{replay, replay_binary}, proof::{Certified, query},
+    BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
+    RegionKind, Source, Verdict,
+    native::{replay, replay_binary},
+    proof::{Certified, query},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
@@ -23,7 +28,7 @@ type Registers = BTreeMap<RegId, Term>;
 /// One byte-array term per region (unused for write-only MMIO).
 type Memory = Vec<Term>;
 
-mod inductive;
+pub(super) mod inductive;
 pub use inductive::{HoudiniOptions, HoudiniStats, Synthesis};
 
 /// Synthesizes conjunctive loop invariants (Houdini) and proves the binary with them:
@@ -37,7 +42,10 @@ pub fn synthesize(
     limits: ExactLimits,
     options: HoudiniOptions,
 ) -> Result<Synthesis, String> {
-    if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+    if contract
+        .regions
+        .iter()
+        .try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
     {
         return Err("exact mapped byte budget exhausted".into());
@@ -51,12 +59,7 @@ pub fn synthesize(
 /// Unexplored exits are not successful exits, even when both sides hit the same limit.
 /// With loop annotations in the contract, the binary is proved inductively instead (see
 /// [`super::LoopAnnotation`]); the limits then bound each segment between cut points.
-pub fn exact(
-    binary: &Function,
-    spec: &Function,
-    contract: &Contract,
-    limits: ExactLimits,
-) -> Result<Verdict, String> {
+pub fn exact(binary: &Function, spec: &Function, contract: &Contract, limits: ExactLimits) -> Result<Verdict, String> {
     exact_traced(binary, spec, contract, limits, &mut Vec::new())
 }
 
@@ -69,7 +72,10 @@ pub fn exact_traced(
     limits: ExactLimits,
     trace: &mut Vec<super::ObligationTrace>,
 ) -> Result<Verdict, String> {
-    if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+    if contract
+        .regions
+        .iter()
+        .try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
     {
         return Err("exact mapped byte budget exhausted".into());
@@ -78,6 +84,25 @@ pub fn exact_traced(
     if !contract.loops.is_empty() {
         return inductive::prove_traced(binary, spec, contract, limits, trace);
     }
+    // A shared, unconstrained immutable table is a stronger obligation than
+    // equality for a particular ROM. Avoid bit-blasting every table byte when
+    // both sides read identical indices. Only UNSAT proves the stronger claim;
+    // a candidate model requires the concrete, image-bound miter below.
+    let universal_tables = limits.drat && contract.regions.iter().any(large_table);
+    miter(binary, spec, contract, limits, universal_tables)
+}
+
+fn large_table(region: &Region) -> bool {
+    region.kind == RegionKind::ReadOnly && region.bytes.len() >= 4096
+}
+
+fn miter(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    universal_tables: bool,
+) -> Result<Verdict, String> {
     let config = Config {
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
@@ -85,8 +110,15 @@ pub fn exact_traced(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None, open: false };
-    let (entry, domain) = engine.entry()?;
+    let mut engine = Engine {
+        s: Solver::with_config(config),
+        contract,
+        work: MAX_SYMBOLIC_WORK,
+        tables: Vec::new(),
+        watch: None,
+        open: false,
+    };
+    let (entry, domain) = engine.entry_with_tables(universal_tables)?;
     let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
     let s = &mut engine.s;
@@ -94,22 +126,30 @@ pub fn exact_traced(
     let both_succeeded = s.and2(binary_summary.success, spec_summary.success);
     let different = binary_summary.different(s, &spec_summary);
     let failed = s.not(both_succeeded);
-    let miter = s.or2(failed, different);
+    let violation = s.or2(failed, different);
     s.assert(domain);
-    s.assert(miter);
+    s.assert(violation);
+    let proved = |certificate| {
+        if contract.calls.as_ref().is_some_and(|p| p.partial()) {
+            Verdict::ProvedPartial { certificate }
+        } else {
+            Verdict::ProvedEquivalent { certificate }
+        }
+    };
     let model = if limits.drat {
         let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
         match query(cnf.cnf(), limits.max_ticks)? {
-            Certified::Unsat(proof) => return Ok(Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) }),
+            Certified::Unsat(proof) => return Ok(proved(Certificate::Drat(proof))),
+            Certified::Sat(_) if universal_tables => return miter(binary, spec, contract, limits, false),
             Certified::Sat(bits) => s.certified_model(&cnf, &bits).map_err(inconclusive)?,
         }
     } else {
         match s.check_sat() {
             SolveResult::Unsat(UnsatCert::SmtUnsat) => {
-                return Ok(Verdict::ProvedEquivalent { certificate: Certificate::SmtUnsat });
+                return Ok(proved(Certificate::SmtUnsat));
             }
             SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => {
-                return Ok(Verdict::ProvedEquivalent { certificate: Certificate::Exhaustive { domain_size } });
+                return Ok(proved(Certificate::Exhaustive { domain_size }));
             }
             SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
             SolveResult::Sat(model) => model,
@@ -131,7 +171,12 @@ pub fn exact_traced(
     if binary_outputs == spec_outputs {
         return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
     }
-    Ok(Verdict::Counterexample(Box::new(Counterexample { inputs, binary_outputs, spec_outputs, case: None })))
+    Ok(Verdict::Counterexample(Box::new(Counterexample {
+        inputs,
+        binary_outputs,
+        spec_outputs,
+        case: None,
+    })))
 }
 
 /// A binary-only query's answer (see [`reachable_call`], [`reachable_access`]).
@@ -149,24 +194,29 @@ pub enum Reach<W> {
 /// precondition may fail): `Reach::Unreachable` proves that no input does (with its
 /// DRAT refutation under `limits.drat`); `Reach::Reached((block, case))` is a witness,
 /// replayed concretely to that call; a budget is an error.
-pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimits) -> Result<Reach<(BlockId, Case)>, String> {
+pub fn reachable_call(
+    binary: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+) -> Result<Reach<(BlockId, Case)>, String> {
     let (engine, entry, summary, answer) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
     let model = match answer {
         Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
         Answer::Sat(model) => model,
     };
     let terms: &Terms = &engine.s;
-    let Some(&(block, _)) = summary.calls.iter().find(|&&(_, path)| model.eval_bool(terms, path) == Some(true)) else {
+    let Some(&(block, _)) = summary
+        .calls
+        .iter()
+        .find(|&&(_, path)| model.eval_bool(terms, path) == Some(true))
+    else {
         return Err(OPEN_PATH.into());
     };
     let case = entry.decode(terms, &model, contract)?;
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    // The witness must reach a call concretely: the interpreter suspends there.
-    match replay_binary(binary, contract, &case, budget) {
-        Err(error) if error.contains("got Call(") => Ok(Reach::Reached((BlockId(block as u32), case))),
-        Err(error) => Err(format!("exact SAT input does not reach the call in concrete replay: {error}")),
-        Ok(_) => Err("exact SAT input completes instead of reaching the call in concrete replay".into()),
-    }
+    let block = BlockId(block as u32);
+    replay_binary(binary, contract, &case, budget, block)?;
+    Ok(Reach::Reached((block, case)))
 }
 
 /// Whether a contract input makes a memory access of `binary` (one of `sites`, block
@@ -175,7 +225,11 @@ pub fn reachable_call(binary: &Function, contract: &Contract, limits: ExactLimit
 /// refutation under `limits.drat`); a budget, a call or an unsupported operation on the
 /// way is an error.
 pub fn reachable_access(
-    binary: &Function, contract: &Contract, limits: ExactLimits, sites: Option<&[(BlockId, usize)]>, ranges: &[Range<u64>],
+    binary: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    sites: Option<&[(BlockId, usize)]>,
+    ranges: &[Range<u64>],
 ) -> Result<Reach<()>, String> {
     let sites = sites.map(|sites| sites.iter().map(|&(block, index)| (block.0 as usize, index)).collect());
     let ranges = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
@@ -185,7 +239,11 @@ pub fn reachable_access(
         Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
         Answer::Sat(model) => model,
     };
-    if summary.touched.iter().any(|&(_, path)| model.eval_bool(&engine.s, path) == Some(true)) {
+    if summary
+        .touched
+        .iter()
+        .any(|&(_, path)| model.eval_bool(&engine.s, path) == Some(true))
+    {
         Ok(Reach::Reached(()))
     } else {
         Err(OPEN_PATH.into())
@@ -193,8 +251,7 @@ pub fn reachable_access(
 }
 
 /// A binary-only query's model satisfied only a path it could not follow to the end.
-const OPEN_PATH: &str =
-    "exact verification incomplete: a block or path-state budget, a call, an uninitialized register, or an input, device, trap or barrier operation cut a path";
+const OPEN_PATH: &str = "exact verification incomplete: a block or path-state budget, a call, an uninitialized register, or an input, device, trap or barrier operation cut a path";
 
 enum Answer {
     /// No model, with the DRAT refutation in DRAT mode.
@@ -207,11 +264,17 @@ enum Answer {
 /// unsupported operation cut (which may reach one beyond the cut): a model if so. With
 /// `limits.drat`, a fresh proof-logging solve of the eager CNF decides it.
 fn query_binary<'a>(
-    binary: &Function, contract: &'a Contract, limits: ExactLimits, watch: Option<Watch>,
+    binary: &Function,
+    contract: &'a Contract,
+    limits: ExactLimits,
+    watch: Option<Watch>,
     pick: fn(&Summary) -> &[(usize, Term)],
 ) -> Result<(Engine<'a>, Entry, Summary, Answer), String> {
     contract.validate_binary(binary)?;
-    if contract.regions.iter().try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+    if contract
+        .regions
+        .iter()
+        .try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
     {
         return Err("exact mapped byte budget exhausted".into());
@@ -223,7 +286,14 @@ fn query_binary<'a>(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch, open: true };
+    let mut engine = Engine {
+        s: Solver::with_config(config),
+        contract,
+        work: MAX_SYMBOLIC_WORK,
+        tables: Vec::new(),
+        watch,
+        open: true,
+    };
     let (entry, domain) = engine.entry()?;
     let summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let s = &mut engine.s;
@@ -263,21 +333,38 @@ struct Entry {
 
 impl Entry {
     fn decode(&self, s: &Terms, model: &Model, contract: &Contract) -> Result<Case, String> {
-        let registers = self.registers.iter().map(|(&id, &word)| {
-            let value = model.eval_bv(s, word).ok_or("register without a model value")?;
-            Ok((id, bits_of(&value)?))
-        }).collect::<Result<_, String>>()?;
+        let registers = self
+            .registers
+            .iter()
+            .map(|(&id, &word)| {
+                let value = model.eval_bv(s, word).ok_or("register without a model value")?;
+                Ok((id, bits_of(&value)?))
+            })
+            .collect::<Result<_, String>>()?;
         // Unread free bytes take the array model's default, as in the model's own evaluation.
-        let memory = contract.regions.iter().zip(&self.free).map(|(region, base)| {
-            let base = base.and_then(|b| model.array(b));
-            region.bytes.iter().enumerate().map(|(offset, byte)| {
-                let fresh = base.map_or(0, |m| {
-                    let index = BvVal::from_u64(region.base + offset as u64, 64);
-                    m.entries.get(&index).or(m.default.as_ref()).map_or(0, |v| v.low_u64() as u8)
-                });
-                byte.value | (fresh & byte.free)
-            }).collect()
-        }).collect();
+        let memory = contract
+            .regions
+            .iter()
+            .zip(&self.free)
+            .map(|(region, base)| {
+                let base = base.and_then(|b| model.array(b));
+                region
+                    .bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, byte)| {
+                        let fresh = base.map_or(0, |m| {
+                            let index = BvVal::from_u64(region.base + offset as u64, 64);
+                            m.entries
+                                .get(&index)
+                                .or(m.default.as_ref())
+                                .map_or(0, |v| v.low_u64() as u8)
+                        });
+                        byte.value | (fresh & byte.free)
+                    })
+                    .collect()
+            })
+            .collect();
         Ok(Case { registers, memory })
     }
 }
@@ -391,18 +478,27 @@ impl Paths {
     /// part of its path over the block budget is clipped first. Returns the merge work.
     fn push(&mut self, s: &mut Terms, mut cursor: Cursor) -> usize {
         if is_false(s, cursor.state.path)
-            || !cursor.depths.clip(s, self.max_blocks, &mut cursor.state.path, &mut self.clipped)
+            || !cursor
+                .depths
+                .clip(s, self.max_blocks, &mut cursor.state.path, &mut self.clipped)
         {
             return 0;
         }
-        let key = (cursor.epoch, self.rank[cursor.block], cursor.next_inst, cursor.state.stores.len());
+        let key = (
+            cursor.epoch,
+            self.rank[cursor.block],
+            cursor.next_inst,
+            cursor.state.stores.len(),
+        );
         let mut work = 0;
         self.frontier.insert(key, cursor, |queued, cursor| {
             if !queued.state.joinable(&cursor.state) {
                 return Some(cursor);
             }
             work += queued.state.size();
-            queued.depths.join(s, queued.state.path, cursor.state.path, cursor.depths);
+            queued
+                .depths
+                .join(s, queued.state.path, cursor.state.path, cursor.depths);
             queued.state.join(s, cursor.state);
             None
         });
@@ -424,7 +520,15 @@ impl Paths {
 
     /// Follows `edge` out of block `from` (in `epoch`), one more block entry on each
     /// path; an edge into a cut point records an arrival instead. Returns the merge work.
-    fn edge(&mut self, s: &mut Terms, f: &Function, (from, epoch): (usize, usize), mut depths: Depths, mut state: State, edge: &Edge) -> usize {
+    fn edge(
+        &mut self,
+        s: &mut Terms,
+        f: &Function,
+        (from, epoch): (usize, usize),
+        mut depths: Depths,
+        mut state: State,
+        edge: &Edge,
+    ) -> usize {
         if is_false(s, state.path) {
             return 0;
         }
@@ -435,10 +539,16 @@ impl Paths {
         }
         // Evaluate all incoming values before replacing any parameter (including loop phis).
         let args: Vec<_> = edge.args.iter().map(|arg| state.operand(s, arg)).collect();
-        state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
+        state
+            .values
+            .extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
         if self.cuts.get(block) == Some(&true) {
             let work = state.size();
-            match self.arrivals.iter_mut().find(|(at, queued)| *at == block && queued.joinable(&state)) {
+            match self
+                .arrivals
+                .iter_mut()
+                .find(|(at, queued)| *at == block && queued.joinable(&state))
+            {
                 Some((_, queued)) => queued.join(s, state),
                 None => self.arrivals.push((block, state)),
             }
@@ -446,7 +556,16 @@ impl Paths {
         }
         let epoch = epoch + usize::from(back_edge(&self.rank, from, block));
         depths.step();
-        self.push(s, Cursor { state, depths, block, next_inst: 0, epoch })
+        self.push(
+            s,
+            Cursor {
+                state,
+                depths,
+                block,
+                next_inst: 0,
+                epoch,
+            },
+        )
     }
 }
 
@@ -475,7 +594,10 @@ struct Watch {
 }
 
 fn byte_shift(endian: Endian, len: usize, i: usize) -> u32 {
-    8 * match endian { Endian::Little => i, Endian::Big => len - i - 1 } as u32
+    8 * match endian {
+        Endian::Little => i,
+        Endian::Big => len - i - 1,
+    } as u32
 }
 
 /// `len` bytes of `array` from 64-bit `address`, assembled in `endian` order.
@@ -483,11 +605,17 @@ fn read_bytes(s: &mut Terms, array: Term, address: Term, len: usize, endian: End
     let mut value: Option<Term> = None;
     for i in (0..len).rev() {
         // Most significant byte first.
-        let k = match endian { Endian::Little => i, Endian::Big => len - 1 - i } as u64;
+        let k = match endian {
+            Endian::Little => i,
+            Endian::Big => len - 1 - i,
+        } as u64;
         let offset = s.bv_u64(k, 64);
         let at = s.bvadd(address, offset);
         let byte = s.select(array, at);
-        value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
+        value = Some(match value {
+            None => byte,
+            Some(high) => s.concat(high, byte),
+        });
     }
     value.unwrap_or_else(|| s.bv_zero(8))
 }
@@ -522,7 +650,10 @@ struct Engine<'a> {
 
 impl Engine<'_> {
     fn spend(&mut self, amount: usize) -> Result<(), String> {
-        self.work = self.work.checked_sub(amount).ok_or("exact symbolic work budget exhausted")?;
+        self.work = self
+            .work
+            .checked_sub(amount)
+            .ok_or("exact symbolic work budget exhausted")?;
         Ok(())
     }
 
@@ -534,6 +665,10 @@ impl Engine<'_> {
     }
 
     fn entry(&mut self) -> Result<(Entry, Term), String> {
+        self.entry_with_tables(false)
+    }
+
+    fn entry_with_tables(&mut self, universal: bool) -> Result<(Entry, Term), String> {
         let mut registers = Registers::new();
         let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
@@ -556,6 +691,13 @@ impl Engine<'_> {
         let (mut memory, mut free) = (Vec::new(), Vec::new());
         for (i, region) in self.contract.regions.iter().enumerate() {
             self.spend(region.bytes.len())?;
+            if universal && large_table(region) {
+                let a = self.s.declare_array(&format!("table{i}"), 64, 8);
+                memory.push(a);
+                free.push(None);
+                self.tables.push(false);
+                continue;
+            }
             let values: Vec<u8> = region.bytes.iter().map(|b| b.value).collect();
             let masks: Vec<u8> = region.bytes.iter().map(|b| b.free).collect();
             let (array, base) = if masks.iter().all(|&m| m == 0) {
@@ -575,35 +717,49 @@ impl Engine<'_> {
             memory.push(array);
             free.push(base);
         }
-        Ok((Entry { registers, memory, free }, domain))
+        Ok((
+            Entry {
+                registers,
+                memory,
+                free,
+            },
+            domain,
+        ))
     }
 
-    fn run(
-        &mut self,
-        function: &Function,
-        entry: &Entry,
-        side: Side,
-        limits: ExactLimits,
-    ) -> Result<Summary, String> {
+    fn run(&mut self, function: &Function, entry: &Entry, side: Side, limits: ExactLimits) -> Result<Summary, String> {
         let state = self.start(function, entry, side);
-        Ok(self.explore(function, 0, state, entry, side, limits, &[], &Default::default())?.0)
+        Ok(self
+            .explore(function, 0, state, entry, side, limits, &[], &Default::default())?
+            .0)
     }
 
     /// The state at `function`'s entry: its parameters bound to the contract sources.
     fn start(&mut self, function: &Function, entry: &Entry, side: Side) -> State {
         let c = self.contract;
-        let args = match side { Side::Binary => &c.binary_args, Side::Spec => &c.spec_args };
-        let values = function.params.iter().zip(args).map(|(param, source)| {
-            let value = match source {
-                Source::Constant(bits) => word::constant(&mut self.s, bits),
-                Source::Register(id) => entry.registers[id],
-                Source::Memory(word) => raw_word(&mut self.s, self.contract, &entry.memory, *word),
-            };
-            (param.id, value)
-        }).collect();
+        let args = match side {
+            Side::Binary => &c.binary_args,
+            Side::Spec => &c.spec_args,
+        };
+        let values = function
+            .params
+            .iter()
+            .zip(args)
+            .map(|(param, source)| {
+                let value = match source {
+                    Source::Constant(bits) => word::constant(&mut self.s, bits),
+                    Source::Register(id) => entry.registers[id],
+                    Source::Memory(word) => raw_word(&mut self.s, self.contract, &entry.memory, *word),
+                };
+                (param.id, value)
+            })
+            .collect();
         State {
-            path: self.s.tt(), values, registers: entry.registers.clone(),
-            memory: entry.memory.clone(), stores: Vec::new(),
+            path: self.s.tt(),
+            values,
+            registers: entry.registers.clone(),
+            memory: entry.memory.clone(),
+            stores: Vec::new(),
         }
     }
 
@@ -622,21 +778,66 @@ impl Engine<'_> {
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
+        self.explore_invocation(function, block, state, entry, side, limits, cuts, uncut, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explore_invocation(
+        &mut self,
+        function: &Function,
+        block: usize,
+        state: State,
+        entry: &Entry,
+        side: Side,
+        limits: ExactLimits,
+        cuts: &[bool],
+        uncut: &std::collections::BTreeSet<(usize, usize)>,
+        invocation: Option<Invocation<'_>>,
+    ) -> Result<(Summary, Vec<(usize, State)>), String> {
         let c = self.contract;
-        let (bus, exit) = match side {
+        let (bus, mut exit) = match side {
             Side::Binary => (c.binary_bus, c.binary_exit),
             Side::Spec => (c.spec_bus, BinaryExit::Return),
         };
+        if let Some(inv) = &invocation {
+            exit = if inv.binding.program.machine_body().is_some() {
+                BinaryExit::Indirect(inv.binding.invocation.boundary().continuation.resume)
+            } else {
+                BinaryExit::Return
+            };
+        }
         let mut paths = Paths {
-            frontier: Frontier::new(), rank: rpo_ranks(function), clipped: self.s.ff(),
-            max_blocks: limits.max_blocks, remaining: limits.max_states, cuts: cuts.to_vec(), arrivals: Vec::new(),
-            uncut: uncut.clone(), looped: self.s.ff(),
+            frontier: Frontier::new(),
+            rank: rpo_ranks(function),
+            clipped: self.s.ff(),
+            max_blocks: limits.max_blocks,
+            remaining: limits.max_states,
+            cuts: cuts.to_vec(),
+            arrivals: Vec::new(),
+            uncut: uncut.clone(),
+            looped: self.s.ff(),
         };
         let depths = Depths::new(&mut self.s, 1);
-        paths.push(&mut self.s, Cursor { state, block, depths, next_inst: 0, epoch: 0 });
+        paths.push(
+            &mut self.s,
+            Cursor {
+                state,
+                block,
+                depths,
+                next_inst: 0,
+                epoch: 0,
+            },
+        );
         let mut result = Summary::new(&mut self.s);
         let used = used_values(function);
-        'path: while let Some(Cursor { mut state, block, depths, next_inst, epoch }) = paths.pop(&mut self.s) {
+        'path: while let Some(Cursor {
+            mut state,
+            block,
+            depths,
+            next_inst,
+            epoch,
+        }) = paths.pop(&mut self.s)
+        {
             let from = (block, epoch);
             let body = &function.blocks[block];
             for (index, inst) in body.insts.iter().enumerate().skip(next_inst) {
@@ -653,6 +854,15 @@ impl Engine<'_> {
                     }
                     Op::WriteReg(id, _) => {
                         let value = state.operand(&mut self.s, &inst.args[0]);
+                        if let Some(inv) = &invocation
+                            && inv.projected != 0
+                            && matches!(body.term, ast::Term::IndirectJump { .. })
+                            && index >= body.insts.len() - inv.projected
+                        {
+                            let old = state.registers.get(id).ok_or("projection has no original result")?;
+                            let agrees = self.s.eq(*old, value);
+                            state.path = self.s.and2(state.path, agrees);
+                        }
                         state.registers.insert(*id, value);
                     }
                     Op::ReadMem(access) => {
@@ -661,7 +871,9 @@ impl Engine<'_> {
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched)?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, (block, index), state.path, &transfer);
-                        let value = transfer.read.unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
+                        let value = transfer
+                            .read
+                            .unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::WriteMem(access) => {
@@ -679,12 +891,22 @@ impl Engine<'_> {
                                 // Events advance ordinals only on paths where this store is observable.
                                 let mut other = self.fork(&state)?;
                                 other.path = skipped;
-                                let cursor = Cursor { state: other, block, depths: depths.clone(), next_inst: index + 1, epoch };
+                                let cursor = Cursor {
+                                    state: other,
+                                    block,
+                                    depths: depths.clone(),
+                                    next_inst: index + 1,
+                                    epoch,
+                                };
                                 let work = paths.push(&mut self.s, cursor);
                                 self.spend(work)?;
                             }
                             state.path = taken;
-                            state.stores.push(Event { access: *access, address, value });
+                            state.stores.push(Event {
+                                access: *access,
+                                address,
+                                value,
+                            });
                         }
                     }
                     Op::Fp(fp) => {
@@ -706,21 +928,38 @@ impl Engine<'_> {
                                 self.cut(&mut result, state.path);
                                 continue 'path;
                             };
-                            state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
+                            state
+                                .values
+                                .extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
                             self.s.or2(lowered.rounding_trap, lowered.subnormal_trap)
                         };
                         let completes = self.s.not(trap);
                         state.path = self.s.and2(state.path, completes);
                     }
-                    Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
+                    Op::ReadInput(..)
+                    | Op::Havoc(_)
+                    | Op::Trap(_)
+                    | Op::Barrier(_)
+                    | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..) => {
                         // Unmodeled: never a success here; a binary-only query treats the
                         // path as open (it may continue past the operation).
                         self.cut(&mut result, state.path);
                         continue 'path;
                     }
-                    pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
-                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
-                    | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {
+                    pure @ (Op::Const(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Adc
+                    | Op::Sbb
+                    | Op::Select
+                    | Op::Extract { .. }
+                    | Op::Concat
+                    | Op::ZExt(_)
+                    | Op::SExt(_)
+                    | Op::Trunc(_)
+                    | Op::LaneMap { .. }
+                    | Op::ByteSelect) => {
                         let args: Vec<Term> = inst.args.iter().map(|a| state.operand(&mut self.s, a)).collect();
                         let bits = args.iter().map(|&a| self.s.width(a) as usize).sum::<usize>()
                             + inst.results.iter().map(|r| usize::from(r.width.bits())).sum::<usize>();
@@ -768,7 +1007,11 @@ impl Engine<'_> {
                     }
                 }
                 (ast::Term::Return(returns), BinaryExit::Return) => {
-                    self.finish(&mut result, state, returns, entry, side)?;
+                    if invocation.is_some() {
+                        result.resumed.push(state);
+                    } else {
+                        self.finish(&mut result, state, returns, entry, side)?;
+                    }
                 }
                 (ast::Term::IndirectJump { context, target }, BinaryExit::Indirect(expected)) => {
                     let context = state.operand(&mut self.s, context);
@@ -776,13 +1019,116 @@ impl Engine<'_> {
                     let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
                     let target_ok = equals_u64(&mut self.s, target, expected.pc);
                     state.path = self.s.and(&[state.path, context_ok, target_ok]);
-                    self.finish(&mut result, state, &[], entry, side)?;
+                    if let Some(inv) = &invocation {
+                        if let Some((sp, entry_sp)) = inv.sp {
+                            let after = state.registers.get(&sp).ok_or("missing return SP")?;
+                            let valid = self.s.eq(*after, entry_sp);
+                            let Some(raw) = inv.binding.return_operand(BlockId(block as u32)) else {
+                                self.cut(&mut result, state.path);
+                                continue;
+                            };
+                            let raw = state.operand(&mut self.s, raw);
+                            let token = match inv.binding.invocation.boundary().return_boundary {
+                                arch_common::call::ReturnBoundary::Interwork { .. } => {
+                                    expected.pc | u64::from(expected.context.0)
+                                }
+                                arch_common::call::ReturnBoundary::Link { .. } => expected.pc,
+                                arch_common::call::ReturnBoundary::StackSlot { .. }
+                                | arch_common::call::ReturnBoundary::IrReturn => {
+                                    return Err("unsupported return boundary".into());
+                                }
+                            };
+                            let intact = equals_u64(&mut self.s, raw, token);
+                            state.path = self.s.and(&[state.path, valid, intact]);
+                        }
+                        result.resumed.push(state);
+                    } else {
+                        self.finish(&mut result, state, &[], entry, side)?;
+                    }
                 }
-                (ast::Term::Return(_), BinaryExit::Indirect(_)) | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
+                (ast::Term::Return(_), BinaryExit::Indirect(_))
+                | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
                 | (ast::Term::TrapExit(_), _) => {}
-                (ast::Term::Call { .. }, _) => {
-                    // Unmodeled: an unsuccessful exit, recorded for [`reachable_call`].
-                    result.calls.push((block, state.path));
+                (ast::Term::Call { continuation, .. }, _) => {
+                    let Some(plan) = c.calls.as_deref().filter(|_| matches!(side, Side::Binary)) else {
+                        result.calls.push((block, state.path));
+                        continue;
+                    };
+                    let at = invocation
+                        .as_ref()
+                        .map_or_else(|| plan.root(), |inv| inv.binding.program.entry());
+                    let Some(binding) = plan.site(at, BlockId(block as u32)) else {
+                        result.calls.push((block, state.path));
+                        continue;
+                    };
+                    let boundary = binding.invocation.boundary();
+                    let sp = if let Some(machine) = binding.program.machine_body() {
+                        use arch_common::call::ReturnBoundary;
+                        let before = *state.registers.get(&machine.sp).ok_or("missing call SP")?;
+                        let resume = boundary.continuation.resume;
+                        let (link, token) = match boundary.return_boundary {
+                            ReturnBoundary::Interwork { reg } => (reg, resume.pc | u64::from(resume.context.0)),
+                            ReturnBoundary::Link { reg, .. } => (reg, resume.pc),
+                            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => {
+                                return Err("unsupported call boundary".into());
+                            }
+                        };
+                        let value = *state.registers.get(&link).ok_or("missing link register")?;
+                        let valid = equals_u64(&mut self.s, value, token);
+                        let width = self.s.width(before);
+                        let modulus = self.s.bv_u64(u64::from(machine.stack.modulus), width);
+                        let residue = self.s.bvurem(before, modulus);
+                        let aligned = equals_u64(&mut self.s, residue, u64::from(machine.stack.residue));
+                        state.path = self.s.and(&[state.path, valid, aligned]);
+                        Some((machine.sp, before))
+                    } else {
+                        None
+                    };
+                    let saved = std::mem::take(&mut state.values);
+                    let mut guard = self.s.tt();
+                    for &(r, _, lo, hi) in &binding.guards {
+                        let Some(&v) = state.registers.get(&r) else {
+                            guard = self.s.ff();
+                            break;
+                        };
+                        let width = self.s.width(v);
+                        let low = self.s.bv_u64(lo, width);
+                        let high = self.s.bv_u64(hi, width);
+                        let a = self.s.bvule(low, v);
+                        let b = self.s.bvule(v, high);
+                        guard = self.s.and(&[guard, a, b]);
+                    }
+                    let complement = self.s.not(guard);
+                    for (g, f, projected) in [
+                        (guard, binding.model.function(), binding.projected),
+                        (complement, binding.program.original().function(), 0),
+                    ] {
+                        let path = self.s.and2(state.path, g);
+                        if is_false(&self.s, path) {
+                            continue;
+                        }
+                        let mut child = self.fork(&state)?;
+                        child.path = path;
+                        let inv = Invocation { binding, sp, projected };
+                        let (nested, _) = self.explore_invocation(
+                            f,
+                            0,
+                            child,
+                            entry,
+                            side,
+                            limits,
+                            &[],
+                            &Default::default(),
+                            Some(inv),
+                        )?;
+                        paths.clipped = self.s.or2(paths.clipped, nested.clipped);
+                        result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
+                        for mut returned in nested.resumed {
+                            returned.values.clone_from(&saved);
+                            let work = paths.edge(&mut self.s, function, from, depths.clone(), returned, continuation);
+                            self.spend(work)?;
+                        }
+                    }
                 }
             }
         }
@@ -793,7 +1139,9 @@ impl Engine<'_> {
 
     /// Whether the access at `site` (block, instruction index) is watched.
     fn watched(&self, site: (usize, usize)) -> bool {
-        self.watch.as_ref().is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site)))
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site)))
     }
 
     /// Records the paths on which the access at `site`, if watched, touches a watched range.
@@ -828,7 +1176,14 @@ impl Engine<'_> {
             RegionKind::MmioWrite => write.is_some(),
         };
         let none = self.s.ff();
-        let mut transfer = Transfer { access, write, valid: none, observed: none, read: None, touched: none };
+        let mut transfer = Transfer {
+            access,
+            write,
+            valid: none,
+            observed: none,
+            read: None,
+            touched: none,
+        };
         if let Some(constant) = self.s.bv_value(address).cloned() {
             let wide = constant.width() > 64 && !constant.extract(constant.width() - 1, 64).is_zero();
             let constant = constant.low_u64();
@@ -842,7 +1197,12 @@ impl Engine<'_> {
                 if watched && let Some(ranges) = self.watch.as_ref().map(|watch| watch.ranges.len()) {
                     self.spend(ranges)?;
                 }
-                if watched && self.watch.as_ref().is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start)) {
+                if watched
+                    && self
+                        .watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start))
+                {
                     transfer.touched = transfer.valid;
                 }
                 let at = self.s.bv_u64(physical, 64);
@@ -873,10 +1233,18 @@ impl Engine<'_> {
             }
         };
         let ok = s.and2(fits, aligned);
-        let candidates: Vec<(usize, u64, u64)> = self.contract.regions.iter().enumerate().filter_map(|(i, r)| {
-            let last = r.base.checked_add(u64::try_from(r.bytes.len().checked_sub(len)?).ok()?)?;
-            permits(r.kind).then_some((i, r.base, last))
-        }).collect();
+        let candidates: Vec<(usize, u64, u64)> = self
+            .contract
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let last = r
+                    .base
+                    .checked_add(u64::try_from(r.bytes.len().checked_sub(len)?).ok()?)?;
+                permits(r.kind).then_some((i, r.base, last))
+            })
+            .collect();
         // With a single candidate region, a transfer outside it kills the path anyway.
         let single = candidates.len() == 1;
         for (region, base, last) in candidates {
@@ -967,14 +1335,22 @@ impl Engine<'_> {
     }
 
     fn finish(
-        &mut self, summary: &mut Summary, state: State, returns: &[Operand], entry: &Entry, side: Side,
+        &mut self,
+        summary: &mut Summary,
+        state: State,
+        returns: &[Operand],
+        entry: &Entry,
+        side: Side,
     ) -> Result<(), String> {
         if is_false(&self.s, state.path) {
             return Ok(());
         }
         let mut values = Vec::new();
         for (left, right) in &self.contract.outputs {
-            let value = match match side { Side::Binary => left, Side::Spec => right } {
+            let value = match match side {
+                Side::Binary => left,
+                Side::Spec => right,
+            } {
                 Output::Return(index) => match returns.get(*index) {
                     Some(operand) => state.operand(&mut self.s, operand),
                     None => return Ok(()),
@@ -987,13 +1363,47 @@ impl Engine<'_> {
             };
             values.push(value);
         }
-        let registers = match side { Side::Binary => &state.registers, Side::Spec => &entry.registers };
+        if let Some(predicate) = &self.contract.postcondition {
+            use crate::receipt::{Moment, ValueSource};
+            let value = match side {
+                Side::Spec => self.s.bv_u64(1, 1),
+                Side::Binary => {
+                    let args = predicate
+                        .arguments()
+                        .iter()
+                        .map(|arg| match arg {
+                            ValueSource::Register {
+                                when: Moment::Entry,
+                                reg,
+                            } => entry.registers.get(reg).copied(),
+                            ValueSource::Register {
+                                when: Moment::Exit,
+                                reg,
+                            } => state.registers.get(reg).copied(),
+                            ValueSource::Constant(bits) => Some(word::constant(&mut self.s, bits)),
+                            ValueSource::Parameter(_) | ValueSource::Bytes { .. } => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("missing snapshot argument")?;
+                    inductive::apply(&mut self.s, predicate.body().function(), &args)?[0]
+                }
+            };
+            values.push(value);
+        }
+        let registers = match side {
+            Side::Binary => &state.registers,
+            Side::Spec => &entry.registers,
+        };
         for id in &self.contract.preserved {
             let Some(&value) = registers.get(id) else { return Ok(()) };
             values.push(value);
         }
         let bits = values.iter().map(|&v| self.s.width(v) as usize).sum::<usize>()
-            + state.stores.iter().map(|e| (self.s.width(e.address) + self.s.width(e.value)) as usize + 33).sum::<usize>();
+            + state
+                .stores
+                .iter()
+                .map(|e| (self.s.width(e.address) + self.s.width(e.value)) as usize + 33)
+                .sum::<usize>();
         self.spend(bits)?;
         summary.finish(&mut self.s, state.path, values, state.stores);
         Ok(())
@@ -1008,13 +1418,37 @@ enum Side {
 
 fn operation_factor(s: &Terms, op: &Op, args: &[Term]) -> usize {
     match op {
-        Op::Binary(Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem) => s.width(args[0]) as usize,
-        Op::LaneMap { lane, op: Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem } => usize::from(lane.bits()),
+        Op::Binary(Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem) => {
+            s.width(args[0]) as usize
+        }
+        Op::LaneMap {
+            lane,
+            op: Binary::Mul | Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem,
+        } => usize::from(lane.bits()),
         Op::ByteSelect => 256.min(s.width(args[0]) as usize / 8),
-        Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
-        | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::Fp(_)
-        | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_)
-        | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => 1,
+        Op::Const(_)
+        | Op::Unary(_)
+        | Op::Binary(_)
+        | Op::Adc
+        | Op::Sbb
+        | Op::Select
+        | Op::Extract { .. }
+        | Op::Concat
+        | Op::ZExt(_)
+        | Op::SExt(_)
+        | Op::Trunc(_)
+        | Op::LaneMap { .. }
+        | Op::Fp(_)
+        | Op::ReadReg(..)
+        | Op::WriteReg(..)
+        | Op::ReadMem(_)
+        | Op::WriteMem(_)
+        | Op::ReadInput(..)
+        | Op::Havoc(_)
+        | Op::Trap(_)
+        | Op::Barrier(_)
+        | Op::DeviceRead(..)
+        | Op::DeviceWrite(..) => 1,
     }
 }
 
@@ -1025,7 +1459,14 @@ struct Slot {
     value: Term,
 }
 
+struct Invocation<'a> {
+    binding: &'a crate::receipt::SiteBinding,
+    sp: Option<(RegId, Term)>,
+    projected: usize,
+}
+
 struct Summary {
+    resumed: Vec<State>,
     success: Term,
     clipped: Term,
     /// Paths that took an uncut cycle edge (inductive mode).
@@ -1044,8 +1485,15 @@ impl Summary {
     fn new(s: &mut Terms) -> Self {
         let none = s.ff();
         Self {
-            success: none, clipped: none, looped: none, calls: Vec::new(), touched: Vec::new(), unsupported: none,
-            values: Vec::new(), stores: Vec::new(),
+            resumed: Vec::new(),
+            success: none,
+            clipped: none,
+            looped: none,
+            calls: Vec::new(),
+            touched: Vec::new(),
+            unsupported: none,
+            values: Vec::new(),
+            stores: Vec::new(),
         }
     }
 
@@ -1059,7 +1507,8 @@ impl Summary {
         }
         self.success = s.or2(self.success, path);
         for (i, event) in stores.into_iter().enumerate() {
-            let tag = u64::from(event.access.width.bits()) | (u64::from(event.access.align) << 16)
+            let tag = u64::from(event.access.width.bits())
+                | (u64::from(event.access.align) << 16)
                 | (u64::from(event.access.endian == Endian::Big) << 32);
             let access = s.bv_u64(tag, 33);
             if let Some(slot) = self.stores.get_mut(i) {
@@ -1068,7 +1517,12 @@ impl Summary {
                 merge(s, path, &mut slot.access, access);
                 merge(s, path, &mut slot.value, event.value);
             } else {
-                self.stores.push(Slot { present: path, address: event.address, access, value: event.value });
+                self.stores.push(Slot {
+                    present: path,
+                    address: event.address,
+                    access,
+                    value: event.value,
+                });
             }
         }
     }
@@ -1087,7 +1541,11 @@ impl Summary {
             let changed = s.and2(a.present, changed);
             different.push(s.or2(presence, changed));
         }
-        let (long, short) = if self.stores.len() >= other.stores.len() { (&self.stores, &other.stores) } else { (&other.stores, &self.stores) };
+        let (long, short) = if self.stores.len() >= other.stores.len() {
+            (&self.stores, &other.stores)
+        } else {
+            (&other.stores, &self.stores)
+        };
         if let Some(extra) = long.get(short.len()) {
             different.push(extra.present);
         }
@@ -1124,12 +1582,22 @@ mod tests {
     /// disjunction, so it builds no term for it.
     #[test]
     fn cut_paths_are_recorded_only_for_binary_only_queries() {
-        let binary = ir_core::text::parse("fn @g() -> () { entry:\n %u: bv32 = read_reg[5, bv32]\n ret }").expect("parses");
+        let binary =
+            ir_core::text::parse("fn @g() -> () { entry:\n %u: bv32 = read_reg[5, bv32]\n ret }").expect("parses");
         let contract = Contract::default();
         for open in [false, true] {
-            let mut engine = Engine { s: Solver::new(), contract: &contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None, open };
+            let mut engine = Engine {
+                s: Solver::new(),
+                contract: &contract,
+                work: MAX_SYMBOLIC_WORK,
+                tables: Vec::new(),
+                watch: None,
+                open,
+            };
             let (entry, _) = engine.entry().expect("an empty contract has an entry state");
-            let summary = engine.run(&binary, &entry, Side::Binary, ExactLimits::default()).expect("runs");
+            let summary = engine
+                .run(&binary, &entry, Side::Binary, ExactLimits::default())
+                .expect("runs");
             assert_eq!(!is_false(&engine.s, summary.unsupported), open, "open={open}");
         }
     }
