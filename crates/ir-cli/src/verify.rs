@@ -113,13 +113,10 @@ fn execute(
         contract: contract_path,
     } = &options.input
     {
-        // Route pure scalar stack-return leaves with --export-summary (and no
-        // alternate engines/callee composition/guarded return) through the
-        // strict affine return-slot obligation checker; richer x86-64 contracts
-        // (regions, loops, indirect exit, callee receipts, replay, fuzz) flow
-        // through the unified verifier below.
+        // Route x86-64 ELF64 normal-return contracts through the affine
+        // return-slot obligation checker regardless of output/diagnostic flags
+        // (`--export-summary`, `--proof-dir`, `--counterexample`, etc.).
         let use_stack_return = matches!(options.check, Check::Exact { .. })
-            && options.export_summary.is_some()
             && options.callee_summary.is_none()
             && options.guarded_return.is_none()
             && options.counterexample.is_none()
@@ -331,7 +328,10 @@ fn execute(
             evidence::checked(plan, out, record)?;
             contract.calls = Some(Arc::new(calls));
         }
-        if options.export_summary.is_some() && contract.calls.is_none() {
+        if options.export_summary.is_some()
+            && contract.calls.is_none()
+            && prepared.program.machine() == receipt::MachineKind::GbaAapcs
+        {
             let entry = prepared.program.entry();
             let size = match prepared.program.origin() {
                 receipt::Origin::Machine(m) => m

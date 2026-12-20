@@ -187,8 +187,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         },
         Some((Some("proof"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| proof::run_to(&args, out))) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
+            Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("custom-ir proof: {error}");
                 ExitCode::from(2)

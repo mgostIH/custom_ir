@@ -184,6 +184,17 @@ impl RamPlan {
     /// Structural preflight only. RAM comparison separately proves token and
     /// SP recovery on each feasible return, including the root's dynamic RET.
     pub fn check_call_coverage(&self) -> Result<(), Refusal> {
+        let gba_return_encoding = |source: &ir_core::provenance::SourceInst| {
+            // Mirrors arch_gba::is_return_encoding (arch-gba is a dev-dep only in ir-sat).
+            match (source.address.context.0, &*source.bytes) {
+                (1, [lo, hi]) => matches!(u16::from_le_bytes([*lo, *hi]), 0x4770 | 0x46f7 | 0xbd00..=0xbdff),
+                (0, [a, b, c, d]) => {
+                    let raw = u32::from_le_bytes([*a, *b, *c, *d]);
+                    raw >> 28 != 15 && (matches!(raw & 0x0fff_ffff, 0x012f_ff1e | 0x01a0_f00e | 0x049d_f004) || raw & 0x0fff_8000 == 0x08bd_8000)
+                }
+                _ => false,
+            }
+        };
         for (&addr, p) in &self.bodies.programs {
             for (n, b) in p.original().function().blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
@@ -195,9 +206,14 @@ impl RamPlan {
                         return Err(Refusal::UnresolvedTarget);
                     }
                     Exit::IndirectJump { .. }
-                        if !p
-                            .machine_body()
-                            .is_some_and(|m| m.ordinary_ret(Site::Term(id))) =>
+                        if !p.machine_body().is_some_and(|m| {
+                            m.ordinary_ret(Site::Term(id))
+                                || (p.machine() == MachineKind::GbaAapcs
+                                    && m.provenance
+                                        .get(&Site::Term(id))
+                                        .and_then(|b| b.first())
+                                        .is_some_and(gba_return_encoding))
+                        }) =>
                     {
                         return Err(Refusal::OpenControl);
                     }

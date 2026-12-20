@@ -229,19 +229,24 @@ impl DirectoryId {
 /// - `inventory()` holds only a shared lock while invoking `resolve`; callers
 ///   must not call writer operations (`publish`, `invalidate`, `publish_sample`)
 ///   on the same package directory from inside `resolve`.
+/// Releases `flock` on the open file description immediately on drop,
+/// including on early error paths inside `Store::open`, so a sibling thread's
+/// pre-exec `fork`+`exec` child cannot extend lock lifetime.
+struct LockGuard(File);
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Store<'a> {
     dir: &'a Path,
-    _lock: File,
+    _lock: LockGuard,
     parents: BTreeMap<PathBuf, DirectoryId>,
     writing: bool,
     metadata: u64,
     artifacts: u64,
     seen: BTreeSet<PathBuf>,
-}
-impl Drop for Store<'_> {
-    fn drop(&mut self) {
-        let _ = self._lock.unlock();
-    }
 }
 impl<'a> Store<'a> {
     fn open(dir: &'a Path, writing: bool) -> Result<Self, Refusal> {
@@ -254,6 +259,7 @@ impl<'a> Store<'a> {
             lock.lock_shared()
         }
         .map_err(|e| Refusal::Io(e.to_string()))?;
+        let lock = LockGuard(lock);
         if DirectoryId::capture(dir)? != parents[dir] { return Err(Refusal::UnavailableProof); }
         let manifest = dir.join("manifest.json");
         if writing && regular(&manifest)? {
@@ -496,7 +502,7 @@ fn store_unlocks_explicitly_and_handles_concurrent_readers_and_subprocesses() ->
     // not keep flock held after Store is dropped. Open an independent OFD to
     // observe whether the lock is actually released.
     let writer = Store::open(&root, true)?;
-    let dup = writer._lock.try_clone()?;
+    let dup = writer._lock.0.try_clone()?;
     let probe = acquire(&root.join(".receipt.lock"), false)?;
     assert!(probe.try_lock_shared().is_err(), "independent OFD must block while writer holds lock");
     drop(writer);

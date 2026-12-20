@@ -267,14 +267,7 @@ impl Source {
                 let mut bound = bound(&img);
                 bound.cartridge = Some(&cart);
                 bound.receipts = session.as_ref();
-                let root = match &target {
-                    Target::Symbol(name) => check::BoundRoot::Explicit(ElfRoot::Symbol(name)),
-                    Target::Entry(pc) => {
-                        let mut sel = *pc;
-                        if sel.context.is_none() { sel.context = mode.map(|m| m.0); }
-                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?))
-                    }
-                };
+                let root = resolve_gba_root(&cart, &target, mode)?;
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, root, request, None) {
                     Ok(result) => result,
@@ -324,20 +317,7 @@ impl Source {
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
                 let mut image = bound(&img);
                 image.cartridge = Some(&cart);
-                let root = match &target {
-                    Target::Symbol(name) => {
-                        let selected = cart.select(std::slice::from_ref(name), &[], mode)?;
-                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(
-                            &arch_gba::AAPCS,
-                            ir_index::overlay::PcSelector { pc: selected.roots[0].pc, context: Some(selected.roots[0].context.0) },
-                        )?))
-                    }
-                    Target::Entry(pc) => {
-                        let mut sel = *pc;
-                        if sel.context.is_none() { sel.context = mode.map(|m| m.0); }
-                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?))
-                    }
-                };
+                let root = resolve_gba_root(&cart, &target, mode)?;
                 image.with_subject(root, settings(), false, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
@@ -358,6 +338,27 @@ impl Source {
             }
         }
     }
+}
+
+fn resolve_gba_root<'a>(
+    cart: &gba_image::ExecutableRom<'_, '_>,
+    target: &Target,
+    mode: Option<ir_core::ast::ContextId>,
+) -> Result<check::BoundRoot<'a>, String> {
+    let address = match target {
+        Target::Symbol(name) => cart.select(std::slice::from_ref(name), &[], mode)?.roots[0],
+        Target::Entry(pc) => {
+            if let Some(m) = mode && pc.context.is_some_and(|c| c != m.0) {
+                return Err("--mode disagrees with --entry context".into());
+            }
+            let selected = cart.select(&[], &[pc.pc], pc.context.map(ir_core::ast::ContextId).or(mode))?;
+            selected.roots[0]
+        }
+    };
+    Ok(check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(
+        &arch_gba::AAPCS,
+        ir_index::overlay::PcSelector { pc: address.pc, context: Some(address.context.0) },
+    )?)))
 }
 
 struct Subject<'a> {
@@ -609,17 +610,16 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
                 json!({"verdict":"Equivalent","proof":proof})
             }
             Verdict::Divergent(w) => divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
-            Verdict::Unknown { kind, reason } => {
-                let mut u = unknown(kind, &reason);
-                u["counterexample_kind"] = "AbstractCountermodel".into();
-                u
-            }
+            Verdict::Unknown { kind, reason } => unknown(kind, &reason),
         }
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({
-        "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47" }
-            else { "supplied L1; indirect jumps are terminal" },
+        "scope":match abi {
+            Some("aapcs") => "closed GBA paired ELF/ROM L1 (flat-RAM replay, not cartridge bus alignment rounding); loader immutable bytes override mutable RAM",
+            Some(_) => "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47",
+            None => "supplied L1; indirect jumps are terminal",
+        },
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
         "zero_extended_from_bits":c.zero_extend,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
@@ -631,7 +631,11 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "final_public_ram":c.observe == Observe::Ram,
         "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
             "single_canonical_half":c.canonical_48,
-            "premise":"[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"})),
+            "premise":if c.canonical_48 {
+                "[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"
+            } else {
+                "[SP-bytes,SP) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"
+            }})),
         "limits":{"blocks_per_segment":limits.max_blocks,"states_per_segment":limits.max_states,"ticks":limits.max_ticks,"gates":limits.max_gates}
     });
     Ok(report)

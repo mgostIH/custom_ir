@@ -227,15 +227,29 @@ impl AxiomSpec {
             }
             Self::ConditionalDispatch { label, domain, id, site, targets } => {
                 let site_pc = site.get("conditional_dispatch.site")?;
-                let target_pcs: Vec<u64> = targets
+                let mut target_pcs: Vec<u64> = targets
                     .iter()
                     .map(|t| t.get("conditional_dispatch.target"))
                     .collect::<Result<_, _>>()?;
                 if target_pcs.is_empty() {
                     return Err(format!("conditional_dispatch {label:?} must declare at least one witnessed target"));
                 }
+                target_pcs.sort_unstable();
+                target_pcs.dedup();
+                // Bind the premise ID to (domain, id, site, sorted_targets) so two
+                // declarations with different sites or targets can never collide.
+                let mut buf = Vec::with_capacity(24 + target_pcs.len() * 8);
+                buf.extend_from_slice(b"conditional-dispatch-v1\0");
+                buf.extend_from_slice(&domain.to_le_bytes());
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.extend_from_slice(&site_pc.to_le_bytes());
+                for &t in &target_pcs {
+                    buf.extend_from_slice(&t.to_le_bytes());
+                }
+                let digest = arch_common::sha256::digest(&buf);
+                let bound_id = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
                 let ax = Axiom::Pure(PureSymbol {
-                    id: SymbolId::new(*domain, *id),
+                    id: SymbolId::new(*domain, bound_id),
                     arguments: Box::new([Width::B64]),
                     results: Box::new([Width::B1]),
                 });
@@ -244,6 +258,7 @@ impl AxiomSpec {
                     "kind": "conditional_dispatch",
                     "domain": domain,
                     "id": id,
+                    "bound_id": bound_id,
                     "site": format!("{site_pc:#x}"),
                     "targets": target_pcs.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
                     "epistemic_note": "Restricts indirect dispatch to the listed dynamically witnessed targets; proof is strictly Conditional."
@@ -370,7 +385,12 @@ pub(crate) fn run_lemma(request: LemmaRequest) -> Result<Value, String> {
         for add in &spec.additional {
             match add {
                 AdditionalSpec::Injective { domain, id } => {
-                    additional.insert(AdditionalAxiom::Injective(SymbolId::new(*domain, *id)));
+                    let sym = SymbolId::new(*domain, *id);
+                    let extra = AdditionalAxiom::Injective(sym);
+                    by_id.entry(hex(extra.key().bytes())).or_insert_with(|| {
+                        json!({"kind": "injective", "domain": domain, "id": id})
+                    });
+                    additional.insert(extra);
                 }
             }
         }
@@ -511,18 +531,17 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         .map_err(|e| format!("{}: {e}", request.pe))?;
     let image = crate::pe::Executable::load(&raw, None)?;
     let lifter = crate::pe::analysis_lifter(false);
-    let mut programs = BTreeMap::<Address, receipt::Program>::new();
-    for entry_spec in &request.entries {
-        let pc = entry_spec.get("frame.entry")?;
-        let at = Address { context: arch_x86::LONG, pc };
+    let lift_pe = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
         let len = image
             .extent(at)
-            .ok_or_else(|| format!("PE entry {pc:#x} has no executable function extent"))?;
-        let bytes = crate::inspect::executable::pe_body_bytes(&image, &raw, &image.mappings(), at, len)?;
+            .ok_or_else(|| receipt::Refusal::Invalid(format!("PE entry {:#x} has no executable function extent", at.pc)))?;
+        let bytes = crate::inspect::executable::pe_body_bytes(&image, &raw, &image.mappings(), at, len)
+            .map_err(receipt::Refusal::Invalid)?;
         let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
             image.decode_scoped(at, addr, &lifter)
-        })?;
-        let program = receipt::Program::mapped(
+        })
+        .map_err(receipt::Refusal::Invalid)?;
+        Ok(receipt::Program::mapped(
             receipt::MachineKind::X86Win64Pe32Plus,
             &arch_x86::WIN64,
             &lifter,
@@ -530,14 +549,20 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
             (&raw, image.base, bytes),
             at,
             &windows,
-        )?;
-        programs.insert(at, program);
+        )?)
+    };
+    let mut programs = BTreeMap::<Address, receipt::Program>::new();
+    for entry_spec in &request.entries {
+        let pc = entry_spec.get("frame.entry")?;
+        let at = Address { context: arch_x86::LONG, pc };
+        programs.insert(at, lift_pe(at).map_err(|e| e.to_string())?);
     }
+    // Relift any valid package node independently of the caller's transient catalog.
     let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
-        programs
-            .get(&entry)
-            .cloned()
-            .ok_or(receipt::Refusal::MappingMismatch)
+        if let Some(p) = programs.get(&entry) {
+            return Ok(p.clone());
+        }
+        lift_pe(entry)
     })
     .map_err(|e| e.to_string())?;
     let mut bounds = Vec::with_capacity(request.bounds.len());
@@ -689,27 +714,32 @@ pub(crate) fn run_propose(request: ProposeRequest) -> Result<Value, String> {
             .map_err(|e| format!("candidate_spec_ir: {e}"))?;
         validated_spec = true;
     }
-    let mut axioms = Vec::new();
+    let mut grouped = BTreeMap::<u64, BTreeSet<u64>>::new();
     for (idx, obs) in request.observed_targets.iter().enumerate() {
         let site = parse_u64(&obs.site, "observed_targets.site")?;
         if obs.targets.is_empty() {
             return Err(format!("observed_targets[{idx}] for {site:#x} has no targets"));
         }
-        let mut targets = Vec::with_capacity(obs.targets.len());
+        let set = grouped.entry(site).or_default();
         for t in &obs.targets {
-            targets.push(format!("{:#x}", parse_u64(t, "observed_targets.target")?));
+            set.insert(parse_u64(t, "observed_targets.target")?);
         }
-        targets.sort();
-        targets.dedup();
-        axioms.push(json!({
-            "kind": "conditional_dispatch",
-            "label": format!("observed_dispatch_{site:x}"),
-            "domain": 1000,
-            "id": (idx as u64) + 1,
-            "site": format!("{site:#x}"),
-            "targets": targets,
-        }));
     }
+    let axioms: Vec<Value> = grouped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (site, target_set))| {
+            let targets: Vec<String> = target_set.into_iter().map(|t| format!("{t:#x}")).collect();
+            json!({
+                "kind": "conditional_dispatch",
+                "label": format!("observed_dispatch_{site:x}"),
+                "domain": 1000,
+                "id": (idx as u64) + 1,
+                "site": format!("{site:#x}"),
+                "targets": targets,
+            })
+        })
+        .collect();
     Ok(json!({
         "format": PROPOSE_FORMAT,
         "untrusted_proposal": true,
@@ -728,20 +758,19 @@ pub(crate) fn run_propose(request: ProposeRequest) -> Result<Value, String> {
 // 4. CLI Dispatch
 // ---------------------------------------------------------------------------
 
-pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<bool, String> {
+pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<u8, String> {
     let mut iter = args.iter().map(AsRef::as_ref);
     let Some(sub) = iter.next() else {
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
-        return Ok(true);
+        return Ok(0);
     };
     if matches!(sub, "--help" | "-h") {
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
-        return Ok(true);
+        return Ok(0);
     }
     if sub == "compare" {
         let rest: Vec<String> = iter.map(str::to_owned).collect();
-        let status = crate::compare::run_to(&rest, out)?;
-        return Ok(status == 0);
+        return crate::compare::run_to(&rest, out);
     }
     let mut input: Option<&str> = None;
     let mut json_mode = false;
@@ -749,7 +778,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
         match flag {
             "--help" | "-h" => {
                 writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
-                return Ok(true);
+                return Ok(0);
             }
             "--input" => {
                 input = Some(iter.next().ok_or("--input requires a JSON file path")?);
@@ -771,10 +800,10 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
         "propose" => run_propose(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?,
         other => return Err(format!("unknown proof subcommand {other:?}; expected lemma, frame, propose, or compare")),
     };
-    let ok = match value["verdict"].as_str() {
-        Some("proved" | "checked") => true,
-        None if value["untrusted_proposal"] == true => true,
-        _ => false,
+    let code = match value["verdict"].as_str() {
+        Some("proved" | "checked") => 0,
+        None if value["untrusted_proposal"] == true => 0,
+        _ => 1,
     };
     if json_mode {
         serde_json::to_writer_pretty(&mut *out, &value).map_err(|e| e.to_string())?;
@@ -782,7 +811,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
     } else {
         write_text(sub, &value, out)?;
     }
-    Ok(ok)
+    Ok(code)
 }
 
 fn write_text(sub: &str, v: &Value, out: &mut impl Write) -> Result<(), String> {
@@ -882,7 +911,10 @@ mod tests {
         assert!(run_propose(refused2).is_err());
 
         let ok: ProposeRequest = serde_json::from_value(json!({
-            "observed_targets": [{"site": "0x401020", "targets": ["0x4011a0", "0x401100", "0x401100"]}],
+            "observed_targets": [
+                {"site": "0x401020", "targets": ["0x4011a0", "0x401100", "0x401100"]},
+                {"site": "0x401020", "targets": ["0x401200"]}
+            ],
             "candidate_spec_ir": "fn @id(%x: bv32) -> bv32 { entry:\n ret %x }"
         }))
         .map_err(|e| e.to_string())?;
@@ -891,7 +923,8 @@ mod tests {
         assert_eq!(out["epistemic_status"], "UntrustedProposal");
         assert_eq!(out["can_claim_closed"], false);
         assert_eq!(out["candidate_spec_ir_verified_syntax"], true);
-        assert_eq!(out["conditional_dispatch_axioms"][0]["targets"], json!(["0x401100", "0x4011a0"]));
+        assert_eq!(out["conditional_dispatch_axioms"].as_array().unwrap().len(), 1);
+        assert_eq!(out["conditional_dispatch_axioms"][0]["targets"], json!(["0x401100", "0x4011a0", "0x401200"]));
         Ok(())
     }
 
@@ -911,6 +944,23 @@ mod tests {
         assert_eq!(out["verdict"], "proved");
         assert_eq!(out["trust"], "Conditional");
         assert_eq!(out["lemmas"][0]["premises"][0]["kind"], "conditional_dispatch");
+        // Two conditional_dispatch declarations sharing (domain, id) with different
+        // sites/targets MUST get distinct premise IDs.
+        let both: LemmaRequest = serde_json::from_value(json!({
+            "axioms": [
+                {"kind": "conditional_dispatch", "label": "d1", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401100"]},
+                {"kind": "conditional_dispatch", "label": "d2", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401200"]}
+            ],
+            "lemmas": [{
+                "name": "both_refl",
+                "lhs": {"var": {"name": "x", "width": 32}},
+                "rhs": {"var": {"name": "x", "width": 32}},
+                "assumptions": ["d1", "d2"]
+            }]
+        }))
+        .map_err(|e| e.to_string())?;
+        let out_both = run_lemma(both)?;
+        assert_eq!(out_both["lemmas"][0]["premise_ids"].as_array().unwrap().len(), 2);
         Ok(())
     }
 }

@@ -72,7 +72,7 @@ impl<'a> Session<'a> {
         let mut wrote_header = false;
         for (entry, admission) in self.plan.receipts() {
             if !std::mem::replace(&mut wrote_header, true) {
-                writeln!(out, "  // Checked v3 receipts (re-verified against current image):")?;
+                writeln!(out, "  // Checked v3 receipts (re-verified under canonical lift mxcsr=false against current image):")?;
             }
             let (tag, premise_count) = match admission {
                 Admission::Closed(_) => ("Proved (Closed)", 0),
