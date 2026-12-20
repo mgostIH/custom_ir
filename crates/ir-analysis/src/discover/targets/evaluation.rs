@@ -283,17 +283,14 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some(raw) = self.loads.get(&key) { return Rc::clone(raw); }
 
         // If the load's own ValueAnalysis address interval cannot overlap any
-        // readable immutable range (or the section policy already gave this load
-        // an empty range), skip evaluating its address arithmetic so complex RAM
-        // indexing (e.g. `base + 40 * id`) never burns the switch-table budget.
-        // Do not short-circuit on `self.sections.incomplete` alone: an unbounded
-        // stack/register load (e.g. `ret`) previously yielded `missing_memory: false`.
+        // readable immutable range, skip evaluating its address arithmetic so
+        // complex RAM indexing (e.g. `base + 40 * id`) never burns the
+        // switch-table projection budget. Do not short-circuit on `self.sections`
+        // alone: an unbounded stack/register load (e.g. `add_literal` seeing
+        // only `+16` on `ret`) previously yielded `missing_memory: false`.
         let bytes = u64::from(access.width.bits() / 8);
-        let section_empty = self.sections.loads.get(&key.1).is_some_and(|&(lo, hi)| {
-            lo.checked_add(bytes).is_none_or(|end| end > hi)
-        });
-        let disjoint_from_rom = bytes > 0 && (section_empty
-            || self.facts.operand(scope.block, &inst.args[0])
+        let disjoint_from_rom = bytes > 0
+            && self.facts.operand(scope.block, &inst.args[0])
                 .and_then(AbsVal::unsigned)
                 .is_some_and(|(lo, hi)| {
                     hi.checked_add(bytes - 1).is_some_and(|hi_end| {
@@ -302,7 +299,7 @@ impl<'f> Query<'_, 'f, '_> {
                                 .is_some_and(|end| hi_end < base || lo >= end)
                         })
                     })
-                }));
+                });
         if disjoint_from_rom {
             let miss = Rc::new(Values {
                 exhaustive: false,
