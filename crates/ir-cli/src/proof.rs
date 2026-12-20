@@ -7,6 +7,7 @@ use std::{
     io::Write,
     num::NonZeroU64,
     path::Path,
+    sync::Arc,
 };
 
 use ir_analysis::receipt::{
@@ -14,11 +15,11 @@ use ir_analysis::receipt::{
     EntropyStatus, PureSymbol, SymbolId,
 };
 use ir_core::{
-    ast::{Bits, RegId, Width},
+    ast::{Bits, BlockId, RegId, Width},
     provenance::Address,
 };
 use ir_sat::{
-    receipt::{self, environment, frame::PreservationRefusal, wire},
+    receipt::{self, PremiseId, environment, frame::PreservationRefusal, wire},
     theorem::{Lemma, ProvedLemma, TheoremExpr, TheoremFailure, TheoremSubject, prove_lemma},
 };
 use serde::{Deserialize, Serialize};
@@ -512,8 +513,15 @@ pub(crate) struct FrameBoundSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FrameRequest {
-    /// Win64 PE32+ image path.
-    pub pe: String,
+    /// Win64 PE32+ image path (mutually exclusive with `elf`).
+    #[serde(default)]
+    pub pe: Option<String>,
+    /// x86-64 SysV ELF64 image path (mutually exclusive with `pe`).
+    #[serde(default)]
+    pub elf: Option<String>,
+    /// Optional load bias for PIE ELF64 images.
+    #[serde(default)]
+    pub base: Option<NumberOrHex>,
     /// Directory containing an admitted v3 receipt package.
     pub receipts_dir: String,
     /// Executable entry PCs to relift from the immutable image.
@@ -529,44 +537,21 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
     if request.bounds.is_empty() {
         return Err("proof frame requires at least one ByteFrame bound".into());
     }
-    let raw = ir_core::io::read_file(Path::new(&request.pe), 64 * 1024 * 1024)
-        .map_err(|e| format!("{}: {e}", request.pe))?;
-    let image = crate::pe::Executable::load(&raw, None)?;
-    let lifter = crate::pe::analysis_lifter(false);
-    let lift_pe = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
-        let len = image
-            .extent(at)
-            .ok_or_else(|| receipt::Refusal::Invalid(format!("PE entry {:#x} has no executable function extent", at.pc)))?;
-        let bytes = crate::inspect::executable::pe_body_bytes(&image, &raw, &image.mappings(), at, len)
-            .map_err(receipt::Refusal::Invalid)?;
-        let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
-            image.decode_scoped(at, addr, &lifter)
-        })
-        .map_err(receipt::Refusal::Invalid)?;
-        Ok(receipt::Program::mapped(
-            receipt::MachineKind::X86Win64Pe32Plus,
-            &arch_x86::WIN64,
-            &lifter,
-            at.pc,
-            (&raw, image.base, bytes),
-            at,
-            &windows,
-        )?)
-    };
-    let mut programs = BTreeMap::<Address, receipt::Program>::new();
-    for entry_spec in &request.entries {
-        let pc = entry_spec.get("frame.entry")?;
-        let at = Address { context: arch_x86::LONG, pc };
-        programs.insert(at, lift_pe(at).map_err(|e| e.to_string())?);
-    }
-    // Relift any valid package node independently of the caller's transient catalog.
-    let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
-        if let Some(p) = programs.get(&entry) {
-            return Ok(p.clone());
+    let (is_elf, image_path) = match (&request.pe, &request.elf) {
+        (Some(pe), None) => {
+            if request.base.is_some() {
+                return Err("proof frame `base` applies only to ELF64 images".into());
+            }
+            (false, pe.as_str())
         }
-        lift_pe(entry)
-    })
-    .map_err(|e| e.to_string())?;
+        (None, Some(elf)) => (true, elf.as_str()),
+        (Some(_), Some(_)) => return Err("proof frame accepts either `pe` or `elf`, not both".into()),
+        (None, None) => return Err("proof frame requires either `pe` or `elf`".into()),
+    };
+    let elf_base = request.base.as_ref().map(|b| b.get("frame.base")).transpose()?;
+    let raw = ir_core::io::read_file(Path::new(image_path), 64 * 1024 * 1024)
+        .map_err(|e| format!("{image_path}: {e}"))?;
+    let mut programs = BTreeMap::<Address, receipt::Program>::new();
     let mut bounds = Vec::with_capacity(request.bounds.len());
     for spec in &request.bounds {
         let pc = spec.entry.get("frame.bound.entry")?;
@@ -580,10 +565,86 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         };
         bounds.push((at, ByteFootprint::Bounded(Box::new([span]))));
     }
-    let frames = plan
-        .checked_frames(programs.values().cloned(), bounds)
+    let rows = if is_elf {
+        let image = crate::elf::Executable::load(&raw, elf_base)?;
+        let lifter = crate::elf::analysis_lifter(false);
+        let lift_elf = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
+            let len = image
+                .extent(at)
+                .ok_or_else(|| receipt::Refusal::Invalid(format!("ELF entry {:#x} has no executable function extent", at.pc)))?;
+            let bytes = crate::inspect::executable::elf_body_bytes(&image, &raw, &image.mappings(), at, len)
+                .map_err(receipt::Refusal::Invalid)?;
+            let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
+                crate::inspect::executable::elf_decode(&image, at, addr, &lifter)
+            })
+            .map_err(receipt::Refusal::Invalid)?;
+            Ok(receipt::Program::mapped(
+                receipt::MachineKind::X86SysVElf64,
+                &arch_x86::SYSV,
+                &lifter,
+                at.pc,
+                (&raw, image.base, bytes),
+                at,
+                &windows,
+            )?)
+        };
+        for entry_spec in &request.entries {
+            let pc = entry_spec.get("frame.entry")?;
+            let at = Address { context: arch_x86::LONG, pc };
+            programs.insert(at, lift_elf(at).map_err(|e| e.to_string())?);
+        }
+        let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
+            if let Some(p) = programs.get(&entry) {
+                return Ok(p.clone());
+            }
+            lift_elf(entry)
+        })
         .map_err(|e| e.to_string())?;
-    let rows = crate::pe::Executable::resolve_frames(&raw, &frames)?;
+        let frames = plan
+            .checked_frames(programs.values().cloned(), bounds)
+            .map_err(|e| e.to_string())?;
+        crate::elf::Executable::resolve_frames(&raw, elf_base, &frames)?
+    } else {
+        let image = crate::pe::Executable::load(&raw, None)?;
+        let lifter = crate::pe::analysis_lifter(false);
+        let lift_pe = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
+            let len = image
+                .extent(at)
+                .ok_or_else(|| receipt::Refusal::Invalid(format!("PE entry {:#x} has no executable function extent", at.pc)))?;
+            let bytes = crate::inspect::executable::pe_body_bytes(&image, &raw, &image.mappings(), at, len)
+                .map_err(receipt::Refusal::Invalid)?;
+            let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
+                image.decode_scoped(at, addr, &lifter)
+            })
+            .map_err(receipt::Refusal::Invalid)?;
+            Ok(receipt::Program::mapped(
+                receipt::MachineKind::X86Win64Pe32Plus,
+                &arch_x86::WIN64,
+                &lifter,
+                at.pc,
+                (&raw, image.base, bytes),
+                at,
+                &windows,
+            )?)
+        };
+        for entry_spec in &request.entries {
+            let pc = entry_spec.get("frame.entry")?;
+            let at = Address { context: arch_x86::LONG, pc };
+            programs.insert(at, lift_pe(at).map_err(|e| e.to_string())?);
+        }
+        // Relift any valid package node independently of the caller's transient catalog.
+        let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
+            if let Some(p) = programs.get(&entry) {
+                return Ok(p.clone());
+            }
+            lift_pe(entry)
+        })
+        .map_err(|e| e.to_string())?;
+        let frames = plan
+            .checked_frames(programs.values().cloned(), bounds)
+            .map_err(|e| e.to_string())?;
+        crate::pe::Executable::resolve_frames(&raw, &frames)?
+    };
     let sites: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -855,6 +916,229 @@ fn write_text(sub: &str, v: &Value, out: &mut impl Write) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SiteBindingSpec {
+    /// Machine PC of the call instruction (`call` or `target`, not both).
+    #[serde(default)]
+    pub call: Option<NumberOrHex>,
+    /// Direct callee entry PC (binds every direct call targeting this PC).
+    #[serde(default)]
+    pub target: Option<NumberOrHex>,
+    /// Label of an entry declared in `axioms`.
+    pub axiom: String,
+    /// Optional explicit argument register IDs (defaults to ABI args).
+    #[serde(default)]
+    pub arg_regs: Vec<u16>,
+    /// Optional explicit result register IDs (defaults to ABI results).
+    #[serde(default)]
+    pub result_regs: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AxiomFile {
+    #[serde(default)]
+    pub axioms: Vec<AxiomSpec>,
+    #[serde(default)]
+    pub sites: Vec<SiteBindingSpec>,
+}
+
+/// Parse an `AxiomFile` (reusing `AxiomSpec`) and bind its declarations to the
+/// call sites of `program`. Returns `(plan, descriptors)`.
+pub(crate) fn load_site_axioms(
+    path: &Path,
+    program: &receipt::Program,
+    lift_target: impl Fn(Address) -> Result<receipt::Program, receipt::Refusal>,
+) -> Result<(Arc<ir_sat::spec::SiteAxiomPlan>, Vec<Value>), String> {
+    use ir_sat::spec::{SiteAxiom, SiteAxiomPlan};
+    let raw_text = ir_core::io::read_file(path, 4 * 1024 * 1024)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = String::from_utf8(raw_text)
+        .map_err(|e| format!("{}: invalid UTF-8: {e}", path.display()))?;
+    let file: AxiomFile = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: invalid axiom binding file: {e}", path.display()))?;
+    if file.sites.is_empty() {
+        return Err(format!("{}: axiom binding file must declare at least one site binding", path.display()));
+    }
+    let machine = program
+        .machine_body()
+        .ok_or("binary call-site axiom binding requires machine provenance")?;
+    let abi = program
+        .stack_abi()
+        .ok_or("binary call-site axiom binding requires a known ABI")?;
+    let (sp, adjust) = (Some(machine.sp), i64::from(abi.call_return_stack_adjust));
+    let mut by_label = BTreeMap::<String, (Axiom, Value, Vec<u64>)>::new();
+    for spec in &file.axioms {
+        let label = spec.label().to_owned();
+        let (ax, desc) = spec.build()?;
+        let dispatch_targets = match spec {
+            AxiomSpec::ConditionalDispatch { targets, .. } => {
+                let mut pcs: Vec<u64> = targets
+                    .iter()
+                    .map(|t| t.get("conditional_dispatch.target"))
+                    .collect::<Result<_, _>>()?;
+                pcs.sort_unstable();
+                pcs.dedup();
+                pcs
+            }
+            _ => Vec::new(),
+        };
+        if by_label.insert(label.clone(), (ax, desc, dispatch_targets)).is_some() {
+            return Err(format!("duplicate axiom label {label:?}"));
+        }
+    }
+    // Index every `Term::Call` block in `program` by its instruction PC and direct target PC.
+    let f = program.original().function();
+    let mut call_blocks = Vec::<(BlockId, Address, Option<u64>)>::new();
+    for (n, block) in f.blocks.iter().enumerate() {
+        let ir_core::ast::Term::Call { target, .. } = &block.term else {
+            continue;
+        };
+        let id = BlockId(n as u32);
+        let site_addr = machine
+            .provenance
+            .get(&ir_core::provenance::Site::Term(id))
+            .and_then(|s| s.first())
+            .map(|s| s.address)
+            .unwrap_or_else(|| program.entry());
+        let direct_pc = match target {
+            ir_core::ast::Operand::Imm(bits) => Some(bits.low_u64()),
+            ir_core::ast::Operand::Value(_) => None,
+        };
+        call_blocks.push((id, site_addr, direct_pc));
+    }
+    let mut plan = SiteAxiomPlan::default();
+    let mut descriptors = Vec::new();
+    let mut lifted_cache = BTreeMap::<u64, Arc<ir_core::ast::Function>>::new();
+    for binding in &file.sites {
+        let (ax, desc, dispatch_targets) = by_label
+            .get(&binding.axiom)
+            .ok_or_else(|| format!("site binding references unknown axiom {:?}", binding.axiom))?;
+        let premise = PremiseId::declaration(ax);
+        let matched: Vec<(BlockId, Address)> = match (&binding.call, &binding.target) {
+            (Some(call_spec), None) => {
+                let pc = call_spec.get("site.call")?;
+                call_blocks
+                    .iter()
+                    .filter(|(_, addr, _)| addr.pc == pc)
+                    .map(|&(id, addr, _)| (id, addr))
+                    .collect()
+            }
+            (None, Some(target_spec)) => {
+                let pc = target_spec.get("site.target")?;
+                call_blocks
+                    .iter()
+                    .filter(|(_, _, direct)| *direct == Some(pc))
+                    .map(|&(id, addr, _)| (id, addr))
+                    .collect()
+            }
+            (Some(_), Some(_)) => return Err("site binding accepts either `call` or `target`, not both".into()),
+            (None, None) => return Err("site binding requires `call` or `target`".into()),
+        };
+        if matched.is_empty() {
+            return Err(format!(
+                "axiom binding {:?} matched no call site in {:#x}",
+                binding.axiom,
+                program.entry().pc
+            ));
+        }
+        plan.premises.entry(premise).or_insert_with(|| ax.clone());
+        let mut enriched = desc.clone();
+        enriched["premise_id"] = json!(hex(premise.key().bytes()));
+        descriptors.push(enriched);
+        for (block_id, site_addr) in matched {
+            let site_axiom = match ax {
+                Axiom::Pure(symbol) => {
+                    let arg_regs: Box<[RegId]> = if binding.arg_regs.is_empty() {
+                        abi.args.iter().copied().take(symbol.arguments.len()).collect()
+                    } else {
+                        binding.arg_regs.iter().copied().map(RegId).collect()
+                    };
+                    if arg_regs.len() != symbol.arguments.len() {
+                        return Err(format!(
+                            "pure axiom {:?} expects {} argument register(s), got {}",
+                            binding.axiom,
+                            symbol.arguments.len(),
+                            arg_regs.len()
+                        ));
+                    }
+                    let result_regs: Box<[RegId]> = if binding.result_regs.is_empty() {
+                        abi.results.iter().copied().take(symbol.results.len()).collect()
+                    } else {
+                        binding.result_regs.iter().copied().map(RegId).collect()
+                    };
+                    if result_regs.len() != symbol.results.len() {
+                        return Err(format!(
+                            "pure axiom {:?} expects {} result register(s), got {}",
+                            binding.axiom,
+                            symbol.results.len(),
+                            result_regs.len()
+                        ));
+                    }
+                    let preserved: Box<[RegId]> = abi.callee_saved.iter().copied().collect();
+                    if !dispatch_targets.is_empty() {
+                        let mut targets = Vec::with_capacity(dispatch_targets.len());
+                        for &tpc in dispatch_targets {
+                            let addr = Address { context: program.entry().context, pc: tpc };
+                            let body = if let Some(cached) = lifted_cache.get(&tpc) {
+                                Arc::clone(cached)
+                            } else {
+                                let lifted = lift_target(addr).map_err(|e| e.to_string())?;
+                                let body = Arc::new(lifted.original().function().clone());
+                                lifted_cache.insert(tpc, Arc::clone(&body));
+                                body
+                            };
+                            targets.push((addr, body));
+                        }
+                        SiteAxiom::ConditionalDispatch {
+                            premise,
+                            site: site_addr,
+                            targets: targets.into_boxed_slice(),
+                            stack_pointer: sp,
+                            stack_adjust: adjust,
+                        }
+                    } else {
+                        SiteAxiom::Pure {
+                            premise,
+                            site: site_addr,
+                            symbol: symbol.clone(),
+                            arg_regs,
+                            result_regs,
+                            preserved,
+                            stack_pointer: sp,
+                            stack_adjust: adjust,
+                        }
+                    }
+                }
+                Axiom::Entropy(source) => {
+                    let result_reg = binding
+                        .result_regs
+                        .first()
+                        .copied()
+                        .map(RegId)
+                        .or_else(|| abi.results.first().copied())
+                        .ok_or("entropy axiom requires a result register")?;
+                    SiteAxiom::Entropy {
+                        premise,
+                        site: site_addr,
+                        source: source.clone(),
+                        result_reg,
+                        preserved: abi.callee_saved.iter().copied().collect(),
+                        stack_pointer: sp,
+                        stack_adjust: adjust,
+                    }
+                }
+                Axiom::External(_) => {
+                    return Err("ExternalTransition site binding is not yet supported on binary call sites".into());
+                }
+            };
+            plan.sites.insert((None, block_id), site_axiom);
+        }
+    }
+    Ok((Arc::new(plan), descriptors))
 }
 
 #[cfg(test)]

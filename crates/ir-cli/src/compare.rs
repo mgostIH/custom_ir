@@ -46,6 +46,9 @@ Stage 2: relational behavior
   --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
       for ELF/PE. Symbolic reads use exact bytes within the segment work budget.
   --max-blocks N                 Per path or induction segment, 1..256 (default 64)
+  --axioms FILE.json             Bind typed Axiom/ConditionalDispatch premises to both sides
+  --left-axioms FILE.json        Bind typed Axiom/ConditionalDispatch premises to the left side
+  --right-axioms FILE.json       Bind typed Axiom/ConditionalDispatch premises to the right side
   --format text|json             Default text. Status 0 proof/agreement, 1 difference or
       failed assertion, 2 unknown/error. No termination or multi-iteration
       canonical-trace existence claim for lockstep proofs.";
@@ -79,6 +82,12 @@ pub(super) struct Options {
     reach: Option<String>,
     #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
+    #[serde(deserialize_with = "present")]
+    axioms: Option<String>,
+    #[serde(deserialize_with = "present")]
+    left_axioms: Option<String>,
+    #[serde(deserialize_with = "present")]
+    right_axioms: Option<String>,
     pub(crate) format: TextFormat,
 }
 
@@ -170,14 +179,18 @@ impl SideRequest {
             "thumb" => Ok(arch_gba::THUMB),
             _ => Err(format!("expected arm or thumb, got {m:?}")),
         }).transpose()?;
-        Ok(Input { ir: self.ir, image, gba_elf: self.gba_elf, gba_rom: self.gba_rom, mode, target, receipts: self.receipts })
+        Ok(Input { ir: self.ir, image, gba_elf: self.gba_elf, gba_rom: self.gba_rom, mode, target, receipts: self.receipts, keep_raw: false })
     }
 }
 
 pub(crate) fn run_request(request: CompareRequest, out: &mut impl Write) -> Result<u8, String> {
-    let l = request.left.into_input()?.load()?;
-    let r = request.right.into_input()?.load()?;
-    run([l, r], request.options, out)
+    let left_ax = request.options.left_axioms.is_some() || request.options.axioms.is_some();
+    let right_ax = request.options.right_axioms.is_some() || request.options.axioms.is_some();
+    let mut l_in = request.left.into_input()?;
+    let mut r_in = request.right.into_input()?;
+    l_in.keep_raw = left_ax;
+    r_in.keep_raw = right_ax;
+    run([l_in.load()?, r_in.load()?], request.options, out)
 }
 
 #[derive(Default)]
@@ -189,6 +202,7 @@ struct Input {
     mode: Option<ir_core::ast::ContextId>,
     target: Option<Target>,
     receipts: Option<String>,
+    keep_raw: bool,
 }
 
 impl Input {
@@ -198,9 +212,8 @@ impl Input {
                 Ok(Source::Ir(standalone::load(Path::new(&path))?))
             }
             (None, true, None, None, Some(target)) if self.mode.is_none() => {
-                let (image,raw) = self.image.load_for_project(self.receipts.is_some())?;
-                let package = self.receipts.zip(raw);
-                Ok(Source::Machine(Box::new(image.ok_or("missing image")?),target,package))
+                let (image, raw) = self.image.load_for_project(self.receipts.is_some() || self.keep_raw)?;
+                Ok(Source::Machine(Box::new(image.ok_or("missing image")?), target, self.receipts, raw))
             }
             (None, false, Some(elf_path), Some(rom_path), Some(target)) => {
                 let elf_bytes = ir_core::io::read_file(Path::new(&elf_path), gba_image::MAX_ELF_BYTES)
@@ -220,7 +233,7 @@ impl Input {
 
 enum Source {
     Ir((Function, Names)),
-    Machine(Box<Image>, Target, Option<(String, Vec<u8>)>),
+    Machine(Box<Image>, Target, Option<String>, Option<Vec<u8>>),
     Gba(Box<Image>, Target, Option<ir_core::ast::ContextId>, Option<String>),
 }
 
@@ -240,7 +253,8 @@ impl Source {
                 let request = request.validate_inline(ProofPolicy::Local)?;
                 check::check_inline(&mut bytes, pair, request)?
             }
-            Self::Machine(img, target, package) => {
+            Self::Machine(img, target, receipts, raw) => {
+                let package = receipts.zip(raw);
                 let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw),None)).transpose() {
                     Ok(session) => session,
                     Err(why) => return Ok(receipt_refusal(which, &why)),
@@ -287,7 +301,8 @@ impl Source {
                 let side = Side { table: overlay(table, None)?, ..Side::default() };
                 f(Subject { label: &label, function: &function, side, open: None, calls:None, applications:json!([]) },contract)
             }
-            Self::Machine(img, target, package) => {
+            Self::Machine(img, target, receipts, raw) => {
+                let package = receipts.zip(raw);
                 let image = bound(&img);
                 image.with_subject(target.root(&img)?, settings(), false, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
@@ -416,6 +431,9 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             "--reach" => o.reach = Some(value),
             "--bounds" => o.bounds = Some(value),
             "--max-blocks" => o.max_blocks = Some(value.parse().map_err(|_| "invalid block limit")?),
+            "--axioms" => o.axioms = Some(value),
+            "--left-axioms" => o.left_axioms = Some(value),
+            "--right-axioms" => o.right_axioms = Some(value),
             _ => {
                 let (input, field) = if let Some(field) = flag.strip_prefix("--left-") { (&mut inputs[0], field) }
                     else if let Some(field) = flag.strip_prefix("--right-") { (&mut inputs[1], field) }
@@ -441,7 +459,9 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             }
         }
     }
-    let [l, r] = inputs;
+    let [mut l, mut r] = inputs;
+    l.keep_raw = o.left_axioms.is_some() || o.axioms.is_some();
+    r.keep_raw = o.right_axioms.is_some() || o.axioms.is_some();
     run([l.load()?, r.load()?], o, out)
 }
 
@@ -463,9 +483,12 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
         .filter_map(|(kind, query)| query.as_deref().map(|query| (kind, query)));
     let property = queries.next();
     if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
-        || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()) {
+        || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()
+        || o.axioms.is_some() || o.left_axioms.is_some() || o.right_axioms.is_some()) {
         return Err("select a single shared query or a behavioral contract, not both".into());
     }
+    let left_ax = o.left_axioms.as_deref().or(o.axioms.as_deref());
+    let right_ax = o.right_axioms.as_deref().or(o.axioms.as_deref());
     let matched = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
         [Source::Machine(a, ..), Source::Machine(b, ..)] => bound(a).abi().name == bound(b).abi().name,
@@ -474,6 +497,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     };
     let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
         else if let Some((kind, expression)) = property { property_report(sources, kind, expression) }
+        else if left_ax.is_some() || right_ax.is_some() { compare_with_axioms_cli(sources, &o, left_ax, right_ax)? }
         else { behavioral(sources, &o)? };
     report["format"] = FORMAT.into();
     report["stage"] = if property.is_some() { "property" } else { "behavior" }.into();
@@ -548,6 +572,116 @@ fn property_verdict(kind: CheckKind, l: &Value, r: &Value) -> Value {
         (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
         (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
         _ => unknown("property", "at least one independent check was inconclusive"),
+    }
+}
+
+fn compare_with_axioms_cli(
+    sources: [Source; 2],
+    o: &Options,
+    left_ax: Option<&str>,
+    right_ax: Option<&str>,
+) -> Result<Value, String> {
+    use ir_core::ast::{Bits, Width};
+    use ir_sat::spec::{
+        BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
+        axioms::{AxiomVerdict, compare_with_axioms},
+    };
+    let [left_src, right_src] = sources;
+    let load_side = |src: Source, ax_path: Option<&str>| -> Result<(ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>), String> {
+        let Source::Machine(img, target, _, raw_opt) = src else {
+            return Err("--axioms in compare requires x86-64 ELF64 sides".into());
+        };
+        let Image::Elf(elf_img) = img.as_ref() else {
+            return Err("--axioms in compare currently requires x86-64 ELF64 sides".into());
+        };
+        let raw = raw_opt.ok_or("missing ELF64 image bytes for axiom binding")?;
+        let at = match target {
+            Target::Symbol(name) => crate::inspect::executable::elf_symbol(elf_img, &name)?,
+            Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
+        };
+        let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, 4096);
+        let program = lift(at).map_err(|e| e.to_string())?;
+        let (plan, descs) = if let Some(p) = ax_path {
+            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &program, lift)?;
+            (Some(plan), descs)
+        } else {
+            (None, Vec::new())
+        };
+        Ok((program, plan, descs))
+    };
+    let (l_prog, l_plan, l_descs) = load_side(left_src, left_ax)?;
+    let (r_prog, r_plan, r_descs) = load_side(right_src, right_ax)?;
+    let abi = &arch_x86::SYSV;
+    let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
+    let mut registers = std::collections::BTreeMap::new();
+    for r in abi.args.iter().chain(abi.results).chain(abi.callee_saved) {
+        if let Some(desc) = lifter.register(*r) {
+            let w = desc.width;
+            registers.insert(*r, WordInit::Range { width: w, lo: 0, hi: u64::MAX >> (64 - w.bits()) });
+        }
+    }
+    let stack_base = 0x7000_0000_u64;
+    let stack_size = o.private_stack.as_deref()
+        .and_then(|s| s.split(':').nth(1)?.parse::<usize>().ok())
+        .unwrap_or(256);
+    let sp_entry = stack_base + stack_size as u64 - 8;
+    let token = 0xdead_beef_0000_u64;
+    registers.insert(arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+    let mut stack_bytes = vec![Byte::ANY; stack_size];
+    stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    let mut obs_regs = std::collections::BTreeSet::new();
+    for name in &o.registers {
+        obs_regs.insert(check::register(name, Some(lifter))?);
+    }
+    if obs_regs.is_empty() {
+        obs_regs.extend(abi.results.first().copied());
+    }
+    let outputs = obs_regs.into_iter().map(|r| (Output::Register(r), Output::Register(r))).collect();
+    let contract = SpecContract {
+        registers,
+        regions: vec![Region { base: stack_base, bytes: stack_bytes, kind: RegionKind::Ram }],
+        outputs,
+        binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_x86::LONG, pc: token }),
+        binary_bus: Bus::Flat,
+        spec_bus: Bus::Flat,
+        site_axioms: l_plan,
+        ..SpecContract::default()
+    };
+    let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
+    let mut all_descs = l_descs;
+    all_descs.extend(r_descs);
+    match compare_with_axioms(l_prog.original().function(), r_prog.original().function(), &contract, r_plan, limits)? {
+        AxiomVerdict::ProvedConditional { certificate, premises } => {
+            let premise_ids: Vec<String> = premises
+                .iter()
+                .map(|p| crate::verify::evidence::hex(p.key().bytes()))
+                .collect();
+            Ok(json!({
+                "verdict": "Equivalent",
+                "trust": "Conditional",
+                "premises": "Conditional",
+                "premise_ids": premise_ids,
+                "axioms": all_descs,
+                "certificate": format!("{certificate:?}"),
+            }))
+        }
+        AxiomVerdict::ReplayedCounterexample(cex) => Ok(json!({
+            "verdict": "Divergent",
+            "witness_provenance": "ReplayedOriginalBodies",
+            "failure_kind": "ReplayedCounterexample",
+            "binary_outputs": format!("{:?}", cex.binary_outputs),
+            "spec_outputs": format!("{:?}", cex.spec_outputs),
+            "axioms": all_descs,
+        })),
+        AxiomVerdict::AbstractCountermodel { reasons, assignments, dispatched_target } => Ok(json!({
+            "verdict": "Unknown",
+            "witness_provenance": "Abstract",
+            "failure_kind": "AbstractCountermodel",
+            "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
+            "assignments": assignments.into_iter().map(|(k, v)| (k, json!(format!("{:#x}", v.low_u64())))).collect::<serde_json::Map<_, _>>(),
+            "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
+            "axioms": all_descs,
+        })),
     }
 }
 

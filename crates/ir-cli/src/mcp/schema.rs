@@ -147,6 +147,7 @@ pub(super) fn compare_functions(name: &str) -> Value {
             "registers":{"type":"array","items":string(),"maxItems":64},
             "zero_extend":{"type":"array","items":string(),"maxItems":64,"description":"regN:bits entry zero-extension premises"},
             "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
+            "axioms":string(),"left_axioms":string(),"right_axioms":string(),
             "left_table":{"type":"string","description":"hex_address:hex_bytes"},
             "right_table":{"type":"string","description":"hex_address:hex_bytes"},
             "assert":string(),"bounds":string(),"reach":string(),"max_blocks":count(256)
@@ -538,9 +539,9 @@ pub(super) fn proof_lemma(name: &str) -> Value {
 }
 
 pub(super) fn proof_frame(name: &str) -> Value {
-    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ image and an admitted v3 receipt package.",
-        json!({"pe":string(),"receipts_dir":string(),"entries":{"type":"array"},"bounds":{"type":"array"}}),
-        &["pe", "receipts_dir", "entries", "bounds"])
+    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ or x86-64 SysV ELF64 image and an admitted v3 receipt package.",
+        json!({"pe":string(),"elf":string(),"base":{"type":["string","integer"]},"receipts_dir":string(),"entries":{"type":"array"},"bounds":{"type":"array"}}),
+        &["receipts_dir", "entries", "bounds"])
 }
 
 pub(super) fn proof_propose(name: &str) -> Value {

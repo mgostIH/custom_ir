@@ -822,3 +822,154 @@ fn guarded_return_rejects_reentry_after_divisor_changes() -> Result<(), String> 
     assert!(item.inputs.registers[&RegId(1)].low_u64() < 8);
     Ok(())
 }
+
+#[test]
+fn x86_dead_undefined_flags_prove_drat_and_smt() -> Result<(), String> {
+    // Models GCC's `xor eax, eax; ret` where `AF` receives bit 4 of `read_input[0, bv16]`
+    // and is never read by any output or preserved register.
+    let binary = parse("fn @zero() -> () {
+        entry:
+            %u: bv16 = read_input[0, bv16]
+            %af: bv1 = extract[4, bv1] %u
+            write_reg[19, bv1] %af
+            write_reg[0, bv64] 0:bv64
+            ret
+    }")?;
+    let spec = parse("fn @spec() -> bv64 { entry: ret 0:bv64 }")?;
+    let contract = Contract {
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        binary_bus: Bus::Flat,
+        spec_bus: Bus::Flat,
+        ..Contract::default()
+    };
+    for drat in [false, true] {
+        let verdict = exact(&binary, &spec, &contract, ExactLimits { drat, ..Default::default() })?;
+        assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "drat={drat}: {verdict:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn x86_live_undefined_flags_refuted_by_smt_counterexample() -> Result<(), String> {
+    // Returning an undefined flag bit must NEVER be proved equal to 0!
+    let binary = parse("fn @leak_af() -> () {
+        entry:
+            %u: bv16 = read_input[0, bv16]
+            %af: bv1 = extract[4, bv1] %u
+            write_reg[0, bv1] %af
+            ret
+    }")?;
+    let spec = parse("fn @spec() -> bv1 { entry: ret 0:bv1 }")?;
+    let contract = Contract {
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        binary_bus: Bus::Flat,
+        spec_bus: Bus::Flat,
+        ..Contract::default()
+    };
+    for drat in [false, true] {
+        let verdict = exact(&binary, &spec, &contract, ExactLimits { drat, ..Default::default() })?;
+        let Verdict::Counterexample(item) = verdict else {
+            return Err(format!("live undefined flag must be refuted (drat={drat}), got {verdict:?}"));
+        };
+        assert_ne!(item.binary_outputs, item.spec_outputs);
+    }
+    Ok(())
+}
+
+#[test]
+fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result<(), String> {
+    use ir_sat::{
+        receipt::{Axiom, Coupling, EntropySource, EntropyStatus, PremiseId, PureSymbol, SymbolId},
+        spec::axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan, exact_with_axioms},
+    };
+    use ir_core::ast::BlockId;
+    use ir_core::provenance::Address;
+    use std::sync::Arc;
+
+    // Pure opaque function: calling `mix(rdi)` equals `spec`? No, spec returns 0,
+    // so an opaque pure call `mix(rdi)` with `ret == mix(rdi)` is refuted as AbstractCountermodel
+    // (since no concrete body is provided), while `compare_with_axioms` of identical callers
+    // using the same pure UF is proved Conditional!
+    let pure_sym = PureSymbol {
+        id: SymbolId::new(42, 1),
+        arguments: Box::new([Width::B64]),
+        results: Box::new([Width::B64]),
+    };
+    let pure_ax = Axiom::Pure(pure_sym.clone());
+    let pure_id = PremiseId::declaration(&pure_ax);
+    let caller = parse("fn @caller() -> () {
+        entry:
+            call 0:bv32, 0x1000:bv64, cont
+        cont:
+            ret
+    }")?;
+    let mut plan = SiteAxiomPlan::default();
+    plan.premises.insert(pure_id, pure_ax);
+    plan.sites.insert(
+        (None, BlockId(0)),
+        SiteAxiom::Pure {
+            premise: pure_id,
+            site: Address { context: ir_core::ast::ContextId(0), pc: 0x2000 },
+            symbol: pure_sym,
+            arg_regs: Box::new([RegId(0)]),
+            result_regs: Box::new([RegId(1)]),
+            preserved: Box::new([RegId(0)]),
+            stack_pointer: None,
+            stack_adjust: 0,
+        },
+    );
+    let plan = Arc::new(plan);
+    let contract = Contract {
+        registers: [
+            (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+        ].into(),
+        outputs: vec![(Output::Register(RegId(1)), Output::Register(RegId(1)))],
+        site_axioms: Some(Arc::clone(&plan)),
+        ..Contract::default()
+    };
+    let eq = ir_sat::spec::axioms::compare_with_axioms(&caller, &caller, &contract, Some(Arc::clone(&plan)), Default::default())?;
+    match eq {
+        AxiomVerdict::ProvedConditional { premises, .. } => assert!(premises.contains(&pure_id)),
+        other => return Err(format!("expected ProvedConditional, got {other:?}")),
+    }
+
+    // Independent entropy: two draws from the same caller on left vs right must NOT prove equal!
+    let ent_src = EntropySource {
+        id: SymbolId::new(42, 2),
+        width: Width::B64,
+        coupling: Coupling::Independent,
+        status: EntropyStatus::AlwaysValue,
+    };
+    let ent_ax = Axiom::Entropy(ent_src.clone());
+    let ent_id = PremiseId::declaration(&ent_ax);
+    let mut ent_plan = SiteAxiomPlan::default();
+    ent_plan.premises.insert(ent_id, ent_ax);
+    ent_plan.sites.insert(
+        (None, BlockId(0)),
+        SiteAxiom::Entropy {
+            premise: ent_id,
+            site: Address { context: ir_core::ast::ContextId(0), pc: 0x3000 },
+            source: ent_src,
+            result_reg: RegId(1),
+            preserved: Box::new([]),
+            stack_pointer: None,
+            stack_adjust: 0,
+        },
+    );
+    let ent_plan = Arc::new(ent_plan);
+    let ent_contract = Contract {
+        registers: [(RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX })].into(),
+        outputs: vec![(Output::Register(RegId(1)), Output::Register(RegId(1)))],
+        site_axioms: Some(Arc::clone(&ent_plan)),
+        ..Contract::default()
+    };
+    let spec_zero = parse("fn @zero() -> () { entry: write_reg[1, bv64] 0:bv64\n ret }")?;
+    match exact_with_axioms(&caller, &spec_zero, &ent_contract, Default::default())? {
+        AxiomVerdict::AbstractCountermodel { reasons, .. } => {
+            assert!(reasons.contains(&ir_sat::receipt::AbstractReason::Entropy));
+        }
+        other => return Err(format!("expected AbstractCountermodel(Entropy), got {other:?}")),
+    }
+    Ok(())
+}

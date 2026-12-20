@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::Address};
 
+pub mod axioms;
+pub use axioms::{SiteAxiom, SiteAxiomPlan};
 mod exact;
 mod native;
 mod proof;
@@ -88,6 +90,9 @@ pub struct Contract {
     pub postcondition: Option<crate::receipt::Predicate>,
     /// Original bodies plus proof-bound site projections. Never serialized as authority.
     pub calls: Option<std::sync::Arc<crate::receipt::CallPlan>>,
+    /// Call-site `Axiom` / `ConditionalDispatch` bindings. Any proof using them is
+    /// strictly `Conditional` (never `Closed`) and records every `PremiseId`.
+    pub site_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
 }
 
 /// One cut point of the binary: a block whose entry state the invariant describes.

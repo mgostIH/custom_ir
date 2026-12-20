@@ -464,6 +464,19 @@ pub fn replay(
     case: &Case,
     block_budget: u64,
 ) -> Result<(Observations, Observations), String> {
+    replay_with_undef_flags(binary, spec, c, case, block_budget, &[])
+}
+
+/// Replay a concrete case, feeding the SMT model's chosen `arch_x86::UNDEFINED_FLAGS`
+/// (`input 0, bv16`) sequence to the binary host.
+pub(super) fn replay_with_undef_flags(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    undef_flags: &[u16],
+) -> Result<(Observations, Observations), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
@@ -507,7 +520,7 @@ pub fn replay(
     } else {
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
-            .run(case, Side::Binary, 0, &mut actual, |args, host| {
+            .run_with_undef_flags(case, Side::Binary, 0, undef_flags, &mut actual, |args, host| {
                 interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
             })
             .map_err(|error| format!("binary replay: {error}"))?;
@@ -707,6 +720,18 @@ impl<'a> State<'a> {
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
+        self.run_with_undef_flags(case, side, fast_count, &[], observations, execute)
+    }
+
+    fn run_with_undef_flags(
+        &mut self,
+        case: &Case,
+        side: Side,
+        fast_count: usize,
+        undef_flags: &[u16],
+        observations: &mut Observations,
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
+    ) -> Result<(), String> {
         let c = self.contract;
         Backing::reset_all(&mut self.memory, case);
         self.registers.retain(|reg, value| {
@@ -729,13 +754,14 @@ impl<'a> State<'a> {
             });
         }
         observations.stores.clear();
-        let mut host = Host::new(
+        let mut host = Host::with_undef_flags(
             c,
             side.bus(c),
             &self.memory,
             &mut self.registers,
             &mut observations.stores,
             fast_count,
+            undef_flags,
         );
         let exit = execute(&self.args, &mut host)?;
         observe(

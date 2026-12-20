@@ -24,9 +24,8 @@ pub fn stack_obligation(
         || contract.spec_bus != Bus::Flat
         || !contract.regions.is_empty()
         || !contract.binary_args.is_empty()
-        || !contract.loops.is_empty()
     {
-        return Err("stack-return receipts require a flat scalar contract with return exit and no explicit memory, loops or binary arguments".into());
+        return Err("stack-return receipts require a flat scalar contract with return exit and no explicit memory or binary arguments".into());
     }
     let width_of = |reg| {
         machine
@@ -73,23 +72,29 @@ pub fn stack_obligation(
             binding(reg, arg.width)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut results = vec![None; spec.returns.len()];
-    for &(binary, value) in &contract.outputs {
-        let (Output::Register(reg), Output::Return(index)) = (binary, value) else {
-            return Err("receipt outputs bind ABI result registers".into());
-        };
-        if !abi.results.contains(&reg) {
-            return Err("receipt outputs bind ABI result registers".into());
+    if contract.postcondition.is_some() {
+        if !contract.outputs.is_empty() {
+            return Err("guarded stack-return receipt must not also specify outputs".into());
         }
-        let width = *spec.returns.get(index).ok_or("invalid receipt result index")?;
-        if results[index].replace(binding(reg, width)?).is_some() {
-            return Err("duplicate receipt result index".into());
+    } else {
+        let mut results = vec![None; spec.returns.len()];
+        for &(binary, value) in &contract.outputs {
+            let (Output::Register(reg), Output::Return(index)) = (binary, value) else {
+                return Err("receipt outputs bind ABI result registers".into());
+            };
+            if !abi.results.contains(&reg) {
+                return Err("receipt outputs bind ABI result registers".into());
+            }
+            let width = *spec.returns.get(index).ok_or("invalid receipt result index")?;
+            if results[index].replace(binding(reg, width)?).is_some() {
+                return Err("duplicate receipt result index".into());
+            }
         }
+        results
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or("missing receipt result")?;
     }
-    results
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or("missing receipt result")?;
     let registers_written: BTreeSet<_> = f
         .blocks
         .iter()

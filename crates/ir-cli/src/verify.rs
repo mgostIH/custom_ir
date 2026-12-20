@@ -13,7 +13,7 @@ mod cli;
 mod contract;
 mod demo;
 mod export;
-pub use export::gba_program;
+pub use export::{gba_program, x86_program};
 pub(crate) use export::windows;
 pub(crate) mod evidence;
 mod load;
@@ -118,7 +118,7 @@ fn execute(
         // (`--export-summary`, `--proof-dir`, `--counterexample`, etc.).
         let use_stack_return = matches!(options.check, Check::Exact { .. })
             && options.callee_summary.is_none()
-            && options.guarded_return.is_none()
+            && options.axioms.is_none()
             && options.counterexample.is_none()
             && !options.houdini
             && !options.trace_obligations
@@ -126,7 +126,6 @@ fn execute(
                 .is_ok_and(|c| {
                     c.binary_exit == ir_sat::spec::BinaryExit::Return
                         && c.regions.is_empty()
-                        && c.loops.is_empty()
                         && c.binary_args.is_empty()
                 });
         if use_stack_return {
@@ -157,7 +156,7 @@ fn execute(
     let package = (options.callee_summary.is_some() || proof_dir.is_some()
         || (options.export_summary.is_some() && matches!(options.check, Check::Exact { .. })))
     .then_some(options.callee_summary);
-    let (binary, spec, mut contract, samples, summary) = match options.input {
+    let (binary, spec, mut contract, samples, summary, axiom_lift_ctx) = match options.input {
         Input::Files { guest, spec, contract } => {
             let view = if matches!(guest, Guest::Ir(_)) {
                 "supplied mnemonic guest IR"
@@ -168,7 +167,7 @@ fn execute(
             // One snapshot of every input: what is proved is what a receipt seals.
             let spec_text = load::read_text(spec)?;
             let spec = ir_core::text::parse(&spec_text).map_err(|error| format!("{}: {error}", spec.display()))?;
-            let (contract, binary, summary) = match guest {
+            let (contract, binary, summary, axiom_ctx) = match guest {
                 Guest::Elf { elf, rom, entry, mode } => {
                     let elf_bytes = load::read_elf(elf)?;
                     let image = load::read_rom(rom)?;
@@ -190,14 +189,14 @@ fn execute(
                         Some(p) => p.program.original().function().clone(),
                         None => load::elf_guest(&load::executable_map(&cartridge)?, at, aligned, options.lift_budget)?,
                     };
-                    (contract, binary, prepared)
+                    (contract, binary, prepared, None)
                 }
                 guest @ (Guest::Raw { .. } | Guest::Fixture) if proof_dir.is_some() => {
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_gba::AAPCS))?;
                     let program = load::raw_program(guest, options.lift_budget)?;
                     let binary = program.original().function().clone();
                     writeln!(out, "View: {layer}{view}")?;
-                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }))
+                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None)
                 }
                 Guest::StackElf { elf, entry } => {
                     let raw = load::read_elf(elf)?;
@@ -207,7 +206,8 @@ fn execute(
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
                     let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
-                    (contract, binary, Some(prepared))
+                    let ctx = options.axioms.map(|_| (raw, image));
+                    (contract, binary, Some(prepared), ctx)
                 }
                 guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {
@@ -217,10 +217,10 @@ fn execute(
                     };
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;
-                    (contract, load::guest(guest, aligned, options.lift_budget)?, None)
+                    (contract, load::guest(guest, aligned, options.lift_budget)?, None, None)
                 }
             };
-            (binary, spec, contract, demo::SamplePlan::Default, summary)
+            (binary, spec, contract, demo::SamplePlan::Default, summary, axiom_ctx)
         }
         Input::Demo {
             name,
@@ -306,7 +306,7 @@ fn execute(
                 let what = if houdini { "core relations" } else { "invariants" };
                 writeln!(out, "Loops: built-in {what} at cut points {}", heads.join(", "))?;
             }
-            (binary, spec, contract, samples, export)
+            (binary, spec, contract, samples, export, None)
         }
     };
     if let Some(claim) = options.guarded_return {
@@ -367,6 +367,87 @@ fn execute(
                 "Frame analysis (entry restrictions retained): {}",
                 frame.unwrap_or_else(|e| e)
             )?;
+        }
+    }
+    if let Some(axioms_path) = options.axioms {
+        let Some(prepared) = &summary else {
+            return Err("--axioms requires a machine ELF entry".into());
+        };
+        let (plan, descriptors) = match &axiom_lift_ctx {
+            Some((raw, image)) => {
+                let lift = |at| export::x86_program(image, raw, at, options.lift_budget);
+                crate::proof::load_site_axioms(axioms_path, &prepared.program, lift)?
+            }
+            None => {
+                return Err("--axioms currently requires an x86-64 ELF64 target (--elf FILE --symbol/--entry)".into());
+            }
+        };
+        contract.site_axioms = Some(plan);
+        if let Some(record) = record {
+            record["contract"] = evidence::contract(&contract);
+            record["guest_ir"] = evidence::hex(receipt::ir_key(&binary).bytes()).into();
+            record["spec_ir"] = evidence::hex(receipt::ir_key(&spec).bytes()).into();
+            record["axioms"] = serde_json::json!(descriptors);
+        }
+        let outcome = ir_sat::spec::axioms::exact_with_axioms(&binary, &spec, &contract, exact_limits)
+            .map_err(|e| format!("INCONCLUSIVE: {e}"))?;
+        match outcome {
+            ir_sat::spec::axioms::AxiomVerdict::ProvedConditional { certificate, premises } => {
+                let premises: Box<[_]> = premises.into_iter().collect();
+                for id in &premises {
+                    writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?;
+                }
+                if let Some(record) = record {
+                    record["trust"] = "Conditional".into();
+                    record["premises"] = "Conditional".into();
+                }
+                *decision = evidence::VerificationResult::Total((&certificate).into(), premises);
+                writeln!(
+                    out,
+                    "PROVED (Conditional): exact UNSAT under declared axioms\nCertificate: {}",
+                    proofs::describe(&certificate)
+                )?;
+                return Ok(Outcome::Success);
+            }
+            ir_sat::spec::axioms::AxiomVerdict::ReplayedCounterexample(mismatch) => {
+                *decision = evidence::VerificationResult::Counterexample;
+                writeln!(out, "COUNTEREXAMPLE (ReplayedCounterexample): reproduced on original binary")?;
+                let witness = contract::encode_witness(&mismatch, &contract, aligned, None)?;
+                if let Some(file) = options.counterexample {
+                    fs::write(file, &witness)?;
+                }
+                if let Some(record) = record {
+                    record["witness_provenance"] = "ReplayedOriginalBodies".into();
+                    record["witness"] = serde_json::from_slice(&witness)?;
+                }
+                out.write_all(&witness)?;
+                return Ok(Outcome::Counterexample);
+            }
+            ir_sat::spec::axioms::AxiomVerdict::AbstractCountermodel {
+                reasons,
+                assignments,
+                dispatched_target,
+            } => {
+                let reasons_json: Vec<String> = reasons.iter().map(|r| format!("{r:?}")).collect();
+                let assign_json: serde_json::Map<String, serde_json::Value> = assignments
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::json!(format!("{:#x}", v.low_u64()))))
+                    .collect();
+                writeln!(
+                    out,
+                    "AbstractCountermodel: not reproduced concretely (reasons={reasons_json:?})"
+                )?;
+                if let Some(record) = record {
+                    record["witness_provenance"] = "Abstract".into();
+                    record["failure_kind"] = "AbstractCountermodel".into();
+                    record["reasons"] = serde_json::json!(reasons_json);
+                    record["assignments"] = serde_json::Value::Object(assign_json);
+                    if let Some(t) = dispatched_target {
+                        record["dispatched_target"] = serde_json::json!(format!("{:#x}", t.pc));
+                    }
+                }
+                return Ok(Outcome::NotProved);
+            }
         }
     }
     if let Some(record) = record {

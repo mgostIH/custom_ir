@@ -125,6 +125,7 @@ pub(super) struct Host<'a> {
     stores: &'a mut Vec<Store>,
     windows: [FastRegion<'a>; MAX_FAST_REGIONS],
     window_count: usize,
+    undef_flags: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
 }
 
 impl<'a> Host<'a> {
@@ -135,6 +136,18 @@ impl<'a> Host<'a> {
         registers: &'a mut BTreeMap<RegId, Bits>,
         stores: &'a mut Vec<Store>,
         fast_count: usize,
+    ) -> Self {
+        Self::with_undef_flags(contract, bus, memory, registers, stores, fast_count, &[])
+    }
+
+    pub(super) fn with_undef_flags(
+        contract: &'a Contract,
+        bus: Bus,
+        memory: &'a [Backing],
+        registers: &'a mut BTreeMap<RegId, Bits>,
+        stores: &'a mut Vec<Store>,
+        fast_count: usize,
+        undef_flags: &[u16],
     ) -> Self {
         let alignment = match bus {
             Bus::Flat => FastAlignment::AccessAlign,
@@ -159,7 +172,9 @@ impl<'a> Host<'a> {
             };
             window_count += 1;
         }
-        Self { contract, bus, memory, registers, stores, windows, window_count }
+        let undef_flags = (!undef_flags.is_empty())
+            .then(|| std::cell::RefCell::new(undef_flags.iter().copied().collect()));
+        Self { contract, bus, memory, registers, stores, windows, window_count, undef_flags }
     }
 
     /// The register bank as the run has left it so far.
@@ -209,6 +224,14 @@ impl MachineEnv for Host<'_> {
             Event::WriteReg(reg, value) => {
                 self.registers.insert(reg, value.clone());
                 Ok(None)
+            }
+            Event::ReadInput(0, Width::B16) => {
+                if let Some(queue) = &self.undef_flags
+                    && let Some(val) = queue.borrow_mut().pop_front()
+                {
+                    return Ok(Some(Bits::from_u64(Width::B16, u64::from(val))));
+                }
+                Err("unconfigured input 0".into())
             }
             Event::ReadInput(id, _) => Err(format!("unconfigured input {id}")),
             Event::Trap(reason) => Err(format!("unhandled trap {reason}")),

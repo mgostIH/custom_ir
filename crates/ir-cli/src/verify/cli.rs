@@ -51,6 +51,8 @@ Options:\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
   --callee-summary DIR                     reopen and admit v3 callee proofs against the live image\n\
+  --axioms FILE.json                       bind typed Axiom/ConditionalDispatch premises to call sites\n\
+                                           (stamps proof strictly Conditional with premise_ids)\n\
   --export-summary DIR                     publish a v3 receipt DAG, or an empirical-only fuzz report\n\
   --guarded-return rOUT:rIN:MIN            export a proved bound: on normal exit, rOUT < entry(rIN)\n\
                                            under entry(rIN) >= MIN. Supply a true (1) spec, matching\n\
@@ -109,6 +111,8 @@ pub(super) struct Options<'a> {
     pub trace_obligations: bool,
     /// Reopen checked callee evidence against the same live image.
     pub callee_summary: Option<&'a Path>,
+    /// Bind typed `Axiom` / `ConditionalDispatch` premises to binary call sites.
+    pub axioms: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +127,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
     let (mut export_summary, mut entry_range, mut invariant, mut callee_summary) = (None, None, None, None);
+    let mut axioms = None;
     let mut guarded_return = None;
     let mut exact = ExactLimits::default();
     let mut diff = DifferentialOptions::default();
@@ -170,6 +175,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--export-summary" => export_summary = Some(Path::new(value()?)),
             "--guarded-return" => guarded_return = Some(parse_guarded_return(value()?)?),
             "--callee-summary" => callee_summary = Some(Path::new(value()?)),
+            "--axioms" => axioms = Some(Path::new(value()?)),
             "--replay" => replay = Some(Path::new(value()?)),
             "--seed" => diff.seed = integer(value()?, flag)?,
             "--cases" => diff.cases = size(value()?, flag)?,
@@ -298,9 +304,16 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             return Err("--callee-summary needs a lossless real ELF symbol or entry".into());
         }
     }
+    if axioms.is_some() && !matches!(check, Check::Exact { .. }) {
+        return Err("--axioms requires --sat".into());
+    }
+    if axioms.is_some() && (houdini || export_summary.is_some() || proof_dir.is_some()) {
+        return Err("--axioms yields Conditional verification verdicts and cannot export Closed receipts".into());
+    }
     Ok(Some(Options {
         input, check, aligned, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
         callee_summary,
+        axioms,
         guarded_return,
         json, exact_total: seen.contains("--require"),
     }))

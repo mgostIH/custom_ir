@@ -18,6 +18,7 @@ pub mod body;
 pub mod codeptr;
 pub mod discover;
 pub mod effects;
+pub mod elf;
 pub mod error;
 mod fx;
 pub mod extract;

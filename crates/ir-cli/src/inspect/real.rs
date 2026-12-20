@@ -67,7 +67,7 @@ fn runtime_data(flags: object::SectionFlags, file_backed: bool) -> bool {
         && (file_backed || sh_flags & object::elf::SHF_WRITE == object::elf::SHF_WRITE)
 }
 
-pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
         return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
@@ -144,7 +144,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
         let scoped = callee_index.is_some() && super::executable::compact_pseudo(options);
         let map = cartridge_map(&cartridge, &catalog, scoped)?;
-        super::inspect_static(out, options, Inspection {
+        let r = super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
@@ -159,7 +159,19 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
             resources: None,
-        }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads)
+        }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
+        if r.is_ok() && let Some(receipts) = receipts {
+            let image = crate::image_bytes::Image::Real {
+                digest: digest.clone(),
+                bytes: rom.clone(),
+                elf: Some(elf_bytes.clone()),
+                path: dir.to_path_buf(),
+            };
+            let session = crate::check::Session::load(receipts, &image, Some(&cartridge), None, options.project.as_ref())
+                .map_err(|e| format!("receipt admission failed: {e}"))?;
+            session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+        }
+        r
     }
 }
 

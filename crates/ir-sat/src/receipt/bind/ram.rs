@@ -185,9 +185,14 @@ impl RamPlan {
     /// SP recovery on each feasible return, including the root's dynamic RET.
     pub fn check_call_coverage(&self) -> Result<(), Refusal> {
         let gba_return_encoding = |source: &ir_core::provenance::SourceInst| {
-            // Mirrors arch_gba::is_return_encoding (arch-gba is a dev-dep only in ir-sat).
+            // Mirrors arch_gba::is_return_encoding, plus Thumb `bx r0..r7` (`& 0xffc7 == 0x4700`,
+            // e.g. `agbcc`'s `pop {r1}; bx r1` = 0x4708). Excludes `bx r8..r13` and `bx pc` (0x4778).
+            // `equiv::ram` still proves the target equals entry LR (with mode bit) and restores SP.
             match (source.address.context.0, &*source.bytes) {
-                (1, [lo, hi]) => matches!(u16::from_le_bytes([*lo, *hi]), 0x4770 | 0x46f7 | 0xbd00..=0xbdff),
+                (1, [lo, hi]) => {
+                    let half = u16::from_le_bytes([*lo, *hi]);
+                    matches!(half, 0x4770 | 0x46f7 | 0xbd00..=0xbdff) || (half & 0xffc7) == 0x4700
+                }
                 (0, [a, b, c, d]) => {
                     let raw = u32::from_le_bytes([*a, *b, *c, *d]);
                     raw >> 28 != 15 && (matches!(raw & 0x0fff_ffff, 0x012f_ff1e | 0x01a0_f00e | 0x049d_f004) || raw & 0x0fff_8000 == 0x08bd_8000)
@@ -374,5 +379,87 @@ impl RamActivation {
             plan.bodies.observation.host.address == AddressRule::X86Canonical48,
             value,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thumb_program(halfwords: &[u16]) -> Result<Program, Refusal> {
+        let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_0000 };
+        let sites: Vec<_> = (0..halfwords.len())
+            .map(|i| Address { context: arch_gba::THUMB, pc: 0x0800_0000 + (i as u64) * 2 })
+            .collect();
+        Program::linked(
+            MachineKind::GbaAapcs,
+            &arch_gba::AAPCS,
+            &arch_gba::Gba,
+            0x0800_0000,
+            &bytes,
+            entry,
+            &sites,
+        )
+        .map_err(Refusal::Invalid)
+    }
+
+    #[test]
+    fn thumb_bx_r1_preflight_admits_r0_to_r7_and_excludes_bx_pc() -> Result<(), Refusal> {
+        // Positive: `push {lr}; pop {r1}; bx r1` (agbcc epilogue `0x4708`).
+        let ok = thumb_program(&[0xb500, 0xbc02, 0x4708])?;
+        let plan = RamPlan::originals(ok, [])?;
+        assert!(plan.check_call_coverage().is_ok());
+
+        // Negative: `bx pc` (`0x4778`) is NOT a valid return encoding and is refused in preflight.
+        let bx_pc = thumb_program(&[0x4778])?;
+        let bad_plan = RamPlan::originals(bx_pc, [])?;
+        assert_eq!(bad_plan.check_call_coverage().err(), Some(Refusal::OpenControl));
+        Ok(())
+    }
+
+    #[test]
+    fn thumb_non_lr_bx_r1_is_refused_by_ram_equivalence() -> Result<(), String> {
+        use crate::equiv::{RamContract, RamLimits, verify_ram_equivalence};
+        // Good: `push {lr}; pop {r1}; bx r1` returns to caller LR with restored SP.
+        let good = thumb_program(&[0xb500, 0xbc02, 0x4708]).map_err(|e| e.to_string())?;
+        // Bad 1: `adds r1, r0, #0; bx r1` (ARMv4T mov r1, r0) jumps to a non-LR target!
+        let bad_target = thumb_program(&[0x1c01, 0x4708]).map_err(|e| e.to_string())?;
+        // Bad 2: `push {lr}; ldr r1, [sp]; bx r1` returns to LR without restoring SP!
+        let bad_sp = thumb_program(&[0xb500, 0x9900, 0x4708]).map_err(|e| e.to_string())?;
+        let good_plan = RamPlan::originals(good, []).map_err(|e| e.to_string())?;
+        let bad_target_plan = RamPlan::originals(bad_target, []).map_err(|e| e.to_string())?;
+        let bad_sp_plan = RamPlan::originals(bad_sp, []).map_err(|e| e.to_string())?;
+        assert!(bad_target_plan.check_call_coverage().is_ok());
+        assert!(bad_sp_plan.check_call_coverage().is_ok());
+
+        let stack = Some(crate::equiv::PrivateStack { sp: arch_gba::SP, frame: 16, alignment: 4 });
+        // Self-equivalence on valid `push {lr}; pop {r1}; bx r1` proves cleanly (`Ok(None)`).
+        let ans_ok = verify_ram_equivalence(
+            good_plan.original(),
+            good_plan.original(),
+            &RamContract { calls: [Some(&good_plan), Some(&good_plan)], private_stack: stack },
+            RamLimits::default(),
+        )?;
+        assert!(ans_ok.is_none(), "expected proved (None) for valid agbcc epilogue, got {ans_ok:?}");
+
+        // Non-LR `bx r1` MUST NOT prove equivalent to the valid return!
+        let ans_bad_target = verify_ram_equivalence(
+            good_plan.original(),
+            bad_target_plan.original(),
+            &RamContract { calls: [Some(&good_plan), Some(&bad_target_plan)], private_stack: stack },
+            RamLimits::default(),
+        );
+        assert!(!matches!(ans_bad_target, Ok(None)), "non-LR bx r1 must not prove equivalent: {ans_bad_target:?}");
+
+        // Wrong-SP `bx r1` MUST NOT prove equivalent to the valid return!
+        let ans_bad_sp = verify_ram_equivalence(
+            good_plan.original(),
+            bad_sp_plan.original(),
+            &RamContract { calls: [Some(&good_plan), Some(&bad_sp_plan)], private_stack: stack },
+            RamLimits::default(),
+        );
+        assert!(!matches!(ans_bad_sp, Ok(None)), "wrong-SP bx r1 must not prove equivalent: {ans_bad_sp:?}");
+        Ok(())
     }
 }

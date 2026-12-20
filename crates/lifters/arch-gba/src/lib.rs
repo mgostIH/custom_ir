@@ -99,6 +99,9 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
 
 /// Conventional BX LR, MOV PC, LR and stack-pop PC encodings. Classification
 /// says nothing about whether LR or the saved return word survived.
+/// Deliberately excludes `bx r0..r7` (which also covers `_call_via_rN` trampolines
+/// in `ir-index` V29 records); receipt preflight in `ir-sat::receipt::bind::ram`
+/// admits `bx r0..r7` separately because `equiv::ram` proves LR + SP recovery.
 pub fn is_return_encoding(source: &SourceInst) -> bool {
     match (source.address.context, &*source.bytes) {
         (THUMB, [lo, hi]) => matches!(u16::from_le_bytes([*lo, *hi]), 0x4770 | 0x46f7 | 0xbd00..=0xbdff),

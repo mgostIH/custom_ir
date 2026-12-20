@@ -331,7 +331,7 @@ pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract 
     ReadonlyContract::Eval { relro, initial_data: options.specialize.include_initial_data }
 }
 
-pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let assume_mxcsr = options.assume_default_mxcsr;
@@ -380,7 +380,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             };
             let ranges = image.decode_ranges();
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
-            run_loaded(out, options, Loaded {
+            let r = run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
                 entry_coverage:image.entry_coverage,
@@ -388,7 +388,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
-            }, elf_listing_decoder(&image, &lifter, options, scoped))
+            }, elf_listing_decoder(&image, &lifter, options, scoped));
+            if r.is_ok() && let Some(receipts) = receipts {
+                let loaded = crate::image_bytes::Image::Elf(image);
+                let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
+                    .map_err(|e| format!("receipt admission failed: {e}"))?;
+                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+            }
+            r
         }
         Kind::Pe => {
             let mut image = pe::Executable::load(&bytes, options.base)?;
@@ -410,57 +417,67 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let leaf_enabled = check_layouts && !options.index.max_functions_explicit;
             let specializing = options.specialize.enabled();
             let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
-            let executable = LoadedExecutable::Pe(&image);
-            let (readonly, readonly_contract) = readonly(executable, options, scoped);
-            let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
-            let purpose = pe_decode_purpose(options);
-            let mappings = image.mappings();
-            let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
-            let project = options.project.as_ref();
-            let restricted;
-            let thunk_readonly = if let Some(project) = project {
-                restricted = project.readonly(&readonly);
-                restricted.as_slice()
-            } else { &readonly };
-            let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
-            let mut objects = Vec::new();
-            let data_ranges = image.data_ranges();
-            let rtti_truncated = if indexing {
-                objects.extend(image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::PeImport) }));
-                let rtti = pe_rtti(&image, &decoder.readonly, &data_ranges);
-                objects.extend(rtti.objects);
-                rtti.truncated
-            } else { false };
-            if options.trace_path.is_some() {
-                options.trace_classes = trace_classes(pe_rtti(&image, &decoder.readonly, &data_ranges).objects);
+            let r = {
+                let executable = LoadedExecutable::Pe(&image);
+                let (readonly, readonly_contract) = readonly(executable, options, scoped);
+                let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
+                let purpose = pe_decode_purpose(options);
+                let mappings = image.mappings();
+                let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
+                let project = options.project.as_ref();
+                let restricted;
+                let thunk_readonly = if let Some(project) = project {
+                    restricted = project.readonly(&readonly);
+                    restricted.as_slice()
+                } else { &readonly };
+                let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
+                let mut objects = Vec::new();
+                let data_ranges = image.data_ranges();
+                let rtti_truncated = if indexing {
+                    objects.extend(image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::PeImport) }));
+                    let rtti = pe_rtti(&image, &decoder.readonly, &data_ranges);
+                    objects.extend(rtti.objects);
+                    rtti.truncated
+                } else { false };
+                if options.trace_path.is_some() {
+                    options.trace_classes = trace_classes(pe_rtti(&image, &decoder.readonly, &data_ranges).objects);
+                }
+                let exports = if indexing {
+                    image.exports.iter().map(|export| ir_index::Export {
+                        name: export.name.clone(), ordinal: Some(export.ordinal),
+                        entry: pe_entry(&image, export).map(Into::into),
+                        forward: match &export.target { pe::ExportTarget::Forwarder(to) => Some(to.clone()), pe::ExportTarget::Address(_) => None },
+                        summary: None,
+                    }).collect()
+                } else { Vec::new() };
+                let import_refs = image.import_table.iter().map(|import| ImportRef {
+                    at: Address { context: LONG, pc: import.address }, library: Some(import.dll.clone()),
+                    name: match &import.name { pe::ImportName::Name(name) => Some(name.clone()), pe::ImportName::Ordinal(_) => None },
+                    ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
+                }).collect();
+                let ranges = image.decode_ranges();
+                let scopes = image.decode_scopes();
+                let thunk = |stub| decoder.bound_thunk(None, stub);
+                run_loaded(out, options, Loaded {
+                    kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
+                    decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
+                        numeric_readonly: numeric.as_deref(), executable: Some(executable),
+                        initial_thunk: Some(ir_index::whole::InitialThunk(&thunk)) },
+                    entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
+                    entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
+                    extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
+                    local_tables: None,
+                    leaf_loader: Some((&decoder, leaf_enabled)), rtti_truncated,
+                    initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
+                }, |root, at| decoder.decode(root, at, purpose))
+            };
+            if r.is_ok() && let Some(receipts) = receipts {
+                let loaded = crate::image_bytes::Image::Pe(image);
+                let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
+                    .map_err(|e| format!("receipt admission failed: {e}"))?;
+                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }
-            let exports = if indexing {
-                image.exports.iter().map(|export| ir_index::Export {
-                    name: export.name.clone(), ordinal: Some(export.ordinal),
-                    entry: pe_entry(&image, export).map(Into::into),
-                    forward: match &export.target { pe::ExportTarget::Forwarder(to) => Some(to.clone()), pe::ExportTarget::Address(_) => None },
-                    summary: None,
-                }).collect()
-            } else { Vec::new() };
-            let import_refs = image.import_table.iter().map(|import| ImportRef {
-                at: Address { context: LONG, pc: import.address }, library: Some(import.dll.clone()),
-                name: match &import.name { pe::ImportName::Name(name) => Some(name.clone()), pe::ImportName::Ordinal(_) => None },
-                ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
-            }).collect();
-            let ranges = image.decode_ranges();
-            let scopes = image.decode_scopes();
-            run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
-                    numeric_readonly: numeric.as_deref(), executable: Some(executable),
-                    initial_thunk: Some(ir_index::whole::InitialThunk(&|stub| decoder.bound_thunk(None, stub))) },
-                entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
-                entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
-                extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
-                local_tables: None,
-                leaf_loader: Some((&decoder, leaf_enabled)), rtti_truncated,
-                initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
-            }, |root, at| decoder.decode(root, at, purpose))
+            r
         }
     }
 }

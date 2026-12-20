@@ -8,7 +8,6 @@ use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
     Engine, Entry, Registers, Side, State, Summary, inconclusive, is_false, raw_word, read_bytes, DRAT_ROM_LIMIT,
-    MAX_SYMBOLIC_WORK,
 };
 use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
@@ -410,7 +409,7 @@ pub(super) fn prove_traced(
         term_limit: limits.max_terms,
         ..sat_smt::Config::default()
     };
-    let mut engine = Engine { s: Solver::with_config(config), contract, work: MAX_SYMBOLIC_WORK, tables: Vec::new(), watch: None, open: false };
+    let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let (entry, domain) = engine.entry()?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
     let start = engine.start(binary, &entry, Side::Binary);
@@ -523,7 +522,7 @@ impl Prover<'_> {
             base.memory.clone()
         };
         let path = s.tt();
-        Ok(State { path, values, registers, memory, stores: Vec::new() })
+        Ok(State { path, values, registers, memory, stores: Vec::new(), undef_flags: Vec::new(), entropy_ordinals: BTreeMap::new(), dispatched: Vec::new() })
     }
 
     /// A cut value in `state` (at cut point `header`).

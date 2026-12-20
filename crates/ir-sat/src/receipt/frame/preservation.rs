@@ -482,6 +482,55 @@ impl CheckedFrames {
         }).map(|s| (pe.preferred + u64::from(s.start), s.data)).collect();
         Ok(SeparationBasis { frames: self, image, writable })
     }
+    /// Authenticate an immutable x86-64 SysV ELF64 image and derive its
+    /// executable/writable `PT_LOAD` separation basis. Any forged image bytes,
+    /// wrong ABI, or unbacked/executable mismatch is refused.
+    pub fn elf_basis<'a>(&'a self, file: &'a [u8]) -> Result<SeparationBasis<'a>, Refusal> {
+        use ir_analysis::elf::{PF_W, PF_X, layout};
+        let key = MachineKind::X86SysVElf64.image_key(file);
+        let mut base = None;
+        for p in self.programs.values() {
+            if p.machine() != MachineKind::X86SysVElf64 {
+                return Err(Refusal::AbiMismatch);
+            }
+            if mapped(p)?.image != key {
+                return Err(Refusal::ImageMismatch);
+            }
+            let m = p.machine_body().ok_or(Refusal::BodyMismatch)?;
+            match base {
+                None => base = Some(m.base),
+                Some(prev) if prev != m.base => return Err(Refusal::MappingMismatch),
+                Some(_) => {}
+            }
+        }
+        let base = base.ok_or(Refusal::BodyMismatch)?;
+        let elf = layout(file, base).map_err(|_| Refusal::MappingMismatch)?;
+        for p in self.programs.values() {
+            let m = p.machine_body().ok_or(Refusal::BodyMismatch)?;
+            if !elf.loads.iter().any(|s| {
+                let Some(delta) = m.mapped_start.checked_sub(s.vaddr) else { return false };
+                s.flags & (PF_W | PF_X) == PF_X
+                    && delta.checked_add(m.mapped_len).is_some_and(|end| end <= s.filesz)
+                    && s.offset + delta == m.file_offset
+            }) {
+                return Err(Refusal::MappingMismatch);
+            }
+        }
+        let image = i128::from(elf.image_start)..i128::from(elf.image_end);
+        let writable = elf
+            .loads
+            .iter()
+            .filter(|s| {
+                s.flags & (PF_W | PF_X) == PF_W
+                    && s.filesz == s.memsz
+                    && elf
+                        .relro
+                        .is_none_or(|(rs, re)| s.vaddr + s.memsz <= rs || s.vaddr >= re)
+            })
+            .map(|s| (s.vaddr, s.data))
+            .collect();
+        Ok(SeparationBasis { frames: self, image, writable })
+    }
     pub fn programs(&self) -> &BTreeMap<Address, Program> {
         &self.programs
     }

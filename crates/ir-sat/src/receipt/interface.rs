@@ -385,6 +385,7 @@ pub(super) fn decode(
         loops,
         postcondition,
         calls: None,
+        site_axioms: None,
     };
     let mut request = Request::verification(program, read(&i.spec)?, contract, method)?;
     request.premises = premises;

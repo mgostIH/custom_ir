@@ -48,7 +48,15 @@ pub(super) fn run(
     let image = elf::Executable::load(&raw, None)?;
     let entry = resolve_entry(&image, input.entry)?;
     let prepared = export::prepare_x86(&image, &raw, entry, options.callee_summary, options.lift_budget)?;
-    let contract = contract::read(input.contract, None, options.max_bytes, Some(&arch_x86::SYSV))?;
+    let mut contract = contract::read(input.contract, None, options.max_bytes, Some(&arch_x86::SYSV))?;
+    if let Some(claim) = options.guarded_return {
+        export::predicate(&mut contract, &spec, claim)?;
+        writeln!(
+            out,
+            "Guarded postcondition: entry(r{}) >= {} => exit(r{}) < entry(r{})",
+            claim.divisor, claim.min, claim.result, claim.divisor
+        )?;
+    }
     let mut payload = contract.clone();
     let binary = stack_obligation(&prepared.program, &spec, &mut payload, limits.max_bytes)?;
     if let Some(record) = record {

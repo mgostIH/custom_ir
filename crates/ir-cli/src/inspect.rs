@@ -669,79 +669,21 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }
         Source::Real(RealPath::Checkout(ref dir)) => {
             let resolved = gba_image::checkout(dir.clone())?;
-            let r = real::run(&resolved, &mut options, out);
-            if r.is_ok() && let Some(dir) = &receipts_dir {
-                append_real_receipt_notes(dir, &resolved, options.project.as_ref(), out)?;
-            }
-            r
+            real::run(&resolved, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Real(RealPath::Direct(ref path)) if path.is_dir() => {
-            let r = real::run(path, &mut options, out);
-            if r.is_ok() && let Some(dir) = &receipts_dir {
-                append_real_receipt_notes(dir, path, options.project.as_ref(), out)?;
-            }
-            r
+            real::run(path, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Real(RealPath::Direct(path)) | Source::Rom(path) => {
             if receipts_dir.is_some() { return Err("--receipts requires a paired ELF/ROM directory, ELF, or PE".into()); }
             rom::run(&path, &mut options, out)
         }
         Source::Executable(kind, ref path) => {
-            let r = executable::run(kind, path, &mut options, out);
-            if r.is_ok() && let Some(dir) = &receipts_dir {
-                append_exec_receipt_notes(dir, kind, path, options.base, options.project.as_ref(), out)?;
-            }
-            r
+            executable::run(kind, path, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Hardware { traces } => {
             if receipts_dir.is_some() { return Err("--receipts does not apply to --hardware".into()); }
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }
     }
-}
-
-fn append_real_receipt_notes(
-    receipts: &std::path::Path,
-    checkout: &std::path::Path,
-    project: Option<&Project>,
-    out: &mut impl Write,
-) -> Result<(), String> {
-    let paired = gba_image::read_images(checkout)?
-        .ok_or_else(|| format!("missing paired GBA ELF/ROM in {}", checkout.display()))?;
-    let parsed = gba_image::parse_elf(&paired.elf)?;
-    let cart = gba_image::ExecutableRom::new(&parsed, &paired.rom)?;
-    let digest = target::hex_digest(arch_common::image_sha1(&paired.rom));
-    let image = crate::image_bytes::Image::Real {
-        digest,
-        bytes: paired.rom.clone(),
-        elf: Some(paired.elf.clone()),
-        path: checkout.to_path_buf(),
-    };
-    let session = crate::check::Session::load(receipts, &image, Some(&cart), None, project)
-        .map_err(|e| format!("receipt admission failed: {e}"))?;
-    session.write_pseudo_notes(out).map_err(|e| e.to_string())
-}
-
-fn append_exec_receipt_notes(
-    receipts: &std::path::Path,
-    kind: executable::Kind,
-    path: &std::path::Path,
-    base: Option<u64>,
-    project: Option<&Project>,
-    out: &mut impl Write,
-) -> Result<(), String> {
-    let mut opts = crate::image_bytes::Options::default();
-    let flag = match kind {
-        executable::Kind::Elf => "--elf",
-        executable::Kind::Pe => "--pe",
-    };
-    opts.take(flag, &mut std::iter::once(path.to_string_lossy().into_owned()).peekable())?;
-    if let Some(b) = base {
-        opts.take("--base", &mut std::iter::once(format!("{b:#x}")).peekable())?;
-    }
-    let (image, raw) = opts.load_for_project(true)?;
-    let image = image.ok_or("missing executable image")?;
-    let session = crate::check::Session::load(receipts, &image, None, raw.as_deref(), project)
-        .map_err(|e| format!("receipt admission failed: {e}"))?;
-    session.write_pseudo_notes(out).map_err(|e| e.to_string())
 }

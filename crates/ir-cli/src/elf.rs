@@ -832,6 +832,26 @@ impl Executable {
             .is_some_and(|&(start, end)| start <= address && address.checked_add(len as u64).is_some_and(|past| past <= end))
     }
 
+    /// Transient, single-image static resolution for x86-64 SysV ELF64 frames.
+    /// Rebinds every program against the immutable ELF64 bytes via `elf_basis`
+    /// and never mutates any persisted V29 index.
+    pub fn resolve_frames(
+        file: &[u8],
+        base: Option<u64>,
+        frames: &ir_sat::receipt::frame::CheckedFrames,
+    ) -> Result<Vec<ir_index::whole::FrameResolution>, String> {
+        use ir_index::whole::{FrameDestination, resolve_frames};
+        let image = Self::load(file, base)?;
+        let basis = frames.elf_basis(file).map_err(|e| e.to_string())?;
+        resolve_frames(
+            &basis,
+            &image.readonly(ReadonlyPurpose::StaticDispatch),
+            None,
+            &BTreeSet::new(),
+            FrameDestination::Transient,
+        )
+    }
+
     /// A table cannot be extended across another section or relocated word.
     pub(crate) fn table_data_range(&self, base: u64, stop_at_relocation: bool) -> Option<(u64, u64)> {
         if self.code_end(base).is_some() { return None; }

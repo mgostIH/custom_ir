@@ -11,15 +11,21 @@ use ir_core::ast::{self, Access, Binary, BlockId, Edge, Endian, Function, Op, Op
 use ir_core::provenance::{Address, Site};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
+use crate::receipt::{
+    AbstractReason, Axiom, PremiseId, SymbolId, environment::Stream,
+};
 use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
     RegionKind, Source, Verdict,
-    native::{replay, replay_binary},
+    axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
+    native::{replay_binary, replay_with_undef_flags},
     proof::{Certified, query},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
+/// Mirrors `arch_x86::UNDEFINED_FLAGS` (`arch-x86` is not a dependency of `ir-sat`).
+const X86_UNDEFINED_FLAGS: u32 = 0;
 // Term construction work: bounds scans and constant-folded, wide bitvector operations.
 const MAX_SYMBOLIC_WORK: usize = 32_000_000;
 /// Most addresses per ROM read (its domain, or those touching its table) that the DRAT
@@ -111,14 +117,7 @@ fn miter(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine {
-        s: Solver::with_config(config),
-        contract,
-        work: MAX_SYMBOLIC_WORK,
-        tables: Vec::new(),
-        watch: None,
-        open: false,
-    };
+    let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let (entry, domain) = engine.entry_with_tables(universal_tables)?;
     let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
@@ -163,8 +162,18 @@ fn miter(
         return Err("exact verification incomplete: block or path-state budget exhausted".into());
     }
     let inputs = entry.decode(terms, &model, contract)?;
+    let undef_flags: Vec<u16> = binary_summary
+        .undef_paths
+        .iter()
+        .find(|(path, _)| holds(*path))
+        .map(|(_, vals)| {
+            vals.iter()
+                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    let (binary_outputs, spec_outputs) = replay(binary, spec, contract, &inputs, budget)
+    let (binary_outputs, spec_outputs) = replay_with_undef_flags(binary, spec, contract, &inputs, budget, &undef_flags)
         .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
     if !holds(both_succeeded) {
         return Err("exact SAT input reaches an unsupported symbolic path".into());
@@ -178,6 +187,166 @@ fn miter(
         spec_outputs,
         case: None,
     })))
+}
+
+pub(super) fn miter_with_axioms(
+    left: &Function,
+    right: &Function,
+    contract: &Contract,
+    right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+    limits: ExactLimits,
+) -> Result<AxiomVerdict, String> {
+    use std::collections::BTreeSet;
+    let compare_mode = right_axioms.is_some();
+    if contract
+        .regions
+        .iter()
+        .try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
+        .is_none_or(|bytes| bytes > limits.max_bytes)
+    {
+        return Err("exact mapped byte budget exhausted".into());
+    }
+    contract.validate(left, right)?;
+    let mut premises = BTreeSet::new();
+    let mut declarations = BTreeMap::new();
+    for plan in [contract.site_axioms.as_deref(), right_axioms.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for (&id, ax) in &plan.premises {
+            if let Some(prev) = declarations.insert(id, ax.clone())
+                && crate::receipt::PremiseId::declaration(&prev) != crate::receipt::PremiseId::declaration(ax)
+            {
+                return Err("conflicting axiom declaration across sides".into());
+            }
+            premises.insert(id);
+        }
+    }
+    let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
+    if declarations.values().any(|a| matches!(a, Axiom::External(_))) {
+        return Err("ExternalTransition call-site binding is not supported in miter_with_axioms".into());
+    }
+    let config = Config {
+        tick_limit: Some(limits.max_ticks),
+        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
+        exhaustive_limit: limits.exhaustive_limit,
+        term_limit: limits.max_terms,
+        ..Config::default()
+    };
+    let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
+    engine.compare_mode = compare_mode;
+    for (index, (&id, ax)) in declarations.iter().enumerate() {
+        if let Axiom::Pure(p) = ax {
+            let [codomain] = *p.results else {
+                return Err("pure call-site axiom expects a single scalar result".into());
+            };
+            let dom: Vec<_> = p
+                .arguments
+                .iter()
+                .map(|w| sat_smt::Sort::BitVec(u32::from(w.bits())))
+                .collect();
+            if !dom.is_empty() {
+                let fun = engine.s.declare_fun(
+                    &format!("site_uf_{index}"),
+                    &dom,
+                    sat_smt::Sort::BitVec(u32::from(codomain.bits())),
+                );
+                engine.pure_funs.insert(id, fun);
+            }
+        }
+    }
+    let (entry, domain) = engine.entry_with_tables(false)?;
+    engine.active_axioms = contract.site_axioms.as_deref();
+    engine.run_id = 0;
+    let left_summary = engine.run(left, &entry, Side::Binary, limits)?;
+    engine.active_axioms = right_axioms.as_deref();
+    engine.run_id = 1;
+    let right_summary = engine.run(right, &entry, Side::Spec, limits)?;
+    let s = &mut engine.s;
+    let both_succeeded = s.and2(left_summary.success, right_summary.success);
+    let different = left_summary.different(s, &right_summary);
+    let failed = s.not(both_succeeded);
+    let violation = s.or2(failed, different);
+    s.assert(domain);
+    s.assert(violation);
+    let model = match s.check_sat() {
+        SolveResult::Unsat(UnsatCert::SmtUnsat) => {
+            return Ok(AxiomVerdict::ProvedConditional {
+                certificate: Certificate::SmtUnsat,
+                premises,
+            });
+        }
+        SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => {
+            return Ok(AxiomVerdict::ProvedConditional {
+                certificate: Certificate::Exhaustive { domain_size },
+                premises,
+            });
+        }
+        SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+        SolveResult::Sat(model) => model,
+    };
+    let terms: &Terms = s;
+    let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
+    if holds(left_summary.clipped) || holds(right_summary.clipped) {
+        return Err("exact verification incomplete: block or path-state budget exhausted".into());
+    }
+    let dispatched_target = left_summary
+        .dispatched
+        .iter()
+        .chain(&right_summary.dispatched)
+        .find(|(path, _)| holds(*path))
+        .map(|(_, addr)| *addr);
+    let mut assignments = BTreeMap::new();
+    for (&reg, &term) in &entry.registers {
+        if let Some(val) = model.eval_bv(terms, term) {
+            assignments.insert(format!("r{}", reg.0), bits_of(&val)?);
+        }
+    }
+    for ((stream, ord), &term) in &engine.entropy_draws {
+        if let Some(val) = model.eval_bv(terms, term) {
+            assignments.insert(format!("{stream:?}#{ord}"), bits_of(&val)?);
+        }
+    }
+    if has_entropy {
+        return Ok(AxiomVerdict::AbstractCountermodel {
+            reasons: BTreeSet::from([AbstractReason::Entropy]),
+            assignments,
+            dispatched_target,
+        });
+    }
+    if !holds(both_succeeded) {
+        return Err("exact SAT input reaches an unsupported symbolic path under axioms".into());
+    }
+    let inputs = entry.decode(terms, &model, contract)?;
+    let undef_flags: Vec<u16> = left_summary
+        .undef_paths
+        .iter()
+        .find(|(path, _)| holds(*path))
+        .map(|(_, vals)| {
+            vals.iter()
+                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
+    // Concrete replay against the real original bodies: only emit ReplayedCounterexample
+    // when the concrete witness genuinely reproduces the mismatch.
+    if let Ok((binary_outputs, spec_outputs)) =
+        replay_with_undef_flags(left, right, contract, &inputs, budget, &undef_flags)
+        && binary_outputs != spec_outputs
+    {
+        return Ok(AxiomVerdict::ReplayedCounterexample(Box::new(Counterexample {
+            inputs,
+            binary_outputs,
+            spec_outputs,
+            case: None,
+        })));
+    }
+    Ok(AxiomVerdict::AbstractCountermodel {
+        reasons: BTreeSet::from([AbstractReason::OpaqueExternal]),
+        assignments,
+        dispatched_target,
+    })
 }
 
 /// A binary-only query's answer (see [`reachable_call`], [`reachable_access`]).
@@ -285,14 +454,7 @@ fn query_binary<'a>(
         term_limit: limits.max_terms,
         ..Config::default()
     };
-    let mut engine = Engine {
-        s: Solver::with_config(config),
-        contract,
-        work: MAX_SYMBOLIC_WORK,
-        tables: Vec::new(),
-        watch,
-        open: true,
-    };
+    let mut engine = Engine::new(Solver::with_config(config), contract, watch, true);
     let (entry, domain) = engine.entry()?;
     let summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let s = &mut engine.s;
@@ -373,6 +535,12 @@ struct State {
     registers: Registers,
     memory: Memory,
     stores: Vec<Event>,
+    /// Dynamic sequence of unconstrained `arch_x86::UNDEFINED_FLAGS` (`input 0, bv16`) reads.
+    undef_flags: Vec<Term>,
+    /// Per-source draw ordinal along this execution path (`Axiom::Entropy`).
+    entropy_ordinals: BTreeMap<SymbolId, usize>,
+    /// Dispatched targets chosen by `SiteAxiom::ConditionalDispatch` along this path.
+    dispatched: Vec<Address>,
 }
 
 impl State {
@@ -388,10 +556,13 @@ impl State {
     fn joinable(&self, other: &State) -> bool {
         self.registers.keys().eq(other.registers.keys())
             && self.stores.iter().zip(&other.stores).all(|(a, b)| a.access == b.access)
+            && self.undef_flags.len() == other.undef_flags.len()
+            && self.entropy_ordinals == other.entropy_ordinals
+            && self.dispatched == other.dispatched
     }
 
     fn size(&self) -> usize {
-        self.values.len() + self.registers.len() + self.memory.len() + self.stores.len()
+        self.values.len() + self.registers.len() + self.memory.len() + self.stores.len() + self.undef_flags.len()
     }
 
     /// Folds in `other`, which reached the same point along a disjoint path: each
@@ -418,6 +589,9 @@ impl State {
         for (ours, theirs) in self.stores.iter_mut().zip(other.stores) {
             merge(s, path, &mut ours.address, theirs.address);
             merge(s, path, &mut ours.value, theirs.value);
+        }
+        for (ours, theirs) in self.undef_flags.iter_mut().zip(other.undef_flags) {
+            merge(s, path, ours, theirs);
         }
         self.path = s.or2(self.path, path);
     }
@@ -642,9 +816,39 @@ struct Engine<'a> {
     /// A binary-only query: record the paths an unmodeled operation cuts, which it treats
     /// as open. A proof never succeeds on them and reads nothing more about them.
     open: bool,
+    undef_counter: usize,
+    compare_mode: bool,
+    run_id: usize,
+    active_axioms: Option<&'a SiteAxiomPlan>,
+    pure_funs: BTreeMap<PremiseId, sat_smt::FunId>,
+    entropy_draws: BTreeMap<(Stream, usize), Term>,
+    aux_counter: usize,
 }
 
-impl Engine<'_> {
+impl<'a> Engine<'a> {
+    fn new(s: Solver, contract: &'a Contract, watch: Option<Watch>, open: bool) -> Self {
+        Self {
+            s,
+            contract,
+            work: MAX_SYMBOLIC_WORK,
+            tables: Vec::new(),
+            watch,
+            open,
+            undef_counter: 0,
+            compare_mode: false,
+            run_id: 0,
+            active_axioms: None,
+            pure_funs: BTreeMap::new(),
+            entropy_draws: BTreeMap::new(),
+            aux_counter: 0,
+        }
+    }
+
+    fn fresh_bv(&mut self, prefix: &str, width: u32) -> Term {
+        let id = self.aux_counter;
+        self.aux_counter += 1;
+        self.s.declare_bv(&format!("{prefix}_{id}"), width)
+    }
     fn spend(&mut self, amount: usize) -> Result<(), String> {
         self.work = self
             .work
@@ -756,6 +960,9 @@ impl Engine<'_> {
             registers: entry.registers.clone(),
             memory: entry.memory.clone(),
             stores: Vec::new(),
+            undef_flags: Vec::new(),
+            entropy_ordinals: BTreeMap::new(),
+            dispatched: Vec::new(),
         }
     }
 
@@ -794,11 +1001,37 @@ impl Engine<'_> {
         depths: Depths,
         remaining: &mut usize,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
+        self.explore_invocation_inner(function, block, state, entry, side, limits, cuts, uncut, invocation, None, depths, remaining)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explore_invocation_inner(
+        &mut self,
+        function: &Function,
+        block: usize,
+        state: State,
+        entry: &Entry,
+        side: Side,
+        limits: ExactLimits,
+        cuts: &[bool],
+        uncut: &std::collections::BTreeSet<(usize, usize)>,
+        invocation: Option<Invocation<'_>>,
+        dispatch_return: Option<(RegId, Term, i64)>,
+        depths: Depths,
+        remaining: &mut usize,
+    ) -> Result<(Summary, Vec<(usize, State)>), String> {
         let c = self.contract;
         let (bus, mut exit) = match side {
             Side::Binary => (c.binary_bus, c.binary_exit),
+            Side::Spec if self.compare_mode => (c.binary_bus, c.binary_exit),
             Side::Spec => (c.spec_bus, BinaryExit::Return),
         };
+        if dispatch_return.is_some() {
+            exit = BinaryExit::Indirect(Address {
+                context: ir_core::ast::ContextId(0),
+                pc: 0,
+            });
+        }
         if let Some(inv) = &invocation {
             exit = if inv.binding.program.machine_body().is_some() {
                 BinaryExit::Indirect(inv.binding.invocation.boundary().continuation.resume)
@@ -935,6 +1168,19 @@ impl Engine<'_> {
                         let completes = self.s.not(trap);
                         state.path = self.s.and2(state.path, completes);
                     }
+                    Op::ReadInput(X86_UNDEFINED_FLAGS, ast::Width::B16)
+                        if (matches!(side, Side::Binary) || self.compare_mode)
+                            && self.contract.binary_bus == Bus::Flat =>
+                    {
+                        // Architecturally undefined x86 arithmetic flags (`AF`, etc.):
+                        // model as an unconstrained symbolic bv16 so dead flags verify
+                        // cleanly while any live use is soundly refuted by SMT.
+                        let id = self.undef_counter;
+                        self.undef_counter += 1;
+                        let value = self.s.declare_bv(&format!("undef_flags_{id}"), 16);
+                        state.undef_flags.push(value);
+                        state.values.insert(inst.results[0].id, value);
+                    }
                     Op::ReadInput(..)
                     | Op::Havoc(_)
                     | Op::Trap(_)
@@ -1015,11 +1261,11 @@ impl Engine<'_> {
                 (ast::Term::IndirectJump { context, target }, BinaryExit::Indirect(expected)) => {
                     let context = state.operand(&mut self.s, context);
                     let target = state.operand(&mut self.s, target);
-                    let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
-                    let target_ok = equals_u64(&mut self.s, target, expected.pc);
-                    let matches = self.s.and2(context_ok, target_ok);
-                    self.require_boundary(&mut result, &mut state, matches);
                     if let Some(inv) = &invocation {
+                        let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
+                        let target_ok = equals_u64(&mut self.s, target, expected.pc);
+                        let matches = self.s.and2(context_ok, target_ok);
+                        self.require_boundary(&mut result, &mut state, matches);
                         if let Some((sp, entry_sp)) = inv.sp {
                             let after = state.registers.get(&sp).ok_or("missing return SP")?;
                             let after = *after;
@@ -1048,7 +1294,22 @@ impl Engine<'_> {
                             self.require_boundary(&mut result, &mut state, matches);
                         }
                         result.resumed.push((state, depths));
+                    } else if let Some((sp, entry_sp, adjust)) = dispatch_return {
+                        if adjust != 0
+                            && let Some(&after) = state.registers.get(&sp)
+                        {
+                            let w = self.s.width(after);
+                            let delta = self.s.bv_u64(adjust as u64, w);
+                            let expected_sp = self.s.bvadd(entry_sp, delta);
+                            let sp_ok = self.s.eq(after, expected_sp);
+                            self.require_boundary(&mut result, &mut state, sp_ok);
+                        }
+                        result.resumed.push((state, depths));
                     } else {
+                        let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
+                        let target_ok = equals_u64(&mut self.s, target, expected.pc);
+                        let matches = self.s.and2(context_ok, target_ok);
+                        self.require_boundary(&mut result, &mut state, matches);
                         self.finish(&mut result, state, &[], entry, side)?;
                     }
                 }
@@ -1058,7 +1319,201 @@ impl Engine<'_> {
                 (ast::Term::Return(_), BinaryExit::Indirect(_))
                 | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
                 | (ast::Term::TrapExit(_), _) => {}
-                (ast::Term::Call { continuation, .. }, _) => {
+                (ast::Term::Call { target, continuation, .. }, _) => {
+                    if let Some(axiom_plan) = self.active_axioms
+                        && let Some(site_axiom) = axiom_plan.get(owner, BlockId(block as u32))
+                    {
+                        match site_axiom {
+                            SiteAxiom::Pure {
+                                premise,
+                                symbol,
+                                arg_regs,
+                                result_regs,
+                                preserved,
+                                stack_pointer,
+                                stack_adjust,
+                                ..
+                            } => {
+                                let args: Vec<Term> = arg_regs
+                                    .iter()
+                                    .zip(symbol.arguments.iter())
+                                    .map(|(r, w)| {
+                                        let raw = *state
+                                            .registers
+                                            .get(r)
+                                            .ok_or("missing argument register for pure axiom")?;
+                                        let rw = self.s.width(raw);
+                                        let tw = u32::from(w.bits());
+                                        Ok(if rw == tw {
+                                            raw
+                                        } else if rw > tw {
+                                            self.s.extract(raw, tw - 1, 0)
+                                        } else {
+                                            self.s.zext(raw, tw - rw)
+                                        })
+                                    })
+                                    .collect::<Result<_, String>>()?;
+                                let result_term = if let Some(&fun) = self.pure_funs.get(premise) {
+                                    self.s.apply(fun, &args)
+                                } else {
+                                    let [w] = *symbol.results else {
+                                        return Err("pure axiom expects scalar result".into());
+                                    };
+                                    self.fresh_bv("pure_nullary", u32::from(w.bits()))
+                                };
+                                let regs: Vec<_> = state.registers.keys().copied().collect();
+                                for r in regs {
+                                    if preserved.contains(&r)
+                                        || result_regs.contains(&r)
+                                        || *stack_pointer == Some(r)
+                                    {
+                                        continue;
+                                    }
+                                    let w = self.s.width(state.registers[&r]);
+                                    let clobber = self.fresh_bv("clobber", w);
+                                    state.registers.insert(r, clobber);
+                                }
+                                if let Some(&res_reg) = result_regs.first() {
+                                    let dst_w = self
+                                        .contract
+                                        .registers
+                                        .get(&res_reg)
+                                        .map(|i| u32::from(i.width().bits()))
+                                        .or_else(|| state.registers.get(&res_reg).map(|&t| self.s.width(t)))
+                                        .unwrap_or_else(|| self.s.width(result_term));
+                                    let src_w = self.s.width(result_term);
+                                    let out = if src_w == dst_w {
+                                        result_term
+                                    } else if src_w < dst_w {
+                                        self.s.zext(result_term, dst_w - src_w)
+                                    } else {
+                                        self.s.extract(result_term, dst_w - 1, 0)
+                                    };
+                                    state.registers.insert(res_reg, out);
+                                }
+                                if let Some(sp) = *stack_pointer
+                                    && *stack_adjust != 0
+                                    && let Some(&cur) = state.registers.get(&sp)
+                                {
+                                    let w = self.s.width(cur);
+                                    let delta = self.s.bv_u64(*stack_adjust as u64, w);
+                                    let next = self.s.bvadd(cur, delta);
+                                    state.registers.insert(sp, next);
+                                }
+                                let work = paths.edge(&mut self.s, function, from, depths, state, continuation);
+                                self.spend(work)?;
+                                continue;
+                            }
+                            SiteAxiom::Entropy {
+                                source,
+                                result_reg,
+                                preserved,
+                                stack_pointer,
+                                stack_adjust,
+                                ..
+                            } => {
+                                let ord = state.entropy_ordinals.entry(source.id).or_default();
+                                let draw_idx = *ord;
+                                *ord += 1;
+                                let stream = Stream::new(self.run_id, source.id, source.coupling);
+                                let value = if let Some(&existing) = self.entropy_draws.get(&(stream, draw_idx)) {
+                                    existing
+                                } else {
+                                    let fresh = self.fresh_bv("entropy", u32::from(source.width.bits()));
+                                    self.entropy_draws.insert((stream, draw_idx), fresh);
+                                    fresh
+                                };
+                                let regs: Vec<_> = state.registers.keys().copied().collect();
+                                for r in regs {
+                                    if preserved.contains(&r)
+                                        || r == *result_reg
+                                        || *stack_pointer == Some(r)
+                                    {
+                                        continue;
+                                    }
+                                    let w = self.s.width(state.registers[&r]);
+                                    let clobber = self.fresh_bv("clobber", w);
+                                    state.registers.insert(r, clobber);
+                                }
+                                let dst_w = self
+                                    .contract
+                                    .registers
+                                    .get(result_reg)
+                                    .map(|i| u32::from(i.width().bits()))
+                                    .or_else(|| state.registers.get(result_reg).map(|&t| self.s.width(t)))
+                                    .unwrap_or_else(|| self.s.width(value));
+                                let src_w = self.s.width(value);
+                                let out = if src_w == dst_w {
+                                    value
+                                } else if src_w < dst_w {
+                                    self.s.zext(value, dst_w - src_w)
+                                } else {
+                                    self.s.extract(value, dst_w - 1, 0)
+                                };
+                                state.registers.insert(*result_reg, out);
+                                if let Some(sp) = *stack_pointer
+                                    && *stack_adjust != 0
+                                    && let Some(&cur) = state.registers.get(&sp)
+                                {
+                                    let w = self.s.width(cur);
+                                    let delta = self.s.bv_u64(*stack_adjust as u64, w);
+                                    let next = self.s.bvadd(cur, delta);
+                                    state.registers.insert(sp, next);
+                                }
+                                let work = paths.edge(&mut self.s, function, from, depths, state, continuation);
+                                self.spend(work)?;
+                                continue;
+                            }
+                            SiteAxiom::ConditionalDispatch {
+                                targets,
+                                stack_pointer,
+                                stack_adjust,
+                                ..
+                            } => {
+                                let target_term = state.operand(&mut self.s, target);
+                                let saved = std::mem::take(&mut state.values);
+                                let sp_info = stack_pointer.and_then(|sp| {
+                                    state.registers.get(&sp).copied().map(|before| (sp, before, *stack_adjust))
+                                });
+                                for (target_addr, target_body) in targets.iter() {
+                                    let matches = equals_u64(&mut self.s, target_term, target_addr.pc);
+                                    let path = self.s.and2(state.path, matches);
+                                    if is_false(&self.s, path) {
+                                        continue;
+                                    }
+                                    let mut child = self.fork(&state)?;
+                                    child.path = path;
+                                    child.dispatched.push(*target_addr);
+                                    let mut child_depths = depths.clone();
+                                    child_depths.step();
+                                    let (nested, _) = self.explore_invocation_inner(
+                                        target_body,
+                                        0,
+                                        child,
+                                        entry,
+                                        side,
+                                        limits,
+                                        &[],
+                                        &Default::default(),
+                                        None,
+                                        sp_info,
+                                        child_depths,
+                                        remaining,
+                                    )?;
+                                    paths.clipped = self.s.or2(paths.clipped, nested.clipped);
+                                    result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
+                                    result.calls.extend(nested.calls);
+                                    result.touched.extend(nested.touched);
+                                    for (mut returned, depth) in nested.resumed {
+                                        returned.values.clone_from(&saved);
+                                        let work = paths.edge(&mut self.s, function, from, depth, returned, continuation);
+                                        self.spend(work)?;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let Some(plan) = c.calls.as_deref().filter(|_| matches!(side, Side::Binary)) else {
                         result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
@@ -1458,6 +1913,7 @@ impl Engine<'_> {
         }
         let registers = match side {
             Side::Binary => &state.registers,
+            Side::Spec if self.compare_mode => &state.registers,
             Side::Spec => &entry.registers,
         };
         for id in &self.contract.preserved {
@@ -1471,6 +1927,12 @@ impl Engine<'_> {
                 .map(|e| (self.s.width(e.address) + self.s.width(e.value)) as usize + 33)
                 .sum::<usize>();
         self.spend(bits)?;
+        if !state.undef_flags.is_empty() {
+            summary.undef_paths.push((state.path, state.undef_flags));
+        }
+        for addr in state.dispatched {
+            summary.dispatched.push((state.path, addr));
+        }
         summary.finish(&mut self.s, state.path, values, state.stores);
         Ok(())
     }
@@ -1544,6 +2006,8 @@ struct Summary {
     unsupported: Term,
     values: Vec<Term>,
     stores: Vec<Slot>,
+    undef_paths: Vec<(Term, Vec<Term>)>,
+    dispatched: Vec<(Term, Address)>,
 }
 
 impl Summary {
@@ -1559,6 +2023,8 @@ impl Summary {
             unsupported: none,
             values: Vec::new(),
             stores: Vec::new(),
+            undef_paths: Vec::new(),
+            dispatched: Vec::new(),
         }
     }
 
@@ -1651,14 +2117,7 @@ mod tests {
             ir_core::text::parse("fn @g() -> () { entry:\n %u: bv32 = read_reg[5, bv32]\n ret }").expect("parses");
         let contract = Contract::default();
         for open in [false, true] {
-            let mut engine = Engine {
-                s: Solver::new(),
-                contract: &contract,
-                work: MAX_SYMBOLIC_WORK,
-                tables: Vec::new(),
-                watch: None,
-                open,
-            };
+            let mut engine = Engine::new(Solver::new(), &contract, None, open);
             let (entry, _) = engine.entry().expect("an empty contract has an entry state");
             let summary = engine
                 .run(&binary, &entry, Side::Binary, ExactLimits::default())

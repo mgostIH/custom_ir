@@ -66,7 +66,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("check", "check_bounds", "bounds:query use-caller-ranges synthesize"),
     ("check", "check_assert", "assert:query synthesize"),
     ("check", "check_depends_on", "depends-on:query"),
-    ("compare", "compare_functions", "left-ir right-ir format observe register:registers zero-extend private-stack left-table right-table max-blocks assert reach bounds"),
+    ("compare", "compare_functions", "left-ir right-ir format observe register:registers zero-extend private-stack left-table right-table max-blocks assert reach bounds axioms left-axioms right-axioms"),
 ];
 
 // Help suggests additional candidates, not parser membership. Probe every
