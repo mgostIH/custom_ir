@@ -96,6 +96,7 @@ impl<'a> Task<'a> {
         stack_contract: Option<spec::Contract>,
     ) -> Result<Self, Refusal> {
         let domain = &r.domain;
+        interface::validate_registers(domain)?;
         if !domain.registers.is_sorted_by(|l, r| l.0 < r.0) || !domain.regions.is_sorted_by(|l, r| l.base < r.base) {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }

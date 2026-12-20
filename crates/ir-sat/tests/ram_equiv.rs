@@ -715,6 +715,35 @@ fn opaque(left: &Function, right: &Function, stack: Option<PrivateStack>, equiva
     Ok(())
 }
 
+#[test]
+fn abstract_replies_retain_sparse_ram_and_both_occurrence_clocks() -> Result<(),String> {
+    let source = environment::external(SymbolId::new(0,7),[RegId(7),RegId(6),RegId(7)],[],Coupling::SharedChannel(ChannelId(5)));
+    assert_eq!(&*source.arguments,&[RegId(6),RegId(7)]);
+    let body = |out:&str| parse(&format!("fn @draw() -> bv8 {{ entry:
+        %a:bv8 = read_mem[bv8, le, align=1] 16:bv64
+        write_reg[7,bv8] %a
+        %r:bv8 = read_input[1,bv8]
+        write_reg[6,bv8] %r
+        call 1:bv32, 0x2000:bv32, back
+    back:
+        %b:bv8 = read_mem[bv8, le, align=1] 17:bv64
+        device_write[2,bv8] %b
+        %after:bv8 = read_reg[7,bv8]
+        %x:bv8 = and %a, %b
+        %y:bv8 = and %x, %r
+        %z:bv8 = and %y, %after
+        ret {out}
+    }}"));
+    let Answer::Abstract(m) = verify_ram_conditional(&body("%z")?, &body("0:bv8")?, &FLAT, RamLimits::default(), &source)?
+        else { panic!("external replies must remain abstract") };
+    let ram = m.ram.expect("structured assignment");
+    let initial = ram.initial.memory.get(&16).copied().or(ram.initial.default_byte).expect("initial byte");
+    let replacement = ram.external[&(environment::Stream::Shared(5),0)].memory.as_ref().expect("external RAM");
+    let after = replacement.bytes.get(&17).copied().or(replacement.default_byte).expect("replacement byte");
+    assert_ne!(initial & after & ram.reads[&(0,Width::B8)].low_u64() as u8 & ram.replacements[&2][&RegId(7)].low_u64() as u8,0);
+    Ok(())
+}
+
 /// Spills `x` below the stack pointer, calls out with r0 = x, and adds the reloaded spill
 /// to the callee's r0.
 const SPILL_ACROSS_CALL: &str = "fn @spill(%x: bv32) -> bv32 {

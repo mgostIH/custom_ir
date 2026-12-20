@@ -303,7 +303,7 @@ pub(crate) use cfg::{check_alignment_at, open_transfer, open_transfer_except, pc
 pub use cli::{USAGE, run_to};
 pub(crate) use lift::check_inline;
 pub(crate) use parse::{Operand2, assertion_atom, integer, register, register_name, resolve_operand};
-pub(crate) use receipts::{Session, binding_report};
+pub(crate) use receipts::{Session, binding_report, binding_rows};
 pub(crate) use render::{
     explain_steps, hex, tactic_steps, witness_json, write_analysis_error, write_error, write_text_error,
 };

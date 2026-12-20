@@ -4,7 +4,7 @@
 use super::*;
 use ir_analysis::{
     codeptr::flow::{self, Body, Path},
-    frame::{FrameContract, recover_with_contract},
+    frame::{FrameContract, ReturnEvidence, ReturnVerdict, recover_with_contract},
 };
 use ir_core::ast::{Binary, Endian, Width};
 use std::{num::NonZeroU64, ops::Range};
@@ -43,15 +43,21 @@ pub struct ActualBindings<'a> {
     pub target: Address,
     pub arguments: &'a [(RegId, Path)],
 }
+/// Bound to this exact inventory of originals. A section is a storage extent,
+/// not a heap allocation inferred from an observed write or a caller's slice.
 pub struct SeparationBasis<'a> {
-    /// Loader-owned writable data, not a byte count inferred from a use.
-    pub writable: &'a [(u64, &'a [u8])],
-    pub frame: FrameContract,
+    frames: &'a CheckedFrames,
+    image: Range<i128>,
+    writable: Vec<(u64, &'a [u8])>,
+}
+impl<'a> SeparationBasis<'a> {
+    pub fn frames(&self) -> &'a CheckedFrames { self.frames }
+    pub fn writable(&self) -> &[(u64, &'a [u8])] { &self.writable }
 }
 pub struct PreservationRequest<'a> {
     pub protected: &'a [ProtectedCell],
     pub bindings: ActualBindings<'a>,
-    pub basis: SeparationBasis<'a>,
+    pub basis: &'a SeparationBasis<'a>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum PreservationRefusal {
@@ -106,6 +112,7 @@ pub struct CheckedFrames {
     programs: BTreeMap<Address, Program>,
     flow: BTreeMap<Address, Body>,
     reservations: BTreeMap<(Address, BlockId), ByteSpan>,
+    returns: BTreeSet<(Address, BlockId)>,
 }
 
 fn mapped(p: &Program) -> Result<&MappedBody, Refusal> {
@@ -217,6 +224,7 @@ impl Plan {
         let abi = root.stack_abi().ok_or(Refusal::AbiMismatch)?;
         let mut flow = BTreeMap::new();
         let mut reservations = BTreeMap::new();
+        let mut returns = BTreeSet::new();
         let mut spans = BTreeMap::new();
         let mut direct = BTreeMap::<Address, BTreeMap<Address, Vec<BlockId>>>::new();
         for (&at, p) in &live {
@@ -256,13 +264,17 @@ impl Plan {
             if Some(m.base) != root.machine_body().map(|b| b.base) {
                 return Err(Refusal::MappingMismatch);
             }
-            if !m.calls.is_empty()
-                && let Ok(frame) = recover_with_contract(
-                    p.original().function(),
-                    abi,
-                    FrameContract::AbiPrivateLocals,
-                )
-            {
+            if let Ok(frame) = recover_with_contract(
+                p.original().function(), abi, FrameContract::AbiPrivateLocals,
+            ) {
+                for &id in frame.machine_returns.keys() {
+                    if m.ordinary_ret(Site::Term(id)) && matches!(frame.return_verdict(id),
+                        ReturnVerdict::ProvedMachineReturn(ReturnEvidence {
+                            entry_slot_intact: true, exit_sp: Some(8), ..
+                        })) {
+                        returns.insert((at, id));
+                    }
+                }
                 for &id in m.calls.keys() {
                     if let Ok(stack) = reservation(p, id, &frame) {
                         reservations.insert((at, id), stack);
@@ -368,6 +380,7 @@ impl Plan {
             programs: live,
             flow,
             reservations,
+            returns,
         })
     }
 }
@@ -438,6 +451,37 @@ fn reservation(
 }
 
 impl CheckedFrames {
+    /// Only preferred-base, fully backed writable non-code sections. Reject
+    /// images requiring import, TLS or configuration slot binding: those can
+    /// carve loader-owned holes in an otherwise writable section.
+    pub fn pe_basis<'a>(&'a self, file: &'a [u8]) -> Result<SeparationBasis<'a>, Refusal> {
+        use ir_analysis::pe::{EXECUTE, WRITE, layout};
+        let pe = layout(file, None).map_err(|_| Refusal::MappingMismatch)?;
+        let key = MachineKind::X86Win64Pe32Plus.image_key(file);
+        if pe.directories.as_chunks::<8>().0.iter().enumerate().any(|(i, dir)|
+            !matches!(i, 0 | 3 | 4 | 5) && *dir != [0; 8]) {
+            return Err(Refusal::MappingMismatch);
+        }
+        for p in self.programs.values() {
+            if p.machine() != MachineKind::X86Win64Pe32Plus || mapped(p)?.image != key {
+                return Err(Refusal::ImageMismatch);
+            }
+            let m = p.machine_body().ok_or(Refusal::BodyMismatch)?;
+            if m.base != pe.preferred || !pe.sections.iter().any(|s| {
+                let Some(delta) = m.mapped_start.checked_sub(pe.preferred + u64::from(s.start)) else { return false };
+                s.flags & (WRITE | EXECUTE) == EXECUTE
+                    && delta.checked_add(m.mapped_len).is_some_and(|end| end <= s.data.len() as u64)
+                    && u64::from(s.offset) + delta == m.file_offset
+            }) {
+                return Err(Refusal::MappingMismatch);
+            }
+        }
+        let image = i128::from(pe.preferred)..i128::from(pe.preferred) + i128::from(pe.image_size);
+        let writable = pe.sections.iter().filter(|s| {
+            s.flags & (WRITE | EXECUTE) == WRITE && s.data.len() == s.size as usize
+        }).map(|s| (pe.preferred + u64::from(s.start), s.data)).collect();
+        Ok(SeparationBasis { frames: self, image, writable })
+    }
     pub fn programs(&self) -> &BTreeMap<Address, Program> {
         &self.programs
     }
@@ -501,7 +545,7 @@ impl CheckedFrames {
                     return Err(Reject::UnknownGeneration);
                 };
                 if machine.calls.len() != calls
-                    || !machine.ordinary_ret(Site::Term(*end))
+                    || !self.returns.contains(&(owner, *end))
                     || !body.direct_tails.is_empty()
                     || body.blocks.iter().any(|b| {
                         b.clobber.is_some()
@@ -570,6 +614,7 @@ impl CheckedFrames {
             bindings: b,
             basis,
         } = request;
+        if !std::ptr::eq(basis.frames, self) { return Err(Reject::Subject); }
         let root = protected.first().ok_or(Reject::UnknownGeneration)?.root;
         if protected.len() > 16 {
             return Err(Reject::Budget);
@@ -608,7 +653,6 @@ impl CheckedFrames {
         if root.definition.0 as usize >= owner.blocks.len()
             || owner.single_instance(root.definition, &mut fuel).is_none()
             || !owner.frame_disjoint(tracked)
-            || basis.frame != FrameContract::AbiPrivateLocals
         {
             return Err(Reject::Stack);
         }
@@ -677,7 +721,8 @@ impl CheckedFrames {
         let size = object.bytes.len() as u64;
         let extent = physical(base, 0, size)?;
         let allocation = ByteSpan::absolute(base, size).map_err(|_| Reject::Extent)?;
-        self.stack(root.owner, root.definition)?;
+        let factory = self.stack(root.owner, root.definition)?;
+        let provider = self.stack(root.factory, root.generation)?;
         let stack = self.stack(root.owner, b.site)?;
         let sp = abi.stack_pointer;
         let proof_sp = d
@@ -690,7 +735,16 @@ impl CheckedFrames {
         if proof_sp % u64::from(congruence.modulus) != u64::from(congruence.residue) {
             return Err(Reject::Stack);
         }
-        physical(proof_sp, 0, stack.len.get())?;
+        // The helper's proof coordinate determines the owner's entry SP.
+        // Include both nested reservations and the incoming token/home area.
+        let owner_sp = -i128::from(stack.displacement);
+        let nested = owner_sp + i128::from(factory.displacement) + i128::from(provider.displacement);
+        let bottom = nested.min(0);
+        let top = owner_sp + i128::from(stack.len.get());
+        let reserved = physical(proof_sp, bottom, u64::try_from(top - bottom).map_err(|_| Reject::Arithmetic)?)?;
+        if reserved.start < basis.image.end && basis.image.start < reserved.end {
+            return Err(Reject::Stack);
+        }
         if d.target != Some(token.into())
             || d.regions.len() != 2
             || !object.bytes.iter().all(|&b| b == (0, 255))
@@ -732,6 +786,10 @@ impl CheckedFrames {
             }
             Ok(range)
         };
+        for store in self.body(root.factory)?.blocks.iter().flat_map(|b| &b.stores) {
+            let address = store.address.ok_or(Reject::UnknownGeneration)?;
+            within(i128::from(address.offset), u64::from(store.access.width.bits() / 8))?;
+        }
         let mut cells = Vec::new();
         let mut absolute = Vec::new();
         for c in protected {

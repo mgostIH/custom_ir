@@ -29,7 +29,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
-use crate::word::{self, bits_of, is_set};
+use crate::word::{self, is_set};
 use crate::compare::{Fault, ReadTables, RomPool, SEGMENT_WORK, Side};
 
 pub(crate) mod relational;
@@ -162,12 +162,15 @@ pub fn verify_ram_conditional(left: &Function, right: &Function, contract: &RamC
         // Original bodies (or identical executables) introduce no additional premises.
         return Ok(Answer::Proved(EquationProof::checked(claim, Vec::new(), [premise].into(), None)));
     };
-    let symbols = engine.params.iter().copied().chain(engine.initial.values().copied()).chain(engine.responses.symbols());
-    let assignments = symbols.enumerate().map(|(i,t)| {
-        let bits = bits_of(&model.eval_bv(&engine.s,t).ok_or("missing abstract assignment")?)?;
-        Ok((i as u32,bits))
-    }).collect::<Result<_,String>>()?;
-    Ok(Answer::Abstract(AbstractCountermodel { claim, reasons: [AbstractReason::OpaqueExternal].into(), assignments }))
+    let ram = receipt::RamAssignments::decode(&engine.s,&model,&engine.params,&engine.initial,engine.memory,&engine.responses)?;
+    let mut reasons = BTreeSet::from([AbstractReason::OpaqueExternal]);
+    if ram.initial.default_byte.is_none() || ram.external.values().any(|r| r.memory.as_ref().is_some_and(|m| m.default_byte.is_none())) {
+        reasons.insert(AbstractReason::IncompleteState);
+    }
+    let assignments = ram.initial.params.iter().chain(ram.initial.registers.values())
+        .chain(ram.external.values().flat_map(|r|r.registers.values())).enumerate()
+        .map(|(i,v)|(i as u32,v.clone())).collect();
+    Ok(Answer::Abstract(AbstractCountermodel { claim, reasons, assignments, ram: Some(Box::new(ram)) }))
 }
 
 fn solve_ram<'a>(left: &Function, right: &Function, contract: &RamContract, limits: RamLimits,
@@ -181,7 +184,7 @@ fn solve_ram<'a>(left: &Function, right: &Function, contract: &RamContract, limi
         return Err("function return widths differ".into());
     }
     let mut bank = relational::register_widths([left,right])?;
-    plan_registers([left,right],contract.calls,&mut bank)?;
+    plan_registers([left,right],contract.calls,[receipt::RamHost::Direct(contract.private_stack);2],&mut bank)?;
     if let Some(stack) = contract.private_stack {
         if !stack.alignment.is_power_of_two() {
             return Err("stack alignment must be a power of two".into());
@@ -227,10 +230,10 @@ fn solve_ram<'a>(left: &Function, right: &Function, contract: &RamContract, limi
     Ok(Some((engine,model)))
 }
 
-fn plan_registers(fs: [&Function;2], plans: [Option<&RamPlan>;2], bank: &mut BTreeMap<RegId,Width>) -> Result<(),String> {
-    for (f,plan) in fs.into_iter().zip(plans) {
+fn plan_registers(fs: [&Function;2], plans: [Option<&RamPlan>;2], hosts: [receipt::RamHost<'_>;2], bank: &mut BTreeMap<RegId,Width>) -> Result<(),String> {
+    for ((f,plan),host) in fs.into_iter().zip(plans).zip(hosts) {
         let Some(plan) = plan else { continue };
-        plan.validate(f)?;
+        plan.validate(f,host)?;
         for child in plan.functions() { registers(child,bank)?; }
         for (r,w) in plan.boundary_registers() {
             if bank.insert(r,w).is_some_and(|prior|prior!=w) { return Err("contract: inconsistent boundary register".into()); }
@@ -994,11 +997,14 @@ impl<'a> Engine<'a> {
                         let matches = s.and2(ctx,pc);
                         let other = s.not(matches);
                         let unmatched = s.and2(state.path,other);
-                        if !is_false(s,unmatched) {
+                        if comparison.is_some() && !is_false(s,unmatched) {
+                            self.unreachable_or(unmatched,"open machine transfer: callee did not return to caller")?;
+                        } else if !is_false(s,unmatched) {
                             let mut stopped = state.clone();
                             stopped.path = unmatched;
                             finish(s,&mut summary,stopped,JUMP,&[],Some((context,target)));
                         }
+                        let s = &mut self.s;
                         state.path = s.and2(state.path,matches);
                         if is_false(s,state.path) { continue; }
                         let valid = frame.call.condition(plan,s,BlockId(block as u32),(context,target),
@@ -1009,12 +1015,41 @@ impl<'a> Engine<'a> {
                         paths.resume(&mut self.s,root,plan,epoch,depths,state);
                         continue;
                     }
-                    finish(s, &mut summary, state, JUMP, &[], Some((context, target)));
+                    if let (Some(side), Some(sp)) = (comparison, plan.and_then(RamPlan::root_stack)) {
+                        // A near RET alone does not close the root: the original
+                        // entry token is read from this side's immutable overlay
+                        // and initial RAM, never the post-call stack snapshot.
+                        let entry = self.initial[&sp];
+                        let eight = s.bv_u64(8,64);
+                        let next = s.bvadd(entry,eight);
+                        let room = s.bvuge(next,entry);
+                        let adjusted = s.eq(state.registers[&sp],next);
+                        let covered = self.sp_reg == Some(sp) && self.window.is_some();
+                        if !covered { side.prepare_read(s,entry,8,&mut self.roms,&mut roms,&mut work)?; }
+                        let mut valid = s.and2(room,adjusted);
+                        for i in 0..8 {
+                            let delta = s.bv_u64(i,64);
+                            let at = s.bvadd(entry,delta);
+                            let byte = if covered { s.select(self.memory,at) } else { side.load(s,at,self.memory,&roms) };
+                            let actual = s.extract(target,8*i as u32+7,8*i as u32);
+                            let same = s.eq(byte,actual);
+                            valid = s.and2(valid,same);
+                        }
+                        let invalid = s.not(valid);
+                        let bad = s.and2(state.path,invalid);
+                        if !is_false(s,bad) { self.unreachable_or(bad,"open machine transfer: original return token or SP not recovered")?; }
+                    }
+                    finish(&mut self.s, &mut summary, state, JUMP, &[], Some((context, target)));
                 }
                 ast::Term::Call { context, target, continuation } => {
                     if let Some(plan) = plan {
                         let owner = state.frame.as_ref().map_or(plan.root(),|f|f.call.target);
                         if let Some(call) = plan.enter(owner,BlockId(block as u32),&state.registers,state.memory) {
+                            let valid = call.entry_condition(plan,s,self.canonical_48);
+                            let invalid = s.not(valid);
+                            let bad = s.and2(state.path,invalid);
+                            if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
+                            let s = &mut self.s;
                             let depth = state.frame.as_ref().map_or(1,|f|f.depth+1);
                             if depth > receipt::wire::MAX_DEPTH { return Err("RAM equivalence incomplete: call depth".into()); }
                             state.frame = Some(Rc::new(Suspended { call, values: std::mem::take(&mut state.values), parent:state.frame, depth }));
@@ -1050,8 +1085,8 @@ impl<'a> Engine<'a> {
         comparison: Option<&crate::compare::Contract>,
     ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
         let s: &Terms = &self.s;
-        let receipt::RamCandidate { initial, reads: host_reads, replacements: host_registers } =
-            receipt::RamCandidate::decode(s,model,&self.params,&self.initial,self.memory,&self.responses)?;
+        let receipt::RamAssignments { initial, reads: host_reads, replacements: host_registers, .. } =
+            receipt::RamAssignments::decode(s,model,&self.params,&self.initial,self.memory,&self.responses)?;
         let receipt::InitialState { params, registers, mut memory, default_byte } = initial;
         let inputs = params.into_vec();
         let default_byte = default_byte.unwrap_or_default();

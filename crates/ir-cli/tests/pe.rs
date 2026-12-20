@@ -38,7 +38,7 @@ fn win64_bounded_writer_crossing() -> Result<(),Box<dyn Error>> {
         let starts:Vec<_> = arch_x86::instruction_starts(code,HELPER).map(at).collect();
         let sysv = ir_sat::receipt::Program::mapped(ir_sat::receipt::MachineKind::X86SysVElf64,
             &arch_x86::SYSV,&arch_x86::assume_canonical_memory_and_control_targets(),
-            HELPER,(&raw,code),at(HELPER),&starts)?;
+            HELPER,(&raw,IMAGE,code),at(HELPER),&starts)?;
         assert_eq!(plan.checked_frames([sysv],[(at(HELPER),f.bound())]).err(),Some(ir_sat::receipt::Refusal::AbiMismatch));
         let frames = plan.checked_frames(programs.values().cloned(),[(at(HELPER),f.bound())])?;
         drop(dir);

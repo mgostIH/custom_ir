@@ -25,7 +25,7 @@ fn at(pc: u64) -> Address {
         pc,
     }
 }
-fn lift(kind: MachineKind, raw: &[u8], code: &[u8], entry: Address) -> Result<Program> {
+fn lift(kind: MachineKind, raw: &[u8], base: u64, code: &[u8], entry: Address) -> Result<Program> {
     let starts: Vec<_> = arch_x86::instruction_starts(code, entry.pc)
         .map(at)
         .collect();
@@ -39,7 +39,7 @@ fn lift(kind: MachineKind, raw: &[u8], code: &[u8], entry: Address) -> Result<Pr
         abi,
         &arch_x86::assume_canonical_memory_and_control_targets(),
         entry.pc,
-        (raw, code),
+        (raw, base, code),
         entry,
         &starts,
     )?)
@@ -66,6 +66,22 @@ fn stack(base: u64, token: u64) -> Region {
     bytes.extend(token.to_le_bytes().map(Byte::fixed));
     ram(base, bytes)
 }
+#[test]
+fn invalid_entry_precedes_callee_fault_but_not_faulting_call_setup() -> Result<(),String> {
+    let execute = |sp:u32| -> Result<_,String> {
+        let mut bytes = vec![0xbc];
+        bytes.extend(sp.to_le_bytes());
+        bytes.extend([0xe8,1,0,0,0,0xc3,0x48,0xc7,0xc0,0xff,0xff,0xff,0xff,0x48,0x8b,0x00,0xc3]);
+        let lift = |pcs:&[u64]| Program::linked(SYSV,&arch_x86::SYSV,
+            &arch_x86::assume_canonical_memory_and_control_targets(),0x1000,&bytes,at(pcs[0]),&pcs.iter().copied().map(at).collect::<Vec<_>>());
+        let plan = RamPlan::originals(lift(&[0x1000,0x1005,0x100a])?,[lift(&[0x100b,0x1012,0x1015])?]).map_err(|e|e.to_string())?;
+        verify_ram_equivalence(plan.original(),plan.original(),&RamContract { calls:[Some(&plan);2],private_stack:None },RamLimits::default())
+    };
+    assert!(execute(0x8001).expect_err("unaligned entry").contains("invalid entry"));
+    assert!(execute(7)?.is_none(),"wrapping push faults before callee entry");
+    assert!(execute(0x8000)?.is_none(),"valid entry may fault in callee");
+    Ok(())
+}
 struct Fixture {
     path: PathBuf,
     package: PathBuf,
@@ -91,6 +107,26 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         {load}
         ret
         .size root,.-root
+        .type compared,@function
+    compared:
+        movzbl %dil,%edi
+        movzbl %sil,%esi
+        call helper
+        {load}
+        ret
+        .size compared,.-compared
+        .type corrupt,@function
+    corrupt:
+        call leaf
+        movq $0,(%rsp)
+        ret
+        .size corrupt,.-corrupt
+        .type shifted,@function
+    shifted:
+        call leaf
+        lea 16(%rsp),%rsp
+        ret
+        .size shifted,.-shifted
         .type helper,@function
     helper:
         lea -8(%rsp),%rsp
@@ -148,7 +184,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
                 raw.get(off..off + *len as usize)
             })
             .ok_or("ELF extent")?;
-        lift(SYSV, &raw, body, entry)
+        lift(SYSV, &raw, img.base, body, entry)
     };
     let root = program("root")?;
     let helper = program("helper")?;
@@ -184,7 +220,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
     let requests = [leaf, helper];
     receipt::publish(&package, &requests)?;
     let admitted = receipt::admit(&package, &requests)?;
-    let plan = admitted.ram_calls(&root)?;
+    let plan = admitted.ram_calls(&root,receipt::RamHost::Direct(None))?;
     assert_eq!(plan.decisions().count(), 2);
     assert!(
         plan.decisions()
@@ -273,6 +309,14 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
     // Keep nested return addresses identical: direct RAM observes both
     // consumed stack slots, even though neither is live after RET.
     let a = elf(&dir.0, "original", 42, "movzbl (%rsi),%eax; nop")?;
+    for symbol in ["root", "corrupt", "shifted"] {
+        let out = invoke(&["compare", "--left-elf", path_arg(&a.path), "--left-symbol", symbol,
+            "--left-receipts", path_arg(&a.package), "--right-elf", path_arg(&a.path), "--right-symbol", symbol,
+            "--right-receipts", path_arg(&a.package), "--private-stack", "rsp:512:16", "--format", "json"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["blocker"]["kind"], "open_cfg", "{report}");
+    }
     for (name, byte, status) in [("independent", 42, 0), ("mutant", 43, 1)] {
         let b = elf(&dir.0, name, byte, "movzbq (%rsi),%rax")?;
         let c = RamContract {
@@ -300,13 +344,15 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
             "--left-elf",
             path_arg(&a.path),
             "--left-symbol",
-            "root",
+            "compared",
             "--left-receipts",
             path_arg(&a.package),
             "--right-elf",
             path_arg(&b.path),
             "--right-symbol",
-            "root",
+            "compared",
+            "--private-stack",
+            "rsp:512:16",
             "--right-receipts",
             path_arg(&b.package),
             "--observe",
@@ -333,14 +379,12 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
     let path = dir.0.join("home.exe");
     let mut b = PeBuilder::new(false);
     b.entry = ENTRY_RVA;
-    // mov esp,8000h; call 1020; movzx eax,byte [rsp]; ret
-    let mut text = vec![
-        0xbc, 0, 0x80, 0, 0, 0xe8, 22, 0, 0, 0, 0x0f, 0xb6, 0x04, 0x24, 0xc3,
-    ];
-    text.resize(32, 0x90);
-    text.extend([0xc6, 0x44, 0x24, 8, 7, 0xc3]); // home[0] = 7; ret
+    // Reserve Win64 home space and call into a distinct executable section.
+    let text = vec![0x48,0x8d,0x64,0x24,0xe0, 0xe8,0xf6,0x4f,0,0,
+        0x0f,0xb6,0x04,0x24, 0x48,0x8d,0x64,0x24,0x20,0xc3];
     b.section(".text", ENTRY_RVA, 0x1000, CODE, text);
-    for code in [0x1000..0x100f, 0x1020..0x1026] {
+    b.section(".helper", 0x6000, 0x1000, CODE, vec![0xc6,0x44,0x24,8,7,0xc3]);
+    for code in [0x1000..0x1014, 0x6000..0x6006] {
         b.runtime_functions.push(RuntimeFunction {
             code,
             unwind: Unwind::Info(&[1, 0, 0, 0]),
@@ -348,11 +392,11 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
     }
     let raw = b.build();
     fs::write(&path, &raw)?;
-    let start = file_offset(&raw, 0x1020);
+    let start = file_offset(&raw, 0x6000);
     let token = IMAGE_BASE + 0x100a;
     let mut packages = Vec::new();
     for (kind, name) in [(WIN, "win"), (SYSV, "sysv")] {
-        let program = lift(kind, &raw, &raw[start..start + 6], at(IMAGE_BASE + 0x1020))?;
+        let program = lift(kind, &raw, IMAGE_BASE, &raw[start..start + 6], at(IMAGE_BASE + 0x6000))?;
         let c = Contract {
             registers: [(arch_x86::RSP, fixed(0x7ff8))].into(),
             regions: vec![
@@ -390,6 +434,8 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
             &entry,
             "--right-receipts",
             path_arg(right),
+            "--private-stack",
+            "rsp:64:16",
             "--format",
             "json",
         ]);
@@ -400,7 +446,8 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
             // Machine kind is included in the live image digest, before ABI checking.
             let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
             assert_eq!(report["blocker"]["kind"], "receipt");
-            assert_eq!(report["blocker"]["reason"], "right: ImageMismatch");
+            assert_eq!(report["blocker"]["side"], "right");
+            assert_eq!(report["blocker"]["refusal"]["kind"], "ImageMismatch");
         }
     }
     Ok(())

@@ -13,7 +13,7 @@ mod path;
 pub use path::{PathPlan, PathSite};
 pub(crate) use path::PathState;
 mod ram;
-pub use ram::RamPlan;
+pub use ram::{RamHost, RamPlan};
 pub(crate) use ram::RamActivation;
 mod verify;
 pub use verify::CallPlan;

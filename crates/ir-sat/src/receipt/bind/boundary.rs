@@ -38,7 +38,7 @@ impl Engine<'_> {
             return Err(Refusal::OpenControl);
         };
         let mut ok = return_condition(&mut self.s, p, boundary, resume, end.site, (ctx,pc),
-            (&entry.regs,entry.ram), (&end.state.regs,end.state.ram), self.path_host.is_some(),
+            (&entry.regs,entry.ram), (&end.state.regs,end.state.ram), self.path_host.is_some(), true,
             |s, arg| operand(s, &end.locals, arg))?;
         if self.plan.bodies.observation.host.immutable_write == ImmutableWrite::RejectContractViolation
             && let ReturnBoundary::StackSlot { sp, .. } = boundary {
@@ -69,7 +69,7 @@ pub(crate) fn stack_range_valid(s: &mut sat_smt::Terms, sp: Term, home: u32) -> 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn return_condition(
     s: &mut sat_smt::Terms, p: &Program, boundary: ReturnBoundary, resume: Address,
-    site: Site, (ctx,pc): (Term,Term), entry: Snapshot<'_>, end: Snapshot<'_>, internal: bool,
+    site: Site, (ctx,pc): (Term,Term), entry: Snapshot<'_>, end: Snapshot<'_>, internal: bool, canonical: bool,
     value: impl FnOnce(&mut sat_smt::Terms,&Operand)->Result<Term,Refusal>,
 ) -> Result<Term,Refusal> {
         let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
@@ -108,7 +108,7 @@ pub(super) fn return_condition(
         match boundary {
             ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
             ReturnBoundary::StackSlot { adjust: 8, .. } if body.ordinary_ret(site) => {
-                valid.push(stack_range_valid(s, sp, u32::from(body.home)));
+                if canonical { valid.push(stack_range_valid(s, sp, u32::from(body.home))); }
                 let next = add(s, sp, 8);
                 valid.push(s.eq(next, after));
                 let raw = read(s, entry.1, sp, 8, Endian::Little);

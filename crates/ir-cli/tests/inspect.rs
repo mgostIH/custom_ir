@@ -313,7 +313,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let starts: Vec<_> = arch_x86::instruction_starts(code,leaf.pc).map(|pc| ir_core::provenance::Address {pc,..leaf}).collect();
     use ir_sat::receipt::{self, MachineKind, Program};
     let subject = Program::mapped(MachineKind::X86SysVElf64, abi,
-        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, (&raw,code), leaf, &starts)?;
+        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, (&raw,image.base,code), leaf, &starts)?;
     let requests = receipt::proposals(&receipts,&subject,|_| Ok(subject.clone()))?;
     let admitted = receipt::admit(&receipts,&requests)?;
     assert!(admitted.receipt(leaf).is_some());
@@ -2220,7 +2220,8 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     fs::write(&file,manifest.to_string())?;
     let why = || custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",dir.path(),"--l3-projection","--format","json"]);
     let report: Value = serde_json::from_slice(&why()?)?;
-    assert_eq!(report["observations"][0]["receipt"]["trust"],"Closed","{report}");
+    let bound = report["observations"].as_array().expect("calls").iter().find(|r| r["projection"]=="abi_private" && !r["receipt"].is_null()).expect("private binding");
+    assert_eq!(bound["receipt"]["trust"],"Closed","{report}");
     let base = ["--real", dir.path(), "--symbol", "odd_load", "--project", dir.path()];
     let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp","--real",dir.path(),"--project",dir.path()])

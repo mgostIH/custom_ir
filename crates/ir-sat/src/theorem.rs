@@ -639,6 +639,7 @@ impl<'a> Encoding<'a> {
             claim,
             reasons,
             assignments: inputs.into_iter().map(|(i, v)| (u32::from(i), v)).collect(),
+            ram: None,
         })
     }
 

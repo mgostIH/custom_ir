@@ -10,6 +10,7 @@ use ir_core::ast::{ContextId, Operand, Term as Exit};
 pub struct CallPlan {
     pub(crate) bodies: OriginalBodies,
     sites: BTreeMap<(Address, BlockId), SiteBinding>,
+    premises: BTreeSet<PremiseId>,
 }
 #[derive(Debug)]
 pub(crate) struct SiteBinding {
@@ -64,6 +65,13 @@ impl Plan {
 
     pub(super) fn resolve_sites(&self, root: &Program, obs: Observation, d: wire::Domain)
         -> Result<(OriginalBodies, Sites), Refusal> {
+        let (selected, sites) = self.select_sites(root, &d)?;
+        let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
+        Ok((bodies, sites))
+    }
+
+    pub(super) fn select_sites(&self, root: &Program, d: &wire::Domain)
+        -> Result<(BTreeMap<Address, Program>, Sites), Refusal> {
         let mut selected = BTreeMap::new();
         let mut pending = vec![root];
         let mut sites = BTreeMap::new();
@@ -118,16 +126,17 @@ impl Plan {
                 }
             }
         }
-        let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
-        Ok((bodies, sites))
+        Ok((selected, sites))
     }
 
     fn bind_verification(&self, bodies: OriginalBodies, sites: Sites) -> Result<CallPlan, Refusal> {
         let mut bindings = BTreeMap::new();
+        let mut premises = BTreeSet::new();
         for ((caller, block), target) in sites {
             let invocation = bodies.invocation(caller, block, target)?;
             let child = &self.programs[&target];
             let receipt = &self.receipts[&target];
+            premises.extend(receipt.premises());
             let (o, dom) = &self.contracts[&target];
             if o.host.address != bodies.observation.host.address || o.host.events != bodies.observation.host.events {
                 return Err(Refusal::HostMismatch);
@@ -200,10 +209,12 @@ impl Plan {
         Ok(CallPlan {
             bodies,
             sites: bindings,
+            premises,
         })
     }
 }
 impl CallPlan {
+    pub fn premises(&self) -> &BTreeSet<PremiseId> { &self.premises }
     pub fn decisions(&self) -> impl Iterator<Item = &BindingDecision> {
         self.sites.values().map(|b| &b.decision)
     }

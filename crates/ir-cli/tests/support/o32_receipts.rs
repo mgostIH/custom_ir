@@ -94,7 +94,7 @@ fn lift(
         })
         .collect::<Vec<_>>();
     let image = &file[offset..file.len().min(offset + 0x100000)];
-    Program::mapped(KIND, &O32, &Vr4300, base, (file, image), entry, &windows)
+    Program::mapped(KIND, &O32, &Vr4300, base, (file, base, image), entry, &windows)
 }
 #[test]
 fn o32_big_endian_delay_slots_and_replayed_swapped_model() -> Result<()> {

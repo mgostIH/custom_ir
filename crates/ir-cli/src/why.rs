@@ -230,7 +230,7 @@ pub(crate) fn bound(
         check::BoundRoot::Explicit(check::ElfRoot::Entry(site)) => Some(site),
         check::BoundRoot::Auto(_) | check::BoundRoot::Explicit(check::ElfRoot::Symbol(_)) => site_pc(image.abi(), target)?,
     };
-    if matches!(request.kind, Kind::L3) && image.receipts.is_none() {
+    if matches!(request.kind, Kind::L3) {
         return l3_report(image, session, target, request.site, &settings).map(Report::live);
     }
     let selected_target = if let Some(site) = explicit {
@@ -249,7 +249,8 @@ pub(crate) fn bound(
             return Err(format!("entry {target:?} disagrees with the executable mapping"));
         }
         let at = request.site.map(|site| match request.kind {
-            Kind::GuardedReturn | Kind::L3 => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::GuardedReturn => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::L3 => unreachable!("dual recovery above"),
             Kind::Smt if pruning_only => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
             Kind::Smt => match site_pc(abi, site)? {
                 Some(pc) => check::pc_site(&subject.provenance, subject.prepared.facts(), pc).map(|(block, _)| block),
@@ -263,8 +264,19 @@ pub(crate) fn bound(
         let scope = if ordinary_ram { scope } else { scope.without_ram_values() };
         let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
         let (observations, note) = match request.kind {
-            Kind::GuardedReturn | Kind::L3 => (check::binding_report(subject, &scope, open.map(|o|o.reason), at)?,
-                "Normal-return projections constrain the checked domain only. Residual paths keep original semantics; a model is not a replayed witness."),
+            Kind::L3 => unreachable!("dual recovery above"),
+            Kind::GuardedReturn => {
+                let mut rows = check::binding_report(subject, &scope, open.map(|o|o.reason), at)?;
+                for (n, block) in scope.function().blocks.iter().enumerate() {
+                    let id = BlockId(n as u32);
+                    if matches!(block.term,Term::Call { .. }) && at.is_none_or(|b|b==id)
+                        && subject.calls.as_ref().is_none_or(|calls| calls.site(id).is_none()) {
+                        rows.push(json!({"block":n,"pc":call_pc(&subject.provenance,id),"decision":"refused",
+                            "reason":"no checked binding for this original machine call","receipt":null}));
+                    }
+                }
+                (rows, "Normal-return projections constrain the checked domain only. Residual paths keep original semantics; a model is not a replayed witness.")
+            }
             Kind::IndirectSite => unreachable!("not a check subject"),
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
@@ -313,6 +325,10 @@ fn abi_name(image: &Image) -> (&'static str, &'static str) {
     }
 }
 
+fn call_pc(source: &Provenance, at: BlockId) -> Option<Pc> {
+    source.get(&Site::Term(at))?.first().map(|inst| inst.address.into())
+}
+
 fn pc(source: &Provenance, at: BlockId) -> Option<Pc> {
     source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address.into())
 }
@@ -341,6 +357,25 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     let selected = selector.map(|text| l3_selector(image.abi(), &private, text)).transpose()?;
     let function = private.function.name.clone();
     let entry = Pc::from(private.entry);
+    let mut bindings = std::collections::BTreeMap::new();
+    let mut binding_error = None;
+    if image.receipts.is_some() {
+        let site = GuestSite::resolve(image.abi(),PcSelector { pc:entry.1, context:Some(entry.0) })?;
+        let root = check::BoundRoot::Explicit(check::ElfRoot::Entry(site));
+        match image.with_subject(root,*settings,false,|subject,_,_| {
+            let open = check::open_transfer(subject,image.abi())?;
+            let scope = Scope::new(&subject.prepared,limits).with_solver_budget(&solver);
+            let scope = if settings.replay_steps == 0 { scope } else { scope.with_replay_steps(settings.replay_steps) };
+            let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
+            check::binding_rows(subject,&scope,open.map(|o|o.reason),None)
+        }) {
+            Ok(rows) => for (source,target,row) in rows {
+                bindings.entry((Pc::from(source),target)).and_modify(|slot| *slot = None).or_insert(Some(row));
+            },
+            Err(reason) => binding_error = Some(reason),
+        }
+    }
+    let checked = !bindings.is_empty();
     for (name, frame, explanation) in [
         ("no_private_stack", FrameContract::StrictFlatMemory, strict),
         ("abi_private", FrameContract::AbiPrivateLocals, private),
@@ -349,8 +384,8 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         let mut matches = body.blocks.iter().enumerate().filter_map(|(n, block)| {
             let at = BlockId(n as u32);
             let (pc, context) = selected?;
-            (matches!(block.term, Term::Call { .. }) && source.get(&Site::Term(at)).is_some_and(|bundle|
-                bundle.iter().any(|inst| inst.address.pc == pc && context.is_none_or(|ctx| inst.address.context == ctx)))).then_some(at)
+            (matches!(block.term, Term::Call { .. }) && call_pc(&source,at).is_some_and(|at|
+                at.1 == pc && context.is_none_or(|ctx| at.0 == ctx.0))).then_some(at)
         });
         let at = matches.next();
         let site_status = if selected.is_none() { "all" }
@@ -369,8 +404,6 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
                 "diagnostic":support.diagnostic}}));
         for (block, continuation) in continuations {
             let callee = ir_analysis::extract::destination(&body.blocks[block.0 as usize].term);
-            let reason = if callee.is_none() { "call target or execution context is not direct" }
-                else { "no checked receipt package for this call" };
             if selected.is_some() && (site_status != "matched" || at != Some(block)) { continue; }
             let symbol = callee.and_then(|at| match image.image {
                 Image::Elf(image) => image.functions.get(&at),
@@ -380,11 +413,26 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
             let observation = json!({"block":continuation.block.0,
                 "register_ids":continuation.registers.iter().map(|reg| reg.0).collect::<Vec<_>>(),
                 "host_observations":continuation.host_observations});
-            rows.push(json!({"block":block.0,"pc":pc(&source, block), "callee":symbol,"callee_entry":callee.map(Pc::from),
+            let site = call_pc(&source,block);
+            let key = site.zip(callee);
+            let binding = key.and_then(|k| bindings.get(&k));
+            let reason = if callee.is_none() { "call target or execution context is not direct" }
+                else if image.receipts.is_none() { "no checked receipt package for this call" }
+                else if let Some(reason) = binding_error.as_deref() { reason }
+                else if binding.is_none() { "no checked binding for this original machine call and target" }
+                else if frame == FrameContract::StrictFlatMemory { "checked application requires the ABI-private frame contract" }
+                else { "ambiguous original machine binding" };
+            let mut row = json!({"block":block.0,"pc":site,"callee":symbol,"callee_entry":callee.map(Pc::from),
                 "projection":name,"projection_contract":format!("original body, {frame:?}"), "decision":"refused","reason":reason,
                 "receipt":Value::Null, "register_stack_bus_contract":Value::Null,
-                "continuation_observation":observation,
-                "footprint":Value::Null}));
+                "continuation_observation":observation,"footprint":Value::Null});
+            if frame == FrameContract::AbiPrivateLocals && let Some(Some(Value::Object(mut fields))) = key.and_then(|k|bindings.remove(&k)) {
+                row["binding_block"] = fields.remove("block").expect("original binding block");
+                row["decision"] = if fields["refusal"].is_null() { fields["binding"].clone() } else { "refused".into() };
+                row["reason"] = fields["refusal"].get("detail").cloned().unwrap_or(Value::Null);
+                row.as_object_mut().expect("projection").extend(fields);
+            }
+            rows.push(row);
         }
     }
     let (calls, ticks) = solver.work();
@@ -392,9 +440,9 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     Ok(json!({"schema":"custom-ir-why-v1","kind":Kind::L3.name(),"target":target,
         "function":function,"entry":entry,"image_sha1":image.image.digest(),
         "contract":{"isa":isa,"abi":abi_name,"frame":"per_projection",
-            "view":"canonical_discovery_l1","ordinary_ram":false,"immutable_image_reads":immutable,
+            "view":"canonical_discovery_l1","ordinary_ram":checked,"immutable_image_reads":immutable,
             "assume_aligned_loads":settings.aligned,"assume_default_mxcsr":settings.mxcsr,
-            "checked_applications":false},
+            "checked_applications":checked,"binding_error":binding_error},
         "selected_source":selected.map(|(pc, context)| json!({"pc":format!("{pc:#x}"),"context":context.map(|ctx| ctx.0)})),
         "discovery_solver":{"calls":calls,"ticks":ticks,"max_calls":limits.max_calls,"max_ticks":limits.max_ticks,
             "budget_exhausted":calls_left == 0 || ticks_left == 0},
@@ -410,8 +458,8 @@ fn l3_selector(abi: &arch_common::Abi<'_>, private: &crate::inspect::l3_audit::E
     let block = block_selector(text).ok_or("expected bbN or 0xPC[/ctxN]")?;
     let term = &private.function.blocks.get(block.0 as usize).ok_or_else(|| format!("block {} does not exist in the ABI-private view", block.0))?.term;
     if !matches!(term, Term::Call { .. }) { return Err(format!("bb{} is not a call in the ABI-private view", block.0)); }
-    let at = private.source.get(&Site::Term(block)).and_then(|bundle| bundle.last()).ok_or("call has no machine source identity")?.address;
-    Ok((at.pc, Some(at.context)))
+    let Pc(ctx,at) = call_pc(&private.source,block).ok_or("call has no machine source identity")?;
+    Ok((at, Some(ContextId(ctx))))
 }
 
 fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<OpenCfg>) -> Result<Value, String> {

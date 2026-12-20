@@ -192,10 +192,10 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             }
             let mut trial = codeptr::flow::Transport { evaluations:Some(evaluations), all_image_roots:catalog_coverage,
                 data_ranges:options.data_ranges, object_bases:options.object_bases, tables:Some(linked_tables), ..Default::default() };
-            let mut reload = |a| Some(pass.frames.programs().get(&a)?.original().function().clone());
+            let mut reload = |a| Some(pass.basis.frames().programs().get(&a)?.original().function().clone());
             trial.filter_copies(abi,image,catalog,indices,&mut reload);
             trial.certify(options,abi,&transient,&collected,catalog,components,indices,reload);
-            trial.links.frames = Some(pass.frames);
+            trial.links.frames = Some(pass.basis);
             trial.links.retiring.extend(pass.retiring.iter().copied());
             trial.attempts = Some(&mut pass.attempts);
             codeptr::flow::resolve(catalog,&collected,&mut transient,abi,image,initial_data,loader,&marked,trial);

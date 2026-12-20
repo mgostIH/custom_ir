@@ -44,55 +44,60 @@ const MAX_WINDOWS: usize = 8192;
 
 impl Audit<'_> {
     pub(crate) fn run(self, source: Source<'_>, mut lift: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>) -> Result<(), String> {
-        self.run_with(source, true, |_, root, at| lift(root, at))
+        self.run_with(source, true, MAX_WINDOWS, |_, root, at| lift(root, at))
     }
 
     pub(super) fn run_stateful(self, source: Source<'_>, decode: impl FnMut(FrameContract, Address, Address) -> Result<Option<Lifted>, String>) -> Result<(), String> {
-        self.run_with(source, false, decode)
+        self.run_with(source, false, MAX_WINDOWS, decode)
     }
 
-    fn run_with(self, source: Source<'_>, cache: bool, mut lift: impl FnMut(FrameContract, Address, Address) -> Result<Option<Lifted>, String>) -> Result<(), String> {
+    fn run_with(self, source: Source<'_>, cache: bool, mut remaining: usize,
+        mut lift: impl FnMut(FrameContract, Address, Address) -> Result<Option<Lifted>, String>) -> Result<(), String> {
         let Source { entry, abi, readonly, project, bodies, mut limits, tails, resolve_indirect, restrict_support, .. } = source;
         let mut windows: BTreeMap<_, Result<Option<Lifted>, String>> = BTreeMap::new();
-        let mut remaining = MAX_WINDOWS;
-        let mut exhausted = false;
-        let mut lift = |frame, root, at| {
-            if remaining == 0 {
-                exhausted = true;
-                return Err("L3 explanation exhausted the shared decoded-window budget".into());
+        const EXHAUSTED: &str = "L3 explanation exhausted the shared decoded-window budget";
+        let exhausted = std::cell::Cell::new(false);
+        let mut decode = |frame, root, at| {
+            let mut fresh = || {
+                remaining = remaining.checked_sub(1).ok_or_else(|| { exhausted.set(true); EXHAUSTED })?;
+                lift(frame, root, at)
+            };
+            if !cache { return fresh(); }
+            match windows.entry((root, at)) {
+                Entry::Occupied(slot) => slot.get().clone(),
+                Entry::Vacant(slot) => slot.insert(fresh()).clone(),
             }
-            remaining -= 1;
-            lift(frame, root, at)
         };
         // Each frame can change tail edges, but both recoveries use the same
         // admitted windows, declarations, and solver allowance.
         limits.max_functions = limits.max_functions.min(32);
         limits.max_blocks_per_function = limits.max_blocks_per_function.min(512);
-        let mut explain = |frame| {
-            let mut decode = |root, at| {
-                if !cache { return lift(frame, root, at); }
-                match windows.entry((root, at)) {
-                    Entry::Occupied(slot) => slot.get().clone(),
-                    Entry::Vacant(slot) => slot.insert(lift(frame, root, at)).clone(),
-                }
-            };
+        let mut recover = |frame| {
+            let mut decode = |root, at| decode(frame, root, at);
             let mut resolver = PathSatResolver::default().with_solver_budget(self.solver);
             let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
             let tails = Tails { contract: frame, ..tails };
-            let d = if let Some(project) = project {
-                project.discover_with_declared(&[entry], abi, readonly, limits, &mut decode, resolver, bodies, tails)?
+            if let Some(project) = project {
+                project.discover_with_declared(&[entry], abi, readonly, limits, &mut decode, resolver, bodies, tails)
             } else {
-                discover_scoped(&[entry], abi, readonly, limits, &mut decode, resolver, tails)?
-            };
-            let support_project = project.filter(|_| restrict_support);
+                discover_scoped(&[entry], abi, readonly, limits, &mut decode, resolver, tails)
+            }
+        };
+        let strict = recover(FrameContract::StrictFlatMemory)?;
+        let private = recover(FrameContract::AbiPrivateLocals)?;
+        if exhausted.get() { return Err(EXHAUSTED.into()); }
+        // Auxiliary argument scans can consume only the remaining windows.
+        // support_inputs retains a failed scan as a conservative diagnostic.
+        let mut explain = |frame, d: Discovery| {
             let support = view::support_inputs(&d, abi, frame, |entries, limits| {
-                support_discovery(entries, abi, readonly, limits, &mut decode, bodies, support_project)
+                let scan = support_discovery(entries, abi, readonly, limits, |root, at| decode(frame,root,at),
+                    bodies, project.filter(|_| restrict_support));
+                if exhausted.replace(false) { Err(EXHAUSTED.into()) } else { scan }
             });
             explain_view(&d, &source, frame, support)
         };
-        let strict = explain(FrameContract::StrictFlatMemory)?;
-        let private = explain(FrameContract::AbiPrivateLocals)?;
-        if exhausted { return Err("L3 explanation exhausted the shared decoded-window budget".into()); }
+        let strict = explain(FrameContract::StrictFlatMemory, strict)?;
+        let private = explain(FrameContract::AbiPrivateLocals, private)?;
         *self.output = Some([strict, private]);
         Ok(())
     }
@@ -132,6 +137,25 @@ mod tests {
     use super::*;
     use arch_common::{Lifter, Window};
     use ir_core::ast::Term;
+
+    #[test]
+    fn auxiliary_windows_cannot_preempt_either_primary_recovery() -> Result<(), String> {
+        let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+        let solver = SolverBudget::new(1, ir_sat::resolve::RESOLVER_TICKS);
+        let mut output = None;
+        let code = [0xe8, 1, 0, 0, 0, 0xc3, 0xc3];
+        Audit { solver: &solver, output: &mut output }.run_with(Source {
+            entry, abi: &arch_x86::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &BTreeMap::new(),
+            limits: Limits { max_functions: 1, ..Limits::default() }, tails: Tails::REFUSED, resolve_indirect: false, restrict_support: false,
+        }, false, 4, |_,_,at| {
+            arch_x86::X86.lift(Window { address:at, bytes:&code[(at.pc-entry.pc) as usize..] }).map(Some)
+        })?;
+        for projection in output.expect("both primary recoveries") {
+            assert!(projection.function.blocks.iter().any(|b| matches!(b.term,Term::Call{..})));
+            assert!(projection.support.diagnostic.is_some_and(|s| s.contains("decoded-window budget")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn both_projections_keep_a_residual_target_when_the_shared_solver_budget_expires() -> Result<(), String> {

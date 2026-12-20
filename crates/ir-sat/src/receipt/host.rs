@@ -211,11 +211,31 @@ pub enum AbstractReason {
     IncompleteState,
     UnsupportedReplay,
 }
+/// A missing default means the solver provided only a partial array.
+#[derive(Debug)]
+pub struct SparseRam {
+    pub bytes: BTreeMap<u64, u8>,
+    pub default_byte: Option<u8>,
+}
+#[derive(Debug)]
+pub struct ExternalReply {
+    pub registers: BTreeMap<RegId, Bits>,
+    /// None means the declaration preserves RAM, not an omitted array.
+    pub memory: Option<SparseRam>,
+}
+#[derive(Debug)]
+pub struct RamAssignments {
+    pub initial: InitialState,
+    pub reads: BTreeMap<(usize, ir_core::ast::Width), Bits>,
+    pub replacements: BTreeMap<usize, BTreeMap<RegId, Bits>>,
+    pub external: BTreeMap<(environment::Stream, usize), ExternalReply>,
+}
 #[derive(Debug)]
 pub struct AbstractCountermodel {
     pub claim: Key<ClaimTag>,
     pub reasons: BTreeSet<AbstractReason>,
     pub assignments: BTreeMap<u32, Bits>,
+    pub ram: Option<Box<RamAssignments>>,
 }
 #[derive(Debug)]
 pub enum Answer<P> {

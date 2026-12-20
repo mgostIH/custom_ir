@@ -22,9 +22,12 @@ pub fn external(
     preserved: impl IntoIterator<Item = RegId>,
     coupling: Coupling,
 ) -> ExternalTransition {
+    let mut arguments: Vec<_> = arguments.into_iter().collect();
+    arguments.sort_unstable();
+    arguments.dedup();
     ExternalTransition {
         id,
-        arguments: arguments.into_iter().collect(),
+        arguments: arguments.into(),
         coupling,
         effects: Effects {
             reads: ByteFootprint::All,
@@ -64,8 +67,8 @@ pub(crate) fn external_premise(t: &ExternalTransition) -> Result<PremiseId, Refu
     Ok(PremiseId::declaration(&Axiom::External(t.clone())))
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Stream {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Stream {
     Independent(usize, SymbolId),
     Shared(u32),
 }
@@ -83,7 +86,7 @@ pub(crate) type Bank = BTreeMap<RegId, Term>;
 pub(crate) struct Responses {
     pub reads: BTreeMap<(usize, Width), Term>,
     pub registers: BTreeMap<usize, Bank>,
-    external: BTreeMap<(Stream, usize), (Bank, Option<Term>)>,
+    pub external: BTreeMap<(Stream, usize), (Bank, Option<Term>)>,
     step: bool,
 }
 impl Responses {
@@ -144,10 +147,5 @@ impl Responses {
         });
         bank.extend(after.iter().map(|(&id, &v)| (id, v)));
         memory.unwrap_or(ram)
-    }
-    pub fn symbols(&self) -> impl Iterator<Item = Term> + '_ {
-        self.external
-            .values()
-            .flat_map(|(regs, _)| regs.values().copied())
     }
 }

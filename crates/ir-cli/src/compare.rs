@@ -152,7 +152,7 @@ fn bound(image: &Image) -> BoundImage<'_, '_> {
 fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }
 
 impl Source {
-    fn query(self, query: &CheckQuery<'_>) -> Result<Value, String> {
+    fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<Value, String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         let request = CheckRequest::new(std::slice::from_ref(query), settings, TextFormat::Json);
@@ -162,23 +162,30 @@ impl Source {
                 check::check_inline(&mut bytes, pair, request)?
             }
             Self::Machine(img, target, package) => {
-                let session = package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw),None))
-                    .transpose().map_err(|why|why.to_string())?;
+                let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw),None)).transpose() {
+                    Ok(session) => session,
+                    Err(why) => return Ok(receipt_refusal(which, &why)),
+                };
                 let mut bound = bound(&img);
                 bound.receipts = session.as_ref();
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
-                BoundImage::check(&mut bytes, target.root(&img)?, request, None).map_err(|e| e.to_string())?
+                match BoundImage::check(&mut bytes, target.root(&img)?, request, None) {
+                    Ok(result) => result,
+                    Err(check::AnalysisError::Receipt(why)) => return Ok(receipt_refusal(which, &why)),
+                    Err(check::AnalysisError::Message(reason)) => return Err(reason),
+                }
             }
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    fn with_prepared(self, which: &str, table: Option<&str>, f: impl FnOnce(Subject<'_>) -> Result<Value, String>) -> Result<Value, String> {
+    fn with_prepared(self, which: &str, table: Option<&str>, contract: Contract<'static>,
+        f: impl FnOnce(Subject<'_>, Contract<'static>) -> Result<Value, String>) -> Result<Value, String> {
         match self {
             Self::Ir((function, _)) => {
                 let label = format!("standalone IR (@{})", function.name);
                 let side = Side { table: overlay(table, None)?, ..Side::default() };
-                f(Subject { label: &label, function: &function, side, open: None, calls:None, applications:json!([]) })
+                f(Subject { label: &label, function: &function, side, open: None, calls:None, applications:json!([]) },contract)
             }
             Self::Machine(img, target, package) => {
                 let image = bound(&img);
@@ -188,17 +195,17 @@ impl Source {
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
                         let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw),None)
-                            .and_then(|session| session.ram(&img,entry)) {
+                            .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
-                            Err(reason) => return Ok(unknown("receipt", &format!("{which}: {reason}"))),
+                            Err(reason) => return Ok(receipt_refusal(which, &reason)),
                         };
                         // Check transfers on the same relifted, unexpanded originals
                         // used for dispatch. Discovery block numbers are not site IDs.
-                        let open = calls.closed_transfers().err().map(|e|e.to_string());
-                        f(Subject { label:&subject.label, function:calls.original(), open, side, calls:Some(&calls), applications })
+                        if let Err(why) = calls.check_call_coverage() { return Ok(receipt_refusal(which, &why)); }
+                        f(Subject { label:&subject.label, function:calls.original(), open:None, side, calls:Some(&calls), applications },contract)
                     } else {
                         let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
-                        f(Subject { label:&subject.label, function:subject.prepared.function(), open, side, calls:None, applications:json!([]) })
+                        f(Subject { label:&subject.label, function:subject.prepared.function(), open, side, calls:None, applications:json!([]) },contract)
                     }
                 })
             }
@@ -283,6 +290,11 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     run([l.load()?, r.load()?], o, out)
 }
 
+fn receipt_refusal(side: &str, why: &ir_sat::receipt::Refusal) -> Value {
+    json!({"verdict":"Unknown","blocker":{"kind":"receipt","side":side,
+        "refusal":crate::verify::evidence::refusal(Some(why),&why.to_string())}})
+}
+
 fn unknown(kind: &str, reason: &str) -> Value {
     json!({"verdict":"Unknown","blocker":{"kind":kind,"reason":reason}})
 }
@@ -329,10 +341,14 @@ fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> V
     };
     let error = |reason: &str| json!({"verdict":"error","error":reason});
     let [l, r] = match kind.parse(None, expression) {
-        Ok(query) => sources.map(|source| source.query(&query).unwrap_or_else(|reason| error(&reason))),
+        Ok(query) => {
+            let [left, right] = sources;
+            [("left", left), ("right", right)].map(|(side,source)| source.query(side,&query).unwrap_or_else(|reason| error(&reason)))
+        }
         Err(reason) => [error(&reason), error(&reason)],
     };
-    let mut report = property_verdict(kind, &l, &r);
+    let mut report = [&l,&r].into_iter().find(|v| v["blocker"]["kind"] == "receipt")
+        .cloned().unwrap_or_else(|| property_verdict(kind, &l, &r));
     let query_name = match kind {
         CheckKind::Reach => "--reach",
         CheckKind::Bounds => "--bounds",
@@ -406,8 +422,8 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    left.with_prepared("left",o.left_table.as_deref(), |l| right.with_prepared("right",o.right_table.as_deref(), |r| {
-        let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some(), ..Contract::default() };
+    let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some(), ..Contract::default() };
+    left.with_prepared("left",o.left_table.as_deref(),c, |l,c| right.with_prepared("right",o.right_table.as_deref(),c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
 }

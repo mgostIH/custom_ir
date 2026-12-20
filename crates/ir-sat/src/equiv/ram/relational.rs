@@ -25,7 +25,7 @@ pub fn register_widths(fs: [&Function; 2]) -> Result<BTreeMap<RegId, Width>, Str
 
 fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Result<Engine<'a>, String> {
     let mut bank = register_widths(fs)?;
-    plan_registers(fs,c.calls,&mut bank)?;
+    plan_registers(fs,c.calls,c.sides.each_ref().map(|side|receipt::RamHost::Comparison(c,side)),&mut bank)?;
     for (&id, &width) in &c.entry_widths {
         if bank.insert(id, width).is_some_and(|w| w != width) {
             return Err(format!("contract: reg{} disagrees with ABI width", id.0));

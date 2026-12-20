@@ -31,6 +31,7 @@ pub mod memory;
 pub mod model;
 pub mod module;
 mod partition;
+pub mod pe;
 pub mod project;
 pub mod receipt;
 pub mod region;

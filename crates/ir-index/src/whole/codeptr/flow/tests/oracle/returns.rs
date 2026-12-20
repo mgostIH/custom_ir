@@ -13,9 +13,31 @@ const CELL: u64 = 0x800;
 #[path = "../../../../../../tests/support/frame_crossing.rs"]
 mod machine;
 
+// Two page-aligned sections, independently file aligned. No directory slots.
+fn frame_image(f: &machine::Fixture, flags: u32, extent: u32) -> Vec<u8> {
+    let mut file = vec![0; 0x600];
+    file[..2].copy_from_slice(b"MZ");
+    file[60] = 0x80;
+    file[0x80..0x84].copy_from_slice(b"PE\0\0");
+    for (offset, value) in [(0x84,0x8664u16),(0x86,2),(0x94,0xf0),(0x96,2),(0x98,0x20b)] {
+        file[offset..offset+2].copy_from_slice(&value.to_le_bytes());
+    }
+    file[0xb0..0xb8].copy_from_slice(&machine::IMAGE.to_le_bytes());
+    for (offset, value) in [(0xb8,4096u32),(0xbc,512),(0xd0,0x4000),(0xd4,512)] {
+        file[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at,rva,size,raw,access) in [(0x188,0x1000u32,512,512u32,0x60000020),(0x1b0,0x3000,extent,1024,flags)] {
+        for (off, value) in [(8,size),(12,rva),(16,512),(20,raw),(36,access)] {
+            file[at+off..at+off+4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    file[512..1024].copy_from_slice(&f.text);
+    file
+}
+
 #[test]
 fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
-    use machine::{Variant, Fixture, HELPER, METHOD, OBJECT, OWNER, TABLE, at};
+    use machine::{Variant, Fixture, HELPER, METHOD, OWNER, TABLE, at};
     use crate::whole::{FrameDestination, LeafVtables, resolve_frames};
     use ir_sat::receipt::{Refusal,frame::PreservationRefusal as Reject};
     let plain = Variant::default();
@@ -24,6 +46,12 @@ fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
         ("one byte overlap",Variant {earlier:true,..plain},Some(Reject::Overlap)),
         ("symbolic offset",Variant {symbolic:true,..plain},Some(Reject::UnknownActual)),
         ("unknown generation",Variant {unknown:true,..plain},Some(Reject::UnknownGeneration)),
+        ("provider sp",Variant {bad_provider_sp:true,..plain},Some(Reject::UnknownGeneration)),
+        ("factory sp",Variant {bad_factory_sp:true,..plain},Some(Reject::UnknownGeneration)),
+        ("stack overlaps code",Variant {stack_in_image:true,..plain},Some(Reject::Stack)),
+        ("short section",plain,Some(Reject::Extent)),
+        ("read only",plain,Some(Reject::Extent)),
+        ("executable data",plain,Some(Reject::Extent)),
         ("wrong actual",Variant {other_arg:true,..plain},Some(Reject::UnknownActual)),
         ("overwrite and restore",Variant {restore:true,..plain},Some(Reject::Overlap)),
         ("publication",Variant {publish:true,..plain},Some(Reject::Capture)),
@@ -35,13 +63,14 @@ fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
     ];
     for (name,v,rejection) in cases {
         let f = Fixture::new(v);
-        let mut programs = f.programs(&f.text,0)?;
+        let flags = match name { "read only" => 0x40000040, "executable data" => 0xe0000040, _ => 0xc0000040 };
+        let mut file = frame_image(&f,flags,if name == "short section" { 8 } else { 16 });
+        let mut programs = f.programs(&file,512)?;
         let dir = tempfile::tempdir()?;
         let plan = f.plan(dir.path(),&programs[&at(HELPER)])?;
         if name == "wrong subject" {
-            let mut other = f.text.clone();
-            other[(HELPER-OWNER) as usize+20] = 44;
-            programs = f.programs(&other,0)?;
+            file[512+(HELPER-OWNER) as usize+20] = 44;
+            programs = f.programs(&file,512)?;
         }
         if v.restore {
             // Final equality does not license a smaller trace footprint.
@@ -60,14 +89,47 @@ fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
         };
         let loader = LeafVtables {word:&word,leaf_end:&|_| None};
         let retired = if v.retire {BTreeSet::from([at(HELPER)])} else {BTreeSet::new()};
-        let resolve = |mode| resolve_frames(&frames,&[(TABLE,&f.table)],&[(OBJECT,&[0;16])],Some(loader),&retired,mode);
+        let basis = frames.pe_basis(&file)?;
+        if name == "disjoint" {
+            let forged = frame_image(&f,flags,32);
+            assert_eq!(frames.pe_basis(&forged).err(),Some(Refusal::ImageMismatch));
+        }
+        let resolve = |mode| resolve_frames(&basis,&[(TABLE,&f.table)],Some(loader),&retired,mode);
         assert!(resolve(FrameDestination::PersistV29).expect_err("unsupported persistence").contains("V29"));
         let rows = resolve(FrameDestination::Transient)?;
         let row = rows.iter().find(|r| r.owner == at(OWNER) && r.site == Some(at(f.dispatch).into()))
             .unwrap_or_else(|| panic!("{name}: no paired dispatch: {rows:?}"));
         eprintln!("{name}: {:?} -> {:?}; {:?}",row.initial.blocker,row.remaining.as_ref().map(|l| l.blocker),row.metrics);
-        assert_eq!(row.initial.blocker,Blocker::InterveningCallClobber,"{name}: {row:?}");
-        if let Some(reason) = rejection {
+        if v.bad_factory_sp {
+            // Recovery itself refuses this factory. Bypass nomination and
+            // propose its exact coordinates to the kernel independently.
+            use ir_sat::receipt::frame::{ActualBindings,ObjectIdentity,PreservationRequest,PreservationResult,ProtectedCell};
+            assert_eq!(row.initial.blocker,Blocker::UnresolvedReceiver);
+            assert_eq!(row.metrics.examined,0);
+            let calls = |pc| {
+                let p = &programs[&at(pc)];
+                flow::collect(p.original().function(), &arch_x86::WIN64, FrameContract::AbiPrivateLocals,
+                    &p.machine_body().expect("mapped").provenance, &|_,_|None).expect("machine flow")
+            };
+            let call = |body:&flow::Body, target| BlockId(body.blocks.iter().position(|b| b.callee == Some(at(target)))
+                .expect("direct call") as u32);
+            let owner = calls(OWNER);
+            let factory = calls(machine::FACTORY);
+            let generation = call(&factory,machine::ALLOC);
+            let root = ObjectIdentity { owner:at(OWNER),definition:call(&owner,machine::FACTORY),register:RegId(0),
+                factory:at(machine::FACTORY),generation,source:factory.blocks[generation.0 as usize].call_source.expect("provider call") };
+            let site = call(&owner,HELPER);
+            let helper = &owner.blocks[site.0 as usize];
+            let result = frames.preserves(PreservationRequest { basis:&basis,
+                protected:&[ProtectedCell { root,displacement:0,bytes:std::num::NonZeroU64::new(8).expect("word") }],
+                bindings:ActualBindings { site,source:helper.call_source.expect("helper call"),target:at(HELPER),arguments:&helper.arguments } });
+            assert!(matches!(result,PreservationResult::Refused(Reject::UnknownGeneration)),"{result:?}");
+        } else {
+            assert_eq!(row.initial.blocker,Blocker::InterveningCallClobber,"{name}: {row:?}");
+        }
+        if v.bad_factory_sp {
+            assert_eq!(row.remaining.as_ref().map(|l| l.blocker),Some(Blocker::UnresolvedReceiver));
+        } else if let Some(reason) = rejection {
             assert_eq!(row.metrics.rejected,BTreeMap::from([(reason,1)]),"{name}: {row:?}");
             assert_eq!(row.metrics.examined,1+usize::from(v.second));
             assert_eq!(row.metrics.discharged,usize::from(v.second));

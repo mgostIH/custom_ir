@@ -37,7 +37,7 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
             let bytes = executable::elf_body_bytes(image,raw,&image.mappings(),entry,len)?;
             let lifter = crate::elf::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| executable::elf_decode(image,entry,at,&lifter))?;
-            Program::mapped(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,entry.pc,(raw,bytes),entry,&windows)
+            Program::mapped(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
         Image::Pe(image) => {
             let raw = raw()?;
@@ -45,14 +45,14 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
             let bytes = executable::pe_body_bytes(image,raw,&image.mappings(),entry,len)?;
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode_scoped(entry,at,&lifter))?;
-            Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_x86::WIN64,&lifter,entry.pc,(raw,bytes),entry,&windows)
+            Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_x86::WIN64,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
         Image::N64 { image, .. } => {
             let span = image.kernel_range();
             let start = crate::n64::image::BOOT_START;
             let bytes = &image.normalized[start..start + (span.end-span.start) as usize];
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode(at,None))?;
-            Program::mapped(MachineKind::MipsO32N64,&O32,&Vr4300,span.start,(&image.normalized,bytes),entry,&windows)
+            Program::mapped(MachineKind::MipsO32N64,&O32,&Vr4300,span.start,(&image.normalized,span.start,bytes),entry,&windows)
         }
     };
     Ok(result?)
@@ -68,13 +68,14 @@ impl<'a> Session<'a> {
         Ok(Self { plan: Arc::new(plan), raw, project })
     }
 
-    pub(crate) fn ram(&self, image: &Image, entry: Address) -> Result<(receipt::RamPlan,Value),Refusal> {
+    pub(crate) fn ram(&self, image: &Image, entry: Address, host: receipt::RamHost<'_>) -> Result<(receipt::RamPlan,Value),Refusal> {
         let root = admit_program(program(image,None,self.raw,entry,false)?, self.project)?;
-        let calls = self.plan.ram_calls(&root)?;
+        let calls = self.plan.ram_calls(&root,host)?;
         if calls.decisions().next().is_none() { return Err(Refusal::UnresolvedTarget); }
         let applications = calls.decisions().map(|d| {
             let admission = self.plan.receipt(d.target).expect("admitted callee");
             json!({"invocation":hex(d.invocation.bytes()),"entry":ir_analysis::Pc::from(d.target),
+                "host":hex(calls.observation().host.id().bytes()),"observation":hex(calls.observation().id().bytes()),
                 "projection":if d.applied.is_some() {"identical_executable"} else {"original_residual"},
                 "complement":"original_body","proof":evidence(admission)})
         }).collect::<Vec<_>>();
@@ -121,6 +122,12 @@ fn evidence(admission: &Admission) -> Value {
 }
 
 pub(crate) fn binding_report(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, open: Option<&str>, filter: Option<BlockId>) -> Result<Vec<Value>,String> {
+    Ok(binding_rows(subject,scope,open,filter)?.into_iter().map(|(_,_,row)|row).collect())
+}
+
+/// Coordinates are from the relifted original, never the presentation CFG.
+pub(crate) fn binding_rows(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, open: Option<&str>, filter: Option<BlockId>)
+    -> Result<Vec<(Address, Address, Value)>,String> {
     let Some(calls) = &subject.calls else { return Ok(vec![]) };
     let mut rows = Vec::new();
     for (block,binding) in calls.sites().filter(|(id,_)| filter.is_none_or(|b| b==*id)) {
@@ -135,7 +142,7 @@ pub(crate) fn binding_report(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, o
             json!({"arguments":predicate.arguments().iter().map(|a|format!("{a:?}")).collect::<Vec<_>>(),
                 "body":predicate.body().function().to_string(),"claim":hex(r.statement().id().bytes()),"projection":node(r.evidence())})
         });
-        rows.push(json!({"block":block.0,"pc":ir_analysis::Pc::from(key.source),"entry":ir_analysis::Pc::from(key.linked_target),
+        rows.push((key.source, key.machine_target, json!({"block":block.0,"pc":ir_analysis::Pc::from(key.source),"entry":ir_analysis::Pc::from(key.linked_target),
             "machine_target":ir_analysis::Pc::from(key.machine_target),"resume":ir_analysis::Pc::from(key.resume),
             "invocation":hex(inv.id().bytes()),"host":hex(inv.contract().bytes()),"observation":hex(inv.observation().bytes()),
             "binding":if post.is_some(){"NormalReturns"}else{"Original"},"postcondition":post,
@@ -145,7 +152,7 @@ pub(crate) fn binding_report(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, o
             "required_guards":guards,"discharge":judgment.discharge,"entry_values":judgment.constants,"zero_possible":judgment.zero_possible,
             "complement":if judgment.discharge=="proved"{"unreachable"}else{"original_body"},
             "refusal":binding.refusal().map(|e|refusal(Some(e),&e.to_string())),
-            "receipt":evidence(proof),"proof_dag":{"root":hex(proof.root().bytes()),"dependencies":dag},"witness_provenance":"no_witness"}));
+            "receipt":evidence(proof),"proof_dag":{"root":hex(proof.root().bytes()),"dependencies":dag},"witness_provenance":"no_witness"})));
     }
     Ok(rows)
 }

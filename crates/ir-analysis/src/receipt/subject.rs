@@ -215,7 +215,7 @@ impl HostContract {
                 Flat64,
                 FaultWholeAccess,
                 ObservableKind,
-                Flat | AbiPrivateLocals,
+                Flat | AbiPrivateLocals | HiddenWindow { .. },
                 OrderedHost,
                 PublicAtEventsAndFinal
             ) | (
@@ -398,7 +398,11 @@ pub fn provenance_key(p: &Provenance, sites: &[(Site, Site)]) -> Key<IrTag> {
 
 #[derive(Debug)]
 pub struct MachineBody {
+    /// Loader placement shared by the image, independent of section layout.
     pub base: u64,
+    pub mapped_start: u64,
+    pub file_offset: u64,
+    pub mapped_len: u64,
     pub stack: StackCongruence,
     pub sp: RegId,
     pub home: u16,
@@ -475,20 +479,19 @@ impl Program {
         entry: Address,
         windows: &[Address],
     ) -> Result<Self, String> {
-        Self::mapped(machine, abi, lifter, base, (image,image), entry, windows)
+        Self::mapped(machine, abi, lifter, base, (image,base,image), entry, windows)
     }
 
     /// A file-backed executable submapping. Identity binds the complete file,
     /// its placement and each decoded instruction, not a detached function.
     pub fn mapped(
         machine: MachineKind, abi: &Abi<'_>, lifter: &impl Lifter, base: u64,
-        (file,image): (&[u8],&[u8]), entry: Address, windows: &[Address],
+        (file,placement,image): (&[u8],u64,&[u8]), entry: Address, windows: &[Address],
     ) -> Result<Self,String> {
         use crate::view::attach_call;
         let offset = (image.as_ptr() as usize).checked_sub(file.as_ptr() as usize)
             .filter(|&start| start.checked_add(image.len()).is_some_and(|end|end<=file.len()))
             .ok_or("executable mapping not backed by file")?;
-        let placement = base.wrapping_sub(offset as u64);
         let profile = machine.profile();
         let home = match machine {
             MachineKind::X86Win64Pe32Plus => 32,
@@ -569,6 +572,7 @@ impl Program {
         let mut m = Encoder::new(b"executable-map");
         m.key(image_id);
         m.u64(placement);
+        m.u64(base);
         m.len(file.len());
         // The only executable range is this file-backed slice. Everything
         // outside it is excluded even if the decoded extents are identical.
@@ -607,6 +611,9 @@ impl Program {
             boundary: ReturnBoundary::from_abi(abi, entry)?,
             body: Some(Arc::new(MachineBody {
                 base: placement,
+                mapped_start: base,
+                file_offset: offset as u64,
+                mapped_len: image.len() as u64,
                 stack,
                 sp: abi.stack_pointer,
                 home,

@@ -19,11 +19,8 @@ use arch_x86::LONG;
 use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
 
-const PAGE: u32 = 4096;
+use ir_analysis::pe::{self as geometry, EXECUTE, PAGE, WRITE, canonical_span, insert_slot, u16_at, u32_at, u64_at};
 const IMPORT_STRIDE: u64 = 16;
-const MAX_IMAGE: u32 = 1 << 30;
-const EXECUTE: u32 = 0x2000_0000;
-const WRITE: u32 = 0x8000_0000;
 const ORDINAL: u64 = 1 << 63;
 const EXPORT: usize = 0;
 const IMPORT: usize = 1;
@@ -158,17 +155,6 @@ pub struct Executable {
     pub(crate) guard_dispatch: Option<u64>,
 }
 
-fn u16_at(data: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
-
-fn u32_at(data: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
-
-fn u64_at(data: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
 
 fn rva_at(data: &[u8], at: usize) -> Rva { Rva(u32_at(data, at)) }
 
@@ -177,20 +163,9 @@ fn at(base: u64, rva: Rva) -> Address {
     Address { context: LONG, pc: rva_to_va(base, rva).expect("validated PE image span").0 }
 }
 
-fn canonical_span(start: u64, size: u64) -> bool {
-    let Some(end) = start.checked_add(size) else { return false };
-    arch_x86::canonical(start) && (size == 0 || (arch_x86::canonical(end - 1) && start >> 47 == (end - 1) >> 47))
-}
 
 fn overlap(a: Span, b: Span) -> bool { a.0 < b.1 && b.0 < a.1 }
 
-fn insert_slot<T: Copy + Ord + std::fmt::LowerHex>(slots: &mut BTreeMap<T, T>, start: T, end: T, what: &str) -> Result<(), String> {
-    if slots.range(..end).next_back().is_some_and(|(_, &prev_end)| prev_end > start) {
-        return Err(format!("overlapping {what} at RVA {start:#x}"));
-    }
-    slots.insert(start, end);
-    Ok(())
-}
 
 pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
     crate::elf::analysis_lifter(assume_default_mxcsr)
@@ -204,81 +179,14 @@ impl Executable {
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
         bind: Option<crate::image_bytes::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
-        if bytes.len() < 64 || &bytes[..2] != b"MZ" {
-            return Err("not a PE executable (missing DOS header)".into());
-        }
-        let nt = u32_at(bytes, 60) as usize;
-        let coff = bytes.get(nt..nt + 24).filter(|coff| nt >= 64 && &coff[..4] == b"PE\0\0")
-            .ok_or("not a PE executable (missing PE signature or COFF header)")?;
-        if u16_at(coff, 4) != 0x8664 { return Err("not an x86-64 PE executable (Machine != 0x8664)".into()); }
-        let flags = u16_at(coff, 22);
-        if flags & 2 == 0 { return Err("PE image is not an executable or DLL".into()); }
-        let optional_end = nt + 24 + usize::from(u16_at(coff, 20));
-        let opt = bytes.get(nt + 24..optional_end).filter(|opt| opt.len() >= 112)
-            .ok_or("truncated PE32+ optional header")?;
-        if u16_at(opt, 0) != 0x20b { return Err("not a PE32+ executable (optional-header magic != 0x20b)".into()); }
-        let preferred = u64_at(opt, 24);
-        let image_size = u32_at(opt, 56);
-        let headers = u32_at(opt, 60);
-        let section_align = u32_at(opt, 32);
-        let file_align = u32_at(opt, 36);
-        if !section_align.is_power_of_two() || section_align < PAGE || !file_align.is_power_of_two()
-            || !(512..=65536).contains(&file_align) || file_align > section_align {
-            return Err("unsupported or malformed PE section/file alignment (sub-page sections not modeled)".into());
-        }
-        if image_size == 0 || image_size > MAX_IMAGE || !image_size.is_multiple_of(section_align) {
-            return Err("invalid or oversized PE SizeOfImage".into());
-        }
-        let validate_base = |address: u64, align| {
-            if !address.is_multiple_of(align) || !canonical_span(address, u64::from(image_size)) {
-                return Err(format!("PE image at base {address:#x} is unaligned or outside the canonical address space"));
-            }
-            Ok(())
-        };
-        validate_base(preferred, 0x10000)?;
-        if let Some(base) = base { validate_base(base, u64::from(PAGE))?; }
-        let section_count = usize::from(u16_at(coff, 6));
-        let section_end = optional_end + section_count * 40;
-        if !(1..=96).contains(&section_count) || headers > image_size || headers as usize > bytes.len()
-            || (headers as usize) < section_end || !headers.is_multiple_of(file_align) {
-            return Err("invalid PE headers or section table bounds".into());
-        }
-        let directory_count = u32_at(opt, 108) as usize;
-        if directory_count > 16 || directory_count > (opt.len() - 112) / 8 {
-            return Err("invalid PE data-directory count".into());
-        }
-        let mut raw = BTreeMap::from([(0, headers)]);
-        let mut virtual_spans = BTreeMap::from([(Rva(0), Rva(headers))]);
-        let mut sections = vec![Section { name: *b"headers\0", start: Rva(0), offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
-        for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
-            let size = u32_at(record, 8);
-            let start = rva_at(record, 12);
-            let raw_size = u32_at(record, 16);
-            let offset = u32_at(record, 20);
-            let flags = u32_at(record, 36);
-            let data = if raw_size == 0 { &[][..] } else {
-                let end = offset.checked_add(raw_size).ok_or("PE section raw size overflow")?;
-                if !offset.is_multiple_of(file_align) || !raw_size.is_multiple_of(file_align) {
-                    return Err("unaligned PE section raw data".into());
-                }
-                insert_slot(&mut raw, offset, end, "PE section raw data")?;
-                bytes.get(offset as usize..end as usize).ok_or("PE section raw data exceeds the file")?
-            };
-            if size == 0 && raw_size == 0 { continue; }
-            let end = start.checked_add(size).filter(|&end| end <= Rva(image_size)).ok_or("PE section exceeds SizeOfImage")?;
-            if size == 0 || !start.is_multiple_of(section_align)
-                || raw_size > size.next_multiple_of(file_align) {
-                return Err(format!("malformed PE section at RVA {start:#x}"));
-            }
-            insert_slot(&mut virtual_spans, start, end, "PE virtual sections")?;
-            let backed = size.min(raw_size);
-            let mut mapped = vec![0; size as usize];
-            mapped[..backed as usize].copy_from_slice(&data[..backed as usize]);
-            let rdata = &record[..8] == b".rdata\0\0" && flags & (EXECUTE | WRITE) == 0;
-            let name = *record.first_chunk::<8>().expect("section name");
-            sections.push(Section { name, start, offset, backed, bytes: mapped, flags, rdata });
-        }
-        sections.sort_unstable_by_key(|section| section.start);
+        let geometry::Layout { preferred, image_size, flags, opt, directories, raw, sections } = geometry::layout(bytes, base)?;
+        let directory_count = directories.len() / 8;
+        let sections = sections.into_iter().map(|s| {
+            let mut mapped = vec![0; s.size as usize];
+            mapped[..s.data.len()].copy_from_slice(s.data);
+            Section { name:s.name, start:Rva(s.start), offset:s.offset, backed:s.data.len() as u32, flags:s.flags,
+                rdata: &s.name == b".rdata\0\0" && s.flags & (EXECUTE | WRITE) == 0, bytes:mapped }
+        }).collect();
         let mut image = Self {
             digest: String::new(), base: preferred, entry: None,
             functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
@@ -327,7 +235,7 @@ impl Executable {
             image.digest = hash();
             let snapshot_base = bind(&image.digest)?;
             if base.is_none() {
-                validate_base(snapshot_base, u64::from(PAGE))?;
+                geometry::validate_base(snapshot_base, u64::from(PAGE), image_size)?;
                 validate_rebase(snapshot_base)?;
             }
             image.base = base.unwrap_or(snapshot_base);
@@ -529,28 +437,14 @@ impl Executable {
     /// DIR64-backed table words. Never import edges into the PE index.
     pub fn resolve_frames(file:&[u8], frames:&ir_sat::receipt::frame::CheckedFrames)
         -> Result<Vec<ir_index::whole::FrameResolution>,String> {
-        use ir_sat::receipt::{MachineKind, Origin};
         use ir_index::whole::{FrameDestination, LeafVtables, resolve_frames};
         let image = Self::load(file,None)?;
-        let key = MachineKind::X86Win64Pe32Plus.image_key(file);
-        for program in frames.programs().values() {
-            if !matches!(program.origin(), Origin::Machine(m) if m.image == key) {
-                return Err("frame image or ABI mismatch".into());
-            }
-            let m = program.machine_body().ok_or("missing machine body")?;
-            for source in m.provenance.values().flat_map(|b| b.iter()) {
-                let rva = va_to_rva(image.base,VAddr(source.address.pc)).ok_or("invalid code placement")?;
-                let section = image.backed_code(rva).ok_or("unmapped frame code")?;
-                let start = (rva-section.start) as usize;
-                let offset = u64::from(section.offset) + start as u64;
-                if m.base.checked_add(offset) != Some(source.address.pc)
-                    || section.bytes.get(start..start+source.bytes.len()) != Some(&*source.bytes) {
-                    return Err("frame code mismatch".into());
-                }
-            }
+        let basis = frames.pe_basis(file).map_err(|e| e.to_string())?;
+        if basis.writable() != image.initial_data_spans() {
+            return Err("frame storage differs from the loaded section inventory".into());
         }
         let loader = LeafVtables {word:&|pc| image.table_word(pc),leaf_end:&|_| None};
-        resolve_frames(frames,&image.readonly(ReadonlyPurpose::StaticDispatch),&image.initial_data_spans(),
+        resolve_frames(&basis,&image.readonly(ReadonlyPurpose::StaticDispatch),
             Some(loader),&BTreeSet::new(),FrameDestination::Transient)
     }
 

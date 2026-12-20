@@ -7,7 +7,7 @@ use ir_analysis::{
     frame::FrameContract,
 };
 use ir_sat::receipt::frame::{
-    ActualBindings, CheckedFrames, ObjectIdentity, Preservation, PreservationRefusal as Reject,
+    ActualBindings, ObjectIdentity, Preservation, PreservationRefusal as Reject,
     PreservationRequest, PreservationResult, ProtectedCell, SeparationBasis,
 };
 use std::num::NonZeroU64;
@@ -45,19 +45,18 @@ pub(in crate::whole) struct Attempts {
 }
 pub(in crate::whole) type Ledger = BTreeMap<(Address, BlockId), Attempts>;
 pub(in crate::whole) struct Pass<'a> {
-    pub frames: &'a CheckedFrames,
+    pub basis: &'a SeparationBasis<'a>,
     pub retiring: &'a BTreeSet<Address>,
     pub attempts: Ledger,
     resolutions: Vec<FrameResolution>,
 }
 
-/// Resolve original mapped L1 only. `writable` is the loader's mutable data
-/// inventory (excluding stacks and devices); `retiring` can only veto edges.
+/// Resolve original mapped L1 only. Storage is authenticated by the kernel;
+/// the retirement inventory can only veto edges.
 /// No observed-stability, library, replay, declaration or substitution inputs.
 pub fn resolve_frames(
-    frames: &CheckedFrames,
+    basis: &SeparationBasis<'_>,
     readonly: &[(u64, &[u8])],
-    writable: &[(u64, &[u8])],
     loader: Option<whole::LeafVtables<'_>>,
     retiring: &BTreeSet<Address>,
     destination: FrameDestination,
@@ -67,7 +66,7 @@ pub fn resolve_frames(
             "V29 cannot represent checked crossing evidence; request transient resolutions".into(),
         );
     }
-    let programs = frames.programs();
+    let programs = basis.frames().programs();
     let abi = programs
         .values()
         .next()
@@ -76,12 +75,12 @@ pub fn resolve_frames(
     let entries = programs.keys().map(|&a| (a, String::new())).collect();
     let options = BuildOptions {
         frame_contract: FrameContract::AbiPrivateLocals,
-        initial_data: writable,
+        initial_data: basis.writable(),
         layout_loader: loader,
         ..Default::default()
     };
     let mut pass = Pass {
-        frames,
+        basis,
         retiring,
         attempts: Ledger::new(),
         resolutions: Vec::new(),
@@ -216,7 +215,7 @@ impl World<'_, '_, '_> {
         p: &crate::InstalledProducer,
         work: &mut Work,
     ) -> Option<bool> {
-        let frames = self.links.frames?;
+        let basis = self.links.frames?;
         let call = &self.bodies[&d.owner].0.blocks[at.0 as usize];
         let target = call.callee?;
         let Base::Result(definition, register) = d.value.base else {
@@ -296,11 +295,7 @@ impl World<'_, '_, '_> {
                 target,
                 arguments: &call.arguments,
             };
-            let basis = SeparationBasis {
-                writable: self.initial.ok_or(Reject::Extent)?.ranges(),
-                frame: FrameContract::AbiPrivateLocals,
-            };
-            match frames.preserves(PreservationRequest {
+            match basis.frames().preserves(PreservationRequest {
                 protected: &cells,
                 bindings,
                 basis,

@@ -1,16 +1,16 @@
 //! Build the JSON verdict from the same decoded inputs and typed certificate as the text report.
 use super::cli::{Guest, Input, Options};
 use super::load::ElfEntry;
-use ir_sat::receipt::{Admission, CallPlan, Evidence, Plan, Refusal, wire};
+use ir_sat::receipt::{Admission, CallPlan, Evidence, Plan, PremiseId, Refusal, wire};
 use ir_sat::spec::{
     BinaryExit, Bus, Byte, Certificate, Contract, CutValue, MemoryWord, Output, Predicate, RegionKind, Source, WordInit,
 };
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) enum VerificationResult {
-    Total(CertificateKind),
-    Partial(CertificateKind),
+    Total(CertificateKind, Box<[PremiseId]>),
+    Partial(CertificateKind, Box<[PremiseId]>),
     Differential,
     Replay,
     Counterexample,
@@ -48,6 +48,23 @@ impl CertificateKind {
     }
 }
 
+#[test]
+fn conditional_total_and_partial_verdicts_identify_their_premises() {
+    use ir_core::ast::Width;
+    use ir_sat::receipt::{Axiom, PureSymbol, SymbolId};
+    let id = PremiseId::declaration(&Axiom::Pure(PureSymbol {
+        id: SymbolId::new(1,2), arguments: Box::new([Width::B8]), results: Box::new([Width::B1]),
+    }));
+    for result in [VerificationResult::Total(CertificateKind::Drat, Box::new([id])),
+        VerificationResult::Partial(CertificateKind::SmtUnsat, Box::new([id]))] {
+        let mut record = json!({});
+        result.write_json(&mut record);
+        assert_eq!(record["premises"], "Conditional");
+        assert_eq!(record["premise_ids"], json!([hex(id.key().bytes())]));
+        assert!(result.heading().contains("Conditional"));
+    }
+}
+
 struct Rendering {
     heading: &'static str,
     verdict: &'static str,
@@ -56,16 +73,16 @@ struct Rendering {
 }
 
 impl VerificationResult {
-    fn rendering(self) -> Rendering {
+    fn rendering(&self) -> Rendering {
         match self {
-            Self::Total(k) => Rendering {
-                heading: "PROVED EQUIVALENT",
+            Self::Total(k, premises) => Rendering {
+                heading: if premises.is_empty() { "PROVED EQUIVALENT" } else { "PROVED EQUIVALENT (Conditional)" },
                 verdict: "proved_equivalent",
                 termination: "proved",
                 evidence_kind: k.key(),
             },
-            Self::Partial(k) => Rendering {
-                heading: "PROVED PARTIAL",
+            Self::Partial(k, premises) => Rendering {
+                heading: if premises.is_empty() { "PROVED PARTIAL" } else { "PROVED PARTIAL (Conditional)" },
                 verdict: "proved_partial",
                 termination: "not_proved",
                 evidence_kind: k.key(),
@@ -97,18 +114,18 @@ impl VerificationResult {
         }
     }
 
-    pub(super) fn heading(self) -> &'static str {
+    pub(super) fn heading(&self) -> &'static str {
         self.rendering().heading
     }
 
-    pub(super) fn write_json(self, record: &mut Value) {
+    pub(super) fn write_json(&self, record: &mut Value) {
         let rendering = self.rendering();
         record["verdict"] = rendering.verdict.into();
         record["termination"] = rendering.termination.into();
         record["evidence_kind"] = rendering.evidence_kind.into();
         match self {
-            Self::Total(k) | Self::Partial(k) => {
-                record["termination"] = if matches!(self, Self::Total(_)) {
+            Self::Total(k, premises) | Self::Partial(k, premises) => {
+                record["termination"] = if matches!(self, Self::Total(..)) {
                     "Total"
                 } else {
                     "Partial"
@@ -121,7 +138,8 @@ impl VerificationResult {
                     CertificateKind::Inductive => "ExactInductive",
                 }
                 .into();
-                record["premises"] = "Closed".into();
+                record["premises"] = if premises.is_empty() { "Closed" } else { "Conditional" }.into();
+                record["premise_ids"] = premises.iter().map(|p| Value::from(hex(p.key().bytes()))).collect();
             }
             Self::Counterexample | Self::Replay => record["witness_provenance"] = "ReplayedOriginalBodies".into(),
             Self::Differential => record["proof_kind"] = "EmpiricalSample".into(),

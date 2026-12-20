@@ -297,7 +297,8 @@ pub fn compare(left: &Function, right: &Function, contract: &Contract, limits: R
         Ok(verdict) => verdict,
         Err(reason) => {
             if let Some(why) = why { return unknown("loop", format!("lockstep: {why}; entry: {reason}")); }
-            let kind = if reason.contains("budget") || reason.contains("limit") { "budget" }
+            let kind = if reason.contains("open machine transfer") || reason.contains("RAM application: invalid") { "open_cfg" }
+                else if reason.contains("budget") || reason.contains("limit") { "budget" }
                 else if reason.contains("replay") { "replay" }
                 else if reason.contains("contract") { "contract" } else { "unsupported" };
             unknown(kind, reason)

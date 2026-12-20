@@ -3,12 +3,15 @@
 //! transport proof under either host: the guarded and residual arms coincide.
 //! A narrower scalar model never authorizes erasing the original effects.
 use super::*;
+use crate::{compare::{Contract, Observe, Side}, equiv::PrivateStack};
+use std::num::NonZeroU64;
 use arch_common::call::ReturnBoundary;
 use ir_core::ast::{Operand, Term as Exit};
 use sat_smt::Terms;
 
 #[derive(Debug)]
 struct SitePlan {
+    admitted: bool,
     invocation: Invocation,
     decision: BindingDecision,
     body: Arc<OwnedVerifiedFunction>,
@@ -20,35 +23,63 @@ pub struct RamPlan {
     sites: BTreeMap<(Address, BlockId), SitePlan>,
 }
 
-fn contract(root: &Program) -> (Observation, wire::Domain) {
-    let domain = wire::Domain {
-        registers: vec![],
-        regions: vec![],
-        gba: false,
-        target: None,
-    };
-    let observation = Observation {
-        registers: Box::default(),
-        words: Box::default(),
-        returned: root.original().function().returns.clone().into(),
-        exits: ExitObservation::NormalOnly,
-        host: HostContract {
+#[derive(Clone, Copy)]
+pub enum RamHost<'a> {
+    Direct(Option<PrivateStack>),
+    Comparison(&'a Contract<'a>, &'a Side<'a>),
+}
+
+fn domain() -> wire::Domain {
+    wire::Domain { registers: vec![], regions: vec![], gba: false, target: None }
+}
+
+impl RamHost<'_> {
+    fn observation(self, root: &Program, programs: &BTreeMap<Address, Program>) -> Result<Observation, Refusal> {
+        let mut host = HostContract {
             address: AddressRule::Flat64,
             immutable_write: ImmutableWrite::FaultWholeAccess,
             fault: FaultPolicy::ObservableKind,
             stack: StackPolicy::Flat,
             events: EventPolicy::OrderedHost,
             memory: MemoryObservation::PublicAtEventsAndFinal,
-            mapping: domain.key(),
+            mapping: domain().key(),
             policy_version: VERSION.memory,
-        },
-    };
-    (observation, domain)
+        };
+        let (stack, registers) = match self {
+            Self::Direct(stack) => {
+                let mut bank = BTreeSet::new();
+                for inst in programs.values().flat_map(|p| &p.original().function().blocks).flat_map(|b| &b.insts) {
+                    if let Op::ReadReg(r, _) | Op::WriteReg(r, _) = inst.op { bank.insert(r); }
+                }
+                (stack, bank.into_iter().collect())
+            }
+            Self::Comparison(c, side) => {
+                if c.canonical_48 { host.address = AddressRule::X86Canonical48; }
+                host.fault = FaultPolicy::ObservableFirstAccess;
+                if c.observe == Observe::Return { host.events = EventPolicy::HiddenHost; }
+                if c.observe != Observe::Ram { host.memory = MemoryObservation::None; }
+                host.mapping = ram_mapping(side.image.0, side.table.as_ref().map(|t| (t.base, t.bytes.as_slice())),
+                    &c.entry_widths, &c.zero_extend);
+                (c.private_stack, c.registers.iter().copied().collect())
+            }
+        };
+        if let Some(stack) = stack {
+            host.stack = StackPolicy::HiddenWindow {
+                sp: stack.sp,
+                below: NonZeroU64::new(stack.frame).ok_or(Refusal::HostMismatch)?,
+                align: NonZeroU64::new(stack.alignment).ok_or(Refusal::HostMismatch)?,
+            };
+        }
+        Ok(Observation { host, registers, words: Box::default(), exits: ExitObservation::AllFinite,
+            returned: root.original().function().returns.clone().into() })
+    }
 }
 impl Plan {
-    pub fn ram_calls(&self, root: &Program) -> Result<RamPlan, Refusal> {
-        let (obs, d) = contract(root);
-        let (bodies, bindings) = self.resolve_sites(root, obs, d)?;
+    pub fn ram_calls(&self, root: &Program, host: RamHost<'_>) -> Result<RamPlan, Refusal> {
+        let d = domain();
+        let (programs, bindings) = self.select_sites(root, &d)?;
+        let obs = host.observation(root, &programs)?;
+        let bodies = OriginalBodies::collect(root.entry(), programs.into_values(), obs, d, Precondition::default(), true)?;
         RamPlan::bind(bodies, bindings, Some(self))
     }
 }
@@ -58,14 +89,13 @@ impl RamPlan {
         root: Program,
         children: impl IntoIterator<Item = Program>,
     ) -> Result<Self, Refusal> {
-        let (obs, d) = contract(&root);
-        let bodies = OriginalBodies::new(
-            root.entry(),
-            std::iter::once(root).chain(children),
-            obs,
-            d,
-            Precondition::default(),
-        )?;
+        let entry = root.entry();
+        let mut programs = BTreeMap::from([(entry, root)]);
+        for p in children {
+            if programs.insert(p.entry(), p).is_some() { return Err(Refusal::BodyMismatch); }
+        }
+        let obs = RamHost::Direct(None).observation(&programs[&entry], &programs)?;
+        let bodies = OriginalBodies::collect(entry, programs.into_values(), obs, domain(), Precondition::default(), true)?;
         let mut bindings = BTreeMap::new();
         for (&owner, p) in &bodies.programs {
             for (i, b) in p.original().function().blocks.iter().enumerate() {
@@ -128,6 +158,7 @@ impl RamPlan {
             sites.insert(
                 (caller, block),
                 SitePlan {
+                    admitted: plan.is_some(),
                     invocation,
                     decision,
                     body,
@@ -142,14 +173,17 @@ impl RamPlan {
             .function()
     }
     pub fn decisions(&self) -> impl Iterator<Item = &BindingDecision> {
-        self.sites.values().map(|s| &s.decision)
+        self.sites.values().filter(|s| s.admitted).map(|s| &s.decision)
     }
+    pub fn observation(&self) -> &Observation { &self.bodies.observation }
     pub fn resolves(&self, block: BlockId, target: Address) -> bool {
         self.sites
             .get(&(self.bodies.entry, block))
             .is_some_and(|s| s.decision.target == target)
     }
-    pub fn closed_transfers(&self) -> Result<(), Refusal> {
+    /// Structural preflight only. RAM comparison separately proves token and
+    /// SP recovery on each feasible return, including the root's dynamic RET.
+    pub fn check_call_coverage(&self) -> Result<(), Refusal> {
         for (&addr, p) in &self.bodies.programs {
             for (n, b) in p.original().function().blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
@@ -178,6 +212,13 @@ impl RamPlan {
         }
         Ok(())
     }
+    pub(crate) fn root_stack(&self) -> Option<RegId> {
+        let root = &self.bodies.programs[&self.root()];
+        match root.boundary() {
+            ReturnBoundary::StackSlot { sp, .. } => Some(sp),
+            ReturnBoundary::Link { .. } | ReturnBoundary::Interwork { .. } | ReturnBoundary::IrReturn => None,
+        }
+    }
     pub(crate) fn functions(&self) -> impl Iterator<Item = &Function> {
         self.bodies
             .programs
@@ -187,9 +228,15 @@ impl RamPlan {
     pub(crate) fn root(&self) -> Address {
         self.bodies.entry
     }
-    pub(crate) fn validate(&self, root: &Function) -> Result<(), String> {
+    pub(crate) fn validate(&self, root: &Function, host: RamHost<'_>) -> Result<(), String> {
         if !std::ptr::eq(root, self.original()) {
             return Err("contract: RAM application owner mismatch".into());
+        }
+        // A resolver containing originals alone has no projection authority.
+        if self.decisions().next().is_some() {
+            let obs = host.observation(&self.bodies.programs[&self.root()], &self.bodies.programs)
+                .map_err(|why| why.to_string())?;
+            if obs.id() != self.observation().id() { return Err("contract: RAM application host mismatch".into()); }
         }
         Ok(())
     }
@@ -255,6 +302,39 @@ impl RamActivation {
             .site()
             .resume
     }
+    /// Check the state *after* CALL setup and before any callee instruction,
+    /// even if that instruction faults or never returns.
+    pub fn entry_condition(&self, plan: &RamPlan, s: &mut Terms, canonical: bool) -> Term {
+        use transition::memory::{fits, read};
+        let Some(m) = plan.bodies.programs[&self.target].machine_body() else { return s.tt() };
+        let sp = low(s, self.saved[&m.sp], 64);
+        let modulus = s.bv_u64(u64::from(m.stack.modulus), 64);
+        let residue = s.bvurem(sp, modulus);
+        let aligned = eq64(s, residue, u64::from(m.stack.residue));
+        let resume = self.resume(plan);
+        let boundary = plan.sites[&(self.owner, self.block)].invocation.boundary();
+        let valid = match boundary.return_boundary {
+            ReturnBoundary::StackSlot { adjust, endian, .. } => {
+                let size = u64::from(adjust) + u64::from(m.home.max(1));
+                let room = if canonical { stack_range_valid(s, sp, u32::from(m.home)) } else { fits(s, sp, size) };
+                let raw = read(s, self.ram, sp, u64::from(adjust), endian);
+                let token = eq64(s, raw, resume.pc);
+                s.and2(room, token)
+            }
+            ReturnBoundary::Link { reg, .. } => eq64(s, self.saved[&reg], resume.pc),
+            ReturnBoundary::Interwork { reg } => {
+                let raw = self.saved[&reg];
+                let mode = s.extract(raw, 0, 0);
+                let mode_ok = eq64(s, mode, u64::from(resume.context.0));
+                let mask = s.bv_u64(if resume.context.0 == 0 { !3 } else { !1 }, s.width(raw));
+                let address = s.bvand(raw, mask);
+                let pc_ok = eq64(s, address, resume.pc);
+                s.and2(mode_ok, pc_ok)
+            }
+            ReturnBoundary::IrReturn => return s.ff(),
+        };
+        s.and2(aligned, valid)
+    }
     pub fn condition(
         &self,
         plan: &RamPlan,
@@ -275,6 +355,7 @@ impl RamActivation {
             (&self.saved, self.ram),
             end,
             false,
+            plan.bodies.observation.host.address == AddressRule::X86Canonical48,
             value,
         )
     }

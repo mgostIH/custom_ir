@@ -149,6 +149,20 @@ pub fn replay_subject(
     e.finish()
 }
 
+/// Stream layered comparison mappings without materializing a wire domain
+/// for each immutable byte. Overlay priority is part of the identity.
+pub fn ram_mapping(image: &[(u64, &[u8])], overlay: Option<(u64, &[u8])>,
+    widths: &BTreeMap<RegId, Width>, zero_extend: &BTreeMap<RegId, u16>) -> Key<MapTag> {
+    let mut e = Encoder::new(b"comparison-ram");
+    e.seq(image, |e, (base, data)| { e.u64(*base); e.bytes(data); });
+    e.option(overlay, |e, (base, data)| { e.u64(base); e.bytes(data); });
+    e.len(widths.len());
+    for (&r, &w) in widths { e.u16(r.0); e.u16(w.bits()); }
+    e.len(zero_extend.len());
+    for (&r, &n) in zero_extend { e.u16(r.0); e.u16(n); }
+    e.finish()
+}
+
 pub fn immutable_key(bytes: &[u8]) -> Key<BodyTag> {
     let mut e = Encoder::new(b"immutable-bytes");
     e.bytes(bytes);

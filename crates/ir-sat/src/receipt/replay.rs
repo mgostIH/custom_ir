@@ -51,6 +51,16 @@ impl OriginalBodies {
         domain: wire::Domain,
         premises: Precondition,
     ) -> Result<Self, Refusal> {
+        if observation.host.mapping != domain.key() { return Err(Refusal::MappingMismatch); }
+        Self::collect(entry, programs, observation, domain, premises, false)
+    }
+
+    // RAM plans bind a streamed, layered immutable mapping rather than a
+    // finite verification domain. Only the internal RAM projector calls this.
+    pub(super) fn collect(
+        entry: Address, programs: impl IntoIterator<Item = Program>, observation: Observation,
+        domain: wire::Domain, premises: Precondition, ram: bool,
+    ) -> Result<Self, Refusal> {
         let mut selected = BTreeMap::new();
         let mut ids = BTreeMap::new();
         for p in programs {
@@ -72,7 +82,7 @@ impl OriginalBodies {
             premises,
             binary_args: Box::default(),
         };
-        bodies.validate()?;
+        bodies.validate(ram)?;
         Ok(bodies)
     }
 
@@ -83,6 +93,7 @@ impl OriginalBodies {
         domain: wire::Domain,
         premises: Precondition,
     ) -> Result<Self, Refusal> {
+        if observation.host.mapping != domain.key() { return Err(Refusal::MappingMismatch); }
         let (programs, ids) = selected
             .into_iter()
             .map(|(at, (p, id))| ((at, p), (at, id)))
@@ -96,7 +107,7 @@ impl OriginalBodies {
             premises,
             binary_args: Box::default(),
         };
-        bodies.validate()?;
+        bodies.validate(false)?;
         Ok(bodies)
     }
 
@@ -108,7 +119,7 @@ impl OriginalBodies {
         }
     }
 
-    fn validate(&self) -> Result<(), Refusal> {
+    fn validate(&self, ram: bool) -> Result<(), Refusal> {
         let root = self
             .programs
             .get(&self.entry)
@@ -120,16 +131,13 @@ impl OriginalBodies {
             || self.domain.target.is_some() || !self.domain.regions.is_empty()) {
             return Err(Refusal::HostMismatch);
         }
-        if o.host.mapping != self.domain.key() {
-            return Err(Refusal::MappingMismatch);
-        }
         if self.domain.gba != (o.host.address == AddressRule::GbaPhysical)
             || self.domain.gba && root.machine() != MachineKind::GbaAapcs
             || o.host.address == AddressRule::MipsSignExtended32
                 && root.machine() != MachineKind::MipsO32N64
             || matches!(o.host.stack, StackPolicy::AbiPrivateLocals)
             || o.exits != ExitObservation::NormalOnly && root.machine_body().is_some()
-                && self.domain.target.is_none() && !dynamic
+                && self.domain.target.is_none() && !dynamic && !ram
         {
             return Err(Refusal::HostMismatch);
         }
@@ -498,13 +506,8 @@ impl<'a> InvocationStack<'a> {
 
 /// Model data is a candidate, not an observation. Select responses by
 /// chronological ordinal only as the original machines request them.
-pub(crate) struct RamCandidate {
-    pub initial: InitialState,
-    pub reads: BTreeMap<(usize, Width), Bits>,
-    pub replacements: BTreeMap<usize, BTreeMap<RegId, Bits>>,
-}
-impl RamCandidate {
-    pub fn decode(
+impl RamAssignments {
+    pub(crate) fn decode(
         s: &sat_smt::Terms, model: &sat_smt::Model,
         params: &[sat_smt::Term], bank: &transition::Bank, ram: sat_smt::Term,
         replies: &super::environment::Responses,
@@ -512,18 +515,26 @@ impl RamCandidate {
         let value = |&t: &sat_smt::Term| crate::word::bits_of(&model.eval_bv(s, t).ok_or("missing RAM model value")?);
         let registers = |regs: &transition::Bank| regs.iter().map(|(&id, t)| Ok((id, value(t)?)))
             .collect::<Result<BTreeMap<_, _>, String>>();
-        let array = model.array(ram);
+        let sparse = |term| {
+            let array = model.array(term);
+            SparseRam {
+                bytes: array.into_iter().flat_map(|a| &a.entries)
+                    .map(|(k, v)| (k.low_u64(), v.low_u64() as u8)).collect(),
+                default_byte: array.and_then(|m| m.default.as_ref()).map(|v| v.low_u64() as u8),
+            }
+        };
+        let SparseRam { bytes: memory, default_byte } = sparse(ram);
         let initial = InitialState {
             params: params.iter().map(value).collect::<Result<_,_>>()?,
-            registers: registers(bank)?,
-            memory: array.into_iter().flat_map(|a| &a.entries)
-                .map(|(k, v)| (k.low_u64(), v.low_u64() as u8)).collect(),
-            default_byte: array.and_then(|m| m.default.as_ref()).map(|v| v.low_u64() as u8),
+            registers: registers(bank)?, memory, default_byte,
         };
         let reads = replies.reads.iter().map(|(&key, t)| Ok((key,value(t)?))).collect::<Result<_,String>>()?;
         let replacements = replies.registers.iter().map(|(&i, regs)| Ok((i,registers(regs)?)))
             .collect::<Result<_,String>>()?;
-        Ok(Self { initial, reads, replacements })
+        let external = replies.external.iter().map(|(&key, (regs, ram))| Ok((key, ExternalReply {
+            registers: registers(regs)?, memory: ram.map(sparse),
+        }))).collect::<Result<_, String>>()?;
+        Ok(Self { initial, reads, replacements, external })
     }
 }
 

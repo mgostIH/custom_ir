@@ -70,7 +70,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     }
     let status = result?;
     Ok(
-        if required && status == Outcome::Success && !matches!(decision, evidence::VerificationResult::Total(_)) {
+        if required && status == Outcome::Success && !matches!(decision, evidence::VerificationResult::Total(..)) {
             Outcome::NotProved
         } else {
             status
@@ -459,10 +459,12 @@ fn execute(
                 let requests = proofs::package(summary, &binary, &spec, &contract, &certificate)?;
                 proofs::publish([options.export_summary, proof_dir], &requests, out, record)?;
             }
+            let premises: Box<[_]> = contract.calls.iter().flat_map(|calls| calls.premises()).copied().collect();
+            for id in &premises { writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?; }
             *decision = if total {
-                evidence::VerificationResult::Total((&certificate).into())
+                evidence::VerificationResult::Total((&certificate).into(), premises)
             } else {
-                evidence::VerificationResult::Partial((&certificate).into())
+                evidence::VerificationResult::Partial((&certificate).into(), premises)
             };
             let detail = if total {
                 "exact UNSAT for the declared contract and selected view"

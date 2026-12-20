@@ -35,6 +35,9 @@ pub struct Variant {
     pub earlier: bool,
     pub symbolic: bool,
     pub unknown: bool,
+    pub bad_provider_sp: bool,
+    pub bad_factory_sp: bool,
+    pub stack_in_image: bool,
     pub other_arg: bool,
     pub restore: bool,
     pub retire: bool,
@@ -102,10 +105,13 @@ impl Fixture {
         call(&mut factory, FACTORY, ALLOC);
         factory.extend([0x48, 0xc7, 0x00]);
         factory.extend((TABLE as u32).to_le_bytes());
-        factory.extend([0x48, 0x8d, 0x64, 0x24, 0x28, 0xc3]);
+        factory.extend([0x48, 0x8d, 0x64, 0x24, if variant.bad_factory_sp { 0x38 } else { 0x28 }, 0xc3]);
         put(FACTORY, &factory);
         let mut allocator = vec![0x48, 0xb8];
         allocator.extend(OBJECT.to_le_bytes());
+        if variant.bad_provider_sp {
+            allocator.extend([0x48, 0x8d, 0x64, 0x24, 0x10]);
+        }
         allocator.push(0xc3);
         put(
             ALLOC,
@@ -169,7 +175,7 @@ impl Fixture {
                         &arch_x86::WIN64,
                         &arch_x86::assume_canonical_memory_and_control_targets(),
                         pc,
-                        (file, code),
+                        (file, IMAGE, code),
                         at(pc),
                         &windows,
                     )?,
@@ -196,6 +202,7 @@ impl Fixture {
         helper: &Program,
     ) -> Result<receipt::Plan, receipt::Refusal> {
         let fixed = |x| WordInit::Fixed(Bits::from_u64(Width::B64, x));
+        let sp = if self.variant.stack_in_image { IMAGE + 0x1008 } else { SP };
         let mut stack: Vec<_> = self.resume.to_le_bytes().map(Byte::fixed).into();
         stack.resize(40, Byte::ANY);
         let free = || WordInit::Range {
@@ -206,7 +213,7 @@ impl Fixture {
         let expected = if self.variant.publish { self.arg } else { 42 };
         let contract = Contract {
             registers: [
-                (arch_x86::RSP, fixed(SP)),
+                (arch_x86::RSP, fixed(sp)),
                 (RegId(1), fixed(self.arg)),
                 (RegId(10), free()),
                 (arch_x86::RIP, free()),
@@ -214,7 +221,7 @@ impl Fixture {
             .into(),
             regions: vec![
                 Region {
-                    base: SP,
+                    base: sp,
                     kind: RegionKind::Ram,
                     bytes: stack,
                 },

@@ -50,7 +50,7 @@ pub(super) fn run(
         &arch_x86::SYSV,
         &lifter,
         entry.pc,
-        (&raw,bytes),
+        (&raw,image.base,bytes),
         entry,
         &windows,
     )?;
@@ -83,7 +83,7 @@ pub(super) fn run(
     };
     let requests = proofs::package(Some(prepared), &binary, &spec, &contract, &certificate)?;
     proofs::publish([options.export_summary, proof_dir], &requests, out, record)?;
-    *decision = evidence::VerificationResult::Total((&certificate).into());
+    *decision = evidence::VerificationResult::Total((&certificate).into(), Box::default());
     writeln!(
         out,
         "{}: normal stack return, intact return slot, exit SP = entry SP + {}",

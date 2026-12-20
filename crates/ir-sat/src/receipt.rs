@@ -105,7 +105,7 @@ pub use stack::stack_obligation;
 pub mod frame;
 mod transition;
 pub(crate) use bind::{SiteBinding, stack_range_valid};
-pub use bind::{BindingDecision, CallPlan, ControlClosure, PathPlan, PathSite, RamPlan, Transition};
+pub use bind::{BindingDecision, CallPlan, ControlClosure, PathPlan, PathSite, RamHost, RamPlan, Transition};
 pub(crate) use bind::RamActivation;
 pub(crate) use bind::PathState;
 pub use frame::checked_interval;
@@ -174,6 +174,7 @@ pub struct Request {
 }
 impl Request {
     pub fn new(program: Program, model: Function, domain: wire::Domain, method: ExactMethod) -> Result<Self, Refusal> {
+        interface::validate_registers(&domain)?;
         let model = OwnedVerifiedFunction::verify(model).map_err(|e| Refusal::Invalid(e.to_string()))?;
         Ok(Self {
             program,

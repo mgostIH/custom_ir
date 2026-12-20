@@ -12,6 +12,16 @@ pub(super) struct Interface {
     pub stack_return: bool,
 }
 
+pub(super) fn validate_registers(d: &wire::Domain) -> Result<(), Refusal> {
+    for &(_, width, lo, hi) in &d.registers {
+        if width.bits() > 64 { return Err(Refusal::UnsupportedObservation); }
+        if lo > hi || hi > u64::MAX >> (64 - width.bits()) {
+            return Err(Refusal::Invalid("register range outside width".into()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn domain(c: &Contract) -> Result<wire::Domain, Refusal> {
     let mut registers = Vec::new();
     for (&r, v) in &c.registers {
@@ -311,6 +321,7 @@ pub(super) fn decode(
     };
     let premises = claim.declarations.iter().map(Axiom::try_from).collect::<Result<Vec<_>, _>>()?;
     let d = &claim.domain;
+    validate_registers(d)?;
     let Some(i) = &claim.interface else {
         let mut r = Request::new(program, read(&claim.model)?, d.clone(), method)?;
         r.loops = loops;
