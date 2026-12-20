@@ -184,8 +184,7 @@ fn conditional_arm_bl_leaves_lr_untouched_when_skipped() -> Result<(), String> {
 #[test]
 fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
     for code in [
-        0xef00_0042u32,
-        0xe10f_0000,
+        0xe10f_0000u32,
         0xe129_f000,
         0xee10_0f10,
         0xee00_0f10,
@@ -202,11 +201,57 @@ fn privileged_and_coprocessor_traps_are_predicated() -> Result<(), String> {
         );
     }
     let mut ram = state();
-    for code in [0xdf42u16, 0xde00] {
-        assert_eq!(
-            run(&code.to_le_bytes(), THUMB, 0x4000, &mut ram)?,
-            Exit::Trap(TrapReason::Unimplemented)
-        );
+    assert_eq!(
+        run(&0xde00u16.to_le_bytes(), THUMB, 0x4000, &mut ram)?,
+        Exit::Trap(TrapReason::Unimplemented)
+    );
+    Ok(())
+}
+
+#[test]
+fn swi_lifts_as_arch_barrier_and_respects_arm_predicates() -> Result<(), String> {
+    use ir_eval::{Event, Executable, MachineEnv};
+    struct Record {
+        ram: ir_eval::memory::Ram,
+        barriers: Vec<BarrierReason>,
     }
+    impl MachineEnv for Record {
+        fn event(&mut self, e: Event<'_>) -> Result<Option<Bits>, String> {
+            if let Event::Barrier(reason) = e {
+                self.barriers.push(reason);
+                Ok(None)
+            } else {
+                self.ram.event(e)
+            }
+        }
+    }
+    let exec = |code: &[u8], ctx: ContextId, z: bool| -> Result<(Exit, Vec<BarrierReason>), String> {
+        let mut rec = Record { ram: state(), barriers: Vec::new() };
+        rec.ram.regs.insert(RegId(15), Bits::from_u64(Width::B32, 0x4000));
+        rec.ram.regs.insert(T, Bits::from_u64(Width::B1, u64::from(ctx == THUMB)));
+        rec.ram.regs.insert(Z, Bits::from_u64(Width::B1, u64::from(z)));
+        let lifted = Gba.lift(Window { address: at(ctx, 0x4000), bytes: code })?;
+        let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut rec, 64)?;
+        Ok((exit, rec.barriers))
+    };
+    // Thumb `svc #0x42`
+    assert_eq!(
+        exec(&0xdf42u16.to_le_bytes(), THUMB, false)?,
+        (Exit::IndirectJump(at(THUMB, 0x4002)), vec![BarrierReason::Arch(0x42)])
+    );
+    // ARM `svc #0x0b0000` (BIOS CpuSet encoding)
+    assert_eq!(
+        exec(&0xef0b_0000u32.to_le_bytes(), ARM, false)?,
+        (Exit::IndirectJump(at(ARM, 0x4004)), vec![BarrierReason::Arch(0x0b_0000)])
+    );
+    // Conditional ARM `svceq #0x42`: suppressed when Z=0, fired when Z=1
+    assert_eq!(
+        exec(&0x0f00_0042u32.to_le_bytes(), ARM, false)?,
+        (Exit::IndirectJump(at(ARM, 0x4004)), vec![])
+    );
+    assert_eq!(
+        exec(&0x0f00_0042u32.to_le_bytes(), ARM, true)?,
+        (Exit::IndirectJump(at(ARM, 0x4004)), vec![BarrierReason::Arch(0x42)])
+    );
     Ok(())
 }

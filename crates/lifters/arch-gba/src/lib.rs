@@ -217,6 +217,17 @@ fn branch(b: &mut Builder, ins: &Ins, len: u32) -> bool {
     }
 }
 
+fn svc(b: &mut Builder, ins: &Ins) -> bool {
+    if let Ins::Svc { imm, .. } = *ins {
+        // GBA BIOS SWI executes synchronously and resumes at pc + len;
+        // Barrier conservatively models opaque host/BIOS effects.
+        b.effect(Op::Barrier(BarrierReason::Arch(imm)), &[]);
+        true
+    } else {
+        false
+    }
+}
+
 impl Lifter for Gba {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         const NAMES: [&str; 21] = [
@@ -293,7 +304,8 @@ impl Lifter for GbaLifter {
             || !(branch(&mut b, &ins, len)
                 || alu::lift(&mut b, &ins)
                 || multiply::lift(&mut b, &ins)
-                || transfer::lift(&mut b, &ins))
+                || transfer::lift(&mut b, &ins)
+                || svc(&mut b, &ins))
         {
             b.unimplemented();
         }
