@@ -301,8 +301,8 @@ pub(crate) fn check_loaded_root(
     };
     let readonly = audit.map_or(&[][..], |b| b.spans.as_slice());
     let mut discovery = match (phase, project) {
-        (true, _) => ir_analysis::discover::discover_scoped_phase(&[root], &O32, readonly, limits,
-            |_, at| annotated(at), None, ir_analysis::discover::Tails::REFUSED)?,
+        (true, _) => ir_analysis::discover::discover_scoped_observed(&[root], &O32, readonly, limits,
+            |_, at| annotated(at), None, ir_analysis::discover::Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?,
         (false, Some(p)) => p.discover(&[root], &O32, readonly, limits, annotated, None)?,
         (false, None) => discover(&[root], &O32, readonly, limits, annotated, None)?,
     };
@@ -363,6 +363,7 @@ fn inspect(
     let executable = output.specialize.enabled() && !(output.format == Format::Pseudo && !output.strict
         && frame == ir_analysis::frame::FrameContract::AbiPrivateLocals);
     let widths = if executable { crate::eval_lift::token_widths(&O32, &arch_mips::Vr4300) } else { vec![] };
+    let observation = crate::eval_status::replay(crate::eval_status::layout(false, &widths));
     let mut scoped = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
         let mut unit = decode(at)?;
@@ -371,12 +372,12 @@ fn inspect(
     };
     let d = if let Some(project) = scan.project {
         if output.specialize.enabled() {
-            project.discover_with_declared_precise(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails)?
+            project.discover_with_declared_observed(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails, &observation)?
         } else {
             project.discover_with_declared(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails)?
         }
     } else if output.specialize.enabled() {
-        ir_analysis::discover::discover_scoped_precise(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
+        ir_analysis::discover::discover_scoped_observed(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails, &observation)?
     } else if indexed_roots {
         ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
     } else { scan.discover(roots, limits, &mut decode)? };
@@ -402,7 +403,7 @@ fn inspect(
             }, query)?.write(out, output.format == Format::Json)?);
         }
         return Ok(specialize_view::write(out, &output.specialize, output.format, specialize_view::Context {
-            entry, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
+            entry, observation: &observation, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
             frame, limits, aligned_loads: output.aligned, verbose: output.verbose,
             assume_default_mxcsr: ir_index::MxcsrAssumption::Checked,

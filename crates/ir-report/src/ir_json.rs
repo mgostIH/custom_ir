@@ -339,6 +339,12 @@ fn operation(op: &Op) -> (&'static str, Value) {
         Op::ReadMem(a) => ("read_mem", access(*a)),
         Op::WriteMem(a) => ("write_mem", access(*a)),
         Op::ReadInput(id, w) => ("read_input", port(*id, *w)),
+        Op::Observe(observer) => match observer {
+            ir_core::ast::ObservationOp::RequireConcrete(w) => ("require_concrete", width(*w)),
+            ir_core::ast::ObservationOp::RequireValid(s) => ("require_valid", json!({"slot":s.index()})),
+            ir_core::ast::ObservationOp::Invalidate(s) => ("invalidate", json!({"slot":s.index()})),
+            ir_core::ast::ObservationOp::WriteStatus(s) => ("write_status", json!({"slot":s.index()})),
+        },
         Op::Havoc(w) => ("havoc", width(*w)),
         Op::Trap(reason) => ("trap", json!({"reason":reason.to_string()})),
         Op::Barrier(reason) => ("barrier", json!({"reason":reason.to_string()})),

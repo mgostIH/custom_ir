@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use ir_analysis::{codeptr::flow::{self, Base}, frame::FrameContract, view::PreparedFunction};
 use ir_core::{MemoryContract, ast::{Bits, BlockId, Function, RegId, Term, Width}, provenance::Provenance, text::parse};
 use ir_eval::{Event, Executable, Exit, MachineEnv};
-use ir_passes::{ReadOnlyImage, specialize::{Budget, specialize}};
+use ir_passes::{ReadOnlyImage, specialize::Budget};
 use ir_sat::{
     check::{self, Cmp, Rhs, Scope, Synthesis},
     compare::{Contract, Observe, Proof, Side, Table, Verdict, compare},
@@ -157,7 +157,7 @@ fn state_machines_specialize_only_under_intact_bindings() -> Result<(), String> 
                 finish: ret %v
             }}"))?;
             let budget = if mode == "budget" { Budget { max_ops: 0, ..Budget::default() } } else { Budget::default() };
-            let residual = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, budget)?;
+            let residual = ir_passes::specialize(ir_passes::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget, calls: None }, &ir_passes::ObservationContract::canonical(MemoryContract::Normal, ir_passes::HostBus::GenericBus))?;
             let dynamic = residual.function.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. }));
             assert_eq!(dynamic, mode != "immutable", "{mode}: {}", residual.function);
             assert_eq!(residual.stats.budget_hit, mode == "budget");

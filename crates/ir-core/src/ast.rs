@@ -1,4 +1,5 @@
 //! Algebraic IR. Block identifiers index `Function::blocks`; value identifiers are function-local.
+use crate::observation::StatusSlot;
 pub use crate::bits::{Bits, Width};
 pub use crate::fp::*;
 
@@ -108,8 +109,17 @@ impl std::fmt::Display for BarrierReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ObservationOp {
+    RequireConcrete(Width),
+    RequireValid(StatusSlot),
+    Invalidate(StatusSlot),
+    WriteStatus(StatusSlot),
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Op {
+    Observe(ObservationOp),
     Const(Bits),
     Unary(Unary),
     Binary(Binary),
@@ -167,7 +177,8 @@ impl Op {
             | Self::LaneMap { .. }
             | Self::Fp(_)
             | Self::ByteSelect => true,
-            Self::ReadReg(..)
+            Self::Observe(_)
+            | Self::ReadReg(..)
             | Self::WriteReg(..)
             | Self::ReadMem(_)
             | Self::WriteMem(_)

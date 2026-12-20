@@ -141,7 +141,7 @@ fn classify(windows: &BTreeMap<Address, Lifted>, entry: Address, abi: &Abi<'_>) 
     let (function, provenance) = cfg::link_with_provenance(entry, windows).ok()?;
     let exit = single_exit(&function)?;
     // Classify independently of the caller's LR and of ROM contents.
-    let mut canonical = ir_passes::canonicalize(&function).ok()?;
+    let mut canonical = ir_passes::canonical_body(&function, &ir_passes::CANONICAL).ok()?;
     let normalized_exit = single_exit(&canonical)?;
     recognized(&mut canonical, normalized_exit, abi, reg).then_some(Leaf { function, provenance, exit })
 }
@@ -213,7 +213,7 @@ fn recognized(f: &mut Function, exit: BlockId, abi: &Abi<'_>, lr: RegId) -> bool
                     }
                     fact
                 }
-                Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_)
+                Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_)
                 | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => return false,
             };
             for b in &inst.results {

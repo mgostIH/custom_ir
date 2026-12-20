@@ -13,6 +13,9 @@ use ir_protocol::{
     transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, TransportMachine, serve_with_limits},
 };
 
+static FLAT: ir_core::observation::ObservationContract = ir_core::observation::ObservationContract::canonical(
+    ir_core::MemoryContract::PreciseFaults, ir_core::observation::HostBus::GenericBus);
+
 fn contract() -> ImageContract {
     ImageContract {
         target: MachineTarget::X86_SYSV,
@@ -41,7 +44,7 @@ fn program() -> BTreeMap<Coord, Function> {
     BTreeMap::from([(Coord { context: 0, addr: 0x1000 }, f)])
 }
 
-fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> IrEvalMachine<'_, &BTreeMap<Coord, Function>> {
+fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> IrEvalMachine<'_, (&BTreeMap<Coord, Function>, &ir_core::observation::ObservationContract)> {
     let mut mem = MemoryMap::default();
     mem.insert(0x2000, 0x1000u64.to_le_bytes().to_vec(), true).expect("return slot");
     let state = ir_protocol::PartialState {
@@ -56,11 +59,10 @@ fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> I
         epoch: ir_protocol::Epoch(0),
         chase_ends: Vec::new(),
     };
-    IrEvalMachine::new(contract(), prog, state)
+    IrEvalMachine::new(contract(), (prog, &FLAT), state)
         .expect("eval machine")
         .with_checkpoint_budget(budget)
 }
-
 fn check_reversible_contract<M: MutableMachine + ReversibleMachine>(machine: &mut M) {
     let query = StateQuery { regs: vec![RegId(0), RegId(3)], mem_spans: Vec::new() };
     let initial = machine.snapshot(&query).expect("initial snapshot");

@@ -917,6 +917,7 @@ impl<'a> Engine<'a> {
                         self.host_event(&mut state, kind, None);
                         state.values.insert(inst.results[0].id, value);
                     }
+                    Op::Observe(_) => return Err("SAT execution does not support replay observers".into()),
                     Op::Havoc(_) => return Err("SAT equivalence compares executions; havoc leaves a value no execution determines".into()),
                     Op::DeviceWrite(id, width) => {
                         let value = state.operand(s, &inst.args[0]);

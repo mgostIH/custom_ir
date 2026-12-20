@@ -133,7 +133,7 @@ impl Request {
                 cached
                     .optimized
                     .get_or_insert_with(|| {
-                        let mut f = ir_passes::canonicalize(&cached.l0)?;
+                        let mut f = ir_passes::canonical_body(&cached.l0, &ir_passes::CANONICAL)?;
                         ir_passes::saturate::saturate_with_packs(&mut f, &HashMap::new(),
                             ir_passes::saturate::RulePacks::for_x86())?;
                         ir_passes::simplify::simplify(&mut f)?;

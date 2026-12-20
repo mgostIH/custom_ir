@@ -475,7 +475,7 @@ fn sink_ops(f: &Function, site: Site) -> Vec<Operand> {
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..)
-                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Barrier(_) => {
+                | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Barrier(_) => {
                     panic!("unexpected sink instruction {:?}", inst.op)
                 }
             }

@@ -5,7 +5,7 @@ use ir_core::{
     verify::verify,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{ReadOnlyImage, canonicalize_with_sources, simplify::simplify};
+use ir_passes::{ReadOnlyImage, simplify::simplify};
 
 fn bits(w: Width, n: u64) -> Bits {
     Bits::from_u64(w, n)
@@ -219,7 +219,7 @@ fn forwarding_composes_parallel_edges_and_call_resume_with_exact_sources() -> Re
         }
     }
     let mut tracked = before.clone();
-    let origins = canonicalize_with_sources(&mut tracked, &source, &ReadOnlyImage::new(&[])?)?;
+    let origins = ir_passes::canonicalize(&mut tracked, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
     assert_eq!(tracked, after);
     assert_eq!(origins.terminators, [0, 1, 3, 5, 6].map(BlockId));
     let mut expected = Provenance::new();

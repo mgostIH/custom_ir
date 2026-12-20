@@ -22,7 +22,7 @@ use ir_core::{
     provenance::Address,
     verify::verify,
 };
-use ir_passes::{canonicalize, cfg, returns::residual_register_branch, saturate::saturate_profiled, simplify::simplify};
+use ir_passes::{canonical_body, cfg, returns::residual_register_branch, saturate::saturate_profiled, simplify::simplify};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionIndex,
     SectionKind,
@@ -343,7 +343,7 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
             .into());
         }
     }
-    residual_register_branch(&canonicalize(&l0)?, mode.abi(), mode.address(pc).context).map_or(Ok(()), |block| {
+    residual_register_branch(&canonical_body(&l0, &ir_passes::CANONICAL)?, mode.abi(), mode.address(pc).context).map_or(Ok(()), |block| {
         Err(format!("{name}: register-targeted branch in canonical bb{block} is not an ABI return; refusing partial metrics"))
     })?;
     Ok(l0)
@@ -361,9 +361,9 @@ fn measure(
     let l0 = link_complete(name, mode, pc, units)?;
     let mut l1 = if let Some(view) = canonical_view {
         println!("  x86 L1 assumption: canonical memory spans and control targets");
-        canonicalize(&link_complete(name, mode, pc, view)?)?
+        canonical_body(&link_complete(name, mode, pc, view)?, &ir_passes::CANONICAL)?
     } else {
-        canonicalize(&l0)?
+        canonical_body(&l0, &ir_passes::CANONICAL)?
     };
     let before = metrics(&l0);
     let canonical = metrics(&l1);

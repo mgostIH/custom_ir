@@ -14,6 +14,9 @@ pub struct Layout<'f> {
 
 impl<'f> Layout<'f> {
     pub fn new(f: &'f Function) -> Result<Self, String> {
+        if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::Observe(_))) {
+            return Err("Cranelift does not support replay observers".into());
+        }
         verify(f)?;
         if f.blocks.len() > crate::FUEL as usize {
             return Err("too many blocks for native ABI".into());

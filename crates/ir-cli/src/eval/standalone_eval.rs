@@ -78,7 +78,7 @@ pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Litera
 
 impl ImageIr<'_> {
     pub(super) fn prepare(self, guest: &Guest<'_, '_>, entry: Address, cfg: &mut SandboxConfig) -> Result<ResolvedFunction, String> {
-        let (function, _) = standalone::inline(self.text)?;
+        let (function, _) = standalone::inline_structure(self.text)?;
         if !function.params.is_empty() || !function.returns.is_empty() {
             return Err("image-backed replay requires a machine L1 signature".into());
         }
@@ -86,7 +86,6 @@ impl ImageIr<'_> {
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op
                 && guest.lifter.register(id).is_none_or(|reg| reg.width != width)
-                && !(guest.x86() && width == Width::B1 && status::is_validity(id))
             {
                 return Err(format!("invalid machine register {} or width", id.0));
             }
@@ -100,10 +99,12 @@ impl ImageIr<'_> {
             cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
         let provenance = replay_provenance(self.text, &function, guest, entry)?;
-        // Never trust a marker to disable guarding. Supplied shadow writes
-        // can restrict validity but cannot revive an undefined carrier.
+        // Re-establish use obligations before accepting any imported observer.
         let mut root = Lifted::new(function, provenance, 0);
+        let layout = cfg.replay.as_ref().ok_or("missing image replay layout")?;
         if guest.x86() { status::guard(&mut root)?; }
+        eval_lift::preserve_uses(&mut root, layout.opaque_widths())?;
+        ir_core::verify::verify_with_layout(&root.function, layout)?;
         Ok(ResolvedFunction { function: root.function.into(), provenance: root.provenance.into() })
     }
 }
@@ -146,7 +147,7 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
         .filter(|&dest| unit.exits.is_jump() && valid_address(guest, dest)).ok_or(invalid)?;
     // Prune constant branches and resolve local targets on the decoded
     // window, never on supplied IR. Only surviving exits can justify a tail.
-    unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image)?.provenance;
+    unit.provenance = ir_passes::canonicalize(&mut unit.function, &unit.provenance, image, &ir_passes::CANONICAL)?.provenance;
     let matches = |operand: &Operand, expected: u64| match operand {
         Operand::Imm(bits) => bits.low_u64() == expected,
         Operand::Value(_) => resolved(dest),
@@ -189,7 +190,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             // Metadata describes the taken exit even for a statically
             // false conditional link. Check its original terminator survives.
             if unit.function.blocks.len() > 1 {
-                let view = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image.as_ref().map_err(Clone::clone)?)?;
+                let view = ir_passes::canonicalize(&mut unit.function, &unit.provenance, image.as_ref().map_err(Clone::clone)?, &ir_passes::CANONICAL)?;
                 if !view.terminators.contains(&site) { return Err("infeasible machine call exit".into()); }
             }
             parts
@@ -236,7 +237,7 @@ fn diagnostic_source(guest: &Guest<'_, '_>, function: &Function, line: &str)
     let Some((kind, metadata)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb")) else {
         return Ok(None);
     };
-    if !matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc" | "indirect" | "branch" | "return" | "use") {
+    if !matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc" | "indirect" | "branch" | "return" | "observe") {
         return Ok(None);
     }
     let (location, pc) = metadata.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;

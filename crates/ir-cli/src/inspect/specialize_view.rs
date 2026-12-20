@@ -63,6 +63,7 @@ impl Query {
 }
 
 pub(crate) struct Context<'a> {
+    pub(crate) observation: &'a ir_passes::ObservationContract,
     pub(crate) entry: Address,
     pub(crate) module: &'a str,
     pub(crate) image: Image<'a>,
@@ -85,7 +86,7 @@ pub(crate) struct Context<'a> {
 pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context: Context<'_>,
     resolve: &mut specialize::ResolveLeaf<'_>,
 ) -> Result<(), String> {
-    let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
+    let Context { entry, observation, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
         names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose, strict, smt_prune } = context;
     if discovery.is_declared(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared replacement".into());
@@ -99,7 +100,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         merged.as_slice()
     } else { image.readonly };
     let readonly = ReadOnlyImage::new(ranges)?;
-    let memory = MemoryContract::PreciseFaults;
+    let memory = observation.memory();
     let budget = Budget::default();
     let leaf_abi = (query.inline_leaves && frame == FrameContract::AbiPrivateLocals
         && matches!(abi.return_address, arch_common::ReturnAddress::Stack { .. })).then_some(specialize::LeafAbi {
@@ -112,7 +113,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             inline_leaves: query.inline_leaves, result_regs: [abi.results, abi.fp_results], leaf_abi };
         Some((closed, resolve))
     } else { None };
-    let mut residual = specialize::specialize_replay(f, source, &bindings, &readonly, budget, calls)?;
+    let mut residual = ir_passes::specialize(ir_passes::SpecializationInput {
+        function: f, source, bindings: &bindings, image: &readonly, budget, calls,
+    }, observation)?;
     let origins: std::collections::BTreeSet<_> = residual.blocks.iter().copied().collect();
     let removed = f.blocks.len() - origins.len();
     // Both tracked transformations include dominator CSE and verified cleanup.
@@ -120,28 +123,27 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         if saturate && !query.saturate { break; }
         let cleanup = if saturate {
             ir_passes::saturate_with_pack_sources(&mut residual.function, &residual.provenance,
-                &Default::default(), ir_passes::saturate::RulePacks::IDIOMS)?
+                &Default::default(), ir_passes::saturate::RulePacks::IDIOMS, &residual.observation)?
         } else if query.closed_image {
             // Eliminate stale commits at removed immutable reads and linked
             // call boundaries. Do not introduce any new image assumptions.
-            ir_passes::canonicalize_faults_with_sources(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?)?
+            ir_passes::canonicalize(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?, &residual.observation)?
         } else {
-            ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?
+            ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance, &residual.observation)?
         };
         residual.provenance = cleanup.provenance;
         residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
     }
     let mut probe = ir_sat::probe::Stats::default();
     if query.probe || query.saturate {
-        probe = ir_sat::probe::simplify(&mut residual.function, &mut residual.provenance)?;
+        probe = ir_sat::probe::simplify(&mut residual.function, &mut residual.provenance, &residual.observation)?;
         if probe.proved != 0 {
-            let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance)?;
+            let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance, &residual.observation)?;
             residual.provenance = cleanup.provenance;
             residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
         }
     }
-    crate::eval_lift::lower_checks(&mut residual.function)?;
-    ir_core::verify::verify(&residual.function)?;
+    ir_core::verify::verify_observed(&residual.function, &residual.observation)?;
     let stats = residual.stats;
     let premise = if query.closed_image {
         let closed = "Entry registers and spans match. Ordinary memory is flat byte RAM; input events do not change bytes. Local calls execute the exact linked bodies without interposition. Immutable image reads are always mapped, fault-free and unobservable. Other accesses and alignment traps are retained.";
@@ -184,7 +186,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     // for specialization, strict pseudo or executable export.
     let display = format == Format::Pseudo && !strict && frame == FrameContract::AbiPrivateLocals;
     if display {
-        let normal = ir_passes::canonicalize_with_sources(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?)?;
+        let normal = ir_passes::canonicalize(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
         residual.provenance = normal.provenance;
     }
     let direct_calls = |body: &ir_core::ast::Function| -> std::collections::BTreeSet<_> {
@@ -222,7 +224,8 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let provenance = module_view.provenance.as_ref();
     // Do not feed entry-only bytes or the original CFG's computed-transfer
     // evidence back into render-time analyses of the residual site IDs.
-    let analysis = ir_analysis::analyze_with_options(functions, abi, 100_000, provenance, frame)?;
+    let analysis = ir_analysis::module::analyze_observed(functions, abi, 100_000, provenance, frame, &residual.observation)
+        .map_err(|error| error.to_string())?;
     let memory = if display { MemoryContract::Normal } else { memory };
     let input = Input {
         module, isa, abi_name, abi, image: Image { readonly: &[], ..image }, discovery: &Discovery::default(),

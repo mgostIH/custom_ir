@@ -297,11 +297,8 @@ impl<'a, 'e> Guest<'a, 'e> {
             Image::Real { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
             Image::N64 { .. } => |id| arch_mips::Vr4300.register(id).map(|r| r.name),
         });
-        if self.x86() {
-            for id in status::FLAGS.into_iter().filter_map(status::validity) {
-                config.initial_regs.insert(id, Bits::from_u64(ir_core::ast::Width::B1, 1));
-            }
-        }
+        let widths = eval_lift::token_widths(self.abi, self.lifter);
+        config.replay = Some(status::layout(self.x86(), &widths));
         let (immutable, initial) = match self.image {
             Image::Pe(image) => {
                 (concrete_readonly(self.image), if initial_data { image.initial_data_spans() } else { Vec::new() })

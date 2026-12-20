@@ -398,7 +398,7 @@ pub(super) fn classify(
                     Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Extract { .. }
                     | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
                     | Op::ByteSelect | Op::Fp(_) | Op::WriteReg(..) | Op::WriteMem(_)
-                    | Op::Trap(_) | Op::Barrier(_) | Op::DeviceWrite(..) => {
+                    | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceWrite(..) => {
                         Rule::Other(inst.args.iter().map(|arg| flow.operand(arg)).collect())
                     }
                 };

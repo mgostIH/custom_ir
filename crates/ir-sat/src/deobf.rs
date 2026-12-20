@@ -978,7 +978,7 @@ impl Encoder<'_> {
             | Op::Barrier(_)
             | Op::DeviceRead(..)
             | Op::DeviceWrite(..)
-            | Op::Havoc(_) => Err(format!("{:?}", inst.op)),
+            | Op::Havoc(_) | Op::Observe(_) => Err(format!("{:?}", inst.op)),
             Op::Const(_)
             | Op::Unary(_)
             | Op::Binary(_)

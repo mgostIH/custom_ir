@@ -7,7 +7,7 @@ use arch_common::Lifted;
 use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site},
-    verify::verify,
+    verify::check_structure,
 };
 use ir_eval::pure::eval_pure;
 
@@ -242,7 +242,7 @@ fn link_impl(
         }
     }
     function.returns = return_types.unwrap_or_else(|| root.function.returns.clone());
-    verify(&function)?;
+    check_structure(&function)?;
     Ok(function)
 }
 
@@ -303,7 +303,7 @@ impl<'a> PlannedWindow<'a> {
                 .enumerate()
                 .map(|(index, local)| (local, if projected { index } else { local }))
         };
-        verify(&function)?;
+        check_structure(&function)?;
         let (executable, facts) = analyze(&function, ids().map(|(_, id)| id), cyclic)?;
         let blocks = ids()
             .filter(|&(_, id)| executable[id])

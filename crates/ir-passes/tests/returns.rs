@@ -10,7 +10,7 @@ use arch_mips::Vr4300;
 use arch_common::registers::x86::LONG;
 use arch_x86::X86;
 use ir_core::{ast::ContextId, provenance::Address};
-use ir_passes::{canonicalize, cfg, returns::residual_register_branch};
+use ir_passes::{canonical_body, cfg, returns::residual_register_branch};
 
 /// Lift every instruction start (each Thumb halfword), link from `pc` and
 /// canonicalize; `true` iff every register-targeted branch is a proved return.
@@ -24,7 +24,7 @@ fn proved(lifter: &dyn Lifter, abi: &Abi<'_>, context: ContextId, step: Option<u
         units.insert(address, unit);
     }
     let (l0, _) = cfg::link_with_origins(Address { context, pc }, &units)?;
-    Ok(residual_register_branch(&canonicalize(&l0)?, abi, context).is_none())
+    Ok(residual_register_branch(&canonical_body(&l0, &ir_passes::CANONICAL)?, abi, context).is_none())
 }
 
 fn thumb(halfwords: &[u16]) -> Result<bool, String> {

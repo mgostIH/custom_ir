@@ -691,6 +691,7 @@ pub fn register_at_terminator_named(f: &Function, at: BlockId, reg: RegId, name:
     while !std::mem::replace(&mut visited[current], true) {
         for inst in f.blocks[current].insts.iter().rev() {
             match &inst.op {
+                Op::Observe(_) => return Err("SAT checks do not support replay observers".into()),
                 Op::WriteReg(id, _) if *id == reg => return Ok(inst.args[0].clone()),
                 Op::ReadReg(id, _) if *id == reg => return Ok(Operand::Value(inst.results[0].id)),
                 Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {

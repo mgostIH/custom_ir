@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use crate::ast::{
     Access, BarrierReason, Binary, Binding, Bits, Block, BlockId, Edge, Endian, FpFormat, FpInst,
-    FpKind, FpPolicy, Function, Inst, NanPolicy, Op, Operand, RegId, Term, Tininess, TrapReason,
+    FpKind, FpPolicy, Function, Inst, NanPolicy, ObservationOp, Op, Operand, RegId, Term, Tininess, TrapReason,
     Unary, ValueId, Width,
 };
 use crate::span::Span;
@@ -604,6 +604,16 @@ impl<'a> Parser<'a> {
                 p.expect(",")?;
                 Ok((src, FpKind::Convert(p.fp_format()?)))
             })?,
+            "require_concrete" => Op::Observe(ObservationOp::RequireConcrete(self.brackets(Self::width)?)),
+            "require_valid" | "invalidate" | "write_status" => {
+                let slot = crate::observation::StatusSlot::new(self.brackets(Self::number)?)
+                    .map_err(|error| self.error(mnemonic, error))?;
+                Op::Observe(match mnemonic.text {
+                    "require_valid" => ObservationOp::RequireValid(slot),
+                    "invalidate" => ObservationOp::Invalidate(slot),
+                    _ => ObservationOp::WriteStatus(slot),
+                })
+            }
             "read_reg" | "write_reg" => {
                 let (reg, width) = self.brackets(Self::number_width)?;
                 if mnemonic.text == "read_reg" {
@@ -1089,6 +1099,12 @@ fn instruction(
         Op::LaneMap { lane, op } => write!(f, "lane_map[{lane}, {}]", op.name())?,
         Op::ByteSelect => f.write_str("byte_select")?,
         Op::Fp(inst) => fp(f, *inst)?,
+        Op::Observe(observer) => match observer {
+            ObservationOp::RequireConcrete(w) => write!(f, "require_concrete[{w}]")?,
+            ObservationOp::RequireValid(s) => write!(f, "require_valid[{}]", s.index())?,
+            ObservationOp::Invalidate(s) => write!(f, "invalidate[{}]", s.index())?,
+            ObservationOp::WriteStatus(s) => write!(f, "write_status[{}]", s.index())?,
+        },
         Op::ReadReg(reg, width) | Op::WriteReg(reg, width) => {
             f.write_str(if matches!(inst.op, Op::ReadReg(..)) { "read_reg[" } else { "write_reg[" })?;
             if let Some(name) = reg_name.and_then(|lookup| lookup(*reg)) {

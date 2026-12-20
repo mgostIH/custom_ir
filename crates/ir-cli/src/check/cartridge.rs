@@ -68,7 +68,7 @@ fn discover_one<'a, 'i>(
     code: &ExecutableMap<'i>,
     entry: Address,
     readonly: &'a ReadOnlyImage<'i>,
-    (observe_terminators, phase): (bool, bool),
+    observation: &ir_core::observation::ObservationContract,
     budget: Option<&mut DiscoveryBudget<'_>>,
     bounded: bool,
 ) -> Result<(CheckDiscovery<'a, 'i>, Function, Provenance), String> {
@@ -83,11 +83,7 @@ fn discover_one<'a, 'i>(
     } else {
         &mut default
     };
-    let discovered = if phase {
-        CheckDiscovery::new_phase(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver))?
-    } else {
-        CheckDiscovery::new(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver), observe_terminators)?
-    };
+    let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver), observation)?;
     let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
     let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
     Ok((discovered, function, provenance))
@@ -129,8 +125,8 @@ pub(super) fn lift_original<'a, 'i>(
     let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
     let catalog = cartridge.function_catalog();
     let code = crate::inspect::cartridge_map(cartridge, &catalog, true)?;
-    let mut discover =
-        |at, observe| discover_one(&code, at, readonly, (observe, mode.phase), budget.as_mut(), mode.bounded);
+    let observation = if mode.phase { &*ir_analysis::view::INSTRUCTION } else { &ir_passes::CANONICAL };
+    let mut discover = |at| discover_one(&code, at, readonly, observation, budget.as_mut(), mode.bounded);
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
         ElfRoot::Entry(site) => {
@@ -142,9 +138,9 @@ pub(super) fn lift_original<'a, 'i>(
         return Err("select one executable entry".into());
     };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
-    let (discovered, mut function, mut provenance) = discover(root, false)?;
+    let (discovered, mut function, mut provenance) = discover(root)?;
     let expanded = expand_calls(&mut function, &mut provenance, &selection.names, inline_depth, |callee| {
-        discover(callee, false).ok().map(|(_, f, p)| (f, p))
+        discover(callee).ok().map(|(_, f, p)| (f, p))
     })?;
     let InlineExpansion { callees, names: inlined, retained: over_budget } = expanded;
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
@@ -166,7 +162,7 @@ pub(super) fn lift_original<'a, 'i>(
     };
     let recognized = if trampolines {
         recognize_trampolines(prepared.function(), &selection.names, &callees, |callee| {
-            discover(callee, false).ok().map(|(_, body, _)| body)
+            discover(callee).ok().map(|(_, body, _)| body)
         })
     } else {
         BTreeMap::new()

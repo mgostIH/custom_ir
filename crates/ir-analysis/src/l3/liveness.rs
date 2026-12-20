@@ -38,7 +38,7 @@ impl Live {
             Op::ReadReg(reg, _) => { self.regs.insert(reg); }
             Op::WriteReg(reg, _) => return self.regs.remove(&reg),
             Op::DeviceRead(..) | Op::DeviceWrite(..) => self.observe_all(bank, DEVICE),
-            Op::Barrier(_) => self.observe_all(bank, BARRIER),
+            Op::Observe(_) | Op::Barrier(_) => self.observe_all(bank, BARRIER),
             Op::Fp(_) => self.observe_all(bank, FLOAT_FAULT),
             Op::Trap(_) => self.observe_all(bank, TRAP),
             Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Const(_) | Op::Unary(_)

@@ -10,7 +10,7 @@ use ir_core::{
     verify::verify,
 };
 use ir_passes::{
-    canonicalize, cfg, fold_readonly_memory_with_sites,
+    canonical_body, cfg, fold_readonly_memory_with_sites,
     saturate::{SaturationStats, saturate_profiled},
     simplify::simplify,
 };
@@ -248,9 +248,9 @@ impl Image {
         let analysis = ir_analysis::view::link_calls(at(self.validator), predicate, &AAPCS)?;
 
         let (checksum, checksum_rom_folds, checksum_egglog) =
-            self.finish(canonicalize(&checksum_l0.function)?)?;
+            self.finish(canonical_body(&checksum_l0.function, &ir_passes::CANONICAL)?)?;
         let (validator, validator_rom_folds, validator_egglog) =
-            self.finish(canonicalize(&dispatch)?)?;
+            self.finish(canonical_body(&dispatch, &ir_passes::CANONICAL)?)?;
         let (analysis_validator, analysis_rom_folds, analysis_egglog) = self.finish(analysis)?;
         Ok(Pipeline {
             checksum,

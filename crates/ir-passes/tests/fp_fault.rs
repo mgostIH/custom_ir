@@ -1,6 +1,6 @@
 use ir_core::ast::*;
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::canonicalize;
+use ir_passes::canonical_body;
 
 fn imm(w: Width, v: u64) -> Operand {
     Operand::Imm(Bits::from_u64(w, v))
@@ -67,7 +67,7 @@ fn dead_fp_results_do_not_remove_or_reorder_a_fault() -> Result<(), String> {
             term: Term::Return(vec![]),
         }],
     };
-    for code in [&f, &canonicalize(&f)?] {
+    for code in [&f, &canonical_body(&f, &ir_passes::CANONICAL)?] {
         let exe = Executable::new(code)?;
         for (m, expected) in [(0, 9), (7, 7)] {
             let mut env = Catch::default();

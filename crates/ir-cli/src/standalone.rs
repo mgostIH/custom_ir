@@ -50,6 +50,14 @@ fn parse(text: &str) -> Result<(Function, Names), String> {
 }
 
 pub(super) fn inline(text: &str) -> Result<(Function, Names), String> {
+    let input = inline_structure(text)?;
+    ir_core::verify::verify(&input.0)?;
+    Ok(input)
+}
+
+/// The image-backed importer must instrument raw status and opaque uses
+/// before checking the resulting program against the selected layout.
+pub(super) fn inline_structure(text: &str) -> Result<(Function, Names), String> {
     if !(1..=MAX_INLINE_IR_BYTES).contains(&text.len()) {
         return Err(format!("ir must contain 1..={MAX_INLINE_IR_BYTES} UTF-8 bytes"));
     }
@@ -78,6 +86,6 @@ pub(super) fn inline(text: &str) -> Result<(Function, Names), String> {
             }
         }
     }
-    ir_core::verify::verify(&function)?;
+    ir_core::verify::check_structure(&function)?;
     Ok((function, names))
 }

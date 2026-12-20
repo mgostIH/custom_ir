@@ -9,7 +9,7 @@ use arch_x86::X86;
 use ir_core::{ast::*, provenance::Address, text::parse, verify::verify};
 use ir_eval::{Executable, Exit, memory::Ram};
 use ir_passes::{
-    canonicalize, cfg,
+    canonical_body, cfg,
     saturate::{
         KnownBits, RULES, RulePacks, registry, saturate, saturate_profiled, saturate_with_facts,
         saturate_with_facts_profiled, saturate_with_packs, saturate_with_packs_profiled,
@@ -703,7 +703,7 @@ fn canonical_cleanup_folds_real_arm_and_x86_self_xor() -> Result<(), String> {
             bytes: &bytes,
         })?;
         let l0 = cfg::link(address, &BTreeMap::from([(address, unit)]))?;
-        let l1 = canonicalize(&l0)?;
+        let l1 = canonical_body(&l0, &ir_passes::CANONICAL)?;
         let computes = |f: &Function| {
             f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::Binary(Binary::Xor) || matches!(i.op, Op::ReadReg(r, _) if r == dst))
         };

@@ -10,6 +10,9 @@ const ARCH: MachineTarget = MachineTarget::X86_SYSV;
 const ENTRY: Coord = Coord { context: 0, addr: 0x100 };
 const DATA: u64 = 0x200;
 
+static FLAT: ir_core::observation::ObservationContract = ir_core::observation::ObservationContract::canonical(
+    ir_core::MemoryContract::PreciseFaults, ir_core::observation::HostBus::GenericBus);
+
 fn contract() -> ImageContract {
     ImageContract { target: ARCH, sha1: ImageDigest([0x42; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 8 }] } }
 }
@@ -57,7 +60,7 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
     let mut mem = MemoryMap::default();
     mem.insert(DATA, vec![1, 0], true).expect("data mapping");
     let initial = PartialState { chase_ends: vec![], location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(0) };
-    let mut server = IrEvalMachine::new(contract(), &fn_map, initial).expect("create evaluator");
+    let mut server = IrEvalMachine::new(contract(), (&fn_map, &FLAT), initial).expect("create evaluator");
     let (server_rx, client_tx) = pipe();
     let (client_rx, server_tx) = pipe();
     thread::scope(|scope| {
@@ -121,7 +124,7 @@ fn server_capability_matrix_dispatches_only_supported_requests() {
         mem.insert(DATA, vec![1], true).expect("data mapping");
         PartialState { chase_ends: vec![], location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(0) }
     };
-    let machine = || IrEvalMachine::new(image.clone(), &map, initial()).expect("machine")
+    let machine = || IrEvalMachine::new(image.clone(), (&map, &FLAT), initial()).expect("machine")
         .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: 4096 });
     let id = CheckpointId(1);
     let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 1 })] };
@@ -229,7 +232,7 @@ fn observable_server_discards_tainted_batch_after_an_unencodable_head() {
     let image = contract();
     let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] })]);
     let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
-    let m = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
+    let m = IrEvalMachine::new(image.clone(), (&map, &FLAT), seed.clone()).expect("machine");
     let capture = |index: u64, len| {
         let mut state = seed.clone();
         state.mem.insert(DATA + index * MAX_SNAPSHOT_BYTES, vec![index as u8; len], true).expect("captured bytes");
@@ -267,7 +270,7 @@ fn near_budget_server_drain_round_trips_into_one_complete_client_result() {
     let image = contract();
     let map = BTreeMap::<Coord, Function>::new();
     let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
-    let machine = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
+    let machine = IrEvalMachine::new(image.clone(), (&map, &FLAT), seed.clone()).expect("machine");
     let bytes = MAX_SNAPSHOT_BYTES as usize - 4096;
     let queued = (1..=2).map(|id| {
         let mut state = seed.clone();
@@ -309,7 +312,7 @@ fn remote_branch_reclaims_checkpoint_after_bad_epoch_and_excludes_rewind_events(
         params: vec![], insts: vec![], term: Term::Return(vec![]),
     }] })]);
     let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(3), regs: BTreeMap::new(), mem: MemoryMap::default() };
-    let machine = IrEvalMachine::new(image.clone(), &map, seed).expect("machine")
+    let machine = IrEvalMachine::new(image.clone(), (&map, &FLAT), seed).expect("machine")
         .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: 4096 });
     let mut server = Observations { machine, snapshot: None, queued: vec![hit(3), hit(2)], observe_restore: true };
     let (server_rx, client_tx) = pipe();

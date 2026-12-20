@@ -191,7 +191,7 @@ pub(super) fn leaf(p: &Program) -> Result<(), Refusal> {
                 | Op::Adc
                 | Op::Sbb
                 | Op::Fp(_)
-                | Op::Havoc(_)
+                | Op::Havoc(_) | Op::Observe(_)
                 | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
             }
         }

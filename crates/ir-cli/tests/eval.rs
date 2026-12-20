@@ -383,9 +383,9 @@ fn joined_status_keeps_path_specific_validity_across_inline_blocks() {
     assert_eq!(undefined["verdict"]["kind"], "Trapped", "{undefined}");
     assert!(undefined["final_regs"]["zf"].is_null());
 
-    // At eight steps we have reached the join. Stopping between the
-    // shadow and carrier writes must never expose the undefined zero.
-    for (fuel, zf) in [("8", json!("0x1")), ("9", Value::Null), ("10", Value::Null)] {
+    // Stop immediately before/after atomic publication. There is no
+    // intermediate step at which the undefined carrier can be observed.
+    for (fuel, zf) in [("9", json!("0x1")), ("10", Value::Null)] {
         let stopped = fixture.checked(&["--entry","0x401370","--ir",text(&path),"--reg","rdi=0",
             "--reg","zf=1","--input","0=0","--max-steps",fuel]);
         assert_eq!(stopped["verdict"]["kind"], "StepLimit", "{stopped}");

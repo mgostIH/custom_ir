@@ -1,10 +1,10 @@
 use ir_analysis::value::optimize_with_facts;
 use ir_core::{ast::Function, text::parse};
-use ir_passes::canonicalize;
+use ir_passes::canonical_body;
 use ir_sat::equiv::{ObservationKind, equivalence};
 
 fn canonical(source: &str) -> Result<Function, String> {
-    canonicalize(&parse(source)?)
+    canonical_body(&parse(source)?, &ir_passes::CANONICAL)
 }
 
 fn validate(source: &Function) -> Result<Function, String> {

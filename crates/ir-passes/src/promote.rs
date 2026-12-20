@@ -3,7 +3,7 @@
 //! A register a join would drop because one path has not touched it since entry is read
 //! once at entry where a block then observes it (see [`entry_live`]).
 use ir_core::ast::*;
-use ir_core::memory::{MemoryContract, RegisterEffect};
+use ir_core::{memory::RegisterEffect, observation::{CommitPoint, ObservationContract, ReadPolicy, StatusBinding}};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 // Only available cells are present. A true bit means at least one path has an uncommitted write.
@@ -13,21 +13,20 @@ const MAX_PROMOTED_ROWS: usize = 1_000_000;
 
 enum RegisterOp {
     Read(RegId, Width),
+    Fallible(RegId),
     Write(RegId, Width),
+    Status(RegId),
     Other(RegisterEffect),
 }
 
-fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
+fn register_op(op: &Op, contract: &ObservationContract) -> RegisterOp {
     match *op {
-        // A replay validity guard observes the bank at the original read,
-        // irrespective of cached values or liveness of the result.
-        Op::ReadReg(_, Width::B1) if contract == MemoryContract::PreciseFaults => {
-            RegisterOp::Other(RegisterEffect::Observe)
-        }
-        // The private replay bank is observation-only. Leave *both*
-        // directions in place, even for generic IR using the same IDs.
-        Op::ReadReg(r, w) | Op::WriteReg(r, w) if contract == MemoryContract::PreciseFaults
-            && Some(r) == crate::specialize::use_register(w) => RegisterOp::Other(RegisterEffect::Observe),
+        // A read may fail even when its value is dead or cached. Never
+        // replace it, and expose the current bank before asking the host.
+        Op::ReadReg(r, _) if contract.reads() == ReadPolicy::Fallible => RegisterOp::Fallible(r),
+        Op::Observe(ObservationOp::WriteStatus(slot)) => RegisterOp::Status(
+            contract.layout().and_then(|l| l.carrier(slot)).expect("verified status slot")),
+        Op::Observe(_) => RegisterOp::Other(RegisterEffect::Observe),
         Op::ReadReg(r, w) => RegisterOp::Read(r, w),
         Op::WriteReg(r, w) => RegisterOp::Write(r, w),
         Op::Const(_)
@@ -51,21 +50,22 @@ fn register_op(op: &Op, contract: MemoryContract) -> RegisterOp {
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)
-        | Op::DeviceWrite(..) => RegisterOp::Other(contract.register_effect(op)),
+        | Op::DeviceWrite(..) => RegisterOp::Other(contract.memory().register_effect(op)),
     }
 }
 
-fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
+fn transfer(b: &Block, known: &mut Facts, contract: &ObservationContract) {
     for i in &b.insts {
         match register_op(&i.op, contract) {
             RegisterOp::Read(r, _) => {
-                if contract == MemoryContract::PreciseFaults && !known.contains_key(&r) {
-                    known.values_mut().for_each(|dirty| *dirty = false);
-                }
                 known.entry(r).or_insert(false);
             }
             RegisterOp::Write(r, _) => {
                 known.insert(r, true);
+            }
+            RegisterOp::Status(reg) | RegisterOp::Fallible(reg) => {
+                known.insert(reg, false);
+                known.values_mut().for_each(|dirty| *dirty = false);
             }
             RegisterOp::Other(RegisterEffect::Preserve) => {}
             RegisterOp::Other(RegisterEffect::Observe) => {
@@ -74,6 +74,9 @@ fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
             RegisterOp::Other(RegisterEffect::Clobber) => known.clear(),
         }
     }
+    // A terminator observer needs the reaching definition at *each* join,
+    // not only in its predecessors. Carry written values through local edges
+    // so the materialized write names the header phi on every visit.
     match b.term {
         Term::Call { .. } => known.clear(),
         Term::Jump(_)
@@ -86,7 +89,7 @@ fn transfer(b: &Block, known: &mut Facts, contract: MemoryContract) {
 /// A missing predecessor has not been visited yet (not bottom). Meet known cells by intersection,
 /// dirty bits by union. Entry always has an additional incoming edge from the external caller.
 /// `entry` lists registers the entry block reads before anything else.
-fn carried(f: &Function, contract: MemoryContract, limit: usize, entry: &BTreeSet<RegId>) -> Result<Vec<Facts>, String> {
+fn carried(f: &Function, contract: &ObservationContract, limit: usize, entry: &BTreeSet<RegId>) -> Result<Vec<Facts>, String> {
     // Each carried cell needs one parameter and an argument on every incoming edge.
     let mut row_cost = vec![1usize; f.blocks.len()];
     for edge in f.blocks.iter().flat_map(|b| b.term.edges()) {
@@ -147,13 +150,13 @@ fn carried(f: &Function, contract: MemoryContract, limit: usize, entry: &BTreeSe
 
 /// Whether the first register operation of `b` that decides `r` is a read
 /// whose result something uses: the block observes the value `r` enters with.
-fn observes_incoming(b: &Block, r: RegId, contract: MemoryContract, used: &HashSet<ValueId>) -> bool {
+fn observes_incoming(b: &Block, r: RegId, contract: &ObservationContract, used: &HashSet<ValueId>) -> bool {
     for i in &b.insts {
         match register_op(&i.op, contract) {
             RegisterOp::Read(read, _) if read == r => return used.contains(&i.results[0].id),
-            RegisterOp::Write(written, _) if written == r => return false,
+            RegisterOp::Write(written, _) | RegisterOp::Status(written) if written == r => return false,
             RegisterOp::Other(RegisterEffect::Clobber) => return false,
-            RegisterOp::Read(..) | RegisterOp::Write(..)
+            RegisterOp::Read(..) | RegisterOp::Fallible(_) | RegisterOp::Write(..) | RegisterOp::Status(_)
             | RegisterOp::Other(RegisterEffect::Preserve | RegisterEffect::Observe) => {}
         }
     }
@@ -178,7 +181,7 @@ fn observes_incoming(b: &Block, r: RegId, contract: MemoryContract, used: &HashS
 /// Reading on the incoming edges that lack the register instead would avoid
 /// that, at the cost of a different canonical body (and hash) for every
 /// function seeded here.
-fn entry_live(f: &Function, contract: MemoryContract, plain: &[Facts]) -> BTreeSet<RegId> {
+fn entry_live(f: &Function, contract: &ObservationContract, plain: &[Facts]) -> BTreeSet<RegId> {
     let mut dropped = BTreeSet::new();
     for (b, facts) in f.blocks.iter().zip(plain) {
         if b.term.edges().next().is_none() {
@@ -244,8 +247,8 @@ fn observe(cache: &mut Cache, out: &mut Vec<Inst>) {
 /// removes the reads of an idiom that ignores its operand (`xor eax, eax`),
 /// and promotion's entry reads where cleanup removed the paths that needed
 /// them; a read left behind would be a register input the function never had.
-pub(crate) fn drop_unused_reads(f: &mut Function, contract: MemoryContract) {
-    if contract == MemoryContract::PreciseFaults { return; }
+pub(crate) fn drop_unused_reads(f: &mut Function, contract: &ObservationContract) {
+    if contract.reads() == ReadPolicy::Fallible { return; }
     let mut used = HashSet::new();
     let mut note = |operand: &Operand| {
         if let Operand::Value(id) = operand {
@@ -264,12 +267,14 @@ pub(crate) fn drop_unused_reads(f: &mut Function, contract: MemoryContract) {
 
 /// The caller has verified the SSA namespace. Allocate in the gaps rather than trusting a
 /// possibly huge `max_id+1`; `%4294967295` is legal text.
-pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_terminators: bool) -> Result<(), String> {
+pub(crate) fn registers(f: &mut Function, contract: &ObservationContract) -> Result<(), String> {
     let mut widths = BTreeMap::new();
     for b in &f.blocks {
         for i in &b.insts {
             if let Op::ReadReg(r, w) | Op::WriteReg(r, w) = i.op {
                 widths.insert(r, w);
+            } else if let RegisterOp::Status(r) = register_op(&i.op, contract) {
+                widths.insert(r, StatusBinding::WIDTH);
             }
         }
     }
@@ -290,9 +295,14 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
     let mut candidate = 0u64;
     // Executable replay may leave even general registers unbound. Never
     // move a read to a path that need not execute it.
-    if contract == MemoryContract::Normal
-        && let seeds = entry_live(f, contract, &incoming)
-        && !seeds.is_empty()
+    if contract.reads() == ReadPolicy::Total
+        && let mut seeds = entry_live(f, contract, &incoming)
+        && {
+            if let Some(layout) = contract.layout() {
+                seeds.retain(|&r| layout.slot(r).is_none());
+            }
+            !seeds.is_empty()
+        }
         && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds)
     {
         let mut reads = Vec::with_capacity(seeds.len());
@@ -337,13 +347,23 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
         let mut insts = Vec::with_capacity(b.insts.len());
         for mut i in std::mem::take(&mut b.insts) {
             match register_op(&i.op, contract) {
+                RegisterOp::Fallible(r) => {
+                    // A known cell proves the value on success, not success
+                    // itself. Retain every read at its original site.
+                    observe(&mut cache, &mut insts);
+                    let result = i.results[0];
+                    if let Some(cell) = cache.get(&r) {
+                        aliases.insert(result.id, cell.value.clone());
+                    } else {
+                        cache.insert(r, Cell { value: Operand::Value(result.id), dirty: false, width: result.width });
+                    }
+                    insts.push(i);
+                }
                 RegisterOp::Read(r, width) => {
                     let id = i.results[0].id;
                     if let Some(cell) = cache.get(&r) {
                         aliases.insert(id, cell.value.clone());
                     } else {
-                        // Only a cache miss reaches the fallible host read.
-                        if contract == MemoryContract::PreciseFaults { observe(&mut cache, &mut insts); }
                         cache.insert(
                             r,
                             Cell {
@@ -364,6 +384,13 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
                             width,
                         },
                     );
+                }
+                RegisterOp::Status(reg) => {
+                    observe(&mut cache, &mut insts);
+                    // Invalid carriers cannot be used: the independent
+                    // RequireValid effect remains ahead of any later read.
+                    cache.insert(reg, Cell { value: i.args[0].clone(), dirty: false, width: StatusBinding::WIDTH });
+                    insts.push(i);
                 }
                 RegisterOp::Other(effect) => {
                     match effect {
@@ -389,7 +416,7 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
             }
         };
         flush(&cache, &mut insts, |r| {
-            observe_terminators || escapes
+            contract.commits() == CommitPoint::Terminator || escapes
                 || b.term
                     .edges()
                     .any(|e| !incoming[e.block.0 as usize].contains_key(&r))
@@ -457,9 +484,9 @@ mod tests {
                 %out: bv8 = read_reg[0, bv8]
                 ret %out
         }")?;
-        let err = carried(&f, MemoryContract::Normal, 6, &BTreeSet::new()).expect_err("a join parameter needs two arguments");
+        let err = carried(&f, &crate::CANONICAL, 6, &BTreeSet::new()).expect_err("a join parameter needs two arguments");
         assert!(err.contains("block parameter and edge argument budget"));
-        let bounded = carried(&f, MemoryContract::Normal, 7, &BTreeSet::new())?;
+        let bounded = carried(&f, &crate::CANONICAL, 7, &BTreeSet::new())?;
         assert!(bounded[1..].iter().all(|cells| cells.len() == 1));
         Ok(())
     }

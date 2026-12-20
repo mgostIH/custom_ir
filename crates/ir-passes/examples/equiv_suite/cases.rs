@@ -15,7 +15,7 @@ use ir_core::{
     provenance::Address,
     smt,
 };
-use ir_passes::{canonicalize, cfg};
+use ir_passes::{canonical_body, cfg};
 
 const BASE: u64 = 0x0800_0000;
 
@@ -90,7 +90,7 @@ fn emit(
     lifted: &Function,
     candidate: &Function,
 ) -> Result<(), String> {
-    let query = canonicalize(candidate)
+    let query = canonical_body(candidate, &ir_passes::CANONICAL)
         .and_then(|l1| smt::equivalence(lifted, &l1))
         .map_err(|error| format!("{name}: {error}"))?;
     out.push((name.to_owned(), query));
@@ -148,7 +148,7 @@ fn memory_cases(out: &mut Vec<Query>) -> Result<(), String> {
         MemoryContract::{Normal, PreciseFaults},
         text::parse,
     };
-    use ir_passes::canonicalize_with_contract;
+
     let f = parse(
         "fn @mem() -> bv8 {
         entry:
@@ -160,8 +160,8 @@ fn memory_cases(out: &mut Vec<Query>) -> Result<(), String> {
             ret %r
     }",
     )?;
-    let normal = canonicalize_with_contract(&f, Normal)?;
-    let precise = canonicalize_with_contract(&f, PreciseFaults)?;
+    let normal = ir_passes::canonical_body(&f, &ir_passes::ObservationContract::canonical(Normal, ir_passes::HostBus::GenericBus))?;
+    let precise = ir_passes::canonical_body(&f, &ir_passes::ObservationContract::canonical(PreciseFaults, ir_passes::HostBus::GenericBus))?;
     for (name, contract, rhs) in [
         ("mem-normal", Normal, &normal),
         ("mem-precise", PreciseFaults, &precise),

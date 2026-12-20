@@ -8,7 +8,7 @@ use ir_core::{
     provenance::{Address, Site},
     text::parse,
 };
-use ir_passes::{canonicalize, cfg::link, fold_readonly_memory};
+use ir_passes::{canonical_body, cfg::link, fold_readonly_memory};
 use std::collections::BTreeMap;
 
 fn arm(pc: u64) -> Address {
@@ -468,7 +468,7 @@ fn thumb_function(entry: Address, words: &[u16]) -> Result<Function, String> {
             })?,
         );
     }
-    canonicalize(&link(entry, &units)?)
+    canonical_body(&link(entry, &units)?, &ir_passes::CANONICAL)
 }
 
 #[test]

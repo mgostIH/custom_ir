@@ -1,6 +1,6 @@
 use ir_core::{MemoryContract, ast::*, text::parse};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{canonicalize, canonicalize_with_contract, optimize_with_contract};
+use ir_passes::{canonical_body, optimize_with_contract};
 
 struct Host {
     ram: Ram,
@@ -42,9 +42,9 @@ fn ordinary_memory_never_clobbers_and_precise_commits_only_dirty_registers() -> 
         "fn @access() -> bv8 {\n bb0:\n %start: bv8 = read_reg[0, bv8]\n %v: bv8 = add %start, 1:bv8\n write_reg[0, bv8] %v\n %load: bv8 = read_mem[bv8, le, align=1] 0:bv32\n %cached: bv8 = read_reg[0, bv8]\n write_mem[bv8, le, align=1] 1:bv32, %cached\n %again: bv8 = read_reg[0, bv8]\n write_reg[0, bv8] %load\n ret %again\n }",
     )?;
     for contract in [MemoryContract::Normal, MemoryContract::PreciseFaults] {
-        let optimized = canonicalize_with_contract(&f, contract)?;
+        let optimized = ir_passes::canonical_body(&f, &ir_passes::ObservationContract::canonical(contract, ir_passes::HostBus::GenericBus))?;
         if contract == MemoryContract::Normal {
-            assert_eq!(optimized, canonicalize(&f)?);
+            assert_eq!(optimized, canonical_body(&f, &ir_passes::CANONICAL)?);
         }
         for fault in [false, true] {
             let mut h = Host {

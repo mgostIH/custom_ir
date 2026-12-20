@@ -59,8 +59,12 @@ impl From<&FunctionSummary> for EvidenceProvenance {
 }
 
 fn lifted_inputs(guest: &Guest<'_, '_>, entry: Address, body: &ResolvedFunction) -> Result<Vec<u16>, String> {
-    let analysis =
-        ir_analysis::analyze_bounded(&BTreeMap::from([(entry, (*body.function).clone())]), guest.abi, 100_000)?;
+    let widths = eval_lift::token_widths(guest.abi, guest.lifter);
+    let observation = status::replay(status::layout(guest.x86(), &widths));
+    let analysis = ir_analysis::module::analyze_observed(
+        &BTreeMap::from([(entry, (*body.function).clone())]), guest.abi, 100_000,
+        &BTreeMap::new(), Default::default(), &observation,
+    ).map_err(|error| error.to_string())?;
     let signature = analysis.signatures.get(&entry).ok_or("no lifted entry signature")?;
     Ok(signature.inputs.keys().filter(|&&id| guest.abi.is_arg_register(id)).map(|id| id.0).collect())
 }
@@ -261,7 +265,7 @@ impl<'g, 'a, 'e> BatchRun<'g, 'a, 'e> {
         self.returned += usize::from(run.verdict == Verdict::Returned);
         row["steps"] = json!(run.steps);
         row["verdict"] = guest.verdict(&run.verdict, !self.include_initial_data);
-        row["output_regs"] = json!(registrations(guest, &run.state.registers));
+        row["output_regs"] = json!(registrations(guest, &run.state.registers, Some(&run.state.observations)));
         let buffers = buffers(&run);
         if let Some(buffer) = buffers.values().next() {
             row["preview"] = buffer["preview"].clone();

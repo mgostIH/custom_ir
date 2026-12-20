@@ -198,7 +198,7 @@ fn normal_scope(f: &Function, key: Address, analysis: &Analysis) -> Scope {
 
 fn observes_host(inst: &ir_core::ast::Inst, block: BlockId, ranges: &ValueAnalysis, memory: MemoryContract) -> bool {
     match inst.op {
-        Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => true,
+        Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => true,
         // A synchronous FP exit can notify the host without an explicit trap.
         Op::Fp(fp) => inst.args.last().and_then(|mode| ranges.operand(block, mode))
             .and_then(AbsVal::unsigned).is_none_or(|(_, hi)| hi >= 4)
@@ -505,7 +505,7 @@ pub(super) fn local<'a, 'r>(
                     effects.trap_resumes |= i + 1 != body.insts.len() || !matches!(body.term, Term::TrapExit(_));
                     continue;
                 }
-                Op::Barrier(_) => {
+                Op::Observe(_) | Op::Barrier(_) => {
                     effects.barrier = true;
                     continue;
                 }

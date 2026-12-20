@@ -784,12 +784,16 @@ pub(super) fn run_diff(
         read_only_image,
     };
 
+    use ir_core::observation::{Addressing, ExecutionPolicy, HostBus, IoPolicy, ObservationContract, ReadPolicy};
+    let observation = ObservationContract::instruction(ExecutionPolicy::new(ir_core::MemoryContract::PreciseFaults,
+        ReadPolicy::Fallible, Addressing::GbaPhysical, IoPolicy::ExternalBoundary, HostBus::GenericBus))
+        .map_err(|error| error.to_string())?;
     let units = lift_closure(target, entry);
     let contract = target.contract.clone();
     let report = diff_exec(
         machine,
         |seed| {
-            IrEvalMachine::new(contract, &units, seed)
+            IrEvalMachine::new(contract, (&units, &observation), seed)
                 .map(|m| m.with_fuel(max_steps))
         },
         ReturnGoal::Abi,

@@ -143,7 +143,7 @@ impl Engine<'_> {
                         c.locals.insert(i.results[0].id, v);
                     }
                     Op::Fp(_)
-                    | Op::Havoc(_)
+                    | Op::Havoc(_) | Op::Observe(_)
                     | Op::Trap(_)
                     | Op::Barrier(_)
                     | Op::DeviceRead(..)

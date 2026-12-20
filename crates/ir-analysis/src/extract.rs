@@ -805,7 +805,7 @@ fn stack_order(f: &Function, site: Site) -> Endian {
         Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
         | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
         | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..)
-        | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) =>
+        | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) =>
             unreachable!("stack accesses are ordinary memory operations"),
     }
 }
@@ -1249,7 +1249,7 @@ impl Extract<'_> {
             | Op::Trap(_)
             | Op::DeviceWrite(..)
             | Op::DeviceRead(..)
-            | Op::ReadInput(..) | Op::Havoc(_) => {}
+            | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) => {}
         }
     }
     fn numeric(&mut self, result: Option<Node>, args: &[Node], origins: &Witnesses) {

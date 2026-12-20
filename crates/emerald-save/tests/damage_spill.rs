@@ -8,7 +8,7 @@ use ir_analysis::mem2reg::promote;
 use ir_core::{ast::{Bits, Endian, Function, Op, RegId, Width}, provenance::{Address, Provenance, Site}};
 use ir_cranelift::Native;
 use ir_eval::{Event, Exit, MachineEnv, memory::Ram, trace::{Record, Recorder, Request}};
-use ir_passes::{ReadOnlyImage, canonicalize_with_sources, cfg::link_with_provenance};
+use ir_passes::{ReadOnlyImage, cfg::link_with_provenance};
 
 const SP: u64 = 0x0202_5000;
 const SPILL: u64 = SP - 72; // 32 bytes pushed, then sub sp,#48, and slot at +8.
@@ -92,7 +92,7 @@ fn calculate_base_damage_spill_slice_native_differential() -> Result<(), String>
     }
     assert_eq!(offset, 0x4e, "cut must end on a real Thumb boundary");
     let (mut original, source) = link_with_provenance(entry, &units)?;
-    let source = canonicalize_with_sources(&mut original, &source, &ReadOnlyImage::new(&[])?)?.provenance;
+    let source = ir_passes::canonicalize(&mut original, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?.provenance;
     let mut promoted = original.clone();
     let remapped = promote(&mut promoted, &source, &AAPCS)?;
     let before = memory_sources(&original, &source);

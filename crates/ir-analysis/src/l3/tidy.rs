@@ -61,7 +61,7 @@ pub(super) fn clean(
 ) -> Result<(), String> {
     identities(f);
     loop {
-        let cleaned = ir_passes::cleanup_with_sources(f, source)?;
+        let cleaned = ir_passes::cleanup_with_sources(f, source, &ir_passes::CANONICAL)?;
         *source = cleaned.provenance;
         if !identities(f) {
             prune_dead_reads(f, source);

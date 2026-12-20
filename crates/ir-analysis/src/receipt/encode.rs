@@ -221,6 +221,17 @@ impl Encoder {
                 self.u32(n);
                 self.u16(w.bits())
             }
+            Op::Observe(observer) => {
+                self.tag(25);
+                let (kind, operand) = match observer {
+                    ObservationOp::RequireConcrete(w) => (0, w.bits()),
+                    ObservationOp::RequireValid(s) => (1, s.index()),
+                    ObservationOp::Invalidate(s) => (2, s.index()),
+                    ObservationOp::WriteStatus(s) => (3, s.index()),
+                };
+                self.tag(kind);
+                self.u16(operand);
+            }
             Op::Havoc(w) => {
                 self.tag(19);
                 self.u16(w.bits())

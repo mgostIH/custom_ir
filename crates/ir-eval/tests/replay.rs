@@ -315,3 +315,48 @@ fn replay_keeps_trap_events_and_exits_distinct() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn interrupted_publication_cannot_restore_an_invalid_carrier() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::observation::*;
+    #[derive(Default)]
+    struct StatusHost {
+        state: ir_eval::ObservationState,
+        ram: Ram,
+        fail: bool,
+    }
+    impl MachineEnv for StatusHost {
+        fn observations(&mut self) -> Option<&mut ir_eval::ObservationState> { Some(&mut self.state) }
+        fn event(&mut self, e: Event<'_>) -> Result<Option<Bits>, String> {
+            let value = self.ram.event(e)?;
+            if self.fail { Err("write interrupted".into()) } else { Ok(value) }
+        }
+    }
+    let slot = StatusSlot::new(2)?;
+    let reg = RegId(0xf040);
+    let layout = ReplayLayout::new([StatusBinding::new(slot, reg)], [])?;
+    let put = ir_core::text::parse("fn @set() -> () {
+entry:
+ write_status[2] 1:bv1, 1:bv1
+ ret
+}")?;
+    let read = ir_core::text::parse("fn @read() -> bv1 {
+entry:
+ require_valid[2]
+ %r:bv1 = read_reg[61504, bv1]
+ ret %r
+}")?;
+    let write = Executable::bind(&put, Some(&layout))?;
+    let read = Executable::bind(&read, Some(&layout))?;
+    let mut host = StatusHost { fail: true, ..Default::default() };
+    assert_eq!(write.start(&[])?.run(&mut host, 4), Err("write interrupted".into()));
+    assert!(!host.state.valid(slot));
+    assert_eq!(host.ram.regs.len(), 1);
+    host.fail = false;
+    assert_eq!(read.start(&[])?.run(&mut host, 4)?, Exit::Trap(TrapReason::Unimplemented));
+    let mut frame = write.start(&[])?;
+    frame.step(&mut host)?;
+    assert!(host.state.valid(slot));
+    assert_eq!(read.start(&[])?.run(&mut host, 4)?, Exit::Return(vec![Bits::from_u64(Width::B1, 1)]));
+    Ok(())
+}

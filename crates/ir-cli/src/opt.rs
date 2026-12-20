@@ -105,15 +105,14 @@ pub(super) fn optimize(mut function: Function, passes: Passes, validate: bool) -
         if !enabled { continue; }
         apply_pass(&mut function, &mut report, pass, |f| match pass {
             Pass::Specialize => {
-                *f = ir_passes::specialize::specialize(f, &Provenance::new(), &BTreeMap::new(),
-                    &ReadOnlyImage::new(&[])?, MemoryContract::Normal, Default::default())?.function;
+                *f = ir_passes::specialize(ir_passes::SpecializationInput { function: f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Default::default(), calls: None }, &ir_passes::ObservationContract::canonical(MemoryContract::Normal, ir_passes::HostBus::GenericBus))?.function;
                 simplify::simplify(f).map(|()| (None, None))
             }
             Pass::Simplify => simplify::simplify(f).map(|()| (None, None)),
             Pass::Cse => simplify::cse(f).map(|()| (None, None)),
             Pass::Saturate | Pass::Probe => {
                 let stops = matches!(pass, Pass::Saturate).then(|| saturate::saturate(f)).transpose()?;
-                let stats = ir_sat::probe::simplify(f, &mut Provenance::new())?;
+                let stats = ir_sat::probe::simplify(f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
                 if stats.proved != 0 { simplify::simplify(f)?; }
                 Ok((stops, Some(stats)))
             }

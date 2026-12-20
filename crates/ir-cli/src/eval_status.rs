@@ -5,19 +5,35 @@ use arch_common::Lifted;
 use arch_common::registers::x86::{AF, CF, OF, PF, SF, ZF};
 use arch_x86::UNDEFINED_FLAGS;
 use ir_core::{
-    ast::{Binary, Binding, Bits, Block, BlockId, Edge, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
+    ast::{Binary, Binding, Bits, Block, BlockId, Edge, Inst, ObservationOp, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::{Provenance, Site, SourceInst},
+    observation::{Addressing, ExecutionPolicy, HostBus, IoPolicy, ObservationContract, ReadPolicy, ReplayLayout, StatusBinding, StatusSlot},
+    MemoryContract,
 };
 
 pub(super) const FLAGS: [RegId; 6] = [CF, PF, AF, ZF, SF, OF];
 
-pub(super) fn validity(reg: RegId) -> Option<RegId> {
-    FLAGS.contains(&reg).then(|| RegId(u16::MAX - reg.0))
+pub(super) static X86_LAYOUT: std::sync::LazyLock<ReplayLayout> = std::sync::LazyLock::new(|| {
+    ReplayLayout::new(FLAGS.into_iter().enumerate().map(|(i, reg)|
+        StatusBinding::new(StatusSlot::new(i).expect("six slots"), reg)), []).expect("distinct x86 flags")
+});
+
+pub(super) fn layout(x86: bool, widths: &[Width]) -> ReplayLayout {
+    let status = if x86 { X86_LAYOUT.status() } else { &[] };
+    ReplayLayout::new(status.iter().copied(), widths.iter().copied()).expect("validated status bindings")
 }
 
-pub(super) fn is_validity(reg: RegId) -> bool {
-    FLAGS.contains(&RegId(u16::MAX - reg.0))
+pub(super) fn replay(layout: ReplayLayout) -> ObservationContract {
+    ObservationContract::replay(ExecutionPolicy::new(MemoryContract::PreciseFaults, ReadPolicy::Fallible,
+        Addressing::Flat, IoPolicy::Ordinary, HostBus::PlainRam), layout).expect("flat machine replay")
 }
+
+// One decoded x86 instruction normalizes zeroing idioms before entry reads
+// become fallible. Never use this policy on a linked program.
+pub(super) static NORMALIZE: std::sync::LazyLock<ObservationContract> = std::sync::LazyLock::new(|| {
+    ObservationContract::replay_terminators(ExecutionPolicy::new(MemoryContract::Normal, ReadPolicy::Total,
+        Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus), X86_LAYOUT.clone()).expect("instruction normalization")
+});
 
 fn boolean(value: bool) -> Bits { Bits::from_u64(Width::B1, u64::from(value)) }
 
@@ -270,11 +286,77 @@ fn emit_guard(
     after
 }
 
-/// A validity shadow survives calls and stop snapshots like a register. The trap
-/// is unimplemented (not infeasible) for symbolic execution as well.
-#[allow(clippy::wildcard_enum_match_arm, reason = "only status register operations and their named undefined input are rewritten")]
+/// Instrument raw flag accesses before any simplification. Imported operands
+/// are tracked again: an existing observer never exempts a new undefined use.
 pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
-    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if validity(*reg).is_some() || is_validity(*reg))
+    lower(unit, None)
+}
+
+/// The symbolic backend accepts ordinary machine IR only. During native
+/// decoding collect a conservative proof that no potentially undefined
+/// flag is ever read. Never apply this to supplied IR or replay residuals.
+#[derive(Default)]
+pub(super) struct ProofStatus {
+    undefined: BTreeSet<RegId>,
+    reads: BTreeMap<RegId, ir_core::provenance::Address>,
+}
+
+impl ProofStatus {
+    pub(super) fn prepare(&mut self, unit: &mut Lifted, at: ir_core::provenance::Address) -> Result<(), String> {
+        lower(unit, Some((self, at)))?;
+        if unit.exits.call_site().is_none() {
+            crate::eval_lift::normalize_x86(unit, &ir_passes::CANONICAL)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        for reg in &self.undefined {
+            if let Some(source) = self.reads.get(reg) {
+                return Err(format!("possibly undefined status read at {:#x}", source.pc));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stronger check when the original executable CFG is available. Track
+/// possible invalidity along all edges; only a definite write kills it.
+pub(super) fn check_reads(body: &ir_core::ast::Function) -> Result<(), String> {
+    let mut inputs = vec![None; body.blocks.len()];
+    let mut work = vec![0];
+    inputs[0] = Some(0u16);
+    while let Some(index) = work.pop() {
+        let block = &body.blocks[index];
+        let mut invalid = inputs[index].expect("reachable block");
+        for inst in &block.insts {
+            if let Op::Observe(op) = inst.op {
+                match op {
+                    ObservationOp::RequireConcrete(_) => (),
+                    ObservationOp::RequireValid(slot) => {
+                        if invalid & (1 << slot.index()) != 0 { return Err("possibly undefined status read".into()); }
+                    }
+                    ObservationOp::Invalidate(slot) => invalid |= 1 << slot.index(),
+                    ObservationOp::WriteStatus(slot) => {
+                        if is_imm_bool(&inst.args[1], true) { invalid &= !(1 << slot.index()); }
+                        else { invalid |= 1 << slot.index(); }
+                    }
+                }
+            }
+        }
+        if matches!(block.term, Term::Call { .. }) { invalid = u16::MAX; }
+        for edge in block.term.edges() {
+            let dest = edge.block.0 as usize;
+            let merged = Some(inputs[dest].unwrap_or(0) | invalid);
+            if inputs[dest] != merged { inputs[dest] = merged; work.push(dest); }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::wildcard_enum_match_arm, reason = "only status accesses and undefined inputs need rewriting")]
+fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::provenance::Address)>) -> Result<(), &'static str> {
+    let is_status = |op: &Op| matches!(op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if X86_LAYOUT.slot(*reg).is_some())
         || matches!(op, Op::ReadInput(UNDEFINED_FLAGS, Width::B16));
     if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return Ok(()); }
     let mut alloc = Alloc::new(&unit.function);
@@ -288,49 +370,38 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
         let mut term = mem::replace(&mut blocks[ordinal].term, Term::TrapExit(TrapReason::Unimplemented));
         for (index, mut inst) in instructions.into_iter().enumerate() {
             let bundle = source.remove(&Site::Inst(first, index));
-            let mut shadow_write = None;
             let mut valid_target = None;
             match inst.op {
                 Op::ReadInput(UNDEFINED_FLAGS, Width::B16) if tracking.roots.contains(&inst.results[0].id) => {
                     inst.op = Op::Const(Bits::from_u64(Width::B16, 0));
                 }
-                Op::WriteReg(reg, Width::B1) if is_validity(reg) => {
-                    // Replayed residuals can publish a more restrictive
-                    // validity bit. Only a carrier write can restore it.
-                    if !is_imm_bool(&inst.args[0], false) {
-                        let prior = Binding { id: alloc.fresh()?, width: Width::B1 };
-                        let valid = Binding { id: alloc.fresh()?, width: Width::B1 };
-                        let out = &mut blocks[current.0 as usize].insts;
-                        out.push(Inst { results: vec![prior], op: Op::ReadReg(reg, Width::B1), args: vec![] });
-                        out.push(Inst { results: vec![valid], op: Op::Binary(Binary::And),
-                            args: vec![Operand::Value(prior.id), inst.args[0].clone()] });
-                        inst.args[0] = Operand::Value(valid.id);
-                    }
-                }
-                Op::WriteReg(reg, Width::B1) if validity(reg).is_some() => {
-                    let shadow = validity(reg).expect("status register");
+                Op::WriteReg(reg, Width::B1) if X86_LAYOUT.slot(reg).is_some() => {
+                    let slot = X86_LAYOUT.slot(reg).expect("status carrier");
                     let valid = status_bit_validity(&inst.args[0], &tracking.shadows);
-                    if is_imm_bool(&valid, false) {
-                        inst.op = Op::WriteReg(shadow, Width::B1);
-                        inst.args[0] = valid;
+                    if let Some((proof, _)) = &mut proof {
+                        if !is_imm_bool(&valid, true) { proof.undefined.insert(reg); }
+                    } else if is_imm_bool(&valid, false) {
+                        inst.op = Op::Observe(ObservationOp::Invalidate(slot));
+                        inst.args.clear();
                     } else {
-                        // Fuel may expire between any two operations. Hide a
-                        // dynamic carrier before writing it and publish its
-                        // path-specific validity only after the write.
-                        if matches!(valid, Operand::Value(_)) {
-                            blocks[current.0 as usize].insts.push(Inst { results: Vec::new(),
-                                op: Op::WriteReg(shadow, Width::B1), args: vec![Operand::Imm(boolean(false))] });
-                        }
-                        shadow_write = Some(Inst { results: Vec::new(), op: Op::WriteReg(shadow, Width::B1), args: vec![valid] });
+                        inst.op = Op::Observe(ObservationOp::WriteStatus(slot));
+                        inst.args.push(valid);
                     }
                 }
-                Op::ReadReg(reg, Width::B1) if validity(reg).is_some() => {
-                    let shadow = validity(reg).expect("status register");
-                    let valid = Binding { id: alloc.fresh()?, width: Width::B1 };
-                    blocks[current.0 as usize].insts.push(Inst {
-                        results: vec![valid], op: Op::ReadReg(shadow, Width::B1), args: Vec::new(),
-                    });
-                    current = emit_guard(blocks, &mut unit.provenance, current, Operand::Value(valid.id), &bundle);
+                Op::ReadReg(reg, Width::B1) if X86_LAYOUT.slot(reg).is_some() => {
+                    if let Some((proof, at)) = &mut proof {
+                        proof.reads.entry(reg).or_insert(*at);
+                    } else {
+                        let slot = X86_LAYOUT.slot(reg).expect("status carrier");
+                        let check = Op::Observe(ObservationOp::RequireValid(slot));
+                        let out = &mut blocks[current.0 as usize].insts;
+                        if out.last().is_none_or(|i| i.op != check) {
+                            if let Some(source) = &bundle {
+                                unit.provenance.insert(Site::Inst(current, out.len()), source.clone());
+                            }
+                            out.push(Inst { results: vec![], op: check, args: vec![] });
+                        }
+                    }
                 }
                 _ => {
                     if let Some(&vid) = tracking.inst_valid_id.get(&(first, index)) {
@@ -351,7 +422,6 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
                 body.insts.extend(valid_insts);
             } else {
                 body.insts.push(inst);
-                body.insts.extend(shadow_write);
             }
         }
         let term_bundle = source.remove(&Site::Term(first));
@@ -379,8 +449,10 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
 }
 
 pub(super) fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
-    validity(reg).is_some_and(|id| body.blocks.iter().flat_map(|b| &b.insts)
-        .any(|i| i.op == Op::WriteReg(id, Width::B1) && !matches!(&i.args[..], [Operand::Imm(bits)] if bits.low_u64() == 1)))
+    X86_LAYOUT.slot(reg).is_some_and(|slot| body.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.op == Op::Observe(ObservationOp::Invalidate(slot))
+            || i.op == Op::Observe(ObservationOp::WriteStatus(slot)) && !is_imm_bool(&i.args[1], true)
+    }))
 }
 
 #[cfg(test)]
@@ -388,7 +460,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_status_read_preserves_the_sequential_exit() -> Result<(), String> {
+    fn guarded_status_read_preserves_the_sequential_exit() -> Result<(), String> {
         let body = ir_core::text::parse("fn @guarded() -> () {
             entry:
               %flag:bv1 = read_reg[20, bv1]
@@ -399,7 +471,9 @@ mod tests {
         guard(&mut unit)?;
         let exit = (0..unit.function.blocks.len()).map(|i| BlockId(i as u32))
             .find(|&block| unit.exits.is_fallthrough(block)).expect("sequential exit");
-        assert_ne!(exit, BlockId(0));
+        assert_eq!(exit, BlockId(0));
+        assert_eq!(unit.function.blocks[0].insts[0].op,
+            Op::Observe(ObservationOp::RequireValid(X86_LAYOUT.slot(ZF).expect("zero flag"))));
         assert!(matches!(unit.function.blocks[exit.0 as usize].term, Term::Return(_)));
         Ok(())
     }
@@ -415,7 +489,7 @@ mod tests {
         ir_core::verify::verify(&body)?;
         let mut unit = Lifted::new(body, Default::default(), 0);
         guard(&mut unit)?;
-        ir_core::verify::verify(&unit.function)?;
+        ir_core::verify::verify_with_layout(&unit.function, &X86_LAYOUT)?;
         Ok(())
     }
 
@@ -432,7 +506,7 @@ mod tests {
         ir_core::verify::verify(&body)?;
         let mut unit = Lifted::new(body, Default::default(), 0);
         guard(&mut unit)?;
-        ir_core::verify::verify(&unit.function)?;
+        ir_core::verify::verify_with_layout(&unit.function, &X86_LAYOUT)?;
         assert!(may_be_undefined(&unit.function, OF));
         assert!(!unit.function.blocks.iter().flat_map(|b| &b.insts)
             .any(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16)));

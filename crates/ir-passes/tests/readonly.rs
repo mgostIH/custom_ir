@@ -4,7 +4,7 @@ use ir_eval::{
     memory::Ram,
     trace::{Record, Recorder},
 };
-use ir_passes::{canonicalize, fold_readonly_memory};
+use ir_passes::{canonical_body, fold_readonly_memory};
 
 fn replay(f: &Function, bytes: &[u8]) -> Result<(Exit, Vec<Record>), String> {
     let mut ram = Ram {
@@ -32,7 +32,7 @@ fn nested_literals_fold_but_reads_and_writes_still_replay_in_order() -> Result<(
             ret %v
         }",
     )?;
-    let l1 = canonicalize(&l0)?;
+    let l1 = canonical_body(&l0, &ir_passes::CANONICAL)?;
     let image = [4, 0, 0, 0, 0, 0, 0x9a, 0xbc, 0, 0];
     let specialized = fold_readonly_memory(&l1, &[(6, &image[6..8]), (0, &image[..4])])?;
     assert!(matches!(&l1.blocks[0].term, Term::Return(v) if matches!(v[0], Operand::Value(_))));

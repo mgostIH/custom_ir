@@ -11,7 +11,7 @@ use ir_core::{
     provenance::{Address, Bundle, Provenance, Site},
     verified::{OwnedVerifiedFunction, VerifyError},
 };
-use ir_passes::{MemoryContract, ReadOnlyImage};
+use ir_passes::{ObservationContract, ReadOnlyImage};
 
 use crate::{
     Analysis, AnalysisError, CallInfo, ConstantAccess, ImmutableLiteral, Node, Signature, StridedAccess, frame,
@@ -64,13 +64,13 @@ impl AnalysisContext {
     pub fn from_image(
         abi: &Abi<'_>,
         frame_contract: frame::FrameContract,
-        memory_contract: MemoryContract,
+        observation: &ObservationContract,
         image: Option<&ReadOnlyImage<'_>>,
         view: BodyView,
     ) -> Self {
         let mut h = Sha1::new();
         hash_abi(&mut h, abi);
-        hash_contracts(&mut h, frame_contract, memory_contract, view);
+        hash_contracts(&mut h, frame_contract, observation, view);
         match image {
             None => h.update_u8(0),
             Some(img) => {
@@ -175,17 +175,14 @@ fn hash_regs(h: &mut Sha1, regs: &[ir_core::ast::RegId]) {
 fn hash_contracts(
     h: &mut Sha1,
     frame_contract: frame::FrameContract,
-    memory_contract: MemoryContract,
+    observation: &ObservationContract,
     view: BodyView,
 ) {
     h.update_u8(match frame_contract {
         frame::FrameContract::AbiPrivateLocals => 0,
         frame::FrameContract::StrictFlatMemory => 1,
     });
-    h.update_u8(match memory_contract {
-        MemoryContract::Normal => 0,
-        MemoryContract::PreciseFaults => 1,
-    });
+    h.update_bytes(&observation.descriptor());
     h.update_u8(view.tag());
 }
 
@@ -678,7 +675,7 @@ impl AnalyzedModule {
             abi,
             max_nodes,
             frame_contract,
-            MemoryContract::Normal,
+            &ir_passes::CANONICAL,
             BodyView::Canonical,
             readonly,
         )
@@ -689,7 +686,7 @@ impl AnalyzedModule {
         abi: &Abi<'_>,
         max_nodes: usize,
         frame_contract: frame::FrameContract,
-        memory_contract: MemoryContract,
+        observation: &ObservationContract,
         view: BodyView,
         readonly: &[(u64, &[u8])],
     ) -> Result<Self, BodyError> {
@@ -706,7 +703,7 @@ impl AnalyzedModule {
         let image = ReadOnlyImage::new(readonly)
             .map_err(|error| BodyError::Analysis(AnalysisError::Internal(error)))?;
         let image = (!image.is_empty()).then_some(&image);
-        let context = AnalysisContext::from_image(abi, frame_contract, memory_contract, image, view);
+        let context = AnalysisContext::from_image(abi, frame_contract, observation, image, view);
         let analysis =
             module::analyze_canonical(&by_address, abi, max_nodes, frame_contract, image)
                 .map_err(BodyError::Analysis)?;
@@ -813,7 +810,7 @@ mod tests {
         let exact = AnalysisContext::from_image(
             &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
-            MemoryContract::Normal,
+            &ir_passes::CANONICAL,
             None,
             BodyView::Canonical,
         );
@@ -822,21 +819,21 @@ mod tests {
         let diff_frame = AnalysisContext::from_image(
             &arch_common::abi::AAPCS,
             frame::FrameContract::StrictFlatMemory,
-            MemoryContract::Normal,
+            &ir_passes::CANONICAL,
             None,
             BodyView::Canonical,
         );
         let diff_mem = AnalysisContext::from_image(
             &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
-            MemoryContract::PreciseFaults,
+            &ObservationContract::canonical(ir_core::MemoryContract::PreciseFaults, ir_passes::HostBus::GenericBus),
             None,
             BodyView::Canonical,
         );
         let diff_view = AnalysisContext::from_image(
             &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
-            MemoryContract::Normal,
+            &ir_passes::CANONICAL,
             None,
             BodyView::Guarded,
         );
@@ -846,7 +843,7 @@ mod tests {
         let diff_ro = AnalysisContext::from_image(
             &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
-            MemoryContract::Normal,
+            &ir_passes::CANONICAL,
             Some(&ro_img),
             BodyView::Canonical,
         );

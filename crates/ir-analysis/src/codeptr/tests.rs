@@ -1315,7 +1315,7 @@ fn hoisted_got_candidate_needs_the_exact_external_binding_and_register_premise()
     let bytes = target.pc.to_le_bytes();
     let spans = [(0x3000,bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
-    let view = ir_passes::canonicalize_with_sources(&mut body, &Default::default(), &image)?;
+    let view = ir_passes::canonicalize(&mut body, &Default::default(), &image, &ir_passes::CANONICAL)?;
     let abi = &arch_common::abi::SYSV;
     let ranges = analyze_verified_with_image(&body,Some(&image))?;
     let frame = frame::recover(&body,abi)?;
@@ -1362,7 +1362,7 @@ fn elf_import_requires_an_unadjusted_bound_word_even_after_a_spill() -> Result<(
             call 0:bv32, %saved, done
           done: ret
         }}"))?;
-        let view = ir_passes::canonicalize_with_sources(&mut body, &Default::default(), &image)?;
+        let view = ir_passes::canonicalize(&mut body, &Default::default(), &image, &ir_passes::CANONICAL)?;
         let ranges = analyze_verified_with_image(&body,Some(&image))?;
         let frame = frame::recover(&body,abi)?;
         let empty = BTreeMap::new();

@@ -369,6 +369,7 @@ impl Checker<'_> {
                 }
                 Vec::new()
             }
+            Op::Observe(_) => return Err("parametric verification does not support replay observers".into()),
             Op::ReadInput(..) | Op::DeviceRead(..) | Op::Havoc(_) => vec![CLEAN; inst.results.len()],
             Op::DeviceWrite(..) | Op::Trap(_) | Op::Barrier(_) => {
                 if !args.iter().all(Abs::is_clean) {

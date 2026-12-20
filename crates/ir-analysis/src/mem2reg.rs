@@ -93,11 +93,10 @@ fn promote_bounded(
     }
     plan.resolve_aliases(&mut budget)?;
     let (mut result, map) = plan.apply(f, source);
-    let map = ir_passes::cleanup_with_sources(&mut result, &map)?.provenance;
+    let map = ir_passes::cleanup_with_sources(&mut result, &map, &ir_passes::CANONICAL)?.provenance;
     *f = result;
     Ok(map)
 }
-
 fn eligible(f: &Function, web: &ScopedSlot, sp_align: u16) -> bool {
     let bits = web.width.bits();
     if !bits.is_multiple_of(8) {

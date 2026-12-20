@@ -157,7 +157,7 @@ fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(),
                         if dependent { dirty.insert(reg); } else { dirty.remove(&reg); }
                         false
                     }
-                    Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Fp(_) | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
+                    Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Observe(_) | Op::Fp(_) | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::WriteMem(_) => dependent,
                 };
                 if unknown { values.extend(i.results.iter().map(|r| r.id)); }
@@ -221,7 +221,7 @@ fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &B
         } else { visited.insert(at); None };
         for (i,b) in f.blocks.iter().enumerate() {
             let block = BlockId(i as u32);
-            if b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_))) { return None; }
+            if b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Observe(_))) { return None; }
             match b.term {
                 Exit::Jump(_) | Exit::BranchIf { .. } => (),
                 Exit::Return(_) if machine.is_none() => (),

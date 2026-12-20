@@ -210,6 +210,7 @@ impl BoundImage<'_, '_> {
             // executable facts. Use replay's admission and immutable spans.
             let lifter = crate::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
+            let proof = std::cell::RefCell::new(crate::eval_status::ProofStatus::default());
             return with_executable_subject(
                 &options,
                 entry,
@@ -229,11 +230,14 @@ impl BoundImage<'_, '_> {
                         |_, _| Err("instruction overlaps unverified loader bytes".into()),
                     )?;
                     if let Some(unit) = &mut unit {
-                        crate::eval_lift::prepare_x86(unit)?;
+                        proof.borrow_mut().prepare(unit, at)?;
                     }
                     Ok(unit)
                 },
-                |s, audit| use_subject(s, audit),
+                |s, audit| {
+                    proof.borrow().check()?;
+                    use_subject(s, audit)
+                },
             );
         }
         if let Image::N64 { image, .. } = self.image {

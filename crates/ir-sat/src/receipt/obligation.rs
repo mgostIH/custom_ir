@@ -60,7 +60,7 @@ fn lower_model(r: &Request) -> Result<Cow<'_, Function>, Refusal> {
     let f = r.model.function();
     if f.blocks
         .iter()
-        .any(|b| matches!(b.term, Term::Call { .. }) || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_))))
+        .any(|b| matches!(b.term, Term::Call { .. }) || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_) | Op::Observe(_))))
     {
         return Err(Refusal::UnsupportedOperation);
     }

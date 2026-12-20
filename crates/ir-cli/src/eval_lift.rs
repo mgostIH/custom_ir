@@ -2,9 +2,9 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 
 use arch_common::Lifted;
-use ir_core::{ast::{Binding, BlockId, Function, Inst, Op, Operand, Unary, ValueId, Width}, provenance::{Address, Site}};
+use ir_core::{ast::{BlockId, Inst, ObservationOp, Op, Operand, Width}, provenance::{Address, Site}};
 use ir_eval::sandbox::ResolvedFunction;
-use ir_passes::{ReadOnlyImage, canonicalize_observing_registers_with_sources, cfg, specialize::use_register};
+use ir_passes::{ReadOnlyImage, canonicalize, cfg};
 
 pub(super) const MAX_BLOCKS: usize = 4096;
 
@@ -14,7 +14,7 @@ pub(super) fn prepare_x86(unit: &mut Lifted) -> Result<(), String> {
     crate::eval_status::guard(unit)?;
     // Call metadata still refers to the decoded blocks until linking.
     if unit.exits.call_site().is_none() {
-        normalize_x86(unit)?;
+        normalize_x86(unit, &crate::eval_status::NORMALIZE)?;
     }
     Ok(())
 }
@@ -34,9 +34,6 @@ pub(super) fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> Result<(), S
     let mut sources = BTreeMap::new();
     for block in &unit.function.blocks {
         for inst in &block.insts {
-            if let Op::ReadReg(reg, w) | Op::WriteReg(reg, w) = inst.op && Some(reg) == use_register(w) {
-                return Err("reserved replay observation register".into());
-            }
             if matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_)) {
                 let result = inst.results[0];
                 if widths.contains(&result.width) { sources.insert(result.id, result.width); }
@@ -56,12 +53,13 @@ pub(super) fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> Result<(), S
         let mut checks = BTreeSet::new();
         block.insts.reserve(original.len() + sources.len());
         for (inst, source) in original.into_iter().zip(bundles) {
+            if let Op::Observe(ObservationOp::RequireConcrete(_)) = inst.op
+                && let [Operand::Value(v)] = inst.args.as_slice() { checks.insert(*v); }
             if inst.op.is_total_pure() {
                 for arg in &inst.args {
                     if let Operand::Value(v) = arg && let Some(&width) = sources.get(v) && checks.insert(*v) {
                         if let Some(bundle) = &source { unit.provenance.insert(Site::Inst(id, block.insts.len()), bundle.clone()); }
-                        let reg = use_register(width).ok_or("unsupported opaque token width")?;
-                        block.insts.push(Inst { results: vec![], op: Op::WriteReg(reg, width), args: vec![arg.clone()] });
+                        block.insts.push(Inst { results: vec![], op: Op::Observe(ObservationOp::RequireConcrete(width)), args: vec![arg.clone()] });
                     }
                 }
             }
@@ -72,27 +70,12 @@ pub(super) fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> Result<(), S
     Ok(())
 }
 
-/// Replay checks every pure operand before stepping. Consume the checked
-/// value without altering any architectural state, after the last rewrite.
-pub(super) fn lower_checks(f: &mut Function) -> Result<(), String> {
-    let mut next = f.params.iter().chain(f.blocks.iter().flat_map(|b| b.params.iter()
-        .chain(b.insts.iter().flat_map(|i| &i.results)))).map(|r| r.id.0).max().unwrap_or(0);
-    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let Op::WriteReg(reg, width) = inst.op && Some(reg) == use_register(width) {
-            next = next.checked_add(1).ok_or("no fresh SSA ID for replay check")?;
-            inst.op = Op::Unary(Unary::Not);
-            inst.results.push(Binding { id: ValueId(next), width });
-        }
-    }
-    Ok(())
-}
-
 /// Normalize reads of one machine instruction before linking. A zeroing
 /// XOR has no input; an earlier instruction reading that register still
 /// must fault if it is unbound. Every output site has the same source PC.
-pub(super) fn normalize_x86(unit: &mut Lifted) -> Result<(), String> {
+pub(super) fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
     let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
-    canonicalize_observing_registers_with_sources(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?)?;
+    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
     unit.provenance.clear();
     for (id, block) in unit.function.blocks.iter().enumerate() {
         let id = BlockId(id as u32);
@@ -116,7 +99,7 @@ pub(super) fn body(
                 return Err("lifted call has no provenance".into());
             }
             if x86 {
-                normalize_x86(&mut unit)?;
+                normalize_x86(&mut unit, &crate::eval_status::NORMALIZE)?;
             }
         }
         let (blocks, exits) = cfg::window_exits(at, &unit)?;

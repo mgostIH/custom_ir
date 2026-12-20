@@ -113,7 +113,7 @@ pub(super) fn with_executable_subject<T>(
     };
     let mut divisions = crate::audit::DivisionAudit::default();
     let mut discovered = if phase {
-        discover::discover_scoped_phase(&[entry], abi, spans, limits, &mut decode, None, discover::Tails::REFUSED)?
+        discover::discover_scoped_observed(&[entry], abi, spans, limits, &mut decode, None, discover::Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?
     } else {
         discover::discover_scoped(&[entry], abi, spans, limits, |root, at| {
             let mut unit = decode(root, at)?;

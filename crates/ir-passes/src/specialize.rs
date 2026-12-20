@@ -7,7 +7,8 @@ use ir_core::{
     ast::*,
     memory::RegisterEffect,
     provenance::{Address, Provenance, Site},
-    verify::verify,
+    observation::{Addressing, CommitPoint, ObservationContract, ReadPolicy},
+    verify::verify_observed,
 };
 use ir_eval::pure::eval_pure;
 
@@ -55,6 +56,7 @@ pub struct Stats {
 }
 
 pub struct Residual {
+    pub observation: ObservationContract,
     pub function: Function,
     pub provenance: Provenance,
     /// Origin block for each emitted block; the same origin can occur repeatedly.
@@ -62,17 +64,16 @@ pub struct Residual {
     pub stats: Stats,
 }
 
-/// The supplied bytes must match memory at entry. Within admitted ranges, an
-/// ordinary successful memory access has byte-RAM semantics, and accesses to
-/// disjoint addresses cannot change those bytes. Calls, devices, barriers, traps,
-/// input callbacks and potentially aliasing stores invalidate the byte facts.
-/// Reads themselves are retained, including their faults and ordering. The
-/// register bindings are entry preconditions, not writes injected into the IR.
-pub fn specialize(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'_>,
-    memory: MemoryContract, budget: Budget,
-) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, budget, Policy { memory, closed: Closed::default(), resolve: None, replay: false })
+/// Bindings are entry preconditions, not writes injected into the IR. The
+/// image supplies byte facts; read events and faults are still observable.
+pub struct SpecializationInput<'a, 'i, 'r> {
+    pub function: &'a Function,
+    pub source: &'a Provenance,
+    pub bindings: &'a BTreeMap<RegId, Bits>,
+    pub image: &'a ReadOnlyImage<'i>,
+    pub budget: Budget,
+    /// A closed image permits byte forwarding and exact callee resolution.
+    pub calls: Option<(Closed<'i>, &'a mut ResolveLeaf<'r>)>,
 }
 
 /// Exact installed machine body and the call site's architectural resume point.
@@ -113,55 +114,21 @@ pub struct LeafAbi<'a> {
 }
 
 struct Policy<'a, 'i, 'r> {
-    memory: MemoryContract,
+    observation: &'a ObservationContract,
     closed: Closed<'i>,
     resolve: Option<&'a mut ResolveLeaf<'r>>,
-    replay: bool,
 }
 
-/// Additional closed-image premises: ordinary accesses use flat, unaliased
-/// byte RAM; input events do not change memory; each resolved call executes
-/// exactly the supplied verified body (no interposition or implicit effects).
-/// Stores are forwarded only on successful paths, byte for byte. Unknown
-/// writes kill all mutable facts. Calls stay opaque unless a verified leaf
-/// has been explored completely, including its architectural return target.
-pub fn specialize_closed<'i>(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
-    budget: Budget, closed: Closed<'i>, resolve: &mut ResolveLeaf<'_>,
-) -> Result<Residual, String> {
-    specialize_impl(f, source, bindings, image, budget, Policy {
-        memory: MemoryContract::PreciseFaults, closed, resolve: Some(resolve), replay: false,
-    })
-}
-
-/// Private observation registers for machine replay. Writes commit the
-/// current bank without modeling a host call or changing architectural
-/// state. One disjoint register per supported opaque-token width.
-pub fn use_register(width: Width) -> Option<RegId> {
-    matches!(width.bits(), 32 | 64 | 128).then(|| RegId(0xf000 + width.bits()))
-}
-
-pub(crate) fn use_check(op: &Op) -> bool {
-    matches!(*op, Op::WriteReg(reg, width) if Some(reg) == use_register(width))
-}
-
-/// The caller reserves the observation registers in all supplied machine
-/// bodies and lowers the checks after the last optimizing pass.
-pub fn specialize_replay<'i>(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
-    budget: Budget, calls: Option<(Closed<'i>, &mut ResolveLeaf<'_>)>,
-) -> Result<Residual, String> {
+/// Calls stay opaque unless a verified leaf has been explored completely,
+/// including its architectural return target. No interposition is permitted
+/// for a closed image; known stores forward only on successful paths.
+pub fn specialize(
+    input: SpecializationInput<'_, '_, '_>, observation: &ObservationContract,
+) -> Result<Residual, crate::PassError> {
+    let SpecializationInput { function: f, source, bindings, image, budget, calls } = input;
+    verify_observed(f, observation)?;
     let (closed, resolve) = calls.map_or_else(|| (Closed::default(), None), |(c, r)| (c, Some(r)));
-    specialize_impl(f, source, bindings, image, budget, Policy {
-        memory: MemoryContract::PreciseFaults, closed, resolve, replay: true,
-    })
-}
-
-fn specialize_impl<'i>(
-    f: &Function, source: &Provenance, bindings: &BTreeMap<RegId, Bits>, image: &ReadOnlyImage<'i>,
-    budget: Budget, policy: Policy<'_, 'i, '_>,
-) -> Result<Residual, String> {
-    verify(f)?;
+    let policy = Policy { observation, closed, resolve };
     let mut stack_width = None;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op
@@ -177,10 +144,18 @@ fn specialize_impl<'i>(
     }
     let mut steps = budget.max_steps;
     let unchanged = || Residual {
-        function: f.clone(), provenance: source.clone(),
+        observation: observation.clone(), function: f.clone(), provenance: source.clone(),
         blocks: (0..f.blocks.len()).map(|i| BlockId(i as u32)).collect(),
         stats: Stats { general_blocks: f.blocks.len(), budget_hit: true, ..Stats::default() },
     };
+    // A flat byte image cannot model physical rotation, and replacing
+    // control transfers would erase single-step instruction boundaries.
+    if observation.addressing() != Addressing::Flat || observation.io() != ir_core::observation::IoPolicy::Ordinary
+        || observation.commits() == CommitPoint::Instruction {
+        let mut residual = unchanged();
+        residual.stats.budget_hit = false;
+        return Ok(residual);
+    }
     let Some(live) = live_ins(f, &mut steps) else { return Ok(unchanged()) };
     let mut initial = State { image: !image.is_empty(), ..Default::default() };
     if let Some(abi) = policy.closed.leaf_abi {
@@ -224,10 +199,10 @@ fn specialize_impl<'i>(
     let mut function = Function { name: f.name.clone(), params, returns: f.returns.clone(), blocks };
     if let Some(sp) = builder.policy.closed.stack_pointer && !builder.stats.budget_hit {
         (builder.stats.forwarded_slots, builder.stats.budget_hit) = forward::forward(&mut function, sp,
-            builder.policy.closed.leaf_abi, &mut builder.steps);
+            builder.policy.closed.leaf_abi, observation, &mut builder.steps);
     }
-    verify(&function)?;
-    Ok(Residual { function, provenance: builder.provenance, blocks: origins, stats: builder.stats })
+    verify_observed(&function, observation)?;
+    Ok(Residual { observation: observation.clone(), function, provenance: builder.provenance, blocks: origins, stats: builder.stats })
 }
 
 /// Make every cross-block SSA use explicit at each clone boundary. A general
@@ -428,7 +403,7 @@ impl Builder<'_, '_, '_> {
         let op = &inst.op;
         let mut replace = None;
         if let Some(s) = state {
-            if self.policy.replay && use_check(op) {
+            if matches!(op, Op::Observe(ObservationOp::RequireConcrete(_))) {
                 if scope.non_opaque(&args[0]) { return Ok(None); }
                 return Ok(Some(Inst { results: Vec::new(), op: op.clone(), args }));
             }
@@ -540,7 +515,7 @@ impl Builder<'_, '_, '_> {
                 if let Some(leaf) = resolve(origin, address)
                     && leaf::reserve_verification(&leaf.function, &mut self.steps).is_some()
                 {
-                    verify(&leaf.function)?;
+                    verify_observed(&leaf.function, self.policy.observation)?;
                     connected = self.link_leaf(origin, address, &leaf, before, &scope, &mut term, forks)?;
                 }
             }

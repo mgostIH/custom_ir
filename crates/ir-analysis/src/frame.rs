@@ -876,6 +876,7 @@ fn exact_result(inst: &Inst, values: &Values, abi: &Abi<'_>) -> Option<Fact> {
         | Op::WriteMem(_)
         | Op::ReadInput(..)
         | Op::Havoc(_)
+        | Op::Observe(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)
@@ -1782,6 +1783,8 @@ fn recover_pass(
                     }
                     continue;
                 }
+                // Status carriers are one-bit cells, never frame addresses.
+                Op::Observe(_) => continue,
                 Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
                     // The callback still observes machine state (e.g. in a slice
                     // rooted at this event). If it accepts the trap, TrapExit ends

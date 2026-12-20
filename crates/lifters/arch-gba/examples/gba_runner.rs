@@ -13,7 +13,7 @@ use ir_core::{
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step, memory::Ram};
 use ir_passes::{
-    MemoryContract, canonicalize_with_contract, fold_readonly_memory_with_sites,
+    MemoryContract, fold_readonly_memory_with_sites,
 };
 use std::io::{self, BufRead, Write};
 
@@ -142,7 +142,7 @@ impl Env {
                     e.insert(match pipeline {
                         Pipeline::L0 => (f, Vec::new()),
                         Pipeline::L1 | Pipeline::FoldReadonly => {
-                            let l1 = canonicalize_with_contract(&f, contract).map_err(failed_at)?;
+                            let l1 = ir_passes::canonical_body(&f, &ir_passes::ObservationContract::canonical(contract, ir_passes::HostBus::GenericBus)).map_err(failed_at)?;
                             if matches!(pipeline, Pipeline::FoldReadonly) {
                                 let rom = self.readonly_rom();
                                 fold_readonly_memory_with_sites(&l1, rom.as_slice())
@@ -152,7 +152,7 @@ impl Env {
                             }
                         }
                         Pipeline::Egglog => (
-                            optimize_with_rule_packs(canonicalize_with_contract(&f, contract).map_err(failed_at)?,
+                            optimize_with_rule_packs(ir_passes::canonical_body(&f, &ir_passes::ObservationContract::canonical(contract, ir_passes::HostBus::GenericBus)).map_err(failed_at)?,
                                 ir_passes::saturate::RulePacks::for_gba())
                                 .map_err(failed_at)?,
                             Vec::new(),

@@ -2,7 +2,7 @@
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}};
 
 use arch_common::{Abi, Annotations, Lifted, MachineAnnotation};
-use ir_analysis::{Pc, discover::{Discovery, EdgeEvidence, IndirectRequest, IndirectTargets, Limits as DiscoveryLimits, Tails, discover_scoped_phase}};
+use ir_analysis::{Pc, discover::{Discovery, EdgeEvidence, IndirectRequest, IndirectTargets, Limits as DiscoveryLimits, Tails, discover_scoped_observed}};
 use ir_core::{
     ast::{Binary, Block, BlockId, Function, Inst, Op, Operand, Term, Width},
     provenance::{Address, Provenance, Site},
@@ -553,13 +553,13 @@ impl DivisionAudit {
             targets: targets.get(&request.source).into_iter().flatten().copied().collect(),
             ..Default::default()
         });
-        let mut phase = discover_scoped_phase(&[root], abi, readonly, limits, |scope, at| {
+        let mut phase = discover_scoped_observed(&[root], abi, readonly, limits, |scope, at| {
             let i = windows.partition_point(|&(start, _)| start <= at);
             if i == 0 || windows[i - 1].0.context != at.context || at.pc > windows[i - 1].1 {
                 return Ok(None);
             }
             decode(scope, at)
-        }, Some(&mut resolver), Tails::REFUSED)?;
+        }, Some(&mut resolver), Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?;
         if let Some(function) = phase.functions.remove(&root) {
             self.phase = Some((function, phase.provenance.remove(&root).unwrap_or_default()));
         }
@@ -713,7 +713,7 @@ fn ordered_divisions(f: &Function, source: &Provenance, divisions: &DivisionAudi
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
                 | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
-                | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+                | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
                 | Op::DeviceWrite(..) => continue,
             };
             let pc = source.get(&Site::Inst(at, ii))

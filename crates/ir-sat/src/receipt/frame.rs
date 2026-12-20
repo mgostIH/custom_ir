@@ -373,7 +373,7 @@ fn structural(p: &Program) -> Result<(), Refusal> {
                 | Op::Trunc(_)
                 | Op::LaneMap { .. }
                 | Op::ByteSelect => (),
-                Op::Fp(_) | Op::WriteReg(..) | Op::WriteMem(_) | Op::Havoc(_) | Op::Trap(_) => {
+                Op::Fp(_) | Op::WriteReg(..) | Op::WriteMem(_) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) => {
                     return Err(Refusal::Capture);
                 }
             }

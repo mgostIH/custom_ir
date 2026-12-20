@@ -7,6 +7,7 @@ fn smt(
     cfg: &SandboxConfig,
     reg: RegDesc,
     resolver: &mut impl CalleeResolver,
+    supplied: bool,
 ) -> Value {
     if guest.x86() && status::may_be_undefined(&body.function, reg.id) {
         return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":"output status bit may be undefined", "solver_calls":0}});
@@ -20,7 +21,26 @@ fn smt(
         ..Default::default()
     };
     observation.limits.max_steps = observation.limits.max_steps.min(cfg.max_steps);
-    let result = deobf::concretize_output(&body.function, &body.provenance, &observation);
+    // Keep witness replay on the checked executable. Only native bytes can
+    // be lifted independently for symbolic evaluation, never supplied IR.
+    let symbolic = if guest.x86() && !supplied {
+        if let Err(reason) = status::check_reads(&body.function) {
+            return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":reason, "solver_calls":0}});
+        }
+        let mut proof = status::ProofStatus::default();
+        let decoded = eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
+            let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
+                |_, _| Err("unverified instruction bytes".into()))?;
+            if let Some(unit) = &mut unit { proof.prepare(unit, at)?; }
+            Ok(unit)
+        });
+        match decoded.and_then(|body| body.ok_or_else(|| "missing proof entry".into())) {
+            Ok(body) => Some(body),
+            Err(reason) => return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":reason, "solver_calls":0}}),
+        }
+    } else { None };
+    let solver_body = symbolic.as_ref().unwrap_or(body);
+    let result = deobf::concretize_output(&solver_body.function, &solver_body.provenance, &observation);
     let mut witness = |inputs: &deobf::WitnessInputs, value: &Bits| {
         deobf::verify_witness(
             &body.function,
@@ -31,7 +51,7 @@ fn smt(
             &observation,
             (inputs, value),
         )?;
-        Ok::<_, String>(json!({"inputs":registrations(guest, inputs), "value":bits_text(value)}))
+        Ok::<_, String>(json!({"inputs":registrations(guest, inputs, None), "value":bits_text(value)}))
     };
     let report = match result {
         ConcretizeVerdict::Unique { value, witness_inputs, solver_calls } => match witness(&witness_inputs, &value) {
@@ -157,7 +177,7 @@ pub(super) fn single_run(
     if let Some(error) = resolver.mapping_error.take() {
         return Err(error);
     }
-    let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver));
+    let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver, supplied));
     if let Some(error) = resolver.mapping_error {
         return Err(error);
     }

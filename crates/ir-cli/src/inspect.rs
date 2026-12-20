@@ -226,6 +226,9 @@ fn inspect_static_with_audit(
         .as_ref().map_err(Clone::clone)?;
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
+    // Executable specialization follows all locally decodable jumps. A
+    // symbol on a switch case does not make that branch a machine call.
+    let starts = if options.specialize.enabled() { ir_analysis::discover::Tails::REFUSED.starts } else { starts };
     let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables, numeric_readonly: None, same_function };
     if let Some(audit) = audit {
         let [entry] = *roots else { return Err("L3 explanation requires exactly one root".into()); };
@@ -235,6 +238,7 @@ fn inspect_static_with_audit(
     let module = Inspection { image, frame, ..module };
     let image = module.report_image(options);
     let mut lift = SpecializationLift::new(module, options);
+    let observation = lift.observation();
     let mut resolver = PathSatResolver::default();
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
@@ -245,17 +249,17 @@ fn inspect_static_with_audit(
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let mut discovered = if let Some(project) = project {
         if options.specialize.enabled() {
-            project.discover_with_declared_precise(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+            project.discover_with_declared_observed(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails, &observation)?
         } else {
             project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
         }
     } else if options.specialize.enabled() {
-        ir_analysis::discover::discover_scoped_precise(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
+        ir_analysis::discover::discover_scoped_observed(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails, &observation)?
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.diagnostics.retain(|d| !lift.status_guard(d));
-    report_discovery(out, options, module, &discovered, declared, decode, aligned)
+    report_discovery(out, options, module, &discovered, declared, decode, aligned, &observation)
 }
 
 struct SpecializationLift {
@@ -276,6 +280,11 @@ impl SpecializationLift {
         }
     }
 
+    fn observation(&self) -> ir_passes::ObservationContract {
+        let layout = crate::eval_status::layout(self.x86 && self.token_widths.is_some(), self.token_widths.as_deref().unwrap_or(&[]));
+        crate::eval_status::replay(layout)
+    }
+
     fn prepare(&mut self, at: Address, unit: &mut Lifted) -> Result<(), String> {
         if let Some(widths) = &self.token_widths {
             if self.x86 {
@@ -287,7 +296,7 @@ impl SpecializationLift {
             }
             crate::eval_lift::preserve_uses(unit, widths)?;
         } else if self.x86 && unit.exits.call_site().is_none() {
-            crate::eval_lift::normalize_x86(unit)?;
+            crate::eval_lift::normalize_x86(unit, &ir_passes::CANONICAL)?;
         }
         Ok(())
     }
@@ -306,6 +315,7 @@ pub(crate) fn root_limits(mut limits: ir_analysis::discover::Limits, roots: &[Ad
     limits
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_discovery(
     out: &mut impl Write,
     options: &Options,
@@ -314,6 +324,7 @@ fn report_discovery(
     declared: &Declarations,
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     aligned: bool,
+    observation: &ir_passes::ObservationContract,
 ) -> Result<(), String> {
     let Inspection { label, target, abi, names, roots, frame, index: callee_index, .. } = module;
     let image = module.report_image(options);
@@ -359,12 +370,12 @@ fn report_discovery(
                 let limits = ir_analysis::discover::Limits { max_functions: 1,
                     max_blocks_per_function: options.limits.max_blocks_per_function.min(256), max_indirect_targets: 0 };
                 let mut lift = SpecializationLift::new(module, options);
-                let mut leaf = ir_analysis::discover::discover_scoped_precise(&[target], abi, &[], limits, |root, at| {
+                let mut leaf = ir_analysis::discover::discover_scoped_observed(&[target], abi, &[], limits, |root, at| {
                     if root != target { return Ok(None); }
                     let mut unit = decode(root, at)?;
                     if let Some(unit) = &mut unit { lift.prepare(at, unit)?; }
                     Ok(unit)
-                }, None, ir_analysis::discover::Tails::REFUSED).ok()?;
+                }, None, ir_analysis::discover::Tails::REFUSED, observation).ok()?;
                 if leaf.diagnostics.iter().any(|d| !lift.status_guard(d)
                     && !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
                     return None;
@@ -375,7 +386,7 @@ fn report_discovery(
             Some(ir_passes::specialize::Leaf { function, provenance, resume })
         };
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
-            entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target::lifter(target),
+            entry, observation, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target::lifter(target),
             abi, discovery: discovered, names: Some(names), reg_names: &|r| target.bank().name(r), frame, limits: options.limits,
             aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba), verbose: options.verbose,
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),

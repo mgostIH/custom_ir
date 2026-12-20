@@ -640,6 +640,7 @@ fn build<'a>(
                     Op::ReadMem(access) | Op::WriteMem(access) if scope.calls.is_some() && t.width(args[0]) <= 64 => {
                         state.access(t,scope,access,&args)
                     }
+                    Op::Observe(_) => return stopped(Unknown::Unsupported),
                     Op::Havoc(_) if !observed => return stopped(Unknown::Unsupported),
                     Op::Havoc(_) | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
                     Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {

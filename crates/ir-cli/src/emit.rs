@@ -54,7 +54,7 @@ pub(crate) fn diagnostic_kind(op: &ir_core::ast::Op) -> Option<&'static str> {
         Op::Trap(_) => Some("trap"),
         Op::ReadReg(..) | Op::WriteReg(..) => Some("reg"),
         Op::Havoc(_) => Some("havoc"),
-        Op::Unary(ir_core::ast::Unary::Not) => Some("use"),
+        Op::Observe(_) => Some("observe"),
         Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
         | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect => None,
     }

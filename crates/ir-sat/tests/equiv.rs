@@ -3,7 +3,7 @@ use ir_core::{
     ast::{Bits, Function, RegId, TrapReason, Width},
     text::parse,
 };
-use ir_passes::canonicalize_with_contract;
+
 use ir_sat::equiv::{
     Counterexample, Limit, Limits, ObservationKind, Outcome, equivalence, equivalence_with_contract,
     equivalence_with_limits,
@@ -40,8 +40,8 @@ fn @source(%value: bv8, %taken: bv1) -> (bv8, bv8) {
 #[test]
 fn proves_actual_l0_to_l1_and_detects_missing_precise_input_snapshot() -> Result<(), String> {
     let source = ir(L0);
-    let normal = canonicalize_with_contract(&source, Normal)?;
-    let precise = canonicalize_with_contract(&source, PreciseFaults)?;
+    let normal = ir_passes::canonical_body(&source, &ir_passes::ObservationContract::canonical(Normal, ir_passes::HostBus::GenericBus))?;
+    let precise = ir_passes::canonical_body(&source, &ir_passes::ObservationContract::canonical(PreciseFaults, ir_passes::HostBus::GenericBus))?;
     assert_ne!(source, normal);
     assert_ne!(source, precise);
     assert!(equivalence(&source, &normal)?.is_none());

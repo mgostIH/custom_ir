@@ -1095,3 +1095,30 @@ branch:
     }
     Ok(())
 }
+
+#[test]
+fn replay_observes_only_the_selected_phi_after_an_opaque_spill() -> Result<(), String> {
+    let cfg = SandboxConfig {
+        replay: Some(ir_core::observation::ReplayLayout::new([], [Width::B32]).map_err(|e| e.to_string())?),
+        callee_saved: BTreeMap::from([(RegId(4), Width::B32)]),
+        ..abi(32)
+    };
+    for select in [0, 1] {
+        let f = parse(&format!("fn @phi() -> () {{
+            entry:
+                %saved: bv32 = read_reg[4, bv32]
+                %sp: bv32 = read_reg[10, bv32]
+                %slot: bv32 = sub %sp, 4:bv32
+                write_mem[bv32, le, align=4] %slot, %saved
+                %v: bv32 = read_mem[bv32, le, align=4] %slot
+                br_if {select}:bv1, join(%v), join(7:bv32)
+            join(%arg: bv32):
+                require_concrete[bv32] %arg
+                ret
+        }}"))?;
+        let result = evaluate(&f, &sites(&[(Site::Inst(BlockId(1), 0), 0x1004)]), at(0x1000), &cfg, &mut NoCallees)?;
+        if select == 0 { assert_eq!(result.verdict, Verdict::Returned); }
+        else { assert!(matches!(result.verdict, Verdict::UnmodeledEvent { pc, .. } if pc == Some(at(0x1004)))); }
+    }
+    Ok(())
+}

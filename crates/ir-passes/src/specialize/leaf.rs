@@ -156,16 +156,7 @@ impl Builder<'_, '_, '_> {
             for (point, inst) in block.insts.iter().enumerate() {
                 spend(&mut self.steps, inst.args.len() + inst.results.len())?;
                 let output = self.instruction(inst, &mut path.scope, Some(&mut path.state)).ok()?;
-                // A check records the original data use even if the
-                // expression that needed it has disappeared in cleanup.
-                if self.policy.replay && use_check(&inst.op) {
-                    if matches!(inst.args[0], Operand::Value(id)
-                        if matches!(path.scope.vars[&id], Operand::Value(v) if opaque.contains(&v)))
-                    {
-                        *splice = false;
-                    }
-                    continue;
-                }
+                // Keep surviving observer effects and their source in the splice.
                 if *splice && !path.safe_to_splice(inst, &mut opaque, abi, call) { *splice = false; }
                 if let Some(output) = output && *splice {
                     if let Some(bundle) = leaf.provenance.get(&Site::Inst(origin, point)) {
@@ -267,10 +258,12 @@ impl Builder<'_, '_, '_> {
         } else {
             // Preserve a two-way result partition when joining would erase
             // private memory state. Test an actual register, not an ABI guess.
-            if let [(_, a), (_, b)] = tree.exits.as_slice() && a.frame != b.frame
+            if self.policy.observation.reads() == ReadPolicy::Total
+                && let [(_, a), (_, b)] = tree.exits.as_slice() && a.frame != b.frame
                 && self.stats.specialized_blocks < self.budget.max_blocks && self.budget.max_ops - self.ops >= 3
                 && let Some((reg, value)) = a.regs.iter().find_map(|(&reg, fact)| match (fact, b.regs.get(&reg)) {
-                    (Fact::Constant(x), Some(Fact::Constant(y))) if x.width() == y.width() && x != y => Some((reg, x)),
+                    (Fact::Constant(x), Some(Fact::Constant(y))) if x.width() == y.width() && x != y
+                        && self.policy.observation.layout().is_none_or(|layout| layout.slot(reg).is_none()) => Some((reg, x)),
                     _ => None,
                 })
             {

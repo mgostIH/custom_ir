@@ -10,7 +10,7 @@ use ir_core::{
     provenance::Address,
 };
 use ir_eval::{Executable, Exit, memory::Ram};
-use ir_passes::{canonicalize, cfg::link, optimize};
+use ir_passes::{canonical_body, cfg::link, optimize};
 
 fn pipeline(
     lifter: &impl Lifter,
@@ -34,7 +34,7 @@ fn pipeline(
         units.insert(address, unit);
     }
     let l0 = link(entry, &units)?;
-    let l1 = canonicalize(&l0)?;
+    let l1 = canonical_body(&l0, &ir_passes::CANONICAL)?;
     let saturated = optimize(&l0)?;
     let count = |function: &Function| {
         function

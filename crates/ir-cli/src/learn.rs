@@ -494,6 +494,7 @@ pub(crate) struct Program {
 
 #[derive(Default)]
 struct Setup {
+    layout: Option<&'static ir_core::observation::ReplayLayout>,
     targets: BTreeMap<Address, u64>,
     tails: BTreeMap<Address, u64>,
     continuations: BTreeMap<(u64, BlockId), u64>,
@@ -522,6 +523,7 @@ fn fits(value: u64, width: Width) -> Result<(), String> {
 
 #[derive(Default)]
 struct Host {
+    observations: ir_eval::ObservationState,
     regs: BTreeMap<RegId, u64>,
     ram: BTreeMap<u64, u8>,
 }
@@ -581,6 +583,7 @@ impl Bus<'_> {
     }
 }
 impl MachineEnv for Bus<'_> {
+    fn observations(&mut self) -> Option<&mut ir_eval::ObservationState> { Some(&mut self.host.observations) }
     fn event(&mut self, e: Event<'_>) -> Result<Option<Bits>, String> {
         let cell = |address: u64, a: Access| {
             if !address.is_multiple_of(a.align.into()) {
@@ -714,7 +717,7 @@ struct Machine<'a> {
     result: RegId,
     states: Vec<(Location, Width)>,
     observe: Vec<(Location, Width)>,
-    validity: Vec<RegId>,
+    validity: Vec<ir_core::observation::StatusSlot>,
     cells: Vec<Location>,
     memory: Vec<(u64, Width, u64)>,
     calls: BTreeMap<(u64, BlockId), (u64, ContextId)>,
@@ -923,7 +926,7 @@ impl<'a> Machine<'a> {
         let exe = p
             .bodies
             .iter()
-            .map(|(&pc, f)| Ok((pc, Executable::new(f)?)))
+            .map(|(&pc, f)| Ok((pc, Executable::bind(f, setup.layout)?)))
             .collect::<Result<_, String>>()?;
         let mut mode = BTreeMap::new();
         let mut calls = BTreeMap::new();
@@ -1007,9 +1010,8 @@ impl<'a> Machine<'a> {
             result,
             return_address,
             validity: states.iter().chain(&observe).filter_map(|&(location, _)| match location {
-                Location::Register(reg) if setup.lifted && matches!(c.abi, Some(wire::Abi::Sysv | wire::Abi::Win64)) =>
-                    crate::eval_status::validity(reg),
-                Location::Ram(_) | Location::Register(_) => None,
+                Location::Register(reg) => setup.layout.and_then(|layout| layout.slot(reg)),
+                Location::Ram(_) => None,
             }).collect(),
             states,
             observe,
@@ -1134,7 +1136,7 @@ impl<'a> Machine<'a> {
     fn step(&self, state: State, letter: &[u64]) -> Result<tree::Observation, String> {
         let pc = self.entry(state)?;
         let endian = self.endian();
-        let mut host = Host { regs: self.registers.clone(), ram: BTreeMap::new() };
+        let mut host = Host { regs: self.registers.clone(), ..Default::default() };
         for &(addr, width, value) in &self.memory {
             host.set_cell((Location::Ram(addr), width), value, endian)?;
         }
@@ -1160,7 +1162,7 @@ impl<'a> Machine<'a> {
             &mut 10000,
             0,
         )?;
-        if self.validity.iter().any(|id| bus.host.regs.get(id).copied().unwrap_or_default() & 1 == 0) {
+        if self.validity.iter().any(|&slot| !bus.host.observations.valid(slot)) {
             return Err("undefined architectural state at tick return".into());
         }
         let mut next = state;

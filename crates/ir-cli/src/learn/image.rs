@@ -127,6 +127,7 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
     }
     let mut p = Program::default();
     let mut setup = Setup {
+        layout: matches!(image, Image::Elf(_) | Image::Pe(_)).then_some(&*crate::eval_status::X86_LAYOUT),
         registers: config.initial_regs.into_iter().map(|(reg, bits)| (reg, bits.low_u64())).collect(),
         lifted: true, ..Default::default()
     };
@@ -209,7 +210,7 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
     while let Some(root) = pending.pop() {
         if !seen.insert(root) { continue; }
         if seen.len() > 128 { return Err("learn transitive body budget (128) exhausted".into()); }
-        let Some(body) = eval_lift::body(root, guest.abi.pointer_width, config.mxcsr_reg.is_some(), |at| {
+        let Some(body) = eval_lift::body(root, guest.abi.pointer_width, setup.layout.is_some(), |at| {
             let unit = guarded_decode(image, at, || guest.decode(root, at))?;
             if matches!(image, Image::N64 { .. }) && let Some(unit) = &unit {
                 for pc in [at.pc, u64::from(at.pc as u32)] {

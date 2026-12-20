@@ -158,7 +158,7 @@ fn memory_request(record: &Record) -> Option<(u64, Access)> {
 #[test]
 fn mips_delay_loop_shares_dirty_big_endian_ram_with_cold_callbacks() -> Result<(), String> {
     let l0 = lift()?;
-    let l1 = ir_passes::canonicalize(&l0)?;
+    let l1 = ir_passes::canonical_body(&l0, &ir_passes::CANONICAL)?;
     let initial = Ram {
         base: BASE,
         bytes: INITIAL.to_vec(),

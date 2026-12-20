@@ -4,7 +4,8 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::ast::{BlockId, Function, Operand, RegId, ValueId, Width};
-use crate::verify::{Cfg, verify_facts};
+use crate::observation::ReplayLayout;
+use crate::verify::{Cfg, bound_facts, verify_facts};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VerifyError(String);
@@ -177,14 +178,21 @@ macro_rules! fact_accessors {
 #[derive(Debug)]
 pub struct VerifiedFunction<'f> {
     function: &'f Function,
+    layout: Option<&'f ReplayLayout>,
     facts: VerifiedFacts,
 }
 
 impl<'f> VerifiedFunction<'f> {
     pub fn verify(function: &'f Function) -> Result<Self, VerifyError> {
-        let facts = verify_facts(function).map_err(VerifyError)?;
-        Ok(Self { function, facts })
+        Self::bind(function, None)
     }
+
+    pub fn bind(function: &'f Function, layout: Option<&'f ReplayLayout>) -> Result<Self, VerifyError> {
+        let facts = bound_facts(function, layout).map_err(VerifyError)?;
+        Ok(Self { function, layout, facts })
+    }
+
+    pub fn layout(&self) -> Option<&'f ReplayLayout> { self.layout }
 
     pub fn function(&self) -> &'f Function {
         self.function

@@ -638,7 +638,7 @@ pub(super) fn run(
         }, |_, address| program.decode(address, &Gba), true, false)?;
     } else {
         report_discovery(out, options, exact, &discovered, &super::Declarations::default(),
-            |_, address| program.decode(address, &Gba), false)?;
+            |_, address| program.decode(address, &Gba), false, &ir_passes::CANONICAL)?;
     }
     match options.format {
         Format::IrJson => Ok(()),

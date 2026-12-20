@@ -6,6 +6,14 @@ use std::{fs, path::PathBuf};
 use eval_elf::{build_index, image, invoke};
 use serde_json::Value;
 
+fn verify_x86(f: &ir_core::ast::Function) -> Result<(), Box<dyn std::error::Error>> {
+    use arch_common::registers::x86::{CF, PF, AF, ZF, SF, OF};
+    use ir_core::{ast::Width, observation::*};
+    let layout = ReplayLayout::new([CF, PF, AF, ZF, SF, OF].into_iter().enumerate()
+        .map(|(i, r)| StatusBinding::new(StatusSlot::new(i).expect("six slots"), r)), [Width::B64])?;
+    Ok(ir_core::verify::verify_with_layout(f, &layout)?)
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -97,7 +105,7 @@ fn mutable_image_bytes_require_opt_in_and_disclose_the_premise() -> Result<(), B
         // Executable IR also folds status validity guards.
         let result = if format == "pseudo" { "return 0x2a:bv64" } else { "write_reg[0, bv64] 42:bv64" };
         assert!(text.contains("entry bindings: rdi=3") && text.contains(result) && !text.contains("99:bv64"), "{text}");
-        if format != "pseudo" { ir_core::verify::verify(&ir_core::text::parse(&text)?)?; }
+        if format != "pseudo" { verify_x86(&ir_core::text::parse(&text)?)?; }
     }
     Ok(())
 }
@@ -219,7 +227,7 @@ fn specialization_keeps_readonly_switch_cases_local() -> Result<(), Box<dyn std:
     let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
         "--entry","401370","--specialize","rdi=1","--format","ir"]))?;
     let f = ir_core::text::parse(&text)?;
-    ir_core::verify::verify(&f)?;
+    verify_x86(&f)?;
     assert!(text.contains("202:bv64") && !text.contains("101:bv64") && !text.contains("303:bv64"), "{text}");
     assert!(f.blocks.iter().all(|b| !matches!(b.term, ir_core::ast::Term::BranchIf { .. })), "{text}");
     Ok(())
@@ -286,7 +294,8 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
     assert!(slice_text.lines().any(|line| line == premise), "{slice_text}");
     let text = String::from_utf8(stdout(&["inspect","--rom",path,"--project",project,"--entry","08000101",
         "--specialize","r0=3","--format","ir"]))?;
-    ir_core::verify::verify(&ir_core::text::parse(&text)?)?;
+    let layout = ir_core::observation::ReplayLayout::new([], [ir_core::ast::Width::B32])?;
+    ir_core::verify::verify_with_layout(&ir_core::text::parse(&text)?, &layout)?;
     assert!(text.contains("7:bv32") && !text.contains("9:bv32"), "{text}");
     Ok(())
 }
@@ -304,7 +313,7 @@ fn specialization_lifts_local_switch_cases_with_function_symbols() -> Result<(),
     let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
         "--entry","401390","--specialize","rdi=1","--format","ir"]))?;
     let f = ir_core::text::parse(&text)?;
-    ir_core::verify::verify(&f)?;
+    verify_x86(&f)?;
     assert!(text.contains("write_reg[0, bv64] 1:bv64"), "{text}");
     assert!(!text.contains("indirect_jump 0:bv32, 0x0000000000401180:bv64"), "{text}");
     Ok(())
@@ -322,7 +331,7 @@ fn specialization_lifts_a_call_resume_at_a_second_function_symbol() -> Result<()
     let text = String::from_utf8(stdout(&["inspect","--elf",path.to_str().ok_or("ELF path")?,
         "--entry","40113b","--specialize","rdi=1","--format","ir"]))?;
     let f = ir_core::text::parse(&text)?;
-    ir_core::verify::verify(&f)?;
+    verify_x86(&f)?;
     assert!(text.contains("call 0:bv32, 0x0000000000401180:bv64") && text.contains("71:bv64"), "{text}");
     Ok(())
 }

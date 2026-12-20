@@ -233,7 +233,7 @@ fn deterministic_and_read_only_in_l0_and_l1() -> Result<(), String> {
         format!("{first:?}"),
         format!("{:?}", region_tree(&permuted))
     );
-    assert_eq!(first, region_tree(&ir_passes::canonicalize(&f)?));
+    assert_eq!(first, region_tree(&ir_passes::canonical_body(&f, &ir_passes::CANONICAL)?));
     Ok(())
 }
 

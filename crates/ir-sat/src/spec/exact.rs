@@ -1280,7 +1280,7 @@ impl<'a> Engine<'a> {
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::ReadInput(..)
-                    | Op::Havoc(_)
+                    | Op::Havoc(_) | Op::Observe(_)
                     | Op::Trap(_)
                     | Op::Barrier(_)
                     | Op::DeviceRead(..)
@@ -2093,7 +2093,7 @@ fn operation_factor(s: &Terms, op: &Op, args: &[Term]) -> usize {
         | Op::ReadMem(_)
         | Op::WriteMem(_)
         | Op::ReadInput(..)
-        | Op::Havoc(_)
+        | Op::Havoc(_) | Op::Observe(_)
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)

@@ -1,6 +1,6 @@
 use ir_core::{ast::*, provenance::Address, text::parse};
 use ir_eval::{Executable, Exit, memory::Ram};
-use ir_passes::canonicalize;
+use ir_passes::canonical_body;
 
 #[test]
 fn a_callee_can_read_and_replace_promoted_registers() -> Result<(), String> {
@@ -15,7 +15,7 @@ fn a_callee_can_read_and_replace_promoted_registers() -> Result<(), String> {
             ret %sum
     }",
     )?;
-    for f in [&original, &canonicalize(&original)?] {
+    for f in [&original, &canonical_body(&original, &ir_passes::CANONICAL)?] {
         let mut ram = Ram::default();
         let mut machine = Executable::new(f)?.start(&[])?;
         assert_eq!(

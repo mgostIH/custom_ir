@@ -92,7 +92,7 @@ fn unroll_and_fallback_carry_dominating_ssa_and_register_state() -> Result<(), S
     for (budget, hit) in [(Budget::default(), false), (Budget { max_visits_per_block: 2, ..Budget::default() }, true),
         (Budget { max_ops: 0, ..Budget::default() }, true), (Budget { max_steps: 1, ..Budget::default() }, true)]
     {
-        let residual = specialize(&f, &source, &bindings, &image, MemoryContract::Normal, budget)?;
+        let residual = crate::specialize(crate::SpecializationInput { function: &f, source: &source, bindings: &bindings, image: &image, budget, calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
         assert_eq!(residual.stats.budget_hit, hit);
         assert_eq!(residual.stats.general_blocks > 0, hit);
         if !hit {
@@ -127,7 +127,7 @@ fn only_admitted_naturally_aligned_bytes_fold_and_the_load_stays() -> Result<(),
         }}"))?;
         let spans = [(0x1000, &[1, 2, 3, 4, 5, 6][..])];
         let image = ReadOnlyImage::new(&spans)?;
-        let residual = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, Budget::default())?;
+        let residual = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
         assert_eq!(residual.stats.folded_reads, usize::from(folded));
         assert!(matches!(&residual.function.blocks[0].term, Term::Return(ret) if imm(&ret[0]).is_some() == folded));
         assert!(matches!(residual.function.blocks[0].insts[0].op, Op::ReadMem(_)));
@@ -157,7 +157,7 @@ fn writes_preserve_only_disjoint_facts_and_opaque_effects_kill_facts() -> Result
         let spans = [(0x1000, &[1, 2, 3, 4][..])];
         let image = ReadOnlyImage::new(&spans)?;
         let bindings = BTreeMap::from([(RegId(1), u64_bits(9))]);
-        let residual = specialize(&f, &Provenance::new(), &bindings, &image, MemoryContract::Normal, Budget::default())?;
+        let residual = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &bindings, image: &image, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
         assert_eq!(residual.stats.folded_reads, fold_reads, "{effect}");
         assert!(matches!(&residual.function.blocks[1].term, Term::Return(ret) if imm(&ret[0]).is_some() == reg_known));
         let host = Host { regs: bindings, ram: spans[0].1.iter().enumerate().map(|(i, b)| (0x1000 + i as u64, *b)).collect(), ..Host::default() };
@@ -178,7 +178,7 @@ fn unaligned_bus_store_can_overwrite_bytes_below_its_nominal_address() -> Result
     }")?;
     let spans = [(0x02000000, &[1][..])];
     let image = ReadOnlyImage::new(&spans)?;
-    let residual = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, Budget::default())?;
+    let residual = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
     let host = Host { ram: BTreeMap::from([(0x02000000, 1)]), ..Default::default() };
     assert_eq!(residual.stats.folded_reads, 0);
     let expected = replay(&f, host.clone(), &[])?;
@@ -210,7 +210,7 @@ fn dynamic_loop_reuses_a_static_table_key_and_widens_only_the_counter() -> Resul
     }")?;
     let spans = [(4096, &[17][..])];
     let image = ReadOnlyImage::new(&spans)?;
-    let build = || specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::PreciseFaults, Budget::default());
+    let build = || crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::PreciseFaults, crate::HostBus::GenericBus));
     let residual = build()?;
     assert_eq!(residual.function, build()?.function);
     assert!(!residual.stats.budget_hit && residual.stats.memo_hits > 0 && residual.stats.widened > 0);
@@ -240,7 +240,7 @@ fn induction_in_a_dynamic_test_is_not_a_static_dispatch_key() -> Result<(), Stri
     }")?;
     let spans = [(4096, &[17][..])];
     let budget = Budget { max_visits_per_block: 2, ..Default::default() };
-    let r = specialize(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&spans)?, MemoryContract::Normal, budget)?;
+    let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&spans)?, budget, calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
     assert!(!r.stats.budget_hit && r.stats.memo_hits > 0);
     assert_eq!(r.stats.folded_reads, 2);
     for n in [0, 1, 23] {
@@ -270,11 +270,11 @@ fn masked_state_transition_becomes_one_dynamic_choice() -> Result<(), String> {
         bad:
           ret 99:bv64
     }")?;
-    let mut r = specialize(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, MemoryContract::Normal, Budget::default())?;
+    let mut r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
     assert_eq!(r.stats.split_edges, 1);
     assert_eq!(r.stats.folded_branches, 3);
     crate::simplify::simplify(&mut r.function)?;
-    verify(&r.function)?;
+    ir_core::verify::verify(&r.function)?;
     assert_eq!(r.function.blocks.iter().filter(|b| matches!(b.term, Term::BranchIf { .. })).count(), 1);
     for x in [0, 1, 4, u64::MAX] {
         let args = [u64_bits(x)];
@@ -313,8 +313,8 @@ fn rolling_bytecode_is_static_but_accumulator_and_fallback_are_executable() -> R
         Budget { max_ops: 8, ..Default::default() }, Budget { max_visits_per_block: 1, ..Default::default() },
         Budget { max_steps: 1, ..Default::default() }]
     {
-        let mut r = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, budget)?;
-        crate::cleanup_with_sources(&mut r.function, &r.provenance)?;
+        let mut r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget, calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
+        crate::cleanup_with_sources(&mut r.function, &r.provenance, &r.observation)?;
         if budget.max_blocks == Budget::default().max_blocks && budget.max_ops == Budget::default().max_ops
             && budget.max_visits_per_block > 1 && budget.max_steps > 1
         {
@@ -350,9 +350,9 @@ fn concrete_ram_tracks_endian_subranges_and_invalidates_unknown_aliases() -> Res
               ret %v
         }}"))?;
         let image = ReadOnlyImage::new(&[])?;
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &image, Budget::default(), Closed::default(), &mut |_, _| None)?;
+        let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget: Budget::default(), calls: Some((Closed::default(), &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
         assert_eq!(r.stats.folded_reads, usize::from(folded));
-        let open = specialize(&f, &Provenance::new(), &BTreeMap::new(), &image, MemoryContract::Normal, Budget::default())?;
+        let open = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget: Budget::default(), calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
         assert_eq!(open.stats.folded_reads, 0);
         for addr in [4096, 4097, 4104] {
             let args = [Bits::from_u64(Width::B8, 37), u64_bits(addr)];
@@ -379,7 +379,7 @@ fn different_memory_histories_cannot_share_a_specialized_join() -> Result<(), St
           %v:bv8 = read_mem[bv8, le, align=1] 4096:bv64
           ret %v
     }")?;
-    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), Closed::default(), &mut |_, _| None)?;
+    let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((Closed::default(), &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
     assert_eq!(r.stats.folded_reads, 2);
     for take in [0, 1] {
         let args = [Bits::from_u64(Width::B1, take)];
@@ -404,11 +404,10 @@ fn exhausted_work_skips_leaf_resolution_and_verification() -> Result<(), String>
     for (max_steps, expected) in [(10, 0), (11, 1)] {
         let mut lookups = 0;
         let budget = Budget { max_steps, ..Budget::default() };
-        let r = specialize_closed(&caller, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, budget, Closed::default(),
-            &mut |_, _| {
+        let r = crate::specialize(crate::SpecializationInput { function: &caller, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget, calls: Some((Closed::default(), &mut |_, _| {
                 lookups += 1;
                 Some(Leaf { function: invalid.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } })
-            })?;
+            })) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
         assert_eq!(lookups, expected);
         assert!(r.stats.budget_hit && r.stats.specialized_blocks == 1 && r.stats.general_blocks == 1);
         assert_eq!(replay(&r.function, Host::default(), &[])?, replay(&caller, Host::default(), &[])?);
@@ -437,8 +436,7 @@ fn leaf_exit_must_match_the_resume_and_every_path_must_agree() -> Result<(), Str
               write_reg[1, bv64] {other}:bv64
               indirect_jump 0:bv32, {pc}:bv64
         }}"))?);
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), Closed::default(),
-            &mut |_, _| Some(Leaf { function: leaf.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))?;
+        let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((Closed::default(), &mut |_, _| Some(Leaf { function: leaf.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
         assert!(matches!(r.function.blocks[0].term, Term::Call { .. }));
         assert!(matches!(&r.function.blocks[1].term, Term::Return(ret) if imm(&ret[0]).is_some() == constant));
         assert_eq!(replay(&r.function, Host::default(), &[])?, replay(&f, Host::default(), &[])?);
@@ -470,8 +468,7 @@ fn symbolic_frame_overlap_escape_and_alignment() -> Result<(), String> {
               ret %v
         }}"))?;
         let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
-            Budget::default(), closed, &mut |_, _| None)?;
+        let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((closed, &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
         assert_eq!(r.stats.folded_reads, usize::from(folded));
         for sp in [4096, 4097, 8192] {
             let host = Host { regs: BTreeMap::from([(RegId(4), u64_bits(sp))]), ..Default::default() };
@@ -510,9 +507,8 @@ fn inlining_requires_a_proven_resume_on_all_paths() -> Result<(), String> {
               indirect_jump 0:bv32, {pc}:bv64
         }}"))?);
         let closed = Closed { stack_pointer: Some(RegId(4)), inline_leaves: true, ..Default::default() };
-        let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
-            Budget::default(), closed, &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(),
-                resume: Address { context: ContextId(0), pc: 123 } }))?;
+        let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((closed, &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(),
+                resume: Address { context: ContextId(0), pc: 123 } }))) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
         assert_eq!(r.stats.inlined_calls, usize::from(inline));
         if inline {
             for (take, want) in [(0, 222), (1, 111)] {
@@ -543,8 +539,7 @@ fn taken_alignment_guard_only_constrains_its_own_successor() -> Result<(), Strin
           ret 0:bv64
     }")?;
     let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
-    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
-        Budget::default(), closed, &mut |_, _| None)?;
+    let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((closed, &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
     assert_eq!(r.stats.folded_branches, 1);
     for sp in 0..16 {
         let host = Host { regs: BTreeMap::from([(RegId(4), u64_bits(sp))]), ..Default::default() };
@@ -562,8 +557,7 @@ fn forwarding_exhaustion_preserves_unvisited_uses_and_reports_the_limit() -> Res
           %v:bv64 = read_mem[bv64, le, align=1] %sp
           ret %v
     }")?;
-    let specialize = |max_steps| specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
-        Budget { max_steps, ..Budget::default() }, Closed { stack_pointer: Some(RegId(4)), ..Default::default() }, &mut |_, _| None);
+    let specialize = |max_steps| crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget { max_steps, ..Budget::default() }, calls: Some((Closed { stack_pointer: Some(RegId(4)), ..Default::default() }, &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus));
     let full = specialize(100)?;
     assert!(!full.stats.budget_hit);
     assert_eq!(full.function.blocks[0].term, Term::Return(vec![Operand::Value(full.function.params[0].id)]));
@@ -588,9 +582,7 @@ fn leaf_visit_cap_is_shared_across_calls_to_the_same_body() -> Result<(), String
         done: ret
     }")?;
     let body = Arc::new(parse("fn @leaf() -> () { entry: indirect_jump 0:bv32, 123:bv64 }")?);
-    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
-        Budget { max_visits_per_block: 1, ..Budget::default() }, Closed { inline_leaves: true, ..Default::default() },
-        &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))?;
+    let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget { max_visits_per_block: 1, ..Budget::default() }, calls: Some((Closed { inline_leaves: true, ..Default::default() }, &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
     assert!(r.stats.budget_hit);
     assert_eq!(r.stats.inlined_calls, 1);
     assert_eq!(r.function.blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 1);
@@ -616,7 +608,7 @@ fn narrow_stack_and_immutable_words_preserve_both_byte_orders() -> Result<(), St
                   ret %v
             }}"))?;
             let closed = Closed { stack_pointer: Some(RegId(4)), immutable: Some(ReadOnlyImage::new(&spans)?), ..Default::default() };
-            let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&spans)?, Budget::default(), closed, &mut |_, _| None)?;
+            let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&spans)?, budget: Budget::default(), calls: Some((closed, &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
             assert_eq!((r.stats.folded_reads, r.stats.pruned_reads), (2, 1));
             let width = if reg == 32 { Width::B32 } else { Width::B64 };
             for sp in [0x8000, 0x8001, 0x8000_0000] {
@@ -642,7 +634,7 @@ fn a_wrapping_pointer_is_not_a_wrapping_memory_access() -> Result<(), String> {
           ret %v
     }")?;
     let closed = Closed { stack_pointer: Some(RegId(4)), ..Default::default() };
-    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?, Budget::default(), closed, &mut |_, _| None)?;
+    let r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &ReadOnlyImage::new(&[])?, budget: Budget::default(), calls: Some((closed, &mut |_, _| None)) }, &crate::ObservationContract::canonical(crate::MemoryContract::PreciseFaults, crate::HostBus::GenericBus))?;
     assert_eq!(r.stats.folded_reads, 0);
     Ok(())
 }

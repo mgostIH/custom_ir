@@ -95,6 +95,9 @@ pub fn definition(function: &Function, ident: &str) -> Result<String, String> {
     if PRELUDE_NAMES.contains(ident) {
         return Err(format!("Lean identifier {ident:?} is already declared by the CustomIR prelude"));
     }
+    if function.blocks.iter().flat_map(|b| &b.insts).any(|inst| matches!(inst.op, Op::Observe(_))) {
+        return Err("Lean export does not support replay observers".into());
+    }
     verify(function)?;
     if function.blocks.iter().flat_map(|b| &b.insts).any(|inst| matches!(inst.op, Op::Havoc(_))) {
         return Err("the Lean semantics runs executions; havoc leaves a value no execution determines".into());
@@ -311,6 +314,7 @@ impl Emit {
                 self.access(access);
                 self.text(")");
             }
+            Op::Observe(_) => unreachable!("observer rejected before emission"),
             Op::Havoc(_) => unreachable!("havoc rejected before emission"),
             Op::ReadInput(id, width) => {
                 self.write(format_args!(".event (.readInput {id} {})", width.bits()));

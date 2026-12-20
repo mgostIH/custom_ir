@@ -415,7 +415,7 @@ fn result(
             }
         }), loss),
         Op::Unary(_) | Op::Extract { .. } | Op::Concat | Op::LaneMap { .. } | Op::ByteSelect
-        | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_)
+        | Op::Fp(_) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_)
         | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
     }
 }

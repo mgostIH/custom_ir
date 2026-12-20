@@ -882,6 +882,7 @@ impl<'a> Shadow<'a> {
             Op::DeviceWrite(..) => self.concretize(machine, &inst.args[0])?,
             Op::Barrier(_) => {}
             Op::Trap(reason) => return Err(format!("concolic trap: {reason}")),
+            Op::Observe(_) => return Err("SAT execution does not support replay observers".into()),
             Op::Havoc(_) => return Err("concolic execution cannot run havoc: no execution determines its value".into()),
         }
         Ok(())

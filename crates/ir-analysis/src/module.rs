@@ -487,10 +487,11 @@ impl std::ops::Index<&Address> for Bodies<'_> {
 fn verify_borrowed_bodies<'a>(
     fs: &'a BTreeMap<Address, Function>,
     provenance: &'a BTreeMap<Address, Provenance>,
+    observation: &ir_passes::ObservationContract,
 ) -> Result<BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>, AnalysisError> {
     let mut out = BTreeMap::new();
     for (addr, f) in fs {
-        ir_core::verified::VerifiedFunction::verify(f).map_err(AnalysisError::Verification)?;
+        ir_core::verified::VerifiedFunction::bind(f, observation.layout()).map_err(AnalysisError::Verification)?;
         out.insert(*addr, (f, provenance.get(addr)));
     }
     Ok(out)
@@ -505,8 +506,18 @@ pub fn analyze_with_error(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
     analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, Context::default())
+}
+
+/// Analyze executable residuals only against the layout they were built for.
+pub fn analyze_observed(
+    fs: &BTreeMap<Address, Function>, abi: &Abi<'_>, limit: usize,
+    provenance: &BTreeMap<Address, Provenance>, frame: frame::FrameContract,
+    observation: &ir_passes::ObservationContract,
+) -> Result<Analysis, AnalysisError> {
+    let bodies = verify_borrowed_bodies(fs, provenance, observation)?;
+    analyze_impl(Bodies(&bodies), abi, limit, frame, None, Context::default())
 }
 
 pub(super) fn analyze_canonical(
@@ -531,7 +542,7 @@ pub(super) fn analyze_for_report(
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
     let mut times = AnalysisTimes::default();
     let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;
@@ -574,7 +585,7 @@ pub fn analyze_region(
         omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
-    let bodies = verify_borrowed_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
     analyze_impl(Bodies(&bodies), abi, limit, region.frame_contract, image, context)
 }
 

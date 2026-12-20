@@ -18,7 +18,7 @@ use ir_core::{
     provenance::{Address, Site},
 };
 use ir_passes::{
-    canonicalize,
+    canonical_body,
     cfg::{link, link_with_origins, link_with_provenance},
     fold_readonly_memory, optimize,
 };
@@ -85,7 +85,7 @@ fn proven_alignment_removes_load_rotation_in_lifted_arm_and_thumb() -> Result<()
         (THUMB, "80 08 80 00 02 68 70 47"),
     ] {
         let (entry, units) = lift_fixture(Gba, mode, hex)?;
-        let f = canonicalize(&link(entry, &units)?)?;
+        let f = canonical_body(&link(entry, &units)?, &ir_passes::CANONICAL)?;
         let rotates = |f: &Function| {
             f.blocks.iter().flat_map(|b| &b.insts)
                 .filter(|i| i.op == Op::Binary(ir_core::ast::Binary::Ror)).count()
@@ -103,7 +103,7 @@ fn proven_alignment_removes_load_rotation_in_lifted_arm_and_thumb() -> Result<()
 fn mask_mips_fact_guided_profile() -> Result<(), String> {
     let (entry, units) = lift_fixture(arch_mips::Vr4300, arch_common::registers::mips::MIPS,
         include_str!("fixtures/mask-mips.hex"))?;
-    let f = canonicalize(&link(entry, &units)?)?;
+    let f = canonical_body(&link(entry, &units)?, &ir_passes::CANONICAL)?;
     let counts = ir_analysis::value::compare_saturation(&f)?;
     println!("mask-mips: {counts}");
     let optimized = ir_analysis::value::optimize_with_facts(f)?;
@@ -216,7 +216,7 @@ fn assert_recovered_list_and_spill(
 
 fn recovered_list_and_spill(context: ContextId, hex: &str) -> Result<(), String> {
     let (entry, units) = lift_fixture(Gba, context, hex)?;
-    let l1 = canonicalize(&link(entry, &units)?)?;
+    let l1 = canonical_body(&link(entry, &units)?, &ir_passes::CANONICAL)?;
     let functions = BTreeMap::from([(entry, l1)]);
     let analysis = analyze(&functions, &AAPCS)?;
     assert_recovered_list_and_spill(
@@ -243,7 +243,7 @@ fn thumb_recovers_compiled_list_and_spill() -> Result<(), String> {
 fn compiled_arm_and_thumb_promote_private_spill_without_touching_list_reads() -> Result<(), String> {
     use ir_core::ast::Bits;
     use ir_eval::{Executable, Exit, memory::Ram};
-    use ir_passes::{ReadOnlyImage, canonicalize_with_sources};
+    use ir_passes::{ReadOnlyImage};
     use std::sync::Arc;
 
     for (mode, hex) in [
@@ -252,7 +252,7 @@ fn compiled_arm_and_thumb_promote_private_spill_without_touching_list_reads() ->
     ] {
         let (entry, units) = lift_fixture(Gba, mode, hex)?;
         let (mut original, source) = link_with_provenance(entry, &units)?;
-        let source = canonicalize_with_sources(&mut original, &source, &ReadOnlyImage::new(&[])?)?.provenance;
+        let source = ir_passes::canonicalize(&mut original, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?.provenance;
         let frame = recover(&original, &AAPCS)?;
         let spill = &frame.slots[&(-4, Width::B32)];
         let kept: Vec<_> = memory_sites(&original)
@@ -412,7 +412,7 @@ fn thumb_rom_literal_exposes_global_pointer_and_its_struct_fields() -> Result<()
         );
     }
 
-    let before_funcs = BTreeMap::from([(entry, canonicalize(&l0)?)]);
+    let before_funcs = BTreeMap::from([(entry, canonical_body(&l0, &ir_passes::CANONICAL)?)]);
     let l1 = &before_funcs[&entry];
     let literal = entry.pc + 0x10;
     let global = 0x0200_1000u32;

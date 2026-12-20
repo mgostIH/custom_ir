@@ -184,7 +184,6 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
             registers: &m.registers,
             states: &m.states,
             observe: &m.observe,
-            validity: &m.validity,
             initial_state: state.cells(),
             endian: m.endian(),
             memory: &m.memory,

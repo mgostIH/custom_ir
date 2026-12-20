@@ -1,10 +1,11 @@
 //! Interpret verified IR one instruction or terminator at a time.
 use ir_core::{
     ast::*,
+    observation::{ReplayLayout, StatusSlot},
     provenance::{Address, Site},
     verified::{DefSite, VerifiedFunction, VerifyError},
 };
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::fmt;
 use std::ops::ControlFlow;
 
@@ -15,6 +16,17 @@ mod resume_tests;
 pub mod sandbox;
 mod softfloat;
 pub mod trace;
+
+/// Logical replay state belongs to the execution, not a call frame or register bank.
+/// Entry carriers are valid; an unbound carrier still fails its ordinary read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservationState {
+    invalid: BTreeSet<StatusSlot>,
+}
+impl ObservationState {
+    pub fn valid(&self, slot: StatusSlot) -> bool { !self.invalid.contains(&slot) }
+    pub fn invalid_slots(&self) -> impl ExactSizeIterator<Item = StatusSlot> + '_ { self.invalid.iter().copied() }
+}
 
 /// An architectural request. Live execution borrows write payloads; a trace owns them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +54,9 @@ pub enum Event<'a> {
 /// never changes architectural registers and may inspect them only when reporting a
 /// fault under `PreciseFaults`.
 pub trait MachineEnv {
+    /// A single bank shared by all frames and saved with a checkpoint.
+    fn observations(&mut self) -> Option<&mut ObservationState> { None }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String>;
 
     /// Supply a placeholder for an abstract value whose uses cannot affect an
@@ -163,7 +178,11 @@ impl<'f> Executable<'f> {
     }
 
     pub fn new(function: &'f Function) -> Result<Self, String> {
-        VerifiedFunction::verify(function)
+        Self::bind(function, None)
+    }
+
+    pub fn bind(function: &'f Function, layout: Option<&'f ReplayLayout>) -> Result<Self, String> {
+        VerifiedFunction::bind(function, layout)
             .map(Self::compile)
             .map_err(|error| error.to_string())
     }
@@ -189,6 +208,7 @@ impl<'f> Executable<'f> {
             values.insert(binding.id, val.clone());
         }
         Ok(Machine {
+            layout: self.verified.layout(),
             function,
             block: BlockId(0),
             ip: 0,
@@ -250,6 +270,7 @@ impl<'f> Executable<'f> {
     pub fn resume_prepared(state: ResumeState<'_, 'f>) -> Machine<'f> {
         Machine {
             function: state.exec.verified.function(),
+            layout: state.exec.verified.layout(),
             block: state.block,
             ip: 0,
             values: state.values,
@@ -261,6 +282,7 @@ impl<'f> Executable<'f> {
 
 #[derive(Clone)]
 pub struct Machine<'a> {
+    layout: Option<&'a ReplayLayout>,
     function: &'a Function,
     block: BlockId,
     ip: usize,
@@ -326,7 +348,13 @@ impl Machine<'_> {
                 [a, b, c, mode] => &[read(a), read(b), read(c), read(mode)],
                 _ => return Err("unsupported instruction arity".into()),
             };
-            match dispatch(&inst.op, args, &mut self.scratch, env)? {
+            let action = if let Op::Observe(observer) = inst.op {
+                let layout = self.layout.expect("verified observer has a layout");
+                observe_effect(observer, layout, args, env)?
+            } else {
+                dispatch(&inst.op, args, &mut self.scratch, env)?
+            };
+            match action {
                 ControlFlow::Break(reason) => return Ok(Step::Exit(Exit::Trap(reason))),
                 ControlFlow::Continue(Some(read)) => {
                     self.values.insert(inst.results[0].id, read);
@@ -416,6 +444,35 @@ pub fn execute_op(
     }
 }
 
+fn observe_effect(op: ObservationOp, layout: &ReplayLayout, args: &[&Bits], env: &mut impl MachineEnv)
+    -> Result<ControlFlow<TrapReason, Option<Bits>>, String>
+{
+    // Opaque carriers exist only inside the sandbox. Its SSA token check
+    // precedes every step, including this operand use. Bits here are concrete.
+    if let ObservationOp::RequireConcrete(_) = op { return Ok(ControlFlow::Continue(None)); }
+    let state = env.observations().ok_or("host has no replay observation state")?;
+    match op {
+        ObservationOp::RequireConcrete(_) => unreachable!(),
+        ObservationOp::RequireValid(slot) => {
+            if !state.valid(slot) { return Ok(ControlFlow::Break(TrapReason::Unimplemented)); }
+        }
+        ObservationOp::Invalidate(slot) => { state.invalid.insert(slot); }
+        ObservationOp::WriteStatus(slot) => {
+            let reg = layout.carrier(slot).expect("verified status slot");
+            // A failed host write may have mutated the carrier. Never publish
+            // validity until the write succeeds; no fuel boundary in between.
+            state.invalid.insert(slot);
+            if env.event(Event::WriteReg(reg, args[0]))?.is_some() {
+                return Err("host supplied a result for a status write".into());
+            }
+            if args[1].low_u64() != 0 {
+                env.observations().ok_or("lost replay observation state")?.invalid.remove(&slot);
+            }
+        }
+    }
+    Ok(ControlFlow::Continue(None))
+}
+
 // Return the owned host read directly so the interpreter can bind it without
 // allocating a scratch vector on an event-only path. Pure ops append to `out`.
 fn dispatch(
@@ -424,6 +481,7 @@ fn dispatch(
     out: &mut Vec<Bits>,
     env: &mut impl MachineEnv,
 ) -> Result<ControlFlow<TrapReason, Option<Bits>>, String> {
+    if matches!(op, Op::Observe(_)) { return Err("observer requires a bound replay layout".into()); }
     if let Some(event) = as_event(op, args) {
         let expected = match event {
             Event::ReadReg(_, w) | Event::ReadInput(_, w) | Event::DeviceRead(_, w) => Some(w),
@@ -470,6 +528,7 @@ fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
         Op::DeviceRead(n, w) => Event::DeviceRead(n, w),
         Op::DeviceWrite(n, _) => Event::DeviceWrite(n, a[0]),
         Op::Havoc(_)
+        | Op::Observe(_)
         | Op::Const(_)
         | Op::Unary(_)
         | Op::Binary(_)

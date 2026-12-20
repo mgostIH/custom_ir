@@ -1423,7 +1423,7 @@ impl<'b> Encoder<'_, '_, 'b> {
                     state.regs[index] = self.operand(&inst.args[0])?;
                 }
             }
-            Op::Havoc(_) => return Err(Stop::Unsupported),
+            Op::Havoc(_) | Op::Observe(_) => return Err(Stop::Unsupported),
             Op::ReadInput(source, _) => {
                 // An input callback may write RAM.
                 state.ram.clobber(&mut self.s);
@@ -1501,7 +1501,7 @@ impl<'b> Encoder<'_, '_, 'b> {
             Op::Const(_) | Op::Unary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
             | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => 0,
             Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_)
-            | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
             | Op::DeviceWrite(..) => return Err(Stop::Unsupported),
         };
         self.work.charge(work)?;

@@ -11,7 +11,7 @@ use ir_core::{
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{MemoryContract, canonicalize, canonicalize_with_contract, cfg::link};
+use ir_passes::{MemoryContract, canonical_body, cfg::link};
 
 const BASE: u32 = 0x0200_0000;
 const PC: u32 = 0x0800_0100;
@@ -171,7 +171,7 @@ fn readonly_view_does_not_replace_an_unaligned_rotating_rom_read() -> Result<(),
     ram.base = u64::from(PC + 8);
     put_word(&mut ram, 0, 0x4433_2211);
     put_word(&mut ram, 4, 0xddcc_bbaa);
-    let view = ir_passes::fold_readonly_memory(&canonicalize(&l0)?, &[(ram.base, &ram.bytes)])?;
+    let view = ir_passes::fold_readonly_memory(&canonical_body(&l0, &ir_passes::CANONICAL)?, &[(ram.base, &ram.bytes)])?;
     let mut bus = GbaBus { inner: ram };
     Executable::new(&view)?.start(&[])?.run(&mut bus, 64)?;
     assert_eq!(get(&bus.inner, 0), 0x1144_3322);
@@ -193,7 +193,7 @@ fn byte_literal_fold_reports_the_executed_site_before_zero_extension() -> Result
     ram.base = u64::from(PC + 8);
     ram.bytes[0] = 0xfe;
     let (view, sites) =
-        ir_passes::fold_readonly_memory_with_sites(&canonicalize(&l0)?, &[(ram.base, &ram.bytes)])?;
+        ir_passes::fold_readonly_memory_with_sites(&canonical_body(&l0, &ir_passes::CANONICAL)?, &[(ram.base, &ram.bytes)])?;
     let mut bus = GbaBus { inner: ram };
     let mut machine = Executable::new(&view)?.start(&[])?;
     let mut executed = 0;
@@ -757,8 +757,8 @@ fn normal_memory_does_not_keep_overwritten_multiply_carry_live() -> Result<(), S
         );
     }
     let l0 = link(entry, &units)?;
-    let normal = canonicalize(&l0)?;
-    let precise = canonicalize_with_contract(&l0, MemoryContract::PreciseFaults)?;
+    let normal = canonical_body(&l0, &ir_passes::CANONICAL)?;
+    let precise = ir_passes::canonical_body(&l0, &ir_passes::ObservationContract::canonical(MemoryContract::PreciseFaults, ir_passes::HostBus::GenericBus))?;
     let has_booth = |f: &Function| {
         f.blocks
             .iter()

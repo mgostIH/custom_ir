@@ -168,7 +168,7 @@ pub(super) fn load_lifting(name:&str,real:Option<&Path>,mutant:bool,assume_align
             checksum(&mut contract, entry.pc);
             samples = SamplePlan::Checksum;
             // Promote the ordinary-RAM guest to L1 without folding any image data.
-            if export.is_none() { ir_passes::canonicalize(&binary)? } else { binary }
+            if export.is_none() { ir_passes::canonical_body(&binary, &ir_passes::CANONICAL)? } else { binary }
         }
         Demo::Search => {
             search(&mut contract, assume_aligned_loads);

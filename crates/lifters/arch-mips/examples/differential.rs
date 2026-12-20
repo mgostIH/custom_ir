@@ -12,7 +12,7 @@ use ir_core::{
     provenance::Address,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::{MemoryContract, canonicalize_with_contract};
+use ir_passes::{MemoryContract};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io::{self, BufRead, Write},
@@ -150,11 +150,11 @@ impl Request {
             let function = match pipeline {
                 Pipeline::L0 => l0,
                 Pipeline::L1 => {
-                    artifact = canonicalize_with_contract(l0, CONTRACT).map_err(at_pc)?;
+                    artifact = ir_passes::canonical_body(l0, &ir_passes::ObservationContract::canonical(CONTRACT, ir_passes::HostBus::GenericBus)).map_err(at_pc)?;
                     &artifact
                 }
                 Pipeline::Egglog => {
-                    artifact = optimize_with_rule_packs(canonicalize_with_contract(l0, CONTRACT).map_err(at_pc)?,
+                    artifact = optimize_with_rule_packs(ir_passes::canonical_body(l0, &ir_passes::ObservationContract::canonical(CONTRACT, ir_passes::HostBus::GenericBus)).map_err(at_pc)?,
                         ir_passes::saturate::RulePacks::for_mips())
                         .map_err(at_pc)?;
                     &artifact

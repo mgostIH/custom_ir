@@ -214,7 +214,11 @@ impl State {
     }
 
     pub fn event(&mut self, op: &Op, scope: &Scope, args: &[Operand], image: &ReadOnlyImage<'_>, policy: &Policy<'_, '_, '_>) -> Option<Fact> {
-        if policy.memory.register_effect(op) == RegisterEffect::Clobber {
+        if let Op::Observe(ObservationOp::WriteStatus(slot)) = op {
+            let reg = policy.observation.layout()?.carrier(*slot)?;
+            // A later read can only complete after RequireValid succeeds.
+            self.regs.insert(reg, scope.fact(&args[0]).unwrap_or(Fact::Defined));
+        } else if policy.observation.memory().register_effect(op) == RegisterEffect::Clobber {
             *self = Self::default();
         } else if let Op::ReadReg(reg, width) = op {
             return self.regs.get(reg).filter(|v| match v {

@@ -6,7 +6,7 @@ use arch_gba::trace::Trace;
 use ir_core::{ast::{Access, Bits, Endian, Term, Width}, provenance::{Address, Site}};
 use ir_cranelift::Native;
 use ir_eval::{Executable, Exit};
-use ir_passes::{ReadOnlyImage, canonicalize_with_sources, cfg::{link_with_sources, window_exits}};
+use ir_passes::{ReadOnlyImage, cfg::{link_with_sources, window_exits}};
 use ir_sat::concolic::{Branch, Concolic, Config, Coverage, Goal, Inputs};
 use std::collections::BTreeMap;
 
@@ -89,7 +89,7 @@ pub fn solve(trace: &Trace) -> Result<Solution<'_>, String> {
     // Both destinations of the last conditional remain real machine exits.
     let (l0, source, _) = link_with_sources(trace.initial.address(), &units, |_, _| true)?;
     let mut l1 = l0.clone();
-    let canonical = canonicalize_with_sources(&mut l1, &source, &ReadOnlyImage::new(&[])?)?;
+    let canonical = ir_passes::canonicalize(&mut l1, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
     let fuel = 1024 * steps.len();
     let concolic = Concolic::new(&l1, Config { ram: window.ram_ranges(), ..Config::default() })?
         .with_ordered_read(KEYINPUT.into(), KEY_ACCESS, Bits::from_u64(Width::B16, KEY_BITS.into()))?;

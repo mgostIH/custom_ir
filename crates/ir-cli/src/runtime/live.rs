@@ -1,7 +1,7 @@
 use std::{cell::OnceCell, path::Path, time::{Duration, Instant}};
 
 use arch_common::{Lifted, Lifter, Transfer};
-use ir_core::{ast::{Bits, Endian, Operand, RegId, Term, Width}, provenance::Address};
+use ir_core::{ast::{Endian, Operand, RegId, Term, Width}, provenance::Address};
 use ir_index::{WorkspaceSession, overlay::parse_address};
 use arch_common::MachineTarget;
 use arch_common::registers::x86::RFLAGS;
@@ -367,12 +367,13 @@ const PAGE: usize = 256;
 type LiftPage = Box<[OnceCell<Option<Box<Lifted>>>; PAGE]>;
 
 struct Program<'a> {
+    observation: ir_core::observation::ObservationContract,
     image: &'a elf::Executable,
     segments: Vec<(u64, u64, Vec<OnceCell<LiftPage>>)>,
 }
 impl<'a> Program<'a> {
     fn new(image: &'a elf::Executable) -> Self {
-        Self { image, segments: image.executable_bytes().map(|(start, bytes)| (start, start+bytes.len() as u64,
+        Self { observation: eval_status::replay(eval_status::X86_LAYOUT.clone()), image, segments: image.executable_bytes().map(|(start, bytes)| (start, start+bytes.len() as u64,
             std::iter::repeat_with(OnceCell::new).take(bytes.len().div_ceil(PAGE)).collect())).collect() }
     }
     fn load(&self, at: Coord) -> Option<IrUnit<'_>> {
@@ -385,7 +386,7 @@ impl<'a> Program<'a> {
             let mut lift = self.image.decode(Address { context: arch_common::registers::x86::LONG, pc: addr }, None, &arch_x86::X86).ok()??;
             eval_status::guard(&mut lift).ok()?;
             Some(Box::new(lift))
-        }).as_deref().map(IrUnit::from)
+        }).as_deref().map(|lift| IrUnit::lifted(lift, &self.observation))
     }
 }
 
@@ -466,11 +467,9 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     let config = DiffConfig { entry_query: query, final_regs: [0, 3, 4, 5, 12, 13, 14, 15].map(RegId).to_vec(), mem_spans: spans,
         stack_window: Some(StackWindow { sp, below: stack_bytes, above: stack_bytes.clamp(8, 256) }), read_only_image };
     let program = Program::new(elf);
-    let flags = eval_status::FLAGS.into_iter().filter_map(eval_status::validity)
-        .map(|r| (r, Bits::from_u64(Width::B1, 1))).collect();
     let arch = contract.target;
     let report = diff_exec(machine, |state| Ok(IrEvalMachine::new(contract, |at| program.load(at), state)?
-        .with_auxiliary_regs(flags)?.with_fuel(fuel).with_deadline(deadline)),
+        .with_fuel(fuel).with_deadline(deadline)),
         ReturnGoal::Abi, &config).map_err(runtime_error)?;
     Ok(DiffRun { arch, report })
 }

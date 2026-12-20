@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 
 use arch_common::{Lifter, Window};
-use ir_analysis::discover::{Limits, Tails, discover_scoped_phase};
+use ir_analysis::discover::{Limits, Tails, discover_scoped_observed};
 use ir_core::{ast::{Bits, RegId}, provenance::{Address, Site}};
 use ir_eval::{Event, Executable, MachineEnv, Step};
 use serde_json::{Value, json};
@@ -308,11 +308,11 @@ fn trace_refutation_replays_and_keeps_the_selected_record() -> Result<(), String
 
     let target: Site = serde_json::from_value(result["site"].clone()).expect("L1 site");
     let entry = Address { context: arch_common::registers::x86::LONG, pc: ROOT };
-    let discovery = discover_scoped_phase(&[entry], &arch_common::abi::SYSV, &[], Limits::default(), |_, address| {
+    let discovery = discover_scoped_observed(&[entry], &arch_common::abi::SYSV, &[], Limits::default(), |_, address| {
         let offset = address.pc.checked_sub(ROOT).and_then(|offset| usize::try_from(offset).ok());
         offset.and_then(|offset| code.get(offset..)).filter(|bytes| !bytes.is_empty())
             .map(|bytes| arch_x86::X86.lift(Window { address, bytes })).transpose()
-    }, None, Tails::REFUSED)?;
+    }, None, Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?;
     let f = &discovery.functions[&entry];
     assert_eq!(discovery.provenance[&entry][&target][0].address.pc, 0x401152);
     let mut host = Registers::default();

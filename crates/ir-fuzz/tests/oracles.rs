@@ -571,7 +571,7 @@ fn pure_rust(case: &Case, tally: &mut Tally, sat_inputs: usize) -> (Vec<Query>, 
     *tally.shapes.entry(case.shape.name()).or_default() += 1;
     let kind = smt_kind(case);
     let canonical = (kind == Some(Kind::Tv)).then(|| {
-        ir_passes::canonicalize(&case.function)
+        ir_passes::canonical_body(&case.function, &ir_passes::CANONICAL)
             .unwrap_or_else(|e| fail(case, &case.inputs[0], "canonicalize", &e))
     });
     if let Some(canonical) = &canonical
@@ -1239,7 +1239,7 @@ const MUTANTS: [Row; 13] = [
     ("perturbed function vs canonical L1", "sat-smt", |case| {
         if smt_kind(case) != Some(Kind::Tv) { return None; }
         let mutant = perturb(&case.function, |inst| bit(inst.results[0].width, 0))?;
-        let query = smt::equivalence(&case.function, &ir_passes::canonicalize(&mutant).ok()?).ok()?;
+        let query = smt::equivalence(&case.function, &ir_passes::canonical_body(&mutant, &ir_passes::CANONICAL).ok()?).ok()?;
         Some(sat_smt_status(&query) == Ok("sat"))
     }),
     ("input stream source", "cranelift", |case| {

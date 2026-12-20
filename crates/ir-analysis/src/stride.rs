@@ -383,7 +383,7 @@ impl Values<'_> {
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
             | Op::Extract { .. } | Op::Concat | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
             | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)
-            | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
+            | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_)
             | Op::DeviceRead(..) | Op::DeviceWrite(..) => return None,
         };
         let source_affine = self.affine(source)?;
@@ -509,7 +509,7 @@ impl Values<'_> {
             | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat
             | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
             | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_)
-            | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
             | Op::DeviceWrite(..) => None,
         }
     }

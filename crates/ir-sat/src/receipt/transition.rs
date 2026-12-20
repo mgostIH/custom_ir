@@ -102,7 +102,7 @@ pub(super) fn residual(
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.op, Op::Havoc(_)))
+        .any(|i| matches!(i.op, Op::Havoc(_) | Op::Observe(_)))
     {
         return Err(Refusal::UnsupportedOperation);
     }

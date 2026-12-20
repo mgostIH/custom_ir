@@ -1363,7 +1363,7 @@ fn remapped_computed_spill(source: &str, call_pc: Option<u64>, event: &str) -> F
     // Model substitution of the first call by a no-op summary, then fuse its continuation.
     caller.blocks[0].term = Term::Jump(continuation.clone());
     let image = ir_passes::ReadOnlyImage::new(&[]).unwrap();
-    let view = ir_passes::canonicalize_with_sources(caller, &live.provenance[&ENTRY], &image).unwrap();
+    let view = ir_passes::canonicalize(caller, &live.provenance[&ENTRY], &image, &ir_passes::CANONICAL).unwrap();
     assert_eq!(view.terminators[0], BlockId(1));
     let pc = view.provenance.get(&term(0)).and_then(|b| b.first()).map(|inst| inst.address);
     assert_eq!(pc, call_pc.map(address));

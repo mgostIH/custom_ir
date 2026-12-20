@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap, btree_map, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map, hash_map::Entry};
 use std::ops::Range;
 
-use crate::ast::{Access, Binding, BlockId, Edge, FpKind, Function, Op, Operand, Term, ValueId, Width};
+use crate::ast::{Access, Binding, BlockId, Edge, FpKind, Function, ObservationOp, Op, Operand, Term, ValueId, Width};
+use crate::observation::{ReplayLayout, StatusBinding};
 use crate::verified::{DefSite, ValueDef, VerifiedFacts};
 
 /// Check an operation's operand widths and infer its ordered result widths.
@@ -173,7 +174,18 @@ fn infer_widths<T>(
             arity(0)?;
             Results::Single(*width)
         }
-        Op::WriteReg(_, width) | Op::DeviceWrite(_, width) => {
+        Op::Observe(ObservationOp::RequireValid(_) | ObservationOp::Invalidate(_)) => {
+            arity(0)?;
+            Results::None
+        }
+        Op::Observe(ObservationOp::WriteStatus(_)) => {
+            arity(2)?;
+            check_width(at(0)?, Width::B1)?;
+            check_width(at(1)?, Width::B1)?;
+            Results::None
+        }
+        Op::Observe(ObservationOp::RequireConcrete(width))
+        | Op::WriteReg(_, width) | Op::DeviceWrite(_, width) => {
             arity(1)?;
             check_width(at(0)?, *width)?;
             Results::None
@@ -548,7 +560,35 @@ pub fn verify(function: &Function) -> Result<(), String> {
     verify_facts(function).map(|_| ())
 }
 
+pub fn verify_with_layout(function: &Function, layout: &ReplayLayout) -> Result<(), String> {
+    bound_facts(function, Some(layout)).map(drop)
+}
+
+pub fn verify_observed(function: &Function, contract: &crate::observation::ObservationContract) -> Result<(), String> {
+    bound_facts(function, contract.layout()).map(drop)
+}
+
 pub(crate) fn verify_facts(function: &Function) -> Result<VerifiedFacts, String> {
+    bound_facts(function, None)
+}
+
+pub(crate) fn bound_facts(function: &Function, layout: Option<&ReplayLayout>) -> Result<VerifiedFacts, String> {
+    check_function(function, Validation::Executable(layout))
+}
+
+/// Intermediate CFG/SSA validation only. Does not confer an executable or
+/// verified handle; the assembled program still needs its caller's layout.
+pub fn check_structure(function: &Function) -> Result<(), String> {
+    check_function(function, Validation::Structure).map(drop)
+}
+
+#[derive(Clone, Copy)]
+enum Validation<'a> {
+    Structure,
+    Executable(Option<&'a ReplayLayout>),
+}
+
+fn check_function(function: &Function, validation: Validation<'_>) -> Result<VerifiedFacts, String> {
     let entry = function
         .blocks
         .first()
@@ -560,7 +600,9 @@ pub(crate) fn verify_facts(function: &Function) -> Result<VerifiedFacts, String>
     let (dominance, dom_depth) = dominator_intervals(&cfg);
     let defs = definitions(function)?;
     let mut reg_widths = BTreeMap::new();
+    let mut guarded = BTreeSet::new();
     for (block, body) in function.blocks.iter().enumerate() {
+        guarded.clear();
         for (index, inst) in body.insts.iter().enumerate() {
             let at_inst = |error| format!("bb{block} instruction {index}: {error}");
             let widths = infer_widths(&inst.op, &inst.args, |arg| {
@@ -573,7 +615,37 @@ pub(crate) fn verify_facts(function: &Function) -> Result<VerifiedFacts, String>
                 widths.as_slice().iter().copied(),
             )
             .map_err(at_inst)?;
+            if !guarded.is_empty()
+                && crate::MemoryContract::Normal.register_effect(&inst.op) == crate::memory::RegisterEffect::Clobber
+            {
+                guarded.clear();
+            }
+            if let Op::Observe(observer) = inst.op && let Validation::Executable(bound) = validation {
+                let layout = bound.ok_or_else(|| at_inst("observer requires a bound replay layout".into()))?;
+                match observer {
+                    ObservationOp::RequireConcrete(width) => {
+                        if !layout.opaque_widths().contains(&width) {
+                            return Err(at_inst(format!("unbound opaque width {width}")));
+                        }
+                    }
+                    ObservationOp::RequireValid(slot) | ObservationOp::Invalidate(slot) | ObservationOp::WriteStatus(slot) => {
+                        let carrier = layout.carrier(slot).ok_or_else(|| at_inst(format!("unknown status slot {}", slot.index())))?;
+                        reg_widths.insert(carrier, StatusBinding::WIDTH);
+                        if matches!(observer, ObservationOp::RequireValid(_)) { guarded.insert(slot); }
+                        else { guarded.remove(&slot); }
+                    }
+                }
+            }
             if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op {
+                if let Validation::Executable(Some(layout)) = validation && let Some(slot) = layout.slot(id) {
+                    check_width(width, StatusBinding::WIDTH).map_err(at_inst)?;
+                    if matches!(inst.op, Op::WriteReg(..)) {
+                        return Err(at_inst(format!("status carrier {} requires atomic write_status", id.0)));
+                    }
+                    if !guarded.contains(&slot) {
+                        return Err(at_inst(format!("unguarded status carrier {}", id.0)));
+                    }
+                }
                 match reg_widths.entry(id) {
                     btree_map::Entry::Vacant(slot) => {
                         slot.insert(width);

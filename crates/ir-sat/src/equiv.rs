@@ -363,6 +363,7 @@ fn plan(function: &Function, registers: &mut BTreeMap<RegId, Width>, bounded: bo
                 Instruction::Fp => {
                     return Err(EquivError::Unsupported("SAT equivalence does not support floating point".into()));
                 }
+                Instruction::Observer => return Err(EquivError::Unsupported("SAT equivalence does not support observers".into())),
                 Instruction::Havoc => {
                     return Err(EquivError::Unsupported(
                         "SAT equivalence compares executions; havoc leaves a value no execution determines".into(),
@@ -406,6 +407,7 @@ enum Instruction {
     Pure,
     Fp,
     Havoc,
+    Observer,
     ReadReg(RegId, Width),
     WriteReg(RegId, Width),
     Host(ObservationKind),
@@ -424,6 +426,7 @@ fn classify(op: &Op) -> Instruction {
         Op::Trap(reason) => Kind::Trap(reason),
         Op::Barrier(reason) => Kind::Barrier(reason),
         Op::Fp(_) => return Instruction::Fp,
+        Op::Observe(_) => return Instruction::Observer,
         Op::Havoc(_) => return Instruction::Havoc,
         Op::Const(_)
         | Op::Unary(_)
@@ -499,7 +502,7 @@ fn blast_cells(op: &Op, args: &[&[Lit]]) -> usize {
         Op::ByteSelect => return args[1].len() / 8 * args[0].len().min(2048),
         Op::Const(_) | Op::Unary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat
         | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..)
-        | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
+        | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Observe(_) | Op::Havoc(_) | Op::Trap(_)
         | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => return 0,
     };
     match binary {
@@ -806,7 +809,7 @@ impl<'f> Encoding<'f> {
             for inst in &block.insts {
                 let mut arg = |operand| self.operand(&values, operand);
                 match classify(&inst.op) {
-                    Instruction::Fp | Instruction::Havoc => unreachable!("floating point and havoc rejected during planning"),
+                    Instruction::Fp | Instruction::Havoc | Instruction::Observer => unreachable!("unsupported operation rejected during planning"),
                     Instruction::ReadReg(id, _) => {
                         values.insert(inst.results[0].id, state.registers[reg_index(id)]);
                     }

@@ -8,10 +8,10 @@ mod thunk;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use arch_common::{Abi, InteriorFacts, Lifted};
-use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::*, observation::ObservationContract, provenance::{Address, Provenance, Site}};
 use ir_passes::{ReadOnlyImage, cfg};
 
-use crate::{frame, project::{TargetHint, TargetKind, TargetOrigin}, value, view::{self, Linked, Location, Observation}};
+use crate::{frame, project::{TargetHint, TargetKind, TargetOrigin}, value, view::{self, Linked, Location}};
 use dispatch::{Dispatch, GUARD_BLOCKS, ValueIds};
 use targets::Definitions;
 
@@ -360,7 +360,7 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     hints: &'o [TargetHint],
     declared: Declared<'o>,
     tails: Tails<'o>,
-    observation: Observation,
+    observation: &'o ObservationContract,
 }
 
 /// Where a constant transfer may be a tail call (see [`discover`]): the
@@ -470,7 +470,7 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, Observation::None)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, &ir_passes::CANONICAL)
 }
 
 pub(crate) fn discover_for_check(
@@ -480,7 +480,7 @@ pub(crate) fn discover_for_check(
     limits: Limits,
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
-    observation: Observation,
+    observation: &ObservationContract,
 ) -> Result<Discovery, String> {
     // Proof preparation can select strict flat memory after discovery.
     let tails = Tails { contract: frame::FrameContract::StrictFlatMemory, ..Tails::REFUSED };
@@ -502,11 +502,12 @@ pub fn discover_scoped(
     resolver: Option<&mut dyn IndirectResolver>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::None)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, &ir_passes::CANONICAL)
 }
 
-/// Like [`discover_scoped`], committing registers before faulting operations.
-pub fn discover_scoped_precise(
+/// Discover and transform each body under the caller's execution contract.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_scoped_observed(
     entries: &[Address],
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
@@ -514,21 +515,9 @@ pub fn discover_scoped_precise(
     decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     tails: Tails<'_>,
+    observation: &ObservationContract,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::Faults)
-}
-
-/// As [`discover_scoped`], without register promotion and with exact effect provenance.
-pub fn discover_scoped_phase(
-    entries: &[Address],
-    abi: &Abi<'_>,
-    readonly: &[(u64, &[u8])],
-    limits: Limits,
-    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
-    resolver: Option<&mut dyn IndirectResolver>,
-    tails: Tails<'_>,
-) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, Observation::Instruction)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, observation)
 }
 
 /// Like [`discover_scoped`], admitting each of `bodies` in place of what the
@@ -545,7 +534,7 @@ pub fn discover_with_declared(
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, Observation::None)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, &ir_passes::CANONICAL)
 }
 
 /// Discovery with project hints and the entries the project declares
@@ -561,7 +550,7 @@ pub(crate) fn discover_with_hints(
     hints: &[TargetHint],
     declared: Declared<'_>,
     tails: Tails<'_>,
-    observation: Observation,
+    observation: &ObservationContract,
 ) -> Result<Discovery, String> {
     discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, observation)
 }
@@ -584,7 +573,7 @@ fn discover_inner(
     hints: &[TargetHint],
     declared: Declared<'_>,
     tails: Tails<'_>,
-    observation: Observation,
+    observation: &ObservationContract,
 ) -> Result<Discovery, String> {
     let mut image = ReadOnlyImage::new(readonly)?;
     if tails.numeric_readonly.is_some() { image = image.track_folded_writes(); }
@@ -1391,7 +1380,7 @@ impl Local {
         }
     }
 
-    fn link(&mut self, image: &ReadOnlyImage<'_>, observation: Observation) -> Result<Linked,String> {
+    fn link(&mut self, image: &ReadOnlyImage<'_>, observation: &ObservationContract) -> Result<Linked,String> {
         let start = std::time::Instant::now();
         let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
             !self.external_static.contains(&(window, block))

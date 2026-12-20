@@ -56,6 +56,7 @@ pub fn equivalence_with_contract(
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             can_clobber |= contract.register_effect(&inst.op) == RegisterEffect::Clobber;
             match inst.op {
+                Op::Observe(_) => return Err("SMT exporter does not support replay observers".into()),
                 Op::Fp(_) => {
                     return Err(
                         "SMT exporter supports bitvector operations, not floating point".into(),
@@ -464,7 +465,7 @@ fn lower<'f>(
                     Op::DeviceWrite(id, width) => Tag::DeviceWrite(id, width),
                     Op::Trap(reason) => Tag::Trap(reason),
                     Op::Barrier(kind) => Tag::Barrier(kind),
-                    Op::Havoc(_) => unreachable!("havoc rejected before encoding"),
+                    Op::Havoc(_) | Op::Observe(_) => unreachable!("non-executable operation rejected before encoding"),
                     Op::Const(_)
                     | Op::Unary(_)
                     | Op::Binary(_)
@@ -709,7 +710,7 @@ fn pure(smt: &mut Smt, values: &Values<'_>, inst: &Inst, args: &mut [Value]) {
             byte_select(smt, &args[0], &args[1])
         }
         Op::Fp(_) => unreachable!("floating point rejected before bitvector encoding"),
-        Op::Havoc(_) => unreachable!("havoc rejected before encoding"),
+        Op::Havoc(_) | Op::Observe(_) => unreachable!("non-executable operation rejected before encoding"),
         Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)

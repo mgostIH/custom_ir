@@ -89,6 +89,10 @@ impl<H: MachineEnv, S> MachineEnv for Recorder<'_, H, S>
 where
     S: FnMut(Event<'_>, &Result<Option<Bits>, String>) -> Result<(), String>,
 {
+    fn observations(&mut self) -> Option<&mut crate::ObservationState> {
+        self.host.observations()
+    }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let outcome = self.host.event(event);
         (self.sink)(event, &outcome)?;
@@ -102,6 +106,7 @@ pub struct Replay<I> {
     records: I,
     index: usize,
     diverged: bool,
+    observations: Option<crate::ObservationState>,
 }
 
 impl<I: Iterator<Item = Record>> Replay<I> {
@@ -110,7 +115,13 @@ impl<I: Iterator<Item = Record>> Replay<I> {
             records,
             index: 0,
             diverged: false,
+            observations: None,
         }
+    }
+
+    pub fn with_observations(mut self, observations: crate::ObservationState) -> Self {
+        self.observations = Some(observations);
+        self
     }
 
     /// Check the other direction of agreement: the run did not stop early.
@@ -127,6 +138,10 @@ impl<I: Iterator<Item = Record>> Replay<I> {
 }
 
 impl<I: Iterator<Item = Record>> MachineEnv for Replay<I> {
+    fn observations(&mut self) -> Option<&mut crate::ObservationState> {
+        self.observations.as_mut()
+    }
+
     fn event(&mut self, actual: Event<'_>) -> Result<Option<Bits>, String> {
         if std::mem::replace(&mut self.diverged, true) {
             return Err(format!("trace already diverged at event {}", self.index));

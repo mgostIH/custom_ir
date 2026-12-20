@@ -123,7 +123,7 @@ impl<'a> Transition<'a> {
         let f = model.function();
         if f.blocks.iter().any(|b| {
             matches!(b.term, ir_core::ast::Term::Call { .. })
-                || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_)))
+                || b.insts.iter().any(|i| matches!(i.op, Op::Havoc(_) | Op::Observe(_)))
         }) {
             return Err(Refusal::UnsupportedOperation);
         }
@@ -202,7 +202,7 @@ impl<'a> Transition<'a> {
                     | Op::LaneMap { .. }
                     | Op::ByteSelect
                     | Op::Fp(_) => (),
-                    Op::Havoc(_) | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
+                    Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
                 }
             }
             for plan in &self.plans {

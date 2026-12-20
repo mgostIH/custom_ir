@@ -4,7 +4,7 @@ use arch_common::{Lifter, Window};
 use arch_common::registers::gba::{ARM, THUMB};
 use arch_gba::Gba;
 use ir_core::provenance::Address;
-use ir_passes::{canonicalize, cfg};
+use ir_passes::{canonical_body, cfg};
 use std::collections::BTreeMap;
 
 fn main() -> Result<(), String> {
@@ -56,7 +56,7 @@ fn main() -> Result<(), String> {
         units.insert(address, unit);
     }
     let f = cfg::link(entry, &units)?;
-    let f = if l0 { f } else { canonicalize(&f)? };
+    let f = if l0 { f } else { canonical_body(&f, &ir_passes::CANONICAL)? };
     print!("{f}");
     Ok(())
 }

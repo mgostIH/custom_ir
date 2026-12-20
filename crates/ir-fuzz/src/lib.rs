@@ -207,6 +207,13 @@ impl Case {
         self.function.blocks.iter().flat_map(|b| &b.insts).map(|i| &i.op)
     }
 
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ops().any(|op| matches!(op, Op::Observe(_))) {
+            return Err("fuzz cases cannot execute replay observers".into());
+        }
+        verify(&self.function)
+    }
+
     pub fn has_float(&self) -> bool {
         self.ops().any(|op| matches!(op, Op::Fp(_)))
     }
@@ -330,7 +337,7 @@ pub fn generate(seed: u64, index: usize) -> Case {
         }).collect(),
         function,
     };
-    if let Err(error) = verify(&case.function) {
+    if let Err(error) = case.validate() {
         panic!("generator emitted unverified IR: {error}\n{}", case.describe());
     }
     case

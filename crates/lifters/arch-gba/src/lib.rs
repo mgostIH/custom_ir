@@ -65,7 +65,7 @@ fn thumb_interior(unit: &Lifted, ins: &Ins, raw: u32) -> InteriorFacts {
     for inst in blocks.iter().flat_map(|b| &b.insts) {
         match inst.op {
             Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..)
-            | Op::ReadInput(..) | Op::Havoc(_) => return Unsupported,
+            | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) => return Unsupported,
             Op::ReadReg(LR, _) if !written => reads_incoming_link = true,
             Op::WriteReg(LR, _) if direct.is_some() => written = true,
             Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
@@ -123,7 +123,7 @@ fn bare_exchange(block: &Block, reg: RegId) -> bool {
             Op::Unary(_) | Op::Adc | Op::Sbb | Op::Concat | Op::SExt(_) | Op::Trunc(_)
             | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
             | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
-            | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
             | Op::DeviceWrite(..) => return false,
         }
     }

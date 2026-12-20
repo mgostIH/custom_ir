@@ -1,6 +1,6 @@
 use ir_core::{ast::*, text::parse};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
-use ir_passes::canonicalize;
+use ir_passes::canonical_body;
 
 fn val(n: u64) -> Bits {
     Bits::from_u64(Width::B32, n)
@@ -55,7 +55,7 @@ fn external_observer_sees_latest_value_and_may_clobber_it() -> Result<(), String
         ret %r2
     }",
     )?;
-    let l1 = canonicalize(&f)?;
+    let l1 = canonical_body(&f, &ir_passes::CANONICAL)?;
     for fail in [true, false] {
         let before = eval(&f, &[val(7)], fail)?;
         assert_eq!(eval(&l1, &[val(7)], fail)?, before);
@@ -101,7 +101,7 @@ fn diamond_and_loop_supply_registers_as_parallel_block_arguments() -> Result<(),
         ret %final
     }",
     )?;
-    let l1 = canonicalize(&f)?;
+    let l1 = canonical_body(&f, &ir_passes::CANONICAL)?;
     assert!(l1.blocks.iter().any(|b| b.params.len() >= 2));
     assert!(
         !l1.blocks
@@ -136,7 +136,7 @@ fn partial_join_does_not_invent_or_drop_a_register_value() -> Result<(), String>
         ret %4294967295
     }",
     )?;
-    let l1 = canonicalize(&f)?;
+    let l1 = canonical_body(&f, &ir_passes::CANONICAL)?;
     for b in [0, 1] {
         let args = [Bits::from_u64(Width::B1, b)];
         let r = eval(&l1, &args, false)?;
@@ -181,7 +181,7 @@ fn a_register_only_the_loop_touches_is_read_at_entry_and_carried() -> Result<(),
         ret
     }",
     )?;
-    let l1 = canonicalize(&f)?;
+    let l1 = canonical_body(&f, &ir_passes::CANONICAL)?;
     // Both pointers are header parameters: one entry read each, none in the loop.
     assert_eq!((reads(&l1, 0, 0), reads(&l1, 0, 1)), (1, 1), "{l1}");
     assert!(l1.blocks[1..].iter().flat_map(|b| &b.insts).all(|i| !matches!(i.op, Op::ReadReg(..))), "{l1}");
@@ -220,7 +220,7 @@ fn entry_reads_are_not_speculated_for_unobserved_or_clobbered_registers() -> Res
         ret
     }",
     )?;
-    let l1 = canonicalize(&written)?;
+    let l1 = canonical_body(&written, &ir_passes::CANONICAL)?;
     // No entry read is added, and the join's unused read observes nothing: cleanup drops it.
     assert_eq!((reads(&l1, 0, 5), reads(&l1, 1, 5), reads(&l1, 2, 5)), (0, 0, 0), "{l1}");
     assert!(l1.blocks[2].params.is_empty(), "{l1}");
@@ -242,7 +242,7 @@ fn entry_reads_are_not_speculated_for_unobserved_or_clobbered_registers() -> Res
         ret %live
     }",
     )?;
-    let l1 = canonicalize(&called)?;
+    let l1 = canonical_body(&called, &ir_passes::CANONICAL)?;
     assert_eq!(l1.blocks[0].insts.len(), 0, "{l1}");
     assert_eq!(l1.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadReg(RegId(5), _))).count(), 1, "{l1}");
     Ok(())
@@ -265,7 +265,7 @@ fn an_entry_read_for_an_infeasible_path_is_removed_again() -> Result<(), String>
         ret %live
     }",
     )?;
-    let l1 = canonicalize(&decided)?;
+    let l1 = canonical_body(&decided, &ir_passes::CANONICAL)?;
     let count = |f: &Function| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadReg(RegId(4), _))).count();
     assert_eq!(count(&l1), 0, "{l1}");
     assert_eq!(eval(&l1, &[], false)?, eval(&decided, &[], false)?);
@@ -280,7 +280,82 @@ fn an_entry_read_for_an_infeasible_path_is_removed_again() -> Result<(), String>
     // The same shape with an undecided branch keeps its entry read: there the
     // incoming value is what one path returns.
     let open = parse(&decided.to_string().replace("br_if 1:bv1", "br_if %pred").replace("fn @decided()", "fn @open(%pred: bv1)"))?;
-    let l1 = canonicalize(&open)?;
+    let l1 = canonical_body(&open, &ir_passes::CANONICAL)?;
     assert_eq!((reads(&l1, 0, 4), count(&l1)), (1, 1), "{l1}");
+    Ok(())
+}
+
+#[test]
+fn total_reads_promote_flags_and_high_register_numbers_as_ordinary_cells() -> Result<(), String> {
+    use ir_core::{MemoryContract, observation::*};
+    let source = parse("fn @cells() -> (bv1, bv64) {
+        entry:
+            write_reg[65515, bv1] 1:bv1
+            write_reg[61504, bv64] 42:bv64
+            %a:bv1 = read_reg[65515, bv1]
+            %b:bv64 = read_reg[61504, bv64]
+            ret %a, %b
+    }")?;
+    let contract = ObservationContract::canonical(MemoryContract::PreciseFaults, HostBus::PlainRam);
+    let body = canonical_body(&source, &contract)?;
+    assert!(!body.blocks[0].insts.iter().any(|i| matches!(i.op, Op::ReadReg(..))));
+    let (result, _, regs) = eval(&body, &[], false)?;
+    assert_eq!(result?, Exit::Return(vec![Bits::from_u64(Width::B1, 1), Bits::from_u64(Width::B64, 42)]));
+    assert_eq!(regs[&RegId(65515)].low_u64(), 1);
+    assert_eq!(regs[&RegId(61504)].low_u64(), 42);
+    Ok(())
+}
+
+#[test]
+fn unused_fallible_read_stays_on_its_path_and_observes_committed_state() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::{MemoryContract, observation::*};
+    let source = parse("fn @partial(%take:bv1) -> () {
+        entry:
+            br_if %take, fault, done
+        fault:
+            write_reg[0, bv32] 17:bv32
+            %ignored:bv1 = read_reg[65535, bv1]
+            jump done
+        done:
+            ret
+    }")?;
+    let contract = ObservationContract::replay(ExecutionPolicy::new(MemoryContract::PreciseFaults,
+        ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::PlainRam), ReplayLayout::new([], [])?)?;
+    let body = canonical_body(&source, &contract)?;
+    for taken in [false, true] {
+        let (exit, _, regs) = eval(&body, &[Bits::from_u64(Width::B1, taken.into())], false)?;
+        if taken {
+            assert!(exit.is_err());
+            assert_eq!(regs[&RegId(0)], val(17));
+        } else {
+            assert_eq!(exit?, Exit::Return(vec![]));
+            assert_eq!(regs[&RegId(0)], val(9));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn instruction_stepping_retains_even_pure_window_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::{MemoryContract, observation::*, provenance::{Address, Provenance, Site, SourceInst}};
+    use ir_passes::{ReadOnlyImage, canonicalize};
+    let mut body = parse("fn @phases() -> () {
+        entry:
+            jump next
+        next:
+            write_reg[3, bv32] 1:bv32
+            write_reg[3, bv32] 2:bv32
+            ret
+    }")?;
+    let phases = Provenance::from([(Site::Term(BlockId(0)), std::sync::Arc::from([SourceInst {
+        address: Address { context: ContextId(0), pc: 0x400 }, bytes: Box::from([1, 2]),
+    }]))]);
+    let contract = ObservationContract::instruction(ExecutionPolicy::new(MemoryContract::PreciseFaults,
+        ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus))?;
+    let sites = canonicalize(&mut body, &phases, &ReadOnlyImage::new(&[])?, &contract)?;
+    assert_eq!(sites.provenance, phases);
+    assert_eq!(sites.terminators, [BlockId(0), BlockId(1)]);
+    assert_eq!(body.blocks[1].insts[0].args[0], Operand::Imm(val(1)));
+    assert_eq!(body.blocks[1].insts[1].args[0], Operand::Imm(val(2)));
     Ok(())
 }

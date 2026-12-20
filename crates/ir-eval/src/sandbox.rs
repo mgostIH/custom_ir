@@ -50,6 +50,7 @@ pub struct BumpAllocatorConfig {
 
 #[derive(Clone, Debug)]
 pub struct SandboxConfig {
+    pub replay: Option<ir_core::observation::ReplayLayout>,
     pub addr_bits: u16,
     /// Use sign-extended 32-bit addresses with 64-bit registers and a link register.
     pub sign_extended_pointers: bool,
@@ -101,6 +102,7 @@ pub struct SandboxConfig {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            replay: None,
             addr_bits: 64,
             sign_extended_pointers: false,
             endian: Endian::Little,
@@ -347,6 +349,7 @@ pub struct ScratchBuffer {
 
 #[derive(Clone, Debug)]
 pub struct SandboxState<'a> {
+    pub observations: crate::ObservationState,
     pub registers: BTreeMap<RegId, Bits>,
     pub buffers: BTreeMap<&'a str, ScratchBuffer>,
     pub memory: MemorySnapshot<'a>,
@@ -635,6 +638,7 @@ fn prepare_state(config: &SandboxConfig, entry: Option<Address>, abi: Abi) -> Re
         }
     }
     Ok(SandboxState {
+        observations: crate::ObservationState::default(),
         registers,
         buffers,
         memory,
@@ -775,7 +779,7 @@ pub fn evaluate_standalone<'a>(function: &Function, config: &'a SandboxConfig) -
     if !config.regions.is_empty() || config.allocator.is_some() || config.captured_return.is_some() {
         return Err("standalone IR does not admit image regions, a heap, or a captured return".into());
     }
-    let executable = Executable::new(function)?;
+    let executable = Executable::bind(function, config.replay.as_ref())?;
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
     let state = prepare_state(config, None, abi)?;
@@ -789,7 +793,7 @@ pub fn evaluate_inline<'a>(
     function: &Function, provenance: &Provenance, entry: Address, config: &'a SandboxConfig,
     resolver: &mut impl CalleeResolver,
 ) -> Result<SandboxResult<'a>, String> {
-    let executable = Executable::new(function)?;
+    let executable = Executable::bind(function, config.replay.as_ref())?;
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
     let state = prepare_state(config, Some(entry), abi)?;
@@ -807,7 +811,7 @@ pub fn evaluate_with_registers<'a>(
     registers: &BTreeMap<RegId, Bits>,
     required_prepared: &BTreeMap<RegId, Bits>,
 ) -> Result<SandboxResult<'a>, String> {
-    let executable = Executable::new(function)?;
+    let executable = Executable::bind(function, config.replay.as_ref())?;
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
     let mut state = prepare_state(config, Some(entry), abi)?;
@@ -940,7 +944,7 @@ fn standalone_work(machine: &crate::Machine<'_>, site: Site) -> usize {
     }
 }
 
-impl Host<'_> {
+impl<'config> Host<'config> {
     fn run(
         &mut self,
         machine: crate::Machine<'_>,
@@ -1183,8 +1187,8 @@ impl Host<'_> {
     }
 
 
-    fn start<'f>(&self, f: &'f Function) -> Run<crate::Machine<'f>> {
-        Executable::new(f)
+    fn start<'f>(&self, f: &'f Function) -> Run<crate::Machine<'f>> where 'config: 'f {
+        Executable::bind(f, self.config.replay.as_ref())
             .and_then(|exe| exe.start(&[]))
             .map_err(|e| self.unmodeled(e))
     }
@@ -1476,6 +1480,7 @@ impl Host<'_> {
 }
 
 impl MachineEnv for Host<'_> {
+    fn observations(&mut self) -> Option<&mut crate::ObservationState> { Some(&mut self.state.observations) }
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let result = match event {
             Event::ReadReg(reg, width) => {

@@ -364,6 +364,12 @@ impl ValueAnalysis {
                     registers.insert(reg, RegisterValue { value, alias, below: None });
                     continue;
                 }
+                if matches!(inst.op, Op::Observe(ir_core::ast::ObservationOp::WriteStatus(_))) {
+                    // Without the replay layout here, we do not know which bound
+                    // carrier WriteStatus overwrites; drop cached register reads.
+                    registers.clear();
+                    continue;
+                }
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
                     registers.clear();
                 }

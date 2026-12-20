@@ -1,10 +1,10 @@
 use super::*;
 
-pub(super) fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>) -> BTreeMap<&'static str, String> {
+pub(super) fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>, state: Option<&ir_eval::ObservationState>) -> BTreeMap<&'static str, String> {
     regs.iter()
         .filter_map(|(&id, bits)| {
             if guest.x86()
-                && status::validity(id).and_then(|shadow| regs.get(&shadow)).is_some_and(|valid| valid.low_u64() == 0)
+                && status::X86_LAYOUT.slot(id).is_some_and(|slot| state.is_some_and(|s| !s.valid(slot)))
             {
                 return None;
             }
@@ -268,14 +268,14 @@ pub(super) fn single_report(
     report: SingleReport<'_>,
 ) -> Value {
     let SingleReport { entry, inspections, checked, inline, captured, include_initial_data, supplied_memory } = report;
-    let inputs = json!({"registers":registrations(guest, &cfg.initial_regs), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
+    let inputs = json!({"registers":registrations(guest, &cfg.initial_regs, None), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
         json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
             "initial_length":buffer.initial_bytes.len()})
     }).collect::<Vec<_>>()});
     let inspected: Vec<_> =
         inspections.into_iter().map(|(reg, len)| memory(run, reg.id, reg.name, len, cfg.addr_bits)).collect();
     let mut result = json!({"image_sha1":guest.image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
-        "verdict":guest.verdict(&run.verdict, !captured && !include_initial_data), "final_regs":registrations(guest, &run.state.registers), "buffers":buffers(run),
+        "verdict":guest.verdict(&run.verdict, !captured && !include_initial_data), "final_regs":registrations(guest, &run.state.registers, Some(&run.state.observations)), "buffers":buffers(run),
         "inspected_memory":inspected, "contracts":contracts(guest, cfg, include_initial_data), "smt_concretization":checked});
     if !captured && !supplied_memory.is_empty() {
         result["provenance"] = json!(ANALYST_MEM);

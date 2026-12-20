@@ -152,13 +152,12 @@ impl<'a> Engine<'a> {
 // Do not license fault-free loads or assume any register values. Only take
 // a finite expansion: a widened loop still needs the ordinary path bound.
 fn expand(f: &Function, sp: Option<RegId>, limits: RamLimits) -> Result<Option<Function>, String> {
-    use ir_passes::specialize::{Budget, Closed, specialize_closed};
+    use ir_passes::specialize::{Budget, Closed};
     if matches!(header(f), Ok(None)) { return Ok(None); }
     let mut budget = Budget::default();
     budget.max_blocks = budget.max_blocks.min(limits.max_states);
     budget.max_visits_per_block = budget.max_visits_per_block.min(limits.max_blocks);
-    let residual = specialize_closed(f, &Default::default(), &BTreeMap::new(), &ir_passes::ReadOnlyImage::new(&[])?,
-        budget, Closed { stack_pointer: sp, ..Closed::default() }, &mut |_, _| None)?;
+    let residual = ir_passes::specialize(ir_passes::SpecializationInput { function: f, source: &Default::default(), bindings: &BTreeMap::new(), image: &ir_passes::ReadOnlyImage::new(&[])?, budget, calls: Some((Closed { stack_pointer: sp, ..Closed::default() }, &mut |_, _| None)) }, &ir_passes::ObservationContract::canonical(ir_passes::MemoryContract::PreciseFaults, ir_passes::HostBus::GenericBus))?;
     Ok((!residual.stats.budget_hit && matches!(header(&residual.function), Ok(None))).then_some(residual.function))
 }
 

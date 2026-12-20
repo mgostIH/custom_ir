@@ -31,8 +31,9 @@ impl MemoryContract {
                 Self::Normal => RegisterEffect::Preserve,
                 Self::PreciseFaults => RegisterEffect::Observe,
             },
-            // A trapping FP op can expose the current state; successful FP is pure.
-            Op::Fp(_) => RegisterEffect::Observe,
+            // Status writes target a single explicitly bound carrier, not
+            // arbitrary host state. Promotion handles that write directly.
+            Op::Observe(_) | Op::Fp(_) => RegisterEffect::Observe,
             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_) => {
                 RegisterEffect::Clobber
             }

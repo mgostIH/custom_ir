@@ -16,7 +16,7 @@ impl Scope {
 }
 
 /// Number of forwarded slots and whether the traversal ran out of fuel.
-pub(super) fn forward(f: &mut Function, sp: RegId, abi: Option<LeafAbi<'_>>, steps: &mut usize) -> (usize, bool) {
+pub(super) fn forward(f: &mut Function, sp: RegId, abi: Option<LeafAbi<'_>>, observation: &ObservationContract, steps: &mut usize) -> (usize, bool) {
     if spend(steps, f.blocks.len()).is_none() { return (0, true); }
     let mut incoming = vec![0; f.blocks.len()];
     for block in &f.blocks {
@@ -41,7 +41,12 @@ pub(super) fn forward(f: &mut Function, sp: RegId, abi: Option<LeafAbi<'_>>, ste
             match inst.op {
                 // Replay consumes the guarded architectural value, not a
                 // preceding write's possibly undefined SSA carrier.
-                Op::ReadReg(_, Width::B1) => (),
+                Op::Observe(ObservationOp::WriteStatus(slot)) => {
+                    let reg = observation.layout().and_then(|l| l.carrier(slot)).expect("verified slot");
+                    trace.regs.remove(&reg);
+                }
+                Op::Observe(_) => (),
+                Op::ReadReg(reg, _) if observation.layout().is_some_and(|l| l.slot(reg).is_some()) => (),
                 Op::ReadReg(reg, width) => {
                     let id = inst.results[0].id;
                     if let Some(value) = trace.regs.get(&reg) {

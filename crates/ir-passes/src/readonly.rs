@@ -1,10 +1,10 @@
 use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
 use ir_core::{
-    MemoryContract,
+    observation::{Addressing, CommitPoint, IoPolicy, ObservationContract, ReadPolicy},
     ast::*,
     provenance::{Provenance, Site},
-    verify::verify,
+    verify::{verify, verify_observed},
 };
 
 /// Produce an independent L1 view specialized to caller-supplied immutable bytes.
@@ -151,7 +151,7 @@ impl<'a> ReadOnlyImage<'a> {
 
 /// Source locations for unchanged events and terminators in the canonicalized
 /// output. Synthetic and rewritten pure operations are unmapped.
-pub struct ViewSources {
+pub struct Canonicalization {
     pub provenance: Provenance,
     pub terminators: Vec<BlockId>,
     /// Canonical transfers depending on immutable substitutions, including
@@ -173,48 +173,19 @@ pub(super) fn tracked_event(op: &Op) -> bool {
     !op.is_total_pure() && !matches!(op, Op::ReadReg(..) | Op::WriteReg(..))
 }
 
-/// Promote registers and specialize immutable reads in an owned analysis copy,
-/// remapping exact source sites through block removal and fusion. Register
-/// accesses are not tracked events here: the reads nothing uses are dropped.
-pub fn canonicalize_with_sources(
+/// Promote registers and specialize immutable reads, remapping source sites.
+/// Instruction stepping keeps every architectural effect at its original phase.
+pub fn canonicalize(
     f: &mut Function,
     source: &Provenance,
     image: &ReadOnlyImage<'_>,
-) -> Result<ViewSources, String> {
-    canonicalize_registers(f, source, image, MemoryContract::Normal, false)
-}
-
-/// Canonicalization for executable residuals whose faulting accesses expose
-/// the architectural register snapshot as well as the original source PC.
-pub fn canonicalize_faults_with_sources(
-    f: &mut Function,
-    source: &Provenance,
-    image: &ReadOnlyImage<'_>,
-) -> Result<ViewSources, String> {
-    canonicalize_registers(f, source, image, MemoryContract::PreciseFaults, false)
-}
-
-/// Like [`canonicalize_with_sources`], but also commit register values at local
-/// terminators so an intermediate observer can resolve the reaching value.
-pub fn canonicalize_observing_registers_with_sources(
-    f: &mut Function,
-    source: &Provenance,
-    image: &ReadOnlyImage<'_>,
-) -> Result<ViewSources, String> {
-    canonicalize_registers(f, source, image, MemoryContract::Normal, true)
-}
-
-fn canonicalize_registers(
-    f: &mut Function,
-    source: &Provenance,
-    image: &ReadOnlyImage<'_>,
-    contract: MemoryContract,
-    observe_terminators: bool,
-) -> Result<ViewSources, String> {
+    observation: &ObservationContract,
+) -> Result<Canonicalization, super::PassError> {
     transform_with_sources(
-        f, source, Some(contract),
-        |f| super::promote::registers(f, contract, observe_terminators),
-        (!image.is_empty()).then_some(image),
+        f, source, observation, Some(observation),
+        |f| super::promote::registers(f, observation),
+        (!image.is_empty() && observation.addressing() == Addressing::Flat
+            && observation.io() == IoPolicy::Ordinary).then_some(image),
     )
 }
 
@@ -225,8 +196,8 @@ pub fn saturate_with_fact_sources(
     f: &mut Function,
     source: &Provenance,
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
-) -> Result<ViewSources, String> {
-    saturate_with_pack_sources(f, source, facts, super::saturate::RulePacks::CORE)
+) -> Result<Canonicalization, String> {
+    saturate_with_pack_sources(f, source, facts, super::saturate::RulePacks::CORE, &super::CANONICAL)
 }
 
 /// Preserve the same event/exit witnesses when using an opt-in rewrite pack.
@@ -235,8 +206,9 @@ pub fn saturate_with_pack_sources(
     source: &Provenance,
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
-) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, None,
+    observation: &ObservationContract,
+) -> Result<Canonicalization, String> {
+    transform_with_sources(f, source, observation, None,
         |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
 }
 
@@ -247,15 +219,14 @@ pub fn clean_with_pack_sources(
     source: &Provenance,
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
-) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, None,
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
+) -> Result<Canonicalization, String> {
+    saturate_with_pack_sources(f, source, facts, packs, &super::CANONICAL)
 }
 
 /// Clean up dead address computations and unused phis after a promotion whose
 /// caller already remapped the surviving events. No further axioms or rewrites.
-pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, None, |_| Ok(()), None)
+pub fn cleanup_with_sources(f: &mut Function, source: &Provenance, observation: &ObservationContract) -> Result<Canonicalization, String> {
+    transform_with_sources(f, source, observation, None, |_| Ok(()), None)
 }
 
 /// Capture def-use arcs *after* register promotion, before any substitution
@@ -362,17 +333,27 @@ fn pointer_commit(op: &Op) -> bool {
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
-    promotion: Option<MemoryContract>,
+    observation: &ObservationContract,
+    promotion: Option<&ObservationContract>,
     transform: impl FnOnce(&mut Function) -> Result<(), String>,
     image: Option<&ReadOnlyImage<'_>>,
-) -> Result<ViewSources, String> {
-    verify(f)?;
+) -> Result<Canonicalization, String> {
+    verify_observed(f, observation)?;
+    if observation.commits() == CommitPoint::Instruction {
+        // Even a pure window's terminator may be a stop or a delay-slot
+        // phase. Do not fuse its block or discard its original site map.
+        return Ok(Canonicalization {
+            provenance: source.clone(),
+            terminators: (0..f.blocks.len()).map(|i| BlockId(i as u32)).collect(),
+            readonly_transfers: HashSet::new(),
+            folded_writes: BTreeMap::new(),
+        });
+    }
     let keep = |op: &Op| match promotion {
-        Some(MemoryContract::PreciseFaults) => tracked_event(op) || crate::specialize::use_check(op),
-        Some(MemoryContract::Normal) => tracked_event(op),
+        Some(_) => tracked_event(op),
         None => !op.is_total_pure(),
     };
-    let precise_read = |op: &Op| promotion == Some(MemoryContract::PreciseFaults) && matches!(op, Op::ReadReg(..));
+    let precise_read = |op: &Op| promotion.is_some_and(|c| c.reads() == ReadPolicy::Fallible) && matches!(op, Op::ReadReg(..));
     let mut reads = HashMap::new();
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
@@ -407,7 +388,7 @@ fn transform_with_sources(
     if let Some(contract) = promotion {
         super::promote::drop_unused_reads(f, contract);
     }
-    verify(f)?;
+    verify_observed(f, observation)?;
     if origins.len() != f.blocks.len() {
         return Err("analysis view lost block origins".into());
     }
@@ -442,5 +423,5 @@ fn transform_with_sources(
         if affected.contains(&origin.term) { readonly_transfers.insert(id); }
         terminators.push(origin.term);
     }
-    Ok(ViewSources { provenance, terminators, readonly_transfers, folded_writes })
+    Ok(Canonicalization { provenance, terminators, readonly_transfers, folded_writes })
 }

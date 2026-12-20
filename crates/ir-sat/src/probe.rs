@@ -3,7 +3,7 @@
 //! SSA value or event result (including separate havoc and flag observations).
 //! Only total operations enter a cone. No memory, register, ABI or path axioms.
 use std::collections::{HashMap, HashSet};
-use ir_core::{ast::*, provenance::{Provenance, Site}, verify::verify};
+use ir_core::{ast::*, provenance::{Provenance, Site}, verify::verify_observed};
 use ir_eval::pure::eval_pure;
 use sat_smt::{Config, Solver, Term as Word};
 use crate::{path::{SolverBudget, query::{Answer, QueryBudget}}, word};
@@ -259,8 +259,9 @@ fn input_dependent(f: &Function) -> HashSet<ValueId> {
 
 /// Rebind uses only. A multi-output producer stays live for every flag still
 /// consumed. Cleanup removes only dead pure instructions and remaps event PCs.
-pub fn simplify(f: &mut Function, source: &mut Provenance) -> Result<Stats, String> {
-    verify(f)?;
+pub fn simplify(f: &mut Function, source: &mut Provenance, observation: &ir_core::observation::ObservationContract) -> Result<Stats, String> {
+    verify_observed(f, observation)?;
+    if observation.commits() == ir_core::observation::CommitPoint::Instruction { return Ok(Stats::default()); }
     let tracked = input_dependent(f);
     let widths: HashMap<_, _> = f.params.iter().chain(f.blocks.iter().flat_map(|b| &b.params))
         .chain(f.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| &i.results)).map(|b| (b.id, b.width)).collect();
@@ -319,7 +320,7 @@ pub fn simplify(f: &mut Function, source: &mut Provenance) -> Result<Stats, Stri
             for inst in &mut block.insts { for arg in &mut inst.args { replace(arg, &replacements); } }
             block.term.visit_operands_mut(|arg| replace(arg, &replacements));
         }
-        verify(f)?;
+        verify_observed(f, observation)?;
     }
     stats.ticks = shared.work().1;
     Ok(stats)
@@ -344,7 +345,7 @@ mod tests {
               ret
         }")?;
         let original = f.clone();
-        simplify(&mut f, &mut Provenance::new())?;
+        simplify(&mut f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
         assert_eq!(f, original);
         Ok(())
     }
@@ -358,7 +359,7 @@ mod tests {
               ret %p
         }")?;
         let original = f.clone();
-        let stats = simplify(&mut f, &mut Provenance::new())?;
+        let stats = simplify(&mut f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
         assert_eq!(stats.rejected, 1, "{stats:?}");
         assert!(stats.ticks < 65_534, "{stats:?}");
         assert_eq!(f, original);
@@ -379,7 +380,7 @@ mod tests {
                   ret %v
             }}"))?;
             let original = f.clone();
-            let stats = simplify(&mut f, &mut Provenance::new())?;
+            let stats = simplify(&mut f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
             // Each SAT result was queried only after 64/64 matching probes.
             assert_eq!(stats.rejected, rejected, "{stats:?}");
             assert_eq!(f, original);
@@ -407,7 +408,7 @@ mod tests {
               ret %diff
         }")?;
         let before = f.clone();
-        let stats = simplify(&mut f, &mut Provenance::new())?;
+        let stats = simplify(&mut f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
         ir_passes::simplify::simplify(&mut f)?;
         assert!(stats.proved >= 3, "{stats:?}\n{f}");
         let b = &f.blocks[0];

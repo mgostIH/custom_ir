@@ -10,7 +10,7 @@ use ir_core::{
 };
 use ir_eval::{Executable, memory::Ram};
 use ir_passes::{
-    canonicalize,
+    canonical_body,
     saturate::{KnownBits, RulePacks, saturate_with_packs},
     simplify::simplify,
 };
@@ -116,7 +116,7 @@ fn gba_stack_word_rotation_requires_the_opt_in_entry_alignment() -> Result<(), S
         address: Address { context: THUMB, pc: 0x0800_0000 },
         bytes: &0x9801u16.to_le_bytes(),
     })?.function;
-    let canonical = canonicalize(&l0)?;
+    let canonical = canonical_body(&l0, &ir_passes::CANONICAL)?;
     let insts = canonical.blocks.iter().flat_map(|b| &b.insts);
     let rotate = insts.clone().find(|i| i.op == Op::Binary(Binary::Ror)).ok_or("missing lossless rotate")?;
     let read = insts.clone().find(|i| matches!(i.op, Op::ReadMem(_))).ok_or("missing load")?;

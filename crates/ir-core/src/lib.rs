@@ -3,6 +3,7 @@ pub mod bits;
 pub mod fp;
 pub mod io;
 pub mod memory;
+pub mod observation;
 pub use memory::MemoryContract;
 pub mod provenance;
 pub mod smt;

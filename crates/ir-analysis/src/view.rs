@@ -3,6 +3,7 @@
 use arch_common::{Abi, Lifted, Transfer};
 use ir_core::{
     ast::*,
+    observation::{CommitPoint, ObservationContract, ReadPolicy},
     provenance::{Address, Provenance, Site},
 };
 use std::collections::BTreeMap;
@@ -69,35 +70,28 @@ pub(crate) struct Linked {
     pub folded_writes: BTreeMap<Site, ValueId>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Observation {
-    None,
-    Faults,
-    Terminator,
-    Instruction,
-}
+/// Single-step analysis observes the original architectural effect order.
+pub static INSTRUCTION: std::sync::LazyLock<ObservationContract> = std::sync::LazyLock::new(|| {
+    use ir_core::observation::*;
+    ObservationContract::instruction(ExecutionPolicy::new(ir_core::MemoryContract::PreciseFaults,
+        ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus))
+        .expect("ordinary instruction policy")
+});
 
 pub(crate) fn with_sources(
     entry: Address,
     units: &BTreeMap<Address, Lifted>,
     image: &ir_passes::ReadOnlyImage<'_>,
     link_static: impl Fn(Address, BlockId) -> bool,
-    observation: Observation,
+    observation: &ObservationContract,
 ) -> Result<Linked, String> {
-    use ir_passes::{canonicalize_observing_registers_with_sources, canonicalize_with_sources, cleanup_with_sources};
-    let (mut function, source, locations) = if matches!(observation, Observation::Instruction | Observation::Faults) {
+    let (mut function, source, locations) = if observation.commits() == CommitPoint::Instruction
+        || observation.reads() == ReadPolicy::Fallible {
         ir_passes::cfg::link_with_phase_sources(entry, units, link_static)?
     } else {
         ir_passes::cfg::link_with_sources(entry, units, link_static)?
     };
-    let view = match observation {
-        Observation::None => canonicalize_with_sources(&mut function, &source, image)?,
-        Observation::Faults => ir_passes::canonicalize_faults_with_sources(&mut function, &source, image)?,
-        Observation::Terminator => canonicalize_observing_registers_with_sources(&mut function, &source, image)?,
-        // Register promotion may reorder or erase writes that still affect an
-        // intermediate machine phase. Cleanup keeps effect order and identity.
-        Observation::Instruction => cleanup_with_sources(&mut function, &source)?,
-    };
+    let view = ir_passes::canonicalize(&mut function, &source, image, observation)?;
     Ok(Linked {
         function,
         provenance: view.provenance,
@@ -130,7 +124,7 @@ pub fn link_calls(
     for unit in units.values_mut() {
         attach_call(unit, abi.pointer_width)?;
     }
-    ir_passes::canonicalize(&ir_passes::cfg::link(entry, &units)?)
+    ir_passes::canonical_body(&ir_passes::cfg::link(entry, &units)?, &ir_passes::CANONICAL)
 }
 
 /// Consumes a window's call metadata into `Term::Call`, returning the synthesized resume

@@ -58,6 +58,7 @@ pub struct GbaBus<E> {
 }
 
 impl<E: MachineEnv> MachineEnv for GbaBus<E> {
+    fn observations(&mut self) -> Option<&mut ir_eval::ObservationState> { self.inner.observations() }
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         match event {
             Event::ReadMem(address, cpu) => {

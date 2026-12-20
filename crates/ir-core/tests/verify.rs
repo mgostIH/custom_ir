@@ -535,3 +535,45 @@ fn validate_memory_attributes_address_bounds_and_data_widths() {
         }
     }
 }
+
+#[test]
+fn replay_effects_require_the_selected_layout_and_atomic_carrier() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::{ast::RegId, observation::*, text::parse, verify::{verify, verify_with_layout}};
+    let slot = StatusSlot::new(0)?;
+    let other = StatusSlot::new(1)?;
+    assert!(StatusSlot::new(65536).is_err());
+    let binding = StatusBinding::new(slot, RegId(65535));
+    assert!(ReplayLayout::new([binding, StatusBinding::new(other, RegId(65535))], []).is_err());
+    assert!(ReplayLayout::new([binding, StatusBinding::new(slot, RegId(2))], []).is_err());
+    let layout = ReplayLayout::new([binding], [Width::B64])?;
+    let f = parse("fn @replay(%arg:bv64) -> bv1 {
+        entry:
+            require_concrete[bv64] %arg
+            invalidate[0]
+            write_status[0] 1:bv1, 1:bv1
+            require_valid[0]
+            %r:bv1 = read_reg[65535, bv1]
+            ret %r
+    }")?;
+    assert!(verify(&f).is_err());
+    verify_with_layout(&f, &layout)?;
+    assert_eq!(parse(&f.to_string())?, f);
+    for bad in ["require_valid[1]", "invalidate[0] 1:bv1", "write_status[0] 1:bv1",
+        "write_status[0] 1:bv8, 1:bv1", "write_status[0] 1:bv1, 1:bv8",
+        "require_concrete[bv64] 0:bv32", "require_concrete[bv32] 0:bv32",
+        "write_reg[65535, bv1] 1:bv1", "%r:bv1 = read_reg[65535, bv1]",
+        "require_valid[0]\n invalidate[0]\n %r:bv1 = read_reg[65535, bv1]",
+        "require_valid[0]\n barrier[1]\n %r:bv1 = read_reg[65535, bv1]",
+        "%s:bv1 = invalidate[0]"] {
+        let bad_ir = parse(&format!("fn @bad() -> () {{\nentry:\n {bad}\n ret\n}}"))?;
+        assert!(verify_with_layout(&bad_ir, &layout).is_err(), "{bad}");
+    }
+    let policy = ExecutionPolicy::new(ir_core::MemoryContract::PreciseFaults, ReadPolicy::Fallible,
+        Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus);
+    let second = StatusBinding::new(other, RegId(1));
+    let a = ObservationContract::replay(policy, ReplayLayout::new([binding, second], [Width::B32, Width::B64])?)?;
+    let b = ObservationContract::replay(policy, ReplayLayout::new([second, binding], [Width::B64, Width::B32])?)?;
+    assert_eq!(a.descriptor(), b.descriptor());
+    assert_ne!(a.descriptor(), ObservationContract::instruction(policy)?.descriptor());
+    Ok(())
+}

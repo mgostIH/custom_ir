@@ -241,7 +241,7 @@ fn mark_possible_constants(f: &Function, abi: &Abi<'_>, calls: &mut [Call]) -> b
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                 | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_)
-                | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
             }
         }
         flow
@@ -1144,7 +1144,7 @@ fn deciding<I: Iterator<Item = RegId>>(
                     _ if clobbers_registers(&inst.op) => regs.clear(),
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
                     | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
-                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_)
+                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_)
                     | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
                 for result in &inst.results {

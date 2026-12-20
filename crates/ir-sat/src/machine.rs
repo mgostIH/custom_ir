@@ -270,7 +270,6 @@ pub struct Tick<'a> {
     pub registers: &'a BTreeMap<RegId, u64>,
     pub states: &'a [(Location, Width)],
     pub observe: &'a [(Location, Width)],
-    pub validity: &'a [RegId],
     pub initial_state: &'a [u64],
     pub endian: Endian,
     pub memory: &'a [(u64, Width, u64)],
@@ -782,7 +781,7 @@ impl Oracle {
                     Op::ReadReg(..)
                     | Op::WriteReg(..)
                     | Op::ReadInput(..)
-                    | Op::Havoc(_)
+                    | Op::Havoc(_) | Op::Observe(_)
                     | Op::Trap(_)
                     | Op::Barrier(_)
                     | Op::DeviceRead(..)
@@ -917,12 +916,6 @@ impl Oracle {
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
-                        for &reg in c.validity {
-                            let t = me.q.terms();
-                            let bit = resize(t, *p.regs.get(&reg).unwrap_or(&zero), 1);
-                            let valid = word::is_set(t, bit);
-                            me.require(p.guard, valid, "undefined architectural state at tick return")?;
-                        }
                         let mut read = |&(location, width): &(Location, Width)| match location {
                             Location::Ram(addr) => {
                                 let a = me.q.terms().bv_u64(addr, 64);
@@ -1069,7 +1062,7 @@ mod tests {
                 results: &BTreeMap::new(), return_address: TickReturn::SyntheticLink { reg: RegId(1), context: ContextId(0) },
                 entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
                 tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
-                states: &[(Location::Ram(16), Width::B8)], observe: &[cell], validity: &[],
+                states: &[(Location::Ram(16), Width::B8)], observe: &[cell],
                 initial_state: &[0], endian: Endian::Little, memory: &[], cells: &[],
                 initial_data: &[], axes: &[], immutable: &[], protected_code: &[],
             };

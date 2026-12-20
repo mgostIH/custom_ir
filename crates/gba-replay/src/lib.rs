@@ -14,7 +14,7 @@ use ir_analysis::value::optimize_with_facts;
 use ir_core::{ast::{Function, Operand, Term}, provenance::{Address, Site}};
 use ir_cranelift::Native;
 use ir_eval::{Executable, Exit, Step as EvalStep};
-use ir_passes::{MemoryContract, canonicalize_with_contract};
+use ir_passes::{MemoryContract};
 use machine::{Observe, StepHost};
 use ram::{FastWindows, Ram, check_bus};
 use std::{collections::{BTreeMap, btree_map::Entry}, fmt};
@@ -135,7 +135,7 @@ pub fn lift_step(step: &Step) -> Result<Lifted, String> {
 impl Programs {
     fn lift(step: &Step) -> Result<Self, String> {
         let l0 = lift_step(step)?.function;
-        let canonical = canonicalize_with_contract(&l0, MemoryContract::PreciseFaults)?;
+        let canonical = ir_passes::canonical_body(&l0, &ir_passes::ObservationContract::canonical(MemoryContract::PreciseFaults, ir_passes::HostBus::GenericBus))?;
         let facts = optimize_with_facts(canonical.clone())?;
         let audit = native::instrument(&facts)?;
         Ok(Self { l0, canonical, facts, audit })

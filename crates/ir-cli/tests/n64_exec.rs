@@ -499,7 +499,7 @@ fn sat_checks_the_real_acyclic_switch_guard_and_finds_an_off_by_one() -> Result<
     let original = guard(&bytes)?;
     let contract = MemoryContract::PreciseFaults;
     for optimized in [
-        ir_passes::canonicalize_with_contract(&original, contract)?,
+        ir_passes::canonical_body(&original, &ir_passes::ObservationContract::canonical(contract, ir_passes::HostBus::GenericBus))?,
         ir_passes::optimize_with_contract(&original, contract)?,
     ] {
         assert!(equivalence_with_contract(&original, &optimized, contract)?.is_none());

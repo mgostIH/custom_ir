@@ -380,7 +380,7 @@ fn thumb_rotated_halfword_table_index_does_not_assume_a_valid_id() -> Result<(),
         };
         units.insert(address, Gba.lift(Window { address, bytes })?);
     }
-    let f = ir_passes::canonicalize(&ir_passes::cfg::link(entry, &units)?)?;
+    let f = ir_passes::canonical_body(&ir_passes::cfg::link(entry, &units)?, &ir_passes::CANONICAL)?;
     let values = analyze(&f)?;
     let insts = &f.blocks[0].insts;
     let rotations: Vec<_> = insts

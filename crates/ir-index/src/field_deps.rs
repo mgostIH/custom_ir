@@ -225,7 +225,7 @@ impl<'a> Slice<'a> {
                         }
                     }
                 }
-                Op::ReadInput(..) | Op::Havoc(_) | Op::DeviceRead(..) | Op::WriteReg(..) | Op::WriteMem(_)
+                Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_) | Op::DeviceRead(..) | Op::WriteReg(..) | Op::WriteMem(_)
                 | Op::Trap(_) | Op::Barrier(_) | Op::DeviceWrite(..) => {}
                 Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
                 | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) => pending.extend(&inst.args),

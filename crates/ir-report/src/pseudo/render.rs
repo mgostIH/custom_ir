@@ -1467,8 +1467,8 @@ impl<'a> Listing<'a, '_, '_> {
             (Op::Trunc(w), _) => write!(out, "trunc{}", w.bits())?,
             (Op::LaneMap { lane, op }, _) => write!(out, "lane_map<{lane}, {}>", op.name())?,
             (Op::ByteSelect, _) => write!(out, "byte_select<{}>", inst.results[0].width)?,
-            (Op::Fp(fp), _) => {
-                let op = Inst { op: Op::Fp(*fp), args: Vec::new(), results: Vec::new() };
+            (Op::Fp(_) | Op::Observe(_), _) => {
+                let op = Inst { op: inst.op.clone(), args: Vec::new(), results: Vec::new() };
                 write!(out, "{op}")?;
             }
             (Op::ReadInput(id, w), _) => write!(out, "read_input[{id}, {w}]")?,
