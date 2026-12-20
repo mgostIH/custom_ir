@@ -1438,7 +1438,10 @@ fn check_reentry_diagnostic(helper_reenters: bool) -> Result<(), Box<dyn std::er
         let row = &projected["observations"][0];
         assert_eq!(projected["contract"]["open_cfg_reason"], "receipt has no transitive control proof excluding re-entry", "{projected}");
         assert_eq!(row["decision"], "open_cfg", "{projected}");
-        assert!(row["outer"].is_null() && row["lifted_cfg_outer"].is_object(), "{projected}");
+        assert!(row["outer"].is_null() && row["lifted_cfg"]["property"]["outer"].is_object(), "{projected}");
+        assert_eq!(row["status"], "unknown");
+        assert_eq!(row["lifted_cfg"]["status"], "proved");
+        assert_eq!(row["reasons"][0]["kind"], "receipt_without_closed_control");
         return Ok(());
     }
     assert_eq!(plain["contract"]["open_cfg_at"], json!([1,0x08000106]), "{plain}");

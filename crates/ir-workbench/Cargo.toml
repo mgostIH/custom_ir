@@ -5,12 +5,23 @@ edition.workspace = true
 
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
+arch-x86 = { path = "../lifters/arch-x86" }
+gba-image = { path = "../gba-image" }
+ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
+ir-image = { path = "../ir-image" }
 ir-index = { path = "../ir-index" }
+ir-passes = { path = "../ir-passes" }
 ir-protocol = { path = "../ir-protocol" }
 ir-runtime = { path = "../ir-runtime" }
+ir-sat = { path = "../ir-sat" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+ir-eval = { path = "../ir-eval" }
 
 [lints]
 workspace = true

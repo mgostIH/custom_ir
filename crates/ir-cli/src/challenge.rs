@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc};
 use arch_common::{Abi, Lifter};
 use ir_core::{ast::{BlockId, Function, Op}, provenance::{Address, Provenance, Site}};
 use ir_index::{GuestSite, overlay::{HypothesisEntry, Overlay, OverlayProvenance, PcSelector}, trace::{self, Trace}};
-use ir_sat::check::{self as sat, BigInt, CheckOptions, Cmp, RegisterAtom, Scope, SiteReachability, Verdict};
+use ir_sat::check::{BigInt, Cmp, RegisterAtom};
+use ir_workbench::claim;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -362,7 +363,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
         overlay.check_image(image.image.digest(), false)?;
         overlay.check_base(Some(image.image.load_base()))?;
     }
-    let (limits, replay_steps, aligned) = (settings.limits, settings.replay_steps, settings.aligned);
+    let (limits, replay_steps) = (settings.limits, settings.replay_steps);
     let required = request.require_reachable || settings.require_reachable;
     let flat = !settings.private_stack;
     image.with_subject(target, settings, true, |subject, arch, budget| {
@@ -392,67 +393,22 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
         data["site"] = json!(site);
         data["address"] = json!(address);
         data["phase"] = "pre_effect".into();
-        let scope = Scope::new(&subject.prepared, limits).with_replay_steps(replay_steps).with_solver_budget(budget);
-        if aligned && let Err(reason) = check::check_alignment_at(&scope, [site]) {
-            data["verdict"] = "unknown".into();
-            data["reason"] = reason.into();
-            return Ok(Report { data, outcome: Outcome::Unknown });
-        }
-        let result = sat::assert_registers_before(&scope, site, &atoms, CheckOptions { require_reachable: required })?;
-        // The modeled paths can witness a run. Their absence cannot establish
-        // a machine-wide claim if a transfer could lead to unmodeled paths.
-        let closure_issue = if matches!(&result.verdict, Verdict::Proved) || result.site_reachability == SiteReachability::Unreachable {
-            match check::open_transfer(subject, image.abi()) {
-                Ok(None) => None,
-                Ok(Some(open)) => {
-                    data["open_cfg_at"] = json!(open.source.map(ir_analysis::Pc::from));
-                    data["open_cfg_target"] = json!(open.call.map(|call| ir_analysis::Pc::from(call.original_target)));
-                    let mut reason = open.to_string();
-                    if flat && open.source == Some(address) && let Some(block) = open.block
-                        && matches!(f.blocks[block.0 as usize].term, ir_core::ast::Term::IndirectJump { .. })
-                        && let Some([inst]) = subject.provenance.get(&Site::Term(block)).map(AsRef::as_ref)
-                        && ir_index::display::ReturnEncoding::is_native(image.abi(), inst) {
-                        reason.push_str("; a machine return may need --private-stack");
-                    }
-                    Some(reason)
-                }
-                Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
+        let result = claim::check_registers(subject,site,&atoms,claim::QueryLimits {
+            limits, budget:Some(budget),replay_steps:Some(replay_steps),require_reachable:required,..Default::default()
+        })?;
+        let outcome = result.outcome();
+        let issue = result.decision().issue();
+        let Value::Object(fields) = result.into_record() else { unreachable!("check record") };
+        data.as_object_mut().expect("challenge report").extend(fields);
+        if let Some(open) = issue {
+            data["open_cfg_at"] = json!(open.source.map(ir_analysis::Pc::from));
+            data["open_cfg_target"] = json!(open.call.map(|call| ir_analysis::Pc::from(call.original_target)));
+            if flat && open.source == Some(address) && let Some(block) = open.block
+                && matches!(f.blocks[block.0 as usize].term, ir_core::ast::Term::IndirectJump { .. })
+                && let Some([inst]) = subject.provenance.get(&Site::Term(block)).map(AsRef::as_ref)
+                && ir_index::display::ReturnEncoding::is_native(image.abi(), inst) {
+                data["reason"] = format!("{open}; a machine return may need --private-stack").into();
             }
-        } else { None };
-        let reachability = result.site_reachability;
-        if let Some(why) = result.reachability_unknown { data["reachability_reason"] = why.to_string().into(); }
-        let reachability = if reachability == SiteReachability::Unreachable && let Some(reason) = &closure_issue {
-            data["reachability_reason"] = json!(reason);
-            SiteReachability::Undetermined
-        } else { reachability };
-        data["site_reachability"] = reachability.as_str().into();
-        if let Some(witness) = &result.reachability_witness { data["reachability_witness"] = check::witness_json(witness); }
-        let (verdict, mut outcome) = match result.verdict {
-            Verdict::Proved if closure_issue.is_some() => {
-                data["reason"] = json!(closure_issue);
-                ("unknown", Outcome::Unknown)
-            }
-            Verdict::Proved => ("proved", Outcome::Holds),
-            Verdict::Witnessed(witness) => {
-                data["counterexample"] = check::witness_json(&witness);
-                let mut registers = Vec::new();
-                for atom in &atoms { if !registers.contains(&atom.register.0) { registers.push(atom.register.0); } }
-                data["counterexample"]["value_registers"] = json!(registers);
-                ("refuted", Outcome::Refuted)
-            }
-            Verdict::Unknown(why) => {
-                data["reason"] = why.to_string().into();
-                ("unknown", Outcome::Unknown)
-            }
-        };
-        data["verdict"] = verdict.into();
-        if required {
-            let status = match reachability {
-                SiteReachability::Witnessed => "met",
-                SiteReachability::Unreachable => { outcome = outcome.max(Outcome::Refuted); "not_met" }
-                SiteReachability::Undetermined => { outcome = Outcome::Unknown; "undetermined" }
-            };
-            data["reachability_requirement"] = status.into();
         }
         Ok(Report { data, outcome })
     })

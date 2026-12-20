@@ -80,7 +80,8 @@ pub(super) fn scan(
 ) -> Result<RomTableReport, String> {
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
-    let verified = image.image.audit_boot_ranges(&index.header)?;
+    image.image.check_index(&index.header)?;
+    let memory = ir_workbench::claim::MachineMemory::for_audit(image.image,index)?;
     let verified_boot = match index.header.semantic_contract.admission.readonly_sha256 {
         Some(expected) => image.image.verify_boot_ranges(
             &index.header.semantic_contract.boot_rodata,
@@ -89,7 +90,7 @@ pub(super) fn scan(
         )?,
         None => None,
     };
-    let admission = image.audit_admission(index, verified.as_ref());
+    let admission = memory.audit_admission(index);
     let boot = &index.header.semantic_contract.boot_rodata;
     let candidates = rom_table_candidates(index, &selected, admission.token());
     let mut report = RomTableReport { numeric_admitted: admission.token().is_some(), numeric_rejection: admission.rejection(),

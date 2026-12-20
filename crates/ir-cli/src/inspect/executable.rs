@@ -10,7 +10,6 @@ use ir_core::provenance::Address;
 use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
 use ir_report::dossier::{Image, ReadonlyContract};
-use ir_image::ImageMapping;
 
 use super::{Inspection, index::ImportRef, options::Options};
 use arch_common::MachineTarget;
@@ -120,13 +119,7 @@ pub(crate) fn elf_start(image: &elf::Executable, at: Address) -> bool {
         || (at.context == LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc))))
 }
 
-pub(crate) fn elf_decode(
-    image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
-) -> Result<Option<Lifted>, String> {
-    let end = image.extent(root).map(|length| root.pc.saturating_add(length));
-    if end.is_some() && at.pc < root.pc { return Ok(None); }
-    image.decode(at, end, lifter)
-}
+pub(crate) use ir_workbench::claim::receipts::{elf_decode,elf_body_bytes,pe_body_bytes};
 
 pub(crate) fn admitted_elf_decode(
     image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
@@ -158,34 +151,6 @@ pub(super) fn admitted_decode(
 pub(super) fn specialization_origin(kind: Kind, base: u64, mxcsr: bool) -> String {
     format!("x86-64 {} at base {base:#x}: eval immutable mappings only; no synthetic import bytes or thunk redirects; assumes 48-bit canonical dynamic data spans and near control targets{}",
         kind.name(), if mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" })
-}
-
-fn file_body<'a>(raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64, loaded: &[u8]) -> Result<&'a [u8], String> {
-    let body = mappings.iter().find_map(|mapping| {
-        let offset = entry.pc.checked_sub(mapping.guest.pc)?;
-        if entry.context != mapping.guest.context || offset.checked_add(len)? > mapping.len { return None; }
-        let begin = usize::try_from(mapping.file_offset.checked_add(offset)?).ok()?;
-        raw.get(begin..begin.checked_add(usize::try_from(len).ok()?)?)
-    }).ok_or_else(|| format!("receipt extent is not file-backed executable code at {entry:?}"))?;
-    if len == 0 || body != loaded {
-        return Err(format!("receipt code does not match the loaded bytes at {entry:?}"));
-    }
-    Ok(body)
-}
-
-pub(crate) fn elf_body_bytes<'a>(image: &elf::Executable, raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64) -> Result<&'a [u8], String> {
-    if image.extent(entry) != Some(len) { return Err(format!("receipt extent differs from the ELF function at {entry:?}")); }
-    let actual = image.bytes(entry.pc).and_then(|bytes| bytes.get(..usize::try_from(len).ok()?))
-        .ok_or_else(|| format!("receipt extent is not mapped at {entry:?}"))?;
-    file_body(raw, mappings, entry, len, actual)
-}
-
-pub(crate) fn pe_body_bytes<'a>(image: &pe::Executable, raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64) -> Result<&'a [u8], String> {
-    if image.extent(entry) != Some(len) {
-        return Err(format!("receipt extent differs from the PE function at {entry:?}"));
-    }
-    let actual = image.code_bytes(entry, len).ok_or_else(|| format!("receipt extent is not executable at {entry:?}"))?;
-    file_body(raw, mappings, entry, len, actual)
 }
 
 pub(crate) struct PeDecoder<'a> {
@@ -404,7 +369,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 local_tables: Some(local_tables),
             }, elf_listing_decoder(image, &lifter, options, scoped));
             if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
+                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref())
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }
@@ -480,7 +445,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 }, |root, at| decoder.decode(root, at, purpose))
             };
             if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
+                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref())
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }

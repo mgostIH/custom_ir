@@ -1224,10 +1224,19 @@ name = "ir-workbench"
 version = "0.1.0"
 dependencies = [
  "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "arch-x86",
+ "gba-image",
+ "ir-analysis",
  "ir-core",
+ "ir-eval",
+ "ir-image",
  "ir-index",
+ "ir-passes",
  "ir-protocol",
  "ir-runtime",
+ "ir-sat",
  "serde",
  "serde_json",
 ]

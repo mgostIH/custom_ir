@@ -4,7 +4,7 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 use arch_common::Lifted;
 use ir_core::{ast::{BlockId, Inst, ObservationOp, Op, Operand, Width}, provenance::{Address, Site}};
 use ir_eval::sandbox::ResolvedFunction;
-use ir_passes::{ReadOnlyImage, canonicalize, cfg};
+use ir_passes::{cfg};
 
 pub(super) const MAX_BLOCKS: usize = 4096;
 
@@ -70,20 +70,7 @@ pub(super) fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> Result<(), S
     Ok(())
 }
 
-/// Normalize reads of one machine instruction before linking. A zeroing
-/// XOR has no input; an earlier instruction reading that register still
-/// must fault if it is unbound. Every output site has the same source PC.
-pub(super) fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
-    let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
-    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
-    unit.provenance.clear();
-    for (id, block) in unit.function.blocks.iter().enumerate() {
-        let id = BlockId(id as u32);
-        unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
-        unit.provenance.insert(Site::Term(id), bundle.clone());
-    }
-    Ok(())
-}
+pub(super) use ir_workbench::eval_status::normalize_x86;
 
 pub(super) fn body(
     entry: Address, width: Width, x86: bool, mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,

@@ -1,67 +1,7 @@
 use std::path::Path;
-
 use ir_sat::path::Limits;
-
-use super::{
-    BoundImage,
-    parse::{AssertionAtom, assertion, site},
-};
+use super::{BoundImage,CheckQuery,CheckKind};
 use crate::format::TextFormat;
-
-/// A query with its observation site separate from its operands.
-/// Names and registers are resolved only after preparing the subject.
-#[derive(Debug)]
-pub(crate) enum CheckQuery<'a> {
-    Reach { block: &'a str },
-    Bounds { block: &'a str, operand: &'a str },
-    Assert { block: &'a str, clauses: Vec<Vec<AssertionAtom<'a>>> },
-    DependsOn { block: &'a str, operand: &'a str, input: &'a str },
-    Sink { selector: &'a str },
-}
-
-impl CheckQuery<'_> {
-    fn kind(&self) -> CheckKind {
-        match self {
-            Self::Reach { .. } => CheckKind::Reach,
-            Self::Bounds { .. } => CheckKind::Bounds,
-            Self::Assert { .. } => CheckKind::Assert,
-            Self::DependsOn { .. } => CheckKind::DependsOn,
-            Self::Sink { .. } => CheckKind::Sink,
-        }
-    }
-}
-
-/// Shared decoding for the two input spellings: a separate block or BLOCK:QUERY.
-#[derive(Clone, Copy)]
-pub(crate) enum CheckKind {
-    Reach,
-    Bounds,
-    Assert,
-    DependsOn,
-    Sink,
-}
-
-impl CheckKind {
-    pub(crate) fn parse<'a>(self, block: Option<&'a str>, query: &'a str) -> Result<CheckQuery<'a>, String> {
-        let (block, operand) = match (self, block) {
-            (Self::Reach, None) => return Ok(CheckQuery::Reach { block: query }),
-            (Self::Sink, None) => return Ok(CheckQuery::Sink { selector: query }),
-            (Self::Reach | Self::Sink, Some(_)) => return Err("use query alone for reach or sink".into()),
-            (_, Some(block)) if block.contains(':') => return Err("expected a single block selector".into()),
-            (_, Some(block)) => (block, query),
-            (_, None) => site(query)?,
-        };
-        match self {
-            Self::Bounds => Ok(CheckQuery::Bounds { block, operand }),
-            Self::Assert => assertion(block, operand).map(|clauses| CheckQuery::Assert { block, clauses }),
-            Self::DependsOn => {
-                let (operand, input) = operand.split_once(':').ok_or("expected BLOCK:%VALUE:INPUT")?;
-                Ok(CheckQuery::DependsOn { block, operand, input })
-            }
-            Self::Reach | Self::Sink => unreachable!("handled above"),
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) enum SeedOutput<'a> {

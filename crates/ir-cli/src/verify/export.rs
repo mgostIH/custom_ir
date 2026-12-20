@@ -1,6 +1,6 @@
 //! Acquire original windows from the paired executable map. A package only
 //! proposes roots: no stored function is accepted as machine code.
-use super::{cli::GuardedReturn, load};
+use super::cli::GuardedReturn;
 use gba_image::ExecutableRom;
 use ir_core::{
     ast::{Function, Operand, RegId, Term, Width},
@@ -12,7 +12,6 @@ use ir_sat::{
     spec::{Contract, Output, WordInit},
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
     path::Path,
     sync::Arc,
 };
@@ -23,30 +22,7 @@ pub(super) struct Prepared {
     pub admitted: Option<Plan>,
 }
 
-pub(crate) fn windows(
-    entry: Address,
-    budget: usize,
-    width: Width,
-    mut decode: impl FnMut(Address) -> Result<Option<arch_common::Lifted>, String>,
-) -> Result<Vec<Address>, String> {
-    let mut pending = VecDeque::from([entry]);
-    let mut seen = BTreeSet::from([entry]);
-    let mut windows = Vec::new();
-    while let Some(at) = pending.pop_front() {
-        let mut unit = decode(at)?.ok_or_else(|| format!("unmapped machine window {at:?}"))?;
-        if windows.len() == budget {
-            return Err(format!("lift window budget exhausted at {at:?}"));
-        }
-        ir_analysis::view::attach_call(&mut unit, width)?;
-        for (_, next) in ir_passes::cfg::window_exits(at, &unit)?.1 {
-            if seen.insert(next) {
-                pending.push_back(next);
-            }
-        }
-        windows.push(at);
-    }
-    Ok(windows)
-}
+pub use ir_workbench::claim::receipts::{windows,gba_program};
 
 pub(super) fn prepare(
     cart: &ExecutableRom<'_, '_>,
@@ -110,22 +86,6 @@ pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn)
     )?);
     c.outputs.clear();
     Ok(())
-}
-
-/// Resolve a proof subject from the current paired ROM, preserving machine
-/// calls and provenance for clients that bind cuts to ELF addresses.
-pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> Result<Program, Refusal> {
-    let code = load::executable_map(cart)?;
-    let sites = windows(at, budget, Width::B32, |addr| code.decode(addr, &arch_gba::Gba))?;
-    Ok(Program::linked(
-        MachineKind::GbaAapcs,
-        &arch_common::abi::AAPCS,
-        &arch_gba::Gba,
-        gba_image::ROM,
-        cart.image_bytes(),
-        at,
-        &sites,
-    )?.restrict_code(cart.code_ranges())?)
 }
 
 /// Resolve an x86-64 SysV ELF64 proof subject from the immutable binary map.

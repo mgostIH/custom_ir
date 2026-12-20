@@ -29,7 +29,9 @@ pub fn consume(checkout: &Path, receipts: &Path) -> Result<(),Box<dyn std::error
     let row = &check["observations"][0];
     assert_eq!(row["evidence_kind"],"inconclusive_open_cfg","{check}");
     assert!(row["outer"].is_null());
-    assert_eq!(row["lifted_cfg_outer"]["unsigned"],json!([0,24]),"{row}");
+    assert_eq!(row["lifted_cfg"]["property"]["outer"]["unsigned"],json!([0,24]),"{row}");
+    assert_eq!(row["status"],"unknown","{row}");
+    assert_eq!(row["lifted_cfg"]["status"],"proved","{row}");
     assert_eq!(row["site_reachability"],"witnessed","{row}");
     assert_eq!(row["reachability_witness"]["provenance"],"original_body_replay","{row}");
     let mut mcp = Command::new(exe).args(["mcp","--real",checkout,"--project",package])

@@ -180,7 +180,7 @@ fn render_status(
     status: Result<ReportStatus, check::AnalysisError>,
 ) -> Result<(), String> {
     match status {
-        Ok(ReportStatus::Verdict(_)) => Ok(()),
+        Ok(ReportStatus::Verdict(..)) => Ok(()),
         Ok(ReportStatus::QueryError(_)) if format == Format::Json => {
             context.query_error = true;
             Ok(())

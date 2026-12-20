@@ -588,7 +588,7 @@ fn ordinary_machine_queries_scope_proofs_but_keep_counterexamples() {
             assert_eq!(row["evidence_kind"], "inconclusive_open_cfg");
             if flag == "--bounds" {
                 assert!(row["outer"].is_null());
-                assert_eq!(row["lifted_cfg_outer"]["unsigned"], json!([7, 7]));
+                assert_eq!(row["lifted_cfg"]["property"]["outer"]["unsigned"], json!([7, 7]));
             }
         } else {
             assert_eq!(row["replayed"], true);
@@ -644,12 +644,14 @@ fn open_loop_retains_instruction_replay_but_scopes_universal_results() {
         let steps = row["tactics"].as_array().expect("tactics");
         if code == 2 {
             assert_eq!(row["verdict"], "unknown", "{row}");
-            assert_eq!(row["proof_scope"], "lifted_cfg_only");
+            assert_eq!(row["scope"], "machine");
+            assert_eq!(row["status"], "unknown");
+            assert_eq!(row["lifted_cfg"]["status"], "proved");
             assert!(row["reason"].as_str().expect("reason").contains("unresolved indirect jump"));
             assert!(steps.iter().any(|s| s["tactic"] != "entry_replay" && s["contributed"] == false), "{row}");
             if flag == "--bounds" {
-                assert!(row["outer"].is_null() && row["lifted_cfg_outer"].is_object());
-                assert_eq!(row["projection_exact"], false);
+                assert!(row["outer"].is_null() && row["lifted_cfg"]["property"]["outer"].is_object());
+                assert!(row["projection_exact"].is_null());
             }
         } else {
             assert_eq!(row["verdict"], if code == 1 { "refuted" } else { "reachable" });

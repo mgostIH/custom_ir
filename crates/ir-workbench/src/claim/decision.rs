@@ -1,0 +1,460 @@
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct SubjectOwner(Arc<()>);
+impl SubjectOwner {
+    pub fn new(prepared: &PreparedFunction<'_, '_>) -> Self {
+        Self(Arc::clone(prepared.owner()))
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The observation and its domain are part of the proof, not annotations
+/// supplied later by the consumer of a report.
+pub struct BoundStatement {
+    owner: SubjectOwner,
+    query: String,
+    sites: Vec<Site>,
+    observation: Property,
+    assumptions: Domain,
+}
+#[derive(Clone, Debug)]
+pub struct Domain {
+    pub ordinary_ram: bool,
+    pub private_stack: bool,
+    pub aligned_loads: bool,
+    pub default_mxcsr: bool,
+    pub premises: Vec<Premise>,
+}
+impl BoundStatement {
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    pub fn sites(&self) -> &[Site] {
+        &self.sites
+    }
+    pub fn observation(&self) -> Property {
+        self.observation
+    }
+    pub fn assumptions(&self) -> &Domain {
+        &self.assumptions
+    }
+    pub(super) fn bind(
+        subject: Subject<'_, '_>,
+        query: String,
+        sites: Vec<Site>,
+        observation: Property,
+        ranges: &[(RegId, AbsVal)],
+    ) -> Self {
+        let mut premises = subject.machine().map(|s| s.premises.clone()).unwrap_or_default();
+        if !ranges.is_empty() {
+            premises.push(Premise::CallerRanges(ranges.to_vec()));
+        }
+        let assumptions = Domain {
+            ordinary_ram: subject.prepared.ordinary_ram(),
+            private_stack: subject.prepared.frame().is_some(),
+            aligned_loads: subject.aligned(),
+            default_mxcsr: subject.machine().is_some_and(|s| s.mxcsr),
+            premises,
+        };
+        Self {
+            owner: subject.owner().clone(),
+            query,
+            sites,
+            observation,
+            assumptions,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Property {
+    Unreachable,
+    Assertion,
+    Bounds,
+    LoopInvariant,
+    Independent,
+    UnreadRegister,
+    SinkAbsence,
+    SinkOperands,
+    SinkInventory,
+    ExcludedBranch,
+    GuardComplement,
+    Equivalent,
+    Reachable,
+    Counterexample,
+    Dependent,
+    Divergence,
+}
+
+pub struct ProvedOnLiftedCfg {
+    statement: BoundStatement,
+    proof: LocalProof,
+}
+struct LocalProof {
+    method: &'static str,
+    facts: Value,
+}
+struct ClosedControl(SubjectOwner);
+struct ConditionalControl(SubjectOwner);
+struct NonEmptyPremises {
+    first: Premise,
+    rest: Vec<Premise>,
+}
+
+pub struct ProvedOnMachine {
+    local: ProvedOnLiftedCfg,
+    closure: ClosedControl,
+}
+pub struct ConditionalClaim {
+    local: ProvedOnLiftedCfg,
+    premises: NonEmptyPremises,
+    control: ConditionalControl,
+}
+pub struct WitnessClaim {
+    statement: BoundStatement,
+    replay: Vec<Witness>,
+    scope: &'static str,
+}
+pub struct Inconclusive {
+    reasons: NonEmptyReasons,
+    local: Option<ProvedOnLiftedCfg>,
+}
+struct NonEmptyReasons(Failure);
+
+#[derive(Debug)]
+pub enum Failure {
+    Control(ControlIssue),
+    Solver(check::Unknown),
+    Unsupported(String),
+}
+impl Failure {
+    fn record(&self) -> Value {
+        let kind = match self {
+            Self::Control(issue) => return issue.record(),
+            Self::Solver(check::Unknown::Budget(_)) => "budget",
+            Self::Solver(check::Unknown::Replay(_)) => "replay",
+            Self::Solver(check::Unknown::Imprecise(_)) => "imprecise",
+            Self::Solver(check::Unknown::Incomplete(_)) => "incomplete",
+            Self::Solver(check::Unknown::Loop) => "loop",
+            Self::Solver(check::Unknown::Unsupported) | Self::Unsupported(_) => "unsupported",
+        };
+        json!({"kind":kind,"detail":self.to_string()})
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Control(issue) => issue.fmt(f),
+            Self::Solver(why) => why.fmt(f),
+            Self::Unsupported(s) => f.write_str(s),
+        }
+    }
+}
+impl ProvedOnLiftedCfg {
+    pub fn statement(&self) -> &BoundStatement {
+        &self.statement
+    }
+    pub fn method(&self) -> &'static str {
+        self.proof.method
+    }
+    pub fn facts(&self) -> &Value {
+        &self.proof.facts
+    }
+}
+impl ProvedOnMachine {
+    pub fn local(&self) -> &ProvedOnLiftedCfg {
+        debug_assert!(self.closure.0.same(&self.local.statement.owner));
+        &self.local
+    }
+}
+impl ConditionalClaim {
+    pub fn local(&self) -> &ProvedOnLiftedCfg {
+        debug_assert!(self.control.0.same(&self.local.statement.owner));
+        &self.local
+    }
+    pub fn premises(&self) -> impl Iterator<Item = &Premise> {
+        std::iter::once(&self.premises.first).chain(&self.premises.rest)
+    }
+}
+impl WitnessClaim {
+    pub fn statement(&self) -> &BoundStatement {
+        &self.statement
+    }
+    pub fn witnesses(&self) -> &[Witness] {
+        &self.replay
+    }
+    pub fn scope(&self) -> &'static str {
+        self.scope
+    }
+}
+impl Inconclusive {
+    pub fn reason(&self) -> &Failure {
+        &self.reasons.0
+    }
+    pub fn local(&self) -> Option<&ProvedOnLiftedCfg> {
+        self.local.as_ref()
+    }
+}
+
+pub enum Decision {
+    Machine(ProvedOnMachine),
+    Conditional(ConditionalClaim),
+    Lifted(ProvedOnLiftedCfg),
+    Witnessed(WitnessClaim),
+    Unknown(Inconclusive),
+}
+impl Decision {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Machine(_) | Self::Lifted(_) => "proved",
+            Self::Conditional(_) => "conditional",
+            Self::Witnessed(_) => "witnessed",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+    pub fn issue(&self) -> Option<ControlIssue> {
+        if let Self::Unknown(c) = self
+            && let Failure::Control(issue) = c.reason()
+        {
+            Some(*issue)
+        } else {
+            None
+        }
+    }
+    pub fn local(&self) -> Option<&ProvedOnLiftedCfg> {
+        match self {
+            Self::Machine(p) => Some(p.local()),
+            Self::Conditional(c) => Some(c.local()),
+            Self::Lifted(p) => Some(p),
+            Self::Witnessed(_) => None,
+            Self::Unknown(c) => c.local(),
+        }
+    }
+}
+
+pub(super) enum Evidence {
+    Universal(Property),
+    Replayed(Property, Vec<Witness>),
+    Incomplete(Failure),
+}
+
+/// The only promotion boundary. Do not accept a projection verdict or an
+/// externally supplied certificate. Check the live owner even in release.
+pub(super) fn decide(
+    statement: BoundStatement,
+    method: &'static str,
+    facts: Value,
+    evidence: Evidence,
+    control: &ControlAssessment<'_>,
+) -> Result<Decision, String> {
+    let unknown = |reason, local| {
+        Decision::Unknown(Inconclusive {
+            reasons: NonEmptyReasons(reason),
+            local,
+        })
+    };
+    let property = match evidence {
+        Evidence::Incomplete(reason) => return Ok(unknown(reason, None)),
+        Evidence::Replayed(property, replay) => {
+            if replay.is_empty() || statement.observation != property {
+                return Err("missing replay evidence".into());
+            }
+            let scope = if matches!(control, ControlAssessment::Standalone) {
+                "lifted_cfg"
+            } else {
+                "original_body_replay"
+            };
+            return Ok(Decision::Witnessed(WitnessClaim {
+                statement,
+                replay,
+                scope,
+            }));
+        }
+        Evidence::Universal(property) => property,
+    };
+    if statement.observation != property {
+        return Err("mismatched proof observation".into());
+    }
+    let local = ProvedOnLiftedCfg {
+        statement,
+        proof: LocalProof { method, facts },
+    };
+    let owner = match control {
+        ControlAssessment::Standalone => return Ok(Decision::Lifted(local)),
+        ControlAssessment::Open(issue) => return Ok(unknown(Failure::Control(*issue), Some(local))),
+        ControlAssessment::Conditional(owner, premises) => {
+            if premises.is_empty() || local.statement.assumptions.premises.is_empty() {
+                return Err("missing control premises".into());
+            }
+            owner
+        }
+        ControlAssessment::Closed(owner) => owner,
+    };
+    if !local.statement.owner.same(owner) {
+        return Err("machine control belongs to another live subject".into());
+    }
+    if let Some((first, rest)) = local.statement.assumptions.premises.split_first() {
+        let premises = NonEmptyPremises {
+            first: first.clone(),
+            rest: rest.to_vec(),
+        };
+        Ok(Decision::Conditional(ConditionalClaim {
+            local,
+            premises,
+            control: ConditionalControl((*owner).clone()),
+        }))
+    } else {
+        Ok(Decision::Machine(ProvedOnMachine {
+            local,
+            closure: ClosedControl((*owner).clone()),
+        }))
+    }
+}
+
+pub struct ReachabilityResult {
+    status: SiteReachability,
+    required: bool,
+    reason: Option<String>,
+}
+impl ReachabilityResult {
+    pub fn status(&self) -> SiteReachability {
+        self.status
+    }
+    pub fn requirement(&self) -> Option<&'static str> {
+        self.required.then_some(match self.status {
+            SiteReachability::Witnessed => "met",
+            SiteReachability::Unreachable => "not_met",
+            SiteReachability::Undetermined => "undetermined",
+        })
+    }
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+    pub(super) fn new(
+        status: SiteReachability,
+        required: bool,
+        reason: Option<String>,
+        control: &ControlAssessment<'_>,
+    ) -> Self {
+        if status == SiteReachability::Unreachable
+            && let Some(issue) = control.issue()
+        {
+            return Self {
+                status: SiteReachability::Undetermined,
+                required,
+                reason: Some(issue.to_string()),
+            };
+        }
+        Self {
+            status,
+            required,
+            reason,
+        }
+    }
+    pub(super) fn apply(&self, outcome: Outcome) -> Outcome {
+        if !self.required {
+            return outcome;
+        }
+        match self.status {
+            SiteReachability::Witnessed => outcome,
+            SiteReachability::Unreachable => outcome.max(Outcome::Refuted),
+            SiteReachability::Undetermined => Outcome::Unknown,
+        }
+    }
+    pub(super) fn record(&self) -> Value {
+        json!({"status":self.status.as_str(),"requirement":self.requirement(),"reason":self.reason})
+    }
+}
+
+pub struct QueryTelemetry {
+    pub(super) steps: Vec<Value>,
+    pub(super) work: (usize, u64),
+}
+impl QueryTelemetry {
+    pub fn steps(&self) -> &[Value] {
+        &self.steps
+    }
+    pub fn work(&self) -> (usize, u64) {
+        self.work
+    }
+}
+
+pub struct CheckResult {
+    pub(super) bounds: Option<(AbsVal, bool)>,
+    pub(super) decision: Decision,
+    pub(super) reachability: ReachabilityResult,
+    pub(super) telemetry: QueryTelemetry,
+    pub(super) outcome: Outcome,
+    pub(super) detail: String,
+    pub(super) record: Value,
+}
+impl CheckResult {
+    pub fn decision(&self) -> &Decision {
+        &self.decision
+    }
+    pub fn reachability(&self) -> &ReachabilityResult {
+        &self.reachability
+    }
+    pub fn telemetry(&self) -> &QueryTelemetry {
+        &self.telemetry
+    }
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+    pub fn into_record(self) -> Value {
+        self.record
+    }
+}
+impl serde::Serialize for CheckResult {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.record.serialize(s)
+    }
+}
+
+/// Build presentation data in its final scope. Universal facts are never
+/// first installed on a machine record and then removed or renamed.
+pub(super) fn record(decision: &Decision, reach: &ReachabilityResult, machine: bool) -> Value {
+    record_with_reach(decision, reach.record(), machine)
+}
+
+pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool) -> Value {
+    let scope = match decision {
+        Decision::Witnessed(w) => w.scope(),
+        _ if machine => "machine",
+        _ => "lifted_cfg",
+    };
+    let mut row =
+        json!({"status":decision.status(),"scope":scope,"reasons":[],"lifted_cfg":null,"reachability":reach});
+    if let Decision::Unknown(c) = decision {
+        row["reasons"] = json!([c.reason().record()]);
+        row["reason"] = c.reason().to_string().into();
+    }
+    if let Some(local) = decision.local() {
+        let mut property = local.proof.facts.clone();
+        property["kind"] = json!(local.statement.observation);
+        if matches!(decision, Decision::Unknown(_)) {
+            row["lifted_cfg"] = json!({"status":"proved","property":property,"method":local.method()});
+        } else {
+            if let Some(facts) = local.facts().as_object() {
+                row.as_object_mut().expect("record").extend(facts.clone());
+            }
+            row["property"] = property;
+        }
+    }
+    if let Decision::Conditional(c) = decision {
+        row["premises"] = c.premises().map(|p| match p {
+            Premise::MatchedCallee { block,call,.. } => json!({"kind":"matched_callee_no_reentry","block":block.0,
+                "machine_target":ir_analysis::Pc::from(call.original_target),"linked_target":ir_analysis::Pc::from(call.linked_target)}),
+            Premise::CallerRanges(_) => json!({"kind":"caller_ranges"}),
+            Premise::PrivateStack => json!({"kind":"private_stack"}),
+        }).collect();
+    }
+    row
+}

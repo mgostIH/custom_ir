@@ -11,26 +11,26 @@ use ir_core::{
     MemoryContract,
 };
 
-pub(super) const FLAGS: [RegId; 6] = [CF, PF, AF, ZF, SF, OF];
+pub const FLAGS: [RegId; 6] = [CF, PF, AF, ZF, SF, OF];
 
-pub(super) static X86_LAYOUT: std::sync::LazyLock<ReplayLayout> = std::sync::LazyLock::new(|| {
+pub static X86_LAYOUT: std::sync::LazyLock<ReplayLayout> = std::sync::LazyLock::new(|| {
     ReplayLayout::new(FLAGS.into_iter().enumerate().map(|(i, reg)|
         StatusBinding::new(StatusSlot::new(i).expect("six slots"), reg)), []).expect("distinct x86 flags")
 });
 
-pub(super) fn layout(x86: bool, widths: &[Width]) -> ReplayLayout {
+pub fn layout(x86: bool, widths: &[Width]) -> ReplayLayout {
     let status = if x86 { X86_LAYOUT.status() } else { &[] };
     ReplayLayout::new(status.iter().copied(), widths.iter().copied()).expect("validated status bindings")
 }
 
-pub(super) fn replay(layout: ReplayLayout) -> ObservationContract {
+pub fn replay(layout: ReplayLayout) -> ObservationContract {
     ObservationContract::replay(ExecutionPolicy::new(MemoryContract::PreciseFaults, ReadPolicy::Fallible,
         Addressing::Flat, IoPolicy::Ordinary, HostBus::PlainRam), layout).expect("flat machine replay")
 }
 
 // One decoded x86 instruction normalizes zeroing idioms before entry reads
 // become fallible. Never use this policy on a linked program.
-pub(super) static NORMALIZE: std::sync::LazyLock<ObservationContract> = std::sync::LazyLock::new(|| {
+pub static NORMALIZE: std::sync::LazyLock<ObservationContract> = std::sync::LazyLock::new(|| {
     ObservationContract::replay_terminators(ExecutionPolicy::new(MemoryContract::Normal, ReadPolicy::Total,
         Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus), X86_LAYOUT.clone()).expect("instruction normalization")
 });
@@ -288,7 +288,7 @@ fn emit_guard(
 
 /// Instrument raw flag accesses before any simplification. Imported operands
 /// are tracked again: an existing observer never exempts a new undefined use.
-pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
+pub fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
     lower(unit, None)
 }
 
@@ -296,21 +296,21 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
 /// decoding collect a conservative proof that no potentially undefined
 /// flag is ever read. Never apply this to supplied IR or replay residuals.
 #[derive(Default)]
-pub(super) struct ProofStatus {
+pub struct ProofStatus {
     undefined: BTreeSet<RegId>,
     reads: BTreeMap<RegId, ir_core::provenance::Address>,
 }
 
 impl ProofStatus {
-    pub(super) fn prepare(&mut self, unit: &mut Lifted, at: ir_core::provenance::Address) -> Result<(), String> {
+    pub fn prepare(&mut self, unit: &mut Lifted, at: ir_core::provenance::Address) -> Result<(), String> {
         lower(unit, Some((self, at)))?;
         if unit.exits.call_site().is_none() {
-            crate::eval_lift::normalize_x86(unit, &ir_passes::CANONICAL)?;
+            normalize_x86(unit, &ir_passes::CANONICAL)?;
         }
         Ok(())
     }
 
-    pub(super) fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         for reg in &self.undefined {
             if let Some(source) = self.reads.get(reg) {
                 return Err(format!("possibly undefined status read at {:#x}", source.pc));
@@ -322,7 +322,7 @@ impl ProofStatus {
 
 /// Stronger check when the original executable CFG is available. Track
 /// possible invalidity along all edges; only a definite write kills it.
-pub(super) fn check_reads(body: &ir_core::ast::Function) -> Result<(), String> {
+pub fn check_reads(body: &ir_core::ast::Function) -> Result<(), String> {
     let mut inputs = vec![None; body.blocks.len()];
     let mut work = vec![0];
     inputs[0] = Some(0u16);
@@ -448,7 +448,7 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
     Ok(())
 }
 
-pub(super) fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
+pub fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
     X86_LAYOUT.slot(reg).is_some_and(|slot| body.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         i.op == Op::Observe(ObservationOp::Invalidate(slot))
             || i.op == Op::Observe(ObservationOp::WriteStatus(slot)) && !is_imm_bool(&i.args[1], true)
@@ -513,3 +513,20 @@ mod tests {
         Ok(())
     }
 }
+
+use ir_passes::{ReadOnlyImage, canonicalize};
+/// Normalize reads of one machine instruction before linking. A zeroing
+/// XOR has no input; an earlier instruction reading that register still
+/// must fault if it is unbound. Every output site has the same source PC.
+pub fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
+    let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
+    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
+    unit.provenance.clear();
+    for (id, block) in unit.function.blocks.iter().enumerate() {
+        let id = BlockId(id as u32);
+        unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
+        unit.provenance.insert(Site::Term(id), bundle.clone());
+    }
+    Ok(())
+}
+

@@ -2,14 +2,14 @@
 use ir_image::ImageBytes;
 use std::io::Write;
 
-use arch_common::{Abi, Lifter};
-use ir_analysis::{Pc, frame::FrameContract, value::AbsVal};
+use ir_analysis::{Pc, frame::FrameContract};
 use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
 use ir_index::{GuestSite, WorkspaceSession, overlay::PcSelector};
-use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
+use ir_sat::prune;
+use ir_workbench::claim;
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions, OpenCfg, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
+use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, image_bytes::{Image, value}};
 
 pub(crate) mod indirect;
 mod text;
@@ -255,20 +255,17 @@ pub(crate) fn bound(
             Kind::Smt if pruning_only => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
             Kind::Smt => match site_pc(abi, site)? {
                 Some(pc) => check::pc_site(&subject.provenance, subject.prepared.facts(), pc).map(|(block, _)| block),
-                None => subject.resolve_query_block(site, abi),
+                None => subject.resolve_query_block(site),
             },
             Kind::IndirectSite => unreachable!("not a check subject"),
         }).transpose()?;
-        let open = check::open_transfer(subject, abi)?;
-        let scope = Scope::new(&subject.prepared, limits).with_solver_budget(budget);
-        let scope = if replay == 0 { scope } else { scope.with_replay_steps(replay) };
-        let scope = if ordinary_ram { scope } else { scope.without_ram_values() };
-        let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
+        let open = subject.control_issue();
+        let query = claim::QueryLimits {limits, budget:Some(budget), replay_steps:(replay!=0).then_some(replay), synthesize,..Default::default()};
         let (observations, note) = match request.kind {
             Kind::L3 => unreachable!("dual recovery above"),
             Kind::GuardedReturn => {
-                let mut rows = check::binding_report(subject, &scope, open.map(|o|o.reason), at)?;
-                for (n, block) in scope.function().blocks.iter().enumerate() {
+                let mut rows = check::binding_report(subject, query, at)?;
+                for (n, block) in subject.prepared.function().blocks.iter().enumerate() {
                     let id = BlockId(n as u32);
                     if matches!(block.term,Term::Call { .. }) && at.is_none_or(|b|b==id)
                         && subject.calls.as_ref().is_none_or(|calls| calls.site(id).is_none()) {
@@ -281,23 +278,17 @@ pub(crate) fn bound(
             Kind::IndirectSite => unreachable!("not a check subject"),
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
-                    if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
-                    let trace = sat_check::Synthesis::default();
-                    let scope = if synthesize { scope.with_synthesis(&trace) } else { scope };
                     // Accept the shell-friendly ABI spelling as well as `$name` in why.
                     let value = value.trim();
                     let value = if isa == "mips" && !value.starts_with(['$', '%']) {
                         (0..=u16::MAX).map_while(|id| arch.register(RegId(id)))
                             .find(|r| r.name.strip_prefix('$') == Some(value)).map_or(value, |r| r.name)
                     } else { value };
-                    let mut row = bounds(subject, arch, &scope, at, value, open)?;
-                    if synthesize { row["tactics"] = Value::Array(check::tactic_steps(&trace, open.is_some())); }
+                    let row = claim::explain_bounds(subject,at,value,query)?;
                     (vec![row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
                 }
                 _ => {
-                    if aligned { check::check_alignment_at(&scope,
-                        at.into_iter().chain((0..scope.function().blocks.len()).filter(|_| at.is_none()).map(|n| BlockId(n as u32))).map(Site::Term))?; }
-                    (pruning(subject, &scope, abi, at, open)?, "Independent check-subject pruning is not the presentation rewrite. Only edges with a feasible exact projection and an UNSAT alternative are reported. This does not prove that the target block is unreachable by other edges.")
+                    (claim::explain_pruning(subject,at,query)?, "Independent check-subject pruning is not the presentation rewrite. Only edges with a feasible exact projection and an UNSAT alternative are reported. This does not prove that the target block is unreachable by other edges.")
                 }
             },
         };
@@ -308,7 +299,7 @@ pub(crate) fn bound(
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
                 "assume_aligned_loads":aligned, "assume_default_mxcsr":mxcsr,
                 "checked_applications":subject.calls.is_some(),
-                "open_cfg_at":open.and_then(|cause| cause.source).map(Pc::from), "open_cfg_reason":open.map(|cause| cause.reason),
+                "open_cfg_at":open.and_then(|cause| cause.source).map(Pc::from), "open_cfg_reason":open.map(|cause| cause.reason()),
                 "open_cfg_target":open.and_then(|cause| cause.call).map(|call| Pc::from(call.original_target)),
                 "open_cfg_linked_target":open.and_then(|cause| cause.call).filter(|call| call.original_target != call.linked_target)
                     .map(|call| Pc::from(call.linked_target))},
@@ -328,14 +319,6 @@ fn abi_name(image: &Image) -> (&'static str, &'static str) {
 
 fn call_pc(source: &Provenance, at: BlockId) -> Option<Pc> {
     source.get(&Site::Term(at))?.first().map(|inst| inst.address.into())
-}
-
-fn pc(source: &Provenance, at: BlockId) -> Option<Pc> {
-    source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address.into())
-}
-
-fn facts(facts: AbsVal) -> Value {
-    json!({"width":facts.width().bits(), "unsigned":facts.unsigned(), "signed":facts.signed(), "known_bits_zero_one":facts.known_bits()})
 }
 
 fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: &str,
@@ -364,11 +347,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         let site = GuestSite::resolve(image.abi(),PcSelector { pc:entry.1, context:Some(entry.0) })?;
         let root = check::BoundRoot::Explicit(check::ElfRoot::Entry(site));
         match image.with_subject(root,*settings,false,|subject,_,_| {
-            let open = check::open_transfer(subject,image.abi())?;
-            let scope = Scope::new(&subject.prepared,limits).with_solver_budget(&solver);
-            let scope = if settings.replay_steps == 0 { scope } else { scope.with_replay_steps(settings.replay_steps) };
-            let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
-            check::binding_rows(subject,&scope,open.map(|o|o.reason),None)
+            check::binding_rows(subject,claim::QueryLimits { limits,budget:Some(&solver),replay_steps:(settings.replay_steps!=0).then_some(settings.replay_steps),..Default::default() },None)
         }) {
             Ok(rows) => for (source,target,row) in rows {
                 bindings.entry((Pc::from(source),target)).and_modify(|slot| *slot = None).or_insert(Some(row));
@@ -463,74 +442,6 @@ fn l3_selector(abi: &arch_common::Abi<'_>, private: &crate::inspect::l3_audit::E
     Ok((at, Some(ContextId(ctx))))
 }
 
-fn reachability(scope: &Scope<'_, '_>, at: BlockId, open: Option<OpenCfg>) -> Result<Value, String> {
-    let report = sat_check::reach_site_report(scope, Site::Term(at))?;
-    if let Some(open) = open && !matches!(report.verdict, Verdict::Witnessed(_)) {
-        return Ok(open_reachability(open));
-    }
-    let reason = if let Verdict::Unknown(why) = &report.verdict { Some(why.to_string()) } else { None };
-    Ok(json!({"status":report.site_reachability.as_str(), "reason":reason,
-        "proof_class":match report.verdict { Verdict::Witnessed(_) => "replayed_witness", Verdict::Proved if report.loop_proof.is_some() => "inductive_proof", Verdict::Proved => "bounded_proof", Verdict::Unknown(_) => "inconclusive" }}))
-}
-
-fn open_reachability(open: OpenCfg) -> Value {
-    json!({"status":SiteReachability::Undetermined.as_str(),"reason":open.to_string(),
-        "proof_class":"inconclusive_open_cfg"})
-}
-
-fn bounds(subject: &Subject<'_, '_>, arch: &dyn Lifter, scope: &Scope<'_, '_>, at: BlockId, selector: &str,
-    open: Option<OpenCfg>,
-) -> Result<Value, String> {
-    let (operand, shown) = check::resolve_operand(None, Some(arch), scope.function(), at, selector)?;
-    let report = symabs::tighten(scope, at, &operand)?;
-    let origin = match report.projection_origin {
-        ProjectionOrigin::None => "none",
-        ProjectionOrigin::BoundedPath if report.projection_exact => "exact_bounded_path",
-        ProjectionOrigin::BoundedPath => "inexact_bounded_path",
-        ProjectionOrigin::CutpointInduction => "cutpoint_induction",
-    };
-    let unreachable_proof = match (report.projection_origin, report.unreachability) {
-        (_, Some(Unreachability::ValueAnalysis)) => Some("value_analysis_unreachable"),
-        (ProjectionOrigin::CutpointInduction, Some(_)) => Some("cutpoint_induction_unreachable"),
-        (_, Some(Unreachability::StructuralContradiction)) => Some("bounded_path_structural_contradiction"),
-        (_, Some(Unreachability::Unsat)) => Some("bounded_path_unsat"),
-        (_, None) => None,
-    };
-    let reach = if let Some(proof) = unreachable_proof {
-        open.map_or_else(|| json!({"status":SiteReachability::Unreachable.as_str(),"proof_class":proof}), open_reachability)
-    } else if report.witnesses.is_empty() { reachability(scope, at, open)? }
-    else { json!({"status":SiteReachability::Witnessed.as_str(),"proof_class":"replayed_witness"}) };
-    let (decision, proof) = if open.is_some() {
-        ("open_cfg", "inconclusive_open_cfg")
-    } else {
-        let decision = match report.status {
-            Status::Complete if report.projection_exact => "complete_bounds",
-            Status::Complete | Status::OuterOnly | Status::Partial => "sound_outer_bounds",
-            Status::Unreachable => "unreachable",
-            Status::NotProjected => "not_projected",
-        };
-        let proof = unreachable_proof.unwrap_or_else(|| {
-            if report.projection_origin == ProjectionOrigin::CutpointInduction { "cutpoint_induction" }
-            else if report.unsat_refinement { "bounded_path_unsat" }
-            else if report.structural_refinement { "bounded_path_structural_refinement" }
-            else { "value_analysis_interval" }
-        });
-        (decision, proof)
-    };
-    Ok(json!({"block":at.0,"pc":pc(&subject.provenance,at),"value":shown,"decision":decision,"proof_class":proof,
-        "outer":report.outer.filter(|_| open.is_none()).map(facts),
-        "lifted_cfg_outer":report.outer.filter(|_| open.is_some()).map(facts),
-        "proof_scope": if open.is_some() { "lifted_cfg_only" } else { "admitted_subject" },
-        "projection_exact":report.projection_exact && open.is_none(),"projection_origin":origin,
-        "structural_refinement":report.structural_refinement,"unsat_refinement":report.unsat_refinement,
-        "unreachability_evidence":report.unreachability.map(|cause| match cause {
-            Unreachability::ValueAnalysis => "value_analysis", Unreachability::StructuralContradiction => "structural_contradiction",
-            Unreachability::Unsat => "unsat",
-        }),
-        "site_reachability":reach,"witnessed_values":report.witnesses,"solver_calls":report.calls,
-        "stopped":report.stopped.map(|why| why.to_string())}))
-}
-
 fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockId>, composes: bool) -> Value {
     json!({"mode":"independent_check_subject","presentation_rewrite":false,"composes_project_receipts":composes,
         "selection":if at.is_some() { "selected_branch" } else { "branches_then_constant_definitions" },
@@ -539,52 +450,6 @@ fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockI
             "max_ticks":limits.max_ticks,"max_gates":limits.max_gates,"max_table_cells":limits.max_table_cells,
             "max_replay_steps":(replay != 0).then_some(replay)},
         "call_and_tick_budget_shared_with_subject_preparation":true})
-}
-
-fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: Option<BlockId>, open: Option<OpenCfg>) -> Result<Vec<Value>, String> {
-    if let Some(open) = open {
-        return Ok(match at {
-            Some(at) => vec![json!({"block":at.0,"pc":pc(&subject.provenance,at),
-                "decision":"no_pruning_proof","proof_class":"inconclusive_open_cfg",
-                "site_reachability":reachability(scope,at,Some(open))?})],
-            None => Vec::new(),
-        });
-    }
-    let mut decisions = Vec::new();
-    if subject.calls.is_some() {
-        for (i,b) in scope.function().blocks.iter().enumerate() {
-            let id = BlockId(i as u32);
-            if at.is_none_or(|a| a == id) && matches!(b.term, Term::BranchIf { .. })
-                && let Some(live) = prune::constant_branch(scope,id)? { decisions.push((id,live)); }
-        }
-    } else {
-        let context = subject.entry.map(|at| at.context);
-        let plan = if let Some(at) = at {
-            prune::plan_branch(scope, &subject.provenance, abi, context, at)?
-        } else {
-            prune::plan(scope, &subject.provenance, abi, prune::Budget::default().sites, context)?
-        };
-        decisions.extend(plan.branch_decisions());
-    }
-    let mut rows = Vec::new();
-    for (block, live_yes) in decisions {
-        let Term::BranchIf { yes, no, .. } = &scope.function().blocks[block.0 as usize].term else { unreachable!("pruning emits branches only"); };
-        let rejected = if live_yes { no.block } else { yes.block };
-        rows.push(json!({"block":block.0,"pc":pc(&subject.provenance,block),"decision":"pruned_edge",
-            "surviving_condition":live_yes,"rejected_target":rejected.0,"rejected_target_pc":first_pc(&subject.provenance,rejected),
-            "proof_class":"exact_projection_unsat_alternative","site_reachability":reachability(scope,block,None)?}));
-    }
-    if rows.is_empty() && let Some(at) = at {
-        rows.push(json!({"block":at.0,"pc":pc(&subject.provenance,at),"decision":"no_pruning_proof", "proof_class":"inconclusive",
-            "site_reachability":reachability(scope,at,None)?}));
-    }
-    Ok(rows)
-}
-
-fn first_pc(source: &Provenance, at: BlockId) -> Option<String> {
-    source.range(Site::Inst(at, 0)..=Site::Inst(at, usize::MAX)).find_map(|(_, bundle)| bundle.first())
-        .or_else(|| source.get(&Site::Term(at)).and_then(|bundle| bundle.first()))
-        .map(|inst| format!("{:#x}", inst.address.pc))
 }
 
 pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat, session: Option<&WorkspaceSession>) -> Result<(), String> {
@@ -680,12 +545,12 @@ pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat
                         writeln!(out, ": {} ({})", row["decision"], row["proof_class"])?;
                         if !row["outer"].is_null() { writeln!(out, "    {}: {}", row["value"], row["outer"])?; }
                         if let Some(origin) = row["projection_origin"].as_str() {
-                            writeln!(out, "    projection: {origin} ({})", row["proof_scope"])?;
+                            writeln!(out, "    projection: {origin} ({})", row["scope"])?;
                             writeln!(out, "    structural refinement: {}; UNSAT refinement: {}",
                                 row["structural_refinement"], row["unsat_refinement"])?;
                         }
                         if let Some(steps) = row["tactics"].as_array() {
-                            writeln!(out, "    Synthesis ({}):{}", row["proof_scope"], check::explain_steps(steps))?;
+                            writeln!(out, "    Synthesis ({}):{}", row["scope"], check::explain_steps(steps))?;
                         }
                         if !row["witnessed_values"].is_null() { writeln!(out, "    replayed values: {}", row["witnessed_values"])?; }
                         if !row["rejected_target"].is_null() { writeln!(out, "    rejected edge to bb{} (PC {})", row["rejected_target"], row["rejected_target_pc"])?; }

@@ -11,12 +11,22 @@ const INLINE_MAX_TOTAL_INSTS: usize = 8192;
 /// a fallback block and three guard instructions.
 pub(super) fn inlined_size(caller: &Function, callee: &Function) -> (usize, usize) {
     let insts = |f: &Function| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-    let returns = callee.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count();
-    (caller.blocks.len() + callee.blocks.len() + returns, insts(caller) + insts(callee) + 3 * returns)
+    let returns = callee
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Term::IndirectJump { .. }))
+        .count();
+    (
+        caller.blocks.len() + callee.blocks.len() + returns,
+        insts(caller) + insts(callee) + 3 * returns,
+    )
 }
 
 pub(super) fn discovery_limits(bounded: bool) -> discover::Limits {
-    let mut limits = discover::Limits { max_functions: 1, ..discover::Limits::default() };
+    let mut limits = discover::Limits {
+        max_functions: 1,
+        ..discover::Limits::default()
+    };
     if bounded {
         limits.max_blocks_per_function = INLINE_MAX_TOTAL_BLOCKS;
         limits.max_indirect_targets = 32;
@@ -41,7 +51,11 @@ impl<'a> DiscoveryBudget<'a> {
             ..limits
         })
         .with_solver_budget(budget);
-        Self { lifts_left: if bounded { 16 } else { usize::MAX }, projections_left, resolver }
+        Self {
+            lifts_left: if bounded { 16 } else { usize::MAX },
+            projections_left,
+            resolver,
+        }
     }
 }
 
@@ -84,8 +98,18 @@ fn discover_one<'a, 'i>(
         &mut default
     };
     let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver), observation)?;
-    let function = discovered.discovery().functions.get(&entry).ok_or("discovery did not lift the function")?.clone();
-    let provenance = discovered.discovery().provenance.get(&entry).cloned().unwrap_or_default();
+    let function = discovered
+        .discovery()
+        .functions
+        .get(&entry)
+        .ok_or("discovery did not lift the function")?
+        .clone();
+    let provenance = discovered
+        .discovery()
+        .provenance
+        .get(&entry)
+        .cloned()
+        .unwrap_or_default();
     Ok((discovered, function, provenance))
 }
 
@@ -93,100 +117,158 @@ fn discover_one<'a, 'i>(
 fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address, Address, Address)> {
     let mut calls = Vec::new();
     for (index, block) in f.blocks.iter().enumerate() {
-        let Term::Call { context: Operand::Imm(context), target: Operand::Imm(target), .. } = &block.term else {
+        let Term::Call {
+            context: Operand::Imm(context),
+            target: Operand::Imm(target),
+            ..
+        } = &block.term
+        else {
             continue;
         };
-        let Ok(context) = u32::try_from(context.low_u64()) else { continue };
+        let Ok(context) = u32::try_from(context.low_u64()) else {
+            continue;
+        };
         let at = BlockId(index as u32);
-        let Some(bundle) = provenance.get(&Site::Term(at)) else { continue };
-        let (Some(first), Some(call)) = (bundle.first(), bundle.last()) else { continue };
-        let Some(pc) = call.address.pc.checked_add(call.bytes.len() as u64) else { continue };
-        let callee = Address { context: ContextId(context), pc: target.low_u64() };
-        calls.push((at, callee, Address { context: call.address.context, pc }, first.address));
+        let Some(bundle) = provenance.get(&Site::Term(at)) else {
+            continue;
+        };
+        let (Some(first), Some(call)) = (bundle.first(), bundle.last()) else {
+            continue;
+        };
+        let Some(pc) = call.address.pc.checked_add(call.bytes.len() as u64) else {
+            continue;
+        };
+        let callee = Address {
+            context: ContextId(context),
+            pc: target.low_u64(),
+        };
+        calls.push((
+            at,
+            callee,
+            Address {
+                context: call.address.context,
+                pc,
+            },
+            first.address,
+        ));
     }
     calls
 }
 
-pub(super) struct LiftMode<'a> {
-    pub(super) solver: Option<(Limits, &'a SolverBudget)>,
-    pub(super) bounded: bool,
-    pub(super) phase: bool,
-}
-
-pub(super) fn lift_original<'a, 'i>(
-    cartridge: &ExecutableRom<'_, 'i>,
-    selector: ElfRoot<'_>,
-    memory: Memory<'a, 'i>,
-    inline_depth: usize,
-    trampolines: bool,
-    mode: LiftMode<'_>,
-) -> Result<Subject<'a, 'i>, String> {
-    let Memory { readonly, private_stack, ordinary_ram } = memory;
-    let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
-    let catalog = cartridge.function_catalog();
-    let code = crate::inspect::cartridge_map(cartridge, &catalog, true)?;
-    let observation = if mode.phase { &*ir_analysis::view::INSTRUCTION } else { &ir_passes::CANONICAL };
-    let mut discover = |at| discover_one(&code, at, readonly, observation, budget.as_mut(), mode.bounded);
-    let selection = match selector {
-        ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
-        ElfRoot::Entry(site) => {
-            let selector = site.selector();
-            cartridge.select(&[], &[selector.pc], selector.context.map(ContextId))?
-        }
+pub(super) fn lift_original<'i>(
+    code: &ExecutableMap<'i>,
+    names: &BTreeMap<Address, String>,
+    request: &MachinePreparation<'i, '_>,
+) -> Result<(SubjectData<'i>, ControlInventory), String> {
+    let root = request.entry;
+    let readonly = &request.memory.readonly;
+    let (ordinary_ram, private_stack, inline_depth, trampolines) = (
+        request.ordinary_ram,
+        request.private_stack,
+        request.inline_depth,
+        request.trampolines,
+    );
+    let mut budget = request.solver.map(|solver| DiscoveryBudget::new(solver, true));
+    let observation = if request.phase {
+        &*ir_analysis::view::INSTRUCTION
+    } else {
+        &ir_passes::CANONICAL
     };
-    let &[root] = selection.roots.as_slice() else {
-        return Err("select one executable entry".into());
-    };
-    let symbol = selection.names.get(&root).map_or("entry", String::as_str);
+    let mut discover = |at| discover_one(code, at, readonly, observation, budget.as_mut(), true);
+    let symbol = names.get(&root).map_or("entry", String::as_str);
     let (discovered, mut function, mut provenance) = discover(root)?;
-    let expanded = expand_calls(&mut function, &mut provenance, &selection.names, inline_depth, |callee| {
-        discover(callee).ok().map(|(_, f, p)| (f, p))
-    })?;
-    let InlineExpansion { callees, names: inlined, retained: over_budget } = expanded;
+    let mut windows = discovered.discovery().admitted_windows(root).to_vec();
+    let mut reentry = discovered.discovery().reentry_call(root);
+    let expanded = expand_calls(
+        &mut function,
+        &mut provenance,
+        names,
+        inline_depth,
+        |callee| {
+            let (body, f, p) = discover(callee).ok()?;
+            Some((
+                f,
+                p,
+                body.discovery().admitted_windows(callee).to_vec(),
+                body.discovery().reentry_call(callee),
+            ))
+        },
+        &mut windows,
+        &mut reentry,
+    )?;
+    let InlineExpansion {
+        callees,
+        names: inlined,
+        retained: over_budget,
+    } = expanded;
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
     let label = if inline_depth == 0 {
-        format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc)
+        format!(
+            "{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)",
+            root.pc
+        )
     } else {
-        let names = if inlined.is_empty() { "none".to_owned() } else { inlined.join(", ") };
+        let names = if inlined.is_empty() {
+            "none".to_owned()
+        } else {
+            inlined.join(", ")
+        };
         format!(
             "{symbol} @ {:#010x} ({mode}; canonical discovery L1, inline depth {inline_depth}; inlined: {names})",
             root.pc
         )
     };
     let (prepared, source) = if private_stack && inlined.is_empty() {
-        let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
+        let contract = CheckContract {
+            frame: FrameContract::AbiPrivateLocals,
+            ordinary_ram,
+            registers: &[],
+        };
         discovered.proof_function(root, 100_000, contract)?
     } else {
-        let prepared = PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?;
+        let prepared = PreparedFunction::new(
+            Cow::Owned(function),
+            readonly,
+            private_stack.then_some(&AAPCS),
+            ordinary_ram,
+        )?;
         (prepared, provenance)
     };
     let recognized = if trampolines {
-        recognize_trampolines(prepared.function(), &selection.names, &callees, |callee| {
+        recognize_trampolines(prepared.function(), names, &callees, |callee| {
             discover(callee).ok().map(|(_, body, _)| body)
         })
     } else {
         BTreeMap::new()
     };
-    Ok(Subject {
-        entry: Some(root),
-        image_sha1: None,
-        admission: None,
-        placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
-        boot_mapping: None,
-        label,
-        prepared,
-        names: None,
-        provenance: source,
-        inlined,
-        retained: over_budget,
-        reentry_call: discovered.discovery().reentry_call(root),
-        redirected_calls: Vec::new(),
-        trampolines: recognized,
-        calls: None,
-    })
+    Ok((
+        SubjectData {
+            entry: Some(root),
+            admission: None,
+            placement: ir_index::ImagePlacement::Cartridge {
+                load_base: gba_image::ROM,
+            },
+            boot_mapping: None,
+            label,
+            prepared,
+            names: None,
+            provenance: source,
+            inlined,
+            retained: over_budget,
+            trampolines: recognized,
+            calls: None,
+        },
+        ControlInventory::new(reentry, vec![], windows),
+    ))
 }
 
-type Callees = BTreeMap<Address, Option<(Function, Provenance)>>;
+type InlineBody = (
+    Function,
+    Provenance,
+    Vec<(Address, u64)>,
+    Option<discover::DirectCallSite>,
+);
+type Callees = BTreeMap<Address, Option<InlineBody>>;
 
 struct InlineExpansion {
     callees: Callees,
@@ -199,15 +281,19 @@ fn expand_calls(
     provenance: &mut Provenance,
     names: &BTreeMap<Address, String>,
     inline_depth: usize,
-    mut discover: impl FnMut(Address) -> Option<(Function, Provenance)>,
+    mut discover: impl FnMut(Address) -> Option<InlineBody>,
+    windows: &mut Vec<(Address, u64)>,
+    reentry: &mut Option<discover::DirectCallSite>,
 ) -> Result<InlineExpansion, String> {
     let mut pending = VecDeque::new();
     if inline_depth != 0 {
         pending.extend(
-            direct_calls(function, provenance).into_iter().map(|(at, callee, back, pc)| (at, callee, back, pc, 1)),
+            direct_calls(function, provenance)
+                .into_iter()
+                .map(|(at, callee, back, pc)| (at, callee, back, pc, 1)),
         );
     }
-    let mut callees: BTreeMap<Address, Option<(Function, Provenance)>> = BTreeMap::new();
+    let mut callees: Callees = BTreeMap::new();
     let mut inlined = Vec::new();
     let mut over_budget = Vec::new();
     while let Some((at, callee, back, pc, level)) = pending.pop_front() {
@@ -215,14 +301,19 @@ fn expand_calls(
             continue;
         }
         let body = callees.entry(callee).or_insert_with(|| {
-            discover(callee).filter(|(f, _)| {
+            discover(callee).filter(|(f, ..)| {
                 f.blocks.len() <= INLINE_MAX_BLOCKS
                     && is_acyclic(f)
                     && !f.blocks.iter().any(|b| matches!(b.term, Term::Return(_)))
             })
         });
-        let Some((body, body_provenance)) = body else { continue };
-        let name = names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
+        let Some((body, body_provenance, admitted, local_reentry)) = body else {
+            continue;
+        };
+        let name = names
+            .get(&callee)
+            .cloned()
+            .unwrap_or_else(|| format!("{:#010x}", callee.pc));
         // The expansion budget is checked before `inline_call` copies the caller.
         let (blocks, ops) = inlined_size(function, body);
         if blocks > INLINE_MAX_TOTAL_BLOCKS || ops > INLINE_MAX_TOTAL_INSTS {
@@ -248,6 +339,8 @@ fn expand_calls(
                 Some((move_site(site, |at| Some(next.callee[at.0 as usize]))?, bundle.clone()))
             }))
             .collect();
+        windows.append(admitted);
+        *reentry = reentry.or(*local_reentry);
         *function = next.function;
         inlined.push(name);
         // Earlier call sites move with their blocks (or vanish when only this callee's
@@ -260,7 +353,11 @@ fn expand_calls(
             pending.push_back((next.callee[site.0 as usize], inner, back, pc, level + 1));
         }
     }
-    Ok(InlineExpansion { callees, names: inlined, retained: over_budget })
+    Ok(InlineExpansion {
+        callees,
+        names: inlined,
+        retained: over_budget,
+    })
 }
 
 // Inlining can change the caller block IDs.
@@ -273,17 +370,22 @@ fn recognize_trampolines(
     let mut trampoline_registers = BTreeMap::new();
     let mut recognized = BTreeMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
-        let Some(callee) = destination(&block.term) else { continue };
+        let Some(callee) = destination(&block.term) else {
+            continue;
+        };
         let register = trampoline_registers.entry(callee).or_insert_with(|| {
             let recognize = |body: &Function| Trampoline::recognize(body, &AAPCS).map(|trampoline| trampoline.register);
-            if let Some(Some((body, _))) = callees.get(&callee) {
+            if let Some(Some((body, ..))) = callees.get(&callee) {
                 recognize(body)
             } else {
                 discover(callee).and_then(|body| recognize(&body))
             }
         });
         if let Some(reg) = *register {
-            let name = names.get(&callee).cloned().unwrap_or_else(|| format!("{:#010x}", callee.pc));
+            let name = names
+                .get(&callee)
+                .cloned()
+                .unwrap_or_else(|| format!("{:#010x}", callee.pc));
             recognized.insert(BlockId(index as u32), (reg, name));
         }
     }

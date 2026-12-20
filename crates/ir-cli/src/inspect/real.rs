@@ -50,10 +50,6 @@ pub(crate) fn cartridge_map<'a>(cartridge: &ExecutableRom<'_, 'a>, catalog: &BTr
     Ok(if scoped { code.with_scopes(cartridge_scopes(catalog)) } else { code })
 }
 
-pub(crate) fn cartridge_admission(cartridge: &ExecutableRom<'_, '_>, spans: &[(u64,&[u8])]) -> ir_index::ImageAdmission {
-    ir_index::ImageAdmission::from_scoped_ranges(&cartridge_code(cartridge), &cartridge_scopes(&cartridge.function_catalog()), spans)
-}
-
 /// ELF data symbols as index names for observations, not bounds or types.
 fn object_names(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_index::ObjectName> {
     cartridge.data_objects()
@@ -169,7 +165,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
             resources: None,
         }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
         if r.is_ok() && let Some(receipts) = receipts {
-            let session = crate::check::Session::load(receipts, &loaded, Some(&cartridge), None, options.project.as_ref())
+            let session = crate::check::Session::load(receipts, &loaded, None, options.project.as_ref())
                 .map_err(|e| format!("receipt admission failed: {e}"))?;
             session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
         }

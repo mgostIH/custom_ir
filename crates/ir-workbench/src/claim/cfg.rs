@@ -1,85 +1,6 @@
 use super::parse::resolve_block;
 use super::*;
 
-/// Behavior not represented by explicit edges can reach retained machine code.
-pub(crate) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<OpenCfg>, String> {
-    open_transfer_except(subject, abi, |_, _| false)
-}
-
-pub(crate) fn open_transfer_except(
-    subject: &Subject<'_, '_>,
-    abi: &arch_common::Abi<'_>,
-    mut matched: impl FnMut(BlockId, Address) -> bool,
-) -> Result<Option<OpenCfg>, String> {
-    let f = subject.prepared.function();
-    let open = |n, reason| {
-        let block = BlockId(n as u32);
-        let source =
-            subject.provenance.get(&Site::Term(block)).and_then(|bundle| bundle.last()).map(|inst| inst.address);
-        OpenCfg { block: Some(block), source, call: None, reason }
-    };
-    if let Some(call) = subject.reentry_call {
-        return Ok(Some(OpenCfg {
-            block: None,
-            source: Some(call.source),
-            call: Some(call),
-            reason: "direct call into retained code",
-        }));
-    }
-    for (n, block) in f.blocks.iter().enumerate() {
-        if ir_sat::prune::synthetic_exit(block) {
-            return Ok(Some(open(n, "synthetic lift exit")));
-        }
-        if matches!(block.term, Term::Call { .. }) {
-            // A continuation is not the callee body.
-            let Some(target) = destination(&block.term) else {
-                return Ok(Some(open(n, "unresolved indirect call")));
-            };
-            let id = BlockId(n as u32);
-            let binding = subject.calls.as_ref().and_then(|p| p.site(id));
-            if matched(id, target) || binding.is_some_and(|site| matches!(site.control(), ir_sat::receipt::ControlEffect::Closed(_))) {
-                continue;
-            }
-            let mut issue = open(n, if binding.is_some() {
-                "receipt has no transitive control proof excluding re-entry"
-            } else { "opaque direct call may re-enter retained code" });
-            issue.source = subject
-                .provenance
-                .get(&Site::Term(BlockId(n as u32)))
-                .and_then(|bundle| bundle.first())
-                .map(|inst| inst.address);
-            issue.call = issue.source.map(|source| {
-                subject
-                    .redirected_calls
-                    .iter()
-                    .find(|call| call.source == source && call.linked_target == target)
-                    .copied()
-                    .unwrap_or(discover::DirectCallSite { source, original_target: target, linked_target: target })
-            });
-            return Ok(Some(issue));
-        }
-    }
-    let mut jumps = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Term::IndirectJump { .. }));
-    let Some(first) = jumps.next() else {
-        return Ok(None);
-    };
-    let recovered;
-    let frame = if let Some(frame) = subject.prepared.frame() {
-        frame
-    } else {
-        recovered = if let Some(entry) = subject.entry {
-            ir_analysis::frame::recover_at(f, abi, FrameContract::StrictFlatMemory, entry.context)?
-        } else {
-            ir_analysis::frame::recover_with_contract(f, abi, FrameContract::StrictFlatMemory)?
-        };
-        &recovered
-    };
-    Ok(std::iter::once(first)
-        .chain(jumps)
-        .find(|(n, _)| !frame.machine_returns.contains_key(&BlockId(*n as u32)))
-        .map(|(n, _)| open(n, "unresolved indirect jump")))
-}
-
 pub(super) fn query_block(
     scope: &Scope<'_, '_>,
     text: &str,
@@ -139,7 +60,7 @@ pub(super) fn return_blocks(
     Ok(exits)
 }
 
-pub(crate) fn pc_site(
+pub fn pc_site(
     provenance: &Provenance,
     facts: &ir_analysis::value::ValueAnalysis,
     selector: GuestSite,
@@ -163,18 +84,22 @@ pub(crate) fn pc_site(
     // Its earliest retained dominating site is the boundary, not the last micro-op.
     matching
         .iter()
-        .find(|&(at, _)| matching.keys().all(|other| facts.dominates(at.0 as usize, other.0 as usize)))
+        .find(|&(at, _)| {
+            matching
+                .keys()
+                .all(|other| facts.dominates(at.0 as usize, other.0 as usize))
+        })
         .map(|(&at, &site)| (at, site))
         .ok_or_else(|| format!("PC {pc:#x} has multiple block sites; select a bbN"))
 }
 
-pub(super) fn check_alignment(scope: &Scope<'_, '_>, blocks: impl IntoIterator<Item = BlockId>) -> Result<(), String> {
+pub fn check_alignment(scope: &Scope<'_, '_>, blocks: impl IntoIterator<Item = BlockId>) -> Result<(), String> {
     check_alignment_at(scope, blocks.into_iter().map(Site::Term))
 }
 
 /// Check the pre-effect prefix at each site and full predecessor blocks,
 /// including prior visits to the selected block through a backedge.
-pub(crate) fn check_alignment_at(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = Site>) -> Result<(), String> {
+pub fn check_alignment_at(scope: &Scope<'_, '_>, sites: impl IntoIterator<Item = Site>) -> Result<(), String> {
     let f = scope.function();
     let mut preds = vec![Vec::new(); f.blocks.len()];
     for (n, b) in f.blocks.iter().enumerate() {

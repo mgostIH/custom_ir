@@ -1,15 +1,15 @@
 use super::*;
 
 pub(super) fn run(
-    ctx: &solve::QueryContext<'_, '_, '_>,
+    ctx: &solve::QueryContext<'_, '_>,
     scope: &Scope<'_, '_>,
     at_text: &str,
     value_text: &str,
     obs: &mut solve::Observation,
-) -> Result<(String, Outcome), String> {
-    let options = ctx.options;
-    let arch = options.source.arch();
-    let aligned = options.source.aligned();
+) -> Result<(String, Outcome, Evidence), String> {
+    let options = &ctx.limits;
+    let arch = ctx.subject.arch();
+    let aligned = ctx.subject.aligned();
     let facts = scope.facts();
     let returns = ctx.returns;
     let inlined = &ctx.subject.inlined;
@@ -41,13 +41,22 @@ pub(super) fn run(
     }
     let report = joined;
     establish_reachability(scope, &report, options.require_reachable, multi, obs)?;
-    if let Some(row) = &mut obs.data {
-        write_bounds(row, &report, &exits);
-    }
+    obs.sites.extend(exits.iter().copied().map(Site::Term));
+    write_bounds(&mut obs.facts, &report, &exits);
     let (decision, status, result) = bounds_status(&report);
-    obs.decision = decision;
+    obs.labels = decision;
+    obs.bounds = report
+        .outer
+        .map(|v| (v, report.status == Status::Complete && report.projection_exact));
     let location = if multi {
-        format!("return ({})", exits.iter().map(|b| format!("bb{}", b.0)).collect::<Vec<_>>().join(", "))
+        format!(
+            "return ({})",
+            exits
+                .iter()
+                .map(|b| format!("bb{}", b.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     } else {
         shown_block(exits[0], at_text)
     };
@@ -61,7 +70,19 @@ pub(super) fn run(
         let shown: Vec<String> = report.witnesses.iter().take(8).map(|v| format!("{v:#x}")).collect();
         text += &format!("; witnesses {}", shown.join(", "));
     }
-    Ok((text, result))
+    let evidence = if result == Outcome::Unknown {
+        Evidence::Incomplete(
+            report
+                .stopped
+                .map(Failure::Solver)
+                .unwrap_or_else(|| Failure::Unsupported("not projected".into())),
+        )
+    } else if report.status == Status::Unreachable {
+        Evidence::Universal(Property::Unreachable)
+    } else {
+        Evidence::Universal(Property::Bounds)
+    };
+    Ok((text, result, evidence))
 }
 
 fn establish_reachability(
@@ -71,7 +92,6 @@ fn establish_reachability(
     multi: bool,
     obs: &mut solve::Observation,
 ) -> Result<(), String> {
-    obs.requires_closure = true;
     obs.reachability = if report.status == Status::Unreachable {
         SiteReachability::Unreachable
     } else if report.witnesses.is_empty() {
@@ -83,7 +103,14 @@ fn establish_reachability(
         obs.reachability = SiteReachability::Unreachable;
         for &at in &report.possible {
             let mut site = SiteReachability::Undetermined;
-            complete_reachability(scope, at, true, &mut site, &mut obs.reachability_unknown, obs.data.as_mut())?;
+            complete_reachability(
+                scope,
+                at,
+                true,
+                &mut site,
+                &mut obs.reachability_unknown,
+                obs.data.as_mut(),
+            )?;
             if site == SiteReachability::Witnessed {
                 obs.reachability = site;
                 obs.reachability_unknown = None;
@@ -115,7 +142,10 @@ fn write_bounds(d: &mut Value, report: &JoinedBounds, exits: &[BlockId]) {
 
 fn bounds_status(report: &JoinedBounds) -> ((&'static str, &'static str), String, Outcome) {
     let replay_failed = matches!(report.stopped, Some(check::Unknown::Replay(_)));
-    let why = report.stopped.as_ref().map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
+    let why = report
+        .stopped
+        .as_ref()
+        .map_or_else(|| "no reason recorded".to_owned(), ToString::to_string);
     let decision = match report.status {
         Status::Unreachable if report.inductive => ("unreachable", "cutpoint_induction_unreachable"),
         Status::Unreachable => ("unreachable", "bounded_proof"),
@@ -127,7 +157,10 @@ fn bounds_status(report: &JoinedBounds) -> ((&'static str, &'static str), String
     };
     let (status, result) = match report.status {
         Status::Unreachable => ("unreachable (proved)".to_owned(), Outcome::Refuted),
-        Status::NotProjected => (format!("not projected ({why}): value-analysis facts only"), Outcome::Unknown),
+        Status::NotProjected => (
+            format!("not projected ({why}): value-analysis facts only"),
+            Outcome::Unknown,
+        ),
         Status::Partial if replay_failed => (format!("UNKNOWN ({why}): bounds sound"), Outcome::Unknown),
         Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
         Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),

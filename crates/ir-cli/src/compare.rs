@@ -1,5 +1,6 @@
 //! The CLI owns paths. The MCP entry accepts only two bounded, verified IR texts.
 use ir_image::ImageBytes;
+use ir_workbench::claim::{self,ComparisonBody};
 use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use ir_core::{ast::{Bits, Function, RegId}, text::Names};
@@ -241,33 +242,33 @@ enum Source {
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
-    BoundImage { image, readonly: None, cartridge: None, receipts: None, project_data: None }
+    BoundImage { image, cartridge: None, receipts: None, project_data: None }
 }
 
 fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }
 
 impl Source {
-    fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<Value, String> {
+    fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<(Value,Option<claim::PropertySummary>), String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         let request = CheckRequest::new(std::slice::from_ref(query), settings, TextFormat::Json);
-        match self {
+        let status = match self {
             Self::Ir(pair) => {
                 let request = request.validate_inline(ProofPolicy::Local)?;
                 check::check_inline(&mut bytes, pair, request)?
             }
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
-                let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw),None)).transpose() {
+                let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,Some(raw),None)).transpose() {
                     Ok(session) => session,
-                    Err(why) => return Ok(receipt_refusal(which, &why)),
+                    Err(why) => return Ok((receipt_refusal(which, &why),None)),
                 };
                 let mut bound = bound(&img);
                 bound.receipts = session.as_ref();
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, target.root(&img)?, request, None) {
                     Ok(result) => result,
-                    Err(check::AnalysisError::Receipt(why)) => return Ok(receipt_refusal(which, &why)),
+                    Err(check::AnalysisError::Receipt(why)) => return Ok((receipt_refusal(which, &why),None)),
                     Err(check::AnalysisError::Message(reason)) => return Err(reason),
                 }
             }
@@ -277,9 +278,9 @@ impl Source {
                 };
                 let parsed = gba_image::parse_elf(elf_bytes)?;
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
-                let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, Some(&cart), None, None)).transpose() {
+                let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, None, None)).transpose() {
                     Ok(session) => session,
-                    Err(why) => return Ok(receipt_refusal(which, &why)),
+                    Err(why) => return Ok((receipt_refusal(which, &why),None)),
                 };
                 let mut bound = bound(&img);
                 bound.cartridge = Some(&cart);
@@ -288,21 +289,22 @@ impl Source {
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, root, request, None) {
                     Ok(result) => result,
-                    Err(check::AnalysisError::Receipt(why)) => return Ok(receipt_refusal(which, &why)),
+                    Err(check::AnalysisError::Receipt(why)) => return Ok((receipt_refusal(which, &why),None)),
                     Err(check::AnalysisError::Message(reason)) => return Err(reason),
                 }
             }
         };
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        let summary = match status { check::ReportStatus::Verdict(_,summary)=>summary,check::ReportStatus::QueryError(_)=>None };
+        Ok((serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,summary))
     }
 
     fn with_prepared(self, which: &str, table: Option<&str>, contract: Contract<'static>,
-        f: impl FnOnce(Subject<'_>, Contract<'static>) -> Result<Value, String>) -> Result<Value, String> {
+        f: impl FnOnce(Subject<'_, '_>, Contract<'static>) -> Result<Value, String>) -> Result<Value, String> {
         match self {
             Self::Ir((function, _)) => {
                 let label = format!("standalone IR (@{})", function.name);
                 let side = Side { table: overlay(table, None)?, ..Side::default() };
-                f(Subject { label: &label, function: &function, side, open: None, calls:None, applications:json!([]) },contract)
+                f(Subject { label: &label, body:ComparisonBody::Ir(&function),side, applications:json!([]) },contract)
             }
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
@@ -312,18 +314,14 @@ impl Source {
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
-                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw),None)
-                            .and_then(|session| session.ram(&img,None,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
+                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None)
+                            .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(receipt_refusal(which, &reason)),
                         };
-                        // Check transfers on the same relifted, unexpanded originals
-                        // used for dispatch. Discovery block numbers are not site IDs.
-                        if let Err(why) = calls.check_call_coverage() { return Ok(receipt_refusal(which, &why)); }
-                        f(Subject { label:&subject.label, function:calls.original(), open:None, side, calls:Some(&calls), applications },contract)
+                        f(Subject { label:&subject.label, body:ComparisonBody::Originals(&calls),side, applications },contract)
                     } else {
-                        let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
-                        f(Subject { label:&subject.label, function:subject.prepared.function(), open, side, calls:None, applications:json!([]) },contract)
+                        f(Subject { label:&subject.label, body:ComparisonBody::Machine(subject),side, applications:json!([]) },contract)
                     }
                 })
             }
@@ -341,16 +339,14 @@ impl Source {
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some(dir) = receipts {
                         let entry = subject.entry.ok_or("missing GBA entry")?;
-                        let (calls, applications) = match check::Session::load(Path::new(&dir), &img, Some(&cart), None, None)
-                            .and_then(|session| session.ram(&img, Some(&cart), entry, ir_sat::receipt::RamHost::Comparison(&contract, &side))) {
+                        let (calls, applications) = match check::Session::load(Path::new(&dir), &img, None, None)
+                            .and_then(|session| session.ram(&img, entry, ir_sat::receipt::RamHost::Comparison(&contract, &side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(receipt_refusal(which, &reason)),
                         };
-                        if let Err(why) = calls.check_call_coverage() { return Ok(receipt_refusal(which, &why)); }
-                        f(Subject { label: &subject.label, function: calls.original(), open: None, side, calls: Some(&calls), applications }, contract)
+                        f(Subject { label: &subject.label, body:ComparisonBody::Originals(&calls),side, applications }, contract)
                     } else {
-                        let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
-                        f(Subject { label: &subject.label, function: subject.prepared.function(), open, side, calls: None, applications: json!([]) }, contract)
+                        f(Subject { label: &subject.label, body:ComparisonBody::Machine(subject),side, applications: json!([]) }, contract)
                     }
                 })
             }
@@ -379,12 +375,10 @@ fn resolve_gba_root<'a>(
     )?)))
 }
 
-struct Subject<'a> {
+struct Subject<'a, 'i> {
     label: &'a str,
-    function: &'a Function,
-    open: Option<String>,
+    body: ComparisonBody<'a, 'i>,
     side: Side<'a>,
-    calls: Option<&'a ir_sat::receipt::RamPlan>,
     applications: Value,
 }
 
@@ -531,15 +525,15 @@ fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> V
         _ => None, // Machine subjects already share one architectural ABI.
     };
     let error = |reason: &str| json!({"verdict":"error","error":reason});
-    let [l, r] = match kind.parse(None, expression) {
+    let [(l,left_summary),(r,right_summary)] = match kind.parse(None, expression) {
         Ok(query) => {
             let [left, right] = sources;
-            [("left", left), ("right", right)].map(|(side,source)| source.query(side,&query).unwrap_or_else(|reason| error(&reason)))
+            [("left", left), ("right", right)].map(|(side,source)| source.query(side,&query).unwrap_or_else(|reason| (error(&reason),None)))
         }
-        Err(reason) => [error(&reason), error(&reason)],
+        Err(reason) => [(error(&reason),None), (error(&reason),None)],
     };
     let mut report = [&l,&r].into_iter().find(|v| v["blocker"]["kind"] == "receipt")
-        .cloned().unwrap_or_else(|| property_verdict(kind, &l, &r));
+        .cloned().unwrap_or_else(|| claim::compare_properties(kind,left_summary.as_ref(),right_summary.as_ref()));
     let query_name = match kind {
         CheckKind::Reach => "--reach",
         CheckKind::Bounds => "--bounds",
@@ -558,30 +552,6 @@ fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> V
     report
 }
 
-fn property_verdict(kind: CheckKind, l: &Value, r: &Value) -> Value {
-    let a = &l["observations"][0];
-    let b = &r["observations"][0];
-    let status = |side: &Value| match side["verdict"].as_str() {
-        Some("holds") => Some(true), Some("refuted") => Some(false), _ => None,
-    };
-    match (status(l), status(r)) {
-        (Some(_), Some(_)) if !matches!(kind, CheckKind::Reach) && (a["site_reachability"] != "witnessed" || b["site_reachability"] != "witnessed") =>
-            unknown("reachability", "both observation sites require concrete witnesses"),
-        (Some(true), Some(true)) if matches!(kind, CheckKind::Bounds) && a["outer"] != b["outer"] => {
-            if [a, b].iter().all(|row| row["projection_exact"] == true && row["verdict"] == "complete_bounds") {
-                json!({"verdict":"DifferentBounds"})
-            } else {
-                json!({"verdict":"DifferentOuterBounds","note":"Unequal outer enclosures do not establish different reachable ranges."})
-            }
-        }
-        (Some(true), Some(true)) => json!({"verdict":"Agreement"}),
-        (Some(false), Some(false)) => json!({"verdict":"BothFailed"}),
-        (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
-        (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
-        _ => unknown("property", "at least one independent check was inconclusive"),
-    }
-}
-
 fn compare_with_axioms_cli(
     sources: [Source; 2],
     o: &Options,
@@ -591,7 +561,6 @@ fn compare_with_axioms_cli(
     use ir_core::ast::{Bits, Width};
     use ir_sat::spec::{
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
-        axioms::{AxiomVerdict, compare_with_axioms},
     };
     type LoadedAxiomSide = (ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>, Vec<(u64, Vec<u8>)>);
     let [left_src, right_src] = sources;
@@ -766,39 +735,7 @@ fn compare_with_axioms_cli(
     let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
     let mut all_descs = l_descs;
     all_descs.extend(r_descs);
-    match compare_with_axioms(l_prog.original().function(), r_prog.original().function(), &contract, r_plan, limits)? {
-        AxiomVerdict::ProvedConditional { certificate, premises } => {
-            let premise_ids: Vec<String> = premises
-                .iter()
-                .map(|p| crate::verify::evidence::hex(p.key().bytes()))
-                .collect();
-            Ok(json!({
-                "verdict": "Equivalent",
-                "trust": "Conditional",
-                "premises": "Conditional",
-                "premise_ids": premise_ids,
-                "axioms": all_descs,
-                "certificate": format!("{certificate:?}"),
-            }))
-        }
-        AxiomVerdict::ReplayedCounterexample(cex) => Ok(json!({
-            "verdict": "Divergent",
-            "witness_provenance": "ReplayedOriginalBodies",
-            "failure_kind": "ReplayedCounterexample",
-            "binary_outputs": format!("{:?}", cex.binary_outputs),
-            "spec_outputs": format!("{:?}", cex.spec_outputs),
-            "axioms": all_descs,
-        })),
-        AxiomVerdict::AbstractCountermodel { reasons, assignments, dispatched_target } => Ok(json!({
-            "verdict": "Unknown",
-            "witness_provenance": "Abstract",
-            "failure_kind": "AbstractCountermodel",
-            "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
-            "assignments": assignments.into_iter().map(|(k, v)| (k, json!(format!("{:#x}", v.low_u64())))).collect::<serde_json::Map<_, _>>(),
-            "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
-            "axioms": all_descs,
-        })),
-    }
+    claim::compare_axioms(&l_prog,&r_prog,&contract,r_plan,limits,all_descs)
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
@@ -849,15 +786,14 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     }))
 }
 
-fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<Value, String> {
-    let subjects = [&l, &r].map(|s| json!({"label":s.label,
+fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<Value, String> {
+    let describe = |s:&Subject<'_, '_>| json!({"label":s.label,
         "applications":s.applications,
-        "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.function.to_string().as_bytes())),
-        "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))}));
+        "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.body.function().to_string().as_bytes())),
+        "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))});
+    let subjects = [describe(&l),describe(&r)];
     c.sides = [l.side, r.side];
-    c.calls = [l.calls,r.calls];
-    let mut report = if let Some(reason) = l.open.or(r.open) { unknown("open_cfg", &reason) } else {
-        match compare::compare(l.function, r.function, &c, limits) {
+    let mut report = match claim::compare(l.body,r.body,&mut c,limits)? {
             Verdict::Equivalent(proof) => {
                 let proof = match proof {
                     Proof::Complete => json!({"method":"complete_paths"}),
@@ -868,7 +804,6 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
             }
             Verdict::Divergent(w) => divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
             Verdict::Unknown { kind, reason } => unknown(kind, &reason),
-        }
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({
@@ -880,8 +815,8 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
         "zero_extended_from_bits":c.zero_extend,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
-        "parameter_widths":l.function.params.iter().map(|p|p.width).collect::<Vec<_>>(),
-        "return_widths":l.function.returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
+        "parameter_widths":l.body.function().params.iter().map(|p|p.width).collect::<Vec<_>>(),
+        "return_widths":l.body.function().returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
         "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep proofs",
         "events":if c.observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",

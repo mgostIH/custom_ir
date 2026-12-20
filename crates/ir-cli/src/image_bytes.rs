@@ -2,7 +2,7 @@
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
-use ir_image::{AdmittedImage, AdmissionPolicy, ImageBytes, ImageSource, Placement, PlacementRequest, SnapshotBinding, Span};
+use ir_image::{AdmittedImage, AdmissionPolicy, ImageSource, PlacementRequest, SnapshotBinding, Span};
 
 use crate::target::{BoundTarget, index_static_base};
 
@@ -199,34 +199,10 @@ impl std::ops::Deref for Image {
     fn deref(&self) -> &AdmittedImage { &self.admitted }
 }
 
-pub(crate) fn index_placement(model: Placement) -> ir_index::ImagePlacement {
-    use ir_index::{BootMemory, ElfPlacement, ImagePlacement, PeLoaderModel, PltGotModel, RelroModel};
-    match model {
-        Placement::Elf { load_base, pie, protected_relro } => ImagePlacement::Elf64 {
-            mode: if pie { ElfPlacement::PositionIndependent } else { ElfPlacement::Fixed }, load_base,
-            relro: if protected_relro { RelroModel::ProtectedFullPages } else { RelroModel::NotAssumed },
-            pltgot: PltGotModel::BoundPltMutableResolverSlots,
-        },
-        Placement::Pe { load_base, .. } => ImagePlacement::Pe32Plus {
-            load_base, loader: PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
-        },
-        Placement::Cartridge { load_base } => ImagePlacement::Cartridge { load_base },
-        Placement::MappedBoot { entry } => ImagePlacement::MappedBoot { entry, memory: BootMemory::Mutable },
-    }
-}
-
 pub(crate) fn report_mappings(image: &AdmittedImage) -> Vec<ir_report::dossier::ImageMapping> {
     image.mapping().file_mappings().iter().map(|m| ir_report::dossier::ImageMapping {
         guest: m.guest, file_offset: m.file_offset, len: m.len,
     }).collect()
-}
-
-/// The exact normalized slices and loader admission used together by both
-/// audit modes. A mutable boot mapping has no immutable slices.
-pub(crate) struct VerifiedBoot<'a> {
-    pub spans: Vec<(u64, &'a [u8])>,
-    pub admission: ir_index::ImageAdmission,
-    pub placement: ir_index::ImagePlacement,
 }
 
 impl Image {
@@ -246,7 +222,7 @@ impl Image {
         GuestDataAddr::resolve(self.abi(), raw)
     }
 
-    pub(crate) fn placement(&self) -> ir_index::ImagePlacement { index_placement(self.mapping().placement()) }
+    pub(crate) fn placement(&self) -> ir_index::ImagePlacement { ir_workbench::claim::index_placement(self.mapping().placement()) }
 
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
         let placement = self.placement();
@@ -274,28 +250,6 @@ impl Image {
         let (address, span) = self.locate(address.get())?;
         let length = length.min(span.bytes.len()).min(MAX_LENGTH);
         Some(self.preview(address, span, length))
-    }
-
-    /// Recompute admission against the actual, normalized boot payload, not
-    /// just the policy name or a range list supplied by the index.
-    pub(crate) fn audit_boot_ranges(&self, header: &Header) -> Result<Option<VerifiedBoot<'_>>, String> {
-        self.check_index(header)?;
-        let ImageBytes::N64(image) = self.bytes() else { return Ok(None) };
-        let c = &header.semantic_contract;
-        let payload = image.kernel_range();
-        if c.memory_regions != [ir_index::GlobalRegion { start: payload.start, end: payload.end }] {
-            return Err("index differs from mapped boot payload".into());
-        }
-        let spans = c.boot_rodata.iter().map(|&(start, end)| {
-            if !payload.contains(&start) { return Err("unmapped boot contract"); }
-            Ok((start, image.payload_slice(start..end).ok_or("boot range exceeds payload")?))
-        }).collect::<Result<Vec<_>, &str>>()?;
-        let admission = ir_index::ImageAdmission::from_ranges(self.executable().ranges(), &spans);
-        if admission.readonly_sha256 != c.admission.readonly_sha256
-            || admission.eval_readonly_sha256 != c.admission.eval_readonly_sha256 {
-            return Err("boot contract bytes disagree with index admission".into());
-        }
-        Ok(Some(VerifiedBoot { spans, admission, placement: c.placement }))
     }
 
     fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {

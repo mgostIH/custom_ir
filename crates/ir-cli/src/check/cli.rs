@@ -167,7 +167,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             },
         );
     match status {
-        Ok(ReportStatus::Verdict(outcome)) => Ok(outcome),
+        Ok(ReportStatus::Verdict(outcome, _)) => Ok(outcome),
         Ok(ReportStatus::QueryError(_)) if format == TextFormat::Json => Ok(Outcome::Unknown),
         Ok(ReportStatus::QueryError(reason)) => Err(reason),
         Err(reason) => {

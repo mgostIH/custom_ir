@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::{check::BoundImage, guest};
 use request::{parse_index_range, parse_site_pc};
 
-mod arithmetic;
+use ir_workbench::claim::arithmetic;
 mod render;
 mod request;
 mod rom_tables;
 
-pub(crate) use arithmetic::DivisionAudit;
 pub(super) use request::AuditRequest;
 
 pub(super) const USAGE: &str = "\
@@ -99,7 +98,13 @@ impl AuditRequest {
                 if matches!(image.image.bytes(), ImageBytes::Gba { .. }) && image.cartridge.is_none() {
                     return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
                 }
-                let report = arithmetic::branches(session, image, self, limit)?;
+                image.image.check_index(session.header())?;
+                let request = arithmetic::AuditRequest {
+                    functions: &self.functions, max_functions:self.max_functions, max_ticks:self.max_ticks,
+                    per_function_ticks:self.per_function_ticks, divisions_only:self.divisions_only,
+                    include_trap_guards:self.include_trap_guards,
+                };
+                let report = arithmetic::branches(session, image.image, &request, limit)?;
                 render::arithmetic(out, self.format, report)
             }
             Mode::RomTableTargets => {

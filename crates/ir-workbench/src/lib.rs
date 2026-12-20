@@ -4,6 +4,8 @@
 use ir_index::{Pc, trace::Vptr};
 use ir_protocol::{Coord, ObservedVptr};
 
+pub mod claim;
+pub mod eval_status;
 pub mod plan;
 pub mod trace_export;
 

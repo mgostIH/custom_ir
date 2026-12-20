@@ -681,7 +681,7 @@ fn classify_at(f: &Function, c: &Contract, states: &[(Location, Width)]) -> Resu
                 }
                 if !frame
                     .as_ref()
-                    .is_some_and(|fr| fr.machine_returns.contains_key(&id))
+                    .is_some_and(|fr| ir_workbench::claim::machine_return(fr, id))
                 {
                     return Ok(Helper::Execute);
                 }

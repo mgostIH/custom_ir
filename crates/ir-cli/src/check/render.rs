@@ -1,11 +1,16 @@
-use ir_image::ImageBytes;
 use super::solve::report_queries;
 use super::*;
+use ir_image::ImageBytes;
 
 const JSON_FORMAT: &str = "custom-ir-check-v3";
 
 pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
-    write_json_error(out, reason, None, Some(json!(args.iter().map(AsRef::as_ref).collect::<Vec<_>>())))
+    write_json_error(
+        out,
+        reason,
+        None,
+        Some(json!(args.iter().map(AsRef::as_ref).collect::<Vec<_>>())),
+    )
 }
 
 pub(crate) fn write_analysis_error(
@@ -15,7 +20,10 @@ pub(crate) fn write_analysis_error(
 ) -> Result<(), String> {
     match format {
         crate::format::TextFormat::Json => {
-            let refusal = match reason { AnalysisError::Receipt(r) => Some(r), AnalysisError::Message(_) => None };
+            let refusal = match reason {
+                AnalysisError::Receipt(r) => Some(r),
+                AnalysisError::Message(_) => None,
+            };
             write_json_error(out, &reason.to_string(), refusal, None)
         }
         crate::format::TextFormat::Text => write_text_error(out, &reason).map_err(|e| e.to_string()),
@@ -26,7 +34,12 @@ pub(crate) fn write_text_error(out: &mut impl Write, reason: &dyn std::fmt::Disp
     writeln!(out, "custom-ir check: {reason}")
 }
 
-fn write_json_error(out: &mut impl Write, reason: &str, refusal: Option<&ir_sat::receipt::Refusal>, arguments: Option<Value>) -> Result<(), String> {
+fn write_json_error(
+    out: &mut impl Write,
+    reason: &str,
+    refusal: Option<&ir_sat::receipt::Refusal>,
+    arguments: Option<Value>,
+) -> Result<(), String> {
     let mut record = json!({"format":JSON_FORMAT,
         "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
         "receipt_applications":[],"guards":[],"retained_calls":[]});
@@ -61,9 +74,16 @@ pub(super) fn report(
             options,
             subject,
             ranges,
-            solve::QueryOutput { records: None, guards: None, extra_work: &mut extra_work, seed: &mut seed },
+            solve::QueryOutput {
+                records: None,
+                guards: None,
+                extra_work: &mut extra_work,
+                seed: &mut seed,
+            },
         )
-        .map_or_else(ReportStatus::QueryError, ReportStatus::Verdict));
+        .map_or_else(ReportStatus::QueryError, |(outcome, summary)| {
+            ReportStatus::Verdict(outcome, summary)
+        }));
     }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
@@ -111,7 +131,7 @@ pub(super) fn report(
             "discharge":g["discharge"],"complement":g["complement"]})).collect::<Vec<_>>(), "retained_calls":subject.retained,
         "reachability_required":options.require_reachable,
         "observations":observations,"termination":"not_applicable",
-        "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
+        "verdict":match &result { Ok((Outcome::Holds,_))=>"holds", Ok((Outcome::Refuted,_))=>"refuted", Ok((Outcome::Unknown,_))=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
     if let Some(premise) = premise {
         let mut encoded = Vec::new();
@@ -123,119 +143,9 @@ pub(super) fn report(
     }
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())?;
-    Ok(result.map_or_else(ReportStatus::QueryError, ReportStatus::Verdict))
-}
-
-pub(crate) fn tactic_steps(trace: &check::Synthesis, open: bool) -> Vec<Value> {
-    trace
-        .take()
-        .into_iter()
-        .map(|s| {
-            json!({
-                "goal":{"kind":s.goal,"block":s.at.0,"operands":s.operands}, "tactic":s.tactic,
-                "budget":{"calls":s.budget.0,"ticks":s.budget.1}, "cost":{"calls":s.cost.0,"ticks":s.cost.1},
-                "outcome":s.outcome, "contributed":s.contributed && (!open || s.outcome == "witnessed"),
-                "invariants":s.invariants,
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn explain_steps(steps: &[Value]) -> String {
-    let mut text = String::new();
-    for step in steps {
-        text += &format!(
-            "\n  {}: {} ({} calls, {} ticks)",
-            step["tactic"].as_str().expect("tactic"),
-            step["outcome"].as_str().expect("outcome"),
-            step["cost"]["calls"],
-            step["cost"]["ticks"]
-        );
-        for clause in step["invariants"].as_array().expect("invariants") {
-            text += "\n    ";
-            text += clause.as_str().expect("checked invariant");
-        }
-    }
-    text
-}
-
-pub(crate) fn witness_json(w: &Witness) -> Value {
-    json!({"provenance":"original_body_replay","parameters":w.params.iter().map(hex).collect::<Vec<_>>(),
-        "registers":w.registers.iter().map(|(r,b)| (r.0,hex(b))).collect::<Vec<_>>(),
-        "memory":w.memory,"values":w.values.iter().map(hex).collect::<Vec<_>>(),
-        "input_replies":w.inputs.iter().enumerate().map(|(ordinal,r)|json!({
-            "ordinal":ordinal,"block":r.site.0.0,"inst":r.site.1,"source":r.source,
-            "width":r.value.width().bits(),"value":hex(&r.value),
-            "invocation":r.invocation.0.iter().map(|call|json!({
-                "caller":crate::verify::evidence::hex(call.site.caller.bytes()),
-                "site":format!("{:?}",call.site.site),"pc":ir_analysis::Pc::from(call.site.source),
-                "machine_target":ir_analysis::Pc::from(call.site.machine_target),
-                "linked_target":ir_analysis::Pc::from(call.site.linked_target),
-                "resume":ir_analysis::Pc::from(call.site.resume),"occurrence":call.occurrence,
-            })).collect::<Vec<_>>()
-        })).collect::<Vec<_>>()})
-}
-
-pub(super) fn witness_entry(witness: &Witness, arch: Option<&dyn Lifter>) -> String {
-    let params: Vec<String> = witness.params.iter().map(hex).collect();
-    let registers: Vec<String> = witness
-        .registers
-        .iter()
-        .map(|(r, v)| match arch.and_then(|isa| isa.register(*r)) {
-            Some(desc) => format!("{}={}", desc.name, hex(v)),
-            None => format!("reg{}={}", r.0, hex(v)),
-        })
-        .collect();
-    let mut parts = Vec::new();
-    if !params.is_empty() {
-        parts.push(format!("params [{}]", params.join(", ")));
-    }
-    if !registers.is_empty() {
-        parts.push(format!("entry registers {}", registers.join(" ")));
-    }
-    if !witness.memory.is_empty() {
-        let bytes =
-            witness.memory.iter().map(|(address, byte)| format!("{address:#x}={byte:#04x}")).collect::<Vec<_>>();
-        parts.push(format!("entry memory {}", bytes.join(" ")));
-    }
-    // Replay completes the projection's free entry values with zeros.
-    let state = if parts.is_empty() {
-        "(entry state the projection leaves free, replayed as zero)".to_owned()
-    } else {
-        parts.join(", ")
-    };
-    if witness.inputs.is_empty() {
-        return state;
-    }
-    let replies: Vec<String> = witness
-        .inputs
-        .iter()
-        .map(|reply| format!("bb{}[{}] source {} = {}", reply.site.0.0, reply.site.1, reply.source, hex(&reply.value)))
-        .collect();
-    format!("{state}; input replies {}", replies.join(", "))
-}
-
-/// `0x`-prefixed hexadecimal of a value of any width.
-pub(crate) fn hex(value: &Bits) -> String {
-    let digits: String = value.to_le_bytes().iter().rev().map(|b| format!("{b:02x}")).collect();
-    let digits = digits.trim_start_matches('0');
-    format!("0x{}", if digits.is_empty() { "0" } else { digits })
-}
-
-pub(super) fn bounds(value: AbsVal) -> String {
-    let (Some((ulo, uhi)), Some((slo, shi)), Some((zero, one))) =
-        (value.unsigned(), value.signed(), value.known_bits())
-    else {
-        return format!("{} bits: no bounds", value.width().bits());
-    };
-    format!("unsigned [{ulo:#x}, {uhi:#x}], signed [{slo}, {shi}], known zero {zero:#x} one {one:#x}")
-}
-
-/// An assertion constant as written back: decimal for signed comparisons and for
-/// negative values, otherwise hexadecimal.
-pub(super) fn literal(cmp: Cmp, value: &BigInt) -> String {
-    let signed = matches!(cmp, Cmp::Slt | Cmp::Sle | Cmp::Sgt | Cmp::Sge);
-    if signed || *value < BigInt::from(0u8) { value.to_string() } else { format!("{value:#x}") }
+    Ok(result.map_or_else(ReportStatus::QueryError, |(outcome, summary)| {
+        ReportStatus::Verdict(outcome, summary)
+    }))
 }
 
 /// Printed IR with each register access annotated by its GBA name (`//` comments).
@@ -258,25 +168,19 @@ fn with_register_names(text: &str, arch: &dyn Lifter) -> String {
     out
 }
 
-/// `bbN`, followed by the label the query used if it differs.
-pub(super) fn shown_block(at: BlockId, text: &str) -> String {
-    let number = format!("bb{}", at.0);
-    if text == number { number } else { format!("{number} ({text})") }
-}
-
-/// `%N`, followed by the name the query used if it differs.
-pub(super) fn shown_value(value: ValueId, text: &str) -> String {
-    let (number, text) = (format!("%{}", value.0), text.trim());
-    if text == number { number } else { format!("{number} ({text})") }
-}
-
 pub(super) fn write_subject(
     out: &mut impl Write,
     options: &Options<'_>,
     subject: &Subject<'_, '_>,
     ranges: Option<&ir_index::CallerRanges>,
 ) -> Result<(), String> {
-    let Subject { label, prepared, inlined, retained, .. } = subject;
+    let claim::SubjectData {
+        label,
+        prepared,
+        inlined,
+        retained,
+        ..
+    } = &**subject;
     let (function, readonly, frame) = (prepared.function(), prepared.readonly(), prepared.frame());
     let w = |error: std::io::Error| error.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
@@ -286,13 +190,25 @@ pub(super) fn write_subject(
             "Conditional premise: caller_ranges callers_closed={} sites={} {} {:?}",
             c.callers_closed,
             c.sites,
-            if c.callers_closed { "closed_callers" } else { "observed_callers_only" },
+            if c.callers_closed {
+                "closed_callers"
+            } else {
+                "observed_callers_only"
+            },
             c.registers
         )
         .map_err(w)?;
     }
-    let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
-    let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
+    let image = if readonly.is_empty() {
+        "no immutable bytes"
+    } else {
+        "immutable bytes as ROM tables"
+    };
+    let stack = if frame.is_some() {
+        "proved private frame (AbiPrivateLocals)"
+    } else {
+        "no private frame contract"
+    };
     let calls = if subject.uses_receipts() || options.summary_requested {
         let count = subject.calls.as_ref().map_or(0, |p| p.sites().count());
         format!("checked applications: {count}; original calls retained")
@@ -301,7 +217,10 @@ pub(super) fn write_subject(
     } else {
         format!("inlined callees: {}", inlined.join(", "))
     };
-    let depends = options.queries.iter().any(|query| matches!(query, CheckQuery::DependsOn { .. }));
+    let depends = options
+        .queries
+        .iter()
+        .any(|query| matches!(query, CheckQuery::DependsOn { .. }));
     let ram = match (depends, prepared.ordinary_ram() || frame.is_some()) {
         (true, true) => "; dependence memory: ordinary byte RAM",
         (true, false) => "; dependence memory: reads may be device replies",
@@ -325,7 +244,11 @@ pub(super) fn write_subject(
 
 fn report_source(source: Source<'_>, subject: &Subject<'_, '_>) -> Result<(Value, Value, &'static str), String> {
     let Source::Bound { image, root, .. } = source else {
-        return Ok((json!(crate::standalone::SOURCE), json!(subject.prepared.function().name), "ir"));
+        return Ok((
+            json!(crate::standalone::SOURCE),
+            json!(subject.prepared.function().name),
+            "ir",
+        ));
     };
     let (kind, isa) = match image.bytes() {
         ImageBytes::Gba { .. } => ("cartridge", "gba"),
@@ -337,5 +260,5 @@ fn report_source(source: Source<'_>, subject: &Subject<'_, '_>) -> Result<(Value
         ElfRoot::Symbol(name) => json!(name),
         ElfRoot::Entry(_) => json!(subject.entry.map(|entry| format!("{:#x}", entry.pc))),
     };
-    Ok((json!({"kind":kind,"sha1":subject.image_sha1}), entry, isa))
+    Ok((json!({"kind":kind,"sha1":image.digest()}), entry, isa))
 }

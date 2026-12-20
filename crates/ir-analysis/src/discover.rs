@@ -314,6 +314,10 @@ impl Discovery {
     /// Sorted, disjoint local machine windows (inclusive last PC). These
     /// include fallthroughs and windows erased during canonicalization,
     /// unlike the surviving instruction and terminator provenance.
+    pub fn admitted_windows(&self, function: Address) -> &[(Address, u64)] {
+        self.admitted_windows.get(&function).map_or(&[], Vec::as_slice)
+    }
+
     pub fn take_admitted_windows(&mut self, function: Address) -> Vec<(Address, u64)> {
         self.admitted_windows.remove(&function).unwrap_or_default()
     }

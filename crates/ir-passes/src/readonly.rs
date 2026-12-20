@@ -73,19 +73,21 @@ pub struct ReadOnlyImage<'a> {
 
 impl<'a> ReadOnlyImage<'a> {
     pub fn new(ranges: &'a [(u64, &'a [u8])]) -> Result<Self, String> {
-        let ordered = if ranges.iter().all(|(_, bytes)| !bytes.is_empty())
-            && ranges.is_sorted_by_key(|&(base, _)| base)
-        {
-            Cow::Borrowed(ranges)
-        } else {
-            let mut v: Vec<_> = ranges
-                .iter()
-                .copied()
-                .filter(|(_, b)| !b.is_empty())
-                .collect();
-            v.sort_unstable_by_key(|&(base, _)| base);
-            Cow::Owned(v)
-        };
+        Self::validate(Cow::Borrowed(ranges))
+    }
+
+    /// Keep a loader's span inventory without copying the mapped bytes.
+    pub fn from_owned(ranges: Vec<(u64, &'a [u8])>) -> Result<Self, String> {
+        Self::validate(Cow::Owned(ranges))
+    }
+
+    fn validate(mut ordered: Cow<'a, [(u64, &'a [u8])]>) -> Result<Self, String> {
+        if ordered.iter().any(|(_, bytes)| bytes.is_empty()) {
+            ordered.to_mut().retain(|(_, bytes)| !bytes.is_empty());
+        }
+        if !ordered.is_sorted_by_key(|&(base, _)| base) {
+            ordered.to_mut().sort_unstable_by_key(|&(base, _)| base);
+        }
         let mut previous_end = None;
         for &(base, bytes) in ordered.iter() {
             if previous_end.is_some_and(|last| base <= last) {

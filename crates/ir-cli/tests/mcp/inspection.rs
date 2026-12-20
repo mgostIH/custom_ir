@@ -341,7 +341,7 @@ fn slice_and_specialize_match_cli_without_reopening_the_image() {
     }
     let strict = cli_output(&["inspect","--elf",elf,"--symbol","masked_result",
         "--specialize","--format","pseudo","--pseudo-strict"]);
-    assert!(strict.contains("write_reg[zf, bv1]") && strict.contains("memory=PreciseFaults"), "{strict}");
+    assert!(strict.contains("write_status[3]") && strict.contains("memory=PreciseFaults"), "{strict}");
     let tool = mcp.tool("specialize_function", json!({"target":"masked_result","format":"pseudo","strict":true}), false);
     assert_tool_bytes(&tool, &strict);
     let compact = cli_output(&["inspect","--elf",elf,"--symbol","masked_result","--specialize","--format","pseudo"]);

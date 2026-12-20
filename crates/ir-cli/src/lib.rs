@@ -17,7 +17,7 @@ mod diff;
 mod emit;
 mod eval;
 mod eval_lift;
-mod eval_status;
+use ir_workbench::eval_status;
 pub mod format;
 mod guest;
 mod image_bytes;

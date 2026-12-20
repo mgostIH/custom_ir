@@ -19,7 +19,6 @@ mod index;
 pub(crate) mod l3_audit;
 pub(crate) mod options;
 mod real;
-pub(crate) use real::{cartridge_admission, cartridge_map};
 mod report;
 mod rom;
 pub(crate) mod slice_view;

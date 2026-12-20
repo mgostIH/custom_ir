@@ -221,21 +221,6 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
     Ok(Some(admitted))
 }
 
-#[derive(Debug)]
-pub(crate) struct CheckRoot {
-    pub admission: ImageAdmission,
-    pub boot_entry:u64,
-    pub mapping:ir_index::GlobalRegion,
-    pub function: ir_core::ast::Function,
-    pub entry: Address,
-    pub digest: String,
-    pub provenance: ir_core::provenance::Provenance,
-    pub reentry_call: Option<ir_analysis::discover::DirectCallSite>,
-    pub divisions: crate::audit::DivisionAudit,
-}
-
-/// Prepare the same canonical root as inspection, without admitting mutable
-/// boot payload as a constant table or following calls into other functions.
 /// Only an automatic (name-or-PC) selector may denote a project entry.
 /// A context qualifier always denotes an instruction, even on failure.
 pub(super) fn automatic<'a>(text: &'a str, project: Option<&Project>) -> Result<crate::check::ElfRoot<'a>, String> {
@@ -264,51 +249,6 @@ pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_
     let root = matching.next().ok_or_else(|| format!("invalid entry {name}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous project entry {name:?}")); }
     ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) })
-}
-
-pub(crate) fn check_loaded_root(
-    image: &image::Image, at: ir_index::GuestCodePc, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
-    (collect_divisions, audit): (bool, Option<&crate::image_bytes::VerifiedBoot<'_>>),
-) -> Result<CheckRoot, String> {
-    let root = at.address();
-    let digest = dossier::sha1_hex(image.sha1);
-    let span = image.kernel_range();
-    let ranges = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
-    let clipped = if let Some(p) = &project {
-        p.check_image(&digest, "mips", "o32")?;
-        if p.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
-            return Err("unsupported precise-faults project contract".into());
-        }
-        if boot_subranges(Some(p), Some(image))?.is_some() {
-            return Err("check --n64 does not model an immutable boot-RAM contract".into());
-        }
-        Some(p.intersect_code(&ranges))
-    } else { None };
-    let code = clipped.as_deref().unwrap_or(&ranges);
-    if code_end(code, root).is_none() { return Err("entry outside admitted boot code".into()); }
-    let decode = |addr| match code_end(code, addr) {
-        Some(end) => image.decode_with_contract(addr, Some(end), aligned),
-        None => Ok(None),
-    };
-    let mut divisions = crate::audit::DivisionAudit::default();
-    let mut annotated = |addr| {
-        let mut unit = decode(addr)?;
-        if collect_divisions && let Some(unit) = &mut unit { divisions.collect(unit, addr); }
-        Ok(unit)
-    };
-    let readonly = audit.map_or(&[][..], |b| b.spans.as_slice());
-    let mut discovery = match (phase, project) {
-        (true, _) => ir_analysis::discover::discover_scoped_observed(&[root], &O32, readonly, limits,
-            |_, at| annotated(at), None, ir_analysis::discover::Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?,
-        (false, Some(p)) => p.discover(&[root], &O32, readonly, limits, annotated, None)?,
-        (false, None) => discover(&[root], &O32, readonly, limits, annotated, None)?,
-    };
-    divisions.retain_phase(root, &O32, readonly, limits, &mut discovery, |_, at| decode(at))?;
-    let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    let admission = audit.map_or_else(|| ImageAdmission::from_ranges(code,readonly), |b| b.admission);
-    Ok(CheckRoot { admission,boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
-        function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
-        reentry_call: discovery.reentry_call(root), divisions })
 }
 
 fn inspect(

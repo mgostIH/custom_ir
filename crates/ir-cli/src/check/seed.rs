@@ -25,12 +25,12 @@ pub(super) fn publish_seed(path: &Path, payload: &Value) -> Result<(), String> {
 
 pub(super) fn reach_seed(
     options: &Options<'_>,
-    subject: &Subject<'_, '_>,
+    subject: &MachineSubject<'_>,
     target: &str,
     w: &Witness,
 ) -> Result<Value, String> {
     let entry = subject.entry.ok_or("seed requires a guest entry")?;
-    let digest = subject.image_sha1.as_deref().ok_or("seed requires a bound image")?;
+    let digest = subject.image().digest();
     let arch = options.source.arch().ok_or("seed requires a guest architecture")?;
     let abi = options.source.abi().ok_or("seed requires a guest ABI")?;
     let Source::Bound { image, .. } = options.source else {
@@ -72,7 +72,7 @@ pub(super) fn reach_seed(
 }
 
 pub(crate) fn replay_seed(
-    subject: &Subject<'_, '_>,
+    subject: &MachineSubject<'_>,
     abi: &arch_common::Abi<'_>,
     target: &str,
     witness: &Witness,
@@ -81,7 +81,7 @@ pub(crate) fn replay_seed(
     let site = if target.starts_with("0x") {
         pc_site(&subject.provenance, subject.prepared.facts(), guest_site(abi, target)?)?.1
     } else {
-        Site::Term(subject.resolve_query_block(target, abi)?)
+        Site::Term(subject.resolve_query_block(target)?)
     };
     let limits = Limits { max_blocks: max_steps, ..Limits::default() };
     Scope::new(&subject.prepared, limits).with_replay_steps(max_steps).replay_reach(site, witness)

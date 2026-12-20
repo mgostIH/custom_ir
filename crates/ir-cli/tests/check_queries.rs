@@ -109,6 +109,10 @@ fn required_reachability_fails_closed_after_an_unresolved_call() {
     let row = &report["observations"][0];
     assert_eq!(row["verdict"], "proved", "{report}");
     assert_eq!(row["site_reachability"], "undetermined", "{report}");
+    assert_eq!(row["status"], "proved");
+    assert_eq!(row["scope"], "lifted_cfg");
+    assert_eq!(row["reachability"]["status"], "undetermined");
+    assert_eq!(row["reachability"]["requirement"], "undetermined");
     assert_eq!(row["reachability_requirement"], "undetermined", "{report}");
     assert!(row["reachability_reason"].as_str().is_some_and(|s| s.contains("call")), "{report}");
 }

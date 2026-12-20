@@ -3,7 +3,6 @@ use ir_image::ImageBytes;
 use std::{iter::Peekable, path::Path};
 
 use ir_analysis::project::Project;
-use ir_passes::ReadOnlyImage;
 
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image, value}};
 
@@ -135,9 +134,7 @@ pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Optio
         project.check_placement(image.placement().load_base())?;
     }
     let package = package.or_else(|| project.as_ref()?.receipt_package.as_deref());
-    let session = package.map(|dir| check::Session::load(dir, image, cartridge.as_ref(), source.as_deref(), project.as_ref())).transpose()?;
-    let ranges = cartridge.as_ref().and_then(|cart| project.as_ref().filter(|p|!p.manifest.memory.is_empty()).map(|p|p.readonly(cart.readonly())));
-    let readonly = ranges.as_deref().map(ReadOnlyImage::new).transpose()?;
-    f(&BoundImage { image, cartridge: cartridge.as_ref(), readonly: readonly.as_ref(),
+    let session = package.map(|dir| check::Session::load(dir, image, source.as_deref(), project.as_ref())).transpose()?;
+    f(&BoundImage { image, cartridge: cartridge.as_ref(),
         receipts: session.as_ref(), project_data: project.as_ref() })
 }

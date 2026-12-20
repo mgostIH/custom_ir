@@ -1,26 +1,28 @@
-use super::render::shown_value;
+use super::format::shown_value;
 use super::*;
 
-pub(crate) type AssertionAtom<'a> = (&'a str, Cmp, Operand2<'a>);
+pub type AssertionAtom<'a> = (&'a str, Cmp, Operand2<'a>);
 
 /// The right-hand side of an assertion as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Operand2<'a> {
+pub enum Operand2<'a> {
     Constant(BigInt),
     Value(&'a str),
 }
 
 /// `bbN` or, with source names, a block label. A label spelled like the printed number
 /// of another of the `blocks` blocks is ambiguous.
-pub(super) fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<BlockId, String> {
-    let digits =
-        text.strip_prefix("bb").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+pub fn resolve_block(names: Option<&Names>, blocks: usize, text: &str) -> Result<BlockId, String> {
+    let digits = text
+        .strip_prefix("bb")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
     let printed = digits.and_then(|digits| digits.parse().ok()).map(BlockId);
     let label = names.and_then(|names| names.blocks.get(text).copied());
     match (printed, label) {
-        (Some(number), Some(label)) if number != label && (number.0 as usize) < blocks => {
-            Err(format!("ambiguous block {text:?}: the label of bb{}, or the printed block bb{}", label.0, number.0))
-        }
+        (Some(number), Some(label)) if number != label && (number.0 as usize) < blocks => Err(format!(
+            "ambiguous block {text:?}: the label of bb{}, or the printed block bb{}",
+            label.0, number.0
+        )),
         (_, Some(id)) => Ok(id),
         (Some(id), None) if (id.0 as usize) < blocks => Ok(id),
         (Some(id), None) => Err(format!("block {} does not exist", id.0)),
@@ -38,32 +40,44 @@ fn resolve_value(names: Option<&Names>, text: &str) -> Result<ValueId, String> {
         .filter(|name| !name.is_empty())
         .ok_or_else(|| format!("expected a value %N, got {text:?}"))?;
     if name.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(ValueId(name.parse().map_err(|_| format!("value number {text:?} is out of range"))?));
+        return Ok(ValueId(
+            name.parse()
+                .map_err(|_| format!("value number {text:?} is out of range"))?,
+        ));
     }
     match names {
-        Some(names) => {
-            names.values.get(name).copied().ok_or_else(|| format!("unknown value {text:?}: no such name in the IR"))
-        }
+        Some(names) => names
+            .values
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown value {text:?}: no such name in the IR")),
         None => Err(format!("expected a value %N, got {text:?} (value names need --ir)")),
     }
 }
 
 fn register_digits(text: &str) -> Option<&str> {
-    text.strip_prefix("reg").filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    text.strip_prefix("reg")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A register as a query names it: `regN`, or with `--real` a GBA name (`r0`..`r12`,
 /// `sp`, `lr`, `pc`, `n`, `z`, `c`, `v`, `t`).
-pub(crate) fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
+pub fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
     if let Some(digits) = register_digits(text) {
-        let id = digits.parse().map(RegId).map_err(|_| format!("register number {text:?} is out of range"))?;
+        let id = digits
+            .parse()
+            .map(RegId)
+            .map_err(|_| format!("register number {text:?} is out of range"))?;
         if arch.is_some_and(|isa| isa.register(id).is_none()) {
             return Err(format!("unknown register {text:?} for this architecture"));
         }
         return Ok(id);
     }
     let named = |lifter: &dyn Lifter| {
-        (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).find(|r| r.name == text).map(|r| r.id)
+        (0..=u16::MAX)
+            .filter_map(|id| lifter.register(RegId(id)))
+            .find(|r| r.name == text)
+            .map(|r| r.id)
     };
     match arch {
         Some(lifter) => named(lifter)
@@ -73,7 +87,7 @@ pub(crate) fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, S
     }
 }
 
-pub(crate) fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
+pub fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
     arch.and_then(|isa| isa.register(reg))
         .map_or_else(|| Cow::Owned(format!("reg{}", reg.0)), |r| Cow::Borrowed(r.name))
 }
@@ -81,7 +95,7 @@ pub(crate) fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'stati
 /// A query operand at the terminator of `at`, with how it is shown: a value `%N` or
 /// `%name`, or what a register holds there ([`check::register_at_terminator`]: a value,
 /// or the constant its last write stored).
-pub(crate) fn resolve_operand(
+pub fn resolve_operand(
     names: Option<&Names>,
     arch: Option<&dyn Lifter>,
     f: &Function,
@@ -91,7 +105,7 @@ pub(crate) fn resolve_operand(
     let text = text.trim();
     if arch.is_none()
         && register_digits(text).is_none()
-        && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, text))
+        && let Some(slot) = names.and_then(|names| parameter(f, names, text))
     {
         let value = f.params[slot].id;
         return Ok((Operand::Value(value), shown_value(value, text)));
@@ -111,13 +125,14 @@ pub(crate) fn resolve_operand(
 }
 
 /// `BLOCK:REST` → (`BLOCK`, `REST`).
-pub(super) fn site(text: &str) -> Result<(&str, &str), String> {
-    text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
+pub fn site(text: &str) -> Result<(&str, &str), String> {
+    text.split_once(':')
+        .ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
 }
 
-pub(super) fn dependence_input(
+pub fn dependence_input(
     names: Option<&Names>,
-    source: &Source<'_>,
+    source: Subject<'_, '_>,
     f: &Function,
     text: &str,
 ) -> Result<dep::Input, String> {
@@ -134,8 +149,10 @@ pub(super) fn dependence_input(
         return Ok(dep::Input::Memory { address, bytes });
     }
     let (name, bits) = if let Some((name, range)) = text.split_once('[') {
-        let (lo, count) =
-            range.strip_suffix(']').and_then(|range| range.split_once('+')).ok_or("expected a bit range [LO+COUNT]")?;
+        let (lo, count) = range
+            .strip_suffix(']')
+            .and_then(|range| range.split_once('+'))
+            .ok_or("expected a bit range [LO+COUNT]")?;
         let lo = u16::try_from(number(lo, "low bit")?).map_err(|_| "low bit is out of range")?;
         let count = u16::try_from(positive(count, "bit count")?).map_err(|_| "bit count is out of range")?;
         (name, Some((lo, count)))
@@ -145,7 +162,7 @@ pub(super) fn dependence_input(
     let name = name.trim();
     if arch.is_none()
         && register_digits(name).is_none()
-        && let Some(slot) = names.and_then(|names| crate::standalone::parameter(f, names, name))
+        && let Some(slot) = names.and_then(|names| parameter(f, names, name))
     {
         return Ok(dep::Input::Parameter(f.params[slot].id, bits));
     }
@@ -161,14 +178,17 @@ pub(super) fn dependence_input(
 /// `%V`, `%V OP C` or `%V OP %W`, where a value may also be a register name. A value
 /// is `%` and a maximal run of name characters (or a register name), so the operator
 /// starts at the first character that cannot continue it.
-pub(super) fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Vec<Vec<AssertionAtom<'a>>>, String> {
+pub fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Vec<Vec<AssertionAtom<'a>>>, String> {
     text.split("||")
         .map(|group| {
             group
                 .split("&&")
                 .map(|atom| {
                     let atom = atom.trim();
-                    let atom = atom.strip_prefix(at).and_then(|tail| tail.strip_prefix(':')).unwrap_or(atom);
+                    let atom = atom
+                        .strip_prefix(at)
+                        .and_then(|tail| tail.strip_prefix(':'))
+                        .unwrap_or(atom);
                     assertion_atom(atom)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -176,7 +196,7 @@ pub(super) fn assertion<'a>(at: &'a str, text: &'a str) -> Result<Vec<Vec<Assert
         .collect()
 }
 
-pub(crate) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
+pub fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
     const OPS: [(&str, Cmp); 14] = [
         ("s<=", Cmp::Sle),
         ("s>=", Cmp::Sge),
@@ -223,8 +243,9 @@ pub(crate) fn assertion_atom(text: &str) -> Result<AssertionAtom<'_>, String> {
 /// Lex an operand name; the selected architecture validates register names later.
 fn value_end(text: &str) -> Option<usize> {
     if let Some(name) = text.strip_prefix('%') {
-        let len =
-            name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len());
+        let len = name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .unwrap_or(name.len());
         return (len > 0).then_some(1 + len);
     }
     let prefix = usize::from(text.starts_with('$'));
@@ -235,18 +256,22 @@ fn value_end(text: &str) -> Option<usize> {
     }
     Some(
         prefix
-            + name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))).unwrap_or(name.len()),
+            + name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+                .unwrap_or(name.len()),
     )
 }
 
 /// A decimal or `0x` hexadecimal integer of any size, optionally signed.
-pub(crate) fn integer(text: &str) -> Result<BigInt, String> {
+pub fn integer(text: &str) -> Result<BigInt, String> {
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    let (radix, digits) =
-        unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")).map_or((10, unsigned), |hex| (16, hex));
+    let (radix, digits) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+        .map_or((10, unsigned), |hex| (16, hex));
     let magnitude = digits
         .chars()
         .all(|c| c.is_digit(radix))
@@ -256,7 +281,7 @@ pub(crate) fn integer(text: &str) -> Result<BigInt, String> {
     Ok(if negative { -magnitude } else { magnitude })
 }
 
-pub(super) fn number(text: &str, what: &str) -> Result<u64, String> {
+pub fn number(text: &str, what: &str) -> Result<u64, String> {
     let (radix, digits) = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         (16, hex)
     } else {
@@ -265,10 +290,27 @@ pub(super) fn number(text: &str, what: &str) -> Result<u64, String> {
     u64::from_str_radix(digits, radix).map_err(|error| format!("invalid {what} {text:?}: {error}"))
 }
 
-pub(super) fn positive(text: &str, flag: &str) -> Result<u64, String> {
+pub fn positive(text: &str, flag: &str) -> Result<u64, String> {
     let value = number(text, flag)?;
     if value == 0 {
         return Err(format!("{flag} must be positive"));
     }
     Ok(value)
+}
+/// A positional (`pN` or `N`) or SSA (`%N`, `%name`, `name`) parameter selector.
+pub fn parameter(f: &Function, names: &Names, key: &str) -> Option<usize> {
+    let id = if let Some(source) = key.strip_prefix('%') {
+        names
+            .values
+            .get(source)
+            .copied()
+            .or_else(|| source.parse().ok().map(ValueId))?
+    } else {
+        let digits = key.strip_prefix('p').unwrap_or(key);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse().ok().filter(|&i| i < f.params.len());
+        }
+        *names.values.get(key)?
+    };
+    f.params.iter().position(|p| p.id == id)
 }

@@ -1,107 +1,6 @@
 use super::*;
-use cartridge::inlined_size;
-use parse::{assertion, resolve_block, site};
-use render::report;
-
-#[test]
-fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), String> {
-    let image = ReadOnlyImage::new(&[])?;
-    // Model the leftover indirect fallback after inlining an always-returning callee.
-    let f = ir_core::text::parse(
-        "fn @caller(%x: bv32) -> () { entry:
-        %n: bv32 = add %x, 1:bv32
-        %p: bv32 = mul %x, %n
-        %odd: bv1 = trunc[bv1] %p
-        br_if %odd, fallback, done
-      fallback:
-        indirect_jump 1:bv32, %x
-      done:
-        ret
-    }",
-    )?;
-    let subject = Subject {
-        entry: None,
-        image_sha1: None,
-        admission: None,
-        placement: Default::default(),
-        boot_mapping: None,
-        label: "inlined caller".into(),
-        prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
-        names: None,
-        provenance: Provenance::new(),
-        inlined: vec!["callee".into()],
-        reentry_call: None,
-        redirected_calls: Vec::new(),
-        retained: Vec::new(),
-        trampolines: BTreeMap::new(),
-        calls: None,
-    };
-    for (max_calls, expected) in [(1, "unknown"), (2, "reachable")] {
-        let limits = Limits { max_calls, ..Limits::default() };
-        let budget = SolverBudget::new(max_calls, limits.max_ticks);
-        let options = Options {
-            caller_index: None,
-            source: Source::Ir,
-            queries: &[CheckQuery::Reach { block: "return" }, CheckQuery::Reach { block: "return" }],
-            limits,
-            budget: Some(&budget),
-            replay_steps: None,
-            emit_ir: false,
-            require_reachable: false,
-            json: true,
-            synthesize: false,
-            telemetry: None,
-            seed: None,
-            private_stack: false,
-            ordinary_ram: false,
-            inline_depth: 1,
-            summary_requested: false,
-        };
-        let mut out = Vec::new();
-        report(&mut out, &options, &subject)?;
-        let result: Value = serde_json::from_slice(&out).map_err(|error| error.to_string())?;
-        assert!(result["error"].is_null(), "{result}");
-        for n in 0..2 {
-            let row = &result["observations"][n];
-            assert_eq!(row["verdict"], expected, "{result}");
-            if max_calls == 1 {
-                assert!(row["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{result}");
-            }
-        }
-        assert_eq!(result["solver_work"]["calls"], max_calls * 2, "{result}");
-    }
-    Ok(())
-}
-
-/// Review regression: the expansion budget counts what `inline_call` adds for each
-/// callee machine return (a fallback block and its guard), not just the two bodies.
-#[test]
-fn the_inline_budget_bounds_the_inlined_function() -> Result<(), String> {
-    let caller = ir_core::text::parse(
-        "fn @caller() -> () { entry:
-            call 1:bv32, 0x08001000:bv32, after
-        after:
-            ret
-        }",
-    )?;
-    let callee = ir_core::text::parse(
-        "fn @callee() -> () { entry:
-            %lr: bv32 = read_reg[14, bv32]
-            %bit: bv1 = extract[0, bv1] %lr
-            br_if %bit, thumb, arm
-        thumb:
-            indirect_jump 1:bv32, %lr
-        arm:
-            indirect_jump 0:bv32, %lr
-        }",
-    )?;
-    let back = Address { context: THUMB, pc: 0x0800_0004 };
-    let inlined = inline_call(&caller, BlockId(0), &callee, CalleeReturn::Jump(back))?.function;
-    let insts = inlined.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-    assert_eq!(inlined_size(&caller, &callee), (inlined.blocks.len(), insts));
-    Ok(())
-}
-
+use ir_sat::check::{Cmp,BigInt};
+use parse::{assertion,resolve_operand,resolve_block,site};
 #[test]
 fn assertions_parse_operators_by_position_and_length() -> Result<(), String> {
     let c = |value: i128| Operand2::Constant(BigInt::from(value));
@@ -187,7 +86,7 @@ fn separate_block_preserves_operand_and_memory_input() -> Result<(), String> {
     }",
     )?;
     let mut out = Vec::new();
-    assert!(matches!(check_inline(&mut out, parsed, request)?, ReportStatus::Verdict(Outcome::Holds)));
+    assert!(matches!(check_inline(&mut out, parsed, request)?, ReportStatus::Verdict(Outcome::Holds,_)));
     let row: Value = serde_json::from_slice(&out).map_err(|error| error.to_string())?;
     let observation = &row["observations"][0];
     assert_eq!(observation["block"], "done");

@@ -203,7 +203,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
     let (policy, memory_policy) = if private {
         (MemoryPolicy::PlainRam { frame: Some(&found_frame) }, "plain_ram")
     } else { (MemoryPolicy::Generic, "generic") };
-    let machine_return = |id| found_frame.machine_returns.contains_key(&id) || found_frame.fixed_return_link_bit(id).is_some();
+    let machine_return = |id| ir_workbench::claim::machine_return(&found_frame, id) || found_frame.fixed_return_link_bit(id).is_some();
     let returns = || function.blocks.iter().enumerate().filter_map(|(n, b)| {
         let id = BlockId(n as u32);
         (matches!(b.term, Term::Return(_)) || machine_return(id)).then_some(id)
@@ -248,7 +248,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             }).collect();
             for (n, b) in function.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
-                if found_frame.machine_returns.contains_key(&id) { continue; }
+                if ir_workbench::claim::machine_return(&found_frame, id) { continue; }
                 let site = Site::Term(id);
                 if pc.is_some_and(|at| !pc_matches(site, at)) { continue; }
                 let recovered = if canonical { recovered.contains(&id) } else {

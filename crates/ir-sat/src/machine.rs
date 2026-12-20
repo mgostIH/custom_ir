@@ -270,6 +270,8 @@ pub struct Tick<'a> {
     pub registers: &'a BTreeMap<RegId, u64>,
     pub states: &'a [(Location, Width)],
     pub observe: &'a [(Location, Width)],
+    pub layout: Option<&'a ir_core::observation::ReplayLayout>,
+    pub validity: &'a [ir_core::observation::StatusSlot],
     pub initial_state: &'a [u64],
     pub endian: Endian,
     pub memory: &'a [(u64, Width, u64)],
@@ -325,6 +327,7 @@ struct Path {
     guard: Term,
     ram: Term,
     regs: BTreeMap<RegId, Term>,
+    valid: BTreeMap<ir_core::observation::StatusSlot, Term>,
     calls: Vec<u64>,
     frame: Frame,
     callers: Vec<Frame>,
@@ -665,6 +668,7 @@ impl Oracle {
             guard: domain,
             ram,
             regs,
+            valid: BTreeMap::new(),
             calls: vec![],
             frame,
             callers: vec![],
@@ -686,7 +690,11 @@ impl Oracle {
                 .get(&pc)
                 .ok_or_else(|| format!("open body {pc:#x}"))?;
             if checked.insert(pc) {
-                ir_core::verify::verify(f)?;
+                if let Some(layout) = c.layout {
+                    ir_core::verify::verify_with_layout(f, layout)?;
+                } else {
+                    ir_core::verify::verify(f)?;
+                }
                 if !f.params.is_empty() {
                     return Err("machine functions take no SSA parameters".into());
                 }
@@ -778,10 +786,37 @@ impl Oracle {
                         }
                         word::lower(t, op, &args)?
                     }
+                    Op::Observe(obs) => {
+                        let Some(layout) = c.layout else {
+                            let op = &i.op;
+                            return Err(format!("incomplete tick: unmodeled {op:?} at {pc:#x} {at:?}"));
+                        };
+                        match obs {
+                            ir_core::ast::ObservationOp::RequireConcrete(_) => {
+                                return Err(format!("incomplete tick: unmodeled {obs:?} at {pc:#x} {at:?}"));
+                            }
+                            ir_core::ast::ObservationOp::RequireValid(slot) => {
+                                let is_valid = p.valid.get(&slot).copied().unwrap_or_else(|| t.tt());
+                                me.require(p.guard, is_valid, "reachable trap")?;
+                            }
+                            ir_core::ast::ObservationOp::Invalidate(slot) => {
+                                p.valid.insert(slot, t.ff());
+                            }
+                            ir_core::ast::ObservationOp::WriteStatus(slot) => {
+                                let carrier = layout.carrier(slot).ok_or("unknown status slot")?;
+                                let value = resize(t, args[0], 64);
+                                let valid_bit = resize(t, args[1], 1);
+                                let is_valid = word::is_set(t, valid_bit);
+                                p.regs.insert(carrier, value);
+                                p.valid.insert(slot, is_valid);
+                            }
+                        }
+                        continue;
+                    }
                     Op::ReadReg(..)
                     | Op::WriteReg(..)
                     | Op::ReadInput(..)
-                    | Op::Havoc(_) | Op::Observe(_)
+                    | Op::Havoc(_)
                     | Op::Trap(_)
                     | Op::Barrier(_)
                     | Op::DeviceRead(..)
@@ -916,6 +951,10 @@ impl Oracle {
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
+                        for &slot in c.validity {
+                            let is_valid = p.valid.get(&slot).copied().unwrap_or_else(|| me.q.terms().tt());
+                            me.require(p.guard, is_valid, "undefined architectural state at tick return")?;
+                        }
                         let mut read = |&(location, width): &(Location, Width)| match location {
                             Location::Ram(addr) => {
                                 let a = me.q.terms().bv_u64(addr, 64);
@@ -1063,6 +1102,7 @@ mod tests {
                 entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
                 tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
                 states: &[(Location::Ram(16), Width::B8)], observe: &[cell],
+                layout: None, validity: &[],
                 initial_state: &[0], endian: Endian::Little, memory: &[], cells: &[],
                 initial_data: &[], axes: &[], immutable: &[], protected_code: &[],
             };

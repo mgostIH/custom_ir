@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
-use ir_core::{ast::{ContextId, Function, Op, Operand, RegId, ValueId, Width}, provenance::Address, text::{Names, parse_with_names}};
+use ir_core::{ast::{ContextId, Function, Op, Operand, RegId, Width}, provenance::Address, text::{Names, parse_with_names}};
 
 pub(super) const MAX_INLINE_IR_BYTES: usize = 256 * 1024;
 pub(super) const MAX_INLINE_WIDTH: u16 = 1024;
@@ -20,19 +20,7 @@ pub(super) const ABI: Abi<'static> = Abi {
     arg_banks: ArgBankLayout::Independent, callee_saved: &[],
 };
 
-/// A positional (`pN` or `N`) or SSA (`%N`, `%name`, `name`) parameter selector.
-pub(super) fn parameter(f: &Function, names: &Names, key: &str) -> Option<usize> {
-    let id = if let Some(source) = key.strip_prefix('%') {
-        names.values.get(source).copied().or_else(|| source.parse().ok().map(ValueId))?
-    } else {
-        let digits = key.strip_prefix('p').unwrap_or(key);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return digits.parse().ok().filter(|&i| i < f.params.len());
-        }
-        *names.values.get(key)?
-    };
-    f.params.iter().position(|p| p.id == id)
-}
+pub(super) use ir_workbench::claim::parse::parameter;
 
 pub(super) fn load(path: &Path) -> Result<(Function, Names), String> {
     let load = || {

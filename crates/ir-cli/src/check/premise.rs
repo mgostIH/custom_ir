@@ -21,7 +21,8 @@ pub(super) fn caller_premise<'a>(
     let Source::Bound { image, .. } = source else {
         return Err("caller ranges require a guest image".into());
     };
-    image.audit_boot_ranges(&index.header)?;
+    image.check_index(&index.header)?;
+    claim::audit_boot_ranges(image,&index.header)?;
     let mxcsr = source.mxcsr();
     if subject.boot_mapping.is_some_and(|region| {
         contract.memory_regions != [region]
