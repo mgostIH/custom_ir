@@ -732,14 +732,29 @@ fn load_disjointness_check_respects_boundary_overlap_and_empty_sections() {
     assert_targets(&found, &[(1, 0x0200)]);
     assert!(!found.exhaustive && found.missing_memory && !found.truncated);
 
-    // An incomplete section policy skips the load without truncating budget.
+    // An explicit empty load range skips the load without truncating budget.
     let f = ir_core::text::parse(text).expect("parse fixture");
     let facts = crate::value::analyze(&f).expect("analyze fixture");
     let ranges = [(0x1000, table.as_slice())];
     let image = ReadOnlyImage::new(&ranges).expect("image");
     let Term::IndirectJump { context, target } = &f.blocks[0].term else { unreachable!() };
-    let sections = Sections { incomplete: true, ..Sections::default() };
+    let load_id = f.blocks[0].insts[1].results[0].id;
+    let sections = Sections { loads: HashMap::from([(load_id, (0, 0))]), incomplete: false };
     let blocked = Definitions::new(&f).targets(&facts, BlockId(0), &image, context, target, &sections);
     assert!(blocked.targets.is_empty());
     assert!(!blocked.exhaustive && blocked.missing_memory && !blocked.truncated);
+
+    // `sections.incomplete` alone on an unbounded pointer must not emit a spurious missing_memory.
+    let unb = "fn @g(%p: bv32) -> () {
+    entry:
+        %pc: bv32 = read_mem[bv32, le, align=1] %p
+        indirect_jump 1:bv32, %pc
+    }";
+    let fu = ir_core::text::parse(unb).expect("parse unbounded");
+    let factsu = crate::value::analyze(&fu).expect("analyze unbounded");
+    let Term::IndirectJump { context: cu, target: tu } = &fu.blocks[0].term else { unreachable!() };
+    let incomplete = Sections { incomplete: true, ..Sections::default() };
+    let res = Definitions::new(&fu).targets(&factsu, BlockId(0), &image, cu, tu, &incomplete);
+    assert!(res.targets.is_empty());
+    assert!(!res.exhaustive && !res.missing_memory && !res.truncated);
 }

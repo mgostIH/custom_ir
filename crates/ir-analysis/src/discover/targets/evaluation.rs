@@ -283,14 +283,15 @@ impl<'f> Query<'_, 'f, '_> {
         if let Some(raw) = self.loads.get(&key) { return Rc::clone(raw); }
 
         // If the load's own ValueAnalysis address interval cannot overlap any
-        // readable immutable range (or the section policy already rejected it),
-        // skip evaluating its address arithmetic so complex RAM indexing
-        // (e.g. `base + 40 * id`) never burns the switch-table projection budget.
+        // readable immutable range (or the section policy already gave this load
+        // an empty range), skip evaluating its address arithmetic so complex RAM
+        // indexing (e.g. `base + 40 * id`) never burns the switch-table budget.
+        // Do not short-circuit on `self.sections.incomplete` alone: an unbounded
+        // stack/register load (e.g. `ret`) previously yielded `missing_memory: false`.
         let bytes = u64::from(access.width.bits() / 8);
-        let section_empty = self.sections.incomplete
-            || self.sections.loads.get(&key.1).is_some_and(|&(lo, hi)| {
-                lo.checked_add(bytes).is_none_or(|end| end > hi)
-            });
+        let section_empty = self.sections.loads.get(&key.1).is_some_and(|&(lo, hi)| {
+            lo.checked_add(bytes).is_none_or(|end| end > hi)
+        });
         let disjoint_from_rom = bytes > 0 && (section_empty
             || self.facts.operand(scope.block, &inst.args[0])
                 .and_then(AbsVal::unsigned)
