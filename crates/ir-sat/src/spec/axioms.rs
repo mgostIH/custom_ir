@@ -49,7 +49,7 @@ pub fn exact_with_axioms(
     contract: &Contract,
     limits: ExactLimits,
 ) -> Result<AxiomVerdict, String> {
-    super::exact::miter_with_axioms(binary, spec, contract, None, limits)
+    super::exact::miter_with_axioms(binary, spec, contract, None, false, limits)
 }
 
 /// Compare `left` against `right` using shared `Pure` UFs (keyed by `PremiseId`)
@@ -62,7 +62,7 @@ pub fn compare_with_axioms(
     right_axioms: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<AxiomVerdict, String> {
-    super::exact::miter_with_axioms(left, right, left_contract, right_axioms, limits)
+    super::exact::miter_with_axioms(left, right, left_contract, right_axioms, true, limits)
 }
 
 /// Checked call-site bindings attached to a single lifted program (root entry and
@@ -121,6 +121,8 @@ pub enum SiteAxiom {
     ConditionalDispatch {
         premise: PremiseId,
         site: Address,
+        /// Caller resume address expected when a dispatched target returns.
+        resume: Address,
         /// Dynamically witnessed target bodies `(target_address, body)`.
         targets: Box<[(Address, Arc<Function>)]>,
         stack_pointer: Option<RegId>,

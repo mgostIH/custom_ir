@@ -152,6 +152,10 @@ impl LiftedCall {
         self.source
     }
 
+    pub fn resume(self) -> Address {
+        self.resume
+    }
+
     /// The caller supplies the linked block corresponding to this exact local
     /// transfer. `captured` comes from the interpreter, not a post-slot register.
     pub fn bind(

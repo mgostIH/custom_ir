@@ -12,7 +12,7 @@ use ir_core::provenance::{Address, Site};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use crate::receipt::{
-    AbstractReason, Axiom, PremiseId, SymbolId, environment::Stream,
+    AbstractReason, Axiom, Coupling, EntropyStatus, PremiseId, environment::Stream,
 };
 use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
@@ -194,10 +194,10 @@ pub(super) fn miter_with_axioms(
     right: &Function,
     contract: &Contract,
     right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+    compare_mode: bool,
     limits: ExactLimits,
 ) -> Result<AxiomVerdict, String> {
     use std::collections::BTreeSet;
-    let compare_mode = right_axioms.is_some();
     if contract
         .regions
         .iter()
@@ -209,6 +209,13 @@ pub(super) fn miter_with_axioms(
     contract.validate(left, right)?;
     let mut premises = BTreeSet::new();
     let mut declarations = BTreeMap::new();
+    let mut channel_widths = BTreeMap::new();
+    // Seal any premises carried by admitted callee receipts as well.
+    if let Some(calls) = &contract.calls {
+        for id in calls.premises() {
+            premises.insert(*id);
+        }
+    }
     for plan in [contract.site_axioms.as_deref(), right_axioms.as_deref()]
         .into_iter()
         .flatten()
@@ -219,7 +226,33 @@ pub(super) fn miter_with_axioms(
             {
                 return Err("conflicting axiom declaration across sides".into());
             }
+            if let Axiom::Entropy(e) = ax {
+                if e.status != EntropyStatus::AlwaysValue {
+                    return Err("status-bearing entropy axiom is not supported on binary call sites".into());
+                }
+                if let Coupling::SharedChannel(ch) = e.coupling
+                    && let Some(prev_w) = channel_widths.insert(ch.0, e.width)
+                    && prev_w != e.width
+                {
+                    return Err("shared entropy channel mixes incompatible draw widths".into());
+                }
+            }
             premises.insert(id);
+        }
+        // Validate every site binding points to a declared premise of matching kind.
+        for site in plan.sites.values() {
+            let Some(ax) = plan.premises.get(&site.premise()) else {
+                return Err("site axiom binding references undeclared premise".into());
+            };
+            let ok = matches!(
+                (site, ax),
+                (SiteAxiom::Pure { .. }, Axiom::Pure(_))
+                    | (SiteAxiom::Entropy { .. }, Axiom::Entropy(_))
+                    | (SiteAxiom::ConditionalDispatch { .. }, Axiom::Pure(_))
+            );
+            if !ok {
+                return Err("site axiom binding kind does not match its declaration".into());
+            }
         }
     }
     let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
@@ -245,7 +278,12 @@ pub(super) fn miter_with_axioms(
                 .iter()
                 .map(|w| sat_smt::Sort::BitVec(u32::from(w.bits())))
                 .collect();
-            if !dom.is_empty() {
+            if dom.is_empty() {
+                let c = engine
+                    .s
+                    .declare_bv(&format!("site_const_{index}"), u32::from(codomain.bits()));
+                engine.pure_consts.insert(id, c);
+            } else {
                 let fun = engine.s.declare_fun(
                     &format!("site_uf_{index}"),
                     &dom,
@@ -537,8 +575,8 @@ struct State {
     stores: Vec<Event>,
     /// Dynamic sequence of unconstrained `arch_x86::UNDEFINED_FLAGS` (`input 0, bv16`) reads.
     undef_flags: Vec<Term>,
-    /// Per-source draw ordinal along this execution path (`Axiom::Entropy`).
-    entropy_ordinals: BTreeMap<SymbolId, usize>,
+    /// Per-stream draw ordinal along this execution path (`Axiom::Entropy`).
+    entropy_ordinals: BTreeMap<Stream, usize>,
     /// Dispatched targets chosen by `SiteAxiom::ConditionalDispatch` along this path.
     dispatched: Vec<Address>,
 }
@@ -821,6 +859,7 @@ struct Engine<'a> {
     run_id: usize,
     active_axioms: Option<&'a SiteAxiomPlan>,
     pure_funs: BTreeMap<PremiseId, sat_smt::FunId>,
+    pure_consts: BTreeMap<PremiseId, Term>,
     entropy_draws: BTreeMap<(Stream, usize), Term>,
     aux_counter: usize,
 }
@@ -839,6 +878,7 @@ impl<'a> Engine<'a> {
             run_id: 0,
             active_axioms: None,
             pure_funs: BTreeMap::new(),
+            pure_consts: BTreeMap::new(),
             entropy_draws: BTreeMap::new(),
             aux_counter: 0,
         }
@@ -1001,7 +1041,7 @@ impl<'a> Engine<'a> {
         depths: Depths,
         remaining: &mut usize,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
-        self.explore_invocation_inner(function, block, state, entry, side, limits, cuts, uncut, invocation, None, depths, remaining)
+        self.explore_invocation_inner(function, block, state, entry, side, limits, cuts, uncut, invocation, None, None, depths, remaining)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1016,7 +1056,8 @@ impl<'a> Engine<'a> {
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
         invocation: Option<Invocation<'_>>,
-        dispatch_return: Option<(RegId, Term, i64)>,
+        dispatch_return: Option<(Option<(RegId, Term, i64)>, Address)>,
+        owner_override: Option<Address>,
         depths: Depths,
         remaining: &mut usize,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
@@ -1026,11 +1067,8 @@ impl<'a> Engine<'a> {
             Side::Spec if self.compare_mode => (c.binary_bus, c.binary_exit),
             Side::Spec => (c.spec_bus, BinaryExit::Return),
         };
-        if dispatch_return.is_some() {
-            exit = BinaryExit::Indirect(Address {
-                context: ir_core::ast::ContextId(0),
-                pc: 0,
-            });
+        if let Some((_, expected_resume)) = dispatch_return {
+            exit = BinaryExit::Indirect(expected_resume);
         }
         if let Some(inv) = &invocation {
             exit = if inv.binding.program.machine_body().is_some() {
@@ -1049,7 +1087,7 @@ impl<'a> Engine<'a> {
             uncut: uncut.clone(),
             looped: self.s.ff(),
         };
-        let owner = invocation.as_ref().map(|inv| inv.binding.program.entry());
+        let owner = owner_override.or_else(|| invocation.as_ref().map(|inv| inv.binding.program.entry()));
         paths.push(
             &mut self.s,
             Cursor {
@@ -1169,7 +1207,8 @@ impl<'a> Engine<'a> {
                         state.path = self.s.and2(state.path, completes);
                     }
                     Op::ReadInput(X86_UNDEFINED_FLAGS, ast::Width::B16)
-                        if (matches!(side, Side::Binary) || self.compare_mode)
+                        if self.contract.symbolic_undefined_flags
+                            && (matches!(side, Side::Binary) || self.compare_mode)
                             && self.contract.binary_bus == Bus::Flat =>
                     {
                         // Architecturally undefined x86 arithmetic flags (`AF`, etc.):
@@ -1294,16 +1333,27 @@ impl<'a> Engine<'a> {
                             self.require_boundary(&mut result, &mut state, matches);
                         }
                         result.resumed.push((state, depths));
-                    } else if let Some((sp, entry_sp, adjust)) = dispatch_return {
-                        if adjust != 0
-                            && let Some(&after) = state.registers.get(&sp)
-                        {
-                            let w = self.s.width(after);
-                            let delta = self.s.bv_u64(adjust as u64, w);
-                            let expected_sp = self.s.bvadd(entry_sp, delta);
-                            let sp_ok = self.s.eq(after, expected_sp);
-                            self.require_boundary(&mut result, &mut state, sp_ok);
+                    } else if let Some((sp_info, expected_resume)) = dispatch_return {
+                        // Require real return context, destination PC, SP restoration, and intact slot token.
+                        let ctx_ok = equals_u64(&mut self.s, context, u64::from(expected_resume.context.0));
+                        let pc_ok = equals_u64(&mut self.s, target, expected_resume.pc);
+                        let mut matches = self.s.and2(ctx_ok, pc_ok);
+                        if let Some((sp, entry_sp, adjust)) = sp_info {
+                            if adjust != 0
+                                && let Some(&after) = state.registers.get(&sp)
+                            {
+                                let w = self.s.width(after);
+                                let delta = self.s.bv_u64(adjust as u64, w);
+                                let expected_sp = self.s.bvadd(entry_sp, delta);
+                                let sp_ok = self.s.eq(after, expected_sp);
+                                matches = self.s.and2(matches, sp_ok);
+                            }
+                            if adjust == 8 && c.binary_bus == Bus::Flat {
+                                let token_ok = self.stack_token(&mut state.memory, entry_sp, expected_resume.pc)?;
+                                matches = self.s.and2(matches, token_ok);
+                            }
                         }
+                        self.require_boundary(&mut result, &mut state, matches);
                         result.resumed.push((state, depths));
                     } else {
                         let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
@@ -1355,11 +1405,10 @@ impl<'a> Engine<'a> {
                                     .collect::<Result<_, String>>()?;
                                 let result_term = if let Some(&fun) = self.pure_funs.get(premise) {
                                     self.s.apply(fun, &args)
+                                } else if let Some(&c) = self.pure_consts.get(premise) {
+                                    c
                                 } else {
-                                    let [w] = *symbol.results else {
-                                        return Err("pure axiom expects scalar result".into());
-                                    };
-                                    self.fresh_bv("pure_nullary", u32::from(w.bits()))
+                                    return Err("missing predeclared pure axiom symbol".into());
                                 };
                                 let regs: Vec<_> = state.registers.keys().copied().collect();
                                 for r in regs {
@@ -1385,7 +1434,8 @@ impl<'a> Engine<'a> {
                                     let out = if src_w == dst_w {
                                         result_term
                                     } else if src_w < dst_w {
-                                        self.s.zext(result_term, dst_w - src_w)
+                                        let hi = self.fresh_bv("pure_hi", dst_w - src_w);
+                                        self.s.concat(hi, result_term)
                                     } else {
                                         self.s.extract(result_term, dst_w - 1, 0)
                                     };
@@ -1412,10 +1462,10 @@ impl<'a> Engine<'a> {
                                 stack_adjust,
                                 ..
                             } => {
-                                let ord = state.entropy_ordinals.entry(source.id).or_default();
+                                let stream = Stream::new(self.run_id, source.id, source.coupling);
+                                let ord = state.entropy_ordinals.entry(stream).or_default();
                                 let draw_idx = *ord;
                                 *ord += 1;
-                                let stream = Stream::new(self.run_id, source.id, source.coupling);
                                 let value = if let Some(&existing) = self.entropy_draws.get(&(stream, draw_idx)) {
                                     existing
                                 } else {
@@ -1446,7 +1496,8 @@ impl<'a> Engine<'a> {
                                 let out = if src_w == dst_w {
                                     value
                                 } else if src_w < dst_w {
-                                    self.s.zext(value, dst_w - src_w)
+                                    let hi = self.fresh_bv("entropy_hi", dst_w - src_w);
+                                    self.s.concat(hi, value)
                                 } else {
                                     self.s.extract(value, dst_w - 1, 0)
                                 };
@@ -1465,6 +1516,7 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             SiteAxiom::ConditionalDispatch {
+                                resume,
                                 targets,
                                 stack_pointer,
                                 stack_adjust,
@@ -1496,7 +1548,8 @@ impl<'a> Engine<'a> {
                                         &[],
                                         &Default::default(),
                                         None,
-                                        sp_info,
+                                        Some((sp_info, *resume)),
+                                        Some(*target_addr),
                                         child_depths,
                                         remaining,
                                     )?;

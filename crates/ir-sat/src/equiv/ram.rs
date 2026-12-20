@@ -1039,6 +1039,32 @@ impl<'a> Engine<'a> {
                         let bad = s.and2(state.path,invalid);
                         if !is_false(s,bad) { self.unreachable_or(bad,"open machine transfer: original return token or SP not recovered")?; }
                     }
+                    if comparison.is_some()
+                        && let Some((lr, sp)) = plan.and_then(RamPlan::root_interwork)
+                    {
+                        // Require entry LR, interworking mode bit, and restored SP on
+                        // GBA roots as well as nested callees (guards against non-LR `bx r0..r7`).
+                        let s = &mut self.s;
+                        let raw_lr = self.initial[&lr];
+                        let lr_w = s.width(raw_lr);
+                        let mode = s.extract(raw_lr, 0, 0);
+                        let ctx_bit = s.extract(context, 0, 0);
+                        let mode_ok = s.eq(ctx_bit, mode);
+                        let one = s.bv_u64(1, 32);
+                        let is_thumb = s.eq(context, one);
+                        let arm_mask = s.bv_u64(!3u64, lr_w);
+                        let thumb_mask = s.bv_u64(!1u64, lr_w);
+                        let mask = s.ite(is_thumb, thumb_mask, arm_mask);
+                        let expected_pc = s.bvand(raw_lr, mask);
+                        let pc_ok = s.eq(target, expected_pc);
+                        let sp_ok = s.eq(state.registers[&sp], self.initial[&sp]);
+                        let valid = s.and(&[mode_ok, pc_ok, sp_ok]);
+                        let invalid = s.not(valid);
+                        let bad = s.and2(state.path, invalid);
+                        if !is_false(s, bad) {
+                            self.unreachable_or(bad, "open machine transfer: original LR, mode bit or SP not recovered")?;
+                        }
+                    }
                     finish(&mut self.s, &mut summary, state, JUMP, &[], Some((context, target)));
                 }
                 ast::Term::Call { context, target, continuation } => {

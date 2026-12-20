@@ -184,12 +184,13 @@ impl SideRequest {
 }
 
 pub(crate) fn run_request(request: CompareRequest, out: &mut impl Write) -> Result<u8, String> {
-    let left_ax = request.options.left_axioms.is_some() || request.options.axioms.is_some();
-    let right_ax = request.options.right_axioms.is_some() || request.options.axioms.is_some();
+    let any_ax = request.options.left_axioms.is_some()
+        || request.options.right_axioms.is_some()
+        || request.options.axioms.is_some();
     let mut l_in = request.left.into_input()?;
     let mut r_in = request.right.into_input()?;
-    l_in.keep_raw = left_ax;
-    r_in.keep_raw = right_ax;
+    l_in.keep_raw = any_ax;
+    r_in.keep_raw = any_ax;
     run([l_in.load()?, r_in.load()?], request.options, out)
 }
 
@@ -460,8 +461,9 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
         }
     }
     let [mut l, mut r] = inputs;
-    l.keep_raw = o.left_axioms.is_some() || o.axioms.is_some();
-    r.keep_raw = o.right_axioms.is_some() || o.axioms.is_some();
+    let any_ax = o.left_axioms.is_some() || o.right_axioms.is_some() || o.axioms.is_some();
+    l.keep_raw = any_ax;
+    r.keep_raw = any_ax;
     run([l.load()?, r.load()?], o, out)
 }
 
@@ -620,12 +622,19 @@ fn compare_with_axioms_cli(
             registers.insert(*r, WordInit::Range { width: w, lo: 0, hi: u64::MAX >> (64 - w.bits()) });
         }
     }
+    if !matches!(o.observe.as_deref(), None | Some("return")) {
+        return Err("--axioms in compare currently supports --observe return only".into());
+    }
+    if !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() {
+        return Err("--axioms in compare does not support --zero-extend or --left-table/--right-table yet".into());
+    }
     let stack_base = 0x7000_0000_u64;
     let stack_size = o.private_stack.as_deref()
         .and_then(|s| s.split(':').nth(1)?.parse::<usize>().ok())
         .unwrap_or(256);
     let sp_entry = stack_base + stack_size as u64 - 8;
-    let token = 0xdead_beef_0000_u64;
+    // Must be a valid 48-bit canonical address (bit 47 == 0).
+    let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
     let mut stack_bytes = vec![Byte::ANY; stack_size];
     stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
@@ -645,6 +654,7 @@ fn compare_with_axioms_cli(
         binary_bus: Bus::Flat,
         spec_bus: Bus::Flat,
         site_axioms: l_plan,
+        symbolic_undefined_flags: true,
         ..SpecContract::default()
     };
     let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };

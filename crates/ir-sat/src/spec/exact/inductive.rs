@@ -790,6 +790,9 @@ impl Prover<'_> {
             StepReplay::Arrived { header: 0, state: arrived, invariant, measure_before: None, measure_after: None }
         } else {
             match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget) {
+                Err(error) if error.contains("unconfigured input 0") => {
+                    return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
+                }
                 Err(error) => StepReplay::Failed(error),
                 Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },
                 Ok(StepEnd::Exit(binary)) => match spec_observations(self.spec_function, contract, &inputs, budget) {

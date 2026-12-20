@@ -142,7 +142,7 @@ pub fn x86_program(
         .map_err(Refusal::Invalid)?;
     let lifter = crate::elf::analysis_lifter(false);
     let sites = windows(at, budget, Width::B64, |addr| {
-        crate::inspect::executable::elf_decode(image, at, addr, &lifter)
+        crate::inspect::executable::admitted_elf_decode(image, at, addr, &lifter)
     })
     .map_err(Refusal::Invalid)?;
     Ok(Program::mapped(

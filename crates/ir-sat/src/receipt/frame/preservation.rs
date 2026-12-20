@@ -517,18 +517,23 @@ impl CheckedFrames {
             }
         }
         let image = i128::from(elf.image_start)..i128::from(elf.image_end);
-        let writable = elf
-            .loads
-            .iter()
-            .filter(|s| {
-                s.flags & (PF_W | PF_X) == PF_W
-                    && s.filesz == s.memsz
-                    && elf
-                        .relro
-                        .is_none_or(|(rs, re)| s.vaddr + s.memsz <= rs || s.vaddr >= re)
-            })
-            .map(|s| (s.vaddr, s.data))
-            .collect();
+        // Never trust raw file-backed writable segment bytes as initial data when
+        // `PT_DYNAMIC` is present because dynamic relocations mutate them at load.
+        let writable = if elf.has_dynamic {
+            Vec::new()
+        } else {
+            elf.loads
+                .iter()
+                .filter(|s| {
+                    s.flags & (PF_W | PF_X) == PF_W
+                        && s.filesz == s.memsz
+                        && elf
+                            .relro
+                            .is_none_or(|(rs, re)| s.vaddr + s.memsz <= rs || s.vaddr >= re)
+                })
+                .map(|s| (s.vaddr, s.data))
+                .collect()
+        };
         Ok(SeparationBasis { frames: self, image, writable })
     }
     pub fn programs(&self) -> &BTreeMap<Address, Program> {

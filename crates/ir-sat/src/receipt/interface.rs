@@ -386,6 +386,10 @@ pub(super) fn decode(
         postcondition,
         calls: None,
         site_axioms: None,
+        symbolic_undefined_flags: matches!(
+            program.machine(),
+            MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus
+        ),
     };
     let mut request = Request::verification(program, read(&i.spec)?, contract, method)?;
     request.premises = premises;

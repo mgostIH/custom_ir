@@ -840,12 +840,16 @@ fn x86_dead_undefined_flags_prove_drat_and_smt() -> Result<(), String> {
         outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
         binary_bus: Bus::Flat,
         spec_bus: Bus::Flat,
+        symbolic_undefined_flags: true,
         ..Contract::default()
     };
     for drat in [false, true] {
         let verdict = exact(&binary, &spec, &contract, ExactLimits { drat, ..Default::default() })?;
         assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "drat={drat}: {verdict:?}");
     }
+    // Supplied IR without explicit x86 undefined-flag policy stays fail-closed.
+    let closed = Contract { symbolic_undefined_flags: false, ..contract };
+    assert!(exact(&binary, &spec, &closed, ExactLimits::default()).is_err());
     Ok(())
 }
 
@@ -864,6 +868,7 @@ fn x86_live_undefined_flags_refuted_by_smt_counterexample() -> Result<(), String
         outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
         binary_bus: Bus::Flat,
         spec_bus: Bus::Flat,
+        symbolic_undefined_flags: true,
         ..Contract::default()
     };
     for drat in [false, true] {

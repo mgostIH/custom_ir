@@ -240,6 +240,14 @@ impl RamPlan {
             ReturnBoundary::Link { .. } | ReturnBoundary::Interwork { .. } | ReturnBoundary::IrReturn => None,
         }
     }
+    pub(crate) fn root_interwork(&self) -> Option<(RegId, RegId)> {
+        let root = &self.bodies.programs[&self.root()];
+        let sp = root.machine_body()?.sp;
+        match root.boundary() {
+            ReturnBoundary::Interwork { reg } => Some((reg, sp)),
+            ReturnBoundary::StackSlot { .. } | ReturnBoundary::Link { .. } | ReturnBoundary::IrReturn => None,
+        }
+    }
     pub(crate) fn functions(&self) -> impl Iterator<Item = &Function> {
         self.bodies
             .programs

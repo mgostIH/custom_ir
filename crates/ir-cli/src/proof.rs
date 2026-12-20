@@ -575,7 +575,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
             let bytes = crate::inspect::executable::elf_body_bytes(&image, &raw, &image.mappings(), at, len)
                 .map_err(receipt::Refusal::Invalid)?;
             let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
-                crate::inspect::executable::elf_decode(&image, at, addr, &lifter)
+                crate::inspect::executable::admitted_elf_decode(&image, at, addr, &lifter)
             })
             .map_err(receipt::Refusal::Invalid)?;
             Ok(receipt::Program::mapped(
@@ -970,23 +970,29 @@ pub(crate) fn load_site_axioms(
         .stack_abi()
         .ok_or("binary call-site axiom binding requires a known ABI")?;
     let (sp, adjust) = (Some(machine.sp), i64::from(abi.call_return_stack_adjust));
-    let mut by_label = BTreeMap::<String, (Axiom, Value, Vec<u64>)>::new();
+    let mut by_label = BTreeMap::<String, (Axiom, Value, Option<(u64, Vec<u64>)>)>::new();
     for spec in &file.axioms {
         let label = spec.label().to_owned();
         let (ax, desc) = spec.build()?;
-        let dispatch_targets = match spec {
-            AxiomSpec::ConditionalDispatch { targets, .. } => {
+        let dispatch_info = match spec {
+            AxiomSpec::ConditionalDispatch { site, targets, .. } => {
+                let declared_site = site.get("conditional_dispatch.site")?;
                 let mut pcs: Vec<u64> = targets
                     .iter()
                     .map(|t| t.get("conditional_dispatch.target"))
                     .collect::<Result<_, _>>()?;
                 pcs.sort_unstable();
                 pcs.dedup();
-                pcs
+                Some((declared_site, pcs))
             }
-            _ => Vec::new(),
+            _ => None,
         };
-        if by_label.insert(label.clone(), (ax, desc, dispatch_targets)).is_some() {
+        if let Axiom::Entropy(e) = &ax
+            && e.status != EntropyStatus::AlwaysValue
+        {
+            return Err(format!("entropy axiom {label:?}: status-bearing entropy is not supported on binary call sites"));
+        }
+        if by_label.insert(label.clone(), (ax, desc, dispatch_info)).is_some() {
             return Err(format!("duplicate axiom label {label:?}"));
         }
     }
@@ -1014,7 +1020,7 @@ pub(crate) fn load_site_axioms(
     let mut descriptors = Vec::new();
     let mut lifted_cache = BTreeMap::<u64, Arc<ir_core::ast::Function>>::new();
     for binding in &file.sites {
-        let (ax, desc, dispatch_targets) = by_label
+        let (ax, desc, dispatch_info) = by_label
             .get(&binding.axiom)
             .ok_or_else(|| format!("site binding references unknown axiom {:?}", binding.axiom))?;
         let premise = PremiseId::declaration(ax);
@@ -1079,7 +1085,18 @@ pub(crate) fn load_site_axioms(
                         ));
                     }
                     let preserved: Box<[RegId]> = abi.callee_saved.iter().copied().collect();
-                    if !dispatch_targets.is_empty() {
+                    if let Some((declared_site, dispatch_targets)) = dispatch_info {
+                        if site_addr.pc != *declared_site {
+                            return Err(format!(
+                                "conditional_dispatch {:?} declares site {declared_site:#x}, cannot bind to call site {:#x}",
+                                binding.axiom, site_addr.pc
+                            ));
+                        }
+                        let resume = machine
+                            .calls
+                            .get(&block_id)
+                            .map(|c| c.resume())
+                            .ok_or_else(|| format!("missing call continuation metadata at {:#x}", site_addr.pc))?;
                         let mut targets = Vec::with_capacity(dispatch_targets.len());
                         for &tpc in dispatch_targets {
                             let addr = Address { context: program.entry().context, pc: tpc };
@@ -1096,6 +1113,7 @@ pub(crate) fn load_site_axioms(
                         SiteAxiom::ConditionalDispatch {
                             premise,
                             site: site_addr,
+                            resume,
                             targets: targets.into_boxed_slice(),
                             stack_pointer: sp,
                             stack_adjust: adjust,

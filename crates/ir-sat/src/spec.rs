@@ -93,6 +93,9 @@ pub struct Contract {
     /// Call-site `Axiom` / `ConditionalDispatch` bindings. Any proof using them is
     /// strictly `Conditional` (never `Closed`) and records every `PremiseId`.
     pub site_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+    /// Explicitly enable sound symbolic modeling of `arch_x86::UNDEFINED_FLAGS`
+    /// (`Op::ReadInput(0, Width::B16)`). Kept `false` for supplied IR and non-x86 targets.
+    pub symbolic_undefined_flags: bool,
 }
 
 /// One cut point of the binary: a block whose entry state the invariant describes.

@@ -34,10 +34,31 @@ pub fn stack_obligation(
             .copied()
             .ok_or_else(|| format!("unknown register {reg:?}"))
     };
+    let guarded_regs: BTreeSet<RegId> = contract
+        .postcondition
+        .as_ref()
+        .map(|p| {
+            p.arguments()
+                .iter()
+                .filter_map(|arg| match arg {
+                    ValueSource::Register { when: Moment::Entry, reg } => Some(*reg),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     for (&reg, init) in &contract.registers {
-        if !matches!(init, WordInit::Range { width, lo: 0, hi } if *width == width_of(reg)?
-            && width.bits() <= 64 && *hi == u64::MAX >> (64 - width.bits()))
-        {
+        let max_hi = |w: Width| u64::MAX >> (64 - w.bits());
+        let ok = match init {
+            WordInit::Range { width, lo: 0, hi } => {
+                *width == width_of(reg)? && width.bits() <= 64 && *hi == max_hi(*width)
+            }
+            WordInit::Range { width, lo: _, hi } if guarded_regs.contains(&reg) => {
+                *width == width_of(reg)? && width.bits() <= 64 && *hi == max_hi(*width)
+            }
+            _ => false,
+        };
+        if !ok {
             return Err(format!(
                 "stack-return receipt needs an unrestricted entry domain for register {}",
                 reg.0
@@ -55,7 +76,11 @@ pub fn stack_obligation(
         }
         Ok(())
     };
-    if contract.spec_args.len() != spec.params.len() || contract.outputs.len() != spec.returns.len() {
+    if contract.postcondition.is_some() {
+        if !contract.outputs.is_empty() {
+            return Err("guarded stack-return receipt must not also specify outputs".into());
+        }
+    } else if contract.spec_args.len() != spec.params.len() || contract.outputs.len() != spec.returns.len() {
         return Err("receipt needs one binding per spec argument and result".into());
     }
     contract
@@ -72,11 +97,7 @@ pub fn stack_obligation(
             binding(reg, arg.width)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if contract.postcondition.is_some() {
-        if !contract.outputs.is_empty() {
-            return Err("guarded stack-return receipt must not also specify outputs".into());
-        }
-    } else {
+    if contract.postcondition.is_none() {
         let mut results = vec![None; spec.returns.len()];
         for &(binary, value) in &contract.outputs {
             let (Output::Register(reg), Output::Return(index)) = (binary, value) else {
@@ -172,6 +193,10 @@ pub fn stack_obligation(
             block.term = Term::Return(vec![]);
         }
     }
+    contract.symbolic_undefined_flags = matches!(
+        program.machine(),
+        MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus
+    );
     contract.regions.push(Region {
         base: proof_sp - below_sp,
         bytes: vec![Byte::ANY; size],

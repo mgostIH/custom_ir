@@ -206,6 +206,8 @@ fn execute(
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
                     let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
+                    let mut contract = contract;
+                    contract.symbolic_undefined_flags = true;
                     let ctx = options.axioms.map(|_| (raw, image));
                     (contract, binary, Some(prepared), ctx)
                 }

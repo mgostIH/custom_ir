@@ -125,7 +125,7 @@ pub(crate) fn elf_decode(
     image.decode(at, end, lifter)
 }
 
-pub(super) fn admitted_elf_decode(
+pub(crate) fn admitted_elf_decode(
     image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
 ) -> Result<Option<Lifted>, String> {
     admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || elf_decode(image, root, at, lifter))

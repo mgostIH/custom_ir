@@ -7,6 +7,7 @@ use crate::pe::{canonical_span, u16_at, u32_at, u64_at};
 
 const MAX_IMAGE: u64 = 1 << 30;
 pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
 pub const PT_GNU_RELRO: u32 = 0x6474_e552;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -20,6 +21,7 @@ pub struct Layout<'a> {
     pub image_start: u64,
     pub image_end: u64,
     pub relro: Option<(u64, u64)>,
+    pub has_dynamic: bool,
     pub loads: Vec<Segment<'a>>,
 }
 
@@ -68,6 +70,7 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
 
     let mut loads = Vec::new();
     let mut relro = None;
+    let mut has_dynamic = false;
     let mut image_start = u64::MAX;
     let mut image_end = 0u64;
     for chunk in table.chunks_exact(phentsize) {
@@ -77,6 +80,10 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
         let p_vaddr = u64_at(chunk, 16);
         let p_filesz = u64_at(chunk, 32);
         let p_memsz = u64_at(chunk, 40);
+        if p_type == PT_DYNAMIC {
+            has_dynamic = true;
+            continue;
+        }
         if p_type == PT_GNU_RELRO {
             let va = base.checked_add(p_vaddr).ok_or("RELRO address overflow")?;
             let end = va.checked_add(p_memsz).ok_or("RELRO end overflow")?;
@@ -128,6 +135,7 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
         image_start,
         image_end,
         relro,
+        has_dynamic,
         loads,
     })
 }
