@@ -1047,7 +1047,7 @@ pub(crate) fn load_site_axioms(
                 Axiom::Pure(symbol) => {
                     if let Some((_, _, Some(direct_pc))) = call_blocks.iter().find(|(id, _, _)| *id == block_id) {
                         let target_addr = Address { context: entry_context, pc: *direct_pc };
-                        if !plan.callee_bodies.contains_key(&target_addr) {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = plan.callee_bodies.entry(target_addr) {
                             let maybe_body = if let Some(cached) = lifted_cache.get(direct_pc) {
                                 Some(Arc::clone(cached))
                             } else if let Ok(lifted) = lift_target(target_addr) {
@@ -1060,7 +1060,7 @@ pub(crate) fn load_site_axioms(
                                 None
                             };
                             if let Some(body) = maybe_body {
-                                plan.callee_bodies.insert(target_addr, body);
+                                slot.insert(body);
                             }
                         }
                     }

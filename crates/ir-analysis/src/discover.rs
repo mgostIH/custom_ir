@@ -661,7 +661,7 @@ fn discover_inner(
             };
             local.follow(&mut input, exits);
             match local.recover(&mut input)? {
-                RecoverOutcome::Done(recovered) => break 'attempt Some((local, recovered)),
+                RecoverOutcome::Done(recovered) => break 'attempt Some((local, *recovered)),
                 RecoverOutcome::RetryWithoutInterior(bad) => {
                     let prev = refused_interior.len();
                     refused_interior.extend(bad);
@@ -981,7 +981,12 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
                 match inst.op {
                     Op::ReadReg(reg, _) if reg == lr && !bl_lr_written => return None,
                     Op::WriteReg(reg, _) if reg == lr => bl_lr_written = true,
-                    _ => {}
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
+                    | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+                    | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)
+                    | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
+                    | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }
             if !bl_lr_written {
@@ -1092,7 +1097,11 @@ fn is_bare_bx(block: &Block, reg: RegId, lr: RegId, sp: RegId, pc_reg: Option<Re
             Op::WriteReg(r, _) if Some(r) == pc_reg => {}
             Op::WriteReg(r, w) if r != reg && r != lr && r != sp && w == Width::B1 => {}
             Op::Extract { .. } | Op::Select | Op::Binary(_) | Op::ZExt(_) | Op::Const(_) => {}
-            _ => return false,
+            Op::Unary(_) | Op::Adc | Op::Sbb | Op::Concat | Op::SExt(_) | Op::Trunc(_)
+            | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
+            | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+            | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::DeviceWrite(..) => return false,
         }
     }
     read_target
@@ -1175,17 +1184,15 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         && input.observed.targets(source).next().is_none()
         && hints_at(input.hints, source).is_empty()
         && let Some(epilogues) = probe_interior_branch(input, entry, call.target, lr)
+        && view::fits(input.abi.pointer_width, call.target.pc)
+        && view::fits(input.abi.pointer_width, call.resume.pc)
+        && unit.function.blocks.get(call.block.0 as usize)
+            .is_some_and(|b| matches!(b.term, Term::IndirectJump { .. }))
     {
-        if view::fits(input.abi.pointer_width, call.target.pc)
-            && view::fits(input.abi.pointer_width, call.resume.pc)
-            && unit.function.blocks.get(call.block.0 as usize)
-                .is_some_and(|b| matches!(b.term, Term::IndirectJump { .. }))
-        {
-            let (ctx_op, pc_op) = view::address_operands(input.abi.pointer_width, call.target);
-            unit.function.blocks[call.block.0 as usize].term = Term::IndirectJump { context: ctx_op, target: pc_op };
-            unit.exits.transfer = arch_common::Transfer::Jump;
-            interior = Some((call.block, epilogues));
-        }
+        let (ctx_op, pc_op) = view::address_operands(input.abi.pointer_width, call.target);
+        unit.function.blocks[call.block.0 as usize].term = Term::IndirectJump { context: ctx_op, target: pc_op };
+        unit.exits.transfer = arch_common::Transfer::Jump;
+        interior = Some((call.block, epilogues));
     }
     let rewritten_interior = unit.exits.direct_call().is_none() && call.is_some();
     let call = if rewritten_interior { None } else { call };
@@ -1226,7 +1233,7 @@ struct Recovered {
 }
 
 enum RecoverOutcome {
-    Done(Recovered),
+    Done(Box<Recovered>),
     RetryWithoutInterior(Vec<Address>),
 }
 
@@ -1792,7 +1799,7 @@ impl Local {
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
             if round.close.is_empty() {
                 self.residual_jumps = round.residual_jumps;
-                return Ok(RecoverOutcome::Done(Recovered { linked, analysis }));
+                return Ok(RecoverOutcome::Done(Box::new(Recovered { linked, analysis })));
             }
             for ((window, guard), sat_source) in round.close {
                 dispatch::close(self.units.get_mut(&window).ok_or("missing dispatch window")?, guard)?;
@@ -1810,7 +1817,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return Ok(RecoverOutcome::Done(Recovered { linked: self.link(&input.image, input.observation)?, analysis: None }));
+            return Ok(RecoverOutcome::Done(Box::new(Recovered { linked: self.link(&input.image, input.observation)?, analysis: None })));
         }
     }
 

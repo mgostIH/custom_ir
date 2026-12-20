@@ -271,6 +271,7 @@ pub(super) fn spec_observations(
 /// Fills the outputs and preserved registers of `out` (its stores are the caller's)
 /// for a run that ended with `exit` in `registers` and `memory`; `entry` holds the
 /// entry registers (the spec side's preserved values).
+#[allow(clippy::too_many_arguments)]
 fn observe(
     c: &Contract,
     side: Side,
@@ -705,7 +706,9 @@ fn run_callee_frame(
                                 "callee return target {addr:#x?} != expected resume {want:#x?}"
                             ));
                         }
-                        other => return Err(format!("unexpected callee exit {other:?}")),
+                        other @ (Exit::Return(_) | Exit::Call(_) | Exit::Trap(_)) => {
+                            return Err(format!("unexpected callee exit {other:?}"));
+                        }
                     }
                     if let Some((sp, before, adj)) = sp_before {
                         let after = host.read_reg(sp).ok_or("callee dropped stack pointer")?;
