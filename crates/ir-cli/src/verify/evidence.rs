@@ -290,11 +290,7 @@ pub(super) fn checked(plan: &Plan, out: &mut impl std::io::Write, record: &mut O
             Admission::Conditional(c) => ("Conditional", node(c.evidence())),
         };
         let s = r.statement();
-        let kind = if plan.postcondition(at).is_some() {
-            "NormalReturns"
-        } else {
-            "Executable"
-        };
+        let kind = "Executable";
         let term = s.claim().exits.termination;
         n["entry"] = json!({"context":at.context.0,"pc":at.pc});
         n["subject"] = hex(s.subject().id().bytes()).into();
@@ -310,6 +306,20 @@ pub(super) fn checked(plan: &Plan, out: &mut impl std::io::Write, record: &mut O
             hex(r.root().bytes())
         )?;
         nodes.push(n);
+        if let Some(relation) = plan.postcondition(at) {
+            let evidence = relation.evidence();
+            let mut projected = node(evidence);
+            projected["entry"] = json!({"context":at.context.0,"pc":at.pc});
+            projected["subject"] = hex(relation.statement().subject().id().bytes()).into();
+            projected["claim"] = hex(relation.statement().id().bytes()).into();
+            projected["premises"] = "Closed".into();
+            projected["termination"] = format!("{term:?}").into();
+            projected["kind"] = "NormalReturns".into();
+            projected["derivation"] = "StructuralProjection".into();
+            writeln!(out, "Checked NormalReturns {:#x}: projection of {:?} {term:?} Closed proof={}",
+                at.pc, evidence.method(), hex(evidence.root().bytes()))?;
+            nodes.push(projected);
+        }
     }
     if let Some(record) = record {
         record["proof_dag"] = json!({"format":wire::DAG,"nodes":nodes,"roots":plan.roots().iter().map(|k|hex(k.bytes())).collect::<Vec<_>>()});

@@ -164,30 +164,22 @@ fn dynamic_replies_device_request_and_barrier_bank_are_checked() -> Result<(), R
     draw(%again:bv1,%sum:bv8): %v:bv8 = read_input[3,bv8]
       %next:bv8 = add %sum,%v
       br_if %again,draw(0:bv1,%next),done
-    done: device_write[9,bv8] %v
-      barrier[fence]
+    done: barrier[fence]
       %r:bv8 = read_reg[0,bv8]
       ret %next,%r }",
         &[],
     );
     let mut w = witness(&b, 1);
     let draw = Site::Inst(BlockId(1), 0);
-    let mut device = input(Site::Inst(BlockId(2), 0), 2, 0);
-    device.reply = Reply::Device {
-        port: 9,
-        payload: Some(byte(7)),
-        value: None,
-        registers: [(RegId(0), byte(23))].into(),
-    };
-    let mut barrier = input(Site::Inst(BlockId(2), 1), 3, 0);
+    let mut barrier = input(Site::Inst(BlockId(2), 0), 2, 0);
     barrier.reply = Reply::Barrier {
         reason: BarrierReason::Fence,
-        registers: [(RegId(0), byte(42))].into(),
+        registers: [(RegId(0), byte(1))].into(),
     };
-    w.replies = Box::new([input(draw, 0, 5), input(draw, 1, 7), device, barrier]);
+    w.replies = Box::new([input(draw, 0, 5), input(draw, 1, 7), barrier]);
     let r = run(&b, w.clone())?;
-    assert_eq!(r.observation().returned.as_ref(), [byte(12), byte(42)]);
-    assert_eq!(r.observation().events[3].registers[&RegId(0)], byte(23));
+    assert_eq!(r.observation().returned.as_ref(), [byte(12), byte(1)]);
+    assert_eq!(r.observation().events[2].registers[&RegId(0)], byte(1));
     for i in 0..10 {
         let mut bad = w.clone();
         match i {
@@ -205,23 +197,20 @@ fn dynamic_replies_device_request_and_barrier_bank_are_checked() -> Result<(), R
             }
             2 => bad.replies.swap(0, 1),
             3 => bad.replies[0].key.site = Site::Term(BlockId(1)),
-            4 => bad.replies = bad.replies[..3].into(),
+            4 => bad.replies = bad.replies[..2].into(),
             5 => bad.replies = [&bad.replies[..], &bad.replies[..1]].concat().into(),
-            6 => {
-                bad.replies[1].reply = Reply::Input {
-                    source: 3,
-                    value: byte(6),
-                }
-            }
+            6 => bad.replies[2].reply = Reply::Barrier {
+                reason: BarrierReason::Fence, registers: [(RegId(0), byte(42))].into(),
+            },
             7 => bad.replies[0].reply = bad.replies[2].reply.clone(),
             8 => {
-                bad.replies[3].reply = Reply::Barrier {
+                bad.replies[2].reply = Reply::Barrier {
                     reason: BarrierReason::Fence,
                     registers: Default::default(),
                 }
             }
             _ => {
-                bad.replies[3].reply = Reply::Barrier {
+                bad.replies[2].reply = Reply::Barrier {
                     reason: BarrierReason::Arch(1),
                     registers: [(RegId(0), byte(42))].into(),
                 }
@@ -230,6 +219,17 @@ fn dynamic_replies_device_request_and_barrier_bank_are_checked() -> Result<(), R
         assert!(run(&b, bad).is_err(), "mutation {i}");
     }
     Ok(())
+}
+
+#[test]
+fn synthetic_device_poststate_cannot_refute_an_assertion() {
+    let b = bodies("fn @device() -> () { entry: device_write[9,bv8] 7:bv8\n ret }", &[]);
+    let mut w = witness(&b, 1);
+    let mut reply = input(Site::Inst(BlockId(0), 0), 0, 0);
+    reply.reply = Reply::Device { port: 9, payload: Some(byte(7)), value: None, registers: [(RegId(0),byte(23))].into() };
+    w.replies = Box::new([reply]);
+    let claim = ReplayClaim::Equals { point: None, probe: Probe::Register(RegId(0)), expected: byte(1) };
+    assert!(matches!(b.refute(w, &claim, &byte(23), Default::default()), Answer::Inconclusive(_)));
 }
 
 #[test]
@@ -445,6 +445,24 @@ fn paired_value_and_returning_bypass_enforce_unselected_bits_and_inputs() {
 }
 
 #[test]
+fn suffix_draws_are_per_channel_not_site_or_global_ordinal() {
+    let a = bodies("fn @a() -> () { entry: %x:bv8 = read_input[3,bv8]\n ret }", &[]);
+    let b = bodies("fn @b() -> () { entry: %y:bv8 = read_input[4,bv8]\n %x:bv8 = read_input[3,bv8]\n ret }", &[]);
+    let mut left = witness(&a, 0);
+    let mut right = witness(&b, 0);
+    let mut other = input(Site::Inst(BlockId(0),0), 0, 0);
+    other.reply = Reply::Input { source: 4, value: byte(7) };
+    right.replies = Box::new([other.clone(), input(Site::Inst(BlockId(0),1),1,9)]);
+    other.key.ordinal = 1;
+    left.replies = Box::new([input(Site::Inst(BlockId(0),0),0,9), other]);
+    let pair = |w| a.refute_pair(&b, [w, right.clone()], &ReplayClaim::Equivalent(b.subject()),
+        InputCoupling::SharedStream, Default::default());
+    assert!(matches!(pair(left.clone()), Answer::Refuted(_)));
+    left.replies[1].reply = Reply::Input { source: 4, value: byte(8) };
+    assert!(matches!(pair(left), Answer::Inconclusive(Refusal::HostMismatch)));
+}
+
+#[test]
 fn paired_completion_shares_unselected_cells_and_rejects_free_immutable_drift() {
     let d = Domain {
         regions: vec![Region {
@@ -560,11 +578,11 @@ fn relational_immutable_overlay_fault_identity_and_opaque_response() {
         w
     };
     assert!(matches!(
-        check(&a, &shifted, response(1), shifted_response(2)),
-        Answer::Inconclusive(Refusal::HostMismatch)
+        check(&a, &shifted, response(0), shifted_response(2)),
+        Answer::Inconclusive(Refusal::Invalid(_))
     ));
     assert!(matches!(
-        check(&shifted, &a, shifted_response(1), response(1)),
+        check(&shifted, &a, shifted_response(0), response(0)),
         Answer::Refuted(_)
     ));
 }

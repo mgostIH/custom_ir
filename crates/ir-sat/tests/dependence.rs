@@ -133,10 +133,16 @@ fn synthetic_notification_can_divert_before_the_observed_terminator() -> Result<
 fn bypass_return_cannot_use_an_unrecorded_reply() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let selected = Input::Parameter(ValueId(0), Some((0, 1)));
-    for (read, missing) in [
-        ("read_input[1, bv8]", "unrecorded replay input"),
-        ("read_mem[bv8, le, align=1] 16:bv64", "unrecorded replay RAM byte"),
-    ] {
+    let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8", "bypass:\n    %reply:bv8 = read_input[1,bv8]\n    ret %reply"))?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
+    let scope = Scope::new(&prepared, Limits::default());
+    let decision = analyze(&scope, BlockId(1), &constant(42), selected)?;
+    let Verdict::ExecutionDependent { reaches, exits } = decision else { return Err(format!("{decision:?}")); };
+    assert!(reaches.inputs.is_empty());
+    assert_eq!(exits.inputs[0].source, 1);
+    {
+        let read = "read_mem[bv8, le, align=1] 16:bv64";
+        let missing = "unrecorded replay RAM byte";
         let f = parse(&BRANCH.replace("bypass:\n    ret 0:bv8", &format!("bypass:\n    %reply: bv8 = {read}\n    ret %reply")))?;
         let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, true)?;
         let scope = Scope::new(&prepared, Limits::default());

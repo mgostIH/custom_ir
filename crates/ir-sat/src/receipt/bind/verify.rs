@@ -54,7 +54,9 @@ impl Plan {
     pub fn calls(&self, root: &Program, c: &Contract) -> Result<CallPlan, Refusal> {
         let d = interface::domain(c)?;
         let obs = interface::observation(c, &d, root.original().function())?;
-        let (bodies, sites) = self.resolve_sites(root, obs, d)?;
+        let (mut bodies, sites) = self.resolve_sites(root, obs, d)?;
+        bodies.premises.conjuncts = interface::argument_guards(root.original().function(), c)?.into();
+        bodies.bind_args(&c.binary_args);
         self.bind_verification(bodies, sites)
     }
 
@@ -87,11 +89,31 @@ impl Plan {
                 let Some(child) = self.programs.get(&target) else {
                     continue;
                 };
-                if !child.original().function().params.is_empty() {
+                if !child.original().function().params.is_empty() || !child.original().function().returns.is_empty() {
                     return Err(Refusal::UnsupportedObservation);
                 }
                 pending.push(child);
                 sites.insert((p.entry(), BlockId(i as u32)), target);
+            }
+        }
+        // A register is one cell throughout the activation stack, including
+        // residuals and guards that may mention cells absent from the caller.
+        let mut widths: BTreeMap<_, _> = d.registers.iter().map(|&(r,w,..)| (r,w)).collect();
+        let mut cell = |r, w| {
+            if widths.insert(r,w).is_some_and(|prior| prior != w) {
+                return Err(Refusal::AbiMismatch);
+            }
+            Ok(())
+        };
+        for (&at, p) in &selected {
+            let model = if at != root.entry() {
+                for &(r,w,..) in &self.contracts[&at].1.registers { cell(r,w)?; }
+                Some(self.receipts[&at].statement().claim().model.function())
+            } else { None };
+            for f in std::iter::once(p.original().function()).chain(model) {
+                for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                    if let Op::ReadReg(r,w) | Op::WriteReg(r,w) = i.op { cell(r,w)?; }
+                }
             }
         }
         let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
@@ -197,7 +219,8 @@ impl CallPlan {
             return Err(Refusal::BodyMismatch);
         }
         let d = interface::domain(c)?;
-        if d != self.bodies.domain || interface::observation(c, &d, f)?.id() != self.bodies.observation.id() {
+        if d != self.bodies.domain || self.bodies.binary_args.as_ref() != c.binary_args
+            || interface::observation(c, &d, f)?.id() != self.bodies.observation.id() {
             return Err(Refusal::HostMismatch);
         }
         Ok(())

@@ -94,7 +94,7 @@ impl<'a> Environment<'a> {
         {
             return Err(invalid("parameter domain"));
         }
-        if initial.params.len() < params.len() {
+        if bodies.binary_args.is_empty() && initial.params.len() < params.len() {
             let mut args = std::mem::take(&mut initial.params).into_vec();
             args.extend(
                 params[args.len()..]
@@ -140,7 +140,19 @@ impl<'a> Environment<'a> {
         {
             return Err(Refusal::AbiMismatch);
         }
-        let contract = memory_contract(d, h)?;
+        let mut contract = memory_contract(d, h)?;
+        if let StackPolicy::ReturnWindow { below, above } = h.stack {
+            let sp = root.machine_body().ok_or(Refusal::AbiMismatch)?.sp;
+            let top = initial.registers.get(&sp).ok_or(Refusal::AbiMismatch)?.low_u64();
+            let base = top.checked_sub(below).ok_or(Refusal::AbiMismatch)?;
+            let last = top.checked_add(above.get() - 1).ok_or(Refusal::AbiMismatch)?;
+            let len = below.checked_add(above.get()).filter(|&n| n <= wire::MAX_RECORD as u64)
+                .ok_or(Refusal::Budget("return window"))?;
+            if !canonical(base) || !canonical(last) || (base ^ last) >> 47 != 0 {
+                return Err(Refusal::AbiMismatch);
+            }
+            contract.regions.push(spec::Region { base, kind: RegionKind::Ram, bytes: vec![spec::Byte::ANY; len as usize] });
+        }
         let bounded = h.immutable_write == ImmutableWrite::RejectContractViolation;
         if bounded && initial.default_byte.is_some() {
             return Err(invalid("default outside explicit map"));
@@ -176,6 +188,31 @@ impl<'a> Environment<'a> {
                 }
             }
         }
+        // Bind only after completing both registers and raw entry bytes.
+        if !bodies.binary_args.is_empty() {
+            let mut args = Vec::with_capacity(params.len());
+            for (index, source) in bodies.binary_args.iter().enumerate() {
+                let value = match source {
+                    spec::Source::Constant(value) => value.clone(),
+                    spec::Source::Register(r) => initial.registers.get(r).ok_or(Refusal::UnprovedGuard)?.clone(),
+                    spec::Source::Memory(m) => {
+                        let bytes = (0..u64::from(m.width.bits()/8)).map(|i| {
+                            let a = m.address.checked_add(i).ok_or(Refusal::MappingMismatch)?;
+                            initial.memory.get(&a).copied().ok_or(Refusal::MappingMismatch)
+                        }).collect::<Result<Vec<_>, _>>()?;
+                        match m.endian {
+                            Endian::Little => Bits::from_le_bytes(m.width, &bytes),
+                            Endian::Big => Bits::from_be_bytes(m.width, &bytes),
+                        }
+                    }
+                };
+                if initial.params.get(index).is_some_and(|v| *v != value) {
+                    return Err(invalid("parameter differs from entry binding"));
+                }
+                args.push(value);
+            }
+            initial.params = args.into();
+        }
         let hidden = match h.stack {
             StackPolicy::HiddenWindow { sp, below, align } => {
                 let v = initial.registers.get(&sp).ok_or(Refusal::AbiMismatch)?;
@@ -188,7 +225,7 @@ impl<'a> Environment<'a> {
                 physical(h.address, top)?;
                 bottom..top
             }
-            StackPolicy::Flat => 0..0,
+            StackPolicy::Flat | StackPolicy::ReturnWindow { .. } => 0..0,
             StackPolicy::AbiPrivateLocals => return Err(Refusal::HostMismatch),
         };
         let trace = ReplayTrace::new(
@@ -296,15 +333,23 @@ impl<'a> Environment<'a> {
         span: ByteSpan,
         initial: &InitialState,
     ) -> Result<std::ops::RangeInclusive<u64>, Refusal> {
-        let rule = self.host().address;
-        let base = self.base(span.base, initial)?;
-        let start = base
-            .checked_add_signed(span.displacement)
-            .ok_or(Refusal::MappingMismatch)?;
+        let root = &self.bodies.programs[&self.bodies.entry];
+        let rule = match (root.machine_body(), root.machine()) {
+            (Some(_), MachineKind::MipsO32N64) => AddressRule::MipsSignExtended32,
+            (Some(_), MachineKind::GbaAapcs) => AddressRule::GbaPhysical,
+            _ => self.host().address,
+        };
+        let base = physical(rule, self.base(span.base, initial)?)?;
+        let word = matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::GbaPhysical);
+        let x = if word { u64::from(base as u32) } else { base };
+        let start = x.checked_add_signed(span.displacement).ok_or(Refusal::MappingMismatch)?;
         let n = span.len.get() - 1;
         let end = start.checked_add(n).ok_or(Refusal::MappingMismatch)?;
+        if word && end > u64::from(u32::MAX) { return Err(Refusal::MappingMismatch); }
         let (start, end) = (physical(rule, start)?, physical(rule, end)?);
-        if end.checked_sub(start) != Some(n) {
+        if end.checked_sub(start) != Some(n)
+            || matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::X86Canonical48)
+                && ((base ^ start) | (base ^ end)) >> 63 != 0 {
             return Err(Refusal::MappingMismatch);
         }
         if n >= wire::MAX_RECORD as u64 {
@@ -325,10 +370,10 @@ impl<'a> Environment<'a> {
     pub(super) fn check_premises(&self, initial: &InitialState) -> Result<(), Refusal> {
         for requirement in &self.bodies.premises.conjuncts {
             let holds = match requirement {
+                // Token::capture already decoded the physical entry slot/link
+                // and verified the owning ABI's stack congruence.
                 Requirement::StackCongruent | Requirement::ValidReturnToken => self.bodies.programs
-                    [&self.bodies.entry]
-                    .machine_body()
-                    .is_some(),
+                    [&self.bodies.entry].machine_body().is_some(),
                 Requirement::Aligned { base, alignment } => {
                     self.base(*base, initial)?.is_multiple_of(alignment.get())
                 }
@@ -516,39 +561,16 @@ impl<'a> Environment<'a> {
             {
                 (Some(value), None)
             }
-            (
-                Kind::DeviceRead(id, w),
-                Reply::Device {
-                    port,
-                    payload: None,
-                    value: Some(v),
-                    registers,
-                },
-            ) if id == *port && w == v.width() => (Some(v), Some(registers)),
-            (
-                Kind::DeviceWrite(id, _),
-                Reply::Device {
-                    port,
-                    payload: Some(v),
-                    value: None,
-                    registers,
-                },
-            ) if id == *port && Some(v) == payload => (None, Some(registers)),
-            (Kind::Barrier(k), Reply::Barrier { reason, registers }) if k == *reason => {
-                (None, Some(registers))
+            (Kind::Barrier(ir_core::ast::BarrierReason::Fence), Reply::Barrier {
+                reason: ir_core::ast::BarrierReason::Fence, registers,
+            }) if *registers == self.regs => (None, Some(registers)),
+            // No executable device/architecture adapter backs this tape. Its
+            // proposed post-state is not evidence of concrete execution.
+            (Kind::DeviceRead(..) | Kind::DeviceWrite(..) | Kind::Barrier(_), _) => {
+                return Err("untrusted host poststate".into());
             }
             _ => return Err("reply does not match request".into()),
         };
-        // A device/barrier replaces exactly the declared bank. It cannot
-        // introduce cells, change widths, modify RAM, or fabricate an exit.
-        if let Some(bank) = registers
-            && (bank.len() != self.regs.len()
-                || bank
-                    .iter()
-                    .any(|(r, v)| self.regs.get(r).map(Bits::width) != Some(v.width())))
-        {
-            return Err("invalid host register response".into());
-        }
         if self.host().events == EventPolicy::OrderedHost {
             self.events.push(ConcreteEvent {
                 key: record.key.clone(),
@@ -567,9 +589,6 @@ impl<'a> Environment<'a> {
             });
         }
         self.trace.response(value, registers);
-        if let Some(bank) = registers {
-            self.regs.clone_from(bank);
-        }
         self.cursor += 1;
         Ok(value.cloned())
     }

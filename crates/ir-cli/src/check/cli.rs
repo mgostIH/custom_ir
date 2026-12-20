@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::format::TextFormat;
+use crate::guest::Package;
 use parse::{number, positive};
 use request::ImageKind;
 
@@ -128,9 +129,9 @@ struct CliArgs<'a> {
 
 enum Input<'a> {
     Ir(&'a Path),
-    Cartridge { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path>, summaries: Option<&'a Path> },
-    N64 { path: &'a Path, entry: GuestSite, project: Option<&'a Path> },
-    Executable { path: &'a Path, kind: Kind, root: ElfRoot<'a>, base: Option<u64>, project: Option<&'a Path> },
+    Cartridge { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<Package<'a>> },
+    N64 { path: &'a Path, entry: GuestSite, project: Option<Package<'a>> },
+    Executable { path: &'a Path, kind: Kind, root: ElfRoot<'a>, base: Option<u64>, project: Option<Package<'a>> },
 }
 
 /// Run custom-ir check with arguments after the subcommand name.
@@ -159,7 +160,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         }
     };
     let status =
-        cli.queries.into_iter().map(|(kind, query)| kind.parse(None, query)).collect::<Result<Vec<_>, _>>().and_then(
+        cli.queries.into_iter().map(|(kind, query)| kind.parse(None, query)).collect::<Result<Vec<_>, _>>().map_err(AnalysisError::from).and_then(
             |queries| {
                 let request = CheckRequest { queries: &queries, config };
                 input.check(out, request, cli.caller_index.map(CallerSource::Archive))
@@ -173,7 +174,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             if format == TextFormat::Json {
                 write_analysis_error(out, format, &reason)?;
             }
-            Err(reason)
+            Err(reason.to_string())
         }
     }
 }
@@ -212,6 +213,7 @@ impl<'a> CliArgs<'a> {
         if self.project.is_some() && self.summaries.is_some() {
             return Err("choose --project or --callee-summary, not both".into());
         }
+        let project = self.project.map(Package::Project).or_else(|| self.summaries.map(Package::Summary));
         if let Some(path) = self.n64 {
             if self.ir.is_some()
                 || self.real
@@ -224,7 +226,7 @@ impl<'a> CliArgs<'a> {
             let code = crate::n64::address(self.entry.ok_or("--n64 needs --entry")?)?;
             let at = code.address();
             let entry = GuestSite::resolve(&O32, PcSelector { pc: at.pc, context: Some(at.context.0) })?;
-            return Ok(Input::N64 { path, entry, project: self.project.or(self.summaries) });
+            return Ok(Input::N64 { path, entry, project });
         }
         if let Some((kind, path)) = self.executable {
             if self.ir.is_some()
@@ -234,14 +236,13 @@ impl<'a> CliArgs<'a> {
                 return Err(format!("{} cannot combine GBA, N64 or IR options", kind.option()));
             }
             let root = self.root(kind.target().abi())?;
-            return Ok(Input::Executable { path, kind, root, base: self.base, project: self.project.or(self.summaries) });
+            return Ok(Input::Executable { path, kind, root, base: self.base, project });
         }
         if self.real && self.ir.is_none() {
             return Ok(Input::Cartridge {
                 checkout,
                 root: self.root(&AAPCS)?,
-                project: self.project,
-                summaries: self.summaries,
+                project,
             });
         }
         if let Some(path) = self.ir
@@ -276,9 +277,7 @@ impl Input<'_> {
     fn image_contract(&self) -> Option<(ImageKind, bool)> {
         match self {
             Self::Ir(_) => None,
-            Self::Cartridge { project, summaries, .. } => {
-                Some((ImageKind::Cartridge, project.is_some() || summaries.is_some()))
-            }
+            Self::Cartridge { project, .. } => Some((ImageKind::Cartridge, project.is_some())),
             Self::N64 { project, .. } => Some((ImageKind::N64, project.is_some())),
             Self::Executable { project, .. } => Some((ImageKind::X86, project.is_some())),
         }
@@ -289,19 +288,19 @@ impl Input<'_> {
         out: &mut impl Write,
         request: CheckRequest<'_>,
         index: Option<CallerSource<'_>>,
-    ) -> Result<ReportStatus, String> {
+    ) -> Result<ReportStatus, AnalysisError> {
         let (image, root, project, source) = match self {
             Self::Ir(path) => {
                 let request = request.validate_inline(ProofPolicy::Local)?;
-                return check_inline(out, crate::standalone::load(path)?, request);
+                return check_inline(out, crate::standalone::load(path)?, request).map_err(Into::into);
             }
-            Self::Cartridge { checkout: dir, root, project, summaries } => {
+            Self::Cartridge { checkout: dir, root, project } => {
                 let path = checkout(dir)?;
                 let Some(Images { elf, rom }) = read_images(&path)? else {
-                    return Err(format!("missing GBA cartridge ELF or ROM in {}", path.display()));
+                    return Err(format!("missing GBA cartridge ELF or ROM in {}", path.display()).into());
                 };
                 let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom));
-                (Image::Real { bytes: rom, digest, elf: Some(elf), path }, root, project.or(summaries), None)
+                (Image::Real { bytes: rom, digest, elf: Some(elf), path }, root, project, None)
             }
             Self::N64 { path, entry, project } => {
                 let image = crate::n64::image::Image::read(path)?;
@@ -317,7 +316,7 @@ impl Input<'_> {
                 (image, root, project, Some(bytes))
             }
         };
-        crate::guest::with_image(&image, source, project, |bound| {
+        crate::guest::with_input(&image, source, project, |bound| {
             let request = request.validate_image(bound, ProofPolicy::Local)?;
             BoundImage::check(out, BoundRoot::Explicit(root), request, index)
         })

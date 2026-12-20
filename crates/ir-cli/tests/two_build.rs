@@ -207,6 +207,37 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
             "--require","exact-total","--export-summary",path(&build.receipt)]].concat(), 0)?;
         assert!(report.contains("Checked Executable") && report.contains("custom-ir-receipts-v3"),"{name}: {report}");
         fs::write(build.dir.join("helper-verdict.txt"),report)?;
+        if name == "B" {
+            use ir_sat::receipt::wire;
+            let proof = build.dir.join("helper-proof");
+            let helper = [&build.verify("helper")[..], &["--spec",path(&helper_spec),"--contract",path(&contract)]].concat();
+            cli(&[&helper[..], &["--proof-dir",path(&proof)]].concat(),0)?;
+            let manifest: wire::Manifest = wire::decode(&fs::read(proof.join("manifest.json"))?)?;
+            let subject: wire::SubjectRecord = wire::decode(&fs::read(proof.join(format!("subjects/{}.json",key(&manifest.nodes[0].subject))))?)?;
+            assert!(subject.machine_bytes.is_some());
+            assert_eq!(subject.entry.1,symbol("helper").address() & !1);
+            let project = build.dir.join("plain-project");
+            fs::create_dir(&project)?;
+            let digest: String = arch_common::image_sha1(&rom).iter().map(|b|format!("{b:02x}")).collect();
+            fs::write(project.join("manifest.json"),serde_json::to_vec(&json!({"version":1,"sha1":digest,"isa":"gba","abi":"aapcs","contracts":[]}))?)?;
+            let check = |flag, status| cli(&[&build.check("helper")[..], &[flag,path(&project),"--reach","bb0","--format","json"]].concat(),status);
+            check("--project",0)?;
+            let rejected: Value = serde_json::from_str(&check("--callee-summary",2)?)?;
+            assert_eq!(rejected["refusal"]["kind"],"UnavailableProof");
+            assert!(!rejected["error"].as_str().expect("error").contains('{'));
+            let input = build.receipt.join("manifest.json");
+            let before = fs::read(&input)?;
+            let collision = Command::new(env!("CARGO_BIN_EXE_custom-ir")).current_dir(&build.dir)
+                .args(&helper).args(["--callee-summary",path(&build.receipt),"--proof-dir","receipts"]).output()?;
+            assert_eq!(collision.status.code(),Some(2));
+            assert_eq!(fs::read(&input)?,before);
+            let output = build.dir.join("replacement");
+            fs::create_dir(&output)?;
+            fs::copy(&input,output.join("manifest.json"))?;
+            cli(&[&build.verify("helper")[..], &["--spec","missing-spec.ir","--contract",path(&contract),
+                "--proof-dir",path(&proof),"--export-summary",path(&output)]].concat(),2)?;
+            for dir in [proof,output] { assert!(!dir.join("manifest.json").exists()); }
+        }
         let proof = build.dir.join("proof");
         let contract = build.contract("caller", json!([literal,table,stack(64)]))?;
         let report = cli(&[&build.verify("caller")[..], &["--spec",path(&caller_spec),"--contract",path(&contract),

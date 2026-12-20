@@ -44,25 +44,24 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
 }
 
 impl<'a> Session<'a> {
-    pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>) -> Result<Self,String> {
-        let plan = receipt::session(dir, |entry| program(image,cart,raw,entry,false))
-            .map_err(|why| format!("receipt admission: {}",refusal(Some(&why),&why.to_string())))?;
+    pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>) -> Result<Self,Refusal> {
+        let plan = receipt::session(dir, |entry| program(image,cart,raw,entry,false))?;
         Ok(Self { plan: Arc::new(plan), raw })
     }
 
-    pub(super) fn bind(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, subject: &mut Subject<'_, '_>, mxcsr: bool, aligned: bool) -> Result<(),String> {
-        let entry = subject.entry.ok_or("receipt binding needs a machine entry")?;
-        let root = program(image,cart,self.raw,entry,mxcsr).map_err(|e| e.to_string())?;
-        let body = root.machine_body().ok_or("missing machine provenance")?;
+    pub(super) fn bind(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, subject: &mut Subject<'_, '_>, mxcsr: bool, aligned: bool) -> Result<(),Refusal> {
+        let entry = subject.entry.ok_or(Refusal::BodyMismatch)?;
+        let root = program(image,cart,self.raw,entry,mxcsr)?;
+        let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;
         let abi = match root.machine() {
             MachineKind::GbaAapcs => &AAPCS,
             MachineKind::X86SysVElf64 => &arch_x86::SYSV,
             MachineKind::X86Win64Pe32Plus => &arch_x86::WIN64,
             MachineKind::MipsO32N64 => &O32,
         };
-        let (prepared,calls) = self.plan.path_subject(&root,subject.prepared.readonly(),abi).map_err(|e|e.to_string())?;
+        let (prepared,calls) = self.plan.path_subject(&root,subject.prepared.readonly(),abi)?;
         if calls.sites().next().is_none() { return Ok(()); }
-        if aligned { return Err("checked applications do not discharge nested load alignment".into()); }
+        if aligned { return Err(Refusal::Invalid("checked applications do not discharge nested load alignment".into())); }
         subject.calls = Some(calls);
         subject.prepared = prepared;
         subject.provenance.clone_from(&body.provenance);
@@ -102,7 +101,7 @@ pub(crate) fn binding_report(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, o
         let post = binding.relation().map(|r| {
             let predicate = &r.statement().claim().predicate;
             json!({"arguments":predicate.arguments().iter().map(|a|format!("{a:?}")).collect::<Vec<_>>(),
-                "body":predicate.body().function().to_string(),"projection":node(r.evidence())})
+                "body":predicate.body().function().to_string(),"claim":hex(r.statement().id().bytes()),"projection":node(r.evidence())})
         });
         rows.push(json!({"block":block.0,"pc":ir_analysis::Pc::from(key.source),"entry":ir_analysis::Pc::from(key.linked_target),
             "machine_target":ir_analysis::Pc::from(key.machine_target),"resume":ir_analysis::Pc::from(key.resume),

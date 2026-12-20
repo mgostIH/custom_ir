@@ -220,6 +220,56 @@ fn machine(base: u64, word: u32) -> Request {
     Request::new(program, model, domain, ExactSmtUnsat).expect("ARM request")
 }
 #[test]
+fn admitted_arguments_bind_replay_and_normal_projection() -> Result<(), Refusal> {
+    use ir_core::ast::{Bits, Endian};
+    use spec::{Byte, Contract, MemoryWord, Output, Source, WordInit};
+    let src = "fn @bound(%x:bv8,%y:bv8,%z:bv16) -> (bv8,bv8,bv16) { entry: ret %x,%y,%z }";
+    let root = request(0,src,ExactSatDrat);
+    let run = |n| -> Result<_,Refusal> {
+        let args = vec![Source::Constant(Bits::from_u64(Width::B8,n)), Source::Register(RegId(0)),
+            Source::Memory(MemoryWord { address: 16, width: Width::B16, endian: Endian::Big })];
+        let predicate = Predicate::check(std::sync::Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(
+            parse("fn @ok(%x:bv8) -> bv1 { entry: %y:bv1 = eq %x,3:bv8\n ret %y }")?).expect("predicate")),
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]), Moment::Exit,
+            &[(RegId(0), Width::B8)].into(), &[])?;
+        let c = Contract { registers: [(RegId(0),WordInit::Fixed(Bits::from_u64(Width::B8,3)))].into(),
+            binary_args: args.clone(), spec_args: args, postcondition: Some(predicate),
+            regions: vec![spec::Region { base: 16, bytes: vec![Byte::fixed(1),Byte::fixed(2)],kind: spec::RegionKind::Ram }],
+            outputs: (0..3).map(|i|(Output::Return(i),Output::Return(i))).collect(), ..Default::default() };
+        let package = Package::new(&[Request::verification(root.program.clone(),parse(src)?,c,ExactSatDrat)?]);
+        let plan = session(&package.0, |_| Ok(root.program.clone()))?;
+        let relation = plan.postcondition(at(0)).expect("checked projection");
+        assert_eq!(relation.evidence().method(),ExactSatDrat);
+        assert_ne!(relation.evidence().root(),plan.roots()[0]);
+        Ok((plan.originals(at(0))?,relation.statement().id()))
+    };
+    let (b, id) = run(7)?;
+    let (other, other_id) = run(8)?;
+    assert_ne!(b.subject(),other.subject());
+    assert_ne!(id,other_id);
+    let mut w = Witness { subject:b.subject(), initial: Default::default(), replies: Box::new([]) };
+    let replayed = b.replay(w.clone(),None,Default::default())?;
+    assert_eq!(replayed.observation().returned.iter().map(Bits::low_u64).collect::<Vec<_>>(),[7,3,258]);
+    w.initial.params = Box::new([Bits::from_u64(Width::B8,8)]);
+    assert!(b.replay(w,None,Default::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn executable_mapping_binds_offset_length_mode_and_exclusions() -> Result<(), String> {
+    let file = [0xe3a0_0001u32.to_le_bytes(); 3].concat();
+    let entry = at(0x0800_0004);
+    let map = |start: usize,end: usize| Program::mapped(MachineKind::GbaAapcs, &arch_gba::AAPCS,
+        &arch_gba::Gba, 0x0800_0000 + start as u64, (&file,&file[start..end]), entry, &[entry]);
+    let full = map(0,12)?;
+    for clipped in [map(0,8)?,map(4,12)?,full.clone().restrict_code([(entry,entry.pc+4)])?] {
+        assert_eq!(full.original().function(),clipped.original().function());
+        assert_ne!(full.origin(),clipped.origin());
+    }
+    Ok(())
+}
+
+#[test]
 fn boundaries_follow_machine_token_rules() {
     use arch_common::{CodePointerKind, ReturnAddress, call::ReturnBoundary};
     use ir_core::ast::Endian;
@@ -421,19 +471,33 @@ fn mutation_10_replacement_child() {
 #[test]
 fn mutation_11_transitive_premise() {
     let mut rs = graph();
+    rs[1].premises.push(Axiom::Entropy(EntropySource {
+        id: SymbolId::new(1, 3),
+        width: Width::B8,
+        coupling: Coupling::SharedChannel(ChannelId(5)),
+        status: EntropyStatus::SuccessAndValue,
+    }));
     rs[2].premises.push(Axiom::Pure(PureSymbol {
         id: SymbolId::new(1, 2),
         arguments: Box::new([Width::B8]),
         results: Box::new([Width::B1]),
     }));
     let p = Package::new(&rs);
-    let plan = admit(&p.0, &rs).expect("admit premise");
+    let resolve = |entry| rs.iter().find(|r| r.program.entry() == entry)
+        .map(|r| r.program.clone()).ok_or(Refusal::BodyMismatch);
+    let proposed = proposals(&p.0, &rs[0].program, resolve).expect("reopen proposals");
+    assert_eq!(proposed.iter().map(|r| r.premises.len()).sum::<usize>(), 2);
+    let plan = session(&p.0, resolve).expect("reopen conditional graph");
     let Admission::Conditional(root) = plan.receipt(at(12)).expect("conditional root") else {
         panic!()
     };
-    let (_, key) = assume(plan.declarations().next().expect("declaration"));
-    assert!(root.evidence().premises().contains(&key));
+    assert_eq!(root.evidence().premises().len(), 2);
+    for declaration in plan.declarations() {
+        let (_, key) = assume(declaration);
+        assert!(root.evidence().premises().contains(&key));
+    }
     p.change(|proof| proof.premises.clear());
+    assert!(matches!(proposals(&p.0,&rs[0].program,resolve), Err(Refusal::UnavailableProof)));
     p.rejects(&rs);
 }
 #[test]

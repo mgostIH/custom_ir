@@ -118,7 +118,7 @@ impl Plan {
                         lo != hi && (lo != 0 || hi != u64::MAX >> (64 - w.bits()))));
                 }
             }
-            let control = closed_control(&bodies, at, &bindings).unwrap_or(ControlEffect::Open);
+            let control = closed_control(&bodies, &invocation, &bindings).unwrap_or(ControlEffect::Open);
             sites.insert(block, PathSite { invocation, relation, ranges, control, refusal });
         }
         Ok(PathPlan { plan: Arc::clone(self), owner: Arc::clone(prepared.owner()), bodies, sites })
@@ -194,8 +194,9 @@ fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(),
 // Closure concerns all transfers, not the existence of a result theorem.
 // A bare IR return is closed only under the explicit IR convention. Machine
 // stack returns need the strict affine return-slot proof, not a jump label.
-fn closed_control(bodies: &OriginalBodies, at: Address, bindings: &BTreeMap<(Address, BlockId), Address>) -> Option<ControlEffect> {
-    let mut work = vec![at];
+fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &BTreeMap<(Address, BlockId), Address>) -> Option<ControlEffect> {
+    use arch_common::call::ReturnBoundary;
+    let mut work = vec![invocation.site().linked_target];
     let mut seen = BTreeSet::new();
     let mut visited = BTreeSet::new();
     while let Some(at) = work.pop() {
@@ -205,7 +206,19 @@ fn closed_control(bodies: &OriginalBodies, at: Address, bindings: &BTreeMap<(Add
         let machine = p.machine_body();
         let frame = if let Some(m) = machine {
             visited.extend(m.provenance.values().flat_map(|s| s.iter().map(|i| i.address)));
-            Some(ir_analysis::frame::check_stack_return(f, p.stack_abi()?).ok()?)
+            match p.boundary() {
+                ReturnBoundary::StackSlot { .. } => Some(ir_analysis::frame::check_stack_return(f, p.stack_abi()?).ok()?),
+                ReturnBoundary::Link { reg, .. } | ReturnBoundary::Interwork { reg } => {
+                    // A leaf that never changes SP or the incoming link needs
+                    // no affine stack proof. Check the exact decoded transfer
+                    // below; machine_return also checks each live activation.
+                    if at != invocation.site().linked_target || f.blocks.iter().any(|b|
+                        matches!(b.term, Exit::Call { .. }) || b.insts.iter().any(|i|
+                            matches!(i.op, Op::WriteReg(r, _) if r == reg || r == m.sp))) { return None; }
+                    None
+                }
+                ReturnBoundary::IrReturn => return None,
+            }
         } else { visited.insert(at); None };
         for (i,b) in f.blocks.iter().enumerate() {
             let block = BlockId(i as u32);
@@ -214,7 +227,27 @@ fn closed_control(bodies: &OriginalBodies, at: Address, bindings: &BTreeMap<(Add
                 Exit::Jump(_) | Exit::BranchIf { .. } => (),
                 Exit::Return(_) if machine.is_none() => (),
                 Exit::Call { .. } => work.push(*bindings.get(&(at,block))?),
-                Exit::IndirectJump { .. } if frame.as_ref()?.machine_returns.contains_key(&block) && machine?.ordinary_ret(Site::Term(block)) => (),
+                Exit::IndirectJump { .. } if frame.as_ref().is_some_and(|fr| fr.machine_returns.contains_key(&block)) && machine?.ordinary_ret(Site::Term(block)) => (),
+                Exit::IndirectJump { ref context, ref target } if machine.is_some() => {
+                    let def = |arg: &Operand| {
+                        let Operand::Value(id) = arg else { return None };
+                        let ir_core::verified::DefSite::InstResult { block, inst } = p.original().value_def(*id)?.site else { return None };
+                        Some(&f.blocks[block.0 as usize].insts[inst])
+                    };
+                    let boundary = invocation.boundary();
+                    let resume = boundary.continuation.resume;
+                    let (reg, raw, width, token) = match boundary.return_boundary {
+                        ReturnBoundary::Link { reg, context: mode } if mode == resume.context
+                            && matches!(context, Operand::Imm(v) if v.low_u64() == u64::from(mode.0)) => (reg, target, Width::B64, resume.pc),
+                        ReturnBoundary::Interwork { reg } => {
+                            let raw = return_token(context, target, reg, def)?;
+                            if matches!(context, Operand::Imm(v) if v.low_u64() != u64::from(resume.context.0)) { return None; }
+                            (reg, raw, Width::B32, resume.pc | u64::from(resume.context.0))
+                        }
+                        ReturnBoundary::Link { .. } | ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => return None,
+                    };
+                    if def(raw)?.op != Op::ReadReg(reg, width) || boundary.return_boundary.decode(token) != Some(resume) { return None; }
+                }
                 Exit::IndirectJump { .. } | Exit::TrapExit(_) | Exit::Return(_) => return None,
             }
         }
@@ -332,7 +365,16 @@ impl Engine<'_> {
             // Never drop a feasible complement. Unsupported paths are top for
             // universal queries and carry loss; publication still needs replay.
             match self.bind(&site.invocation, p, &residual) {
-                Ok(paths) => arms.extend(paths.into_iter().filter(|o| matches!(o.stop, Stop::Return(_))).map(|o| o.state)),
+                Ok(paths) => for end in paths {
+                    match end.stop {
+                        Stop::Return(_) => arms.push(end.state),
+                        Stop::Indirect(..) => {
+                            self.path_host.as_mut().expect("path host").losses.push((end.state.path,crate::path::Cause::IndirectExit));
+                            arms.push(self.top(&end.state)?);
+                        }
+                        Stop::Fault(..) | Stop::Trap(_) => (),
+                    }
+                },
                 Err(Refusal::UnsupportedOperation | Refusal::OpenControl | Refusal::UnavailableComplement | Refusal::UnresolvedTarget | Refusal::HostMismatch) => {
                     self.path_host.as_mut().expect("path host").inputs.clear();
                     arms.push(self.top(&residual)?);

@@ -85,15 +85,12 @@ pub(super) fn elf_guest(
     lift(entry, aligned, budget, |address, lifter| code.decode(address, lifter))
 }
 
-fn raw_guest(
-    bytes: &[u8], entry: ir_index::GuestCodePc, aligned: bool, budget: usize,
-) -> Result<Function, String> {
+fn raw_windows<'a>(bytes: &'a [u8], entry: Address) -> Result<impl Fn(Address) -> Option<Window<'a>>, String> {
     if bytes.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
-    let entry = entry.address();
     let mode = entry.context;
-    let window = |address: Address| {
+    let window = move |address: Address| {
         let width = if mode == THUMB { 2 } else { 4 };
         if address.context != mode || !address.pc.is_multiple_of(width) { return None; }
         let offset = usize::try_from(address.pc.checked_sub(ROM)?).ok()?;
@@ -109,6 +106,34 @@ fn raw_guest(
     if window(entry).is_none() {
         return Err(format!("entry {:#010x} is not file-backed raw ROM code for the selected mode", entry.pc));
     }
+    Ok(window)
+}
+
+pub(super) fn raw_program(guest: Guest<'_>, budget: usize) -> Result<ir_sat::receipt::Program, String> {
+    let raw;
+    let (bytes, entry) = match guest {
+        Guest::Raw { rom, entry } => {
+            raw = read_rom(rom)?;
+            (raw.as_slice(), entry.address())
+        }
+        Guest::Fixture => (&FIXTURE_ROM[..], Address { context: THUMB, pc: FIXTURE_ENTRY }),
+        Guest::Elf { .. } | Guest::StackElf { .. } | Guest::Ir(_) => return Err("expected raw ROM".into()),
+    };
+    let window = raw_windows(bytes, entry)?;
+    let sites = super::export::windows(entry, budget, Width::B32, |at| window(at).map(|w| Gba.lift(w)).transpose())?;
+    let ranges = [ROM, HEADER_END].into_iter().filter_map(|pc| {
+        let address = Address { pc, ..entry };
+        window(address).map(|w| (address, pc + w.bytes.len() as u64))
+    });
+    ir_sat::receipt::Program::linked(ir_sat::receipt::MachineKind::GbaAapcs, &arch_gba::AAPCS,
+        &Gba, ROM, bytes, entry, &sites)?.restrict_code(ranges)
+}
+
+fn raw_guest(
+    bytes: &[u8], entry: ir_index::GuestCodePc, aligned: bool, budget: usize,
+) -> Result<Function, String> {
+    let entry = entry.address();
+    let window = raw_windows(bytes, entry)?;
     // A raw ROM has no independent code map: only direct same-mode exits found
     // while lifting the explicitly declared entry can admit another window.
     lift(entry, aligned, budget, |address, lifter| {

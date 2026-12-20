@@ -157,7 +157,7 @@ impl Source {
             Self::Machine(img, target) => {
                 let bound = bound(&img);
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
-                BoundImage::check(&mut bytes, target.root(&img)?, request, None)?
+                BoundImage::check(&mut bytes, target.root(&img)?, request, None).map_err(|e| e.to_string())?
             }
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())

@@ -112,7 +112,10 @@ impl Plan {
             }
             selected.insert(at, (program.clone(), subject.id()));
         }
-        OriginalBodies::admitted(entry, selected, observation.clone(), domain.clone())
+        let premises = self.receipts[&entry].statement().domain().clone();
+        let mut bodies = OriginalBodies::admitted(entry, selected, observation.clone(), domain.clone(), premises)?;
+        if let Some(i) = self.interfaces.get(&entry) { bodies.bind_args(&i.contract.binary_args); }
+        Ok(bodies)
     }
     pub fn contract(&self, at: Address) -> Option<(&Observation, &wire::Domain)> {
         self.contracts.get(&at).map(|(o, d)| (o, d))
@@ -189,9 +192,34 @@ fn acquire(path: &Path, create: bool) -> Result<File, Refusal> {
     Ok(file)
 }
 
+// std has no portable openat: pin canonical names and Unix identities on
+// both sides of I/O. This detects replacement, not a swap-and-restore race
+// entirely within a pathname operation. Package directories must be trusted.
+#[derive(PartialEq, Eq)]
+struct DirectoryId {
+    canonical: PathBuf,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+impl DirectoryId {
+    fn capture(path: &Path) -> Result<Self, Refusal> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() { return Err(Refusal::UnavailableProof); }
+        Ok(Self {
+            canonical: path.canonicalize()?,
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        })
+    }
+}
+
 pub(super) struct Store<'a> {
     dir: &'a Path,
     _lock: File,
+    parents: BTreeMap<PathBuf, DirectoryId>,
     writing: bool,
     metadata: u64,
     artifacts: u64,
@@ -200,6 +228,7 @@ pub(super) struct Store<'a> {
 impl<'a> Store<'a> {
     fn open(dir: &'a Path, writing: bool) -> Result<Self, Refusal> {
         directory(dir, writing)?;
+        let mut parents = BTreeMap::from([(dir.to_owned(), DirectoryId::capture(dir)?)]);
         let lock = acquire(&dir.join(".receipt.lock"), writing)?;
         if writing {
             lock.try_lock()
@@ -207,6 +236,7 @@ impl<'a> Store<'a> {
             lock.try_lock_shared()
         }
         .map_err(|e| Refusal::Io(e.to_string()))?;
+        if DirectoryId::capture(dir)? != parents[dir] { return Err(Refusal::UnavailableProof); }
         let manifest = dir.join("manifest.json");
         if writing && regular(&manifest)? {
             // Never retire an unrelated project's manifest when a user
@@ -219,14 +249,18 @@ impl<'a> Store<'a> {
             if previous.format != wire::PACKAGE {
                 return Err(Refusal::UnavailableProof);
             }
+            if DirectoryId::capture(dir)? != parents[dir] { return Err(Refusal::UnavailableProof); }
             fs::remove_file(manifest)?;
         }
         for name in ["subjects", "claims", "proofs", "ir", "artifacts", "samples"] {
-            directory(&dir.join(name), writing)?;
+            let path = dir.join(name);
+            directory(&path, writing)?;
+            parents.insert(path.clone(), DirectoryId::capture(&path)?);
         }
         Ok(Self {
             dir,
             _lock: lock,
+            parents,
             writing,
             metadata: 0,
             artifacts: 0,
@@ -257,12 +291,22 @@ impl<'a> Store<'a> {
         *used += bytes;
         Ok(())
     }
+    fn check_parent(&self, path: &Path) -> Result<(), Refusal> {
+        let parent = path.parent().ok_or(Refusal::UnavailableProof)?;
+        if DirectoryId::capture(self.dir)? != self.parents[self.dir]
+            || (parent != self.dir && self.parents.get(parent) != Some(&DirectoryId::capture(parent)?)) {
+            return Err(Refusal::UnavailableProof);
+        }
+        Ok(())
+    }
     fn read(&mut self, path: &Path, artifact: bool) -> Result<Vec<u8>, Refusal> {
+        self.check_parent(path)?;
         let file = acquire(path, false)?;
         let n = file.metadata()?.len();
         self.charge(n, artifact)?;
         let mut data = Vec::with_capacity(n as usize);
         file.take(n + 1).read_to_end(&mut data)?;
+        self.check_parent(path)?;
         if data.len() as u64 != n {
             return Err(Refusal::UnavailableProof);
         }
@@ -273,7 +317,9 @@ impl<'a> Store<'a> {
             return Ok(());
         }
         self.charge(data.len() as u64, artifact)?;
+        self.check_parent(&path)?;
         fresh(&path, data)?;
+        self.check_parent(&path)?;
         self.seen.insert(path);
         Ok(())
     }
@@ -322,7 +368,8 @@ impl<'a> Store<'a> {
     fn commit(&mut self, manifest: &Manifest) -> Result<(), Refusal> {
         let path = self.dir.join("manifest.pending");
         self.write(path.clone(), &wire::encode(manifest)?, false)?;
-        fs::rename(path, self.dir.join("manifest.json"))?;
+        fs::rename(&path, self.dir.join("manifest.json"))?;
+        self.check_parent(&path)?;
         Ok(())
     }
     fn inventory(&mut self) -> Result<BTreeMap<Address, Stored>, Refusal> {
@@ -377,13 +424,50 @@ impl<'a> Store<'a> {
                 roots.remove(&dep.proof);
             }
         }
-        order(&graph)?;
+        // Proposals carry local declarations, not inherited assumptions. Check
+        // the latter bottom-up before returning even an untrusted request.
+        let mut signatures = BTreeMap::new();
+        for at in order(&graph)? {
+            let record = &out[&at];
+            let mut premises = BTreeSet::new();
+            for d in &record.claim.declarations {
+                if !premises.insert(&d.premise)
+                    || signatures.insert(&d.symbol, &d.premise).is_some_and(|p| p != &d.premise)
+                {
+                    return Err(Refusal::Invalid("duplicate or inconsistent declaration".into()));
+                }
+            }
+            for child in graph[&at].iter().map(|(_, dest)| dest).collect::<BTreeSet<_>>() {
+                premises.extend(&out[child].proof.premises);
+            }
+            if premises.into_iter().ne(&record.proof.premises) {
+                return Err(Refusal::UnavailableProof);
+            }
+        }
         if roots.len() != m.roots.len() || roots != m.roots.into_iter().collect() {
             return Err(Refusal::Invalid("root inventory".into()));
         }
         Ok(out)
     }
 }
+#[cfg(all(test, unix))]
+#[test]
+fn replaced_package_parent_is_refused_even_for_identical_files() -> Result<(), Refusal> {
+    let root = std::env::temp_dir().join(format!("receipt-parent-{}", std::process::id()));
+    let mut store = Store::open(&root, true)?;
+    let file = store.path("claims", &[0;32], "json");
+    store.write(file.clone(), b"claim", false)?;
+    let parent = root.join("claims");
+    fs::rename(&parent, root.join("old"))?;
+    fs::create_dir(&parent)?;
+    fs::write(&file,b"claim")?;
+    let read = store.read(&file,false);
+    drop(store);
+    fs::remove_dir_all(root)?;
+    assert_eq!(read, Err(Refusal::UnavailableProof));
+    Ok(())
+}
+
 struct Stored {
     subject: wire::SubjectRecord,
     claim: wire::ClaimRecord,

@@ -119,6 +119,111 @@ fn returning_application_is_a_real_bypass_not_an_unresolved_exit() -> Result<(),
 }
 
 #[test]
+fn binary_queries_use_the_live_owner_and_aggregate_invocation_limits() -> Result<(), String> {
+    use spec::{Byte, Case, Contract, ExactLimits, Output, Reach, WordInit};
+    use ir_core::ast::Bits;
+    let root = req(0, CALL, 0, 3);
+    let f = root.program.original().function();
+    let leaf = req(4, "fn @leaf() -> () { entry: %x:bv8 = read_mem[bv8,le,align=1] 16:bv64\n ret }", 0, 3);
+    let checked = plan(&[leaf]);
+    let mut c = Contract {
+        registers: [(RegId(0),WordInit::Fixed(Bits::from_u64(Width::B8, 0)))].into(),
+        regions: vec![spec::Region { base: 16, kind: spec::RegionKind::Ram, bytes: vec![Byte::fixed(3)] }],
+        outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
+        ..Default::default()
+    };
+    c.calls = Some(Arc::new(checked.calls(&root.program, &c).map_err(|e| e.to_string())?));
+    let range = 16..17;
+    let ranges = std::slice::from_ref(&range);
+    assert!(matches!(spec::reachable_access(f, &c, Default::default(), None, ranges)?, Reach::Reached(())));
+    assert!(matches!(spec::reachable_access(f, &c, Default::default(), Some(&[(BlockId(0),0)]), ranges)?, Reach::Unreachable { .. }));
+    let foreign = parse(&CALL.replace("4:bv64", "8:bv64"))?;
+    assert!(spec::reachable_call(&foreign,&c,Default::default()).is_err());
+    assert!(spec::reachable_access(&foreign,&c,Default::default(),None,ranges).is_err());
+    for (max_blocks,max_states) in [(2,3),(3,2)] {
+        let limits = ExactLimits { max_blocks, max_states, ..Default::default() };
+        assert!(spec::reachable_call(f,&c,limits).is_err());
+    }
+    let limits = ExactLimits { max_blocks: 3, max_states: 3, ..Default::default() };
+    assert!(matches!(spec::reachable_call(f,&c,limits)?, Reach::Unreachable { .. }));
+    let case = Case { registers: [(RegId(0),Bits::from_u64(Width::B8,0))].into(), memory: vec![vec![3]] };
+    assert!(spec::replay(f,&parse(RET)?,&c,&case,2).is_err());
+    let (a,b) = spec::replay(f,&parse(RET)?,&c,&case,3)?;
+    assert_eq!(a,b);
+    c.regions[0].base = 32;
+    assert!(spec::reachable_call(f,&c,limits).is_err());
+    Ok(())
+}
+
+#[test]
+fn residual_nested_call_is_open_even_on_a_root_only_watch() -> Result<(), Refusal> {
+    use ir_core::ast::Bits;
+    let root = req(0, CALL, 0, 1);
+    let child = req(4, "fn @leaf() -> () { entry: %x:bv8 = read_reg[0,bv8]\n %z:bv1 = eq %x,0:bv8\n br_if %z, done, other\n other: call 0:bv32,8:bv64,done\n done: ret }",0,0);
+    let mut c = spec::Contract { registers: [(RegId(0),spec::WordInit::Fixed(Bits::from_u64(Width::B8,0)))].into(),
+        preserved: vec![RegId(0)], ..Default::default() };
+    let checked = plan(&[Request::verification(child.program,parse(RET)?,c.clone(),ExactSmtUnsat)?]);
+    c.registers.insert(RegId(0),spec::WordInit::Fixed(Bits::from_u64(Width::B8,1)));
+    c.calls = Some(Arc::new(checked.calls(&root.program,&c)?));
+    let f = root.program.original().function();
+    assert!(matches!(spec::reachable_call(f,&c,Default::default())?, spec::Reach::Reached((BlockId(1),_))));
+    assert!(spec::reachable_access(f,&c,Default::default(),Some(&[]),&[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn incompatible_child_interfaces_are_rejected_before_lowering() {
+    let root = req(0,CALL,0,3);
+    let child = req(4,"fn @value() -> bv8 { entry: ret 1:bv8 }",0,3);
+    assert!(matches!(plan(&[child]).calls(&root.program,&Default::default()), Err(Refusal::UnsupportedObservation)));
+    let root = req(0, "fn @root() -> () { entry: write_reg[0,bv32] 1:bv32\n call 0:bv32,4:bv64,done\n done: ret }",0,3);
+    assert!(matches!(plan(&[req(4,CHILD,0,3)]).calls(&root.program,&Default::default()), Err(Refusal::AbiMismatch)));
+}
+
+#[test]
+fn nonreturning_bound_transfer_is_not_an_independence_proof() -> Result<(), Refusal> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::ast::{Bits, Operand};
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::{check,dep};
+    use std::borrow::Cow;
+    let child = req(4, "fn @jump() -> () { entry: indirect_jump 0:bv32, 99:bv64 }",0,1);
+    let c = spec::Contract { registers: [(RegId(0),spec::WordInit::Range { width: Width::B8, lo: 0, hi: 1 })].into(),
+        preserved: vec![RegId(0)], binary_exit: spec::BinaryExit::Indirect(at(99)), ..Default::default() };
+    let checked = Arc::new(plan(&[Request::verification(child.program,parse(RET)?,c,ExactSmtUnsat)?]));
+    assert_eq!(checked.receipt(at(4)).expect("jump").statement().claim().exits.finite, [FiniteExit::Indirect].into());
+    let root = req(0,"fn @root() -> () { entry: %x:bv8 = read_reg[0,bv8]\n %z:bv1 = eq %x,0:bv8\n br_if %z,hit,skip\n hit: ret\n skip: call 0:bv32,4:bv64,done\n done: ret }",0,1);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(root.program.original().function()),&image,None,true)?;
+    let calls = checked.path_calls(&root.program,&prepared)?;
+    let scope = check::Scope::new(&prepared,Default::default()).with_calls(&calls)?;
+    let value = Operand::Imm(Bits::from_u64(Width::B8, 1));
+    assert!(matches!(dep::analyze(&scope,BlockId(1),&value,dep::Input::Register(RegId(0),None))?, dep::Verdict::Unknown(_)));
+    Ok(())
+}
+
+#[test]
+fn nested_rom_load_does_not_invent_an_initial_ram_byte() -> Result<(), Refusal> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::ast::Operand;
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::{check,dep};
+    use std::borrow::Cow;
+    let root = req(0,"fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: %v:bv8 = read_reg[0,bv8]\n ret }",0,3);
+    let child = req(4,"fn @read() -> () { entry: %x:bv8 = read_reg[0,bv8]\n %b:bv8 = read_mem[bv8,le,align=1] 16:bv64\n %v:bv8 = add %x,%b\n write_reg[0,bv8] %v\n ret }",0,3);
+    let image = ReadOnlyImage::new(&[(16,&[77])])?;
+    let f = root.program.original().function();
+    let prepared = PreparedFunction::new(Cow::Borrowed(f),&image,None,true)?;
+    let calls = Arc::new(plan(&[child])).path_calls(&root.program,&prepared)?;
+    let scope = check::Scope::new(&prepared,Default::default()).with_calls(&calls)?;
+    let value = Operand::Value(f.blocks[1].insts[0].results[0].id);
+    let decision = dep::analyze(&scope,BlockId(1),&value,dep::Input::Register(RegId(0),None))?;
+    let dep::Verdict::ValueDependent { first, second } = decision else { panic!("{decision:?}") };
+    for run in [&first, &*second] { assert!(!run.memory.contains_key(&16)); }
+    Ok(())
+}
+
+#[test]
 fn g01_whole_domain_discharges() {
     let (b, p) = guarded(0, 0);
     let r = Transition::new(&b)

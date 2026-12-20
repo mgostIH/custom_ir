@@ -63,6 +63,28 @@ pub(super) fn package(
     Ok(requests)
 }
 
+fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    if dir.try_exists()? { dir.canonicalize() } else { std::path::absolute(dir) }
+}
+
+/// Check aliases before retiring anything. Keep the original paths for
+/// admission so canonicalization never bypasses its no-symlink policy.
+pub(super) fn retire(input: Option<&Path>, outputs: [Option<&Path>; 2]) -> Result<()> {
+    let input = input.map(directory_key).transpose()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut failure = None;
+    for dir in outputs.into_iter().flatten() {
+        let result = (|| -> Result<()> {
+            let key = directory_key(dir)?;
+            if input.as_ref() == Some(&key) { return Err("input and output proof directories must differ".into()); }
+            if seen.insert(key) { receipt::invalidate(dir)?; }
+            Ok(())
+        })();
+        if let Err(e) = result { failure.get_or_insert(e); }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 pub(super) fn publish(
     dirs: [Option<&Path>; 2],
     requests: &[Request],
@@ -73,13 +95,14 @@ pub(super) fn publish(
     for (name, dir) in ["receipt", "proof_manifest"].into_iter().zip(dirs) {
         let Some(dir) = dir else { continue };
         let path = dir.join("manifest.json");
-        if previous != Some(dir) {
+        let key = directory_key(dir)?;
+        if previous.as_ref() != Some(&key) {
             receipt::publish(dir, requests)?;
             let plan = receipt::admit(dir, requests)?;
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
             }
-            previous = Some(dir);
+            previous = Some(dir.canonicalize()?);
         }
         if let Some(record) = record {
             record["artifacts"][name] = serde_json::json!(path);

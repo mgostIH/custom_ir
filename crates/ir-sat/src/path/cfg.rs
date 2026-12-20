@@ -44,7 +44,8 @@ impl<'f> Plan<'f> {
         // A first-visit witness stops on arrival. No edge leaving the target
         // can contribute, even a self edge. Never cut these edges for bounds.
         let follows = |block: usize| !traps[block] && (!first_visit || block != at)
-            && (!bypass || !ends_bypass(&f.blocks[block].term, BlockId(block as u32), calls));
+            && (!bypass || calls.and_then(|p| p.site(BlockId(block as u32))).is_some()
+                || !ends_bypass(&f.blocks[block].term, BlockId(block as u32), calls));
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (from, body) in f.blocks.iter().enumerate() {
             if !avoids(from) || !follows(from) {

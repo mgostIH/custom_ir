@@ -137,13 +137,13 @@ pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'
     config.validate(mode, ProofPolicy::Bounded, std::iter::once(kind)).map_err(invalid)?;
     let query = match kind.parse(wire.block.as_deref(), &wire.query) {
         Ok(query) => query,
-        Err(reason) => return Ok(render_status(context, wire.format, Err(reason))),
+        Err(reason) => return Ok(render_status(context, wire.format, Err(reason.into()))),
     };
     let request = CheckRequest { queries: std::slice::from_ref(&query), config };
     let status = match source {
         Source::Inline(ir) => {
             let request = request.validate_inline(ProofPolicy::Bounded).map_err(invalid)?;
-            check::check_inline(&mut context.out, standalone::inline(ir).map_err(invalid)?, request)
+            check::check_inline(&mut context.out, standalone::inline(ir).map_err(invalid)?, request).map_err(Into::into)
         }
         Source::Image(target) => check_image(context, &target, request),
     };
@@ -159,7 +159,7 @@ fn check_image(
     context: &mut ToolContext<'_, '_, '_>,
     target: &str,
     request: CheckRequest<'_>,
-) -> Result<ReportStatus, String> {
+) -> Result<ReportStatus, check::AnalysisError> {
     let bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
     let use_caller_ranges = request.config.use_caller_ranges;
     // The request shape was admitted above. Compatibility with the loaded image
@@ -177,7 +177,7 @@ fn check_image(
 fn render_status(
     context: &mut ToolContext<'_, '_, '_>,
     format: Format,
-    status: Result<ReportStatus, String>,
+    status: Result<ReportStatus, check::AnalysisError>,
 ) -> Result<(), String> {
     match status {
         Ok(ReportStatus::Verdict(_)) => Ok(()),
@@ -185,7 +185,8 @@ fn render_status(
             context.query_error = true;
             Ok(())
         }
-        Ok(ReportStatus::QueryError(reason)) | Err(reason) => {
+        Ok(ReportStatus::QueryError(reason)) => render_status(context, format, Err(reason.into())),
+        Err(reason) => {
             context.query_error = true;
             check::write_analysis_error(&mut context.out, format, &reason)
         }

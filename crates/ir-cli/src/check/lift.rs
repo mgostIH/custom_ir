@@ -152,7 +152,7 @@ impl BoundImage<'_, '_> {
         root: BoundRoot<'_>,
         request: ValidatedImageCheck<'_, '_, '_, '_>,
         caller_index: Option<CallerSource<'_>>,
-    ) -> Result<ReportStatus, String> {
+    ) -> Result<ReportStatus, AnalysisError> {
         let (image, request) = request.into_parts();
         if request.config.use_caller_ranges != caller_index.is_some() {
             return Err("caller ranges require an index".into());
@@ -188,7 +188,7 @@ impl BoundImage<'_, '_> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let options = self.options(root, settings, &budget)?;
         let arch = options.source.arch().expect("bound guest architecture");
-        self.prepare_subject(&options, phase, |subject| use_subject(subject, arch, &budget))
+        self.prepare_subject(&options, phase, |subject| use_subject(subject, arch, &budget)).map_err(|e| e.to_string())
     }
 
     /// Keep discovery and all projections for an index prefix on one allowance.
@@ -248,7 +248,7 @@ impl BoundImage<'_, '_> {
             )?;
             return with_n64_subject(&options, root, boot, |s, audit| use_subject(s, audit));
         }
-        self.prepare_subject(&options, false, |subject| use_subject(subject, &Default::default()))
+        self.prepare_subject(&options, false, |subject| use_subject(subject, &Default::default())).map_err(|e| e.to_string())
     }
 
     fn source<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions) -> Result<Source<'a>, String> {
@@ -278,14 +278,16 @@ impl BoundImage<'_, '_> {
         options: &Options<'_>,
         phase: bool,
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, AnalysisError> {
         let Source::Bound { root, mxcsr, aligned, .. } = options.source else { unreachable!("bound source") };
         let use_subject = |subject: &mut Subject<'_, '_>| {
             if let Some(session) = self.receipts {
                 if phase || options.inline_depth != 0 { return Err("checked applications require original, unexpanded calls".into()); }
-                session.bind(self.image, self.cartridge, subject, mxcsr, aligned)?;
+                if let Err(why) = session.bind(self.image, self.cartridge, subject, mxcsr, aligned) {
+                    return Ok(Err(AnalysisError::Receipt(why)));
+                }
             }
-            use_subject(subject)
+            use_subject(subject).map(Ok)
         };
         match self.image {
             Image::Elf(image) => with_loaded_executable(
@@ -348,7 +350,7 @@ impl BoundImage<'_, '_> {
                 )?;
                 with_n64_subject(options, root, None, |subject, _| use_subject(subject))
             }
-        }
+        }?
     }
 }
 

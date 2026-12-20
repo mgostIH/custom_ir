@@ -13,6 +13,7 @@ pub(super) mod environment;
 mod paired;
 use environment::Environment;
 pub use paired::InputCoupling;
+pub(crate) use paired::coupled_draws;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReplayLimits {
@@ -37,6 +38,7 @@ pub struct OriginalBodies {
     pub(super) observation: Observation,
     pub(super) domain: wire::Domain,
     pub(super) premises: Precondition,
+    pub(super) binary_args: Box<[spec::Source]>,
 }
 
 impl OriginalBodies {
@@ -68,6 +70,7 @@ impl OriginalBodies {
             observation,
             domain,
             premises,
+            binary_args: Box::default(),
         };
         bodies.validate()?;
         Ok(bodies)
@@ -78,23 +81,31 @@ impl OriginalBodies {
         selected: BTreeMap<Address, (Program, Key<SubjectTag>)>,
         observation: Observation,
         domain: wire::Domain,
+        premises: Precondition,
     ) -> Result<Self, Refusal> {
         let (programs, ids) = selected
             .into_iter()
             .map(|(at, (p, id))| ((at, p), (at, id)))
             .unzip();
-        // Admission already reconstructed the graph, including all proof and
-        // premise identities. Its entry predicates are the wire register ranges.
         let bodies = Self {
             entry,
             programs,
             ids,
             observation,
             domain,
-            premises: Precondition::default(),
+            premises,
+            binary_args: Box::default(),
         };
         bodies.validate()?;
         Ok(bodies)
+    }
+
+    pub(super) fn bind_args(&mut self, args: &[spec::Source]) {
+        if !args.is_empty() {
+            self.binary_args = args.into();
+            let bound = replay_subject(self.subject(), &self.ids, &self.premises);
+            self.ids.insert(self.entry, bound);
+        }
     }
 
     fn validate(&self) -> Result<(), Refusal> {
@@ -104,6 +115,11 @@ impl OriginalBodies {
             .ok_or(Refusal::BodyMismatch)?;
         let o = &self.observation;
         o.host.validate()?;
+        let dynamic = matches!(o.host.stack, StackPolicy::ReturnWindow { .. });
+        if dynamic && (!matches!(root.boundary(), ReturnBoundary::StackSlot { .. })
+            || self.domain.target.is_some() || !self.domain.regions.is_empty()) {
+            return Err(Refusal::HostMismatch);
+        }
         if o.host.mapping != self.domain.key() {
             return Err(Refusal::MappingMismatch);
         }
@@ -112,8 +128,8 @@ impl OriginalBodies {
             || o.host.address == AddressRule::MipsSignExtended32
                 && root.machine() != MachineKind::MipsO32N64
             || matches!(o.host.stack, StackPolicy::AbiPrivateLocals)
-            || (o.exits != ExitObservation::NormalOnly || self.domain.target.is_some())
-                && root.machine_body().is_some() != self.domain.target.is_some()
+            || o.exits != ExitObservation::NormalOnly && root.machine_body().is_some()
+                && self.domain.target.is_none() && !dynamic
         {
             return Err(Refusal::HostMismatch);
         }
@@ -213,10 +229,17 @@ impl OriginalBodies {
         point: Option<ReplayPoint>,
         limits: ReplayLimits,
     ) -> Result<ReplayedRun, Refusal> {
-        let run = self.execute(witness, point, limits, false)?;
+        let run = self.execute(witness, point, limits, false, u64::MAX)?;
         if run.observation.point != point {
             return Err(Refusal::UnsupportedObservation);
         }
+        Ok(run)
+    }
+
+    pub(crate) fn replay_blocks(&self, witness: Witness, point: Option<ReplayPoint>, blocks: u64) -> Result<ReplayedRun, Refusal> {
+        let limits = ReplayLimits { steps: u64::MAX, ..Default::default() };
+        let run = self.execute(witness, point, limits, false, blocks)?;
+        if run.observation.point != point { return Err(Refusal::OpenControl); }
         Ok(run)
     }
 
@@ -261,6 +284,7 @@ impl OriginalBodies {
         point: Option<ReplayPoint>,
         limits: ReplayLimits,
         shared: bool,
+        mut blocks: u64,
     ) -> Result<ReplayedRun, Refusal> {
         if self.subject() != witness.subject {
             return Err(Refusal::BodyMismatch);
@@ -286,6 +310,9 @@ impl OriginalBodies {
         let exit = loop {
             let owner = stack.owner;
             let site = machine.site().ok_or(Refusal::OpenControl)?;
+            if matches!(site, Site::Term(_)) {
+                blocks = blocks.checked_sub(1).ok_or(Refusal::Budget("replay blocks"))?;
+            }
             let at_point = point
                 .filter(|q| q.owner == owner && q.site == site)
                 .filter(|q| {
@@ -489,7 +516,6 @@ impl Token {
                 Err(Refusal::AbiMismatch)
             };
         };
-        let resume = resume.ok_or(Refusal::AbiMismatch)?;
         let sp = env.register_value(body.sp,body.registers[&body.sp])?;
         // An original internal ARM link in path replay uses the universal word-alignment rule. No public-entry
         // stack theorem is consumed. Full receipt replay retains the ABI rule.
@@ -514,7 +540,13 @@ impl Token {
             }
             ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
         };
-        if boundary.decode(raw) != Some(resume) {
+        let decoded = boundary.decode(raw).ok_or(Refusal::AbiMismatch)?;
+        let resume = match (resume, boundary) {
+            (Some(address), _) => address,
+            (None, ReturnBoundary::StackSlot { .. }) => decoded,
+            _ => return Err(Refusal::AbiMismatch),
+        };
+        if decoded != resume {
             return Err(Refusal::AbiMismatch);
         }
         Ok(Some(Self {

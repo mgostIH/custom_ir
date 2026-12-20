@@ -442,6 +442,19 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
     })
 }
 
+fn original_witness(plan: &crate::receipt::CallPlan, c: &Contract, case: &Case) -> crate::receipt::Witness {
+    crate::receipt::Witness {
+        subject: plan.bodies.subject(),
+        initial: crate::receipt::InitialState {
+            registers: case.registers.clone(),
+            memory: c.regions.iter().zip(&case.memory).filter(|(r, _)| r.kind != RegionKind::MmioWrite)
+                .flat_map(|(r, bytes)| bytes.iter().enumerate().map(move |(i, &b)| (r.base + i as u64, b))).collect(),
+            ..Default::default()
+        },
+        replies: Box::new([]),
+    }
+}
+
 /// Replay a concrete case in the independent IR interpreter, with the same
 /// contract and block-budget units as native execution.
 pub fn replay(
@@ -458,44 +471,9 @@ pub fn replay(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     if let Some(plan) = &c.calls {
-        use crate::receipt::{InitialState, ReplayLimits, Witness};
         let mut memory = Backing::all(c);
         Backing::reset_all(&mut memory, case);
-        let params = c
-            .binary_args
-            .iter()
-            .map(|arg| match arg {
-                Source::Constant(v) => Ok(v.clone()),
-                Source::Register(r) => register(&case.registers, *r),
-                Source::Memory(w) => raw_word(c, &memory, *w),
-            })
-            .collect::<Result<_, String>>()?;
-        let initial = InitialState {
-            params,
-            registers: case.registers.clone(),
-            default_byte: None,
-            memory: c
-                .regions
-                .iter()
-                .zip(&case.memory)
-                .filter(|(r, _)| r.kind != RegionKind::MmioWrite)
-                .flat_map(|(r, bytes)| bytes.iter().enumerate().map(move |(i, &b)| (r.base + i as u64, b)))
-                .collect(),
-        };
-        let run = plan
-            .bodies
-            .replay(
-                Witness {
-                    subject: plan.bodies.subject(),
-                    initial,
-                    replies: Box::new([]),
-                },
-                None,
-                ReplayLimits {
-                    steps: block_budget.saturating_mul(1024),
-                    ..Default::default()
-                },
-            )
+        let run = plan.bodies.replay_blocks(original_witness(plan, c, case), None, block_budget)
             .map_err(|e| format!("original-body replay: {e}"))?;
         let observed = run.observation();
         for (r, backing) in c.regions.iter().zip(&mut memory) {
@@ -548,9 +526,22 @@ pub(super) fn replay_binary(
     c: &Contract,
     case: &Case,
     mut budget: u64,
+    owner: Option<ir_core::provenance::Address>,
     block: BlockId,
 ) -> Result<(), String> {
     c.validate_case(case)?;
+    if let Some(plan) = &c.calls {
+        let owner = owner.unwrap_or_else(|| plan.root());
+        let point = crate::receipt::ReplayPoint {
+            owner, site: Site::Term(block), phase: crate::receipt::Phase::Before, occurrence: 0,
+        };
+        if !matches!(plan.bodies.original(owner).and_then(|f| f.function().blocks.get(block.0 as usize))
+            .map(|b| &b.term), Some(ir_core::ast::Term::Call { .. })) {
+            return Err("selected site is not an original call".into());
+        }
+        return plan.bodies.replay_blocks(original_witness(plan,c,case), Some(point), budget)
+            .map(drop).map_err(|e| format!("original-body call replay: {e}"));
+    }
     let binary = Executable::new(binary)?;
     let mut memory = Backing::all(c);
     Backing::reset_all(&mut memory, case);

@@ -8,6 +8,7 @@ use std::{
 };
 
 use ir_core::ast::{self, Access, Binary, BlockId, Edge, Endian, Function, Op, Operand, RegId, ValueId};
+use ir_core::provenance::{Address, Site};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
@@ -199,23 +200,22 @@ pub fn reachable_call(
     contract: &Contract,
     limits: ExactLimits,
 ) -> Result<Reach<(BlockId, Case)>, String> {
-    let (engine, entry, summary, answer) = query_binary(binary, contract, limits, None, |summary| &summary.calls)?;
+    let (engine, entry, summary, answer) = query_binary(binary, contract, limits, None)?;
     let model = match answer {
         Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
         Answer::Sat(model) => model,
     };
     let terms: &Terms = &engine.s;
-    let Some(&(block, _)) = summary
+    let Some(&(owner, Site::Term(block), _)) = summary
         .calls
         .iter()
-        .find(|&&(_, path)| model.eval_bool(terms, path) == Some(true))
+        .find(|&&(_, _, path)| model.eval_bool(terms, path) == Some(true))
     else {
         return Err(OPEN_PATH.into());
     };
     let case = entry.decode(terms, &model, contract)?;
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    let block = BlockId(block as u32);
-    replay_binary(binary, contract, &case, budget, block)?;
+    replay_binary(binary, contract, &case, budget, owner, block)?;
     Ok(Reach::Reached((block, case)))
 }
 
@@ -234,7 +234,7 @@ pub fn reachable_access(
     let sites = sites.map(|sites| sites.iter().map(|&(block, index)| (block.0 as usize, index)).collect());
     let ranges = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
     let watch = Some(Watch { sites, ranges });
-    let (engine, _, summary, answer) = query_binary(binary, contract, limits, watch, |summary| &summary.touched)?;
+    let (engine, _, summary, answer) = query_binary(binary, contract, limits, watch)?;
     let model = match answer {
         Answer::Unsat(proof) => return Ok(Reach::Unreachable { proof }),
         Answer::Sat(model) => model,
@@ -242,7 +242,7 @@ pub fn reachable_access(
     if summary
         .touched
         .iter()
-        .any(|&(_, path)| model.eval_bool(&engine.s, path) == Some(true))
+        .any(|&(_, _, path)| model.eval_bool(&engine.s, path) == Some(true))
     {
         Ok(Reach::Reached(()))
     } else {
@@ -260,7 +260,7 @@ enum Answer {
 }
 
 /// Runs `binary` alone over the contract domain and asks whether an input satisfies
-/// one of the path conditions `pick` selects, or takes a path a budget, a call or an
+/// a watched access, or takes a path a budget, a call or an
 /// unsupported operation cut (which may reach one beyond the cut): a model if so. With
 /// `limits.drat`, a fresh proof-logging solve of the eager CNF decides it.
 fn query_binary<'a>(
@@ -268,7 +268,6 @@ fn query_binary<'a>(
     contract: &'a Contract,
     limits: ExactLimits,
     watch: Option<Watch>,
-    pick: fn(&Summary) -> &[(usize, Term)],
 ) -> Result<(Engine<'a>, Entry, Summary, Answer), String> {
     contract.validate_binary(binary)?;
     if contract
@@ -297,12 +296,10 @@ fn query_binary<'a>(
     let (entry, domain) = engine.entry()?;
     let summary = engine.run(binary, &entry, Side::Binary, limits)?;
     let s = &mut engine.s;
-    let paths: Vec<Term> = pick(&summary).iter().map(|&(_, path)| path).collect();
+    // An unresolved call in any descendant is open even for a root-only watch.
+    let paths: Vec<_> = summary.calls.iter().chain(&summary.touched).map(|&(_, _, path)| path).collect();
     let reached = s.or(&paths);
-    // The interpreter resumes after an unmodeled call: a path reaching one is open too.
-    let calls: Vec<Term> = summary.calls.iter().map(|&(_, path)| path).collect();
-    let calls = s.or(&calls);
-    let open = s.or(&[reached, calls, summary.clipped, summary.unsupported]);
+    let open = s.or(&[reached, summary.clipped, summary.unsupported]);
     s.assert(domain);
     s.assert(open);
     let answer = if limits.drat {
@@ -462,7 +459,6 @@ struct Paths {
     rank: Vec<usize>,
     clipped: Term,
     max_blocks: usize,
-    remaining: usize,
     /// Cut point blocks (inductive mode): a path entering one stops there.
     cuts: Vec<bool>,
     /// States that entered a cut point, by block, merged where joinable.
@@ -506,13 +502,13 @@ impl Paths {
     }
 
     /// The next state to expand; past the state budget, waiting states are clipped.
-    fn pop(&mut self, s: &mut Terms) -> Option<Cursor> {
+    fn pop(&mut self, s: &mut Terms, remaining: &mut usize) -> Option<Cursor> {
         while let Some(cursor) = self.frontier.pop() {
-            if self.remaining == 0 {
+            if *remaining == 0 {
                 self.clipped = s.or2(self.clipped, cursor.state.path);
                 continue;
             }
-            self.remaining -= 1;
+            *remaining -= 1;
             return Some(cursor);
         }
         None
@@ -778,7 +774,9 @@ impl Engine<'_> {
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
-        self.explore_invocation(function, block, state, entry, side, limits, cuts, uncut, None)
+        let depths = Depths::new(&mut self.s, 1);
+        let mut remaining = limits.max_states;
+        self.explore_invocation(function, block, state, entry, side, limits, cuts, uncut, None, depths, &mut remaining)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -793,6 +791,8 @@ impl Engine<'_> {
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
         invocation: Option<Invocation<'_>>,
+        depths: Depths,
+        remaining: &mut usize,
     ) -> Result<(Summary, Vec<(usize, State)>), String> {
         let c = self.contract;
         let (bus, mut exit) = match side {
@@ -811,13 +811,12 @@ impl Engine<'_> {
             rank: rpo_ranks(function),
             clipped: self.s.ff(),
             max_blocks: limits.max_blocks,
-            remaining: limits.max_states,
             cuts: cuts.to_vec(),
             arrivals: Vec::new(),
             uncut: uncut.clone(),
             looped: self.s.ff(),
         };
-        let depths = Depths::new(&mut self.s, 1);
+        let owner = invocation.as_ref().map(|inv| inv.binding.program.entry());
         paths.push(
             &mut self.s,
             Cursor {
@@ -836,7 +835,7 @@ impl Engine<'_> {
             depths,
             next_inst,
             epoch,
-        }) = paths.pop(&mut self.s)
+        }) = paths.pop(&mut self.s, remaining)
         {
             let from = (block, epoch);
             let body = &function.blocks[block];
@@ -867,10 +866,10 @@ impl Engine<'_> {
                     }
                     Op::ReadMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
-                        let watched = self.watched((block, index));
+                        let watched = self.watched(owner, (block, index));
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched)?;
                         state.path = self.s.and2(state.path, transfer.valid);
-                        self.touch(&mut result, (block, index), state.path, &transfer);
+                        self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         let value = transfer
                             .read
                             .unwrap_or_else(|| self.s.bv_zero(u32::from(access.width.bits())));
@@ -879,10 +878,10 @@ impl Engine<'_> {
                     Op::WriteMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let value = state.operand(&mut self.s, &inst.args[1]);
-                        let watched = self.watched((block, index));
+                        let watched = self.watched(owner, (block, index));
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched)?;
                         state.path = self.s.and2(state.path, transfer.valid);
-                        self.touch(&mut result, (block, index), state.path, &transfer);
+                        self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         let taken = self.s.and2(state.path, transfer.observed);
                         if !is_false(&self.s, taken) {
                             let hidden = self.s.not(transfer.observed);
@@ -1008,7 +1007,7 @@ impl Engine<'_> {
                 }
                 (ast::Term::Return(returns), BinaryExit::Return) => {
                     if invocation.is_some() {
-                        result.resumed.push(state);
+                        result.resumed.push((state, depths));
                     } else {
                         self.finish(&mut result, state, returns, entry, side)?;
                     }
@@ -1018,7 +1017,8 @@ impl Engine<'_> {
                     let target = state.operand(&mut self.s, target);
                     let context_ok = equals_u64(&mut self.s, context, u64::from(expected.context.0));
                     let target_ok = equals_u64(&mut self.s, target, expected.pc);
-                    state.path = self.s.and(&[state.path, context_ok, target_ok]);
+                    let matches = self.s.and2(context_ok, target_ok);
+                    self.require_boundary(&mut result, &mut state, matches);
                     if let Some(inv) = &invocation {
                         if let Some((sp, entry_sp)) = inv.sp {
                             let after = state.registers.get(&sp).ok_or("missing return SP")?;
@@ -1039,26 +1039,30 @@ impl Engine<'_> {
                                 }
                             };
                             let intact = equals_u64(&mut self.s, raw, token);
-                            state.path = self.s.and(&[state.path, valid, intact]);
+                            let matches = self.s.and2(valid, intact);
+                            self.require_boundary(&mut result, &mut state, matches);
                         }
-                        result.resumed.push(state);
+                        result.resumed.push((state, depths));
                     } else {
                         self.finish(&mut result, state, &[], entry, side)?;
                     }
+                }
+                (ast::Term::IndirectJump { .. }, BinaryExit::Return) if invocation.is_some() => {
+                    self.cut(&mut result, state.path);
                 }
                 (ast::Term::Return(_), BinaryExit::Indirect(_))
                 | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
                 | (ast::Term::TrapExit(_), _) => {}
                 (ast::Term::Call { continuation, .. }, _) => {
                     let Some(plan) = c.calls.as_deref().filter(|_| matches!(side, Side::Binary)) else {
-                        result.calls.push((block, state.path));
+                        result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
                     };
                     let at = invocation
                         .as_ref()
                         .map_or_else(|| plan.root(), |inv| inv.binding.program.entry());
                     let Some(binding) = plan.site(at, BlockId(block as u32)) else {
-                        result.calls.push((block, state.path));
+                        result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
                     };
                     let boundary = binding.invocation.boundary();
@@ -1079,7 +1083,8 @@ impl Engine<'_> {
                         let modulus = self.s.bv_u64(u64::from(machine.stack.modulus), width);
                         let residue = self.s.bvurem(before, modulus);
                         let aligned = equals_u64(&mut self.s, residue, u64::from(machine.stack.residue));
-                        state.path = self.s.and(&[state.path, valid, aligned]);
+                        let matches = self.s.and2(valid, aligned);
+                        self.require_boundary(&mut result, &mut state, matches);
                         Some((machine.sp, before))
                     } else {
                         None
@@ -1098,6 +1103,8 @@ impl Engine<'_> {
                         let b = self.s.bvule(v, high);
                         guard = self.s.and(&[guard, a, b]);
                     }
+                    // A watch names original instructions, never synthetic residual sites.
+                    if self.open { guard = self.s.ff(); }
                     let complement = self.s.not(guard);
                     for (g, f, projected) in [
                         (guard, binding.model.function(), binding.projected),
@@ -1110,6 +1117,8 @@ impl Engine<'_> {
                         let mut child = self.fork(&state)?;
                         child.path = path;
                         let inv = Invocation { binding, sp, projected };
+                        let mut child_depths = depths.clone();
+                        child_depths.step();
                         let (nested, _) = self.explore_invocation(
                             f,
                             0,
@@ -1120,12 +1129,16 @@ impl Engine<'_> {
                             &[],
                             &Default::default(),
                             Some(inv),
+                            child_depths,
+                            remaining,
                         )?;
                         paths.clipped = self.s.or2(paths.clipped, nested.clipped);
                         result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
-                        for mut returned in nested.resumed {
+                        result.calls.extend(nested.calls);
+                        result.touched.extend(nested.touched);
+                        for (mut returned, depth) in nested.resumed {
                             returned.values.clone_from(&saved);
-                            let work = paths.edge(&mut self.s, function, from, depths.clone(), returned, continuation);
+                            let work = paths.edge(&mut self.s, function, from, depth, returned, continuation);
                             self.spend(work)?;
                         }
                     }
@@ -1137,19 +1150,28 @@ impl Engine<'_> {
         Ok((result, paths.arrivals))
     }
 
-    /// Whether the access at `site` (block, instruction index) is watched.
-    fn watched(&self, site: (usize, usize)) -> bool {
+    fn require_boundary(&mut self, result: &mut Summary, state: &mut State, valid: Term) {
+        if self.open {
+            let invalid = self.s.not(valid);
+            let lost = self.s.and2(state.path, invalid);
+            self.cut(result, lost);
+        }
+        state.path = self.s.and2(state.path, valid);
+    }
+
+    /// Explicit sites are root-relative; an unrestricted watch covers the closure.
+    fn watched(&self, owner: Option<Address>, site: (usize, usize)) -> bool {
         self.watch
             .as_ref()
-            .is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| sites.contains(&site)))
+            .is_some_and(|watch| watch.sites.as_ref().is_none_or(|sites| owner.is_none() && sites.contains(&site)))
     }
 
     /// Records the paths on which the access at `site`, if watched, touches a watched range.
-    fn touch(&mut self, result: &mut Summary, site: (usize, usize), path: Term, transfer: &Transfer) {
-        if self.watched(site) {
+    fn touch(&mut self, result: &mut Summary, owner: Option<Address>, site: (usize, usize), path: Term, transfer: &Transfer) {
+        if self.watched(owner, site) {
             let touched = self.s.and2(path, transfer.touched);
             if !is_false(&self.s, touched) {
-                result.touched.push((site.0, touched));
+                result.touched.push((owner, Site::Inst(BlockId(site.0 as u32), site.1), touched));
             }
         }
     }
@@ -1466,15 +1488,14 @@ struct Invocation<'a> {
 }
 
 struct Summary {
-    resumed: Vec<State>,
+    resumed: Vec<(State, Depths)>,
     success: Term,
     clipped: Term,
     /// Paths that took an uncut cycle edge (inductive mode).
     looped: Term,
-    /// Paths ending at a `call` terminator, by block.
-    calls: Vec<(usize, Term)>,
-    /// Paths on which a watched access touches a watched range, by block.
-    touched: Vec<(usize, Term)>,
+    /// None denotes the root; child coordinates name the original program.
+    calls: Vec<(Option<Address>, Site, Term)>,
+    touched: Vec<(Option<Address>, Site, Term)>,
     /// Paths cut at an input, device, trap or barrier operation.
     unsupported: Term,
     values: Vec<Term>,

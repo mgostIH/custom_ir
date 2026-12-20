@@ -60,7 +60,7 @@ pub enum Bus {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryWord { pub address: u64, pub width: Width, pub endian: Endian }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Source { Constant(Bits), Register(RegId), Memory(MemoryWord) }
 #[derive(Clone, Copy, Debug)]
 pub enum Output { Return(usize), Register(RegId), Memory(MemoryWord) }

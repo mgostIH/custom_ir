@@ -357,7 +357,8 @@ pub(crate) fn encode_dependence<'a>(
 /// Exits that do not establish either a normal return or the end of execution.
 pub(crate) fn unresolved_exit(term: &Term, block: BlockId, calls: Option<&PathPlan>) -> Option<Cause> {
     match term {
-        Term::Call { .. } => calls.and_then(|p| p.site(block)).is_none().then_some(Cause::Call),
+        Term::Call { .. } => (!matches!(calls.and_then(|p| p.site(block)).map(|s| s.control()),
+            Some(crate::receipt::ControlEffect::Closed(_)))).then_some(Cause::Call),
         Term::IndirectJump { .. } => Some(Cause::IndirectExit),
         Term::TrapExit(reason) if !matches!(reason, TrapReason::Arch(_)) => Some(Cause::Event),
         Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
@@ -615,7 +616,7 @@ fn dependencies(
             if completes {
                 let mut body = body.clone();
                 // A bypass stops at the first unresolved transfer.
-                if target.bypass && matches!(body.term, Term::Call { .. }) && cfg::ends_bypass(&body.term,BlockId(n as u32),calls) {
+                if target.bypass && matches!(body.term, Term::Call { .. }) && calls.and_then(|p| p.site(BlockId(n as u32))).is_none() {
                     body.term = Term::TrapExit(TrapReason::FpRoundingMode);
                 }
                 body
@@ -937,7 +938,9 @@ impl<'b> Encoder<'_, '_, 'b> {
             if is_false(&self.s, reach) {
                 continue;
             }
-            if target.bypass && cfg::ends_bypass(&body.term, id, calls) {
+            // A bound, open call is a potential loss *and* has a normal
+            // continuation. Lower it to obtain the precise guarded split.
+            if target.bypass && cfg::ends_bypass(&body.term, id, calls) && calls.and_then(|p| p.site(id)).is_none() {
                 if let Some(cause) = unresolved_exit(&body.term, id, calls) {
                     self.lose(reach, Site::Term(id), cause);
                 }

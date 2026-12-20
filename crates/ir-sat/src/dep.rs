@@ -63,9 +63,12 @@ impl Run {
         self.word.expect("dependence observation")
     }
 
-    fn witness(&self, q: &Queries, model: &Model) -> Result<Witness, String> {
+    fn witness(&self, scope: &Scope<'_, '_>, q: &Queries, model: &Model) -> Result<Witness, String> {
         let mut witness = check::entry_witness(q, model, &self.entry, &self.inputs, &self.memory, &self.params, self.word.as_slice())?;
-        for &(at, byte) in &self.reads { witness.memory.insert(q.value(model, at), q.value(model, byte) as u8); }
+        for &(at, byte) in &self.reads {
+            let address = q.value(model, at);
+            if replay::mutable_byte(scope, address) { witness.memory.insert(address, q.value(model, byte) as u8); }
+        }
         Ok(witness)
     }
 }
@@ -311,13 +314,8 @@ fn pair(q: &mut Queries, mut goal: Vec<Term>, a: &Run, b: &Run) -> Result<Answer
 fn witnesses(
     scope: &Scope<'_, '_>, at: BlockId, output: &Operand, q: &Queries, model: &Model, a: &Run, b: &Run, input: &Selected,
 ) -> Result<(ReplayedWitness, ReplayedWitness), Unknown> {
-    let mut first = a.witness(q, model).map_err(Unknown::Replay)?;
-    let mut second = b.witness(q, model).map_err(Unknown::Replay)?;
-    // Only the executed prefixes matter. A SAT model that chooses different
-    // callbacks is not a two-run witness under a shared host.
-    if first.inputs != second.inputs {
-        return Err(Unknown::Replay("unrecorded replay input in the common ordered reply stream".into()));
-    }
+    let mut first = a.witness(scope, q, model).map_err(Unknown::Replay)?;
+    let mut second = b.witness(scope, q, model).map_err(Unknown::Replay)?;
     input.complete_pair(&mut first, &mut second);
     replay::complete_stack(scope, &mut first);
     replay::complete_stack(scope, &mut second);
@@ -330,6 +328,12 @@ fn witnesses(
     } else {
         replay::returns_without(scope, &executable, site, &mut second)
     }.map_err(Unknown::Replay)?;
+    if !crate::receipt::coupled_draws(
+        first.inputs.iter().map(|r| (r.source, &r.value, true)),
+        second.inputs.iter().map(|r| (r.source, &r.value, true)),
+    ) {
+        return Err(Unknown::Replay("different values for a shared input draw".into()));
+    }
     // Both replays use the same zero initialization for registers absent from
     // both projections. Publish every such entry choice in both witnesses.
     complete(&mut first.registers, &mut second.registers, |_, bits| bits.clone());
@@ -390,7 +394,7 @@ impl Selected {
             Self::Parameter(i, bits) => part(&a.params[*i], &b.params[*i], *bits),
             Self::Memory(range) => range.clone().any(|addr| a.memory.get(&addr) != b.memory.get(&addr)),
         };
-        selected && a.inputs == b.inputs
+        selected
             && a.params.iter().zip(&b.params).enumerate().all(|(i, (a, b))| {
                 a == b || matches!(self, Self::Parameter(index, _) if *index == i)
             })

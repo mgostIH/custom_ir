@@ -4,16 +4,19 @@ use super::*;
 const JSON_FORMAT: &str = "custom-ir-check-v3";
 
 pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reason: &str) -> Result<(), String> {
-    write_json_error(out, reason, Some(json!(args.iter().map(AsRef::as_ref).collect::<Vec<_>>())))
+    write_json_error(out, reason, None, Some(json!(args.iter().map(AsRef::as_ref).collect::<Vec<_>>())))
 }
 
 pub(crate) fn write_analysis_error(
     out: &mut impl Write,
     format: crate::format::TextFormat,
-    reason: &str,
+    reason: &AnalysisError,
 ) -> Result<(), String> {
     match format {
-        crate::format::TextFormat::Json => write_json_error(out, reason, None),
+        crate::format::TextFormat::Json => {
+            let refusal = match reason { AnalysisError::Receipt(r) => Some(r), AnalysisError::Message(_) => None };
+            write_json_error(out, &reason.to_string(), refusal, None)
+        }
         crate::format::TextFormat::Text => write_text_error(out, &reason).map_err(|e| e.to_string()),
     }
 }
@@ -22,10 +25,11 @@ pub(crate) fn write_text_error(out: &mut impl Write, reason: &dyn std::fmt::Disp
     writeln!(out, "custom-ir check: {reason}")
 }
 
-fn write_json_error(out: &mut impl Write, reason: &str, arguments: Option<Value>) -> Result<(), String> {
+fn write_json_error(out: &mut impl Write, reason: &str, refusal: Option<&ir_sat::receipt::Refusal>, arguments: Option<Value>) -> Result<(), String> {
     let mut record = json!({"format":JSON_FORMAT,
         "verdict":"error","termination":"not_applicable","evidence_kind":"inconclusive","error":reason,"observations":[],
         "receipt_applications":[],"guards":[],"retained_calls":[]});
+    record["refusal"] = crate::verify::evidence::refusal(refusal, reason);
     if let Some(arguments) = arguments {
         record["arguments"] = arguments;
     }

@@ -15,6 +15,7 @@ pub(super) struct Task<'a> {
     binary: &'a Function,
     model: Cow<'a, Function>,
     contract: spec::Contract,
+    range_guards: usize,
     pub statement: Statement<Executable>,
     pub observation: Observation,
 }
@@ -181,8 +182,12 @@ impl<'a> Task<'a> {
             }
             c.regions.push(super::region(region));
         }
+        let mut requirements = guard(domain)?.conjuncts.into_vec();
+        let range_guards = requirements.len();
         let observation = if let Some(i) = &r.interface {
             c = stack_contract.unwrap_or_else(|| i.contract.clone());
+            requirements.extend(interface::argument_guards(binary, &c)?);
+            let mut observation = interface::observation(&c, domain, binary)?;
             if i.stack_return {
                 let bytes = c.regions[0].bytes.len() as u64;
                 let below = bytes
@@ -196,6 +201,13 @@ impl<'a> Task<'a> {
                 span.base = Base::EntrySp;
                 span.displacement = -(below as i64);
                 reads.push(span);
+                let home = u64::from(r.program.machine_body().ok_or(Refusal::AbiMismatch)?.home);
+                let above = std::num::NonZeroU64::new(bytes - below + home).ok_or(Refusal::AbiMismatch)?;
+                let window = ByteSpan { len: std::num::NonZeroU64::new(bytes + home).ok_or(Refusal::AbiMismatch)?, ..span };
+                observation.host.address = AddressRule::X86Canonical48;
+                observation.host.stack = StackPolicy::ReturnWindow { below, above };
+                requirements.extend([Requirement::NonWrapping(window), Requirement::Mapped { range: window, write: true },
+                    Requirement::StackCongruent, Requirement::ValidReturnToken]);
                 if let Some(len) = std::num::NonZeroU64::new(below) {
                     writes.push(ByteSpan { len, ..span });
                 }
@@ -215,7 +227,7 @@ impl<'a> Task<'a> {
                     }
                 }
             }
-            interface::observation(&c, domain, binary)?
+            observation
         } else {
             Observation {
                 registers: entries.keys().copied().collect(),
@@ -275,17 +287,16 @@ impl<'a> Task<'a> {
             };
         let exits = ExitContract {
             boundary: r.program.boundary(),
-            finite: [if r.program.machine_body().is_some() {
-                FiniteExit::Indirect
-            } else {
-                FiniteExit::Return
+            finite: [match c.binary_exit {
+                spec::BinaryExit::Indirect(_) => FiniteExit::Indirect,
+                spec::BinaryExit::Return => FiniteExit::Return,
             }]
             .into(),
             termination,
         };
         let statement = Statement::transition(
             subject,
-            guard(domain)?,
+            Precondition { conjuncts: requirements.into() },
             Executable {
                 model: Arc::clone(&r.model),
                 effects,
@@ -302,13 +313,16 @@ impl<'a> Task<'a> {
             binary,
             model,
             contract: c,
+            range_guards,
             statement,
             observation,
         })
     }
     pub fn claim_record(&self, store: &mut Store<'_>) -> Result<wire::ClaimRecord, Refusal> {
         let mut guards = Vec::new();
-        for requirement in &self.statement.domain().conjuncts {
+        // Parameter and stack premises are reconstructed from the interface
+        // and original frame. Only range predicates have separate wire IR.
+        for requirement in &self.statement.domain().conjuncts[..self.range_guards] {
             let Requirement::Predicate(p) = requirement else {
                 return Err(Refusal::UnsupportedOperation);
             };

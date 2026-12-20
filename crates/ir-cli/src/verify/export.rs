@@ -125,5 +125,5 @@ pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> 
         cart.image_bytes(),
         at,
         &sites,
-    )?)
+    )?.restrict_code(cart.code_ranges())?)
 }

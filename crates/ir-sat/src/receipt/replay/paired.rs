@@ -9,51 +9,41 @@ pub enum InputCoupling {
     SharedStream,
 }
 
-fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun) -> bool {
-    let (left, right) = (&a.witness.replies, &b.witness.replies);
-    for (short, long) in [(a, b), (b, a)] {
-        if short.consumed < short.witness.replies.len() {
-            let end = short.witness.replies.len();
-            if end != long.consumed
-                || short.witness.replies[short.consumed..]
-                    .iter()
-                    .any(|r| !matches!(r.reply, Reply::Input { .. }))
-                || short.witness.replies[short.consumed..]
-                    != long.witness.replies[short.consumed..end]
-            {
-                return false;
-            }
-        }
+/// Each run validates its own sites and invocation keys. Across runs only the
+/// channel and dynamic draw ordinal identify an input. An unused draw must
+/// correspond to an actual consumption, not to another unused suffix.
+pub(crate) fn coupled_draws<'a>(
+    left: impl Iterator<Item = (u32, &'a Bits, bool)>,
+    right: impl Iterator<Item = (u32, &'a Bits, bool)>,
+) -> bool {
+    let mut draws = BTreeMap::<u32, Vec<(&Bits, bool)>>::new();
+    for (source, value, used) in left {
+        draws.entry(source).or_default().push((value, used));
     }
-    // Input draws synchronize by (channel, dynamic draw), not static site.
-    // Device/barrier post-states must be identical at matching requests.
-    let mut draws = BTreeMap::<u32, Vec<&Bits>>::new();
     let mut next = BTreeMap::<u32, usize>::new();
-    for record in &left[..a.consumed] {
-        if let Reply::Input { source, value } = &record.reply {
-            draws.entry(*source).or_default().push(value);
+    for (source, value, used) in right {
+        let index = next.entry(source).or_default();
+        match draws.get(&source).and_then(|v| v.get(*index)) {
+            Some(&(other, consumed)) if other != value || !(consumed || used) => return false,
+            None if !used => return false,
+            _ => (),
         }
+        *index += 1;
     }
-    // An extra input draw must neither shift a device response onto an input
-    // nor leave an opaque post-state unpaired.
-    let opaque = |record: &&RecordedReply| !matches!(record.reply, Reply::Input { .. });
-    let mut requests = left[..a.consumed].iter().filter(opaque);
-    for record in &right[..b.consumed] {
-        if let Reply::Input { source, value } = &record.reply {
-            let index = next.entry(*source).or_default();
-            if draws
-                .get(source)
-                .and_then(|v| v.get(*index))
-                .is_some_and(|v| *v != value)
-            {
-                return false;
-            }
-            *index += 1;
-        } else if requests.next().is_none_or(|l| l.reply != record.reply) {
-            return false;
-        }
+    draws.iter().all(|(source, values)| values.iter().skip(next.get(source).copied().unwrap_or(0)).all(|v| v.1))
+}
+
+fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun) -> bool {
+    fn draws(run: &ReplayedRun) -> impl Iterator<Item = (u32, &Bits, bool)> {
+        run.witness.replies.iter().enumerate().filter_map(|(i, r)| {
+            if let Reply::Input { source, value } = &r.reply { Some((*source, value, i < run.consumed)) } else { None }
+        })
     }
-    requests.next().is_none()
+    fn opaque(run: &ReplayedRun) -> impl Iterator<Item = &Reply> {
+        run.witness.replies[..run.consumed].iter().map(|r| &r.reply).filter(|r| !matches!(r, Reply::Input { .. }))
+    }
+    [a,b].iter().all(|r| r.witness.replies[r.consumed..].iter().all(|r| matches!(r.reply, Reply::Input { .. })))
+        && opaque(a).eq(opaque(b)) && coupled_draws(draws(a), draws(b))
 }
 
 fn allowed(varied: &BTreeMap<Dimension, Bits>, d: Dimension, a: &Bits, b: &Bits) -> bool {
@@ -123,7 +113,7 @@ impl OriginalBodies {
     }
 
     fn share_unspecified(&self, other: &Self, dest: &mut InitialState, source: &InitialState) {
-        if dest.params.len() < source.params.len() {
+        if self.binary_args.is_empty() && dest.params.len() < source.params.len() {
             let mut params = std::mem::take(&mut dest.params).into_vec();
             params.extend_from_slice(&source.params[params.len()..]);
             dest.params = params.into();
@@ -238,8 +228,8 @@ impl OriginalBodies {
         self.share_unspecified(other, &mut a.initial, &b.initial);
         other.share_unspecified(self, &mut b.initial, &a.initial);
         let shared = coupling == InputCoupling::SharedStream;
-        let first = self.execute(a, point, limits, shared)?;
-        let second = other.execute(b, point, limits, shared)?;
+        let first = self.execute(a, point, limits, shared, u64::MAX)?;
+        let second = other.execute(b, point, limits, shared, u64::MAX)?;
         if !coupled_replies(&first, &second)
             || !self.coupled_inputs(
                 other,

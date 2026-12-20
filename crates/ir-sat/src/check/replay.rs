@@ -57,7 +57,7 @@ impl Observation<'_, '_, '_> {
             .map_err(Unknown::Replay)?;
         for &(address, byte) in self.ram_reads {
             let address = q.value(model, address);
-            if self.scope.readonly().ranges().iter().all(|&(base, data)| address.wrapping_sub(base) >= data.len() as u64) {
+            if mutable_byte(self.scope, address) {
                 witness.memory.insert(address, q.value(model, byte) as u8);
             }
         }
@@ -66,6 +66,10 @@ impl Observation<'_, '_, '_> {
             .map_err(Unknown::Replay)?;
         Ok(witness)
     }
+}
+
+pub(crate) fn mutable_byte(scope: &Scope<'_, '_>, address: u64) -> bool {
+    scope.readonly().ranges().iter().all(|&(base, data)| address.wrapping_sub(base) >= data.len() as u64)
 }
 
 /// Publish a pair only after both observations have survived the common

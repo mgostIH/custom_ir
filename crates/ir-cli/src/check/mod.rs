@@ -51,6 +51,29 @@ pub enum Outcome {
     Unknown,
 }
 
+#[derive(Debug)]
+pub(crate) enum AnalysisError {
+    Message(String),
+    Receipt(ir_sat::receipt::Refusal),
+}
+impl From<String> for AnalysisError {
+    fn from(s: String) -> Self { Self::Message(s) }
+}
+impl From<&str> for AnalysisError {
+    fn from(s: &str) -> Self { Self::Message(s.into()) }
+}
+impl From<ir_sat::receipt::Refusal> for AnalysisError {
+    fn from(e: ir_sat::receipt::Refusal) -> Self { Self::Receipt(e) }
+}
+impl std::fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(s) => f.write_str(s),
+            Self::Receipt(e) => write!(f, "receipt: {e}"),
+        }
+    }
+}
+
 /// Query execution status, independent of how the report was rendered.
 pub(super) enum ReportStatus {
     Verdict(Outcome),

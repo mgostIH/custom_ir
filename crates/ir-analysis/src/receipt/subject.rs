@@ -127,6 +127,9 @@ pub enum FaultPolicy {
 pub enum StackPolicy {
     Flat,
     AbiPrivateLocals,
+    /// Ordinary writable bytes [entry SP - below, entry SP + above),
+    /// including the dynamic near-return token and any ABI home space.
+    ReturnWindow { below: u64, above: NonZeroU64 },
     HiddenWindow {
         sp: RegId,
         below: NonZeroU64,
@@ -189,6 +192,13 @@ impl HostContract {
                 OrderedStores | Reject,
                 Selected
             ) | (
+                X86Canonical48,
+                RejectContractViolation,
+                RequireCompletion,
+                ReturnWindow { .. },
+                OrderedStores,
+                Selected
+            ) | (
                 Flat64 | MipsSignExtended32,
                 IgnoreCoveredBytes,
                 NormalExecutions,
@@ -248,6 +258,11 @@ impl HostContract {
         match self.stack {
             StackPolicy::Flat => e.tag(0),
             StackPolicy::AbiPrivateLocals => e.tag(1),
+            StackPolicy::ReturnWindow { below, above } => {
+                e.tag(3);
+                e.u64(below);
+                e.u64(above.get());
+            }
             StackPolicy::HiddenWindow { sp, below, align } => {
                 e.tag(2);
                 e.u16(sp.0);
@@ -552,6 +567,10 @@ impl Program {
         m.key(image_id);
         m.u64(placement);
         m.len(file.len());
+        // The only executable range is this file-backed slice. Everything
+        // outside it is excluded even if the decoded extents are identical.
+        m.len(offset);
+        m.len(image.len());
         m.address(entry);
         let mut b = Encoder::new(b"machine-body");
         let mut extents = Vec::with_capacity(units.len());
@@ -594,6 +613,33 @@ impl Program {
             })),
         })
     }
+    /// Bind an executable subset of the backing image. Modes and half-open
+    /// ranges are permissions; all bytes outside the union are excluded.
+    pub fn restrict_code(mut self, ranges: impl IntoIterator<Item = (Address, u64)>) -> Result<Self, String> {
+        let Origin::Machine(body) = &mut self.origin else { return Err("not a machine mapping".into()) };
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_unstable();
+        let mut normalized = Vec::<(Address,u64)>::new();
+        for (start,end) in ranges {
+            if start.pc >= end { return Err("empty code range".into()); }
+            if let Some((prev,last)) = normalized.last_mut() && prev.context == start.context && *last >= start.pc {
+                *last = (*last).max(end);
+            } else { normalized.push((start,end)); }
+        }
+        for extent in &body.extents {
+            let n = normalized.partition_point(|(start,_)| *start <= extent.start);
+            if n == 0 || normalized[n-1].0.context != extent.start.context
+                || extent.start.pc.checked_add(extent.bytes.get()).is_none_or(|end| end > normalized[n-1].1) {
+                return Err("decoded extent outside executable range".into());
+            }
+        }
+        let mut e = Encoder::new(b"executable-permissions");
+        e.key(body.mapping);
+        e.seq(&normalized, |e,(start,end)| { e.address(*start); e.u64(*end); });
+        body.mapping = e.finish();
+        Ok(self)
+    }
+
     /// Select only a machine ABI known to this checker, never an ABI proposed
     /// by the package. The fingerprint includes the live register bank.
     pub fn stack_abi(&self) -> Option<&'static Abi<'static>> {

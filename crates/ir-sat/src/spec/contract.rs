@@ -196,6 +196,9 @@ impl Contract {
         for &(place, _) in &self.outputs {
             self.output_width(place, binary, &lhs, self.binary_exit)?;
         }
+        if let Some(plan) = &self.calls {
+            plan.validate(binary, self).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 

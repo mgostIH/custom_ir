@@ -176,6 +176,46 @@ impl From<&Axiom> for Declaration {
         }
     }
 }
+impl TryFrom<&Declaration> for Axiom {
+    type Error = String;
+    fn try_from(d: &Declaration) -> Result<Self, String> {
+        let id = SymbolId(Key(d.symbol, PhantomData));
+        let axiom = match &d.signature {
+            Signature::Pure { arguments, results } => {
+                if results.is_empty() { return Err("empty pure signature".into()); }
+                Axiom::Pure(PureSymbol { id, arguments: arguments.as_slice().into(), results: results.as_slice().into() })
+            }
+            Signature::Entropy { width, coupling, status } => Axiom::Entropy(EntropySource {
+                id, width: *width, coupling: *coupling, status: *status,
+            }),
+            Signature::External { arguments, effects, exits, coupling } => {
+                let effects = Effects {
+                    reads: effects.reads.clone(), writes: effects.writes.clone(),
+                    registers: RegisterEffects { entries: effects.registers.iter().copied().collect() },
+                    escape: effects.escape, lifetime: effects.lifetime,
+                    control: effects.closed.as_ref().map_or(ControlEffect::Open, |a|
+                        ControlEffect::Closed(a.iter().copied().map(Address::from).collect())),
+                };
+                effects.validate(false)?;
+                let boundary = match exits.boundary {
+                    Boundary::StackSlot { sp, offset, width, endian, context, adjust } => ReturnBoundary::StackSlot {
+                        sp, offset, width, endian, context: ir_core::ast::ContextId(context), adjust,
+                    },
+                    Boundary::Link { reg, context } => ReturnBoundary::Link { reg, context: ir_core::ast::ContextId(context) },
+                    Boundary::Interwork { reg } => ReturnBoundary::Interwork { reg },
+                    Boundary::IrReturn => ReturnBoundary::IrReturn,
+                };
+                let exits = ExitContract { boundary, finite: exits.finite.iter().copied().collect(),
+                    termination: if exits.total { Termination::Total } else { Termination::Partial } };
+                Axiom::External(ExternalTransition { id, arguments: arguments.as_slice().into(), effects, exits, coupling: *coupling })
+            }
+        };
+        // Recompute the premise identity and reject duplicate or reordered
+        // set/map entries rather than accepting a lossy normalization.
+        if Declaration::from(&axiom) != *d { return Err("invalid declaration identity or signature".into()); }
+        Ok(axiom)
+    }
+}
 impl Domain {
     pub fn key(&self) -> Key<MapTag> {
         let mut e = Encoder::new(b"verification-domain");

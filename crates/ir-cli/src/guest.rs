@@ -91,12 +91,25 @@ fn assign(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), St
 pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_input(image, source, project_path.map(Package::Project), |bound| f(bound).map_err(Into::into))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Package<'a> { Project(&'a Path), Summary(&'a Path) }
+
+pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Option<Package<'_>>,
+    f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, check::AnalysisError>,
+) -> Result<T, check::AnalysisError> {
+    let project_path = match input { Some(Package::Project(p)) => Some(p), _ => None };
     let elf = crate::eval::cartridge_elf(image)?;
     let cartridge = match (image, elf.as_ref()) {
         (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
-    let session = if let Some(dir) = project_path {
+    let session = if let Some(Package::Summary(dir)) = input {
+        Some(check::Session::load(dir,image,cartridge.as_ref(),source.as_deref())?)
+    } else if let Some(dir) = project_path {
         let path = dir.join("manifest.json");
         let meta = path.symlink_metadata().map_err(|e|format!("{}: {e}",path.display()))?;
         if !meta.is_file() || meta.len() > ir_sat::receipt::wire::MAX_RECORD as u64 { return Err("invalid project manifest".into()); }

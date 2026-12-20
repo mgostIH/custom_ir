@@ -99,14 +99,13 @@ fn execute(
     record: &mut Option<serde_json::Value>,
     decision: &mut evidence::VerificationResult,
 ) -> Result<Outcome> {
-    if let Check::Exact {
-        proof_dir: Some(dir), ..
-    } = options.check
-    {
-        if Some(dir) == options.callee_summary {
-            return Err("input and output proof directories must differ".into());
-        }
-        receipt::invalidate(dir)?;
+    let proof_dir = match options.check {
+        Check::Exact { proof_dir, .. } => proof_dir,
+        Check::Differential(_) | Check::Replay { .. } => None,
+    };
+    proofs::retire(options.callee_summary, [options.export_summary, proof_dir])?;
+    if proof_dir.is_some() && options.aligned {
+        return Err("machine proof packages require the lossless lift".into());
     }
     if let Input::Files {
         guest: Guest::StackElf { elf, symbol },
@@ -134,7 +133,7 @@ fn execute(
         Check::Exact { limits, .. } | Check::Replay { limits, .. } => *limits,
         Check::Differential(_) => Default::default(),
     };
-    let package = (options.callee_summary.is_some()
+    let package = (options.callee_summary.is_some() || proof_dir.is_some()
         || (options.export_summary.is_some() && matches!(options.check, Check::Exact { .. })))
     .then_some(options.callee_summary);
     let (binary, spec, mut contract, samples, summary) = match options.input {
@@ -171,6 +170,13 @@ fn execute(
                         None => load::elf_guest(&load::executable_map(&cartridge)?, at, aligned, options.lift_budget)?,
                     };
                     (contract, binary, prepared)
+                }
+                guest @ (Guest::Raw { .. } | Guest::Fixture) if proof_dir.is_some() => {
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_gba::AAPCS))?;
+                    let program = load::raw_program(guest, options.lift_budget)?;
+                    let binary = program.original().function().clone();
+                    writeln!(out, "View: {layer}{view}")?;
+                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }))
                 }
                 guest @ (Guest::Ir(_) | Guest::StackElf { .. } | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {

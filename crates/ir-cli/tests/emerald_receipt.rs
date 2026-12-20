@@ -323,6 +323,6 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     let predicate = claim.interface.and_then(|i|i.predicate).ok_or("missing checked predicate")?;
     assert_eq!(predicate.args,[wire::CutValue::Register(ir_core::ast::RegId(0)),wire::CutValue::Entry(ir_core::ast::RegId(1))]);
     assert!(claim.exits.total);
-    assert!(proof.contains("ExactInductive"));
+    assert!(proof.contains("Checked Executable") && proof.contains("Checked NormalReturns") && proof.contains("projection of ExactInductive"));
     guarded::consume(&checkout,&receipts)
 }

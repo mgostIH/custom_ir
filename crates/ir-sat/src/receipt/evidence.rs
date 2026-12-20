@@ -212,7 +212,7 @@ pub(super) fn project<K>(
         statement: Arc::new(statement),
         evidence: Arc::new(Evidence {
             root: projection_key(parent.proof, claim, &ids),
-            method: ExactMethod::ExactSmtUnsat,
+            method: source.evidence.method,
             obligations,
             dependencies: Box::new([parent]),
             premises: BTreeSet::new(),

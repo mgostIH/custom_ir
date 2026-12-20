@@ -112,6 +112,12 @@ impl Request {
         if stack_return && !matches!(program.boundary(), arch_common::call::ReturnBoundary::StackSlot { .. }) {
             return Err(Refusal::AbiMismatch);
         }
+        if stack_return {
+            let sp = program.machine_body().ok_or(Refusal::AbiMismatch)?.sp;
+            contract.registers.entry(sp).or_insert(WordInit::Range {
+                width: Width::B64, lo: 0, hi: u64::MAX,
+            });
+        }
         let domain = domain(&contract)?;
         // The wire domain represents a singleton once. Regenerate the same
         // obligation for either CLI spelling and when reopening the package.
@@ -138,6 +144,29 @@ impl Request {
             }),
         })
     }
+}
+
+/// Parameter bindings are assumptions of a projected relation too. A bare
+/// parameter is not an independent input once an interface supplies it.
+pub(super) fn argument_guards(f: &Function, c: &Contract) -> Result<Vec<Requirement>, Refusal> {
+    if c.binary_args.is_empty() { return Ok(Vec::new()); }
+    let widths = c.registers.iter().map(|(&r,v)| (r,v.width())).collect();
+    let params: Vec<_> = f.params.iter().map(|p| p.width).collect();
+    let mapped = c.regions.iter().filter(|r| r.kind != spec::RegionKind::MmioWrite)
+        .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64)).collect::<Result<Vec<_>, _>>()?;
+    c.binary_args.iter().enumerate().map(|(n, source)| {
+        let width = params.get(n).ok_or(Refusal::UnsupportedObservation)?;
+        let arg = match source {
+            Source::Constant(v) => ValueSource::Constant(v.clone()),
+            Source::Register(reg) => ValueSource::Register { when: Moment::Entry, reg: *reg },
+            Source::Memory(m) => ValueSource::Bytes { when: Moment::Entry,
+                range: ByteSpan::absolute(m.address, u64::from(m.width.bits()/8))?, endian: m.endian },
+        };
+        let body = ir_core::text::parse(&format!("fn @binding(%x:{width},%y:{width}) -> bv1 {{ entry:\n %same:bv1 = eq %x,%y\n ret %same }}"))?;
+        let body = OwnedVerifiedFunction::verify(body).map_err(|e| Refusal::Invalid(e.to_string()))?;
+        Ok(Requirement::Predicate(Predicate::check_mapped(Arc::new(body),
+            Box::new([ValueSource::Parameter(n as u32), arg]), Moment::Entry, &widths, &params, &mapped)?))
+    }).collect()
 }
 
 fn input(arg: &Source) -> wire::Input {
@@ -280,13 +309,12 @@ pub(super) fn decode(
             ExactMethod::ExactInductive
         }
     };
-    if !claim.declarations.is_empty() {
-        return Err(Refusal::UnavailableProof);
-    }
+    let premises = claim.declarations.iter().map(Axiom::try_from).collect::<Result<Vec<_>, _>>()?;
     let d = &claim.domain;
     let Some(i) = &claim.interface else {
         let mut r = Request::new(program, read(&claim.model)?, d.clone(), method)?;
         r.loops = loops;
+        r.premises = premises;
         return Ok(r);
     };
     let registers = d
@@ -347,5 +375,7 @@ pub(super) fn decode(
         postcondition,
         calls: None,
     };
-    Request::verification(program, read(&i.spec)?, contract, method)
+    let mut request = Request::verification(program, read(&i.spec)?, contract, method)?;
+    request.premises = premises;
+    Ok(request)
 }

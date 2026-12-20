@@ -107,6 +107,43 @@ const RESUME: u64 = X86 + 10;
 const TOP: u64 = 0x2008;
 const RET: u64 = 0x404040;
 #[test]
+fn stack_package_reopens_with_a_relocated_dynamic_token() -> Result<(), Refusal> {
+    use ir_sat::spec::{Contract, Output};
+    let entry = at(arch_x86::LONG, X86);
+    let code = [0xb8,42,0,0,0,0xc3]; // mov eax,42; ret
+    // Use the verification lift; the receipt's checked domain must enforce
+    // both canonical-address assumptions when replaying the machine code.
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    let program = Program::linked(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,
+        X86,&code,entry,&[entry,at(entry.context,X86+5)])?;
+    let contract = Contract { outputs: vec![(Output::Register(RegId(0)),Output::Return(0))], ..Default::default() };
+    let request = Request::verification(program.clone(),ir_core::text::parse("fn @value() -> bv64 { entry: ret 42:bv64 }")?,
+        contract,ExactMethod::ExactSatDrat)?;
+    let dir = std::env::temp_dir().join(format!("stack-reopen-{}",std::process::id()));
+    std::fs::create_dir(&dir)?;
+    publish(&dir,&[request])?;
+    let plan = session(&dir, |_| Ok(program.clone()))?;
+    std::fs::remove_dir_all(dir)?;
+    let statement = plan.receipt(entry).expect("entry").statement();
+    assert!(statement.domain().conjuncts.iter().any(|r| matches!(r,Requirement::ValidReturnToken)));
+    assert!(statement.domain().conjuncts.iter().any(|r| matches!(r,Requirement::Mapped { range, write: true } if range.base == Base::EntrySp)));
+    let b = plan.originals(entry)?;
+    let state = |sp, token: u64| InitialState {
+        registers: [(arch_x86::RSP,word(sp))].into(),
+        memory: token.to_le_bytes().into_iter().enumerate().map(|(i,b)| (sp+i as u64,b)).collect(),
+        ..Default::default()
+    };
+    for (sp,token) in [(TOP,RET),(TOP+0x1000,RET+1)] {
+        let result = run(&b,state(sp,token))?;
+        assert_eq!(result.observation().target,Some(at(entry.context,token)));
+        assert_eq!(result.observation().registers[&RegId(0)],word(42));
+    }
+    assert!(run(&b,state(TOP+8,RET)).is_err());
+    assert!(run(&b,state(TOP,1<<48)).is_err());
+    Ok(())
+}
+
+#[test]
 fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() -> Result<(), Refusal>
 {
     for (kind, abi, home) in [
@@ -464,6 +501,58 @@ fn mips(
     s.memory.insert(0x8033b06c, 0x12);
     Ok((closure(ps, d)?, s))
 }
+#[test]
+fn o32_nonwrapping_keeps_the_base_half_for_both_spellings() -> Result<(), Refusal> {
+    let p = Program::supplied(at(arch_mips::MIPS,MIPS),MachineKind::MipsO32N64,&arch_mips::O32,
+        ir_core::text::parse("fn @noop() -> () { entry: ret }")?)?;
+    for (base,valid) in [(0x8000_0000,false),(0xffff_ffff_8000_0000,false),(0xffff_ffff_8000_0001,true),(0x8000_0001,true)] {
+        let d = Domain { registers: vec![], regions: vec![], gba: false, target: None };
+        let observation = Observation { registers: Box::default(), words: Box::default(), returned: Box::default(), exits: ExitObservation::NormalOnly,
+            host: HostContract { address: AddressRule::MipsSignExtended32, immutable_write: ImmutableWrite::IgnoreCoveredBytes,
+                fault: FaultPolicy::NormalExecutions, stack: StackPolicy::Flat, events: EventPolicy::Reject, memory: MemoryObservation::None,
+                mapping: d.key(), policy_version: VERSION.memory } };
+        let mut span = ByteSpan::absolute(base,1)?;
+        span.displacement = -1;
+        let b = OriginalBodies::new(p.entry(),[p.clone()],observation,d,Precondition { conjuncts: Box::new([Requirement::NonWrapping(span)]) })?;
+        assert_eq!(run(&b,Default::default()).is_ok(),valid,"{base:x}");
+        assert_eq!(Transition::new(&b).check().is_ok(),valid,"{base:x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_link_leaves_close_their_original_call_sites() -> Result<(), Refusal> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::spec::{BinaryExit, Contract, WordInit};
+    use std::{borrow::Cow, sync::Arc};
+    let arm_code = arm(&[0xeb000000,0xe12fff1e,0xe12fff1e]);
+    let mips_code: Vec<_> = [0x0c000404u32,0,0x03e00008,0,0x03e00008,0].into_iter().flat_map(u32::to_be_bytes).collect();
+    for (programs, reg, width, resume) in [
+        (programs(MachineKind::GbaAapcs,&arch_gba::AAPCS,&arch_gba::Gba,at(arch_gba::ARM,GBA),&arm_code,&[&[0,4],&[8]])?,
+            arch_gba::LR, Width::B32,at(arch_gba::ARM,GBA+4)),
+        (programs(MachineKind::MipsO32N64,&arch_mips::O32,&arch_mips::Vr4300,at(arch_mips::MIPS,MIPS),&mips_code,&[&[0,8],&[16]])?,
+            RegId(31),Width::B64,at(arch_mips::MIPS,MIPS+8)),
+    ] {
+        let root = &programs[0];
+        let callee = &programs[1];
+        let c = Contract { registers: [(reg,WordInit::Fixed(Bits::from_u64(width,resume.pc)))].into(), preserved: vec![reg],
+            binary_exit: BinaryExit::Indirect(resume), ..Default::default() };
+        let request = Request::verification(callee.clone(),ir_core::text::parse("fn @leaf() -> () { entry: ret }")?,c,ExactMethod::ExactSmtUnsat)?;
+        let dir = std::env::temp_dir().join(format!("link-leaf-{}-{}",std::process::id(),reg.0));
+        std::fs::create_dir(&dir)?;
+        publish(&dir,&[request])?;
+        let plan = Arc::new(session(&dir, |_| Ok(callee.clone()))?);
+        std::fs::remove_dir_all(dir)?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(root.original().function()),&image,None,true)?;
+        let calls = plan.path_calls(root,&prepared)?;
+        let (_,site) = calls.sites().next().ok_or(Refusal::UnresolvedTarget)?;
+        assert!(matches!(site.control(),ControlEffect::Closed(_)),"{:?}",root.machine());
+    }
+    Ok(())
+}
+
 #[test]
 fn o32_jal_jalr_capture_delay_slot_spill_and_sign_extended_address() -> Result<(), Refusal> {
     for ctx in [arch_mips::MIPS, arch_mips::MIPS_FR1] {

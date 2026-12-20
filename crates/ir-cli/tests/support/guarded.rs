@@ -14,6 +14,8 @@ pub fn consume(checkout: &Path, receipts: &Path) -> Result<(),Box<dyn std::error
     let nature = run("why",name,&["--kind","guarded-return"])?;
     let binding = &nature["observations"][0];
     assert_eq!(binding["receipt"]["method"],"ExactInductive","{nature}");
+    assert_eq!(binding["postcondition"]["projection"]["method"],"ExactInductive");
+    assert_ne!(binding["postcondition"]["claim"],binding["receipt"]["claim"]);
     assert_eq!(binding["required_guards"][0]["unsigned"],json!([4,4294967295u64]),"{binding}");
     assert_eq!(binding["entry_values"],json!([25]));
     assert_eq!(binding["discharge"],"proved");
