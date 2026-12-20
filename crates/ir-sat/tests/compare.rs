@@ -13,7 +13,7 @@ fn checked_invocations_keep_side_owners_faults_and_cut_writes() -> Result<(), Bo
     use ir_sat::receipt::{MachineKind,Program,RamPlan};
     use ir_core::{ast::ContextId,provenance::Address};
     let bind = |looping:bool,byte:u8| -> Result<RamPlan,Box<dyn std::error::Error>> {
-        let program = |pc,text:&str| Program::supplied(Address { context:ContextId(1),pc },MachineKind::GbaAapcs,&arch_gba::AAPCS,parse(text)?);
+        let program = |pc,text:&str| Program::supplied(Address { context:ContextId(1),pc },MachineKind::GbaAapcs,&arch_common::abi::AAPCS,parse(text)?);
         let root = program(0,if looping { "fn @root() -> () { entry: jump head
                  head: call 1:bv32, 32:bv32, back
                  back: %more:bv1 = read_input[1,bv1]

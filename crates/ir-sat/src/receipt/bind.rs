@@ -254,7 +254,7 @@ impl Engine<'_> {
             match end.stop {
                 Stop::Indirect(..) => {
                     let expected = b.domain.target.ok_or(Refusal::OpenControl)?;
-                    self.machine_return(p, p.boundary(), expected.into(), entry, end)?;
+                    self.machine_return(p, p.boundary().ok_or(Refusal::AbiMismatch)?, expected.into(), entry, end)?;
                 }
                 Stop::Return(_) if p.machine_body().is_some() => return Err(Refusal::OpenControl),
                 Stop::Return(_) | Stop::Fault(..) | Stop::Trap(_) => (),
@@ -433,7 +433,7 @@ impl Engine<'_> {
                     let boundary = inv.boundary();
                     self.machine_return(
                         p,
-                        boundary.return_boundary,
+                        boundary.return_boundary.ok_or(Refusal::AbiMismatch)?,
                         boundary.continuation.resume,
                         entry,
                         end,

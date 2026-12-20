@@ -515,19 +515,19 @@ mod tests {
         let word = 0x8000_1000u32.to_be_bytes();
         let ranges = [(0x2000,word.as_slice())];
         let image = ReadOnlyImage::new(&ranges)?;
-        let root = Pc(arch_mips::MIPS.0,0xffff_ffff_8000_0800);
+        let root = Pc(arch_common::registers::mips::MIPS.0,0xffff_ffff_8000_0800);
         let entry = Pc(root.0,0xffff_ffff_8000_1000);
         let mut rows = [FunctionSummary { entry:root,..Default::default() },FunctionSummary {entry,..Default::default()}];
         let roots = BTreeMap::from([(root.into(),"root".into())]);
-        join(&mut rows,&arch_mips::O32,&roots,None,true,(&image,None),BTreeSet::new());
+        join(&mut rows,&arch_common::abi::O32,&roots,None,true,(&image,None),BTreeSet::new());
         assert_eq!(rows[1].entry_coverage,Some(EntryCoverage::AddressTaken));
         let mut forged = crate::Index { functions:rows.to_vec(),..Default::default() };
         forged.functions[1].entry_coverage = Some(EntryCoverage::Internal);
-        assert!(validate(&forged,&arch_mips::O32).is_err());
+        assert!(validate(&forged,&arch_common::abi::O32).is_err());
         forged.functions[1].entry_witness.as_mut().expect("witness").escaped = false;
-        assert!(validate(&forged,&arch_mips::O32).is_err());
+        assert!(validate(&forged,&arch_common::abi::O32).is_err());
         let mut rows = [FunctionSummary { entry:root,..Default::default() },FunctionSummary {entry,..Default::default()}];
-        join(&mut rows,&arch_mips::O32,&BTreeMap::from([(Address::from(Pc(root.0,12)),"missing".into())]),
+        join(&mut rows,&arch_common::abi::O32,&BTreeMap::from([(Address::from(Pc(root.0,12)),"missing".into())]),
             None,true,(&image,None),BTreeSet::new());
         assert!(rows.iter().all(|r| r.entry_coverage.is_none()));
         Ok(())

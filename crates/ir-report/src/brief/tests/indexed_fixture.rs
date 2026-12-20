@@ -388,7 +388,7 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
     use ir_core::ast::Term;
     use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
 
-    let entry = Address { context: arch_gba::ARM, ..ENTRY };
+    let entry = Address { context: arch_common::registers::gba::ARM, ..ENTRY };
     let bx = Address { pc: entry.pc + 4, ..entry };
     let limits = Limits { max_functions: 1, ..Limits::default() };
     let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], limits, |address| {

@@ -1043,12 +1043,11 @@ fn select_entry(
 
 // Both archive admission and in-memory replay must use the same widths.
 const REGISTER_MODELS: &[(&str, &dyn Lifter, &Abi<'_>)] = &[
-    ("gba", &arch_gba::Gba, &arch_gba::AAPCS),
-    ("mips", &arch_mips::Vr4300, &arch_mips::O32),
-    ("x86", &arch_x86::X86, &arch_x86::SYSV),
-    ("x86", &arch_x86::X86, &arch_x86::WIN64),
+    ("gba", &arch_gba::Gba, &arch_common::abi::AAPCS),
+    ("mips", &arch_mips::Vr4300, &arch_common::abi::O32),
+    ("x86", &arch_x86::X86, &arch_common::abi::SYSV),
+    ("x86", &arch_x86::X86, &arch_common::abi::WIN64),
 ];
-
 pub(super) fn abi_lifter(abi: &Abi<'_>) -> Option<&'static dyn Lifter> {
     REGISTER_MODELS.iter().find_map(|&(_, lifter, model)|
         (model.name == abi.name && model.pointer_width == abi.pointer_width).then_some(lifter))

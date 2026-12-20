@@ -1,7 +1,7 @@
 //! RAM-level translation validation: memory passes checked against final RAM state.
 use ir_sat::receipt::{Answer, AbstractReason, ChannelId, Coupling, MachineKind, Program, RamPlan, SymbolId, environment};
 
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::mem2reg::promote;
 use ir_core::{
     ast::{Bits, ContextId, Function, Op, RegId, Width},

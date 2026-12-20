@@ -267,7 +267,7 @@ fn raw_project_selects_single_root_and_escapes_ir_header() -> Result<(), Box<dyn
     write_manifest(&scratch, &path, "gba", "aapcs", serde_json::json!([{"kind":"mmio","start":67108864,"end":67108868}]))?;
     let facts = scratch.0.join("facts");
     fs::create_dir(&facts)?;
-    let context = arch_gba::THUMB.0;
+    let context = arch_common::registers::gba::THUMB.0;
     fs::write(facts.join("entries.jsonl"), format!(
         "{{\"address\":[{context},134217984],\"name\":\"selected\"}}\n{{\"address\":[{context},134217988],\"name\":\"other\"}}\n"))?;
     let path = path.to_str().ok_or("ROM path")?;

@@ -83,8 +83,8 @@ impl MachineEnv for Observer<'_> {
 #[test]
 fn concrete_call_ranges_strided_bytes_and_store_payloads() -> Result<(), String> {
     for bits in [8, 16, 32, 64] {
-        let (abi, context, arg) = if bits == 64 { (&arch_x86::WIN64, arch_x86::LONG, 1) }
-            else { (&arch_gba::AAPCS, arch_gba::ARM, 0) };
+        let (abi, context, arg) = if bits == 64 { (&arch_common::abi::WIN64, arch_common::registers::x86::LONG, 1) }
+            else { (&arch_common::abi::AAPCS, arch_common::registers::gba::ARM, 0) };
         let w = abi.pointer_width;
         let caller = Address { context, pc: 0x1000 };
         let leaf = Address { context, pc: 0x2000 };
@@ -161,7 +161,7 @@ fn concrete_call_ranges_strided_bytes_and_store_payloads() -> Result<(), String>
 
 #[test]
 fn concrete_calls_are_in_the_indexed_exhaustive_set() -> Result<(), String> {
-    let at = |pc| Address { context: arch_gba::ARM, pc };
+    let at = |pc| Address { context: arch_common::registers::gba::ARM, pc };
     let leaf = parse("fn @leaf() -> () { entry: ret }")?;
     for endian in ["le", "be"] {
         let call = parse(&format!("fn @caller() -> () {{ entry:
@@ -175,7 +175,7 @@ fn concrete_calls_are_in_the_indexed_exhaustive_set() -> Result<(), String> {
             call 0:bv32, %target, done
             done: ret }}"))?;
         let bytes = [0x3000u32, 0x2000, 0x4000, 0x3000].map(|v| if endian == "le" { v.to_le_bytes() } else { v.to_be_bytes() }).concat();
-        let rows = index(&arch_gba::AAPCS, &[(at(4096),&call),(at(8192),&leaf),(at(12288),&leaf),(at(16384),&leaf)],
+        let rows = index(&arch_common::abi::AAPCS, &[(at(4096),&call),(at(8192),&leaf),(at(12288),&leaf),(at(16384),&leaf)],
             &[(DATA.start,&bytes)])?;
         let [site] = rows[0].indirect_sites.as_deref().expect("call inventory") else { panic!("one computed call") };
         assert_eq!(site.completeness, Completeness::Exhaustive, "{endian}: {site:?}");

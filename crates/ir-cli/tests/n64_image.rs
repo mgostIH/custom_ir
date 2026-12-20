@@ -1,6 +1,6 @@
 use ir_cli::n64::image;
 
-use arch_mips::{MIPS, MIPS_FR1};
+use arch_common::registers::mips::{MIPS, MIPS_FR1};
 use image::{ByteOrder, Image};
 use ir_core::provenance::Address;
 

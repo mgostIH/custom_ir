@@ -30,14 +30,7 @@ pub mod target;
 use crate::format::Format;
 use crate::image_bytes::{LoadedExecutable, RealPath};
 use options::{Options, Source, USAGE, View};
-use target::Target;
-
-impl Target {
-    const fn rule_packs(self) -> ir_passes::saturate::RulePacks {
-        use ir_passes::saturate::RulePacks;
-        match self { Self::Gba => RulePacks::for_gba(), Self::X86 | Self::Win64 => RulePacks::for_x86() }
-    }
-}
+use arch_common::MachineTarget;
 
 /// Code admitted by the loader, separately from file-to-address mappings.
 #[derive(Clone, Copy, Default)]
@@ -83,7 +76,7 @@ impl<'a> DecodeAdmission<'a> {
 #[derive(Clone, Copy)]
 struct Inspection<'a> {
     label: &'a str,
-    target: Target,
+    target: MachineTarget,
     abi: &'a Abi<'a>,
     names: &'a BTreeMap<Address, String>,
     roots: &'a [Address],
@@ -131,7 +124,7 @@ impl<'a> Inspection<'a> {
     }
 }
 
-fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
+fn load_index(options: &Options, target: MachineTarget, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
     let Some(path) = &options.index_file else { return Ok(None); };
     let (isa, abi) = target.identity();
     let digest = digest.ok_or("--index requires an image SHA-1")?;
@@ -149,9 +142,9 @@ struct Declarations {
 }
 
 impl Declarations {
-    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target) -> Result<Self, String> {
+    fn new(project: Option<&Project>, abi: &Abi<'_>, target: MachineTarget) -> Result<Self, String> {
         let mut contracts = Vec::new();
-        let bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+        let bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.bank().register(reg).map(|r| r.width), &mut contracts)?;
         if !bodies.is_empty() {
             // Declarations use IR returns and cannot model a machine stack pop.
             ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
@@ -225,7 +218,7 @@ fn inspect_static_with_audit(
     if let Some(query) = &options.direction_slice {
         let mem2reg = matches!(options.view, View::Clean { private_stack: true });
         frame = query.frame(frame, project, mem2reg);
-        tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, matches!(target, Target::Gba)),
+        tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, target.profile().isa() == arch_common::Isa::Gba),
             frame, query.memory()).is_none();
     }
     let declared = options.declared.get_or_init(|| Declarations::new(
@@ -276,9 +269,9 @@ impl SpecializationLift {
         let presentation = options.format == Format::Pseudo && !options.pseudo_strict
             && module.frame == FrameContract::AbiPrivateLocals;
         Self {
-            x86: matches!(module.target, Target::X86 | Target::Win64),
+            x86: (module.target.profile().isa() == arch_common::Isa::X86_64),
             token_widths: (options.specialize.enabled() && !presentation)
-                .then(|| crate::eval_lift::token_widths(module.abi, module.target.lifter())),
+                .then(|| crate::eval_lift::token_widths(module.abi, target::lifter(module.target))),
             guards: BTreeSet::new(),
         }
     }
@@ -329,7 +322,7 @@ fn report_discovery(
         View::Canonical => IrView::Canonical,
         View::Guided => IrView::FactGuided,
         View::Clean { private_stack } => IrView::Clean { private_stack,
-            packs: project.and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target.rule_packs()) },
+            packs: project.and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target::rule_packs(target)) },
     };
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
@@ -346,9 +339,9 @@ fn report_discovery(
             }
             return slice_view::run(slice_view::Body {
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
-                lifter: target.lifter(), abi, view, frame, memory: query.memory(), image_contract: image.origin,
-                aligned_loads: aligned && matches!(target, Target::Gba),
-                non_ram: slice_view::non_ram(project, matches!(target, Target::Gba)),
+                lifter: target::lifter(target), abi, view, frame, memory: query.memory(), image_contract: image.origin,
+                aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba),
+                non_ram: slice_view::non_ram(project, target.profile().isa() == arch_common::Isa::Gba),
             }, query)?.write(out, options.format == Format::Json);
         }
         if options.specialize.closed_image && project.is_some() {
@@ -382,9 +375,9 @@ fn report_discovery(
             Some(ir_passes::specialize::Leaf { function, provenance, resume })
         };
         return specialize_view::write(out, &options.specialize, options.format, specialize_view::Context {
-            entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target.lifter(),
-            abi, discovery: discovered, names: Some(names), reg_names: target.reg_names(), frame, limits: options.limits,
-            aligned_loads: aligned && matches!(target, Target::Gba), verbose: options.verbose,
+            entry, module: label, image, initial_data: module.initial_data, target: target.identity(), lifter: target::lifter(target),
+            abi, discovery: discovered, names: Some(names), reg_names: &|r| target.bank().name(r), frame, limits: options.limits,
+            aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba), verbose: options.verbose,
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
             strict: options.pseudo_strict, smt_prune: options.smt_prune,
         }, &mut resolve);
@@ -403,7 +396,7 @@ fn report_discovery(
         register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
             .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
         register_declarations: &declared.identities,
-        assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
+        assume_aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {
         writeln!(out, "// {label}; view={view:?}; aligned loads={aligned}").map_err(|e| e.to_string())?;
         return crate::emit::functions(out, &prepared, discovered, &supplements);
@@ -437,13 +430,13 @@ fn report_discovery(
 }
 
 fn emit(
-    out: &mut impl Write, options: &Options, target: Target, roots: &[Address], input: Input<'_>,
+    out: &mut impl Write, options: &Options, target: MachineTarget, roots: &[Address], input: Input<'_>,
     proofs: Option<&BTreeMap<Address, ir_report::pseudo::FunctionProofs>>,
     resources: Option<bound::Resources<'_>>,
 ) -> Result<(), String> {
     let supplements = Supplements {
         hardware: dossier::hardware_map(target),
-        reg_names: Some(target.reg_names()),
+        reg_names: Some(&|r| target.bank().name(r)),
         emit_ir: options.emit_ir,
         slice_only: options.slice_only,
         summary_only: options.summary_only,
@@ -632,7 +625,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     return Err("select one fixture architecture per index (--fixture thumb|arm|x86)".into());
                 }
                 let aligned = arch_gba::assume_aligned_loads();
-                let lifter = if options.assume_aligned_loads && matches!(fixture.target, Target::Gba) {
+                let lifter = if options.assume_aligned_loads && (fixture.target.profile().isa() == arch_common::Isa::Gba) {
                     &aligned as &dyn arch_common::Lifter
                 } else {
                     fixture.lifter
@@ -660,7 +653,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     names: &fixture.names,
                     roots: &fixture.roots,
                     image: Image {
-                        origin: if options.assume_aligned_loads && matches!(fixture.target, Target::X86) {
+                        origin: if options.assume_aligned_loads && (fixture.target.profile().isa() == arch_common::Isa::X86_64) {
                             "embedded x86-64 fixture; assumes 48-bit canonical dynamic memory spans and near control targets; GBA alignment contract not applicable"
                         } else { image.origin },
                         ..image

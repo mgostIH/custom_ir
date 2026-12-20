@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, LR, THUMB};
-use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, LR, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::x86::LONG;
+use arch_common::abi::SYSV;
+use arch_x86::assume_canonical_memory_and_control_targets;
 use ir_analysis::discover::{
     DiagnosticKind, Discovery, EdgeEvidence, IndirectRequest, IndirectTargets, Limits,
     ObservedTargetKind, ObservedTargets, discover, discover_with_observed,

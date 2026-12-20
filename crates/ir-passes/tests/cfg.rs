@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, PC, T, THUMB};
+use arch_common::registers::gba::{ARM, PC, T, THUMB};
+use arch_gba::Gba;
 use ir_core::{
     ast::*,
     provenance::{Address, Bundle, Site, SourceInst},

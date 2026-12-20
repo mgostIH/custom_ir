@@ -1,7 +1,6 @@
 //! Environmental premises and response streams. The chronological event index
 //! and the per-source (or shared-channel) draw index are different clocks.
 use super::*;
-use arch_common::call::ReturnBoundary;
 use ir_core::ast::Width;
 use sat_smt::{Term, Terms};
 
@@ -43,7 +42,7 @@ pub fn external(
             control: ControlEffect::Open,
         },
         exits: ExitContract {
-            boundary: ReturnBoundary::IrReturn,
+            boundary: None,
             finite: [FiniteExit::Return].into(),
             termination: Termination::Total,
         },
@@ -52,7 +51,7 @@ pub fn external(
 
 pub(crate) fn external_premise(t: &ExternalTransition) -> Result<PremiseId, Refusal> {
     t.effects.validate(false)?;
-    if t.exits.boundary != ReturnBoundary::IrReturn
+    if t.exits.boundary.is_some()
         || t.exits.termination != Termination::Total
         || t.exits.finite != [FiniteExit::Return].into()
         || t.effects.reads != ByteFootprint::All

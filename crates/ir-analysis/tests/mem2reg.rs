@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::{view::IrView, frame::FrameContract, mem2reg::promote, view};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site, SourceInst}, text::parse};
 use ir_eval::{Executable, Exit, memory::Ram};

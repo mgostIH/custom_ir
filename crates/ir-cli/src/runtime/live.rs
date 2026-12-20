@@ -3,7 +3,9 @@ use std::{cell::OnceCell, path::Path, time::{Duration, Instant}};
 use arch_common::{Lifted, Lifter, Transfer};
 use ir_core::{ast::{Bits, Endian, Operand, RegId, Term, Width}, provenance::Address};
 use ir_index::{WorkspaceSession, overlay::parse_address};
-use ir_runtime::{AccessKind, AddrSpan, Arch, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason, X86_RFLAGS, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
+use arch_common::MachineTarget;
+use arch_common::registers::x86::RFLAGS;
+use ir_runtime::{AccessKind, AddrSpan, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
 use object::{Object, ObjectSegment, ObjectSymbol};
 
 use super::{DiffArgs, DiffRun, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, ProbePlanOptions, bounded, process::{self, AdapterProcess}};
@@ -23,7 +25,7 @@ fn validate_arguments(args: &[String]) -> Result<(), String> {
 fn runtime_error(error: RuntimeError) -> String { error.to_string() }
 
 fn reg(name: &str) -> Result<RegId, String> {
-    if name == "rflags" { return Ok(X86_RFLAGS); }
+    if name == "rflags" { return Ok(RFLAGS); }
     (0..48).map(RegId).find(|&r| arch_x86::X86.register(r).is_some_and(|r| r.name == name))
         .ok_or_else(|| format!("unknown x86 register {name:?}"))
 }
@@ -64,7 +66,7 @@ impl<'a> Image<'a> {
         let sha1 = target.digest().parse().map_err(runtime_error)?;
         let mapping_spans = file.segments().filter(|s| s.size() != 0).map(|s| AddrSpan::new(s.address(), s.size()))
             .collect::<Result<Vec<_>, _>>().map_err(runtime_error)?;
-        let expected = ImageContract { arch: Arch::X86_64, sha1, placement: Placement { static_base: 0, runtime_base: 0, mapping_spans } };
+        let expected = ImageContract { arch: MachineTarget::X86_SYSV, sha1, placement: Placement { static_base: 0, runtime_base: 0, mapping_spans } };
         Ok(Self { input, file, expected })
     }
 
@@ -112,7 +114,7 @@ impl<'a> Image<'a> {
     fn index_symbol(name: &str, session: &mut WorkspaceSession) -> Result<u64, String> {
         let base = session.header().semantic_contract.placement.load_base();
         let at = Coord::from(session.select_entry(name, None)?);
-        at.addr.checked_sub(base).filter(|_| at.context == arch_x86::LONG.0)
+        at.addr.checked_sub(base).filter(|_| at.context == arch_common::registers::x86::LONG.0)
             .ok_or_else(|| format!("not an ELF coordinate: {}:{:#x}", at.context, at.addr))
     }
 
@@ -379,7 +381,7 @@ impl<'a> Program<'a> {
         let offset = usize::try_from(addr-start).ok()?;
         let page = pages[offset/PAGE].get_or_init(|| Box::new(std::array::from_fn(|_| OnceCell::new())));
         page[offset%PAGE].get_or_init(|| {
-            let mut lift = self.image.decode(Address { context: arch_x86::LONG, pc: addr }, None, &arch_x86::X86).ok()??;
+            let mut lift = self.image.decode(Address { context: arch_common::registers::x86::LONG, pc: addr }, None, &arch_x86::X86).ok()??;
             eval_status::guard(&mut lift).ok()?;
             Some(Box::new(lift))
         }).as_deref().map(IrUnit::from)
@@ -406,7 +408,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     let fuel = bounded(max_steps, 100_000, MAX_STEPS, "max_steps")?;
     let stack_bytes = bounded(stack_bytes, 4096, MAX_STACK_BYTES, "stack_bytes")?;
     if mem_span.len() + mem_abs.len() > MAX_SPANS { return Err(format!("at most {MAX_SPANS} explicit memory spans")); }
-    let mut query = StateQuery { regs: (0..=26).map(RegId).chain((32..48).map(RegId)).chain([X86_RFLAGS]).collect(), mem_spans: Vec::new() };
+    let mut query = StateQuery { regs: (0..=26).map(RegId).chain((32..48).map(RegId)).chain([RFLAGS]).collect(), mem_spans: Vec::new() };
     for span in mem_span {
         let (s, len) = sized(&span)?;
         let (reg, offset) = reg_relative(s)?;

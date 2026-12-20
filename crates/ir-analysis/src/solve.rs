@@ -1138,7 +1138,7 @@ fn validate(g: &Graph) -> Result<(), AnalysisError> {
 mod tests {
     use super::*;
     use crate::model::{AccessKind, Origin};
-    use arch_gba::ARM;
+    use arch_common::registers::gba::ARM;
     use ir_core::{
         ast::{BlockId, Width},
         provenance::{Address, Site},

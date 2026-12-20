@@ -529,7 +529,7 @@ mod tests {
         caller.call_facts.direct.push((0,row.entry,Some(caller.entry)));
         caller.calls.push(crate::CallEdge { target:row.entry,source:caller.entry,kind:crate::EdgeKind::Direct,
             reads:None,location:None,args:vec![crate::CallSiteArg {register:0,value:crate::CallArgValue::Const {v:7}}] });
-        let index = Index { header: Header { semantic_contract:crate::SemanticContract::new(&"a".repeat(40),"gba",arch_gba::AAPCS.name,Default::default()),..Default::default() },
+        let index = Index { header: Header { semantic_contract:crate::SemanticContract::new(&"a".repeat(40),"gba",arch_common::abi::AAPCS.name,Default::default()),..Default::default() },
             functions:vec![row,caller],..Default::default() };
         let mut archive = Vec::new();
         index.write(&mut archive)?;
@@ -690,7 +690,7 @@ mod tests {
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
         let index = Index {
-            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+            header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name,
                 Default::default()), contracts: vec![] },
             functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "field".into(), blocks: 2, ops: 3,
                 inputs: vec![0, 1], method_slots: vec![(0x5000, 0)],
@@ -971,7 +971,7 @@ mod tests {
                 let mut filtered = index.clone();
                 let original = filtered.functions[0].indirect_sites.as_ref().expect("sites")[0].evidence.fresh.clone();
                 filtered.functions[1].declared = true;
-                let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_x86::WIN64);
+                let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_common::abi::WIN64);
                 let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: store.table,
                     writer, store: store.source, stack_frame: true, open_call_preservation: false };
                 let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: writer, extents: vec![], fresh: original,
@@ -1152,7 +1152,7 @@ mod tests {
         let mut o32 = index.clone();
         let contract = &mut o32.header.semantic_contract;
         contract.isa = "mips".into();
-        contract.abi = arch_mips::O32.name.into();
+        contract.abi = arch_common::abi::O32.name.into();
         o32.linked_dispatch[0].bits = 32;
         o32.linked_dispatch[0].big_endian = true;
         o32.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {

@@ -5,7 +5,8 @@
 //! Replies: one line each for L0 and optimized IR, or one BAD line for an invalid request.
 //! Success: RIP RFLAGS MXCSR probed-RFLAGS (or "-") RAX..R15 XMM0..XMM15 RAM executed-PCs.
 use arch_common::{Lifter, Window};
-use arch_x86::{AF, CF, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, X86, ZF};
+use arch_common::registers::x86::{AF, CF, LONG, MXCSR, OF, PF, RIP, SF, ZF};
+use arch_x86::{UNDEFINED_FLAGS, X86};
 use ir_core::{
     ast::{Bits, Function, RegId, Width},
     provenance::Address,

@@ -2,7 +2,8 @@ use std::{fmt, io};
 
 use ir_core::ast::{RegId, TrapReason, Width};
 
-use crate::{AddrSpan, Arch, CheckpointId, Coord, Epoch, ImageDigest, ProbeId, TargetAddr};
+use arch_common::MachineTarget;
+use crate::{AddrSpan, CheckpointId, Coord, Epoch, ImageDigest, ProbeId, TargetAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
@@ -51,7 +52,7 @@ pub enum ProtocolError {
 #[derive(Debug)]
 pub enum RuntimeError {
     InvalidDigest,
-    ArchitectureMismatch { expected: Arch, actual: Arch },
+    ArchitectureMismatch { expected: MachineTarget, actual: MachineTarget },
     DigestMismatch { expected: ImageDigest, actual: ImageDigest },
     StaticPlacementMismatch { expected: u64, actual: u64 },
     RuntimePlacementMismatch { expected: u64, actual: u64 },

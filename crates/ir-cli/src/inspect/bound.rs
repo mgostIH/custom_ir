@@ -7,7 +7,8 @@ use ir_index::{WorkspaceSession, overlay::Overlay};
 use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, ImageMapping}, pseudo::TracePresentation};
 
 use crate::{eval::{Guest, Literal, cartridge_elf}, image_bytes::Image};
-use super::{Inspection, executable::{self, Kind, PeDecoder}, options::Options, real, rom, target::Target};
+use super::{Inspection, executable::{self, Kind, PeDecoder}, options::Options, real, rom};
+use arch_common::MachineTarget;
 use crate::image_bytes::LoadedExecutable;
 
 #[derive(Clone, Copy)]
@@ -75,7 +76,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 executable::initial_for_index(image.initial_data_spans(), &readonly)
             } else { Vec::new() };
             super::inspect_static_with_audit(out, &options, Inspection {
-                label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
+                label: &executable::label(Kind::Elf, mxcsr), target: MachineTarget::X86_SYSV, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
                     numeric_readonly: numeric.as_deref(), executable: Some(loaded), ..Default::default() }),
@@ -106,7 +107,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 executable::initial_for_index(image.initial_data_spans(), &readonly)
             } else { Vec::new() };
             super::inspect_static_with_audit(out, &options, Inspection {
-                label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
+                label: &executable::label(Kind::Pe, mxcsr), target: MachineTarget::X86_WIN64, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
                     numeric_readonly: numeric.as_deref(), executable: Some(loaded), ..Default::default() }),
@@ -131,7 +132,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 let fn_scopes = real::cartridge_scopes(&catalog);
                 let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
                 return super::inspect_static_with_audit(out, &options, Inspection {
-                    label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
+                    label: real::QUERY_LABEL, target: MachineTarget::GBA, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly(), readonly_contract: Default::default() },
                     decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
                     initial_data: &[], frame, index: resources.index,
@@ -159,7 +160,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             let mut decoder = rom::Decoder::for_root(bytes, entry);
             let code = decoder.decode_ranges();
             super::inspect_static_with_audit(out, &options, Inspection {
-                label: &rom::label(path), target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
+                label: &rom::label(path), target: MachineTarget::GBA, abi: guest.abi, names: &names, roots: &roots,
                 image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice(), readonly_contract: Default::default() },
                 decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
                     .then(|| super::DecodeAdmission::ranges(&code)),

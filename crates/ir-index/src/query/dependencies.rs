@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn symbolic_field_identity_never_joins_disjoint_index_or_word_coordinates() -> Result<(),String> {
         let mut index = crate::tests::delegation_fixture();
-        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"mips",arch_mips::O32.name,Default::default());
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"mips",arch_common::abi::O32.name,Default::default());
         let access = |cell:bool, base, write| crate::Access { base, cell, cell_width:cell.then_some(32), address_bits:64,
             width:32, write, site:Some((0,u32::from(write))), ..Default::default() };
         let dep = |read| crate::FieldDep { write:FieldRef::Global(0), read, effect:Mutation::Computed, amount:0 };

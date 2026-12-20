@@ -116,7 +116,7 @@ impl Ram {
             Region::Bios | Region::Io | Region::Palette | Region::Vram | Region::Oam
             | Region::GamePak(_) | Region::GamePakSave | Region::Unmapped => return Ok(()),
         };
-        let len = if address.context == arch_gba::THUMB { 2 } else { 4 };
+        let len = if address.context == arch_common::registers::gba::THUMB { 2 } else { 4 };
         let canonical = base + (address_u32 & (size - 1));
         compare_word("RAM fetch", address_u32, opcode, load(self.cells(canonical, len)?))
     }

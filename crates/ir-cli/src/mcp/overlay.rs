@@ -115,7 +115,7 @@ impl State {
                 let isa = index.map(|session| session.header().semantic_contract.isa.as_str());
                 let mut selector = ir_index::overlay::PcSelector::parse(&pc)
                     .ok_or_else(|| invalid("expected a hexadecimal site PC with optional context"))?;
-                if selector.context.is_none() && !(abi.is_some_and(|a| a.name == arch_gba::AAPCS.name) && selector.pc & 1 != 0) {
+                if selector.context.is_none() && !(abi.is_some_and(|a| a.name == arch_common::abi::AAPCS.name) && selector.pc & 1 != 0) {
                     selector.context = Some(entry.0);
                 }
                 let source = coordinate(image, isa, selector)?;

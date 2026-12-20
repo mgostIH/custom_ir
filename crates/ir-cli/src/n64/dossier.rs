@@ -1,5 +1,6 @@
 use arch_common::Lifter;
-use arch_mips::{O32, Vr4300};
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use ir_analysis::{Analysis, discover::{Discovery, Limits}, view::IrView, frame::FrameContract, slice::MemoryPolicy, value::{SaturationCounts, compare_saturation}};
 use ir_report::{dossier, dossier::Focus, dossier::Image, dossier::Input, dossier::SliceDirection, dossier::Supplements};
 use ir_core::{

@@ -1,7 +1,8 @@
 //! Print a linked L0 or canonical L1 listing: `gba_ir thumb 08000000 884200d00220`.
 //! Input is a contiguous instruction region in little-endian byte order, not a ROM with embedded data.
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_core::provenance::Address;
 use ir_passes::{canonicalize, cfg};
 use std::collections::BTreeMap;

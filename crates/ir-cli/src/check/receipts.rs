@@ -37,7 +37,7 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
             let bytes = executable::elf_body_bytes(image,raw,&image.mappings(),entry,len)?;
             let lifter = crate::elf::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| executable::elf_decode(image,entry,at,&lifter))?;
-            Program::mapped(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
+            Program::mapped(MachineKind::X86SysVElf64,&arch_common::abi::SYSV,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
         Image::Pe(image) => {
             let raw = raw()?;
@@ -45,7 +45,7 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
             let bytes = executable::pe_body_bytes(image,raw,&image.mappings(),entry,len)?;
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode_scoped(entry,at,&lifter))?;
-            Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_x86::WIN64,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
+            Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_common::abi::WIN64,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
         Image::N64 { image, .. } => {
             let span = image.kernel_range();
@@ -109,8 +109,8 @@ impl<'a> Session<'a> {
         let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;
         let abi = match root.machine() {
             MachineKind::GbaAapcs => &AAPCS,
-            MachineKind::X86SysVElf64 => &arch_x86::SYSV,
-            MachineKind::X86Win64Pe32Plus => &arch_x86::WIN64,
+            MachineKind::X86SysVElf64 => &arch_common::abi::SYSV,
+            MachineKind::X86Win64Pe32Plus => &arch_common::abi::WIN64,
             MachineKind::MipsO32N64 => &O32,
         };
         let (prepared,calls) = self.plan.path_subject(&root,subject.prepared.readonly(),abi)?;

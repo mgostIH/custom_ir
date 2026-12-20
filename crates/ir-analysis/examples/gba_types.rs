@@ -5,7 +5,9 @@
 //! For pokeemerald's `GetCameraCoords`, `thumb 08088b80 e --fold-rom` lifts only the code;
 //! the literal pool at 0x08088b90 is read from the ROM, not lifted as instructions.
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{Analysis, Node, analyze, analyze_with_readonly, frame::FrameContract, view::link_calls};
 use ir_core::provenance::Address;
 use std::{

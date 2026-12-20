@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, PC, T};
-use arch_x86::{LONG, RIP, X86};
+use arch_common::registers::gba::{ARM, PC, T};
+use arch_gba::Gba;
+use arch_common::registers::x86::{LONG, RIP};
+use arch_x86::X86;
 use ir_core::{
     ast::{Binary, Bits, Function, Op, RegId, Width},
     provenance::Address,

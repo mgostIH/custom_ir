@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba};
-use arch_x86::{LONG, X86};
+use arch_common::registers::gba::ARM;
+use arch_gba::Gba;
+use arch_common::registers::x86::LONG;
+use arch_x86::X86;
 use ir_core::{ast::*, provenance::Address, text::parse, verify::verify};
 use ir_eval::{Executable, Exit, memory::Ram};
 use ir_passes::{

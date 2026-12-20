@@ -119,7 +119,7 @@ pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> 
     let sites = windows(at, budget, Width::B32, |addr| code.decode(addr, &arch_gba::Gba))?;
     Ok(Program::linked(
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         &arch_gba::Gba,
         gba_image::ROM,
         cart.image_bytes(),
@@ -185,7 +185,7 @@ pub fn x86_program(
             .map_err(Refusal::Invalid)?;
         return Ok(Program::mapped(
             MachineKind::X86SysVElf64,
-            &arch_x86::SYSV,
+            &arch_common::abi::SYSV,
             &lifter,
             at.pc,
             (raw, image.base, bytes),
@@ -225,7 +225,7 @@ pub fn x86_program(
         .collect::<Result<_, Refusal>>()?;
     Ok(Program::mapped(
         MachineKind::X86SysVElf64,
-        &arch_x86::SYSV,
+        &arch_common::abi::SYSV,
         &lifter,
         map_start,
         (raw, image.base, map_file),

@@ -1,6 +1,8 @@
 use arch_common::Abi;
-use arch_gba::{AAPCS, ARM};
-use arch_mips::{MIPS, O32};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_analysis::{
     analyze,
     effects::{Effects, MemoryRegion, RegionBase, Stride, summarize},
@@ -695,7 +697,8 @@ fn only_closed_noreturn_calls_stop_direct_reads_and_openness_at_the_continuation
 
 #[test]
 fn precise_x86_faults_block_an_otherwise_known_register_kill() -> Result<(), String> {
-    use arch_x86::{LONG, SYSV};
+    use arch_common::registers::x86::LONG;
+    use arch_common::abi::SYSV;
     use ir_analysis::effects::summarize_with_memory;
     use ir_core::MemoryContract;
     let at = |pc| Address { context: LONG, pc };

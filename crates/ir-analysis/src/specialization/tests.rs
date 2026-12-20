@@ -1,7 +1,8 @@
 use super::*;
 use crate::discover::{Discovery, Limits, discover};
 use arch_common::Lifted;
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_core::{provenance::SourceInst, text::parse};
 use ir_eval::{Executable, Exit, memory::Ram};
 use std::sync::Arc;

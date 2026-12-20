@@ -323,7 +323,7 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
     sites.push(IndirectRecord { block:None,source:Some(pc(0x1020)),kind:SiteKind::TrampolineCall,
         origin:SiteOrigin::Constant, completeness:Completeness::Exhaustive, location:None, reason:None,
         targets:vec![Pc(1,0x1140)],evidence:Default::default() });
-    let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "gba", arch_gba::AAPCS.name,
+    let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "gba", arch_common::abi::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }), ..Default::default() },
         functions: vec![FunctionSummary { entry: pc(0x1000), name: "owner".into(), blocks: 1, ops: 4,
             transitive_globals: ir_index::GlobalFootprint::unknown(),
@@ -429,7 +429,7 @@ fn unplaced_index_uses_startup_trace_base_and_does_not_compare_relocated_words()
     let mut caller = FunctionSummary { name:"caller".into(),entry:Pc(0,0x5000),blocks:1,ops:4,
         transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default() };
     caller.calls.push(CallEdge { source:Pc(0,0x5008),target:Pc(0,0x5100),kind:EdgeKind::Direct,location:None,reads:None,
-        args:vec![CallSiteArg { register:arch_x86::SYSV.args[0].0,value:CallArgValue::Const { v:0x5200 } }] });
+        args:vec![CallSiteArg { register:arch_common::abi::SYSV.args[0].0,value:CallArgValue::Const { v:0x5200 } }] });
     caller.indirect_sites = Some(vec![ir_index::IndirectRecord { block:None, source:Some(Pc(0,0x5010)),
         kind:ir_index::SiteKind::ComputedCall, origin:ir_index::SiteOrigin::Field, completeness:ir_index::Completeness::Open,
         location:None, reason:None, targets:vec![], evidence:Default::default() }]);

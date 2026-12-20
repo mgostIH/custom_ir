@@ -1,10 +1,7 @@
-use arch_gba::{
-    C, T,
-    bus::{Region, region},
-    cpu::RegisterFile,
-};
+use arch_common::registers::gba::{C, T};
+use arch_gba::{bus::{Region, region},
+    cpu::RegisterFile,};
 use ir_core::ast::{Bits, RegId, Width};
-
 #[test]
 fn mode_switches_preserve_inactive_banks_and_status_bits() -> Result<(), String> {
     let mut cpu = RegisterFile::new(0x8000_00d0)?;

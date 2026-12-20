@@ -26,7 +26,7 @@ impl SiteBinding {
     /// A matching indirect destination alone is not a return. Require the
     /// original transfer to consume the activation's complete captured token.
     pub(crate) fn return_operand(&self, block: BlockId) -> Option<&Operand> {
-        use arch_common::call::ReturnBoundary;
+        use arch_common::call::{ReturnStorage, TokenRule};
         use ir_core::verified::DefSite;
         let original = self.program.original();
         let f = original.function();
@@ -40,14 +40,15 @@ impl SiteBinding {
             };
             Some(&f.blocks[block.0 as usize].insts[inst])
         };
-        match self.invocation.boundary().return_boundary {
-            ReturnBoundary::Interwork { .. } => ir_passes::returns::interwork_token(context, target, def),
-            ReturnBoundary::Link { reg, .. } => def(target)
+        let boundary = self.invocation.boundary().return_boundary?;
+        match boundary.storage() {
+            ReturnStorage::Link { .. } if matches!(boundary.rule(), TokenRule::Interwork { .. }) => ir_passes::returns::interwork_token(context, target, def),
+            ReturnStorage::Link { reg } => def(target)
                 .is_some_and(|i| i.op == ir_core::ast::Op::ReadReg(reg, Width::B64))
                 .then_some(target),
-            ReturnBoundary::StackSlot { adjust: 8, .. } => self.program.machine_body()?
+            ReturnStorage::Stack { adjust: 8, .. } => self.program.machine_body()?
                 .ordinary_ret(Site::Term(block)).then_some(target),
-            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => None,
+            ReturnStorage::Stack { .. } => None,
         }
     }
 }

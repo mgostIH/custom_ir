@@ -50,7 +50,7 @@ impl ReturnEncoding {
             arch_common::ReturnAddress::Stack { context, .. } => inst.address.context == context
                 && ir_analysis::frame::has_stack_return(abi) && arch_x86::is_return_encoding(&inst.bytes),
             arch_common::ReturnAddress::Link { reg, .. } => arch_mips::Vr4300::is_return_encoding(inst, reg),
-            arch_common::ReturnAddress::Interwork { reg } => reg == arch_gba::LR && arch_gba::is_return_encoding(inst),
+            arch_common::ReturnAddress::Interwork { reg } => reg == arch_common::registers::gba::LR && arch_common::registers::gba::return_encoding(inst) == Some(arch_common::registers::gba::ReturnEncoding::Conventional),
             arch_common::ReturnAddress::None => false,
         }
     }

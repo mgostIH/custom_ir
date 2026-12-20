@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use std::{fs, os::unix::fs::PermissionsExt, process::{Command, Stdio}};
+use arch_common::MachineTarget;
 use ir_runtime::{
-    Arch, ImageContract, ImageDigest, ObservableMachine, Placement, RunUntil, RuntimeError,
+    ImageContract, ImageDigest, ObservableMachine, Placement, RunUntil, RuntimeError,
     StopReason, transport::TransportMachine,
 };
 
@@ -21,7 +22,7 @@ fn hello_attests_the_kernel_selected_executable_not_the_launch_path() {
         let mut adapter = Command::new(env!("CARGO_BIN_EXE_ir-linux-adapter")).arg(&script)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("adapter");
         let expected = ImageContract {
-            arch: Arch::X86_64, sha1,
+            arch: MachineTarget::X86_SYSV, sha1,
             placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: Vec::new() },
         };
         let reader = adapter.stdout.take().expect("protocol output");

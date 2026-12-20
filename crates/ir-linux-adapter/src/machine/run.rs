@@ -1,8 +1,9 @@
 use iced_x86::Code;
 use ir_core::ast::{Bits, Endian, TrapReason};
+use arch_common::registers::x86::{FLAGS, RFLAGS};
 use ir_runtime::{
     AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnBoundary, RunUntil, RuntimeError,
-    StateDelta, StopReason, StopReport, TargetAddr, Trigger, X86_FLAGS, X86_RFLAGS,
+    StateDelta, StopReason, StopReport, TargetAddr, Trigger,
 };
 
 use super::{LinuxPtraceMachine, Result, observe::TransferSample, registers::{Registers, TF}};
@@ -39,22 +40,22 @@ impl Run {
 impl LinuxPtraceMachine {
     pub(super) fn invalidate_goal(&mut self, delta: &StateDelta) {
         if let Some((ReturnBoundary::StackSlot { sp, .. }, _)) = self.saved_slot
-            && sp != arch_x86::RSP && delta.regs.contains_key(&sp) {
+            && sp != arch_common::registers::x86::RSP && delta.regs.contains_key(&sp) {
             self.saved_slot = None;
         }
         let Some(goal) = self.return_goal else { return; };
         match goal.boundary {
             ReturnBoundary::Address(_) => {}
             ReturnBoundary::LinkRegister { reg } => {
-                let aliases = X86_FLAGS.iter().any(|&(flag, _)| {
-                    reg == flag && delta.regs.contains_key(&X86_RFLAGS)
-                        || reg == X86_RFLAGS && delta.regs.contains_key(&flag)
+                let aliases = FLAGS.iter().any(|&(flag, _)| {
+                    reg == flag && delta.regs.contains_key(&RFLAGS)
+                        || reg == RFLAGS && delta.regs.contains_key(&flag)
                 });
                 if aliases || delta.regs.contains_key(&reg) { self.return_goal = None; }
             }
             ReturnBoundary::StackSlot { sp, .. } => {
                 let slot = goal.slot.expect("resolved stack slot");
-                if sp != arch_x86::RSP && delta.regs.contains_key(&sp) {
+                if sp != arch_common::registers::x86::RSP && delta.regs.contains_key(&sp) {
                     self.return_goal = None;
                 } else if delta.mem.iter().any(|(start, data)| {
                     slot.overlaps(AddrSpan { start: *start, len: data.len() as u64 })
@@ -94,6 +95,8 @@ impl LinuxPtraceMachine {
                 }.low_u64()
             }
         };
+        self.image.contract.arch.pc(arch_common::registers::x86::LONG, pc)
+            .map_err(|_| RuntimeError::InvalidAddress(pc))?;
         Ok(Goal { boundary, pc, slot: resolved })
     }
 

@@ -1,6 +1,7 @@
 use super::{boot_subranges, code_end, dossier, image};
 use crate::learn::{Program, Table};
-use arch_mips::{MIPS, O32};
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_analysis::{
     discover::Limits,
     project::{CodeRange, Project},

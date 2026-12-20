@@ -1544,7 +1544,7 @@ mod prescan_tests {
           next:
             ret
         }")?;
-        let context = RegisterContext { abi: &arch_gba::AAPCS, image: None };
+        let context = RegisterContext { abi: &arch_common::abi::AAPCS, image: None };
         let mut issuer = Catalog::inspect(&f, context.abi);
         let mut other = Catalog::inspect(&f, context.abi);
         let ticket = issuer.prescan(&f, context).expect("issuing body and ABI");
@@ -1575,8 +1575,8 @@ mod prescan_tests {
         let body = Arc::new(caller(17, 7)?);
         let different = caller(17, 8)?;
         let different_other_lane = caller(18, 7)?;
-        let sysv = RegisterContext { abi: &arch_x86::SYSV, image: None };
-        let win64 = RegisterContext { abi: &arch_x86::WIN64, image: None };
+        let sysv = RegisterContext { abi: &arch_common::abi::SYSV, image: None };
+        let win64 = RegisterContext { abi: &arch_common::abi::WIN64, image: None };
         let mut catalog = Catalog::inspect_shared(&body, sysv.abi);
         let masks = CallMasks { owner: catalog.id, masks: vec![1 << 5] };
         let decoded = ir_core::text::parse(&body.to_string())?;
@@ -1615,12 +1615,12 @@ mod prescan_tests {
                 call 0:bv32, 8192:bv64, next
             next: ret
         }")?;
-        let sysv = &arch_x86::SYSV;
+        let sysv = &arch_common::abi::SYSV;
         let narrow = Abi { args: &sysv.args[..1], ..*sysv };
         let bodies = [leaf, wrapper, root];
         let mut catalogs = bodies.each_ref().map(|f| Catalog::inspect(f, sysv));
         let addresses = [4096, 8192, 12288].into_iter().enumerate()
-            .map(|(i, pc)| (Address { context: arch_x86::LONG, pc }, i)).collect();
+            .map(|(i, pc)| (Address { context: arch_common::registers::x86::LONG, pc }, i)).collect();
         let components = [vec![0], vec![1], vec![2]];
         let component = [0, 1, 2];
         let context = RegisterContext { abi: sysv, image: None };
@@ -1651,13 +1651,13 @@ mod prescan_tests {
           done:
             ret
         }}"));
-        let context = RegisterContext { abi: &arch_gba::AAPCS, image: None };
+        let context = RegisterContext { abi: &arch_common::abi::AAPCS, image: None };
         let a_body = caller(4096, 8192)?;
         let b_body = caller(8192, 4096)?;
         let mut a = [Catalog { branches: 1, ..Catalog::default() }, Catalog::inspect(&a_body, context.abi)];
         let mut b = Catalog::inspect(&b_body, context.abi);
         let b_prescan = b.prescan(&b_body, context).expect("issuing body and ABI");
-        let addresses = BTreeMap::from([(Address { context: arch_gba::ARM, pc: 4096 }, 0)]);
+        let addresses = BTreeMap::from([(Address { context: arch_common::registers::gba::ARM, pc: 4096 }, 0)]);
 
         let demands = plan(&mut a, &addresses, &[vec![0], vec![1]], &[0, 1], context.abi,
             |_, a, a_masks, _| {

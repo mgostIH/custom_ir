@@ -2522,8 +2522,8 @@ fn known_caller_arguments_rank_by_the_recorded_abi() -> Result<(), String> {
         register, sites: 1, value: None, constants: vec![1], constants_truncated: false, nonconstant_sites: 0,
         origins: vec![], origins_truncated: false,
     }).collect();
-    let rdi = arch_x86::SYSV.args[0];
-    let rcx = arch_x86::WIN64.args[0];
+    let rdi = arch_common::abi::SYSV.args[0];
+    let rcx = arch_common::abi::WIN64.args[0];
     let mut index = make_index();
     let row = FunctionSummary { caller_arguments: rows([rdi.0, rcx.0]),
         ..function(Pc(0, 0x100), "rank", vec![]) };

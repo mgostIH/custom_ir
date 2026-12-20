@@ -23,7 +23,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use arch_gba::{AAPCS, LR, SP};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{LR, SP};
 use ir_core::ast::{Access, Binary, BlockId, Bits, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width};
 use ir_core::provenance::Address;
 use ir_eval::pure::eval_pure;
@@ -549,9 +550,8 @@ fn pure(inst: &Inst, args: &[Abs], private_stack: bool) -> Vec<Abs> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arch_gba::THUMB;
+    use arch_common::registers::gba::THUMB;
     use ir_core::text::parse;
-
     const ENTRY: Address = Address { context: THUMB, pc: 0x0800_1000 };
 
     fn contract() -> Contract {

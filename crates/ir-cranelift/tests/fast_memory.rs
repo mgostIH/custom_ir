@@ -1,6 +1,8 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, bus::GbaBus};
-use arch_x86::{LONG, X86};
+use arch_common::registers::gba::ARM;
+use arch_gba::{Gba, bus::GbaBus};
+use arch_common::registers::x86::LONG;
+use arch_x86::X86;
 use ir_core::{
     ast::{Access, Bits, Endian, Function, RegId, TrapReason, Width},
     provenance::Address,

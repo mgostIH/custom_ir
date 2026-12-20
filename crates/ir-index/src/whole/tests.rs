@@ -1,7 +1,8 @@
 //! Degraded modes of whole-image indexing that need a faulty run-local cache.
 use super::*;
 use arch_common::Lifted;
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_analysis::discover::discover;
 use ir_core::{provenance::SourceInst, text::parse};
 use std::sync::Arc;
@@ -100,7 +101,7 @@ fn root(entry: Address) -> Result<Discovery, String> {
 
 #[test]
 fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> Result<(),String> {
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let owner = Address { context:ARM,pc:0x100 };
     let callee = Address { context:ARM,pc:0x200 };
     let caller = parse("fn @owner() -> () {
@@ -345,7 +346,7 @@ fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
     let image = [(0x4000, &[1u8; 8][..])];
     let options = BuildOptions { reusable:Some("test"), numeric_readonly:Some(&[]),
         pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
-    let build = |restricted| build_exporting(&entries, &arch_x86::WIN64, &image, Limits::default(), options, |entry| {
+    let build = |restricted| build_exporting(&entries, &arch_common::abi::WIN64, &image, Limits::default(), options, |entry| {
         let mut found = Discovery::default();
         found.static_only_reads = restricted;
         found.functions.insert(entry, parse("fn @store() -> () { entry:
@@ -359,10 +360,10 @@ fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
     let (restricted, _, mut products) = build(true)?;
     assert!(!concrete[0].out_writes.is_empty() && restricted[0].out_writes.is_empty());
     let record = &mut products.components[0];
-    record.validate(&arch_x86::WIN64)?;
+    record.validate(&arch_common::abi::WIN64)?;
     record.members[0].row.out_writes = std::mem::take(&mut concrete[0].out_writes);
     record.summary_digest = record.summary_digest();
-    assert!(record.validate(&arch_x86::WIN64).expect_err("replayed write").contains("static-only"));
+    assert!(record.validate(&arch_common::abi::WIN64).expect_err("replayed write").contains("static-only"));
     Ok(())
 }
 
@@ -375,7 +376,7 @@ fn structural_pe_boundary_survives_pruning_and_failure() -> Result<(), String> {
         pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
     for failed in [false, true] {
         let limits = if failed { Limits { max_blocks_per_function:1, ..Default::default() } } else { Limits::default() };
-        let (rows, _) = build_with_options(&entries, &arch_x86::WIN64, &image, limits, options, |entry| {
+        let (rows, _) = build_with_options(&entries, &arch_common::abi::WIN64, &image, limits, options, |entry| {
             let body = if entry == owner {
                 "fn @owner() -> () { entry: br_if 0:bv1, unreachable, exit
                  unreachable: call 0:bv32, 0x3000:bv64, exit
@@ -409,7 +410,7 @@ fn failed_reload_drops_unsourced_boundaries_before_replay() -> Result<(), String
             numeric_readonly:Some(&[]), pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots),
             ..Default::default() };
         let mut loaded = false;
-        build_exporting(&entries, &arch_x86::WIN64, &[(0x4000, &[1;8])], Limits::default(), options, |entry| {
+        build_exporting(&entries, &arch_common::abi::WIN64, &[(0x4000, &[1;8])], Limits::default(), options, |entry| {
             let body = if entry == owner {
                 if std::mem::replace(&mut loaded, true) { return Err("body unavailable on reload".into()); }
                 "fn @owner() -> () { entry: call 0:bv32, 0x3000:bv64, exit
@@ -439,7 +440,7 @@ fn failed_reload_drops_unsourced_boundaries_before_replay() -> Result<(), String
 #[test]
 fn failed_split_elf_caller_keeps_folded_targets_as_candidates_only() -> Result<(), String> {
     use ir_analysis::discover::{Tails, discover_scoped};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let owner = Address::from(Pc(0,0x2000));
     let target = Address::from(Pc(0,0x3000));
     let direct = Address::from(Pc(0,0x5000));
@@ -976,8 +977,8 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
 
 #[test]
 fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
-    let at = |pc| Address { context: arch_x86::LONG, pc };
+    let abi = &arch_common::abi::WIN64;
+    let at = |pc| Address { context: arch_common::registers::x86::LONG, pc };
     let entries = [0x100, 0x200, 0x300].map(|pc| (at(pc), format!("f{pc}"))).into();
     let source = 0x200u64.to_le_bytes();
     let initial_data = [(0x4000, &[0; 8][..]), (0x5000, source.as_slice())];

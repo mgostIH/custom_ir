@@ -109,7 +109,7 @@ pub(super) fn single_run(
     apply_registers(&guest, &mut cfg, &opts, &mut used)?;
     let entry = if let Some((snapshot, explicit)) = captured {
         let raw = if matches!(image, Image::Real { .. }) {
-            cfg.initial_regs.get(&arch_gba::T).map_or(snapshot.entry, |t| (snapshot.entry & !1) | t.low_u64())
+            cfg.initial_regs.get(&arch_common::registers::gba::T).map_or(snapshot.entry, |t| (snapshot.entry & !1) | t.low_u64())
         } else {
             snapshot.entry
         };
@@ -240,7 +240,7 @@ fn configure_control(
         let (pc, context) = coordinate(stop)?;
         // An untagged cartridge stop PC uses the entry's instruction mode.
         cfg.stop_at = Some(if matches!(guest.image, Image::Real { .. }) && pc & 1 == 0 && context.is_none() {
-            let raw = if entry.context == arch_gba::THUMB { pc | 1 } else { pc };
+            let raw = if entry.context == arch_common::registers::gba::THUMB { pc | 1 } else { pc };
             guest.code_pc(raw, None)?
         } else {
             guest.code_pc(pc, context)?

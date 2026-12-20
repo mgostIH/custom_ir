@@ -184,7 +184,8 @@ mod tests {
     use ir_core::ast::{Bits, RegId, Width};
 
     use super::*;
-    use crate::{Arch, Coord, Epoch, ImageContract, ImageDigest, IrEvalMachine, IrProgram, MemoryMap, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, RunUntil, RuntimeEvent, StateDelta, StateQuery, StopReport};
+    use arch_common::MachineTarget;
+    use crate::{Coord, Epoch, ImageContract, ImageDigest, IrEvalMachine, IrProgram, MemoryMap, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, RunUntil, RuntimeEvent, StateDelta, StateQuery, StopReport};
 
     #[test]
     fn count_limit_reclaims_bytes_and_never_reuses_ids() {
@@ -223,7 +224,7 @@ mod tests {
     const RAX: RegId = RegId(0);
 
     fn machine(epoch: Epoch) -> IrEvalMachine<'static, impl IrProgram<'static>> {
-        let contract = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
+        let contract = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([0; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let initial = PartialState { location: Coord { context: 0, addr: 0x100 }.into(), epoch, regs: [(RAX, Bits::from_u64(Width::B64, 42))].into(), mem: MemoryMap::default(), chase_ends: vec![] };
         let program = |_: Coord| None::<crate::IrUnit<'static>>;
         IrEvalMachine::new(contract, program, initial).expect("machine")

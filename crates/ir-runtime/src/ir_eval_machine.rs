@@ -2,11 +2,13 @@
 
 use std::{collections::{BTreeMap, BTreeSet}, io, time::Instant};
 
-use arch_common::{Exits, Lifted, Transfer};
+use arch_common::{Exits, InstructionPhases, LiftFacts, Lifted, Transfer, TrapClass};
 use ir_core::{ast::{Access, BarrierReason, Binary, Bits, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
-use crate::{AccessKind, AddrSpan, Arch, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, X86_RFLAGS, contract::X86_FLAGS, state::{read_word, relative, word}};
+use arch_common::MachineTarget;
+use arch_common::registers::x86::{FLAGS, RFLAGS};
+use crate::{AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, state::{read_word, relative, word}};
 
 /// One IR entry or lifted instruction bundle. Lift native instructions at their
 /// runtime address, so architectural PC-relative computations need no rewriting.
@@ -20,11 +22,12 @@ pub struct IrUnit<'a> {
     pub provenance: Option<&'a Provenance>,
     /// Abstract IR has no implicit instruction advancement.
     pub native_exits: Option<&'a Exits>,
+    pub facts: Option<&'a LiftFacts>,
 }
 
 impl<'a> From<&'a Function> for IrUnit<'a> {
     fn from(function: &'a Function) -> Self {
-        Self { function, inputs: &[], outputs: &[], provenance: None, native_exits: None }
+        Self { function, inputs: &[], outputs: &[], provenance: None, native_exits: None, facts: None }
     }
 }
 impl<'a> From<&'a Lifted> for IrUnit<'a> {
@@ -35,6 +38,7 @@ impl<'a> From<&'a Lifted> for IrUnit<'a> {
             outputs: &[],
             provenance: Some(&lift.provenance),
             native_exits: Some(&lift.exits),
+            facts: Some(&lift.facts),
         }
     }
 }
@@ -94,10 +98,10 @@ impl Frame<'_> {
             .saturating_add(tree_retained_bytes(self.slot_values.len()))
     }
 
-    fn starts_instruction(&self, arch: Arch, coord: Coord, site: Site) -> bool {
+    fn starts_instruction(&self, coord: Coord, site: Site) -> bool {
         // A delayed branch's final IR stages are attributed back to the
         // branch after its slot. They do not execute the branch a second time.
-        if self.unit.native_exits.is_some() && arch == Arch::MipsO32
+        if self.unit.facts.is_some_and(|f| f.instruction_phases == InstructionPhases::Delayed)
             && coord == self.entry && self.instruction.is_some()
         {
             return false;
@@ -189,11 +193,11 @@ fn bind_slot_args(function: &Function, slots: &mut BTreeSet<ValueId>, edge: &Edg
     }
 }
 
-fn track_slot_results(slots: &mut BTreeSet<ValueId>, inst: &ir_core::ast::Inst, loaded: bool, arch: Arch) {
+fn track_slot_results(slots: &mut BTreeSet<ValueId>, inst: &ir_core::ast::Inst, loaded: bool, arch: MachineTarget) {
     let from_slot = |op: &Operand| matches!(op, Operand::Value(id) if slots.contains(id));
     let derived = loaded || match (&inst.op, inst.args.as_slice()) {
         (Op::Binary(Binary::And), [operand, Operand::Imm(mask)] | [Operand::Imm(mask), operand])
-            if arch == Arch::Gba =>
+            if arch.profile().isa() == arch_common::Isa::Gba =>
         {
             matches!(mask.low_u64(), 0xffff_fffe | 0xffff_fffc) && from_slot(operand)
         }
@@ -336,20 +340,20 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         contract.placement.validate()?;
         let arch = contract.arch;
         let entry = initial.module_coord()?;
-        arch.validate_regs(&initial.regs)?;
-        arch.validate_position(entry, &initial.regs, Some(&contract.placement))?;
-        if arch == Arch::X86_64 && let Some(flags) = initial.regs.get(&X86_RFLAGS) {
+        crate::contract::validate_regs(arch, &initial.regs)?;
+        crate::contract::validate_position(arch, entry, &initial.regs, Some(&contract.placement))?;
+        if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(flags) = initial.regs.get(&RFLAGS) {
             let flags = flags.low_u64();
-            for &(reg, offset) in &X86_FLAGS {
+            for &(reg, offset) in &FLAGS {
                 initial.regs.entry(reg).or_insert_with(|| Bits::from_u64(Width::B1, flags >> offset));
             }
         }
-        let pc = arch.pc_register();
+        let pc = arch.bank().pc;
         let addr = contract.placement.static_to_runtime(entry.addr).ok_or(RuntimeError::InvalidAddress(entry.addr))?;
-        if arch == Arch::Gba && addr > u64::from(u32::MAX) { return Err(RuntimeError::InvalidAddress(addr)); }
-        initial.regs.entry(pc).or_insert_with(|| Bits::from_u64(arch.register_pointer_bits(), addr));
-        if arch == Arch::Gba {
-            initial.regs.entry(arch_gba::T).or_insert_with(|| Bits::from_u64(Width::B1, entry.context.into()));
+        if arch.profile().isa() == arch_common::Isa::Gba && addr > u64::from(u32::MAX) { return Err(RuntimeError::InvalidAddress(addr)); }
+        initial.regs.entry(pc).or_insert_with(|| Bits::from_u64(arch.profile().register_pointer_width(), addr));
+        if arch.profile().isa() == arch_common::Isa::Gba {
+            initial.regs.entry(arch_common::registers::gba::T).or_insert_with(|| Bits::from_u64(Width::B1, entry.context.into()));
         }
         Ok(Self { contract, program, state: Execution { state: initial, auxiliary_regs: BTreeMap::new(), frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
     }
@@ -369,7 +373,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     /// Seed private instrumentation registers, disjoint from architectural
     /// registers. These survive checkpoints but never appear in guest snapshots.
     pub fn with_auxiliary_regs(mut self, regs: BTreeMap<RegId, Bits>) -> Result<Self, RuntimeError> {
-        if let Some(&reg) = regs.keys().find(|&&reg| self.contract.arch.register_width(reg).is_some()) {
+        if let Some(&reg) = regs.keys().find(|&&reg| self.contract.arch.bank().width(reg).is_some()) {
             return Err(RuntimeError::InvalidProgram(self.state.state.module_coord()?, format!("instrumentation shadows architectural register {}", reg.0)));
         }
         self.state.auxiliary_regs = regs;
@@ -394,14 +398,14 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             failure: None,
             return_slot: self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian))),
             read_return_slot: false,
-            gba_mmio: self.contract.arch == Arch::Gba,
+            gba_mmio: self.contract.arch.profile().isa() == arch_common::Isa::Gba,
         }
     }
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
         let invalid = |e| RuntimeError::InvalidProgram(entry, e);
         if !unit.outputs.is_empty() && (unit.outputs.len() != unit.function.returns.len()
-            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.arch.register_width(reg) != Some(width))) {
+            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.arch.bank().width(reg) != Some(width))) {
             return Err(invalid("invalid architectural return bindings".into()));
         }
         let args: Vec<_> = unit.inputs.iter().map(|&reg| read_reg(&self.state.state, self.contract.arch, reg)).collect::<Result<_, _>>()?;
@@ -458,9 +462,9 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
 
     fn set_destination(&mut self, addr: Address, target: TargetAddr) {
         let arch = self.contract.arch;
-        self.state.state.regs.insert(arch.pc_register(), Bits::from_u64(arch.register_pointer_bits(), addr.pc));
-        if arch == Arch::Gba {
-            self.state.state.regs.insert(arch_gba::T, Bits::from_u64(Width::B1, addr.context.0.into()));
+        self.state.state.regs.insert(arch.bank().pc, Bits::from_u64(arch.profile().register_pointer_width(), addr.pc));
+        if arch.profile().isa() == arch_common::Isa::Gba {
+            self.state.state.regs.insert(arch_common::registers::gba::T, Bits::from_u64(Width::B1, addr.context.0.into()));
         }
         self.state.state.location = target;
     }
@@ -537,7 +541,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 }
             }
         }
-        if frame.starts_instruction(self.contract.arch, coord, site) {
+        if frame.starts_instruction(coord, site) {
             self.state.state.location = coord.into();
             self.state.state.epoch.advance()?;
             let mut obs = self.environment(until).observation;
@@ -625,9 +629,9 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 self.state.frame = Some(frame);
             }
             Ok(Step::Exit(Exit::Trap(reason))) => {
+                let class = frame.unit.facts.and_then(|facts| facts.traps.get(&site));
                 let fault = match reason {
-                    TrapReason::Unimplemented if self.contract.arch == Arch::X86_64 && is_syscall(&frame, site) => FaultKind::Syscall,
-                    TrapReason::Arch(8) if self.contract.arch == Arch::MipsO32 && is_mips_syscall(&frame, site) => FaultKind::Syscall,
+                    TrapReason::Unimplemented | TrapReason::Arch(_) if class == Some(&TrapClass::Syscall) => FaultKind::Syscall,
                     TrapReason::Unimplemented => FaultKind::UnmodeledOp,
                     TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState
                         | TrapReason::Arch(_) => FaultKind::Trap(reason),
@@ -700,19 +704,6 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         self.stop(StopReason::StepLimit, fuel)
     }
 }
-
-fn is_syscall(frame: &Frame<'_>, site: Site) -> bool {
-    frame.unit.provenance.and_then(|p| p.get(&site)).and_then(|b| b.first()).is_some_and(|source| {
-        source.bytes.strip_suffix(&[0x0f, 0x05]).is_some_and(|prefix| prefix.iter().all(|byte| matches!(byte, 0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3)))
-    })
-}
-
-fn is_mips_syscall(frame: &Frame<'_>, site: Site) -> bool {
-    frame.unit.provenance.and_then(|p| p.get(&site)).into_iter().flat_map(|bundle| bundle.iter()).any(|source| {
-        <[u8; 4]>::try_from(source.bytes.as_ref()).is_ok_and(|bytes| u32::from_be_bytes(bytes) & 0xfc00_003f == 0x0c)
-    })
-}
-
 fn stop_for(error: RuntimeError) -> Result<StopReason, RuntimeError> {
     Ok(match error {
         RuntimeError::MissingMemorySpan(span) => StopReason::MissingMemorySpan(span),
@@ -749,14 +740,14 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
         self.state.state.select_with(query, |reg| {
             let arch = self.contract.arch;
             let state = &self.state.state;
-            if reg == arch.pc_register() || arch == Arch::Gba && reg == arch_gba::T {
+            if reg == arch.bank().pc || arch.profile().isa() == arch_common::Isa::Gba && reg == arch_common::registers::gba::T {
                 // Capture coordinates describe the stopped instruction, not a
                 // PC already written by one of its in-flight micro-operations.
                 let TargetAddr::Module(coord) = state.location else { return read_reg(state, arch, reg); };
-                let value = if reg == arch.pc_register() {
+                let value = if reg == arch.bank().pc {
                     self.contract.placement.static_to_runtime(coord.addr).ok_or(RuntimeError::InvalidAddress(coord.addr))?
                 } else { u64::from(coord.context) };
-                return Ok(Bits::from_u64(arch.register_width(reg).expect("architectural position register"), value));
+                return Ok(Bits::from_u64(arch.bank().width(reg).expect("architectural position register"), value));
             }
             read_reg(state, arch, reg)
         })
@@ -803,19 +794,19 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
             return Err(RuntimeError::UnsupportedInputPort(port));
         }
         let arch = self.contract.arch;
-        arch.validate_regs(&delta.regs)?;
+        crate::contract::validate_regs(arch, &delta.regs)?;
         let state = &mut self.state.state;
         for (addr, bytes) in &delta.mem { state.mem.check_write(*addr, bytes.len() as u64)?; }
         state.epoch.advance()?;
         for (&reg, value) in &delta.regs { write_reg(state, arch, reg, value.clone()); }
         for (addr, bytes) in &delta.mem { state.mem.write_prechecked(*addr, bytes); }
-        let pc = arch.pc_register();
-        let mode_edit = arch == Arch::Gba && delta.regs.contains_key(&arch_gba::T);
+        let pc = arch.bank().pc;
+        let mode_edit = arch.profile().isa() == arch_common::Isa::Gba && delta.regs.contains_key(&arch_common::registers::gba::T);
         if delta.regs.contains_key(&pc) || mode_edit {
-            let context = if arch == Arch::Gba { state.regs[&arch_gba::T].low_u64() as u32 }
+            let context = if arch.profile().isa() == arch_common::Isa::Gba { state.regs[&arch_common::registers::gba::T].low_u64() as u32 }
                 else { match state.location { TargetAddr::Module(at) => at.context, TargetAddr::External { context, .. } => context } };
             let addr = state.regs[&pc].low_u64();
-            let address = Address { context: ir_core::ast::ContextId(context), pc: addr & if arch == Arch::Gba { if context == 1 { !1 } else { !3 } } else { u64::MAX } };
+            let address = Address { context: ir_core::ast::ContextId(context), pc: addr & if arch.profile().isa() == arch_common::Isa::Gba { if context == 1 { !1 } else { !3 } } else { u64::MAX } };
             let (target, unit) = self.destination(address);
             self.set_destination(address, target);
             self.state.frame = None;
@@ -847,23 +838,23 @@ impl<'a, P: IrProgram<'a>> ReversibleMachine for IrEvalMachine<'a, P> {
     }
 }
 
-fn read_reg(state: &PartialState, arch: Arch, reg: RegId) -> Result<Bits, RuntimeError> {
-    if arch == Arch::X86_64 && reg == X86_RFLAGS {
+fn read_reg(state: &PartialState, arch: MachineTarget, reg: RegId) -> Result<Bits, RuntimeError> {
+    if arch.profile().isa() == arch_common::Isa::X86_64 && reg == RFLAGS {
         let mut bits = state.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?.low_u64();
-        for &(flag, offset) in &X86_FLAGS {
+        for &(flag, offset) in &FLAGS {
             let value = state.regs.get(&flag).ok_or(RuntimeError::MissingRegister(flag))?.low_u64() & 1;
             bits = bits & !(1 << offset) | value << offset;
         }
         return Ok(Bits::from_u64(Width::B64, bits));
     }
     let value = state.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?;
-    arch.validate_reg(reg, value)?;
+    crate::contract::validate_reg(arch, reg, value)?;
     Ok(value.clone())
 }
 
-fn write_reg(state: &mut PartialState, arch: Arch, reg: RegId, value: Bits) {
-    if arch == Arch::X86_64 && reg == X86_RFLAGS {
-        for &(flag, offset) in &X86_FLAGS { state.regs.insert(flag, Bits::from_u64(Width::B1, value.low_u64() >> offset)); }
+fn write_reg(state: &mut PartialState, arch: MachineTarget, reg: RegId, value: Bits) {
+    if arch.profile().isa() == arch_common::Isa::X86_64 && reg == RFLAGS {
+        for &(flag, offset) in &FLAGS { state.regs.insert(flag, Bits::from_u64(Width::B1, value.low_u64() >> offset)); }
     }
     state.regs.insert(reg, value);
 }
@@ -923,10 +914,10 @@ impl Observation<'_> {
         let receiver = relative(word(reg, &read_reg(self.state, self.contract.arch, reg)?)?, offset)?;
         let cell = relative(receiver, vptr_offset.unwrap_or(0))?;
         let arch = self.contract.arch;
-        let endian = if arch == Arch::MipsO32 { Endian::Big } else { Endian::Little };
-        let width = Width::new(arch.stored_pointer_bytes() * 8).expect("supported pointer width");
+        let endian = arch.profile().endian();
+        let width = Width::new(arch.profile().stored_pointer_bytes() * 8).expect("supported pointer width");
         let value = read_word(&self.state.mem, cell, width, endian)?;
-        let value = if arch == Arch::MipsO32 { i64::from(value as i32) as u64 } else { value };
+        let value = if arch.profile().isa() == arch_common::Isa::MipsO32 { i64::from(value as i32) as u64 } else { value };
         let placement = &self.contract.placement;
         let vptr = if placement.contains_runtime_addr(value) {
             ObservedVptr::Module(placement.runtime_to_static(value).ok_or(RuntimeError::InvalidAddress(value))?)
@@ -1042,7 +1033,7 @@ impl Env<'_> {
                     }
                     *slot = bits.clone();
                 } else {
-                    obs.contract.arch.validate_reg(reg, bits)?;
+                    crate::contract::validate_reg(obs.contract.arch, reg, bits)?;
                     write_reg(obs.state, obs.contract.arch, reg, bits.clone());
                 }
             }

@@ -392,8 +392,8 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
     fs::write(&dll, library_dll())?;
     fs::write(&exe, host_exe())?;
     for (format, library, host, module, export, caller, abi) in [
-        ("elf", fixture("libfill.so"), fixture("host.elf"), "libfill.so", "peek", "host_peek", &arch_x86::SYSV),
-        ("pe", dll, exe, "fill.dll", "fill", "call_fill", &arch_x86::WIN64),
+        ("elf", fixture("libfill.so"), fixture("host.elf"), "libfill.so", "peek", "host_peek", &arch_common::abi::SYSV),
+        ("pe", dll, exe, "fill.dll", "fill", "call_fill", &arch_common::abi::WIN64),
     ] {
         let layout = scratch.path(&format!("layout-{format}.index"));
         custom_ir(&[format, &library, "--index-all", "--index-exports", "--index-out", &layout]);
@@ -662,7 +662,7 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     assert_eq!(sites[0].completeness, ir_index::Completeness::Corroborated);
     assert_eq!(sites[0].reason, Some(IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset));
     assert_eq!(sites[0].evidence.slot, Some(ir_index::DispatchSlot { offset: 0, vptr: Some(0) }));
-    let rdi = arch_x86::SYSV.args[0].0;
+    let rdi = arch_common::abi::SYSV.args[0].0;
     let init = row(&lib, "shape_init");
     let ops = init.out_writes.iter().find(|write| write.register == rdi && write.offset == 0).expect("ops out-write");
     assert_eq!(ops.bits, 64);
@@ -870,7 +870,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     };
     let caller = row(&linked, "virtual_call");
     let [init] = caller.linked_initializers.as_slice() else { panic!("{caller:?}") };
-    assert_eq!((init.register, init.offset, init.table), (arch_x86::WIN64.args[0].0, 0, relocate(tables[0].base)));
+    assert_eq!((init.register, init.offset, init.table), (arch_common::abi::WIN64.args[0].0, 0, relocate(tables[0].base)));
     assert!(init.placed, "{init:?}");
     let site = virtual_site(caller);
     assert_eq!(site.targets, [ir_analysis::Pc(method.0, relocate(method.1))]);
@@ -1184,8 +1184,8 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,"load_base":LIBRARY_BASE,
         "contracts":[DECLARED_CALLEE_CONTRACTS]
     }))?)?;
-    let arg = arch_x86::WIN64.args[0].0;
-    let reg = arch_x86::WIN64.results[0].0;
+    let arg = arch_common::abi::WIN64.args[0].0;
+    let reg = arch_common::abi::WIN64.results[0].0;
     let walk = DeclaredMemory::Ranges(vec![DeclaredRange::Walk(DeclaredWalk { walk: arg })]);
     let mut facts = String::new();
     for (name, allocator, mem, allocates) in [

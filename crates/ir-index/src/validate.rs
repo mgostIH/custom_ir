@@ -1264,10 +1264,10 @@ impl Index {
         for &(_, entry @ Pc(context, pc)) in &self.function_aliases {
             windows.validate_entry(entry)?;
             let valid = match contract.isa.as_str() {
-                "x86" => context == arch_x86::LONG.0,
-                "gba" | "arm" => (context == arch_gba::ARM.0 && pc.is_multiple_of(4)
-                    || context == arch_gba::THUMB.0 && pc.is_multiple_of(2)) && u32::try_from(pc).is_ok(),
-                "mips" => (context == arch_mips::MIPS.0 || context == arch_mips::MIPS_FR1.0)
+                "x86" => context == arch_common::registers::x86::LONG.0,
+                "gba" | "arm" => (context == arch_common::registers::gba::ARM.0 && pc.is_multiple_of(4)
+                    || context == arch_common::registers::gba::THUMB.0 && pc.is_multiple_of(2)) && u32::try_from(pc).is_ok(),
+                "mips" => (context == arch_common::registers::mips::MIPS.0 || context == arch_common::registers::mips::MIPS_FR1.0)
                     && pc.is_multiple_of(4) && pc as i32 as i64 as u64 == pc,
                 _ => false,
             };

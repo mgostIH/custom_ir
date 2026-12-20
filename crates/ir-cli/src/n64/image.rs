@@ -1,5 +1,6 @@
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, RuntimeVa, StaticVa, TargetProfile, Window, static_to_file};
-use arch_mips::{MIPS, Vr4300};
+use arch_common::registers::mips::MIPS;
+use arch_mips::Vr4300;
 use ir_core::provenance::Address;
 use std::{fmt, ops::Range, path::Path};
 

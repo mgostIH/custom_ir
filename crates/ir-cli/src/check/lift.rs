@@ -202,7 +202,7 @@ impl BoundImage<'_, '_> {
     ) -> Result<T, String> {
         let code = entry;
         let entry = code.address();
-        let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_gba::THUMB;
+        let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_common::registers::gba::THUMB;
         let root = format!("{:#x}", entry.pc | u64::from(thumb));
         let options = self.options(root.as_str().into(), settings, budget)?;
         if matches!(self.image, Image::Elf(_) | Image::Pe(_)) {

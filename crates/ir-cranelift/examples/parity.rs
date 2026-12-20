@@ -110,7 +110,7 @@ impl Guest<'_> {
                 // Half-ulp tie at 1.0; MXCSR rounds toward +infinity.
                 "xmm0" => 0x4433_2211_3f80_0000,
                 "xmm1" => 0x1122_3344_3380_0000,
-                "t" => u64::from(self.entry.context == arch_gba::THUMB),
+                "t" => u64::from(self.entry.context == arch_common::registers::gba::THUMB),
                 "zero" => 0,
                 _ if reg.id == self.pc => self.entry.pc,
                 _ if reg.id == self.pointer => self.ram_base + 0x40,
@@ -341,8 +341,8 @@ fn main() -> Result<(), String> {
         _ => return Err("usage: parity [--emit-object FILE | --emit-window-object FILE]".into()),
     }
     for (name, context, code) in [
-        ("arm", arch_gba::ARM, ARM),
-        ("thumb", arch_gba::THUMB, THUMB),
+        ("arm", arch_common::registers::gba::ARM, ARM),
+        ("thumb", arch_common::registers::gba::THUMB, THUMB),
     ] {
         Guest {
             name,
@@ -353,7 +353,7 @@ fn main() -> Result<(), String> {
             },
             code,
             ram_base: 0x0200_0000,
-            pc: arch_gba::PC,
+            pc: arch_common::registers::gba::PC,
             pointer: RegId(0),
             count: RegId(1),
             endian: Endian::Little,
@@ -370,7 +370,7 @@ fn main() -> Result<(), String> {
         },
         code: X86,
         ram_base: 0x1_0020_0000,
-        pc: arch_x86::RIP,
+        pc: arch_common::registers::x86::RIP,
         pointer: RegId(7),
         count: RegId(1),
         endian: Endian::Little,
@@ -381,17 +381,17 @@ fn main() -> Result<(), String> {
         name: "mips",
         lifter: &arch_mips::Vr4300,
         entry: Address {
-            context: arch_mips::MIPS,
+            context: arch_common::registers::mips::MIPS,
             pc: 0xffff_ffff_8010_0000,
         },
         code: MIPS,
         ram_base: 0xffff_ffff_8020_0000,
-        pc: arch_mips::PC,
+        pc: arch_common::registers::mips::PC,
         pointer: RegId(1),
         count: RegId(2),
         endian: Endian::Big,
         // The integer fixture checks every GPR, HI, LO and PC, not COP1 state.
-        reg_count: arch_mips::PC.0 + 1,
+        reg_count: arch_common::registers::mips::PC.0 + 1,
     }
     .run()
 }

@@ -1,5 +1,6 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{C, Gba, N, T, THUMB, V, Z, bus::GbaBus};
+use arch_common::registers::gba::{C, N, T, THUMB, V, Z};
+use arch_gba::{Gba, bus::GbaBus};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 

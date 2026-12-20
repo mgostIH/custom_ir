@@ -1,5 +1,5 @@
 use super::*;
-use arch_common::call::ReturnBoundary;
+use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
 use ir_core::{
     ast::{Endian, Operand, Term as ExitTerm},
     verified::DefSite,
@@ -41,7 +41,7 @@ impl Engine<'_> {
             (&entry.regs,entry.ram), (&end.state.regs,end.state.ram), self.path_host.is_some(), true,
             |s, arg| operand(s, &end.locals, arg))?;
         if self.plan.bodies.observation.host.immutable_write == ImmutableWrite::RejectContractViolation
-            && let ReturnBoundary::StackSlot { sp, .. } = boundary {
+            && let ReturnStorage::Stack { sp, .. } = boundary.storage() {
             let size = 8 + u64::from(p.machine_body().ok_or(Refusal::AbiMismatch)?.home);
             let address = low(&mut self.s,entry.regs[&sp],64);
             let mapped = self.mapped(address,size,true);
@@ -64,6 +64,30 @@ pub(crate) fn stack_range_valid(s: &mut sat_smt::Terms, sp: Term, home: u32) -> 
         s.eq(p, full)
     });
     s.and(&[valid, canonical[0], canonical[1]])
+}
+
+/// Interpret the machine rule in solver terms. Never compare a truncated
+/// destination with the low bits of an unrepresentable continuation.
+pub(super) fn token_matches(s: &mut sat_smt::Terms, boundary: ReturnBoundary, raw: Term, resume: Address) -> Term {
+    if s.width(raw) != u32::from(boundary.target().profile().register_pointer_width().bits()) {
+        return s.ff();
+    }
+    match boundary.rule() {
+        TokenRule::Exact { context } => {
+            if context != resume.context { return s.ff(); }
+            eq64(s, raw, resume.pc)
+        }
+        TokenRule::Interwork { arm, thumb, tag_bit, arm_mask, thumb_mask } => {
+            let (mode, mask) = if resume.context == arm { (0, arm_mask) }
+                else if resume.context == thumb { (1, thumb_mask) } else { return s.ff() };
+            let tag = s.extract(raw, tag_bit.into(), tag_bit.into());
+            let correct_mode = eq64(s, tag, mode);
+            let mask = s.bv_u64(mask, s.width(raw));
+            let address = s.bvand(raw, mask);
+            let correct_pc = eq64(s, address, resume.pc);
+            s.and2(correct_mode, correct_pc)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,19 +119,21 @@ pub(super) fn return_condition(
         let after = reg(end, body.sp)?;
         let sp = low(s, sp, 64);
         let after = low(s, after, 64);
-        let modulus = if internal && matches!(boundary,ReturnBoundary::Interwork { .. }) {
+        let modulus = if internal && matches!(boundary.rule(), TokenRule::Interwork { .. }) {
             4 // AAPCS internal link, not an external public interface.
         } else { u64::from(body.stack.modulus) };
         let modulus = s.bv_u64(modulus,64);
         let residue = s.bvurem(sp, modulus);
+        if s.width(pc) < u32::from(boundary.target().profile().register_pointer_width().bits()) {
+            return Err(Refusal::AbiMismatch);
+        }
         let mut valid = vec![
             eq64(s, residue, u64::from(body.stack.residue)),
             eq64(s, ctx, u64::from(resume.context.0)),
             eq64(s, pc, resume.pc),
         ];
-        match boundary {
-            ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
-            ReturnBoundary::StackSlot { adjust: 8, .. } if body.ordinary_ret(site) => {
+        match boundary.storage() {
+            ReturnStorage::Stack { adjust: 8, .. } if body.ordinary_ret(site) => {
                 if canonical { valid.push(stack_range_valid(s, sp, u32::from(body.home))); }
                 let next = add(s, sp, 8);
                 valid.push(s.eq(next, after));
@@ -116,10 +142,9 @@ pub(super) fn return_condition(
                 valid.push(s.eq(raw, slot));
                 valid.push(eq64(s, raw, resume.pc));
             }
-            ReturnBoundary::StackSlot { .. } => return Err(Refusal::AbiMismatch),
-            ReturnBoundary::Link { reg: r, context } => {
-                if context != resume.context
-                    || !def(target).is_some_and(|i| i.op == Op::ReadReg(r, Width::B64))
+            ReturnStorage::Stack { .. } => return Err(Refusal::AbiMismatch),
+            ReturnStorage::Link { reg: r } if matches!(boundary.rule(), TokenRule::Exact { .. }) => {
+                if !def(target).is_some_and(|i| i.op == Op::ReadReg(r, Width::B64))
                 {
                     return Err(Refusal::OpenControl);
                 }
@@ -127,9 +152,9 @@ pub(super) fn return_condition(
                 let word = s.extract(sp, 31, 0);
                 let full = s.sext(word, 32);
                 valid.push(s.eq(sp, full));
-                valid.push(eq64(s, reg(entry, r)?, resume.pc));
+                valid.push(token_matches(s, boundary, reg(entry, r)?, resume));
             }
-            ReturnBoundary::Interwork { reg: r } => {
+            ReturnStorage::Link { reg: r } => {
                 let captured = return_token(context, target, r, def)
                     .ok_or(Refusal::OpenControl)?;
                 let raw = reg(entry, r)?;
@@ -139,13 +164,29 @@ pub(super) fn return_condition(
                 }
                 valid.push(s.eq(raw, actual));
                 valid.push(s.eq(sp, after));
-                let mode = s.extract(raw, 0, 0);
-                valid.push(eq64(s, mode, u64::from(resume.context.0)));
-                let width = s.width(raw);
-                let mask = s.bv_u64(if resume.context.0 == 0 { !3 } else { !1 }, width);
-                let address = s.bvand(raw, mask);
-                valid.push(eq64(s, address, resume.pc));
+                valid.push(token_matches(s, boundary, raw, resume));
             }
         }
         Ok(s.and(&valid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_common::MachineTarget;
+    use ir_core::ast::ContextId;
+
+    #[test]
+    fn narrow_symbolic_links_cannot_prove_full_mips_returns() {
+        let t = MachineTarget::MIPS_O32;
+        let pc = t.pc(ContextId(1), 0x1_8000_0000).expect("wide PC");
+        let boundary = t.return_boundary(pc).expect("FR1");
+        let mut solver = sat_smt::Solver::with_config(Default::default());
+        let narrow = solver.bv_u64(0x8000_0000, 32);
+        let valid = token_matches(&mut solver, boundary, narrow, pc.address());
+        assert_eq!(solver.bool_value(valid), Some(false));
+        let wide = solver.bv_u64(pc.address().pc, 64);
+        let valid = token_matches(&mut solver, boundary, wide, pc.address());
+        assert_eq!(solver.bool_value(valid), Some(true));
+    }
 }

@@ -16,7 +16,7 @@ fn fixture() -> Request {
     let p = Program::supplied(
         at(0),
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         original.clone(),
     )
     .expect("valid symbolic fixture");

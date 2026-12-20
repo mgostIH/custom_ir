@@ -1,6 +1,6 @@
 use std::{borrow::Cow, path::Path};
 
-use arch_gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
+use arch_common::registers::gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
 use gba_image::{Elf, ExecutableRom, FOLDABLE_START, ROM, entry_address, parse_elf, read_images};
 use ir_core::{
     ast::{Bits, Endian, Function, RegId, Width},

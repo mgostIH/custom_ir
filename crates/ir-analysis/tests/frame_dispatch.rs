@@ -1,4 +1,4 @@
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::frame::recover;
 use ir_core::{
     ast::{BlockId, Width},

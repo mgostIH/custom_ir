@@ -104,7 +104,8 @@ use std::{collections::VecDeque, io::{self, Read, Write}};
 
 use ir_core::ast::{Endian, TrapReason};
 
-use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
+use arch_common::MachineTarget;
+use crate::{AccessKind, AddrSpan, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -141,7 +142,7 @@ impl Capabilities {
 
 #[derive(Debug)]
 pub enum Message {
-    Hello { arch: Arch, sha1: ImageDigest, static_base: u64 },
+    Hello { arch: MachineTarget, sha1: ImageDigest, static_base: u64 },
     HelloResponse { contract: ImageContract, capabilities: Capabilities, objects: Vec<LoadedObject> },
     Snapshot(StateQuery),
     SnapshotResponse(PartialState),
@@ -218,12 +219,12 @@ structure!(StateDelta { regs, mem, inputs });
 structure!(WriteDelta { old_bytes, new_bytes });
 structure!(StopReport { location, epoch, reason, steps });
 
-fn validate_location(arch: Arch, location: TargetAddr, regs: &std::collections::BTreeMap<ir_core::ast::RegId, ir_core::ast::Bits>, placement: Option<&Placement>) -> Result<()> {
+fn validate_location(arch: MachineTarget, location: TargetAddr, regs: &std::collections::BTreeMap<ir_core::ast::RegId, ir_core::ast::Bits>, placement: Option<&Placement>) -> Result<()> {
     match location {
-        TargetAddr::Module(coord) => arch.validate_position(coord, regs, placement).map_err(|_| ProtocolError::InvalidValue),
+        TargetAddr::Module(coord) => crate::contract::validate_position(arch, coord, regs, placement).map_err(|_| ProtocolError::InvalidValue),
         TargetAddr::External { context, addr } => {
-            if regs.get(&arch.pc_register()).is_some_and(|pc| pc.low_u64() != addr)
-                || arch == Arch::Gba && (context > 1 || regs.get(&arch_gba::T).is_some_and(|mode| mode.low_u64() != u64::from(context))) {
+            if regs.get(&arch.bank().pc).is_some_and(|pc| pc.low_u64() != addr)
+                || arch.profile().isa() == arch_common::Isa::Gba && (context > 1 || regs.get(&arch_common::registers::gba::T).is_some_and(|mode| mode.low_u64() != u64::from(context))) {
                 return Err(ProtocolError::InvalidValue);
             }
             Ok(())
@@ -368,7 +369,27 @@ union!(Message, ProtocolError::UnknownMessage, {
     0x0a => ReleaseCheckpoint(id), 0x8a => ReleaseCheckpointResponse,
     0xff => Error(error),
 });
-union!(Arch, invalid, { 1 => X86_64, 2 => Gba, 3 => MipsO32 });
+// v4 has exactly three concrete adapter identities. In particular a PE or
+// explicitly raw x86 image cannot silently cross an ELF adapter handshake.
+impl Wire for MachineTarget {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        let tag = match *self {
+            Self::X86_SYSV => 1u8,
+            Self::GBA => 2,
+            Self::MIPS_O32 => 3,
+            _ => return Err(ProtocolError::InvalidValue),
+        };
+        tag.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        match u8::get(input)? {
+            1 => Ok(Self::X86_SYSV),
+            2 => Ok(Self::GBA),
+            3 => Ok(Self::MIPS_O32),
+            _ => Err(ProtocolError::InvalidValue),
+        }
+    }
+}
 union!(Endian, invalid, { 0 => Little, 1 => Big });
 union!(Capability, invalid, { 0 => Observe, 1 => Mutate, 2 => Reversible, 3 => HardwareWatchpoint });
 union!(MemoryOp, invalid, { 0 => Read, 1 => Write });
@@ -422,7 +443,7 @@ union!(ProtocolError, invalid, {
 #[derive(Debug)]
 enum WireError {
     InvalidDigest,
-    ArchitectureMismatch { expected: Arch, actual: Arch },
+    ArchitectureMismatch { expected: MachineTarget, actual: MachineTarget },
     DigestMismatch { expected: ImageDigest, actual: ImageDigest },
     StaticPlacementMismatch { expected: u64, actual: u64 },
     RuntimePlacementMismatch { expected: u64, actual: u64 },
@@ -561,19 +582,19 @@ impl Wire for RuntimeError {
     }
 }
 
-pub fn write_message(out: &mut impl Write, arch: Arch, message: &Message) -> std::result::Result<(), RuntimeError> {
+pub fn write_message(out: &mut impl Write, arch: MachineTarget, message: &Message) -> std::result::Result<(), RuntimeError> {
     write_encoded(out, arch, |encoder| message.put(encoder))
 }
 
-pub(super) fn write_snapshot(out: &mut impl Write, arch: Arch, query: &StateQuery) -> std::result::Result<(), RuntimeError> {
+pub(super) fn write_snapshot(out: &mut impl Write, arch: MachineTarget, query: &StateQuery) -> std::result::Result<(), RuntimeError> {
     write_encoded(out, arch, |encoder| { 0x02u8.put(encoder)?; query.put(encoder) })
 }
 
-pub(super) fn write_apply(out: &mut impl Write, arch: Arch, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
+pub(super) fn write_apply(out: &mut impl Write, arch: MachineTarget, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
     write_encoded(out, arch, |encoder| { 0x07u8.put(encoder)?; delta.put(encoder) })
 }
 
-fn write_encoded(out: &mut impl Write, arch: Arch, encode: impl FnOnce(&mut Encoder) -> Result<()>) -> std::result::Result<(), RuntimeError> {
+fn write_encoded(out: &mut impl Write, arch: MachineTarget, encode: impl FnOnce(&mut Encoder) -> Result<()>) -> std::result::Result<(), RuntimeError> {
     let mut encoder = Encoder::new(arch);
     encode(&mut encoder)?;
     write_frame(out, &encoder.bytes)
@@ -594,7 +615,7 @@ fn write_frame(out: &mut impl Write, bytes: &[u8]) -> std::result::Result<(), Ru
 
 /// Serialize directly from the server queue. No observation is removed until
 /// the page has been encoded and completely written.
-pub(super) fn write_event_page(out: &mut impl Write, arch: Arch, events: &VecDeque<RuntimeEvent>) -> std::result::Result<usize, RuntimeError> {
+pub(super) fn write_event_page(out: &mut impl Write, arch: MachineTarget, events: &VecDeque<RuntimeEvent>) -> std::result::Result<usize, RuntimeError> {
     let mut encoder = Encoder::new(arch);
     encoder.raw(&[0x86, 0, 0, 0, 0, 0])?;
     let mut count = 0;
@@ -621,7 +642,7 @@ pub(super) fn write_event_page(out: &mut impl Write, arch: Arch, events: &VecDeq
 
 /// Decode a frame without a session placement. Use `read_for_contract` to
 /// additionally verify architectural PC values against canonical coordinates.
-pub fn read_message(input: &mut impl Read, arch: Arch) -> std::result::Result<Option<Message>, RuntimeError> {
+pub fn read_message(input: &mut impl Read, arch: MachineTarget) -> std::result::Result<Option<Message>, RuntimeError> {
     read_expected(input, arch, None, |_| true)
 }
 
@@ -630,7 +651,7 @@ pub fn read_for_contract(input: &mut impl Read, contract: &ImageContract) -> std
     read_expected(input, contract.arch, Some(&contract.placement), |_| true)
 }
 
-pub(super) fn read_expected(input: &mut impl Read, arch: Arch, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
+pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
     let mut header = [0; HEADER_BYTES];
     loop {
         match input.read(&mut header[..1]) {

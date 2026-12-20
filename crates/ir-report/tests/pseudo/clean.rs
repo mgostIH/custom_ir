@@ -241,7 +241,7 @@ entry:
     %v: bv32 = read_mem[bv32, le, align=1] %p
     ret %v
 }}")).render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
-            (FrameContract::AbiPrivateLocals, &arch_gba::AAPCS));
+            (FrameContract::AbiPrivateLocals, &arch_common::abi::AAPCS));
         assert!(text.contains("0x11223344:bv32;") && !text.contains("return (0x11223344:bv32)")
             && (text.contains("= *") || text.contains("= local_")), "{addr}: {text}");
     }
@@ -271,7 +271,7 @@ resume:
     %reload: bv32 = read_mem[bv32, be, align=4] %p
     ret %reload
 }}")).render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
-            (FrameContract::AbiPrivateLocals, &arch_mips::O32));
+            (FrameContract::AbiPrivateLocals, &arch_common::abi::O32));
         assert!(text.contains("require_aligned(") && text.contains(&format!(", {align})")) && text.contains("trap[4]"), "{text}");
         assert_eq!(text.contains("return (%0);"), forward, "{text}");
     }

@@ -40,9 +40,8 @@ pub fn u64_at(data: &[u8], at: usize) -> u64 {
 
 pub fn canonical_span(start: u64, size: u64) -> bool {
     let Some(end) = start.checked_add(size) else { return false };
-    arch_x86::canonical(start) && (size == 0 || (arch_x86::canonical(end - 1) && start >> 47 == (end - 1) >> 47))
+    arch_common::registers::x86::canonical(start) && (size == 0 || (arch_common::registers::x86::canonical(end - 1) && start >> 47 == (end - 1) >> 47))
 }
-
 pub fn insert_slot<T: Copy + Ord + std::fmt::LowerHex>(slots: &mut BTreeMap<T, T>, start: T, end: T, what: &str) -> Result<(), String> {
     if slots.range(..end).next_back().is_some_and(|(_, &prev_end)| prev_end > start) {
         return Err(format!("overlapping {what} at RVA {start:#x}"));

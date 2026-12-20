@@ -2,7 +2,8 @@
 
 use std::{collections::{BTreeSet, VecDeque}, io::{Read, Write}};
 
-use crate::{Arch, Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
+use arch_common::MachineTarget;
+use crate::{Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
 use crate::journal::check_epoch;
 
 pub mod protocol;
@@ -45,7 +46,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         self.send(|writer, arch| write_message(writer, arch, &request), tag, response)
     }
 
-    fn send<T>(&mut self, request: impl FnOnce(&mut W, Arch) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+    fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         if self.closed { return Err(ProtocolError::Closed.into()); }
         if let Err(error) = request(&mut self.writer, self.contract.arch) {
             // Encoding happens before any write. Only an I/O failure makes the
@@ -73,7 +74,7 @@ fn require(caps: Capabilities, capability: Capability) -> Result<(), RuntimeErro
     if caps.supports(capability) { Ok(()) } else { Err(RuntimeError::UnsupportedCapability(capability)) }
 }
 
-fn required(input: &mut impl Read, arch: Arch, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
+fn required(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
     read_expected(input, arch, placement, allowed)?.ok_or(ProtocolError::Closed.into())
 }
 
@@ -175,7 +176,7 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Mutate)?;
-        self.contract.arch.validate_regs(&delta.regs)?;
+        crate::contract::validate_regs(self.contract.arch, &delta.regs)?;
         self.send(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, |message| matches!(message, Message::ApplyResponse).then_some(()))
     }
 }

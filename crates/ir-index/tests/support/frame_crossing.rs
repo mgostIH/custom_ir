@@ -26,7 +26,7 @@ pub const SP: u64 = 0x7ff8;
 
 pub fn at(pc: u64) -> Address {
     Address {
-        context: arch_x86::LONG,
+        context: arch_common::registers::x86::LONG,
         pc,
     }
 }
@@ -172,7 +172,7 @@ impl Fixture {
                     at(pc),
                     Program::mapped(
                         MachineKind::X86Win64Pe32Plus,
-                        &arch_x86::WIN64,
+                        &arch_common::abi::WIN64,
                         &arch_x86::assume_canonical_memory_and_control_targets(),
                         pc,
                         (file, IMAGE, code),
@@ -213,10 +213,10 @@ impl Fixture {
         let expected = if self.variant.publish { self.arg } else { 42 };
         let contract = Contract {
             registers: [
-                (arch_x86::RSP, fixed(sp)),
+                (arch_common::registers::x86::RSP, fixed(sp)),
                 (RegId(1), fixed(self.arg)),
                 (RegId(10), free()),
-                (arch_x86::RIP, free()),
+                (arch_common::registers::x86::RIP, free()),
             ]
             .into(),
             regions: vec![
@@ -270,7 +270,7 @@ impl Fixture {
             depth: usize,
         ) -> Result<Option<Address>, String> {
             assert!(depth < 4);
-            let sp = ram.regs[&arch_x86::RSP].low_u64() as usize;
+            let sp = ram.regs[&arch_common::registers::x86::RSP].low_u64() as usize;
             let token = u64::from_le_bytes(*ram.bytes[sp..].first_chunk().ok_or("short stack")?);
             let mut m = Executable::new(code[&entry].original().function())?.start(&[])?;
             for _ in 0..96 {
@@ -282,7 +282,7 @@ impl Fixture {
                     Exit::Call(a) => assert_eq!(run(code, a, ram, depth + 1)?, None),
                     Exit::IndirectJump(target) => {
                         assert_eq!(target, at(token));
-                        assert_eq!(ram.regs[&arch_x86::RSP].low_u64(), sp as u64 + 8);
+                        assert_eq!(ram.regs[&arch_common::registers::x86::RSP].low_u64(), sp as u64 + 8);
                         return Ok(None);
                     }
                     other @ (Exit::Return(_) | Exit::Trap(_)) => {
@@ -298,7 +298,7 @@ impl Fixture {
         };
         ram.bytes[TABLE as usize..TABLE as usize + 16].copy_from_slice(&self.table);
         ram.regs
-            .insert(arch_x86::RSP, Bits::from_u64(Width::B64, SP + 48));
+            .insert(arch_common::registers::x86::RSP, Bits::from_u64(Width::B64, SP + 48));
         ram.regs.insert(RegId(3), Bits::from_u64(Width::B64, 0));
         let target = run(code, at(OWNER), &mut ram, 0)?.ok_or("no dispatch")?;
         assert_eq!(

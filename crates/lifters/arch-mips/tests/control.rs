@@ -1,6 +1,7 @@
 mod common;
 use arch_common::{Lifted, Lifter, Window};
-use arch_mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC, Vr4300};
+use arch_common::registers::mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC};
+use arch_mips::Vr4300;
 use common::{run, run_observed_in_context};
 use ir_core::{
     MemoryContract,
@@ -8,6 +9,19 @@ use ir_core::{
     provenance::{Address, Site},
 };
 use ir_eval::{Event, Exit};
+
+#[test]
+fn slot_syscall_is_attributed_to_the_slot() -> Result<(), String> {
+    use arch_common::{InstructionPhases, TrapClass};
+    let unit = lift(0x1000, &[0x03e0_0008, 0x0000_004c])?;
+    assert_eq!(unit.facts.instruction_phases, InstructionPhases::Delayed);
+    let mut traps = unit.facts.traps.iter().filter(|(_, class)| **class == TrapClass::Syscall);
+    let (&site, _) = traps.next().expect("slot syscall");
+    assert_eq!(unit.provenance[&site][0].address, at(0x1004));
+    let breakpoint = lift(0x1000, &[0x0000_000d])?;
+    assert!(breakpoint.facts.traps.values().any(|&class| class == TrapClass::Architectural));
+    Ok(())
+}
 
 fn i(op: u32, rs: u32, rt: u32, k: i16) -> u32 {
     op << 26 | rs << 21 | rt << 16 | u32::from(k as u16)

@@ -1,4 +1,5 @@
-use super::{Options, Target};
+use super::Options;
+use arch_common::MachineTarget;
 use arch_common::{Abi, Lifted};
 use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
 use ir_report::dossier::Image;
@@ -27,7 +28,7 @@ pub(super) fn project_contract(
 }
 
 pub(super) struct Input<'a> {
-    pub target: Target,
+    pub target: MachineTarget,
     pub abi: &'a Abi<'a>,
     pub image: Image<'a>,
     pub decode_admission: super::DecodeAdmission<'a>,
@@ -397,10 +398,10 @@ pub(super) fn build(
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
     let unrestricted_project = project.is_none_or(|p| p.manifest.code.is_empty() && p.manifest.memory.is_empty());
-    build.unrestricted_catalog = !matches!(target, Target::Gba) && !rtti_truncated
+    build.unrestricted_catalog = target.profile().isa() != arch_common::Isa::Gba && !rtti_truncated
         && options.entries.is_empty() && options.symbols.is_empty() && !options.index.max_functions_explicit && unrestricted_project;
-    build.all_image_roots = (!matches!(target, Target::Gba)).then_some(entry_coverage && build.unrestricted_catalog && project.is_none());
-    let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+    build.all_image_roots = (target.profile().isa() != arch_common::Isa::Gba).then_some(entry_coverage && build.unrestricted_catalog && project.is_none());
+    let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.bank().register(reg).map(|r| r.width), &mut contracts)?;
     let allocators = ir_index::driver::declared_allocators(project);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
     // The addresses imports are bound to are this image's own too: a value
@@ -419,13 +420,13 @@ pub(super) fn build(
         prior.1 = prior.1.max(next.1);
         true
     });
-    semantic.memory_regions = if matches!(target, Target::Gba) {
+    semantic.memory_regions = if target.profile().isa() == arch_common::Isa::Gba {
         ir_index::GlobalRegion::gba().to_vec()
     } else {
         data_ranges.iter().map(|&(start, end)| ir_index::GlobalRegion { start, end }).collect()
     };
     semantic.assumptions = AnalysisAssumptions {
-        frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
+        frame, assume_aligned_loads: options.assume_aligned_loads && (target.profile().isa() == arch_common::Isa::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,
         sat_indirect: options.index_sat_indirect, leaf_vtables: leaf_vtables.is_some(),
         observed_vptr_stability: options.observed_vptr_stability,
@@ -476,7 +477,7 @@ pub(super) fn build(
     let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
         // A cartridge ELF can name layout-only offsets. Preserve those names
         // for inspection, but do not use them to promote integers to addresses.
-        !matches!(target, Target::Gba) || data_ranges.partition_point(|&(start, _)| start <= addr)
+        target.profile().isa() != arch_common::Isa::Gba || data_ranges.partition_point(|&(start, _)| start <= addr)
             .checked_sub(1).is_some_and(|i| addr < data_ranges[i].1)
     }).collect();
     build.object_bases = Some(&object_bases);
@@ -514,7 +515,7 @@ pub(super) fn build(
             if let Some((pe, dispatch)) = &pe_calls && let Ok(Some(unit)) = &mut unit
                 && matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_)) && !hinted(at) {
                 ir_analysis::discover::bind_external_call(unit, abi, dispatch, |slot, pc|
-                    pe.eager_binding(slot) == Some(pc) && !modeled(Address { context: arch_x86::LONG, pc }));
+                    pe.eager_binding(slot) == Some(pc) && !modeled(Address { context: arch_common::registers::x86::LONG, pc }));
             }
             decode_time.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
             unit
@@ -719,7 +720,7 @@ fn failed_leaf_truncates_slots_and_invalidates_empty_stamps() {
 #[test]
 fn conflicting_prefix_drops_whole_factory_but_preserves_the_import() {
     use ir_analysis::{Pc, codeptr::flow::{ExportFlow, Stamp}, memory::Freshness};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let mut linking = Linking::default();
     let mut semantic = SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
     let place = Placement { start: 0, end: 0x1000, window: 0x2000 };

@@ -115,10 +115,10 @@ pub(crate) enum Abi {
 impl Abi {
     pub(crate) fn frame(self) -> &'static arch_common::Abi<'static> {
         match self {
-            Self::O32 => &arch_mips::O32,
-            Self::Aapcs => &arch_gba::AAPCS,
-            Self::Sysv => &arch_x86::SYSV,
-            Self::Win64 => &arch_x86::WIN64,
+            Self::O32 => &arch_common::abi::O32,
+            Self::Aapcs => &arch_common::abi::AAPCS,
+            Self::Sysv => &arch_common::abi::SYSV,
+            Self::Win64 => &arch_common::abi::WIN64,
         }
     }
 

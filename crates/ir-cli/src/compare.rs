@@ -179,8 +179,8 @@ impl SideRequest {
             (Some(_), Some(_)) => return Err("choose symbol or entry, not both".into()),
         };
         let mode = self.mode.as_deref().map(|m| match m {
-            "arm" => Ok(arch_gba::ARM),
-            "thumb" => Ok(arch_gba::THUMB),
+            "arm" => Ok(arch_common::registers::gba::ARM),
+            "thumb" => Ok(arch_common::registers::gba::THUMB),
             _ => Err(format!("expected arm or thumb, got {m:?}")),
         }).transpose()?;
         Ok(Input { ir: self.ir, image, gba_elf: self.gba_elf, gba_rom: self.gba_rom, mode, target, receipts: self.receipts, keep_raw: false })
@@ -376,7 +376,7 @@ fn resolve_gba_root<'a>(
         }
     };
     Ok(check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         ir_index::overlay::PcSelector { pc: address.pc, context: Some(address.context.0) },
     )?)))
 }
@@ -450,8 +450,8 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                     "gba-elf" => input.gba_elf = Some(value),
                     "gba-rom" => input.gba_rom = Some(value),
                     "mode" => input.mode = Some(match value.as_str() {
-                        "arm" => arch_gba::ARM,
-                        "thumb" => arch_gba::THUMB,
+                        "arm" => arch_common::registers::gba::ARM,
+                        "thumb" => arch_common::registers::gba::THUMB,
                         _ => return Err(format!("expected arm or thumb, got {value:?}")),
                     }),
                     "receipts" => input.receipts = Some(value),
@@ -627,7 +627,7 @@ fn compare_with_axioms_cli(
     };
     let (l_prog, l_plan, l_descs, l_ro) = load_side(left_src, left_ax)?;
     let (r_prog, r_plan, r_descs, r_ro) = load_side(right_src, right_ax)?;
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
     let mut registers = std::collections::BTreeMap::new();
     for r in abi.args.iter().chain(abi.results).chain(abi.callee_saved) {
@@ -647,7 +647,7 @@ fn compare_with_axioms_cli(
         let mut parts = spec.split(':');
         let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
         let sp = check::register(sp_name, Some(lifter))?;
-        if sp != arch_x86::RSP {
+        if sp != arch_common::registers::x86::RSP {
             return Err("--axioms in compare currently requires rsp as the --private-stack register".into());
         }
         let bytes = parts.next().and_then(|v| v.parse::<usize>().ok()).ok_or("invalid --private-stack frame size")?;
@@ -679,11 +679,11 @@ fn compare_with_axioms_cli(
     let sp_entry = stack_base + stack_size as u64 - 8;
     // Must be a valid 48-bit canonical address (bit 47 == 0).
     let token = 0x0000_0000_0040_9000_u64;
-    registers.insert(arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+    registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
     for spec in &o.init_reg {
         let (name, val_str) = spec.split_once(':').ok_or("expected REG:HEX for --init-reg")?;
         let reg = check::register(name, Some(lifter))?;
-        if reg == arch_x86::RSP {
+        if reg == arch_common::registers::x86::RSP {
             return Err("--init-reg cannot override rsp under --axioms (return token is bound to entry rsp)".into());
         }
         let w = lifter.register(reg).ok_or_else(|| format!("unknown register width for {name}"))?.width;
@@ -759,7 +759,7 @@ fn compare_with_axioms_cli(
         registers,
         regions,
         outputs,
-        binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_x86::LONG, pc: token }),
+        binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_common::registers::x86::LONG, pc: token }),
         binary_bus: Bus::Flat,
         spec_bus: Bus::Flat,
         site_axioms: l_plan,
@@ -811,7 +811,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     let abi = match &sources[0] {
         Source::Ir(_) => None,
         Source::Machine(img, ..) => Some(bound(img).abi()),
-        Source::Gba(..) => Some(&arch_gba::AAPCS),
+        Source::Gba(..) => Some(&arch_common::abi::AAPCS),
     };
     let arch = abi.map(|a| if a.name == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter });
     let reg = |name| check::register(name, arch);

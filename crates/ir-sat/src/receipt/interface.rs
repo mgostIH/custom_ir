@@ -119,7 +119,7 @@ impl Request {
         contract.regions.sort_by_key(|r| r.base);
         contract.calls = None;
         let stack_return = program.machine_body().is_some() && contract.binary_exit == BinaryExit::Return;
-        if stack_return && !matches!(program.boundary(), arch_common::call::ReturnBoundary::StackSlot { .. }) {
+        if stack_return && !matches!(program.boundary().map(|b| b.storage()), Some(arch_common::call::ReturnStorage::Stack { .. })) {
             return Err(Refusal::AbiMismatch);
         }
         if stack_return {

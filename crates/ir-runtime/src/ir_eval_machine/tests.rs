@@ -1,10 +1,18 @@
 use super::*;
 use crate::{Epoch, ImageDigest, MemoryMap, Placement, engines::{BoundaryKind, DiffConfig, DiffSide, DifferentialReport, DivergenceKind, StackWindow, diff_exec, find_branch_divergence}};
-use arch_common::Window;
+use arch_common::{Window, Lifter, Isa};
+
+fn lifter(target: MachineTarget) -> &'static dyn Lifter {
+    match target.profile().isa() {
+        Isa::X86_64 => &arch_x86::X86,
+        Isa::Gba => &arch_gba::Gba,
+        Isa::MipsO32 => &arch_mips::Vr4300,
+    }
+}
 use ir_core::ast::{Binding, Block, BlockId, Edge, Inst, Op, ValueId};
 
 const ENTRY: Coord = Coord { context: 0, addr: 0x80 };
-const SP: RegId = arch_x86::RSP;
+const SP: RegId = arch_common::registers::x86::RSP;
 const RAX: RegId = RegId(0);
 const RDI: RegId = RegId(7);
 const RETURN: ReturnBoundary = ReturnBoundary::StackSlot { sp: SP, offset: 0, width: Width::B64, endian: Endian::Little };
@@ -14,7 +22,7 @@ const DATA: u64 = 0x7100_0000_0000;
 fn n(width: Width, value: u64) -> Operand { Operand::Imm(Bits::from_u64(width, value)) }
 
 fn contract() -> ImageContract {
-    ImageContract { arch: Arch::X86_64, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } }
+    ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } }
 }
 
 fn program(insts: Vec<Inst>, term: Term) -> BTreeMap<Coord, Function> {
@@ -44,7 +52,7 @@ fn native_x86_pie_returns_to_stack_token_and_preserves_runtime_data() {
     image.placement = Placement { static_base: 0x5555_5555_4000, runtime_base: 0x5600_0000_0000, mapping_spans: vec![AddrSpan { start: 0x5600_0000_0010, len: 16 }] };
     let static_base = image.placement.static_base;
     let at = |rva| Coord { context: 0, addr: static_base + rva };
-    let lift = |rva, bytes: &[u8]| image.arch.lifter().lift(Window { address: Coord { context: 0, addr: image.placement.runtime_base + rva }.into(), bytes }).expect("native lift");
+    let lift = |rva, bytes: &[u8]| lifter(image.arch).lift(Window { address: Coord { context: 0, addr: image.placement.runtime_base + rva }.into(), bytes }).expect("native lift");
     let program = BTreeMap::from([(at(0x10), lift(0x10, &[0x48, 0x89, 0x07])), (at(0x13), lift(0x13, &[0xc3]))]);
     let mut machine = IrEvalMachine::new(image, &program, initial(at(0x10))).expect("replay");
     let id = machine.install(watch()).expect("watch data");
@@ -56,9 +64,9 @@ fn native_x86_pie_returns_to_stack_token_and_preserves_runtime_data() {
     let target = TargetAddr::External { context: 0, addr: runtime_return };
     assert_eq!(stop.reason, StopReason::Returned(target));
     assert_eq!(stop.location, target);
-    let state = machine.snapshot(&StateQuery { regs: vec![SP, arch_x86::RIP], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("returned snapshot");
+    let state = machine.snapshot(&StateQuery { regs: vec![SP, arch_common::registers::x86::RIP], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("returned snapshot");
     assert_eq!(state.location, target);
-    assert_eq!(state.regs[&arch_x86::RIP].low_u64(), runtime_return);
+    assert_eq!(state.regs[&arch_common::registers::x86::RIP].low_u64(), runtime_return);
     assert_eq!(state.regs[&SP].low_u64(), STACK + 8);
     assert_eq!(state.mem.read_exact(DATA, 8), Ok(9u64.to_le_bytes().to_vec()));
     let events = machine.drain_events().expect("observations");
@@ -174,14 +182,14 @@ fn call_boundary_and_transfer_use_the_taken_destination() {
     let callee = Coord { addr: 0x200, ..ENTRY };
     let mut body = BTreeMap::from([(ENTRY, caller), (callee, Function { name: "callee".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![write_inst(DATA, n(Width::B64, 17))], term: Term::Return(vec![]) }] })]);
     let mut seed = initial(ENTRY);
-    seed.regs.insert(X86_RFLAGS, Bits::from_u64(Width::B64, 0x203));
+    seed.regs.insert(RFLAGS, Bits::from_u64(Width::B64, 0x203));
     let mut m = IrEvalMachine::new(contract(), &body, seed).expect("machine");
-    let id = m.install(ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RAX, X86_RFLAGS, arch_x86::CF]), Projection::TransferTarget], mode: ProbeMode::Stream }).expect("scalar call samples");
+    let id = m.install(ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RAX, RFLAGS, arch_common::registers::x86::CF]), Projection::TransferTarget], mode: ProbeMode::Stream }).expect("scalar call samples");
     assert_eq!(m.run(RunUntil::Trigger(id)).expect("stop before callee body").reason, StopReason::ProbeHit(id));
     let events = m.drain_events().expect("call events");
     assert!(matches!(events[0].payload, EventPayload::Transfer { dst: TargetAddr::Module(dst), kind: TransferKind::DirectCall, .. } if dst == callee));
     assert!(matches!(&events[1].payload, EventPayload::CallSample { site: ENTRY, callee: TargetAddr::Module(t), regs, .. }
-        if *t == callee && regs[&RAX] == 9 && regs[&X86_RFLAGS] == 0x203 && regs[&arch_x86::CF] == 1));
+        if *t == callee && regs[&RAX] == 9 && regs[&RFLAGS] == 0x203 && regs[&arch_common::registers::x86::CF] == 1));
     assert_eq!(events[0].epoch, events[1].epoch);
     assert_eq!(m.run(RunUntil::Exit).expect("return to root").reason, StopReason::Exited(0));
     body.remove(&callee);
@@ -202,15 +210,15 @@ fn abstract_return_restores_the_architectural_pc_before_continuation_reads() {
     let mut body = program(vec![], Term::Call { context: n(Width::B32, 0), target: n(Width::B64, callee.addr), continuation: Edge { block: BlockId(1), args: vec![] } });
     let pc = Binding { id: ValueId(0), width: Width::B64 };
     body.get_mut(&ENTRY).expect("caller").blocks.push(Block { params: vec![], insts: vec![
-        Inst { op: Op::ReadReg(arch_x86::RIP, Width::B64), results: vec![pc], args: vec![] },
+        Inst { op: Op::ReadReg(arch_common::registers::x86::RIP, Width::B64), results: vec![pc], args: vec![] },
         Inst { op: Op::WriteReg(RAX, Width::B64), results: vec![], args: vec![Operand::Value(pc.id)] },
     ], term: Term::Return(vec![]) });
     body.insert(callee, Function { name: "callee".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] });
     let mut machine = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("replay");
     assert_eq!(machine.run(RunUntil::Exit).expect("complete").reason, StopReason::Exited(0));
-    let state = machine.snapshot(&StateQuery { regs: vec![RAX, arch_x86::RIP], mem_spans: vec![] }).expect("caller state");
+    let state = machine.snapshot(&StateQuery { regs: vec![RAX, arch_common::registers::x86::RIP], mem_spans: vec![] }).expect("caller state");
     assert_eq!(state.regs[&RAX].low_u64(), ENTRY.addr);
-    assert_eq!(state.regs[&RAX], state.regs[&arch_x86::RIP]);
+    assert_eq!(state.regs[&RAX], state.regs[&arch_common::registers::x86::RIP]);
 }
 
 #[test]
@@ -219,7 +227,7 @@ fn link_boundary_matches_captured_target_and_rejects_rewritten_link() {
     let dst = Coord { context: 1, addr: 0x600 };
     let body = program(vec![], Term::IndirectJump { context: n(Width::B32, 1), target: n(Width::B32, dst.addr) });
     let mut c = contract();
-    c.arch = Arch::Gba;
+    c.arch = MachineTarget::GBA;
     let mut initial = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
     initial.regs.insert(link, Bits::from_u64(Width::B32, dst.addr | 1));
     let mut m = IrEvalMachine::new(c.clone(), &body, initial.clone()).expect("link replay");
@@ -246,7 +254,7 @@ fn changing_rip_selects_a_new_unit_without_running_the_old_body() {
     let mut p = program(vec![write_inst(DATA, n(Width::B64, 1))], Term::Return(vec![]));
     p.insert(after, Function { name: "redirect".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![write_inst(DATA, n(Width::B64, 2))], term: Term::Return(vec![]) }] });
     let mut m = IrEvalMachine::new(contract(), &p, initial(ENTRY)).expect("machine");
-    m.apply(&StateDelta { regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, after.addr))].into(), ..StateDelta::default() }).expect("redirect");
+    m.apply(&StateDelta { regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, after.addr))].into(), ..StateDelta::default() }).expect("redirect");
     assert_eq!(m.run(RunUntil::Exit).expect("redirected exit").location, after.into());
     let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] };
     assert_eq!(m.snapshot(&query).expect("written value").mem.read_exact(DATA, 8), Ok(2u64.to_le_bytes().to_vec()));
@@ -255,7 +263,7 @@ fn changing_rip_selects_a_new_unit_without_running_the_old_body() {
 #[test]
 fn syscall_and_host_io_are_explicit_execution_boundaries() {
     let c = contract();
-    let system = c.arch.lifter().lift(Window { address: ENTRY.into(), bytes: &[0x0f, 0x05] }).expect("syscall provenance");
+    let system = lifter(c.arch).lift(Window { address: ENTRY.into(), bytes: &[0x0f, 0x05] }).expect("syscall provenance");
     let lifts = BTreeMap::from([(ENTRY, system)]);
     let mut m = IrEvalMachine::new(c.clone(), &lifts, initial(ENTRY)).expect("machine");
     assert_eq!(m.run(RunUntil::Exit).expect("syscall frontier").reason, StopReason::Fault(FaultKind::Syscall));
@@ -293,7 +301,7 @@ fn branches_and_diff_detect_a_changed_write_without_losing_entry_capture() {
 
 fn lift(c: &ImageContract, at: Coord, bytes: &[u8]) -> Lifted {
     let runtime = c.placement.static_to_runtime(at.addr).expect("mapped runtime address");
-    c.arch.lifter().lift(Window { address: Coord { addr: runtime, ..at }.into(), bytes }).expect("lift unit")
+    lifter(c.arch).lift(Window { address: Coord { addr: runtime, ..at }.into(), bytes }).expect("lift unit")
 }
 
 fn sparse(coord: Coord, regs: impl IntoIterator<Item = (RegId, Bits)>) -> PartialState {
@@ -335,7 +343,7 @@ fn raw_pie_target_cannot_alias_a_static_return() {
 
 #[test]
 fn gba_unaligned_transfers_use_physical_bus_addresses_and_rotate_load() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let load_at = Coord { addr: 0x0800_0000, ..ENTRY };
     let store_at = Coord { addr: load_at.addr + 4, ..load_at };
     let body = BTreeMap::from([(load_at, lift(&c, load_at, &0xe591_0000u32.to_le_bytes())), (store_at, lift(&c, store_at, &0xe582_0000u32.to_le_bytes()))]);
@@ -354,7 +362,7 @@ fn gba_unaligned_transfers_use_physical_bus_addresses_and_rotate_load() {
 
 #[test]
 fn mips_link_match_uses_pre_slot_target_and_each_instruction_is_observed_once() {
-    let c = ImageContract { arch: Arch::MipsO32, ..contract() };
+    let c = ImageContract { arch: MachineTarget::MIPS_O32, ..contract() };
     let slot = Coord { addr: ENTRY.addr + 4, ..ENTRY };
     let lr = RegId(31);
     // jr $ra; addiu $ra,$ra,4
@@ -382,7 +390,7 @@ fn all_fetched_bytes_are_mapped_including_executed_delay_slot() {
     let mut m = IrEvalMachine::new(c, &body, initial(ENTRY)).expect("machine");
     let stop = m.run(RunUntil::Exit).expect("incomplete native fetch");
     assert_eq!((stop.steps, stop.reason), (0, StopReason::MissingMemorySpan(AddrSpan { start: ENTRY.addr + 2, len: 1 })));
-    let c = ImageContract { arch: Arch::MipsO32, placement: Placement { mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 6 }], ..contract().placement }, ..contract() };
+    let c = ImageContract { arch: MachineTarget::MIPS_O32, placement: Placement { mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 6 }], ..contract().placement }, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[3, 0xe0, 0, 8, 0x27, 0xff, 0, 4]))]);
     let lr = RegId(31);
     let mut m = IrEvalMachine::new(c, &body, sparse(ENTRY, [(lr, Bits::from_u64(Width::B64, 0x300))])).expect("MIPS");
@@ -423,27 +431,27 @@ fn bare_ir_return_cannot_fabricate_architectural_return_and_binds_abstract_resul
 
 #[test]
 fn thumb_stack_return_uses_tag_and_the_actual_loaded_ssa_token() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
-    let mut seed = sparse(ENTRY, [(arch_gba::SP, Bits::from_u64(Width::B32, 0x200))]);
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
+    let mut seed = sparse(ENTRY, [(arch_common::registers::gba::SP, Bits::from_u64(Width::B32, 0x200))]);
     seed.mem.insert(0x200, vec![1, 6, 0, 0], true).expect("tagged token");
     let original = Binding { id: ValueId(0), width: Width::B32 };
     let masked = Binding { id: ValueId(1), width: Width::B32 };
     let read = Inst { op: Op::ReadMem(Access { width: Width::B32, endian: Endian::Little, align: 1 }), results: vec![original], args: vec![n(Width::B32, 0x200)] };
     let mask = Inst { op: Op::Binary(ir_core::ast::Binary::And), results: vec![masked], args: vec![Operand::Value(original.id), n(Width::B32, 0xffff_fffe)] };
-    let sp = Inst { op: Op::WriteReg(arch_gba::SP, Width::B32), results: vec![], args: vec![n(Width::B32, 0x204)] };
+    let sp = Inst { op: Op::WriteReg(arch_common::registers::gba::SP, Width::B32), results: vec![], args: vec![n(Width::B32, 0x204)] };
     let destination = TargetAddr::External { context: 1, addr: 0x600 };
     for (target, expected) in [(Operand::Value(masked.id), StopReason::Returned(destination)),
         (n(Width::B32, 0x600), StopReason::ExternalBoundary(Boundary::ExternalJump(destination)))] {
         let body = program(vec![read.clone(), mask.clone(), sp.clone()], Term::IndirectJump { context: n(Width::B32, 1), target });
         let mut m = IrEvalMachine::new(c.clone(), &body, seed.clone()).expect("machine");
-        let boundary = ReturnBoundary::StackSlot { sp: arch_gba::SP, offset: 0, width: Width::B32, endian: Endian::Little };
+        let boundary = ReturnBoundary::StackSlot { sp: arch_common::registers::gba::SP, offset: 0, width: Width::B32, endian: Endian::Little };
         assert_eq!(m.run(RunUntil::Return(boundary)).expect("stack boundary").reason, expected);
     }
 }
 
 #[test]
 fn mips_pointer_sampling_reads_four_big_endian_bytes_and_sign_extends() {
-    let c = ImageContract { arch: Arch::MipsO32, ..contract() };
+    let c = ImageContract { arch: MachineTarget::MIPS_O32, ..contract() };
     let receiver = RegId(4);
     let sample = 0x8123_4567u32;
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[0, 0, 0, 0x0c]))]);
@@ -457,7 +465,7 @@ fn mips_pointer_sampling_reads_four_big_endian_bytes_and_sign_extends() {
 
 #[test]
 fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
-    for (arch, initial_context, target_context) in [(Arch::Gba, 0, 1), (Arch::MipsO32, 1, 1)] {
+    for (arch, initial_context, target_context) in [(MachineTarget::GBA, 0, 1), (MachineTarget::MIPS_O32, 1, 1)] {
         let c = ImageContract { arch, ..contract() };
         let at = Coord { context: initial_context, ..ENTRY };
         let target = Coord { context: target_context, addr: ENTRY.addr + 8 };
@@ -465,8 +473,8 @@ fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
         let f = body.remove(&ENTRY).expect("entry fixture");
         body.insert(target, f);
         let mut m = IrEvalMachine::new(c, &body, sparse(at, [])).expect("machine");
-        let mut regs = BTreeMap::from([(arch.pc_register(), Bits::from_u64(arch.register_pointer_bits(), target.addr))]);
-        if arch == Arch::Gba { regs.insert(arch_gba::T, Bits::from_u64(Width::B1, 1)); }
+        let mut regs = BTreeMap::from([(arch.bank().pc, Bits::from_u64(arch.profile().register_pointer_width(), target.addr))]);
+        if arch.profile().isa() == arch_common::Isa::Gba { regs.insert(arch_common::registers::gba::T, Bits::from_u64(Width::B1, 1)); }
         m.apply(&StateDelta { regs, ..StateDelta::default() }).expect("redirect");
         assert_eq!(m.snapshot(&StateQuery::default()).expect("position").location, target.into());
         assert_eq!(m.run(RunUntil::Exit).expect("target entry").reason, StopReason::Exited(0));
@@ -475,8 +483,8 @@ fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
 
 #[test]
 fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
-    let flag = arch_x86::CF;
-    let regs = [(X86_RFLAGS, Bits::from_u64(Width::B64, 0)), (flag, Bits::from_u64(Width::B1, 1))];
+    let flag = arch_common::registers::x86::CF;
+    let regs = [(RFLAGS, Bits::from_u64(Width::B64, 0)), (flag, Bits::from_u64(Width::B1, 1))];
     let body = program(vec![], Term::Return(vec![]));
     assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, regs.clone())), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
     assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, [(flag, Bits::from_u64(Width::B8, 1))])), Err(RuntimeError::RegisterWidth { reg, .. }) if reg == flag));
@@ -484,8 +492,8 @@ fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
     assert!(matches!(m.apply(&StateDelta { regs: regs.into(), ..StateDelta::default() }), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
     let bad = ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RegId(32)])], mode: ProbeMode::Break };
     assert!(matches!(m.install(bad), Err(RuntimeError::InvalidProbe)));
-    let s = m.snapshot(&StateQuery { regs: vec![flag, X86_RFLAGS], mem_spans: vec![] }).expect("unchanged flags");
-    assert_eq!(s.regs[&flag].low_u64(), s.regs[&X86_RFLAGS].low_u64() & 1);
+    let s = m.snapshot(&StateQuery { regs: vec![flag, RFLAGS], mem_spans: vec![] }).expect("unchanged flags");
+    assert_eq!(s.regs[&flag].low_u64(), s.regs[&RFLAGS].low_u64() & 1);
 }
 
 #[test]
@@ -505,7 +513,7 @@ fn uncaptured_probe_projection_does_not_stop_a_committed_store() {
 
 #[test]
 fn thumb_paired_call_observes_one_instruction_not_a_suffix_entry() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let start = Coord { context: 1, addr: 0x0800_0000 };
     let suffix = Coord { addr: start.addr + 2, ..start };
     let body = BTreeMap::from([(start, lift(&c, start, &[0, 0xf0, 0, 0xf8]))]);
@@ -521,10 +529,10 @@ fn thumb_paired_call_observes_one_instruction_not_a_suffix_entry() {
 #[test]
 fn coincident_taken_and_not_taken_targets_keep_their_control_semantics() {
     // All three branches explicitly target the same address as their not-taken exit.
-    let x86 = ([0x75, 0].to_vec(), arch_x86::ZF, Width::B1, 0, 1);
-    let gba = (0x1aff_ffffu32.to_le_bytes().to_vec(), arch_gba::Z, Width::B1, 0, 1);
+    let x86 = ([0x75, 0].to_vec(), arch_common::registers::x86::ZF, Width::B1, 0, 1);
+    let gba = (0x1aff_ffffu32.to_le_bytes().to_vec(), arch_common::registers::gba::Z, Width::B1, 0, 1);
     let mips = (vec![0x14, 0x80, 0, 1, 0, 0, 0, 0], RegId(4), Width::B64, 1, 0);
-    for (arch, (bytes, reg, width, taken_value, skipped_value)) in [(Arch::X86_64, x86), (Arch::Gba, gba), (Arch::MipsO32, mips)] {
+    for (arch, (bytes, reg, width, taken_value, skipped_value)) in [(MachineTarget::X86_SYSV, x86), (MachineTarget::GBA, gba), (MachineTarget::MIPS_O32, mips)] {
         let c = ImageContract { arch, ..contract() };
         let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &bytes))]);
         let target = TargetAddr::External { context: 0, addr: ENTRY.addr + bytes.len() as u64 };
@@ -537,28 +545,28 @@ fn coincident_taken_and_not_taken_targets_keep_their_control_semantics() {
 
 #[test]
 fn explicit_link_return_to_the_next_instruction_is_not_fallthrough() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]); // BX LR
     let addr = ENTRY.addr + 4;
-    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let seed = sparse(ENTRY, [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, addr))]);
     let mut m = IrEvalMachine::new(c, &body, seed).expect("native link return");
-    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR });
     assert_eq!(m.run(run).expect("executed BX").reason, StopReason::Returned(TargetAddr::External { context: 0, addr }));
 }
 
 #[test]
 fn queue_full_preserves_breakpoint_before_the_paired_return() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]);
     let addr = ENTRY.addr + 64;
-    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let seed = sparse(ENTRY, [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, addr))]);
     let mut m = IrEvalMachine::new(c, &body, seed).expect("native link replay");
     let probe = m.install(ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: TransferKind::IndirectJump }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Break }).expect("break on the return");
     let prior = RuntimeEvent { epoch: Epoch(0), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } };
     // A prior batch leaves room for the transfer, but not its accompanying stop.
     let cost = prior.retained_bytes();
     for _ in 1..(MAX_QUEUED_EVENT_BYTES / cost) { m.events.push(prior.clone()); }
-    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR });
     assert!(matches!(m.run(run), Err(RuntimeError::EventQueueFull)));
     let prior = m.drain_events().expect("drain prior observations");
     assert!(matches!(prior.last().map(|e| &e.payload), Some(EventPayload::Transfer { .. })));
@@ -568,10 +576,10 @@ fn queue_full_preserves_breakpoint_before_the_paired_return() {
 
 #[test]
 fn stream_overflow_does_not_hide_a_later_break_on_the_same_return() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]); // BX LR
     let addr = ENTRY.addr + 64;
-    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let seed = sparse(ENTRY, [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, addr))]);
     let mut m = IrEvalMachine::new(c, &body, seed).expect("native link replay");
     let stream = ProbeSpec::transfer(ENTRY, TransferKind::IndirectJump);
     let first = m.install(stream.clone()).expect("stream the return");
@@ -584,7 +592,7 @@ fn stream_overflow_does_not_hide_a_later_break_on_the_same_return() {
     for _ in 0..MAX_QUEUED_EVENT_BYTES / prior.retained_bytes() {
         m.events.push(prior.clone());
     }
-    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR });
     assert!(matches!(m.run(run), Err(RuntimeError::EventQueueFull)));
     let events = m.drain_events().expect("drain prior observations");
     assert_eq!(events.last(), Some(&prior));
@@ -595,20 +603,20 @@ fn stream_overflow_does_not_hide_a_later_break_on_the_same_return() {
 
 #[test]
 fn conditional_fallthrough_is_not_an_external_jump_or_link_return() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0x1a00_0002u32.to_le_bytes()))]); // BNE
-    let boundary = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    let boundary = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR });
     let fallthrough = ENTRY.addr + 4;
     for (zero, boundary) in [
         (1, Boundary::UnmappedCode(TargetAddr::External { context: 0, addr: fallthrough })),
         (0, Boundary::ExternalJump(TargetAddr::External { context: 0, addr: ENTRY.addr + 16 })),
     ] {
-        let regs = [(arch_gba::LR, Bits::from_u64(Width::B32, fallthrough)), (arch_gba::Z, Bits::from_u64(Width::B1, zero))];
+        let regs = [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, fallthrough)), (arch_common::registers::gba::Z, Bits::from_u64(Width::B1, zero))];
         let mut m = IrEvalMachine::new(c.clone(), &body, sparse(ENTRY, regs)).expect("ARM replay");
-        assert!(m.run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR })).is_ok_and(|stop| stop.reason == StopReason::ExternalBoundary(boundary)));
+        assert!(m.run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR })).is_ok_and(|stop| stop.reason == StopReason::ExternalBoundary(boundary)));
     }
     let body = program(vec![], Term::Return(vec![]));
-    let mut m = IrEvalMachine::new(c, &body, sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, fallthrough))])).expect("abstract replay");
+    let mut m = IrEvalMachine::new(c, &body, sparse(ENTRY, [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, fallthrough))])).expect("abstract replay");
     assert_eq!(m.run(boundary).expect("reject SSA return").reason, StopReason::Fault(FaultKind::ReturnAddressMismatch));
 }
 
@@ -637,7 +645,7 @@ fn stack_token_flows_only_through_the_taken_ssa_block_parameter_edges() {
 
 #[test]
 fn gba_standalone_ir_uses_explicit_access_and_native_io_stops_before_writing() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let ram = 0x0200_0000;
     let io = 0x0400_0000;
     let store = Inst { op: Op::WriteMem(Access { width: Width::B32, endian: Endian::Big, align: 1 }), results: vec![], args: vec![n(Width::B32, ram + 1), n(Width::B32, 0x1234_5678)] };
@@ -660,15 +668,15 @@ fn gba_standalone_ir_uses_explicit_access_and_native_io_stops_before_writing() {
 #[test]
 fn replay_rejects_conflicting_entry_pc_and_machine_mode() {
     let body = program(vec![], Term::Return(vec![]));
-    for (arch, context) in [(Arch::X86_64, 0), (Arch::MipsO32, 1), (Arch::Gba, 1)] {
+    for (arch, context) in [(MachineTarget::X86_SYSV, 0), (MachineTarget::MIPS_O32, 1), (MachineTarget::GBA, 1)] {
         let c = ImageContract { arch, placement: Placement { runtime_base: 0x2000, ..contract().placement }, ..contract() };
         let at = Coord { context, ..ENTRY };
-        let pc = arch.pc_register();
-        let seed = |value| sparse(at, [(pc, Bits::from_u64(arch.register_pointer_bits(), value))]);
+        let pc = arch.bank().pc;
+        let seed = |value| sparse(at, [(pc, Bits::from_u64(arch.profile().register_pointer_width(), value))]);
         assert!(matches!(IrEvalMachine::new(c.clone(), &body, seed(at.addr)), Err(RuntimeError::InconsistentPosition(coord)) if coord == at));
         assert!(IrEvalMachine::new(c.clone(), &body, seed(0x2000 + at.addr)).is_ok());
-        if arch == Arch::Gba {
-            let mode = sparse(at, [(arch_gba::T, Bits::from_u64(Width::B1, 0))]);
+        if arch.profile().isa() == arch_common::Isa::Gba {
+            let mode = sparse(at, [(arch_common::registers::gba::T, Bits::from_u64(Width::B1, 0))]);
             assert!(matches!(IrEvalMachine::new(c, &body, mode), Err(RuntimeError::InconsistentPosition(coord)) if coord == at));
         }
     }
@@ -715,11 +723,11 @@ fn queued_event_budget_stops_repeat_captures_and_recovers_after_drain() {
 
 #[test]
 fn diff_distinguishes_external_arm_and_thumb_returns_with_the_same_address() {
-    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let c = ImageContract { arch: MachineTarget::GBA, ..contract() };
     let addr = 0x600;
     let body = program(vec![], Term::IndirectJump { context: n(Width::B32, 1), target: n(Width::B32, addr) });
-    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr | 1))]);
-    let goal = ReturnBoundary::LinkRegister { reg: arch_gba::LR };
+    let seed = sparse(ENTRY, [(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, addr | 1))]);
+    let goal = ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR };
     let mut live = IrEvalMachine::new(c.clone(), &body, seed).expect("Thumb return");
     let report = diff_exec(&mut live, |s| Ok(ReturnReport(IrEvalMachine::new(c.clone(), &body, s)?, Some(TargetAddr::External { context: 0, addr }))), goal, &DiffConfig::default()).expect("wrong mode");
     assert_eq!(report, DifferentialReport::StoppedAtBoundary { side: DiffSide::Ir, kind: BoundaryKind::Fault(FaultKind::ReturnAddressMismatch) });

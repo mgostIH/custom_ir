@@ -1,3 +1,4 @@
+use arch_common::MachineTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -6,7 +7,9 @@ use std::{
 };
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
-use arch_gba::{AAPCS, ARM, THUMB, assume_aligned_loads};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::assume_aligned_loads;
 use gba_image::{
     Elf, ExecutableRom, HEADER_END, Images, Mappings, ROM, ROM_END,
     allocated, parse_elf, read_images, read_mappings, rom_bytes,
@@ -18,7 +21,7 @@ use object::{
     Object, ObjectSection, ObjectSymbol, SectionIndex, SectionKind, elf::STT_FUNC,
 };
 
-use super::{Inspection, options::Options, target::{Target, hex_digest}};
+use super::{Inspection, options::Options, target::hex_digest};
 
 pub(super) const QUERY_LABEL: &str = "GBA cartridge ELF";
 pub(super) const QUERY_ORIGIN: &str = "GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
@@ -76,7 +79,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
     let cartridge = ExecutableRom::new(&elf, &rom)?;
     let catalog = cartridge.function_catalog();
     let digest = hex_digest(image_sha1(&rom));
-    let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
+    let callee_index = super::load_index(options, MachineTarget::GBA, Some(&digest))?;
     {
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()
             && !(options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty())))
@@ -134,7 +137,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
                 else { spans.push((start, end)); }
             }
             let map = cartridge_map(&cartridge, &catalog, true)?;
-            return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+            return super::index::build(out,options,super::index::Input {target:MachineTarget::GBA,abi:&AAPCS,
                 verified_entry: &|at| catalog.contains_key(&at),
                 entry_coverage:false,
                 decode_admission: super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() },
@@ -147,7 +150,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         let fn_scopes = cartridge_scopes(&catalog);
         let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
         let r = super::inspect_static(out, options, Inspection {
-            label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
+            label: QUERY_LABEL, target: MachineTarget::GBA, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
                 readonly_contract: Default::default(),

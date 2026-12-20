@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifter, Window};
-use arch_x86::{LONG, RSP, SYSV, WIN64, X86, assume_canonical_memory_and_control_targets};
+use arch_common::registers::x86::{LONG, RSP};
+use arch_common::abi::{SYSV, WIN64};
+use arch_x86::{X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     analyze,
     effects::summarize,
@@ -691,7 +693,7 @@ fn x86_realigned_locals_and_entry_spills_stay_disjoint() -> Result<(), String> {
     use ir_analysis::frame::RealignedAnchor;
     for (abi, exit, home) in [
         (&WIN64, REALIGNED_EXIT, "48 89 75 10 be 01 00 00 00 48 8b 75 10 "),
-        (&arch_x86::SYSV, "c9 c3", ""), // leave; ret
+        (&arch_common::abi::SYSV, "c9 c3", ""), // leave; ret
     ] {
         // Aligned SSE store/load occupy their own 16-byte slot at aligned SP - 32.
         let hex = format!("{REALIGNED_START}{home}{REALIGNED_ALLOC}0f 29 44 24 20 0f 28 44 24 20 {REALIGNED_BODY}{exit}");
@@ -736,7 +738,7 @@ fn x86_realigned_locals_fail_closed_on_unproved_frames() -> Result<(), String> {
     ] {
         let hex = format!("{REALIGNED_START}{alloc}{REALIGNED_BODY}{body_end}{exit}");
         let f = lift(assume_canonical_memory_and_control_targets(), CALLEE, &hex)?;
-        for abi in [&WIN64, &arch_x86::SYSV] {
+        for abi in [&WIN64, &arch_common::abi::SYSV] {
             let frame = recover_with_contract(&f, abi, FrameContract::AbiPrivateLocals)?;
             assert!(frame.realigned_anchor().is_none() && frame.realigned_slots.is_empty()
                 && frame.machine_returns.is_empty() && !frame.preserved_registers.contains(&RBP),
@@ -753,7 +755,7 @@ fn x86_realigned_call_home_space_is_not_a_private_local() -> Result<(), String> 
         48 89 44 24 18 48 89 44 24 38 e8 00 10 00 00 \
         48 8b 44 24 18 48 03 44 24 38 {REALIGNED_EXIT}");
     let f = lift(assume_canonical_memory_and_control_targets(), CALLEE, &hex)?;
-    for (abi, low) in [(&WIN64, SlotLifetime::Escaping), (&arch_x86::SYSV, SlotLifetime::NonEscaping)] {
+    for (abi, low) in [(&WIN64, SlotLifetime::Escaping), (&arch_common::abi::SYSV, SlotLifetime::NonEscaping)] {
         let frame = recover_with_contract(&f, abi, FrameContract::AbiPrivateLocals)?;
         assert_eq!(frame.machine_returns.len(), 1, "{}: {f}", abi.name);
         assert_eq!(frame.realigned_slots[&(-40, Width::B64)].lifetime, low, "{}", abi.name);

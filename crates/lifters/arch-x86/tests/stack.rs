@@ -1,7 +1,6 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_x86::{
-    GP, LONG, RIP, SS, X86, ZF, assume_canonical_memory, assume_canonical_memory_and_control_targets,
-};
+use arch_common::registers::x86::{LONG, RIP, ZF};
+use arch_x86::{GP, SS, X86, assume_canonical_memory, assume_canonical_memory_and_control_targets,};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 

@@ -1,5 +1,7 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
 use ir_analysis::{
     AccessKind, Claim, Direction, Field, Inferred, Origin, Strength, Tag, Witnesses, analyze,
     analyze_with_provenance,

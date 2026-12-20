@@ -870,7 +870,6 @@ name = "gba-image"
 version = "0.1.0"
 dependencies = [
  "arch-common",
- "arch-gba",
  "ir-core",
  "object 0.41.0",
 ]

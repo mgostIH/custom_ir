@@ -4,7 +4,8 @@
 //! Reply: OK/ERR NZCV/T R0..R15 RAM accesses [error]; one line in either direction.
 //! `--fold-readonly` appends an executed literal-fold count before any error.
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB, bus::GbaBus, cpu::RegisterFile};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{Gba, bus::GbaBus, cpu::RegisterFile};
 use ir_analysis::value::optimize_with_rule_packs;
 use ir_core::{
     ast::{Bits, RegId, Width},

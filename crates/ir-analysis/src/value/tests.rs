@@ -361,7 +361,8 @@ fn narrowed_loop_covers_concrete_wrap_borrow_and_overflow_paths() -> Result<(), 
 #[test]
 fn thumb_rotated_halfword_table_index_does_not_assume_a_valid_id() -> Result<(), String> {
     use arch_common::{Lifter, Window};
-    use arch_gba::{Gba, THUMB};
+    use arch_common::registers::gba::THUMB;
+    use arch_gba::Gba;
     use ir_core::provenance::Address;
     use std::collections::BTreeMap;
 

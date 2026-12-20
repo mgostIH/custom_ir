@@ -95,7 +95,7 @@ fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
     let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
-    let at = |i| Address { context: arch_gba::ARM, pc: gba_image::ROM + 4 * i };
+    let at = |i| Address { context: arch_common::registers::gba::ARM, pc: gba_image::ROM + 4 * i };
     for i in 0..(MAX_FUNCTIONS / 2) as u64 {
         resolver.resolve(at(i))?;
         resolver.analysis_body(at(i));
@@ -117,7 +117,7 @@ fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
     let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
-    let entry = Address { context: arch_gba::THUMB, pc: gba_image::HEADER_END };
+    let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::HEADER_END };
     let caller = CallerFacts::new(&mut resolver, entry)?;
     let second_halfword = Pc::from(Address { pc: entry.pc + 6, ..entry });
     let block = caller.sites[&second_halfword].expect("one native BL");
@@ -135,7 +135,7 @@ fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
     let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
-    let entry = Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START };
+    let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START };
     let caller = CallerFacts::new(&mut resolver, entry)?;
     let site = Site {
         caller: entry.into(),
@@ -172,7 +172,7 @@ fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> R
     let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
-    let at = |offset| Address { context: arch_gba::THUMB, pc: gba_image::FOLDABLE_START + offset };
+    let at = |offset| Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START + offset };
     let mut caller = CallerFacts::new(&mut resolver, at(0))?;
     let site = Site {
         caller: at(0).into(),

@@ -8,7 +8,8 @@ use crate::{
     layout::Layout,
     model::{Affine, AffineKind, SketchFields},
 };
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_core::{
     ast::{BlockId, RegId, Width},
     provenance::{Address, Site, SourceInst},

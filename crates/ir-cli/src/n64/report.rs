@@ -1,5 +1,6 @@
 use arch_common::Lifter;
-use arch_mips::{O32, Vr4300};
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use ir_analysis::{Node, view::IrView, effects::{self, MemoryRegion, RegionBase}, frame::{FrameContract, SlotLifetime}, globals, layout::Layout, slice::{Seed, SliceGraph}};
 use ir_report::dossier::Input;
 use ir_core::{
@@ -131,7 +132,7 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         let fp = instructions.clone().filter(|i| matches!(i.op, Op::Fp(_))).count();
         let cop1 = instructions.filter(|i| {
             matches!(i.op, Op::ReadReg(r, _) | Op::WriteReg(r, _)
-                if (arch_mips::FPR0.0..=arch_mips::FCSR.0).contains(&r.0))
+                if (arch_common::registers::mips::FPR0.0..=arch_common::registers::mips::FCSR.0).contains(&r.0))
         }).count();
         if fp != 0 || cop1 != 0 {
             writeln!(out, "  Local COP1: {fp} floating operations; {cop1} FPR/FCSR accesses")?;

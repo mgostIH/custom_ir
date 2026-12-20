@@ -2280,7 +2280,7 @@ mod tests {
                 indirect_jump {context}:bv32, %target
             }}"))?;
             let verified = VerifiedFunction::verify(&f).map_err(|error| error.to_string())?;
-            let request = FrameRequest::new(&verified, &arch_x86::SYSV, FrameContract::StrictFlatMemory);
+            let request = FrameRequest::new(&verified, &arch_common::abi::SYSV, FrameContract::StrictFlatMemory);
             assert_eq!(evaluate_return(request, BlockId(0)), expected);
         }
         Ok(())
@@ -2295,8 +2295,8 @@ mod tests {
             indirect_jump 1:bv32, %target
         }")?;
         let verified = VerifiedFunction::verify(&f).map_err(|error| error.to_string())?;
-        let request = FrameRequest::new(&verified, &arch_gba::AAPCS, FrameContract::default());
-        assert_eq!(evaluate_return(request.at_context(arch_gba::THUMB), BlockId(0)),
+        let request = FrameRequest::new(&verified, &arch_common::abi::AAPCS, FrameContract::default());
+        assert_eq!(evaluate_return(request.at_context(arch_common::registers::gba::THUMB), BlockId(0)),
             ReturnVerdict::Open(FrameFrontier::ConditionalLinkBit(true)));
         Ok(())
     }
@@ -2329,7 +2329,7 @@ mod tests {
                 {before_jump}
                 indirect_jump 0:bv32, %target
             }}"))?;
-            let frame = recover(&f, &arch_x86::WIN64)?;
+            let frame = recover(&f, &arch_common::abi::WIN64)?;
             assert_eq!(frame.slots[&(16, Width::B64)].lifetime, SlotLifetime::Escaping);
             assert!(!frame.scoped.iter().any(|web| web.offset == 16));
         }
@@ -2346,7 +2346,7 @@ mod tests {
             write_mem[bv32, be, align=1] %last, 2:bv32
             ret
         }")?;
-        let frame = recover(&f, &arch_mips::O32)?;
+        let frame = recover(&f, &arch_common::abi::O32)?;
         for offset in [0, 12] {
             assert_eq!(frame.slots[&(offset, Width::B32)].kind, SlotKind::Incoming);
         }

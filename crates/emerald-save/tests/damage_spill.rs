@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use arch_gba::{AAPCS, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
 use gba_image::{ExecutableRom, ROM, ROM_END, parse_elf, read_images, rom_bytes};
 use ir_analysis::mem2reg::promote;
 use ir_core::{ast::{Bits, Endian, Function, Op, RegId, Width}, provenance::{Address, Provenance, Site}};

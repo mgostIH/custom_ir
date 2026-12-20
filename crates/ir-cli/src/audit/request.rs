@@ -232,7 +232,7 @@ fn query_pc_selectors_round_trip_without_guessing_a_mode() -> Result<(), String>
         assert_eq!(plain.context, None);
         assert_eq!(plain.resolve(7), Pc(7, seed));
         assert_eq!(selector.arm(), selector);
-        assert_eq!(plain.arm().resolve(7), Pc(if seed & 1 == 0 { 7 } else { arch_gba::THUMB.0 }, seed & !1));
+        assert_eq!(plain.arm().resolve(7), Pc(if seed & 1 == 0 { 7 } else { arch_common::registers::gba::THUMB.0 }, seed & !1));
         let short = PcSelector { pc: seed & 0xffff_ffff, context: Some(context) };
         let extended = short.mips()?;
         assert_eq!(extended.resolve(7), Pc(context, seed as i32 as i64 as u64));

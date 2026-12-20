@@ -6,8 +6,8 @@ use super::*;
 
 mod cleanup;
 
-const GBA_CALLER: Address = Address { context: arch_gba::THUMB, pc: 0x0800_0100 };
-const GBA_HELPER: Address = Address { context: arch_gba::THUMB, pc: 0x0800_0120 };
+const GBA_CALLER: Address = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0100 };
+const GBA_HELPER: Address = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0120 };
 #[derive(Default)]
 struct Probe {
     regs: BTreeMap<RegId, Bits>,
@@ -37,7 +37,7 @@ fn provenance(site: Site, at: Address) -> Provenance {
 
 #[test]
 fn actual_native_leaf_can_narrow_call_inputs_unless_discovery_is_incomplete() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let external = Address { pc: 0x0800_0140, ..GBA_HELPER };
     let next = Address { pc: external.pc + 2, ..external };
     let units = BTreeMap::from([
@@ -57,7 +57,7 @@ fn actual_native_leaf_can_narrow_call_inputs_unless_discovery_is_incomplete() ->
 
 #[test]
 fn support_inputs_follow_forwarded_arguments_and_fail_closed_at_opaque_boundaries() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let at = |pc| Address { pc, ..GBA_HELPER };
     let mut support = crate::discover::Discovery::default();
     for (pc, body) in [
@@ -80,7 +80,7 @@ fn support_inputs_follow_forwarded_arguments_and_fail_closed_at_opaque_boundarie
 
 #[test]
 fn an_unavailable_nested_call_does_not_hide_preceding_overwrites() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let at = |pc| Address { pc, ..GBA_HELPER };
     let wrapper = at(0x0800_0140);
     let child = at(0x0800_0160);
@@ -126,12 +126,12 @@ fn thumb_switch(arms: usize) -> (Address, Vec<u8>, Vec<u8>, Vec<u8>) {
         code.extend([0x2000 | k as u16, 0x4770]); // movs r0, #k; bx lr
     }
     let bytes = code.into_iter().flat_map(u16::to_le_bytes).collect();
-    (Address { context: arch_gba::THUMB, pc: SWITCH }, bytes, TABLE.to_le_bytes().to_vec(), table)
+    (Address { context: arch_common::registers::gba::THUMB, pc: SWITCH }, bytes, TABLE.to_le_bytes().to_vec(), table)
 }
 
 #[test]
 fn wide_switch_tables_close_in_the_auxiliary_scan() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     for arms in [17, 70] {
         let (switch, code, literal, table) = thumb_switch(arms);
         let readonly: &[(u64, &[u8])] = &[(switch.pc + 16, &literal), (0x0800_1000, &table)];

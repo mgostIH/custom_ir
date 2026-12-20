@@ -10,9 +10,8 @@ pub(crate) const MAX_WORDS: usize = 512;
 /// Table words follow the ABI's stored pointer format, not the register
 /// width. The supported O32 target stores big-endian 32-bit pointers.
 pub(crate) fn word_format(abi: &arch_common::Abi<'_>) -> (u16, bool) {
-    (abi.pointer_displacement.word_width(abi.pointer_width).bits(), abi.name == arch_mips::O32.name)
+    (abi.pointer_displacement.word_width(abi.pointer_width).bits(), abi.name == arch_common::abi::O32.name)
 }
-
 /// A bounded prefix of an immutable dispatch table. Offsets are implicit:
 /// target `i` is at `base + i * (bits / 8)`. This is not a size claim.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

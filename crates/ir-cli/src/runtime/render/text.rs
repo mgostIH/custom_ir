@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, fmt::{self, Display}, io::{self, Write}};
 
 use ir_core::ast::{Bits, RegId};
+use arch_common::MachineTarget;
 use ir_runtime::{
-    AccessKind, AddrSpan, Arch, ChaseEnd, Completeness, Coord, EventPayload, FaultKind, MemoryOp,
+    AccessKind, AddrSpan, ChaseEnd, Completeness, Coord, EventPayload, FaultKind, MemoryOp,
     ObservedVptr, ProbeMode, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason,
     TargetAddr, TransferKind, Trigger, WriteDelta,
     engines::{BoundaryKind, DiffSide, DifferentialReport, DivergenceKind, ProbePlanOptions},
@@ -77,7 +78,7 @@ fn transfer(kind: TransferKind) -> &'static str {
     }
 }
 
-fn reg_list(out: &mut impl Write, arch: Arch, regs: &[RegId]) -> io::Result<()> {
+fn reg_list(out: &mut impl Write, arch: MachineTarget, regs: &[RegId]) -> io::Result<()> {
     for (i, &reg) in regs.iter().enumerate() {
         if i != 0 {
             write!(out, ", ")?;
@@ -87,7 +88,7 @@ fn reg_list(out: &mut impl Write, arch: Arch, regs: &[RegId]) -> io::Result<()> 
     Ok(())
 }
 
-fn projection(out: &mut impl Write, arch: Arch, p: &Projection) -> io::Result<()> {
+fn projection(out: &mut impl Write, arch: MachineTarget, p: &Projection) -> io::Result<()> {
     match p {
         Projection::Count => write!(out, " count"),
         Projection::TransferTarget => write!(out, " target"),
@@ -113,7 +114,7 @@ enum Owner<'a> {
     Ambiguous,
 }
 
-pub(super) fn plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, options: &ProbePlanOptions,
+pub(super) fn plan(arch: MachineTarget, specs: &[ProbeSpec], index: &ir_index::Index, options: &ProbePlanOptions,
     out: &mut impl Write) -> io::Result<()>
 {
     // Bound the annotation table by the requested plan, not the size of the image.
@@ -133,7 +134,7 @@ pub(super) fn plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, opt
             }
         }
     }
-    writeln!(out, "{}: {} planned probes (index coordinates)", arch.isa(), specs.len())?;
+    writeln!(out, "{}: {} planned probes (index coordinates)", arch.profile().isa().as_str(), specs.len())?;
     for spec in specs {
         match spec.trigger {
             Trigger::Transfer { at, kind } => {
@@ -156,7 +157,7 @@ pub(super) fn plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, opt
 }
 
 struct Context<'a> {
-    arch: Arch,
+    arch: MachineTarget,
     lookup: &'a dyn Fn(Coord) -> Option<(String, u64)>,
 }
 
@@ -414,7 +415,7 @@ mod tests {
             let options = ProbePlanOptions { function_entry, ..Default::default() };
             let specs = ir_runtime::engines::plan_probes(index, &options);
             let mut out = Vec::new();
-            plan(Arch::Gba, &specs, index, &options, &mut out).expect("plan");
+            plan(MachineTarget::GBA, &specs, index, &options, &mut out).expect("plan");
             String::from_utf8(out).expect("text")
         };
         let all = render(&index, None);

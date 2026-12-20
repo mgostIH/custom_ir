@@ -17,7 +17,7 @@ impl GuestDataAddr {
                 extended
             }
             (Width::B32, PointerDisplacement::Native) if u32::try_from(raw).is_ok() => raw,
-            (Width::B64, PointerDisplacement::Native) if arch_x86::canonical(raw) => raw,
+            (Width::B64, PointerDisplacement::Native) if arch_common::registers::x86::canonical(raw) => raw,
             _ => return Err(format!("address {raw:#x} outside the guest pointer domain")),
         };
         Ok(Self(address))
@@ -45,9 +45,9 @@ pub struct GuestCodePc(Address);
 impl GuestCodePc {
     pub fn resolve(abi: &Abi<'_>, selector: PcSelector) -> Result<Self, String> {
         let mut pointer = selector.pc;
-        if abi.name == arch_gba::AAPCS.name && let Some(ctx) = selector.context {
+        if abi.name == arch_common::abi::AAPCS.name && let Some(ctx) = selector.context {
             if pointer & 1 != 0 { return Err(format!("conflicting instruction context at {selector}")); }
-            if ctx == arch_gba::THUMB.0 { pointer |= 1; }
+            if ctx == arch_common::registers::gba::THUMB.0 { pointer |= 1; }
         }
         let at = abi.code_pointer.decode(pointer).ok_or_else(|| format!("invalid or misaligned guest code pointer {selector}"))?;
         if selector.context.is_some_and(|ctx| ctx != at.context.0) {
@@ -70,9 +70,9 @@ pub struct GuestSite {
 
 impl GuestSite {
     pub fn resolve(abi: &Abi<'_>, mut selector: PcSelector) -> Result<Self, String> {
-        let arm = abi.name == arch_gba::AAPCS.name;
+        let arm = abi.name == arch_common::abi::AAPCS.name;
         let qualified = selector.context.is_some() || arm && selector.pc & 1 != 0;
-        if arm && !qualified && selector.pc & 2 != 0 { selector.context = Some(arch_gba::THUMB.0); }
+        if arm && !qualified && selector.pc & 2 != 0 { selector.context = Some(arch_common::registers::gba::THUMB.0); }
         Ok(Self { code: GuestCodePc::resolve(abi, selector)?, qualified })
     }
 
@@ -91,7 +91,7 @@ impl GuestSite {
 
 #[test]
 fn a_span_cannot_jump_over_the_noncanonical_interval() {
-    for (abi, high) in [(&arch_mips::O32, 0xffff_ffff_8000_0000), (&arch_x86::SYSV, 0xffff_8000_0000_0000)] {
+    for (abi, high) in [(&arch_common::abi::O32, 0xffff_ffff_8000_0000), (&arch_common::abi::SYSV, 0xffff_8000_0000_0000)] {
         assert_eq!(GuestDataAddr::span(abi, high, 1).expect("first high byte").get(), high);
         assert!(GuestDataAddr::span(abi, 0, high + 1).is_err());
     }
@@ -100,9 +100,9 @@ fn a_span_cannot_jump_over_the_noncanonical_interval() {
 impl Header {
     pub fn guest_abi(&self) -> Option<&'static Abi<'static>> {
         crate::query::register_model(self).map(|(_, abi)| abi).or(match self.semantic_contract.isa.as_str() {
-            "mips" => Some(&arch_mips::O32),
-            "gba" | "arm" => Some(&arch_gba::AAPCS),
-            "x86" => Some(&arch_x86::SYSV),
+            "mips" => Some(&arch_common::abi::O32),
+            "gba" | "arm" => Some(&arch_common::abi::AAPCS),
+            "x86" => Some(&arch_common::abi::SYSV),
             _ => None,
         })
     }

@@ -199,7 +199,7 @@ fn why_reports_the_checked_v3_binding_and_keeps_declarations_separate() {
     fs::write(manifest, settings.to_string()).expect("declare callee contract");
     let helper = elf.symbol_by_name("helper").expect("helper symbol").address() & !1;
     fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
-        address: ir_analysis::Pc(arch_gba::THUMB.0, helper), evidence: "Declared fixture effects".into(),
+        address: ir_analysis::Pc(arch_common::registers::gba::THUMB.0, helper), evidence: "Declared fixture effects".into(),
         reads: vec![], writes: vec![0], must_write: vec![], memory_reads: DeclaredMemory::Unknown,
         memory_writes: DeclaredMemory::Unknown, returns: vec![], noreturn: false, allocator: None,
     }).expect("declaration")).expect("write declaration");

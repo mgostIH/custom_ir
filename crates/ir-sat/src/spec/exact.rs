@@ -1372,19 +1372,20 @@ impl<'a> Engine<'a> {
                                 continue;
                             };
                             let raw = state.operand(&mut self.s, raw);
-                            use arch_common::call::ReturnBoundary;
-                            let (token,valid) = match inv.binding.invocation.boundary().return_boundary {
-                                ReturnBoundary::Interwork { .. } =>
-                                    (expected.pc | u64::from(expected.context.0),self.s.eq(after,entry_sp)),
-                                ReturnBoundary::Link { .. } => (expected.pc,self.s.eq(after,entry_sp)),
-                                ReturnBoundary::StackSlot { adjust:8, .. } => {
+                            use arch_common::call::ReturnStorage;
+                            let boundary = inv.binding.invocation.boundary().return_boundary.ok_or("missing machine boundary")?;
+                            let pc = boundary.target().pc(expected.context, expected.pc).map_err(|e| e.to_string())?;
+                            let token = boundary.encode_resume(pc).map_err(|e| e.to_string())?.raw();
+                            let valid = match boundary.storage() {
+                                ReturnStorage::Link { .. } => self.s.eq(after,entry_sp),
+                                ReturnStorage::Stack { adjust:8, .. } => {
                                     let eight = self.s.bv_u64(8,64);
                                     let next = self.s.bvadd(entry_sp,eight);
                                     let restored = self.s.eq(after,next);
                                     let slot = self.stack_token(&mut state.memory,entry_sp,expected.pc)?;
-                                    (expected.pc,self.s.and2(restored,slot))
+                                    self.s.and2(restored,slot)
                                 }
-                                ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn =>
+                                ReturnStorage::Stack { .. } =>
                                     return Err("unsupported return boundary".into()),
                             };
                             let intact = equals_u64(&mut self.s, raw, token);
@@ -1647,25 +1648,25 @@ impl<'a> Engine<'a> {
                     };
                     let boundary = binding.invocation.boundary();
                     let sp = if let Some(machine) = binding.program.machine_body() {
-                        use arch_common::call::ReturnBoundary;
+                        use arch_common::call::ReturnStorage;
                         let before = *state.registers.get(&machine.sp).ok_or("missing call SP")?;
                         let resume = boundary.continuation.resume;
-                        let valid = match boundary.return_boundary {
-                            ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => {
-                                let token = if matches!(boundary.return_boundary, ReturnBoundary::Interwork { .. }) {
-                                    resume.pc | u64::from(resume.context.0)
-                                } else { resume.pc };
+                        let convention = boundary.return_boundary.ok_or("missing machine boundary")?;
+                        let valid = match convention.storage() {
+                            ReturnStorage::Link { reg } => {
+                                let pc = convention.target().pc(resume.context, resume.pc).map_err(|e| e.to_string())?;
+                                let token = convention.encode_resume(pc).map_err(|e| e.to_string())?.raw();
                                 let value = *state.registers.get(&reg).ok_or("missing link register")?;
                                 equals_u64(&mut self.s, value, token)
                             }
-                            ReturnBoundary::StackSlot { adjust:8, .. } if c.binary_bus == Bus::Flat => {
+                            ReturnStorage::Stack { adjust:8, .. } if c.binary_bus == Bus::Flat => {
                                 let home = u32::from(machine.home);
                                 let room = crate::receipt::stack_range_valid(&mut self.s,before,home);
                                 let mapped = self.stack_mapped(before,8 + home)?;
                                 let slot = self.stack_token(&mut state.memory,before,resume.pc)?;
                                 self.s.and(&[room,mapped,slot])
                             }
-                            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn =>
+                            ReturnStorage::Stack { .. } =>
                                 return Err("unsupported call boundary".into()),
                         };
                         let width = self.s.width(before);

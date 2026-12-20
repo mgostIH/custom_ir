@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
-arch-gba = { path = "../lifters/arch-gba" }
 ir-core = { path = "../ir-core" }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 

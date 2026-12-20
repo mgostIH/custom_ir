@@ -15,7 +15,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Mutex};
 
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1};
-use arch_x86::LONG;
+use arch_common::registers::x86::LONG;
 use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
 
@@ -1558,7 +1558,7 @@ mod tests {
 
         let lifter = analysis_lifter(false);
         let mut decoded = Vec::new();
-        let discovery = discover_scoped(&[root], &arch_x86::WIN64, &[], Limits::default(), |scope, at| {
+        let discovery = discover_scoped(&[root], &arch_common::abi::WIN64, &[], Limits::default(), |scope, at| {
             if at.context != root.context || !(root.pc..end).contains(&at.pc) { return Ok(None); }
             decoded.push(at);
             image.decode_scoped(scope, at, &lifter)

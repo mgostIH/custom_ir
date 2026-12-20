@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, ffi::OsString, fs::{self, File}, io::{Read, Seek, SeekFrom}, os::unix::{ffi::OsStringExt, fs::MetadataExt}, path::PathBuf};
 
 use ir_core::provenance::Address;
-use ir_runtime::{AddrSpan, Arch, Coord, ImageContract, ImageDigest, LoadedObject, ObjectId, Placement, RuntimeError, TargetAddr};
+use arch_common::MachineTarget;
+use ir_runtime::{AddrSpan, Coord, ImageContract, ImageDigest, LoadedObject, ObjectId, Placement, RuntimeError, TargetAddr};
 use object::{LittleEndian as Le, elf, read::elf::{FileHeader, ProgramHeader}};
 
 use super::{Result, Tracee};
@@ -198,7 +199,7 @@ impl Image {
         let refresh = scan_loaded_objects(child, main_file.1, &placement.mapping_spans, &BTreeMap::new(), 1)?;
         let objects: Vec<_> = refresh.next_active.values().cloned().collect();
         Ok(Self {
-            contract: ImageContract { arch: Arch::X86_64, sha1, placement },
+            contract: ImageContract { arch: MachineTarget::X86_SYSV, sha1, placement },
             objects,
             main_file,
             active: refresh.next_active,
@@ -236,15 +237,14 @@ impl Image {
     }
 
     pub fn location(&self, pc: u64) -> TargetAddr {
-        self.contract.placement.target(Address { context: arch_x86::LONG, pc })
+        self.contract.placement.target(Address { context: arch_common::registers::x86::LONG, pc })
     }
 
     pub fn address(&self, at: Coord) -> Option<u64> {
         let placement = &self.contract.placement;
         let pc = placement.static_to_runtime(at.addr)?;
-        (at.context == arch_x86::LONG.0 && placement.contains_runtime_addr(pc)).then_some(pc)
+        (at.context == arch_common::registers::x86::LONG.0 && placement.contains_runtime_addr(pc)).then_some(pc)
     }
-
     // Internal return continuations may be external to the main image.
     pub fn executable(&self, pc: u64) -> bool {
         !self.non_code.iter().any(|span| span.contains(pc))

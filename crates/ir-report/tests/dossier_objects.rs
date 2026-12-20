@@ -1,6 +1,9 @@
 use arch_common::{Abi, Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use arch_mips::{MIPS, O32};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_analysis::{analyze_with_readonly, discover::{Discovery, Limits, discover}, view::IrView, frame::FrameContract};
 use ir_report::{dossier, dossier::Image, dossier::Input, dossier::Supplements};
 use ir_index::HardwareLookup;

@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn reduced_and_widened_imports_taint_the_caller_and_its_export() -> Result<(), Box<dyn std::error::Error>> {
-        let address = |pc| Address { context: arch_gba::ARM, pc };
+        let address = |pc| Address { context: arch_common::registers::gba::ARM, pc };
         let (caller, callee) = (address(4096), address(8192));
         let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @caller() -> () {
             entry: call 0:bv32, 8192:bv32, done
@@ -1355,7 +1355,7 @@ mod tests {
         for guard in [None, Some(guarded)] {
             let mut exports = BTreeMap::new();
             let mut times = AnalysisTimes::default();
-            analyze_region(&fs, &arch_gba::AAPCS, 1000, &BTreeMap::new(), None, Region {
+            analyze_region(&fs, &arch_common::abi::AAPCS, 1000, &BTreeMap::new(), None, Region {
                 imports: &imports, wanted: &BTreeSet::from([caller]),
                 exports: &mut exports, times: &mut times, frame_contract: frame::FrameContract::default(),
                 guard, counts: &mut Counts::default(), code: None, footprint_only: false,
@@ -1372,7 +1372,7 @@ mod tests {
     #[test]
     fn primary_effects_use_the_same_facts_with_or_without_guarded_imports() -> Result<(), Box<dyn std::error::Error>> {
         use crate::effects::{self, DelegationLimits, Effects, Transfers};
-        let address = |pc| Address { context: arch_gba::ARM, pc };
+        let address = |pc| Address { context: arch_common::registers::gba::ARM, pc };
         let (caller, callee) = (address(4096), address(8192));
         let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @caller() -> () {
             entry:
@@ -1389,7 +1389,7 @@ mod tests {
                 write_mem[bv8, le, align=1] 0x02001000:bv32, 0:bv8
                 ret
         }")?)]);
-        let abi = &arch_gba::AAPCS;
+        let abi = &arch_common::abi::AAPCS;
         let sources = BTreeMap::new();
         let mut imports = BTreeMap::from([(callee, Scheme {
             interface: Interface::default(),

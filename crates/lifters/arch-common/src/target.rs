@@ -4,7 +4,8 @@ use std::{fmt, str::FromStr};
 
 use ir_core::ast::{ContextId, Endian, Width};
 
-use crate::coord::CoordError;
+use ir_core::provenance::Address;
+use crate::{Abi, abi, coord::CoordError, registers};
 
 macro_rules! identity {
     ($name:ident, $error:literal, $($variant:ident => $text:literal),+ $(,)?) => {
@@ -87,7 +88,7 @@ impl TargetProfile {
             _ => return Err(CoordError::InvalidContext { isa, context }),
         };
         let canonical = match isa {
-            Isa::X86_64 => ((raw << 16) as i64 >> 16) as u64 == raw,
+            Isa::X86_64 => registers::x86::canonical(raw),
             Isa::Gba => u32::try_from(raw).is_ok(),
             Isa::MipsO32 => true,
         };
@@ -117,24 +118,128 @@ impl TargetProfile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ArchitecturePolicy {
-    X86_64,
-    Gba,
-    MipsO32,
+identity!(AbiId, "unsupported ABI", SysV => "sysv", Win64 => "win64", Aapcs => "aapcs", O32 => "o32");
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TargetError {
+    IncompatibleAbi { profile: TargetProfile, abi: AbiId },
+    InvalidPc(CoordError),
+    InvalidContinuation,
 }
 
-impl From<Isa> for ArchitecturePolicy {
-    fn from(isa: Isa) -> Self {
-        match isa {
-            Isa::X86_64 => Self::X86_64,
-            Isa::Gba => Self::Gba,
-            Isa::MipsO32 => Self::MipsO32,
+impl fmt::Display for TargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompatibleAbi { profile, abi } => write!(f, "incompatible ABI {abi} for {}/{}", profile.isa(), profile.format()),
+            Self::InvalidPc(e) => e.fmt(f),
+            Self::InvalidContinuation => f.write_str("invalid machine continuation"),
         }
     }
 }
+impl std::error::Error for TargetError {}
 
-impl ArchitecturePolicy {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecutionPc(Address);
+impl ExecutionPc {
+    pub const fn address(self) -> Address { self.0 }
+}
+
+/// Stored words and return tokens are different coordinate spaces.
+/// ```compile_fail
+/// use arch_common::target::*;
+/// fn confuse(p: StoredCodePointer) -> ReturnToken { p }
+/// ```
+/// ```
+/// use arch_common::target::*;
+/// fn decode(t: MachineTarget, p: StoredCodePointer) -> ExecutionPc {
+///     t.decode_pointer(p).expect("valid pointer")
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredCodePointer(u64);
+impl StoredCodePointer {
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReturnToken(pub(crate) u64);
+impl ReturnToken {
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+/// Only compatible image and ABI pairs can be bound.
+/// ```compile_fail
+/// use arch_common::target::*;
+/// fn forge(t: MachineTarget) -> MachineTarget {
+///     MachineTarget { abi: AbiId::Win64, ..t }
+/// }
+/// ```
+/// ```
+/// use arch_common::target::*;
+/// let t = MachineTarget::bind(TargetProfile::x86_64_pe(), AbiId::Win64).expect("PE");
+/// assert_eq!(t.abi().name, "win64");
+/// ```
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MachineTarget {
+    profile: TargetProfile,
+    abi: AbiId,
+}
+
+impl MachineTarget {
+    pub const X86_SYSV: Self = Self { profile: TargetProfile::x86_64_elf(), abi: AbiId::SysV };
+    pub const X86_WIN64: Self = Self { profile: TargetProfile::x86_64_pe(), abi: AbiId::Win64 };
+    pub const GBA: Self = Self { profile: TargetProfile::gba_rom(), abi: AbiId::Aapcs };
+    pub const MIPS_O32: Self = Self { profile: TargetProfile::mips_o32_n64(), abi: AbiId::O32 };
+
+    pub fn bind(profile: TargetProfile, abi: AbiId) -> Result<Self, TargetError> {
+        let concrete = match abi {
+            AbiId::SysV => Self::X86_SYSV,
+            AbiId::Win64 => Self::X86_WIN64,
+            AbiId::Aapcs => Self::GBA,
+            AbiId::O32 => Self::MIPS_O32,
+        };
+        if profile == concrete.profile || (profile.format == BinaryFormat::Raw && profile.isa == concrete.profile.isa) {
+            Ok(Self { profile, abi })
+        } else {
+            Err(TargetError::IncompatibleAbi { profile, abi })
+        }
+    }
+
+    pub const fn profile(self) -> TargetProfile { self.profile }
+    pub const fn identity(self) -> (&'static str, &'static str) {
+        (self.profile.isa.as_str(), self.abi.as_str())
+    }
+    pub const fn abi_id(self) -> AbiId { self.abi }
+    pub const fn abi(self) -> &'static Abi<'static> {
+        match self.abi {
+            AbiId::SysV => &abi::SYSV,
+            AbiId::Win64 => &abi::WIN64,
+            AbiId::Aapcs => &abi::AAPCS,
+            AbiId::O32 => &abi::O32,
+        }
+    }
+    pub const fn bank(self) -> &'static registers::RegisterBank {
+        match self.profile.isa {
+            Isa::X86_64 => &registers::x86::BANK,
+            Isa::Gba => &registers::gba::BANK,
+            Isa::MipsO32 => &registers::mips::BANK,
+        }
+    }
+    pub fn pc(self, context: ContextId, raw: u64) -> Result<ExecutionPc, CoordError> {
+        let (context, pc) = self.profile.canonicalize_pc(context, raw)?;
+        Ok(ExecutionPc(Address { context, pc }))
+    }
+    pub fn stored_pointer(self, raw: u64) -> Result<StoredCodePointer, CoordError> {
+        self.profile.decode_code_pointer(raw)?;
+        Ok(StoredCodePointer(raw))
+    }
+    pub fn decode_pointer(self, pointer: StoredCodePointer) -> Result<ExecutionPc, CoordError> {
+        let (context, pc) = self.profile.decode_code_pointer(pointer.raw())?;
+        Ok(ExecutionPc(Address { context, pc }))
+    }
+}
+
+impl Isa {
     /// x86 declarations contain absolute import PCs tied to the loader placement.
     pub const fn requires_load_base_for_declared_contracts(self) -> bool {
         matches!(self, Self::X86_64)
@@ -143,7 +248,7 @@ impl ArchitecturePolicy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProjectPolicy {
-    pub architecture: ArchitecturePolicy,
+    pub architecture: Isa,
     pub allow_declared_contracts: bool,
 }
 
@@ -152,6 +257,80 @@ mod tests {
     use super::*;
     use crate::{CodeAddress, StaticVa};
 
+
+    #[test]
+    fn complete_binding_matrix() {
+        use AbiId::*;
+        use BinaryFormat::*;
+        use Isa::*;
+        let legal = [(X86_64, Elf, SysV), (X86_64, Pe, Win64), (Gba, GbaRom, Aapcs),
+            (MipsO32, N64, O32), (X86_64, Raw, SysV), (X86_64, Raw, Win64),
+            (Gba, Raw, Aapcs), (MipsO32, Raw, O32)];
+        for isa in [X86_64, Gba, MipsO32] {
+            for format in [Elf, Pe, GbaRom, N64, Raw] {
+                let profile = TargetProfile::for_format(isa, format);
+                assert_eq!(profile.is_some(), legal.iter().any(|&(i, f, _)| (i, f) == (isa, format)));
+                for abi in [SysV, Win64, Aapcs, O32] {
+                    let target = profile.and_then(|p| MachineTarget::bind(p, abi).ok());
+                    assert_eq!(target.is_some(), legal.contains(&(isa, format, abi)), "{isa}/{format}/{abi}");
+                    if let Some(t) = target {
+                        assert_eq!(t.identity(), (isa.as_str(), abi.as_str()));
+                        assert_eq!(t.profile().format(), format);
+                        assert_eq!(t.bank().width(t.abi().stack_pointer), Some(t.profile().register_pointer_width()));
+                        assert_eq!(t.abi().program_counter, Some(t.bank().pc));
+                        let boundary = t.return_boundary(t.pc(ContextId(0), 0).expect("entry")).expect("boundary");
+                        assert_eq!(boundary.target(), t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_and_return_spaces() {
+        let (zero, one) = (ContextId(0), ContextId(1));
+        let mips = MachineTarget::MIPS_O32;
+        let extended = 0xffff_ffff_8000_0000;
+        for raw in [0x8000_0000, extended] {
+            let pointer = mips.stored_pointer(raw).expect("O32 word");
+            assert_eq!(mips.decode_pointer(pointer), mips.pc(zero, extended));
+        }
+        assert!(mips.stored_pointer(0x1_8000_0000).is_err());
+        for context in [zero, one] {
+            let b = mips.return_boundary(mips.pc(context, 0).expect("FR")).expect("link");
+            for raw in [0x8000_0000, extended, 0x1_8000_0000] {
+                let pc = mips.pc(context, raw).expect("aligned");
+                let token = b.capture(raw).expect("link");
+                assert_eq!(b.decode(token), Ok(pc));
+                assert_eq!(b.encode_resume(pc), Ok(token));
+                assert!(b.capture(raw + 2).is_err());
+                assert!(b.encode_resume(mips.pc(ContextId(context.0 ^ 1), raw).expect("other FR")).is_err());
+            }
+        }
+        let gba = MachineTarget::GBA;
+        let arm = gba.pc(zero, 0x0800_0000).expect("ARM");
+        let thumb = gba.pc(one, 0x0800_0002).expect("Thumb");
+        let bx = gba.return_boundary(thumb).expect("BX");
+        assert!(gba.stored_pointer(0x0800_0002).is_err());
+        assert_eq!(gba.decode_pointer(gba.stored_pointer(0x0800_0003).expect("Thumb pointer")), Ok(thumb));
+        assert!(bx.capture(0x1_0800_0003).is_err());
+        for (raw, pc) in [(0x0800_0002, arm), (0x0800_0003, thumb)] {
+            assert_eq!(bx.decode(bx.capture(raw).expect("BX token")), Ok(pc));
+            assert_eq!(bx.decode(bx.encode_resume(pc).expect("resume")), Ok(pc));
+        }
+        for t in [MachineTarget::X86_SYSV, MachineTarget::X86_WIN64] {
+            let b = t.return_boundary(t.pc(zero, 0).expect("long")).expect("RET");
+            for raw in [0x8000_0000_0000, 0xffff_7fff_ffff_ffff] {
+                assert!(t.pc(zero, raw).is_err());
+                assert!(t.stored_pointer(raw).is_err());
+                assert!(b.capture(raw).is_err());
+            }
+            for raw in [0x7fff_ffff_ffff, 0xffff_8000_0000_0000] {
+                let pc = t.pc(zero, raw).expect("canonical");
+                assert_eq!(b.decode(b.encode_resume(pc).expect("resume")), Ok(pc));
+            }
+        }
+    }
     #[test]
     fn target_identity_round_trips() {
         for (isa, text) in [(Isa::X86_64, "x86"), (Isa::Gba, "gba"), (Isa::MipsO32, "mips")] {

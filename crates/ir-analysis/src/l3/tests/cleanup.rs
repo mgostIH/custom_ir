@@ -25,10 +25,10 @@ fn live_flag_and_scratch_writes_survive_a_branch_and_memory_use() -> Result<(), 
             ret %value
     }")?;
     let mut projected = original.clone();
-    cleanup_private(&mut projected, &mut Provenance::new(), &arch_gba::AAPCS, &CalleeInputs::default())?;
-    assert!(has_write(&projected, arch_gba::C));
+    cleanup_private(&mut projected, &mut Provenance::new(), &arch_common::abi::AAPCS, &CalleeInputs::default())?;
+    assert!(has_write(&projected, arch_common::registers::gba::C));
     assert!(has_write(&projected, RegId(12)));
-    assert!(!has_write(&projected, arch_gba::V));
+    assert!(!has_write(&projected, arch_common::registers::gba::V));
     assert!(projected.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::Adc));
     for (x, choose, result) in [(0xffff_ffff, 0, 77), (4, 0, 5), (0xffff_ffff, 1, 42)] {
         let args = [Bits::from_u64(Width::B32, x), Bits::from_u64(Width::B1, choose)];
@@ -59,14 +59,14 @@ fn opaque_hosts_traps_and_unresolved_transfers_observe_live_state() -> Result<()
                 {tail}
         }}"))?;
         let mut projected = original.clone();
-        cleanup_private(&mut projected, &mut Provenance::new(), &arch_gba::AAPCS, &CalleeInputs::default())?;
+        cleanup_private(&mut projected, &mut Provenance::new(), &arch_common::abi::AAPCS, &CalleeInputs::default())?;
         assert_eq!(projected.blocks.iter().flat_map(|b| &b.insts)
             .filter(|i| i.op == Op::WriteReg(RegId(12), Width::B32)).count(), 1);
         let replay = |f| -> Result<_, String> {
             let mut env = Probe::default();
             let exit = Executable::new(f)?.start(&[Bits::from_u64(Width::B32, 0x08000200)])?.run(&mut env, 256)?;
             assert_eq!(env.regs[&RegId(12)].low_u64(), 17);
-            assert_eq!(env.regs[&arch_gba::N].low_u64(), 1);
+            assert_eq!(env.regs[&arch_common::registers::gba::N].low_u64(), 1);
             Ok((exit, env.regs, env.snapshots))
         };
         assert_eq!(replay(&original)?, replay(&projected)?, "{tail}");
@@ -76,7 +76,7 @@ fn opaque_hosts_traps_and_unresolved_transfers_observe_live_state() -> Result<()
 
 #[test]
 fn residual_call_only_removes_writes_when_the_canonical_body_proves_a_kill() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let target = Address { pc: 0x0800_0140, ..GBA_HELPER };
     let original = parse("fn @caller() -> bv32 {
         entry: write_reg[12, bv32] 42:bv32
@@ -114,7 +114,7 @@ fn private_cleanup_removes_unused_reads_but_keeps_live_and_observable_reads() ->
     }")?;
     let source = provenance(Site::Inst(BlockId(0), 3), GBA_CALLER);
     let mut projected = source.clone();
-    cleanup_private(&mut f, &mut projected, &arch_gba::AAPCS, &CalleeInputs::default())?;
+    cleanup_private(&mut f, &mut projected, &arch_common::abi::AAPCS, &CalleeInputs::default())?;
     let ops: Vec<_> = f.blocks[0].insts.iter().map(|inst| &inst.op).collect();
     assert!(matches!(ops.as_slice(), [Op::ReadReg(RegId(0), _), Op::ReadMem(_), Op::DeviceRead(..)]));
     assert_eq!(projected[&Site::Inst(BlockId(0), 1)], source[&Site::Inst(BlockId(0), 3)]);

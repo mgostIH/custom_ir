@@ -1,4 +1,5 @@
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_analysis::{
     AccessKind, Analysis, Claim, Direction, Field, Inferred, Node, Origin, Strength, Tag, analyze,
     analyze_with_provenance,

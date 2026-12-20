@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, RegId, Width};
 
-use crate::{AddrSpan, Arch, ImageDigest, MAX_SNAPSHOT_BYTES, MemoryMap, Placement, ProtocolError, X86_RFLAGS, contract::X86_FLAGS};
+use arch_common::MachineTarget;
+use arch_common::registers::x86::{FLAGS, RFLAGS};
+use crate::{AddrSpan, ImageDigest, MAX_SNAPSHOT_BYTES, MemoryMap, Placement, ProtocolError};
 
 use super::{MAX_FRAME_BYTES, MAX_MEM_SEGMENTS, MAX_REGS_PER_MAP};
 
@@ -10,14 +12,14 @@ pub(super) type Result<T, E = ProtocolError> = std::result::Result<T, E>;
 
 pub(super) struct Encoder {
     pub bytes: Vec<u8>,
-    pub arch: Arch,
+    pub arch: MachineTarget,
     heap_left: usize,
 }
 
 const DECODED_HEAP: usize = MAX_FRAME_BYTES * 3;
 
 impl Encoder {
-    pub fn new(arch: Arch) -> Self { Self { bytes: Vec::new(), arch, heap_left: DECODED_HEAP } }
+    pub fn new(arch: MachineTarget) -> Self { Self { bytes: Vec::new(), arch, heap_left: DECODED_HEAP } }
 
     pub fn charge(&mut self, bytes: usize) -> Result<()> {
         self.heap_left = self.heap_left.checked_sub(bytes).ok_or(ProtocolError::Oversized(bytes as u64))?;
@@ -41,13 +43,13 @@ impl Encoder {
 
 pub(super) struct Decoder<'a> {
     pub bytes: &'a [u8],
-    pub arch: Arch,
+    pub arch: MachineTarget,
     pub placement: Option<&'a Placement>,
     heap_left: usize,
 }
 
 impl<'a> Decoder<'a> {
-    pub fn new(bytes: &'a [u8], arch: Arch, placement: Option<&'a Placement>) -> Self {
+    pub fn new(bytes: &'a [u8], arch: MachineTarget, placement: Option<&'a Placement>) -> Self {
         Self { bytes, arch, placement, heap_left: DECODED_HEAP }
     }
 
@@ -192,21 +194,21 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
 }
 
 trait RegisterValue: Wire {
-    fn validate(arch: Arch, regs: &BTreeMap<RegId, Self>) -> Result<()>;
+    fn validate(arch: MachineTarget, regs: &BTreeMap<RegId, Self>) -> Result<()>;
 }
 
 impl RegisterValue for Bits {
-    fn validate(arch: Arch, regs: &BTreeMap<RegId, Self>) -> Result<()> {
-        arch.validate_regs(regs).map_err(|_| ProtocolError::InvalidValue)
+    fn validate(arch: MachineTarget, regs: &BTreeMap<RegId, Self>) -> Result<()> {
+        crate::contract::validate_regs(arch, regs).map_err(|_| ProtocolError::InvalidValue)
     }
 }
 
 impl RegisterValue for u64 {
-    fn validate(arch: Arch, regs: &BTreeMap<RegId, Self>) -> Result<()> {
+    fn validate(arch: MachineTarget, regs: &BTreeMap<RegId, Self>) -> Result<()> {
         if regs.is_empty() || regs.iter().any(|(&reg, &value)| {
-            arch.register_width(reg).is_none_or(|w| w.bits() > 64 || w.bits() < 64 && value >> w.bits() != 0)
-        }) || arch == Arch::X86_64 && regs.get(&X86_RFLAGS).is_some_and(|flags| {
-            X86_FLAGS.iter().any(|&(reg, bit)| regs.get(&reg).is_some_and(|v| *v != (flags >> bit & 1)))
+            arch.bank().width(reg).is_none_or(|w| w.bits() > 64 || w.bits() < 64 && value >> w.bits() != 0)
+        }) || arch.profile().isa() == arch_common::Isa::X86_64 && regs.get(&RFLAGS).is_some_and(|flags| {
+            FLAGS.iter().any(|&(reg, bit)| regs.get(&reg).is_some_and(|v| *v != (flags >> bit & 1)))
         }) {
             return Err(ProtocolError::InvalidValue);
         }
@@ -267,23 +269,22 @@ impl Wire for BTreeMap<u32, u64> {
     }
 }
 
-const X86: [RegId; 18] = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), arch_x86::RIP, X86_RFLAGS];
+const X86: [RegId; 18] = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), arch_common::registers::x86::RIP, RFLAGS];
 
-pub fn wire_register(arch: Arch, reg: RegId) -> Result<u16> {
-    if arch == Arch::X86_64 && let Some(index) = X86.iter().position(|&id| id == reg) { return Ok(index as u16); }
-    arch.lifter().register(reg).map(|_| if arch == Arch::X86_64 { 0x8000 | reg.0 } else { reg.0 }).ok_or(ProtocolError::InvalidValue)
+pub fn wire_register(arch: MachineTarget, reg: RegId) -> Result<u16> {
+    if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(index) = X86.iter().position(|&id| id == reg) { return Ok(index as u16); }
+    arch.bank().register(reg).map(|_| if arch.profile().isa() == arch_common::Isa::X86_64 { 0x8000 | reg.0 } else { reg.0 }).ok_or(ProtocolError::InvalidValue)
 }
 
-pub fn native_register(arch: Arch, id: u16) -> Result<RegId> {
-    let reg = if arch == Arch::X86_64 {
+pub fn native_register(arch: MachineTarget, id: u16) -> Result<RegId> {
+    let reg = if arch.profile().isa() == arch_common::Isa::X86_64 {
         if let Some(&reg) = X86.get(usize::from(id)) { return Ok(reg); }
         let reg = RegId(id & 0x7fff);
         if id & 0x8000 == 0 || X86.contains(&reg) { return Err(ProtocolError::InvalidValue); }
         reg
     } else { RegId(id) };
-    arch.lifter().register(reg).map(|_| reg).ok_or(ProtocolError::InvalidValue)
+    arch.bank().register(reg).map(|_| reg).ok_or(ProtocolError::InvalidValue)
 }
-
 impl Wire for RegId {
     fn put(&self, out: &mut Encoder) -> Result<()> { wire_register(out.arch, *self)?.put(out) }
     fn get(input: &mut Decoder<'_>) -> Result<Self> { native_register(input.arch, u16::get(input)?) }

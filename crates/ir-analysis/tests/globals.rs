@@ -1,5 +1,7 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{Analysis, Tag, analyze, analyze_with_readonly, effects::summarize, frame::FrameContract, globals::{CellKey, Globals, Payload, StrideKey, aggregate}};
 use ir_core::{
     ast::{Binary, BlockId, Function, Op, Operand, Width},
@@ -27,7 +29,7 @@ fn aggregate_aapcs(
 
 #[test]
 fn narrow_cell_requires_the_abi_pointer_encoding() -> Result<(), String> {
-    let entry = Address { context: arch_mips::MIPS, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::mips::MIPS, pc: 0x1000 };
     for (op, width, expected) in [("sext", 32, true), ("zext", 32, false), ("sext", 16, false)] {
         let body = parse(&format!("fn @fields() -> bv8 {{
 entry:
@@ -38,8 +40,8 @@ entry:
     ret %field
 }}"))?;
         let functions = BTreeMap::from([(entry, body)]);
-        let analysis = analyze(&functions, &arch_mips::O32)?;
-        let effects = summarize(&functions, &analysis, &arch_mips::O32)?;
+        let analysis = analyze(&functions, &arch_common::abi::O32)?;
+        let effects = summarize(&functions, &analysis, &arch_common::abi::O32)?;
         let globals = aggregate(&analysis, &functions, &effects);
         let cell = globals.pointer_cells.get(&CellKey {address: 4096, width: Width::B32});
         assert_eq!(cell.is_some_and(|p| p.fields.contains_key(&(8, Width::B8))), expected);

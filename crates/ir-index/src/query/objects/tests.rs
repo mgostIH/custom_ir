@@ -9,7 +9,7 @@ fn function(at: u64, name: &str) -> FunctionSummary {
 }
 
 fn index(functions: Vec<FunctionSummary>) -> Index {
-    Index { header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+    Index { header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name,
         Default::default()), ..Default::default() }, functions, ..Default::default() }
 }
 
@@ -207,7 +207,7 @@ fn mips_field_uses_sign_extended_inner_sum_before_outer_displacement() -> Result
     f.param_fields = vec![ParamField { arithmetic:crate::AddressArithmetic::SignExtended {
         word:ir_core::ast::Width::B32,outer_offset:4 },..field(4,8) }];
     let mut idx = index(vec![f]);
-    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"mips",arch_mips::O32.name,Default::default());
+    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"mips",arch_common::abi::O32.name,Default::default());
     let name = idx.query_names(None,None).register(4).to_string();
     let layout = live(&idx,"Receiver:r4",json!([
         {"kind":"call_sample","site_rva":4,"callee_rva":256,"callee_context":0,"regs":{(name):"0x7ffffffc"}},
@@ -255,7 +255,7 @@ fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
     f.inputs = vec![1];
     f.param_fields = vec![field(1, -40)];
     let mut idx = index(vec![f]);
-    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", arch_x86::WIN64.name, Default::default());
+    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", arch_common::abi::WIN64.name, Default::default());
     for option in ["--layout", "--field-accesses"] {
         let mut out = Vec::new();
         idx.query_with_options(option, Some("Writer"), &mut out, None, None, QueryOptions::default())?;
@@ -354,7 +354,7 @@ fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), 
     assert_eq!(paths[1]["total_hops"], 1);
     let word = ir_analysis::stride::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 0 };
     let base = ir_analysis::effects::Place { base: ir_analysis::effects::RegionBase::Register(ir_core::ast::RegId(4)),
-        offset: i64::from(i32::MAX), arithmetic: word, width: arch_mips::O32.pointer_width, stride: None };
+        offset: i64::from(i32::MAX), arithmetic: word, width: arch_common::abi::O32.pointer_width, stride: None };
     assert_eq!(base.project_field(Default::default(), 1), None);
     assert_eq!(base.project_field(word, 1), Some(i64::from(i32::MIN)));
     Ok(())

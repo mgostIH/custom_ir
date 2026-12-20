@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, Lifted};
-use arch_gba::AAPCS;
-use arch_mips::O32;
+use arch_common::abi::AAPCS;
+use arch_common::abi::O32;
 use ir_analysis::{
     Analysis, Pc,
     discover::{Limits, discover_scoped},

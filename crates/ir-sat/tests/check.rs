@@ -262,7 +262,7 @@ const SPILL: &str = "fn @spill(%x: bv32) -> bv32 {
 
 fn frame_verdicts(f: &Function, private: bool, run: impl FnOnce(&Scope<'_, '_>) -> Result<Vec<Verdict>, String>) -> Result<Vec<Verdict>, String> {
     let image = ReadOnlyImage::new(&[])?;
-    let prepared = PreparedFunction::new(Cow::Borrowed(f), &image, private.then_some(&arch_gba::AAPCS), false)?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(f), &image, private.then_some(&arch_common::abi::AAPCS), false)?;
     run(&Scope::new(&prepared, Limits::default()))
 }
 
@@ -313,7 +313,7 @@ fn private_frame_stores_reach_aliasing_fixed_ram_loads() -> Result<(), String> {
         ret %b
     }")?;
     let image = ReadOnlyImage::new(&[])?;
-    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_gba::AAPCS), true)?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_common::abi::AAPCS), true)?;
     let scope = Scope::new(&prepared, Limits::default());
     let verdict = ir_sat::dep::analyze(&scope, BlockId(0), &value(3), ir_sat::dep::Input::Parameter(ValueId(0), None))?;
     assert!(!matches!(verdict, ir_sat::dep::Verdict::Independent | ir_sat::dep::Verdict::Unreachable), "{verdict:?}");
@@ -619,7 +619,7 @@ fn a_private_return_reload_does_not_taint_the_value_join() -> Result<(), String>
             indirect_jump %context, %pc
     }")?;
     let image = ReadOnlyImage::new(&[])?;
-    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&arch_gba::AAPCS), false)?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, Some(&arch_common::abi::AAPCS), false)?;
     let scope = Scope::new(&prepared, Limits::default());
     let at = BlockId(5);
     assert!(scope.frame().is_some_and(|frame| frame.machine_returns.contains_key(&at)));
@@ -1169,7 +1169,7 @@ fn faulting_loads_cost_no_table_bytes() -> Result<(), String> {
     let ranges = [(0x1000u64, &bytes[..])];
     let image = ReadOnlyImage::new(&ranges)?;
     let limits = Limits { max_table_cells: 4, ..Limits::default() };
-    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_gba::AAPCS), false)?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_common::abi::AAPCS), false)?;
     let scope = Scope::new(&prepared, limits);
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
@@ -1186,7 +1186,7 @@ fn faulting_loads_allocate_no_result() -> Result<(), String> {
     }}"))?;
     let image = ReadOnlyImage::new(&[])?;
     let limits = Limits { max_ops: 1, max_gates: 8, ..Limits::default() };
-    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_gba::AAPCS), false)?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_common::abi::AAPCS), false)?;
     let scope = Scope::new(&prepared, limits);
     assert_eq!(reach(&scope, BlockId(0))?, Verdict::Proved);
     Ok(())
@@ -1336,7 +1336,7 @@ fn selected_ram_loads_lower_their_address_once() -> Result<(), String> {
     let ranges = [(0x1000u64, &byte[..])];
     let image = ReadOnlyImage::new(&ranges)?;
     let limits = Limits { max_ops: 1, max_gates: 5, ..Limits::default() };
-    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_gba::AAPCS), false)?;
+    let prepared = PreparedFunction::new(Cow::Owned(f), &image, Some(&arch_common::abi::AAPCS), false)?;
     let scope = Scope::new(&prepared, limits);
     assert_eq!(assert(&scope, BlockId(0), &value(0), Cmp::Eq, Rhs::constant(7))?, Verdict::Proved);
     Ok(())

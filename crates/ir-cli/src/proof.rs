@@ -551,7 +551,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
     let mut bounds = Vec::with_capacity(request.bounds.len());
     for spec in &request.bounds {
         let pc = spec.entry.get("frame.bound.entry")?;
-        let at = Address { context: arch_x86::LONG, pc };
+        let at = Address { context: arch_common::registers::x86::LONG, pc };
         let len = NonZeroU64::new(spec.len)
             .ok_or_else(|| format!("ByteFrame bound len for {pc:#x} must be non-zero"))?;
         let span = ByteSpan {
@@ -576,7 +576,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
             .map_err(receipt::Refusal::Invalid)?;
             Ok(receipt::Program::mapped(
                 receipt::MachineKind::X86SysVElf64,
-                &arch_x86::SYSV,
+                &arch_common::abi::SYSV,
                 &lifter,
                 at.pc,
                 (&raw, image.base, bytes),
@@ -586,7 +586,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         };
         for entry_spec in &request.entries {
             let pc = entry_spec.get("frame.entry")?;
-            let at = Address { context: arch_x86::LONG, pc };
+            let at = Address { context: arch_common::registers::x86::LONG, pc };
             programs.insert(at, lift_elf(at).map_err(|e| e.to_string())?);
         }
         let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
@@ -615,7 +615,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
             .map_err(receipt::Refusal::Invalid)?;
             Ok(receipt::Program::mapped(
                 receipt::MachineKind::X86Win64Pe32Plus,
-                &arch_x86::WIN64,
+                &arch_common::abi::WIN64,
                 &lifter,
                 at.pc,
                 (&raw, image.base, bytes),
@@ -625,7 +625,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         };
         for entry_spec in &request.entries {
             let pc = entry_spec.get("frame.entry")?;
-            let at = Address { context: arch_x86::LONG, pc };
+            let at = Address { context: arch_common::registers::x86::LONG, pc };
             programs.insert(at, lift_pe(at).map_err(|e| e.to_string())?);
         }
         // Relift any valid package node independently of the caller's transient catalog.

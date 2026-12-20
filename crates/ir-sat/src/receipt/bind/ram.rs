@@ -5,7 +5,7 @@
 use super::*;
 use crate::{compare::{Contract, Observe, Side}, equiv::PrivateStack};
 use std::num::NonZeroU64;
-use arch_common::call::ReturnBoundary;
+use arch_common::call::{ReturnStorage, TokenRule};
 use ir_core::ast::{Operand, Term as Exit};
 use sat_smt::Terms;
 
@@ -192,22 +192,6 @@ impl RamPlan {
     /// Structural preflight only. RAM comparison separately proves token and
     /// SP recovery on each feasible return, including the root's dynamic RET.
     pub fn check_call_coverage(&self) -> Result<(), Refusal> {
-        let gba_return_encoding = |source: &ir_core::provenance::SourceInst| {
-            // Mirrors arch_gba::is_return_encoding, plus Thumb `bx r0..r7` (`& 0xffc7 == 0x4700`,
-            // e.g. `agbcc`'s `pop {r1}; bx r1` = 0x4708). Excludes `bx r8..r13` and `bx pc` (0x4778).
-            // `equiv::ram` still proves the target equals entry LR (with mode bit) and restores SP.
-            match (source.address.context.0, &*source.bytes) {
-                (1, [lo, hi]) => {
-                    let half = u16::from_le_bytes([*lo, *hi]);
-                    matches!(half, 0x4770 | 0x46f7 | 0xbd00..=0xbdff) || (half & 0xffc7) == 0x4700
-                }
-                (0, [a, b, c, d]) => {
-                    let raw = u32::from_le_bytes([*a, *b, *c, *d]);
-                    raw >> 28 != 15 && (matches!(raw & 0x0fff_ffff, 0x012f_ff1e | 0x01a0_f00e | 0x049d_f004) || raw & 0x0fff_8000 == 0x08bd_8000)
-                }
-                _ => false,
-            }
-        };
         for (&addr, p) in &self.bodies.programs {
             for (n, b) in p.original().function().blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
@@ -225,7 +209,7 @@ impl RamPlan {
                                     && m.provenance
                                         .get(&Site::Term(id))
                                         .and_then(|b| b.first())
-                                        .is_some_and(gba_return_encoding))
+                                        .and_then(arch_common::registers::gba::return_encoding).is_some())
                         }) =>
                     {
                         return Err(Refusal::OpenControl);
@@ -243,18 +227,17 @@ impl RamPlan {
     }
     pub(crate) fn root_stack(&self) -> Option<RegId> {
         let root = &self.bodies.programs[&self.root()];
-        match root.boundary() {
-            ReturnBoundary::StackSlot { sp, .. } => Some(sp),
-            ReturnBoundary::Link { .. } | ReturnBoundary::Interwork { .. } | ReturnBoundary::IrReturn => None,
+        match root.boundary()?.storage() {
+            ReturnStorage::Stack { sp, .. } => Some(sp),
+            ReturnStorage::Link { .. } => None,
         }
     }
     pub(crate) fn root_interwork(&self) -> Option<(RegId, RegId)> {
         let root = &self.bodies.programs[&self.root()];
+        let boundary = root.boundary()?;
+        let ReturnStorage::Link { reg } = boundary.storage() else { return None };
         let sp = root.machine_body()?.sp;
-        match root.boundary() {
-            ReturnBoundary::Interwork { reg } => Some((reg, sp)),
-            ReturnBoundary::StackSlot { .. } | ReturnBoundary::Link { .. } | ReturnBoundary::IrReturn => None,
-        }
+        matches!(boundary.rule(), TokenRule::Interwork { .. }).then_some((reg, sp))
     }
     pub(crate) fn functions(&self) -> impl Iterator<Item = &Function> {
         self.bodies
@@ -289,8 +272,7 @@ impl RamPlan {
         let mut saved = BTreeMap::new();
         if let Some(m) = self.bodies.programs[&target].machine_body() {
             saved.insert(m.sp, regs[&m.sp]);
-            if let ReturnBoundary::Link { reg, .. } | ReturnBoundary::Interwork { reg } =
-                site.invocation.boundary().return_boundary
+            if let ReturnStorage::Link { reg } = site.invocation.boundary().return_boundary?.storage()
             {
                 saved.insert(reg, regs[&reg]);
             }
@@ -309,9 +291,9 @@ impl RamPlan {
     pub(crate) fn boundary_registers(&self) -> impl Iterator<Item = (RegId, Width)> + '_ {
         self.sites.values().flat_map(|site| {
             let m = self.bodies.programs[&site.decision.target].machine_body();
-            let link = match site.invocation.boundary().return_boundary {
-                ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => Some(reg),
-                ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => None,
+            let link = match site.invocation.boundary().return_boundary.map(|b| b.storage()) {
+                Some(ReturnStorage::Link { reg }) => Some(reg),
+                Some(ReturnStorage::Stack { .. }) | None => None,
             };
             m.into_iter().flat_map(move |m| {
                 std::iter::once(m.sp)
@@ -350,25 +332,16 @@ impl RamActivation {
         let aligned = eq64(s, residue, u64::from(m.stack.residue));
         let resume = self.resume(plan);
         let boundary = plan.sites[&(self.owner, self.block)].invocation.boundary();
-        let valid = match boundary.return_boundary {
-            ReturnBoundary::StackSlot { adjust, endian, .. } => {
+        let Some(boundary) = boundary.return_boundary else { return s.ff() };
+        let valid = match boundary.storage() {
+            ReturnStorage::Stack { adjust, endian, .. } => {
                 let size = u64::from(adjust) + u64::from(m.home.max(1));
                 let room = if canonical { stack_range_valid(s, sp, u32::from(m.home)) } else { fits(s, sp, size) };
                 let raw = read(s, self.ram, sp, u64::from(adjust), endian);
                 let token = eq64(s, raw, resume.pc);
                 s.and2(room, token)
             }
-            ReturnBoundary::Link { reg, .. } => eq64(s, self.saved[&reg], resume.pc),
-            ReturnBoundary::Interwork { reg } => {
-                let raw = self.saved[&reg];
-                let mode = s.extract(raw, 0, 0);
-                let mode_ok = eq64(s, mode, u64::from(resume.context.0));
-                let mask = s.bv_u64(if resume.context.0 == 0 { !3 } else { !1 }, s.width(raw));
-                let address = s.bvand(raw, mask);
-                let pc_ok = eq64(s, address, resume.pc);
-                s.and2(mode_ok, pc_ok)
-            }
-            ReturnBoundary::IrReturn => return s.ff(),
+            ReturnStorage::Link { reg } => boundary::token_matches(s, boundary, self.saved[&reg], resume),
         };
         s.and2(aligned, valid)
     }
@@ -385,7 +358,7 @@ impl RamActivation {
         boundary::return_condition(
             s,
             &plan.bodies.programs[&self.target],
-            boundary.return_boundary,
+            boundary.return_boundary.ok_or(Refusal::AbiMismatch)?,
             boundary.continuation.resume,
             Site::Term(block),
             jump,
@@ -404,13 +377,13 @@ mod tests {
 
     fn thumb_program(halfwords: &[u16]) -> Result<Program, Refusal> {
         let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_0000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0000 };
         let sites: Vec<_> = (0..halfwords.len())
-            .map(|i| Address { context: arch_gba::THUMB, pc: 0x0800_0000 + (i as u64) * 2 })
+            .map(|i| Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0000 + (i as u64) * 2 })
             .collect();
         Program::linked(
             MachineKind::GbaAapcs,
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             &arch_gba::Gba,
             0x0800_0000,
             &bytes,
@@ -449,7 +422,7 @@ mod tests {
         assert!(bad_target_plan.check_call_coverage().is_ok());
         assert!(bad_sp_plan.check_call_coverage().is_ok());
 
-        let stack = Some(crate::equiv::PrivateStack { sp: arch_gba::SP, frame: 16, alignment: 4 });
+        let stack = Some(crate::equiv::PrivateStack { sp: arch_common::registers::gba::SP, frame: 16, alignment: 4 });
         // Self-equivalence on valid `push {lr}; pop {r1}; bx r1` proves cleanly (`Ok(None)`).
         let ans_ok = verify_ram_equivalence(
             good_plan.original(),

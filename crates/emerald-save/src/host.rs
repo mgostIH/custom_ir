@@ -134,16 +134,16 @@ impl std::fmt::Debug for Host<'_> {
 impl<'a> Host<'a> {
     fn base(image: &'a Image, sector: &[u8; 4096], pc: u64) -> Self {
         let mut regs = BTreeMap::new();
-        for id in 0..=arch_gba::T.0 {
+        for id in 0..=arch_common::registers::gba::T.0 {
             let reg = RegId(id);
             let width = if id < 16 { Width::B32 } else { Width::B1 };
-            let raw = if reg == arch_gba::T {
+            let raw = if reg == arch_common::registers::gba::T {
                 1
-            } else if reg == arch_gba::SP {
+            } else if reg == arch_common::registers::gba::SP {
                 SP
-            } else if reg == arch_gba::LR {
+            } else if reg == arch_common::registers::gba::LR {
                 SENTINEL | 1
-            } else if reg == arch_gba::PC {
+            } else if reg == arch_common::registers::gba::PC {
                 pc
             } else {
                 0

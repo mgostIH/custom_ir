@@ -527,7 +527,7 @@ fn static_fields_keep_pointee_geometry_and_parameter_word_arithmetic() {
     use ir_analysis::stride::AddressArithmetic;
     use ir_index::{Access, FieldDep, FieldRef, Mutation, ParamField};
     let header = ir_index::Header { semantic_contract:ir_index::SemanticContract::new(&"a".repeat(40),"mips",
-        arch_mips::O32.name,Default::default()), ..Default::default() };
+        arch_common::abi::O32.name,Default::default()), ..Default::default() };
     let f = FunctionSummary {
         accesses:vec![Access { cell:true,cell_width:Some(32),address_bits:64,width:32,base:0x2000,stride:8,
             bounds:Some((1,3)),site:Some((0,0)),..Default::default() }],

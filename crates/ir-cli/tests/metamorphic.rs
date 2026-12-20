@@ -16,7 +16,7 @@ use ir_sat::{
 
 #[test]
 fn private_reload_is_not_a_stable_definition_after_escape_or_alias() -> Result<(), String> {
-    for abi in [&arch_gba::AAPCS, &arch_x86::SYSV] {
+    for abi in [&arch_common::abi::AAPCS, &arch_common::abi::SYSV] {
         let bits = abi.pointer_width.bits();
         let sp = abi.stack_pointer.0;
         for (reg, depth) in [(1, 16), (2, 32), (3, 64)] {

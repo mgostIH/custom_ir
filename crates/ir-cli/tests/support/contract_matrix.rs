@@ -537,7 +537,7 @@ fn pe_imports_are_only_open_call_targets_not_numeric_values() -> Result<()> {
         assert!(f.out_writes.is_empty() && f.calls.iter().all(|edge| edge.args.is_empty()), "{name}: {f:?}");
         let symbol = index.exports.as_ref().expect("exports").symbols.iter()
             .find(|s| s.entry == Some(f.entry)).expect("exported function");
-        assert!(symbol.summary.as_ref().expect("binding").is_dispatch_only(&arch_x86::WIN64));
+        assert!(symbol.summary.as_ref().expect("binding").is_dispatch_only(&arch_common::abi::WIN64));
     }
     assert!(row("receive").caller_ranges.is_none());
     let caller = row("opaque_call");

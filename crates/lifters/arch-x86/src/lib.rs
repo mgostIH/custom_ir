@@ -90,28 +90,9 @@ impl AnalysisView {
     }
 }
 
-/// Contexts are local to the selected architecture and address space.
-pub const LONG: ContextId = ContextId(0);
-pub const RIP: RegId = RegId(16);
-pub const CF: RegId = RegId(17);
-pub const PF: RegId = RegId(18);
-pub const AF: RegId = RegId(19);
-pub const ZF: RegId = RegId(20);
-pub const SF: RegId = RegId(21);
-pub const OF: RegId = RegId(22);
-pub const MXCSR: RegId = RegId(23);
-/// RFLAGS direction flag, used by string instructions.
-pub const DF: RegId = RegId(24);
-/// Linear-address base of the FS segment.
-pub const FS_BASE: RegId = RegId(25);
-/// Linear-address base of the GS segment.
-pub const GS_BASE: RegId = RegId(26);
+use arch_common::registers::x86::*;
 /// User-mode general-protection exception (#GP).
 pub const GP: TrapReason = TrapReason::Arch(2);
-pub const RSP: RegId = RegId(4);
-pub const fn canonical(address: u64) -> bool {
-    ((address << 16) as i64 >> 16) as u64 == address
-}
 /// Stack-segment exception (#SS).
 pub const SS: TrapReason = TrapReason::Arch(3);
 /// Breakpoint exception (#BP).
@@ -128,108 +109,10 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 /// Ordered input for an architecturally undefined integer result.
 pub const UNDEFINED_RESULT: u32 = 1;
 
-/// SysV AMD64 integer and SSE register lanes, without source-level classification
-/// of aggregate arguments.
-/// Includes Linux/SysV user-mode thread-pointer preservation (`FS_BASE`)
-/// across ABI-conforming calls. `GS_BASE` is not reserved by the psABI and is
-/// application-controlled in Linux user mode (`WRGSBASE`, `arch_prctl`), so a
-/// call may change it.
-pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
-    name: "sysv",
-    stack_pointer: RSP,
-    program_counter: Some(RIP),
-    stack_alignment: 8,
-    // SysV and Win64 align the stack before CALL pushes the return word.
-    entry_stack: Some(arch_common::StackCongruence { modulus: 16, residue: 8 }),
-    open_call_flags: &[CF, ZF, SF, OF, PF, AF],
-    call_return_stack_adjust: 8,
-    call_stack_home: 0,
-    pointer_width: Width::B64,
-    pointer_displacement: arch_common::PointerDisplacement::Native,
-    return_address: arch_common::ReturnAddress::Stack { context: LONG, endian: Endian::Little },
-    literal_pool_address: None,
-    code_pointer: arch_common::CodePointerKind::X86Long,
-    args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
-    results: &[RegId(0), RegId(2)],
-    fp_args: &[RegId(32), RegId(33), RegId(34), RegId(35), RegId(36), RegId(37), RegId(38), RegId(39)],
-    fp_results: &[RegId(32), RegId(33)],
-    arg_banks: arch_common::ArgBankLayout::Independent,
-    callee_saved: &[
-        RegId(3),
-        RegId(4),
-        RegId(5),
-        RegId(12),
-        RegId(13),
-        RegId(14),
-        RegId(15),
-        FS_BASE,
-    ],
-};
-
-/// Windows x64 positional integer and SSE register lanes. In the legacy SSE profile the nonvolatile
-/// vector registers are the 128-bit XMM6–XMM15. `GS_BASE` preserves the
-/// Windows user-mode thread pointer across ABI-conforming calls.
-pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
-    name: "win64",
-    call_stack_home: 32,
-    args: &[RegId(1), RegId(2), RegId(8), RegId(9)],
-    results: &[RegId(0)],
-    fp_args: &[RegId(32), RegId(33), RegId(34), RegId(35)],
-    fp_results: &[RegId(32)],
-    arg_banks: arch_common::ArgBankLayout::PositionalPaired,
-    callee_saved: &[
-        RegId(3),
-        RSP,
-        RegId(5),
-        RegId(6),
-        RegId(7),
-        RegId(12),
-        RegId(13),
-        RegId(14),
-        RegId(15),
-        RegId(38),
-        RegId(39),
-        RegId(40),
-        RegId(41),
-        RegId(42),
-        RegId(43),
-        RegId(44),
-        RegId(45),
-        RegId(46),
-        RegId(47),
-        GS_BASE,
-    ],
-    ..SYSV
-};
-
-/// Full long-mode physical register bank used by receipt body models.
-pub fn registers() -> impl Iterator<Item = (RegId, Width)> {
-    (0..=47).map(RegId).filter_map(|reg| Some((reg, X86.register(reg)?.width)))
-}
-
 impl Lifter for X86 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
-        const NAMES: [&str; 24] = [
-            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
-            "r12", "r13", "r14", "r15", "rip", "cf", "pf", "af", "zf", "sf", "of", "mxcsr",
-        ];
-        const XMM: [&str; 16] = [
-            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
-            "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
-        ];
-        let (width, name) = match id.0 {
-            0..=16 => (Width::B64, NAMES[id.0 as usize]),
-            17..=22 => (Width::B1, NAMES[id.0 as usize]),
-            23 => (Width::B32, "mxcsr"),
-            24 => (Width::B1, "df"),
-            25 => (Width::B64, "fs_base"),
-            26 => (Width::B64, "gs_base"),
-            32..=47 => (Width::new(128)?, XMM[id.0 as usize - 32]),
-            _ => return None,
-        };
-        Some(RegDesc { id, width, name })
+        BANK.register(id)
     }
-
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         AnalysisView::LOSSLESS.lift(w)
     }
@@ -322,6 +205,7 @@ impl Lifter for AnalysisView {
             provenance.insert(Site::Term(id), bundle.clone());
         }
         Ok(Lifted::new(function, provenance, len)
-            .with_exits(Exits::new(transfer, [fallthrough, None])))
+            .with_exits(Exits::new(transfer, [fallthrough, None]))
+            .with_traps(|_| i.code() == Code::Syscall))
     }
 }

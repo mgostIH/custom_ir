@@ -1,6 +1,8 @@
 //! Owned, independently compiled O32 callbacks; no cross-compiler runs in this test.
 use arch_common::{Lifter, Window};
-use arch_mips::{MIPS, O32, Vr4300};
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use ir_analysis::{
     codeptr::{Context, Evaluations, Location, Origin, collect},
     discover::{Limits, discover},

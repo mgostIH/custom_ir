@@ -1,4 +1,4 @@
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::{
     frame::{FrameContract, SlotLifetime, recover, recover_with_contract},
     slice::{MemoryPolicy, Seed, SliceGraph},

@@ -51,7 +51,7 @@ fn clean_cse_shares_all_adc_results_but_never_an_input_event() -> Result<(), Str
     }")?;
     let entry = BlockId(0);
     let src = Provenance::from([(Site::Inst(entry, 1), at(8)), (Site::Inst(entry, 3), at(12))]);
-    let (clean, src) = prepare(&f, &src, &arch_gba::AAPCS, FrameContract::StrictFlatMemory,
+    let (clean, src) = prepare(&f, &src, &arch_common::abi::AAPCS, FrameContract::StrictFlatMemory,
         IrView::Clean { packs: RulePacks::for_gba(), private_stack: false })?;
     let b = &clean.blocks[0];
     assert_eq!(b.insts.len(), 3);

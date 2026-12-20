@@ -37,7 +37,7 @@ fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
     let image = fixture.image();
     let (identity, sp) = if label == "x86" { (("x86", "sysv"), "rsp") } else { (("gba", "aapcs"), "sp") };
     assert_eq!(fixture.target.identity(), identity);
-    assert_eq!(fixture.target.reg_names()(abi.stack_pointer), Some(sp));
+    assert_eq!(fixture.target.bank().name(abi.stack_pointer), Some(sp));
     assert!(image.digest.is_some());
     assert!(!image.origin.is_empty());
     let readonly = image.readonly;

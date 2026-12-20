@@ -108,7 +108,7 @@ fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
             assert_eq!(row.metrics.examined,0);
             let calls = |pc| {
                 let p = &programs[&at(pc)];
-                flow::collect(p.original().function(), &arch_x86::WIN64, FrameContract::AbiPrivateLocals,
+                flow::collect(p.original().function(), &arch_common::abi::WIN64, FrameContract::AbiPrivateLocals,
                     &p.machine_body().expect("mapped").provenance, &|_,_|None).expect("machine flow")
             };
             let call = |body:&flow::Body, target| BlockId(body.blocks.iter().position(|b| b.callee == Some(at(target)))
@@ -384,7 +384,7 @@ impl WorldCase {
 
 #[test]
 fn exact_return_arms_and_live_dispatch_epochs() -> Result<(),String> {
-    for abi in [&arch_x86::WIN64,&arch_x86::SYSV] {
+    for abi in [&arch_common::abi::WIN64,&arch_common::abi::SYSV] {
         for shape in [Forward,SecondaryBase,Singleton,Overwrite,Import,Virtual,Delete,CleanupMethod,Replace,Unknown,NullOnly,Short] {
             let mut case = WorldCase::new(shape,abi)?;
             if matches!(shape,Import|Virtual) {
@@ -423,7 +423,7 @@ fn exact_return_arms_and_live_dispatch_epochs() -> Result<(),String> {
 
 #[test]
 fn return_aliases_and_null_edge_order() -> Result<(),String> {
-    for abi in [&arch_x86::WIN64,&arch_x86::SYSV] {
+    for abi in [&arch_common::abi::WIN64,&arch_common::abi::SYSV] {
         let (this,other) = (abi.args[0].0,abi.args[1].0);
         let mut case = WorldCase::new(Forward,abi)?;
         for (op,edges) in [("eq","live, end"),("ne","end, live")] {
@@ -490,7 +490,7 @@ fn return_aliases_and_null_edge_order() -> Result<(),String> {
 
 #[test]
 fn wrapper_cleanup_hidden_retirement_and_later_constructor() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     let mut wrapper = WorldCase::new(CleanupMethod,abi)?;
     wrapper.code.insert(at(OWNER),WorldCase::new(Forward,abi)?.code.remove(&at(OWNER)).expect("caller"));
@@ -559,7 +559,7 @@ fn wrapper_cleanup_hidden_retirement_and_later_constructor() -> Result<(),String
 
 #[test]
 fn guarded_initializers_and_ordinary_crossing_vetoes() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let (this,other) = (abi.args[0].0,abi.args[1].0);
     let make = format!("call 0:bv32, {ALLOC}:bv64, born
       born:
@@ -633,7 +633,7 @@ fn guarded_initializers_and_ordinary_crossing_vetoes() -> Result<(),String> {
 
 #[test]
 fn initializer_uses_the_table_at_capture_not_at_transfer() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     let mut case = WorldCase::new(SecondaryBase,abi)?;
     case.code.insert(at(SECOND_1),function(&format!("%p: bv64 = read_reg[{this}, bv64]
@@ -670,7 +670,7 @@ fn initializer_uses_the_table_at_capture_not_at_transfer() -> Result<(),String> 
 #[test]
 fn linked_writes_invalidate_factory_and_singleton_generations() -> Result<(),String> {
     use ir_analysis::effects::{Effects,ExportSummary,OutWrite};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let other = abi.args[1];
     let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
     let mut effects = Effects::default();
@@ -721,7 +721,7 @@ fn linked_writes_invalidate_factory_and_singleton_generations() -> Result<(),Str
 #[test]
 fn unrelated_import_retirement_is_not_a_singleton_cell_write() -> Result<(),String> {
     use ir_analysis::effects::{Effects,ExportSummary,OutWrite};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let arg = abi.args[0];
     let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
     let mut case = WorldCase::new(Singleton,abi)?;
@@ -743,7 +743,7 @@ fn unrelated_import_retirement_is_not_a_singleton_cell_write() -> Result<(),Stri
 
 #[test]
 fn opaque_returning_constructor_needs_its_own_final_installation() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     let mut case = WorldCase::new(Forward,abi)?;
     case.code.insert(at(OWNER),function(&format!("call 0:bv32, {ALLOC}:bv64, born
@@ -786,7 +786,7 @@ fn opaque_returning_constructor_needs_its_own_final_installation() -> Result<(),
 
 #[test]
 fn opaque_secondary_constructor_cannot_preserve_a_direct_primary() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     let mut case = WorldCase::new(Forward,abi)?;
     case.code.insert(at(FACTORY),function(&format!("call 0:bv32, {ALLOC}:bv64, born
@@ -832,7 +832,7 @@ fn opaque_secondary_constructor_cannot_preserve_a_direct_primary() -> Result<(),
 
 #[test]
 fn secondary_constructor_preserves_only_untouched_primary_stores() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     for shape in [Forward,SecondaryBase] {
         let mut case = WorldCase::new(shape,abi)?;
@@ -870,7 +870,7 @@ fn secondary_constructor_preserves_only_untouched_primary_stores() -> Result<(),
 
 #[test]
 fn mixed_installations_and_singleton_initializers() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let this = abi.args[0].0;
     for (shape,offset,expected) in [(Forward,320,FIRST_1),(SecondaryBase,0,SECOND_1)] {
         let mut case = WorldCase::new(shape,abi)?;
@@ -903,7 +903,7 @@ fn mixed_installations_and_singleton_initializers() -> Result<(),String> {
 
 #[test]
 fn primary_secondary_and_other_receiver_live_epochs() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let (this,alias) = (abi.args[0].0,abi.args[1].0);
     for (shape,offset,slot,open) in [
         (CleanupMethod,0,0,false), (CleanupMethod,320,0,false), (Forward,320,0,false),
@@ -988,7 +988,7 @@ fn primary_secondary_and_other_receiver_live_epochs() -> Result<(),String> {
 #[test]
 fn remapped_constructor_and_linked_writes_invalidate_the_primary_stamp() -> Result<(),String> {
     use ir_analysis::effects::{Effects,ExportSummary,MemoryRegion,RegionBase};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let (this,other) = (abi.args[0].0,abi.args[1].0);
     let mut case = WorldCase::new(Forward,abi)?;
     case.forwarded()?;
@@ -1038,7 +1038,7 @@ fn remapped_constructor_and_linked_writes_invalidate_the_primary_stamp() -> Resu
 
 #[test]
 fn concrete_dispatch_kills_return_prover_mutants() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for (shape,mutant) in [(Delete,Mutant::Retirement),(CleanupMethod,Mutant::Retirement),
         (Replace,Mutant::Replacement),(SecondaryBase,Mutant::SecondaryBase),
         (Short,Mutant::Prefix),(NullOnly,Mutant::NullReturn)] {

@@ -1622,9 +1622,9 @@ pub(crate) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arch_gba::{AAPCS, ARM};
+    use arch_common::abi::AAPCS;
+    use arch_common::registers::gba::ARM;
     use ir_core::{provenance::SourceInst, text::parse};
-
     #[test]
     fn recursive_definite_seed_counts_distinct_candidates_and_stops_before_overflow() {
         let (a, b, c) = (RegId(0), RegId(1), RegId(2));

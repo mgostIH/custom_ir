@@ -307,8 +307,8 @@ fn trace_refutation_replays_and_keeps_the_selected_record() -> Result<(), String
     assert_eq!(result["observation"]["truncated"], true);
 
     let target: Site = serde_json::from_value(result["site"].clone()).expect("L1 site");
-    let entry = Address { context: arch_x86::LONG, pc: ROOT };
-    let discovery = discover_scoped_phase(&[entry], &arch_x86::SYSV, &[], Limits::default(), |_, address| {
+    let entry = Address { context: arch_common::registers::x86::LONG, pc: ROOT };
+    let discovery = discover_scoped_phase(&[entry], &arch_common::abi::SYSV, &[], Limits::default(), |_, address| {
         let offset = address.pc.checked_sub(ROOT).and_then(|offset| usize::try_from(offset).ok());
         offset.and_then(|offset| code.get(offset..)).filter(|bytes| !bytes.is_empty())
             .map(|bytes| arch_x86::X86.lift(Window { address, bytes })).transpose()

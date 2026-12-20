@@ -14,8 +14,9 @@ use ir_runtime::engines::{
     Comparison, DiffConfig, ProbePlanOptions, StackWindow, diff_exec,
     find_branch_divergence,
 };
+use arch_common::MachineTarget;
 use ir_runtime::{
-    AccessKind, AddrSpan, Arch, Completeness, Coord, EventPayload, ImageContract, ImageDigest,
+    AccessKind, AddrSpan, Completeness, Coord, EventPayload, ImageContract, ImageDigest,
     IrEvalMachine, MemSpanQuery, MemoryMap, MutableMachine, ObservableMachine,
     PRIMARY_INPUT_PORT, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary,
     RunUntil, StateDelta, StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
@@ -69,7 +70,7 @@ impl GbaTarget {
             .transpose()?;
         let rom_len = (rom_bytes.len() as u64).min(GBA_MAX_ROM_BYTES);
         let contract = ImageContract {
-            arch: Arch::Gba,
+            arch: MachineTarget::GBA,
             sha1: ImageDigest(image_sha1(&rom_bytes)),
             placement: Placement {
                 static_base: GBA_ROM_BASE,
@@ -88,11 +89,11 @@ impl GbaTarget {
             if sym.name().ok() == Some(name) && sym.is_definition() {
                 let raw = sym.address();
                 let mode = if (raw & 1) != 0 {
-                    arch_gba::THUMB
+                    arch_common::registers::gba::THUMB
                 } else {
                     infer_sym_mode(&elf, raw)
                 };
-                let pc = raw & if mode == arch_gba::THUMB { !1 } else { !3 };
+                let pc = raw & if mode == arch_common::registers::gba::THUMB { !1 } else { !3 };
                 return Ok(Coord { context: mode.0, addr: pc });
             }
         }
@@ -150,13 +151,13 @@ impl GbaTarget {
     fn decode_unit(&self, at: Coord) -> Option<Lifted> {
         let off = usize::try_from(at.addr.checked_sub(GBA_ROM_BASE)?).ok()?;
         let ctx = ContextId(at.context);
-        let len = if ctx == arch_gba::THUMB {
+        let len = if ctx == arch_common::registers::gba::THUMB {
             // Pass both halves of a Thumb BL pair so `arch-gba` resolves the direct call target.
             let first = u16::from_le_bytes([*self.rom_bytes.get(off)?, *self.rom_bytes.get(off + 1)?]);
             let second_is_suffix = off + 4 <= self.rom_bytes.len()
                 && (u16::from_le_bytes([self.rom_bytes[off + 2], self.rom_bytes[off + 3]]) & 0xf800) == 0xf800;
             if (first & 0xf800) == 0xf000 && second_is_suffix { 4 } else { 2 }
-        } else if ctx == arch_gba::ARM {
+        } else if ctx == arch_common::registers::gba::ARM {
             4
         } else {
             return None;
@@ -168,13 +169,13 @@ impl GbaTarget {
     fn machine_transfer(&self, at: Coord) -> Option<TransferKind> {
         let off = usize::try_from(at.addr.checked_sub(GBA_ROM_BASE)?).ok()?;
         let ctx = ContextId(at.context);
-        let len = if ctx == arch_gba::THUMB { 2 } else if ctx == arch_gba::ARM { 4 } else { return None };
+        let len = if ctx == arch_common::registers::gba::THUMB { 2 } else if ctx == arch_common::registers::gba::ARM { 4 } else { return None };
         let bytes = self.rom_bytes.get(off..off + len)?;
         let src = ir_core::provenance::SourceInst {
             address: Address { context: ctx, pc: at.addr },
             bytes: Box::from(bytes),
         };
-        if arch_gba::is_return_encoding(&src) {
+        if arch_common::registers::gba::return_encoding(&src) == Some(arch_common::registers::gba::ReturnEncoding::Conventional) {
             return None;
         }
         let unit = self.decode_unit(at)?;
@@ -192,13 +193,13 @@ impl GbaTarget {
 fn infer_sym_mode(elf: &gba_image::Elf<'_>, addr: u64) -> ContextId {
     // ELF ARM32 uses `$t` / `$a` mapping symbols to mark Thumb vs ARM regions.
     let mut best_dist = u64::MAX;
-    let mut best_mode = arch_gba::THUMB;
+    let mut best_mode = arch_common::registers::gba::THUMB;
     for sym in elf.symbols() {
         let Ok(name) = sym.name() else { continue };
         let mode = if name == "$t" || name.starts_with("$t.") {
-            arch_gba::THUMB
+            arch_common::registers::gba::THUMB
         } else if name == "$a" || name.starts_with("$a.") {
-            arch_gba::ARM
+            arch_common::registers::gba::ARM
         } else {
             continue;
         };
@@ -301,14 +302,14 @@ fn parse_gba_reg(name: &str) -> Result<RegId, String> {
         "r10" => Ok(RegId(10)),
         "r11" => Ok(RegId(11)),
         "r12" | "ip" => Ok(RegId(12)),
-        "r13" | "sp" => Ok(arch_gba::SP),
-        "r14" | "lr" => Ok(arch_gba::LR),
-        "r15" | "pc" => Ok(arch_gba::PC),
-        "n" => Ok(arch_gba::N),
-        "z" => Ok(arch_gba::Z),
-        "c" => Ok(arch_gba::C),
-        "v" => Ok(arch_gba::V),
-        "t" => Ok(arch_gba::T),
+        "r13" | "sp" => Ok(arch_common::registers::gba::SP),
+        "r14" | "lr" => Ok(arch_common::registers::gba::LR),
+        "r15" | "pc" => Ok(arch_common::registers::gba::PC),
+        "n" => Ok(arch_common::registers::gba::N),
+        "z" => Ok(arch_common::registers::gba::Z),
+        "c" => Ok(arch_common::registers::gba::C),
+        "v" => Ok(arch_common::registers::gba::V),
+        "t" => Ok(arch_common::registers::gba::T),
         other => Err(format!("unknown GBA register `{other}`")),
     }
 }
@@ -422,7 +423,7 @@ fn build_gba_specs(
         }
     }
     for s in &specs {
-        s.validate_for_arch(Arch::Gba).map_err(|e| e.to_string())?;
+        s.validate_for_arch(MachineTarget::GBA).map_err(|e| e.to_string())?;
     }
     Ok(specs)
 }
@@ -725,11 +726,11 @@ pub(super) fn run_diff(
             mem: vec![(GBA_REG_IME, vec![0, 0])],
             ..StateDelta::default()
         };
-        delta.regs.entry(arch_gba::LR).or_insert_with(|| {
+        delta.regs.entry(arch_common::registers::gba::LR).or_insert_with(|| {
             Bits::from_u64(Width::B32, GBA_FORCE_ENTRY_SENTINEL_LR | u64::from(entry.context))
         });
-        delta.regs.insert(arch_gba::T, Bits::from_u64(Width::B1, u64::from(entry.context)));
-        delta.regs.insert(arch_gba::PC, Bits::from_u64(Width::B32, entry.addr));
+        delta.regs.insert(arch_common::registers::gba::T, Bits::from_u64(Width::B1, u64::from(entry.context)));
+        delta.regs.insert(arch_common::registers::gba::PC, Bits::from_u64(Width::B32, entry.addr));
         machine.apply(&delta).map_err(|e| e.to_string())?;
     } else {
         // Wait naturally for mGBA to reach the requested entry point.
@@ -777,7 +778,7 @@ pub(super) fn run_diff(
         entry_query: StateQuery { regs: all_regs.clone(), mem_spans: mem_queries },
         final_regs: (0u16..=14).chain(16u16..=20).map(RegId).collect(),
         mem_spans: Vec::new(),
-        stack_window: Some(StackWindow { sp: arch_gba::SP, below: 256, above: 64 }),
+        stack_window: Some(StackWindow { sp: arch_common::registers::gba::SP, below: 256, above: 64 }),
         read_only_image,
     };
 
@@ -789,13 +790,13 @@ pub(super) fn run_diff(
             IrEvalMachine::new(contract, &units, seed)
                 .map(|m| m.with_fuel(max_steps))
         },
-        ReturnBoundary::LinkRegister { reg: arch_gba::LR },
+        ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR },
         &config,
     )
     .map_err(|e| e.to_string())?;
 
     super::render::write_diff_with(
-        &super::DiffRun { arch: Arch::Gba, report },
+        &super::DiffRun { arch: MachineTarget::GBA, report },
         &|at| target.symbol_offset(at),
         format,
         out,

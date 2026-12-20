@@ -1,5 +1,6 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_mips::{MIPS, PC, Vr4300};
+use arch_common::registers::mips::{MIPS, PC};
+use arch_mips::Vr4300;
 use ir_core::{
     ast::{Access, Bits, Endian, Function, RegId, Width},
     provenance::Address,

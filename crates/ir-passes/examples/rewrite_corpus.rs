@@ -11,9 +11,12 @@ use std::{
 };
 
 use arch_common::{Abi, Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB};
-use arch_mips::{MIPS, Vr4300};
-use arch_x86::{LONG, X86, assume_canonical_memory_and_control_targets};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::mips::MIPS;
+use arch_mips::Vr4300;
+use arch_common::registers::x86::LONG;
+use arch_x86::{X86, assume_canonical_memory_and_control_targets};
 use ir_core::{
     ast::{Function, Inst, Op, Operand, Term, TrapReason, ValueId},
     provenance::Address,
@@ -85,9 +88,9 @@ impl Mode {
 
     fn abi(self) -> &'static Abi<'static> {
         match self {
-            Self::Arm | Self::Thumb => &arch_gba::AAPCS,
-            Self::X86 => &arch_x86::SYSV,
-            Self::Mips => &arch_mips::O32,
+            Self::Arm | Self::Thumb => &arch_common::abi::AAPCS,
+            Self::X86 => &arch_common::abi::SYSV,
+            Self::Mips => &arch_common::abi::O32,
         }
     }
 

@@ -1,6 +1,6 @@
 mod common;
 
-use arch_mips::{FCSR, FPR0, MIPS, MIPS_FR1};
+use arch_common::registers::mips::{FCSR, FPR0, MIPS, MIPS_FR1};
 use common::run_observed_in_context;
 use ir_core::{
     ast::{ContextId, RegId, TrapReason},

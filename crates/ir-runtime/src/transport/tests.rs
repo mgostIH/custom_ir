@@ -3,10 +3,11 @@ use std::{collections::BTreeMap, io::{self, Cursor}, sync::mpsc, thread};
 use ir_core::ast::{Access, Bits, Block, Endian, Function, Inst, Op, Operand, RegId, Term, Width};
 
 use super::*;
-use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MAX_MEM_SLICE_BYTES, MAX_SNAPSHOT_BYTES, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, TargetAddr, Trigger, X86_RFLAGS};
+use arch_common::registers::x86::RFLAGS;
+use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MAX_MEM_SLICE_BYTES, MAX_SNAPSHOT_BYTES, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, TargetAddr, Trigger};
 use protocol::{HEADER_BYTES, MAGIC, MAX_EVENTS_PER_DRAIN, MAX_FRAME_BYTES, MAX_MEM_SEGMENTS, MAX_PROJECTIONS_PER_PROBE, MAX_REGS_PER_MAP, VERSION, read_message};
 
-const ARCH: Arch = Arch::X86_64;
+const ARCH: MachineTarget = MachineTarget::X86_SYSV;
 const ENTRY: Coord = Coord { context: 0, addr: 0x100 };
 const DATA: u64 = 0x200;
 
@@ -36,7 +37,7 @@ fn malformed(bytes: &[u8]) -> ProtocolError {
 
 #[test]
 fn exact_header_and_x86_register_order() {
-    let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), X86_RFLAGS];
+    let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), RFLAGS];
     let message = Message::Snapshot(StateQuery { regs: regs.to_vec(), mem_spans: vec![] });
     let bytes = encode(&message);
     assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', protocol::VERSION, 2, 0, 0, 44, 0, 0, 0]);
@@ -44,7 +45,7 @@ fn exact_header_and_x86_register_order() {
     assert_eq!(bytes[16..52].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
     let Some(Message::Snapshot(query)) = read_message(&mut bytes.as_slice(), ARCH).expect("decode") else { panic!("snapshot frame"); };
     assert_eq!(query.regs, regs);
-    assert_eq!(protocol::wire_register(ARCH, arch_x86::CF), Ok(0x8011));
+    assert_eq!(protocol::wire_register(ARCH, arch_common::registers::x86::CF), Ok(0x8011));
     assert_eq!(protocol::native_register(ARCH, 0x8000), Err(ProtocolError::InvalidValue));
 }
 
@@ -112,13 +113,13 @@ fn nested_messages_preserve_variants_and_wide_values() {
     mem.insert(DATA, vec![0x42, 0, 0xff], false).expect("range");
     mem.insert(DATA + 3, vec![1], true).expect("distinct permissions");
     let x = Bits::from_le_bytes(Width::new(128).expect("xmm width"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
-    let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(20), regs: [(RegId(32), x), (X86_RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
+    let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(20), regs: [(RegId(32), x), (RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
     let dst = Coord { addr: ENTRY.addr + 1, ..ENTRY }.into();
     let payloads = [
         EventPayload::Hit { coord: ENTRY, regs: state.regs.clone() },
         EventPayload::Transfer { src: ENTRY, dst, kind: crate::TransferKind::IndirectCall, vptr: Some(crate::ObservedVptr::Module(ENTRY.addr + 64)), vptr_offset: Some(-16), owner: Some(ENTRY) },
         EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 2, kind: crate::MemoryOp::Write, delta: Some(crate::WriteDelta { old_bytes: vec![1, 2], new_bytes: vec![3, 4] }) },
-        EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX), (arch_x86::CF, 1), (X86_RFLAGS, 0x203)].into(), return_reg: Some(3), owner: None },
+        EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX), (arch_common::registers::x86::CF, 1), (RFLAGS, 0x203)].into(), return_reg: Some(3), owner: None },
         EventPayload::RegCapture { location: ENTRY.into(), regs: state.regs.clone() },
         EventPayload::VptrSample { site: ENTRY, receiver_addr: DATA, vptr: crate::ObservedVptr::External(u64::MAX - 1), vptr_offset: None, vptr_at_load: true, owner: None },
         EventPayload::Snapshot { id: "capture".into(), state, note: Some("observé".into()) },
@@ -141,7 +142,7 @@ fn nested_messages_preserve_variants_and_wide_values() {
 fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
     let expected = contract();
     let wrong = ImageContract { sha1: ImageDigest([8; 20]), ..expected.clone() };
-    let both_wrong = ImageContract { arch: Arch::Gba, ..wrong.clone() };
+    let both_wrong = ImageContract { arch: MachineTarget::GBA, ..wrong.clone() };
     let coordinate_wrong = ImageContract { placement: Placement { static_base: 0x4000, ..expected.placement.clone() }, ..expected.clone() };
     let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability"), objects: Vec::new() });
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(wrong)), Vec::new(), &expected), Err(RuntimeError::DigestMismatch { .. })));
@@ -498,11 +499,11 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     image.placement.mapping_spans[0].start += 0x2000;
     let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     for (pc, valid) in [(0x2000 + ENTRY.addr, true), (ENTRY.addr, false)] {
-        let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
+        let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(1), regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
         let mut wire = hello.clone();
         wire.extend(encode(&Message::SnapshotResponse(state.clone())));
         let mut m = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
-        let captured = m.snapshot(&StateQuery { regs: vec![arch_x86::RIP], mem_spans: vec![] });
+        let captured = m.snapshot(&StateQuery { regs: vec![arch_common::registers::x86::RIP], mem_spans: vec![] });
         if valid { assert_eq!(captured.expect("relocated snapshot"), state); }
         else { assert!(matches!(captured, Err(RuntimeError::Protocol(ProtocolError::InvalidValue)))); }
     }
@@ -510,13 +511,12 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     let mut payload = vec![0; 13];
     payload[1] = 1; // Thumb coordinate.
     payload.extend(1u32.to_le_bytes());
-    payload.extend(arch_gba::T.0.to_le_bytes());
+    payload.extend(arch_common::registers::gba::T.0.to_le_bytes());
     payload.extend([1, 0, 0]); // Width=1, T=0 (ARM).
     payload.extend([0; 16]); // Empty memory, epoch, no chases.
     let bytes = frame(0x82, &payload);
-    assert!(matches!(read_message(&mut bytes.as_slice(), Arch::Gba), Err(RuntimeError::Protocol(ProtocolError::InvalidValue))));
+    assert!(matches!(read_message(&mut bytes.as_slice(), MachineTarget::GBA), Err(RuntimeError::Protocol(ProtocolError::InvalidValue))));
 }
-
 #[test]
 fn wire_rejects_over_budget_requests_before_machine_execution() {
     let mut query = vec![0; 4]; // No registers.

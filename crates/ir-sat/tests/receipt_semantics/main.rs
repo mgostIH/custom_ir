@@ -269,7 +269,7 @@ fn check_private_spills_do_not_require_general_ram_values() -> Result<(), String
     }",
     )?;
     let image = ReadOnlyImage::new(&[])?;
-    for (abi, ram) in [(None, false), (Some(&arch_gba::AAPCS), false), (None, true)] {
+    for (abi, ram) in [(None, false), (Some(&arch_common::abi::AAPCS), false), (None, true)] {
         let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, abi, ram)?;
         let scope = Scope::new(&prepared, Limits::default()).with_smt_witness_only();
         let reached = check::reach(&scope, BlockId(1))?;
@@ -282,7 +282,7 @@ fn check_private_spills_do_not_require_general_ram_values() -> Result<(), String
         };
         assert_eq!(w.params, [Bits::from_u64(Width::B32, 0x1234_5678)]);
         if abi.is_some() {
-            let sp = w.registers[&arch_gba::SP].low_u64();
+            let sp = w.registers[&arch_common::registers::gba::SP].low_u64();
             assert!(sp >= 8 && sp.is_multiple_of(8));
         }
         let w = w.into_candidate();
@@ -535,7 +535,7 @@ fn direct_original_body_shares_overlapping_bytes_with_its_caller() -> Result<(),
             pc: 0x1000,
         };
         use ir_sat::receipt::{MachineKind, Program,RamPlan};
-        let p = |pc,body| Program::supplied(pc,MachineKind::GbaAapcs,&arch_gba::AAPCS,body);
+        let p = |pc,body| Program::supplied(pc,MachineKind::GbaAapcs,&arch_common::abi::AAPCS,body);
         let plan = RamPlan::originals(p(Address { pc:0,..target },caller.clone())?,[p(target,callee)?]).map_err(|e|e.to_string())?;
         let contract = RamContract { calls:[Some(&plan),None], ..Default::default() };
         let result = u32::from_le_bytes(bytes);

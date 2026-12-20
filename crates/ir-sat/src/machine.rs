@@ -1,5 +1,6 @@
 //! Exact, bounded one-tick projection for reset machines. Every feasible path must
 //! return; unsupported effects, exhausted fuel and solver limits are not equivalence.
+use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
 use crate::{
     path::{
         Limits,
@@ -126,105 +127,131 @@ pub enum Location {
     Register(RegId),
 }
 
-#[derive(Clone, Copy)]
-pub enum ReturnAddress {
-    Link(RegId),
-    Interwork { reg: RegId, arm: ContextId, thumb: ContextId },
-    Stack(StackReturn),
+#[derive(Clone, Copy, Debug)]
+pub enum TickReturn {
+    Machine { boundary: ReturnBoundary, reset: ResetPolicy },
+    SyntheticLink { reg: RegId, context: ContextId },
 }
 
-#[derive(Clone, Copy)]
-pub struct StackReturn {
-    pub sp: RegId,
-    pub width: Width,
-    pub endian: Endian,
-    pub context: ContextId,
-    pub adjust: u16,
-    pub alignment: u16,
+/// Invocation policy, not a second ABI. Stack alignment applies *after* RET.
+#[derive(Clone, Copy, Debug)]
+pub struct ResetPolicy {
     pub sentinel: u64,
+    pub alignment: u16,
 }
 
-impl StackReturn {
-    fn validate(self) -> Result<(), String> {
-        if self.width != Width::B64 || self.adjust < self.width.bits() / 8 || !self.alignment.is_power_of_two() {
-            return Err("unsupported ABI stack return configuration".into());
-        }
-        Ok(())
-    }
-
-    pub fn after(self, entry: u64) -> Result<u64, String> {
-        self.validate()?;
-        let after = entry.checked_add(u64::from(self.adjust)).ok_or("ABI stack pointer wraps on return")?;
-        if !after.is_multiple_of(u64::from(self.alignment)) {
+impl ResetPolicy {
+    pub fn after(self, entry: u64, adjust: u16) -> Result<u64, String> {
+        let after = entry.checked_add(u64::from(adjust)).ok_or("ABI stack pointer wraps on return")?;
+        if !self.alignment.is_power_of_two() || !after.is_multiple_of(u64::from(self.alignment)) {
             return Err("misaligned ABI stack entry".into());
         }
         Ok(after)
     }
-}
 
-impl ReturnAddress {
-    /// Decode the token captured at invocation entry, exactly as the lifted return does.
-    pub fn target(self, token: u64, context: ContextId) -> Address {
-        match self {
-            Self::Link(_) => Address { pc: token, context },
-            Self::Interwork { arm, .. } if token & 1 == 0 => Address { pc: token & !3, context: arm },
-            Self::Interwork { thumb, .. } => Address { pc: token & !1, context: thumb },
-            Self::Stack(stack) => Address { pc: token, context: stack.context },
-        }
-    }
-
-    /// The caller's return boundary must be independent of state and inputs,
-    /// and must not also designate an admitted handler.
-    pub fn validate_reset(
-        self,
-        registers: &BTreeMap<RegId, u64>,
-        states: &[(Location, Width)],
-        inputs: &[Location],
-        context: ContextId,
-        bodies: &BTreeMap<u64, Function>,
-        tails: &BTreeMap<Address, u64>,
-    ) -> Result<(), String> {
-        let (reg, token) = match self {
-            Self::Link(reg) | Self::Interwork { reg, .. } => (reg, registers.get(&reg).copied().unwrap_or(0)),
-            Self::Stack(stack) => (stack.sp, stack.sentinel),
-        };
+    fn disjoint(reg: RegId, target: Address, tagged: u64, states: &[(Location, Width)], inputs: &[Location],
+        bodies: &BTreeMap<u64, Function>, tails: &BTreeMap<Address, u64>) -> Result<(), String> {
         let reserved = Location::Register(reg);
         if states.iter().any(|&(loc, _)| loc == reserved) || inputs.contains(&reserved) {
             return Err("state or input overlaps the return register or ABI stack pointer".into());
         }
-        let target = self.target(token, context);
-        let thumb = matches!(self, Self::Interwork { thumb, .. } if target.context == thumb);
-        if tails.contains_key(&target) || bodies.contains_key(&(target.pc | u64::from(thumb))) {
+        if tails.contains_key(&target) || bodies.contains_key(&tagged) {
             return Err("return token collides with admitted code".into());
         }
         Ok(())
     }
+}
 
-    fn link_token(self, regs: &BTreeMap<RegId, Term>, zero: Term) -> Term {
+impl TickReturn {
+    pub fn storage(self) -> ReturnStorage {
         match self {
-            Self::Link(reg) | Self::Interwork { reg, .. } => regs.get(&reg).copied().unwrap_or(zero),
-            Self::Stack(_) => unreachable!("a verified stack boundary supplies its own token"),
+            Self::Machine { boundary, .. } => boundary.storage(),
+            Self::SyntheticLink { reg, .. } => ReturnStorage::Link { reg },
         }
     }
 
+    pub fn stack(self) -> Option<(RegId, Width, Endian, u16, ResetPolicy)> {
+        let Self::Machine { boundary, reset } = self else { return None };
+        let ReturnStorage::Stack { sp, width, endian, adjust, .. } = boundary.storage() else { return None };
+        Some((sp, width, endian, adjust, reset))
+    }
+
+    fn rule(self) -> TokenRule {
+        match self {
+            Self::Machine { boundary, .. } => boundary.rule(),
+            Self::SyntheticLink { context, .. } => TokenRule::Exact { context },
+        }
+    }
+
+    pub fn target(self, raw: u64) -> Result<Address, String> {
+        match self {
+            Self::SyntheticLink { context, .. } => Ok(Address { pc: raw, context }),
+            Self::Machine { boundary, .. } => boundary.capture(raw).and_then(|token| boundary.decode(token))
+                .map(|pc| pc.address()).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn validate_reset(self, registers: &BTreeMap<RegId, u64>, states: &[(Location, Width)],
+        inputs: &[Location], context: ContextId, bodies: &BTreeMap<u64, Function>, tails: &BTreeMap<Address, u64>,
+    ) -> Result<(), String> {
+        if let TokenRule::Exact { context: expected } = self.rule() && expected != context {
+            return Err("wrong return context".into());
+        }
+        let (reg, raw) = if let Some((sp, _, _, adjust, reset)) = self.stack() {
+            let Self::Machine { boundary, .. } = self else { unreachable!() };
+            let congruence = boundary.target().abi().entry_stack_congruence();
+            if reset.alignment != congruence.modulus { return Err("invalid ABI stack alignment".into()); }
+            reset.after(registers.get(&sp).copied().unwrap_or_default(), adjust)?;
+            (sp, reset.sentinel)
+        } else {
+            let ReturnStorage::Link { reg } = self.storage() else { unreachable!() };
+            (reg, registers.get(&reg).copied().unwrap_or(0))
+        };
+        let target = self.target(raw)?;
+        let tagged = match self.rule() {
+            TokenRule::Interwork { thumb, tag_bit, .. } if target.context == thumb => target.pc | (1 << tag_bit),
+            TokenRule::Exact { .. } | TokenRule::Interwork { .. } => target.pc,
+        };
+        ResetPolicy::disjoint(reg, target, tagged, states, inputs, bodies, tails)
+    }
+
+    fn link_token(self, regs: &BTreeMap<RegId, Term>, zero: Term) -> Term {
+        let ReturnStorage::Link { reg } = self.storage() else { unreachable!("stack frame") };
+        regs.get(&reg).copied().unwrap_or(zero)
+    }
+
     fn matches(self, t: &mut Terms, frame: &Frame, context: Term, target: Term) -> Term {
-        let (mode, pc) = match self {
-            Self::Link(_) => (t.bv_u64(frame.context.0.into(), 32), frame.token),
-            Self::Stack(stack) => (t.bv_u64(stack.context.0.into(), 32), frame.token),
-            Self::Interwork { arm, thumb, .. } => {
-                let bit = t.extract(frame.token, 0, 0);
+        let (mode, pc) = match self.rule() {
+            TokenRule::Exact { context } => (t.bv_u64(context.0.into(), 32), frame.token),
+            TokenRule::Interwork { arm, thumb, tag_bit, arm_mask, thumb_mask } => {
+                let bit = t.extract(frame.token, tag_bit.into(), tag_bit.into());
                 let is_thumb = word::is_set(t, bit);
                 let arm = t.bv_u64(arm.0.into(), 32);
                 let thumb = t.bv_u64(thumb.0.into(), 32);
-                let mask_arm = t.bv_u64(!3, 64);
-                let mask_thumb = t.bv_u64(!1, 64);
+                let mask_arm = t.bv_u64(arm_mask, 64);
+                let mask_thumb = t.bv_u64(thumb_mask, 64);
                 let mask = t.ite(is_thumb, mask_thumb, mask_arm);
                 (t.ite(is_thumb, thumb, arm), t.bvand(frame.token, mask))
             }
         };
         let same_ctx = t.eq(context, mode);
         let same_pc = t.eq(target, pc);
-        t.and2(same_ctx, same_pc)
+        let same = t.and2(same_ctx, same_pc);
+        if let Self::Machine { boundary, .. } = self {
+            let valid = match boundary.target().profile().isa() {
+                arch_common::Isa::MipsO32 => t.aligned(pc, 4),
+                arch_common::Isa::Gba => {
+                    let limit = t.bv_u64(u32::MAX.into(), 64);
+                    t.bvule(pc, limit)
+                }
+                arch_common::Isa::X86_64 => {
+                    let low = t.extract(pc, 47, 0);
+                    let full = t.sext(low, 16);
+                    t.eq(pc, full)
+                }
+            };
+            t.and2(same, valid)
+        } else { same }
     }
 }
 
@@ -234,7 +261,7 @@ pub struct Tick<'a> {
     pub entry: u64,
     pub abstract_calls: &'a BTreeSet<u64>,
     pub results: &'a BTreeMap<(u64, BlockId), usize>,
-    pub return_address: ReturnAddress,
+    pub return_address: TickReturn,
     pub entry_context: ContextId,
     pub calls: &'a BTreeMap<(u64, BlockId), (u64, ContextId)>,
     pub continuations: &'a BTreeMap<(u64, BlockId), u64>,
@@ -271,7 +298,6 @@ pub struct Oracle {
 struct Frame {
     pc: u64,
     at: BlockId,
-    context: ContextId,
     token: Term,
     stack: Option<(Term, Term)>,
     values: HashMap<ValueId, Term>,
@@ -490,25 +516,26 @@ impl Oracle {
         Ok(left && right)
     }
 
-    fn stack_entry(&mut self, abi: StackReturn, p: &Path, expected: u64, rom: &mut Rom<'_>)
+    fn stack_entry(&mut self, ret: TickReturn, p: &Path, expected: u64, rom: &mut Rom<'_>)
         -> Result<(Term, Term, Term), String>
     {
+        let (sp, width, endian, adjust, reset) = ret.stack().ok_or("expected stack boundary")?;
         let t = self.q.terms();
         let zero = t.bv_u64(0, 64);
-        let sp = p.regs.get(&abi.sp).copied().unwrap_or(zero);
-        let adjust = t.bv_u64(abi.adjust.into(), 64);
-        let max = t.bv_u64(u64::MAX - u64::from(abi.adjust), 64);
+        let sp = p.regs.get(&sp).copied().unwrap_or(zero);
+        let max = t.bv_u64(u64::MAX - u64::from(adjust), 64);
+        let adjust = t.bv_u64(adjust.into(), 64);
         let after = t.bvadd(sp, adjust);
         let no_wrap = t.bvule(sp, max);
-        let aligned = t.aligned(after, u64::from(abi.alignment));
+        let aligned = t.aligned(after, u64::from(reset.alignment));
         let ok = t.and2(no_wrap, aligned);
         self.require(p.guard, ok, "misaligned or wrapping ABI stack entry")?;
         if let Some((parent, _)) = p.frame.stack {
             let t = self.q.terms();
-            let ok = if expected == abi.sentinel { t.ff() } else { t.bvule(after, parent) };
+            let ok = if expected == reset.sentinel { t.ff() } else { t.bvule(after, parent) };
             self.require(p.guard, ok, "ABI stack slot does not hold a pushed continuation return PC")?;
         }
-        let actual = self.load(p, sp, abi.width, abi.endian, rom)?;
+        let actual = self.load(p, sp, width, endian, rom)?;
         let t = self.q.terms();
         let token = t.bv_u64(expected, 64);
         let ok = t.eq(actual, token);
@@ -517,10 +544,10 @@ impl Oracle {
     }
 
     fn check_sp(&mut self, c: &Tick<'_>, p: &Path, guard: Term, tail: bool) -> Result<(), String> {
-        if let (ReturnAddress::Stack(abi), Some((entry, after))) = (c.return_address, p.frame.stack) {
+        if let (ReturnStorage::Stack { sp, .. }, Some((entry, after))) = (c.return_address.storage(), p.frame.stack) {
             let t = self.q.terms();
             let zero = t.bv_u64(0, 64);
-            let actual = p.regs.get(&abi.sp).copied().unwrap_or(zero);
+            let actual = p.regs.get(&sp).copied().unwrap_or(zero);
             let ok = t.eq(actual, if tail { entry } else { after });
             self.require(guard, ok, "ABI stack pointer mismatch at return or tail transfer")?;
         }
@@ -631,7 +658,6 @@ impl Oracle {
         let frame = Frame {
             pc: c.entry,
             at: BlockId(0),
-            context: c.entry_context,
             token: zero,
             stack: None,
             values: HashMap::new(),
@@ -645,9 +671,8 @@ impl Oracle {
             callers: vec![],
             fuel: 10_000,
         };
-        if let ReturnAddress::Stack(stack) = c.return_address {
-            stack.validate()?;
-            let (entry, after, token) = me.stack_entry(stack, &initial, stack.sentinel, &mut rom)?;
+        if let Some((_, _, _, _, reset)) = c.return_address.stack() {
+            let (entry, after, token) = me.stack_entry(c.return_address, &initial, reset.sentinel, &mut rom)?;
             initial.frame.stack = Some((entry, after));
             initial.frame.token = token;
         } else {
@@ -809,9 +834,15 @@ impl Oracle {
                 Exit::Jump(e) => p.frame.enter(t, f, e),
                 Exit::Call { continuation, .. } => {
                     let &(dest, context) = c.calls.get(&(pc, at)).ok_or("open call context or target")?;
-                    let (stack, token) = if let ReturnAddress::Stack(abi) = c.return_address {
+                    if matches!(c.return_address, TickReturn::Machine { .. })
+                        && let TokenRule::Exact { context: expected } = c.return_address.rule()
+                        && expected != context
+                    {
+                        return Err("call changes exact return context".into());
+                    }
+                    let (stack, token) = if c.return_address.stack().is_some() {
                         let resume = *c.continuations.get(&(pc, at)).ok_or("stack call requires continuation PC provenance")?;
-                        let (entry, after, token) = me.stack_entry(abi, &p, resume, &mut rom)?;
+                        let (entry, after, token) = me.stack_entry(c.return_address, &p, resume, &mut rom)?;
                         (Some((entry, after)), token)
                     } else {
                         (None, c.return_address.link_token(&p.regs, zero))
@@ -820,8 +851,8 @@ impl Oracle {
                     p.calls.push(dest);
                     p.frame.enter(t, f, continuation);
                     if c.abstract_calls.contains(&dest) {
-                        if let (ReturnAddress::Stack(abi), Some((_, after))) = (c.return_address, stack) {
-                            p.regs.insert(abi.sp, after);
+                        if let (ReturnStorage::Stack { sp, .. }, Some((_, after))) = (c.return_address.storage(), stack) {
+                            p.regs.insert(sp, after);
                         }
                         if let Some(&j) = c.results.get(&(pc, at)) {
                             let x = *me.axes.get(j).ok_or("invalid call return axis")?;
@@ -834,7 +865,6 @@ impl Oracle {
                         let callee = Frame {
                             pc: dest,
                             at: BlockId(0),
-                            context,
                             token,
                             stack,
                             values: HashMap::new(),
@@ -849,6 +879,9 @@ impl Oracle {
                     if let Exit::IndirectJump { context, target } = &b.term {
                         let ctx = p.frame.operand(t, context);
                         let dst = p.frame.operand(t, target);
+                        if let TickReturn::Machine { boundary, .. } = c.return_address
+                            && t.width(dst) != u32::from(boundary.target().profile().register_pointer_width().bits())
+                        { return Err("wrong machine return target width".into()); }
                         let dst = resize(t, dst, 64);
                         let ctx = resize(t, ctx, 32);
                         let returned = c.return_address.matches(t, &p.frame, ctx, dst);
@@ -1033,7 +1066,7 @@ mod tests {
         ] {
             let tick = Tick {
                 bodies: &BTreeMap::new(), entry: 10, abstract_calls: &BTreeSet::new(),
-                results: &BTreeMap::new(), return_address: ReturnAddress::Link(RegId(1)),
+                results: &BTreeMap::new(), return_address: TickReturn::SyntheticLink { reg: RegId(1), context: ContextId(0) },
                 entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
                 tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
                 states: &[(Location::Ram(16), Width::B8)], observe: &[cell], validity: &[],

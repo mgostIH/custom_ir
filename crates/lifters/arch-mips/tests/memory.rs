@@ -1,6 +1,6 @@
 mod common;
 
-use arch_mips::MIPS;
+use arch_common::registers::mips::MIPS;
 use common::{run, run_observed};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Exit, memory::Ram, trace::Request};

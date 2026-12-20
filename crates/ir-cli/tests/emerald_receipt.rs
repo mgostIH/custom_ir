@@ -151,7 +151,7 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
     let elf_bytes = fs::read(checkout.join("pokeemerald.elf"))?;
     let elf = gba_image::parse_elf(&elf_bytes)?;
     let helper = elf.symbol_by_name("__umodsi3").ok_or("missing remainder helper")?.address();
-    let entry = Pc(if helper & 1 == 0 { arch_gba::ARM.0 } else { arch_gba::THUMB.0 }, helper & !1);
+    let entry = Pc(if helper & 1 == 0 { arch_common::registers::gba::ARM.0 } else { arch_common::registers::gba::THUMB.0 }, helper & !1);
     let sha1: String = arch_common::image_sha1(&rom).iter().map(|byte| format!("{byte:02x}")).collect();
     let root = Scratch(std::env::temp_dir().join(format!("emerald-remainder-{}", std::process::id())));
     fs::create_dir(&root.0)?;
@@ -162,7 +162,7 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
     fs::write(root.0.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
         allocator: None,
         address: entry, evidence: "AAPCS unsigned remainder on normal return, with a nonzero entry divisor".into(),
-        reads: vec![0, 1], writes: vec![0, 1, 2, 3, 12, arch_gba::N.0, arch_gba::Z.0, arch_gba::C.0, arch_gba::V.0],
+        reads: vec![0, 1], writes: vec![0, 1, 2, 3, 12, arch_common::registers::gba::N.0, arch_common::registers::gba::Z.0, arch_common::registers::gba::C.0, arch_common::registers::gba::V.0],
         must_write: vec![0], memory_reads: DeclaredMemory::Unknown, memory_writes: DeclaredMemory::Unknown,
         returns: vec![DeclaredReturn { register: 0, max: None, remainder_by: Some(1) }],
         noreturn: false,
@@ -268,7 +268,7 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     let bytes = fs::read(&elf_path)?;
     let elf = gba_image::parse_elf(&bytes)?;
     let helper = elf.symbol_by_name("__umodsi3").ok_or("missing remainder helper")?;
-    let entry = ir_analysis::Pc(arch_gba::THUMB.0, helper.address() & !1);
+    let entry = ir_analysis::Pc(arch_common::registers::gba::THUMB.0, helper.address() & !1);
     // Instruction provenance survives changes to the linker's call/resume
     // blocks; their numeric block indices do not.
     let image = fs::read(&rom)?;
@@ -292,13 +292,13 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     let contract = root.0.join("contract.json");
     let receipts = std::env::var_os("IR_TEST_GUARDED_RECEIPTS").map_or_else(|| root.0.join("receipts"), PathBuf::from);
     fs::write(&spec, "fn @bound(%n: bv32, %d: bv32) -> bv32 { entry: ret 1:bv32 }")?;
-    let registers: Vec<_> = (0..=arch_gba::T.0).map(|id| {
+    let registers: Vec<_> = (0..=arch_common::registers::gba::T.0).map(|id| {
         let init = match ir_core::ast::RegId(id) {
-            arch_gba::SP => json!({"fixed":"0x03007f00:bv32"}),
-            arch_gba::LR => json!({"fixed":"0x03007e01:bv32"}),
-            arch_gba::PC => json!({"fixed":format!("{:#x}:bv32", entry.1)}),
-            arch_gba::T => json!({"fixed":"1:bv1"}),
-            _ if id >= arch_gba::N.0 => json!({"range":{"width":1,"lo":0,"hi":1}}),
+            arch_common::registers::gba::SP => json!({"fixed":"0x03007f00:bv32"}),
+            arch_common::registers::gba::LR => json!({"fixed":"0x03007e01:bv32"}),
+            arch_common::registers::gba::PC => json!({"fixed":format!("{:#x}:bv32", entry.1)}),
+            arch_common::registers::gba::T => json!({"fixed":"1:bv1"}),
+            _ if id >= arch_common::registers::gba::N.0 => json!({"range":{"width":1,"lo":0,"hi":1}}),
             _ => json!({"range":{"width":32,"lo":if id == 1 {4} else {0},"hi":"0xffffffff"}}),
         };
         json!({"id":id, "init":init})

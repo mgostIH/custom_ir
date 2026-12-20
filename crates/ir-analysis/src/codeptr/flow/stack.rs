@@ -198,7 +198,7 @@ fn copy_home_requires_one_entry_write_on_every_path() -> Result<(),String> {
                 %v: bv64 = read_mem[bv64, le, align=8] %p
                 write_mem[bv64, le, align=8] 0x4000:bv64, %v
                 ret }}"))?;
-            let result = collect(&f,&arch_x86::WIN64,FrameContract::AbiPrivateLocals,&Provenance::new(),&|_,_| None);
+            let result = collect(&f,&arch_common::abi::WIN64,FrameContract::AbiPrivateLocals,&Provenance::new(),&|_,_| None);
             assert_eq!(result.is_ok_and(|b| b.copies.values().any(|s| matches!(s,
                 CopySource::Parameter { path:Path { base:Base::Entry(RegId(2)),.. },.. }))),accepted);
         }

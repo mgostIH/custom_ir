@@ -31,8 +31,8 @@ fn a_branch_refined_machine_call_cannot_resolve_to_a_detached_body() -> Result<(
           ret
     }")?;
     let functions = BTreeMap::from([(entry, caller), (detached, leaf)]);
-    let analysis = crate::analyze(&functions, &arch_x86::SYSV)?;
-    let results = super::summarize_detached(&functions, &analysis, &arch_x86::SYSV, ir_core::MemoryContract::Normal, detached)?;
+    let analysis = crate::analyze(&functions, &arch_common::abi::SYSV)?;
+    let results = super::summarize_detached(&functions, &analysis, &arch_common::abi::SYSV, ir_core::MemoryContract::Normal, detached)?;
     assert!(results[&entry].direct_callees.contains(&detached), "the branch must refine the machine target");
     assert!(results[&entry].unknown_call);
     assert!(!results[&detached].unknown_call);
@@ -468,7 +468,7 @@ fn exhaustive_trampoline_calls_compose_register_flow() -> Result<(), String> {
     use ir_core::{MemoryContract, ast::BlockId, text::parse};
     use std::sync::Arc;
 
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let pc = abi.program_counter.expect("ABI program counter");
     let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
     let mut functions = BTreeMap::from([
@@ -561,7 +561,7 @@ fn resident_trampoline_correlates_pc_carry_with_the_dispatch_target() -> Result<
     use ir_core::{MemoryContract, ast::BlockId, text::parse};
     use std::sync::Arc;
 
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let pc = abi.program_counter.expect("ABI program counter");
     let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
     let mut functions = BTreeMap::from([
@@ -622,7 +622,7 @@ fn shared_dispatch_exit_keeps_the_target_correlated_with_pc_writes() -> Result<(
     use ir_core::{MemoryContract, ast::BlockId, text::parse};
     use std::sync::Arc;
 
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let pc = abi.program_counter.expect("ABI program counter");
     let [caller, trampoline, first, second] = [4096, 8192, 12288, 16384].map(fixture_address);
     let mut functions = BTreeMap::from([
@@ -695,7 +695,7 @@ fn opaque_calls_observe_only_entry_registers_that_can_reach_them_unwritten() -> 
         let f = parse(&format!("fn @f() -> () {{ entry: {entry}\n {opaque}\n done: ret }}"))?;
         let key = fixture_address(4096);
         let functions = BTreeMap::from([(key, f)]);
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let analysis = crate::analyze(&functions, abi)?;
         let effects = super::summarize(&functions, &analysis, abi)?;
         let e = &effects[&key];
@@ -733,7 +733,7 @@ fn opaque_read_witnesses_propagate_through_resident_calls_and_recursion() -> Res
         let f = fixture_address(4096);
         let g = fixture_address(8192);
         let functions = BTreeMap::from([(f, caller), (g, recursive)]);
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let analysis = crate::analyze(&functions, abi)?;
         let effects = super::summarize(&functions, &analysis, abi)?;
         assert_eq!(effects[&f].may_read_register(RegId(1)), !killed);
@@ -752,7 +752,7 @@ fn sink_fixture(programs: &[(u64, &str)]) -> Result<BTreeMap<Address, Effects>, 
     let functions = programs.iter().copied().chain([DECLARED_SINK])
         .map(|(pc, body)| Ok((fixture_address(pc), ir_core::text::parse(body)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(fixture_address(DECLARED_SINK.0)))?;
     super::summarize(&functions, &analysis, abi)
 }
@@ -798,7 +798,7 @@ fn declared_sink_projection_keeps_the_callees_concrete_observation() -> Result<(
     let functions = BTreeMap::from([
         (caller_pc, ir_core::text::parse(caller)?), (sink_pc, ir_core::text::parse(sink)?),
     ]);
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(sink_pc))?;
     let run = super::summarize::summarize_impl(&functions, &analysis, abi, None,
         &Default::default(), None, ir_core::MemoryContract::Normal)?;
@@ -924,7 +924,7 @@ fn writing_through_a_second_factory_result_kills_the_first_results_field() -> Re
     use crate::project::contracts::Allocation;
     use ir_core::text::parse;
     use std::sync::Arc;
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let (factory, alloc, caller) = (fixture_address(4096), fixture_address(8192), fixture_address(12288));
     let functions = BTreeMap::from([
         (factory, parse("fn @factory() -> () {
@@ -1004,7 +1004,7 @@ fn stale_write_after_reallocation_kills_dispatch_evidence() -> Result<(), String
         (alloc, Allocation::Allocate { bytes: 0, count: None, result: 0, nullable: false, zeroed: false, exclusive: false }),
         (release, Allocation::Release { pointer: 0, null_noop: true }),
     ]), ..Default::default() };
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let allocator_only = BTreeMap::from([(alloc, allocator)]);
     let (analysis, schemes) = analyze_fixture(&allocator_only, abi, &BTreeMap::new(), None)?;
     let mut effects = super::summarize_region(&allocator_only, &analysis, abi, &BTreeMap::new(), &transfers,
@@ -1060,7 +1060,7 @@ fn counted_allocation_must_fit_the_pointer_width() -> Result<(), String> {
     let transfers = super::Transfers { allocators: BTreeMap::from([(alloc, Allocation::Allocate {
         bytes: 0, count: Some(1), result: 0, nullable: false, zeroed: false, exclusive: false,
     })]), ..Default::default() };
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     for (count, admitted) in [(65535, true), (65536, false)] {
         let f = parse(&format!("fn @caller() -> () {{
             entry:

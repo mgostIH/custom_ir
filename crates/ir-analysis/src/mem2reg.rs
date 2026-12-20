@@ -468,10 +468,10 @@ mod tests {
         let mut f = original.clone();
         let map = Provenance::new();
         // Exactly enough to index and verify this input, not enough to build its SSA plan.
-        let error = promote_bounded(&mut f, &map, &arch_gba::AAPCS, Budget(15)).expect_err("insufficient work budget");
+        let error = promote_bounded(&mut f, &map, &arch_common::abi::AAPCS, Budget(15)).expect_err("insufficient work budget");
         assert!(error.contains("work budget"));
         assert_eq!(f, original);
-        promote(&mut f, &map, &arch_gba::AAPCS)?;
+        promote(&mut f, &map, &arch_common::abi::AAPCS)?;
         assert_ne!(f, original);
         Ok(())
     }

@@ -95,31 +95,22 @@ records! {
     struct ProofRecord {pub format:String,pub subject:Digest,pub claim:Digest,pub dependencies:Vec<Dependency>,pub premises:Vec<Digest>,pub obligations:Vec<Obligation>,pub evidence:EvidenceRecord}
     struct VerifyRecord {pub format:String,pub roots:Vec<Digest>,pub premises:Vec<Digest>,pub methods:Vec<ExactRecord>}
 }
+impl From<Option<ReturnBoundary>> for Boundary {
+    fn from(boundary: Option<ReturnBoundary>) -> Self {
+        use arch_common::call::{ReturnStorage, TokenRule};
+        let Some(b) = boundary else { return Self::IrReturn };
+        match (b.storage(), b.rule()) {
+            (ReturnStorage::Stack { sp, offset, width, endian, adjust }, TokenRule::Exact { context }) =>
+                Self::StackSlot { sp, offset, width, endian, context: context.0, adjust },
+            (ReturnStorage::Link { reg }, TokenRule::Exact { context }) => Self::Link { reg, context: context.0 },
+            (ReturnStorage::Link { reg }, TokenRule::Interwork { .. }) => Self::Interwork { reg },
+            (ReturnStorage::Stack { .. }, TokenRule::Interwork { .. }) => unreachable!("checked machine boundary"),
+        }
+    }
+}
 impl From<&ExitContract> for ExitRecord {
     fn from(x: &ExitContract) -> Self {
-        let boundary = match x.boundary {
-            ReturnBoundary::StackSlot {
-                sp,
-                offset,
-                width,
-                endian,
-                context,
-                adjust,
-            } => Boundary::StackSlot {
-                sp,
-                offset,
-                width,
-                endian,
-                context: context.0,
-                adjust,
-            },
-            ReturnBoundary::Link { reg, context } => Boundary::Link {
-                reg,
-                context: context.0,
-            },
-            ReturnBoundary::Interwork { reg } => Boundary::Interwork { reg },
-            ReturnBoundary::IrReturn => Boundary::IrReturn,
-        };
+        let boundary = Boundary::from(x.boundary);
         Self {
             boundary,
             finite: x.finite.iter().copied().collect(),
@@ -205,14 +196,10 @@ impl TryFrom<&Declaration> for Axiom {
                         ControlEffect::Closed(a.iter().copied().map(Address::from).collect())),
                 };
                 effects.validate(false)?;
-                let boundary = match exits.boundary {
-                    Boundary::StackSlot { sp, offset, width, endian, context, adjust } => ReturnBoundary::StackSlot {
-                        sp, offset, width, endian, context: ir_core::ast::ContextId(context), adjust,
-                    },
-                    Boundary::Link { reg, context } => ReturnBoundary::Link { reg, context: ir_core::ast::ContextId(context) },
-                    Boundary::Interwork { reg } => ReturnBoundary::Interwork { reg },
-                    Boundary::IrReturn => ReturnBoundary::IrReturn,
-                };
+                // External declarations have no machine identity. Wire fields
+                // cannot mint a machine return convention.
+                if exits.boundary != Boundary::IrReturn { return Err("external machine boundary".into()); }
+                let boundary = None;
                 let exits = ExitContract { boundary, finite: exits.finite.iter().copied().collect(),
                     termination: if exits.total { Termination::Total } else { Termination::Partial } };
                 Axiom::External(ExternalTransition { id, arguments: arguments.as_slice().into(), effects, exits, coupling: *coupling })

@@ -1,13 +1,16 @@
+use arch_common::MachineTarget;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
-use arch_gba::{AAPCS, ARM, Gba, THUMB, assume_aligned_loads};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{Gba, assume_aligned_loads};
 use gba_image::{FOLDABLE_START, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address};
 use ir_report::{dossier::Image, dossier::ImageMapping};
 use ir_analysis::frame::FrameContract;
 use ir_core::{ast::ContextId, provenance::Address};
 
-use super::{Inspection, options::Options, target::{Target, hex_digest}};
+use super::{Inspection, options::Options, target::hex_digest};
 
 pub(super) const ORIGIN: &str = "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded";
 
@@ -146,7 +149,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     if options.index.index_out.is_some() {
         // Each root's discovery admits only that root: one discovery at a time.
         let decoder = std::sync::Mutex::new(&mut decoder);
-        return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+        return super::index::build(out,options,super::index::Input {target:MachineTarget::GBA,abi:&AAPCS,
             // A raw cartridge supplies no independent function boundary catalog.
             verified_entry: &|_| false,
             entry_coverage:false,
@@ -157,9 +160,9 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
             decoder.decode(at,lifter)
         });
     }
-    let callee_index = super::load_index(options, Target::Gba, image.digest)?;
+    let callee_index = super::load_index(options, MachineTarget::GBA, image.digest)?;
     super::inspect(out, options, Inspection {
-        label: &label(path), target: Target::Gba,
+        label: &label(path), target: MachineTarget::GBA,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,
         decode_admission: Some(admission),
         initial_data: &[],

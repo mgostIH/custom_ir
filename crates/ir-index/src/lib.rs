@@ -134,9 +134,8 @@ impl ObjectProvenance {
 impl ObjectName {
     pub(crate) fn import_entry(&self) -> Option<Pc> {
         matches!(self.provenance, Some(ObjectProvenance::ElfImport | ObjectProvenance::PeImport))
-            .then_some(Pc(arch_x86::LONG.0, self.base))
+            .then_some(Pc(arch_common::registers::x86::LONG.0, self.base))
     }
-
     fn end(&self) -> u128 {
         u128::from(self.base) + u128::from(self.size)
     }

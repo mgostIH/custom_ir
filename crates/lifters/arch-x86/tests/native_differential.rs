@@ -1,10 +1,9 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use arch_common::{Lifter, Window};
-use arch_x86::{
-    AF, CF, DF, FS_BASE, GS_BASE, LONG, MXCSR, OF, PF, RIP, SF, UNDEFINED_FLAGS, UNDEFINED_RESULT,
-    X86, ZF, assume_canonical_memory_and_control_targets,
-};
+use arch_common::registers::x86::{AF, CF, DF, FS_BASE, GS_BASE, LONG, MXCSR, OF, PF, RIP, SF, ZF};
+use arch_x86::{UNDEFINED_FLAGS, UNDEFINED_RESULT,
+    X86, assume_canonical_memory_and_control_targets,};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 use std::{

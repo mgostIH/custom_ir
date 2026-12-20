@@ -8,7 +8,7 @@ use ir_core::{
     provenance::{Address, Provenance, Site},
 };
 
-use super::Target;
+use arch_common::MachineTarget;
 
 const ITEMS: usize = 6;
 const WITNESSES: usize = 3;
@@ -71,8 +71,8 @@ fn off(offset: impl Into<i128>) -> String {
     format!("{sign}{:#x}", offset.unsigned_abs())
 }
 
-pub(super) fn reg(target: Target, reg: RegId) -> String {
-    target.reg_names()(reg).map_or_else(|| format!("r{}", reg.0), str::to_owned)
+pub(super) fn reg(target: MachineTarget, reg: RegId) -> String {
+    target.bank().name(reg).map_or_else(|| format!("r{}", reg.0), str::to_owned)
 }
 
 pub(super) fn operand(arg: &Operand) -> String {
@@ -128,7 +128,7 @@ pub(super) struct Module<'a> {
 
 struct Report<'a> {
     module: Module<'a>,
-    target: Target,
+    target: MachineTarget,
     analysis: &'a Analysis,
     layout: Layout<'a>,
 }
@@ -798,7 +798,7 @@ impl Report<'_> {
     }
 }
 
-fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) -> io::Result<()> {
+fn memory_effects(out: &mut impl Write, target: MachineTarget, direction: &str, regions: &BTreeSet<MemoryRegion>, unknown: bool) -> io::Result<()> {
     use ir_analysis::stride::AddressArithmetic;
     use std::fmt::Write as _;
 
@@ -826,7 +826,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
             regions.len(),
             preview(regions, ITEMS, |r| {
                 // A pointer read through cells shows each cell's own base first.
-                fn region_base(base: RegionBase, target: Target) -> String {
+                fn region_base(base: RegionBase, target: MachineTarget) -> String {
                     match base {
                         RegionBase::Global(base) => format!("{base:#x}"),
                         RegionBase::Register(r) => format!("entry {}", reg(target, r)),
@@ -876,7 +876,7 @@ fn memory_effects(out: &mut impl Write, target: Target, direction: &str, regions
     Ok(())
 }
 
-fn show_effects(out: &mut impl Write, target: Target, e: &Effects) -> io::Result<()> {
+fn show_effects(out: &mut impl Write, target: MachineTarget, e: &Effects) -> io::Result<()> {
     let reg = |id| reg(target, id);
     writeln!(out,
         "  May-effects (including resolved callees): entry register reads [{}]; register writes [{}]",
@@ -915,7 +915,7 @@ fn show_effects(out: &mut impl Write, target: Target, e: &Effects) -> io::Result
     )
 }
 
-pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target) -> Result<(), String> {
+pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: MachineTarget) -> Result<(), String> {
     writeln!(out, "{} — {}, {:?}; memory {:?}, frame {:?}, max functions {}; dynamic GBA load alignment assumed: {}",
         input.module, input.abi_name, input.view, input.memory, input.frame, input.limits.max_functions,
         input.supplements.assume_aligned_loads)
@@ -972,7 +972,7 @@ fn show_module(
     abi: &Abi<'_>,
     module: Module<'_>,
     input: &Input<'_>,
-    target: Target,
+    target: MachineTarget,
     compare_saturation: bool,
 ) -> Result<(), String> {
     let analysis = input.analysis;
@@ -995,7 +995,7 @@ fn show_module(
         input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
         if compare_saturation {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
-            let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;
+            let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), super::target::rule_packs(target))?;
             writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
                 packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>()).map_err(io_err)?;
         }
@@ -1006,7 +1006,7 @@ fn show_module(
         report.slices(out, function, body, abi, label.starts_with("fixture ")).map_err(io_err)?;
     }
     writeln!(out).map_err(io_err)?;
-    if matches!(target, Target::Gba) {
+    if target.profile().isa() == arch_common::Isa::Gba {
         report.hardware_constants(out).map_err(io_err)?;
     }
     report.immutable_literals(out).map_err(io_err)?;

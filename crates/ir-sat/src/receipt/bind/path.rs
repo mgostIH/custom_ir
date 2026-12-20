@@ -195,7 +195,7 @@ fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(),
 // A bare IR return is closed only under the explicit IR convention. Machine
 // stack returns need the strict affine return-slot proof, not a jump label.
 fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &BTreeMap<(Address, BlockId), Address>) -> Option<ControlEffect> {
-    use arch_common::call::ReturnBoundary;
+    use arch_common::call::{ReturnStorage, TokenRule};
     let mut work = vec![invocation.site().linked_target];
     let mut seen = BTreeSet::new();
     let mut visited = BTreeSet::new();
@@ -206,9 +206,9 @@ fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &B
         let machine = p.machine_body();
         let frame = if let Some(m) = machine {
             visited.extend(m.provenance.values().flat_map(|s| s.iter().map(|i| i.address)));
-            match p.boundary() {
-                ReturnBoundary::StackSlot { .. } => Some(ir_analysis::frame::check_stack_return(f, p.stack_abi()?).ok()?),
-                ReturnBoundary::Link { reg, .. } | ReturnBoundary::Interwork { reg } => {
+            match p.boundary()?.storage() {
+                ReturnStorage::Stack { .. } => Some(ir_analysis::frame::check_stack_return(f, p.stack_abi()?).ok()?),
+                ReturnStorage::Link { reg } => {
                     // A leaf that never changes SP or the incoming link needs
                     // no affine stack proof. Check the exact decoded transfer
                     // below; machine_return also checks each live activation.
@@ -217,7 +217,6 @@ fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &B
                             matches!(i.op, Op::WriteReg(r, _) if r == reg || r == m.sp))) { return None; }
                     None
                 }
-                ReturnBoundary::IrReturn => return None,
             }
         } else { visited.insert(at); None };
         for (i,b) in f.blocks.iter().enumerate() {
@@ -236,17 +235,22 @@ fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &B
                     };
                     let boundary = invocation.boundary();
                     let resume = boundary.continuation.resume;
-                    let (reg, raw, width, token) = match boundary.return_boundary {
-                        ReturnBoundary::Link { reg, context: mode } if mode == resume.context
-                            && matches!(context, Operand::Imm(v) if v.low_u64() == u64::from(mode.0)) => (reg, target, Width::B64, resume.pc),
-                        ReturnBoundary::Interwork { reg } => {
+                    let convention = boundary.return_boundary?;
+                    let ReturnStorage::Link { reg } = convention.storage() else { return None };
+                    let pc = convention.target().pc(resume.context, resume.pc).ok()?;
+                    convention.encode_resume(pc).ok()?;
+                    let (raw, width) = match convention.rule() {
+                        TokenRule::Exact { context: mode } => {
+                            if !matches!(context, Operand::Imm(v) if v.low_u64() == u64::from(mode.0)) { return None; }
+                            (target, Width::B64)
+                        }
+                        TokenRule::Interwork { .. } => {
                             let raw = return_token(context, target, reg, def)?;
                             if matches!(context, Operand::Imm(v) if v.low_u64() != u64::from(resume.context.0)) { return None; }
-                            (reg, raw, Width::B32, resume.pc | u64::from(resume.context.0))
+                            (raw, Width::B32)
                         }
-                        ReturnBoundary::Link { .. } | ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => return None,
                     };
-                    if def(raw)?.op != Op::ReadReg(reg, width) || boundary.return_boundary.decode(token) != Some(resume) { return None; }
+                    if def(raw)?.op != Op::ReadReg(reg, width) { return None; }
                 }
                 Exit::IndirectJump { .. } | Exit::TrapExit(_) | Exit::Return(_) => return None,
             }

@@ -74,7 +74,7 @@ fn assert_error<T>(result: Result<T, String>, diagnostic: &str) {
 fn solves_and_reexecutes_key_through_both_ram_banks() -> Result<(), String> {
     let trace = original();
     let result = solve(&trace)?;
-    let branch = Address { context: arch_gba::THUMB, pc: u64::from(CODE + 14) };
+    let branch = Address { context: arch_common::registers::gba::THUMB, pc: u64::from(CODE + 14) };
     assert_eq!(result.branch, branch);
     assert_eq!(result.baseline_destination.pc, u64::from(CODE + 0x10));
     assert_eq!(result.solved_destination.pc, u64::from(CODE + 0x16));

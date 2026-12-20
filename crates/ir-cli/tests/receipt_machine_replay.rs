@@ -109,12 +109,12 @@ const RET: u64 = 0x404040;
 #[test]
 fn stack_package_reopens_with_a_relocated_dynamic_token() -> Result<(), Refusal> {
     use ir_sat::spec::{Contract, Output};
-    let entry = at(arch_x86::LONG, X86);
+    let entry = at(arch_common::registers::x86::LONG, X86);
     let code = [0xb8,42,0,0,0,0xc3]; // mov eax,42; ret
     // Use the verification lift; the receipt's checked domain must enforce
     // both canonical-address assumptions when replaying the machine code.
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
-    let program = Program::linked(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,
+    let program = Program::linked(MachineKind::X86SysVElf64,&arch_common::abi::SYSV,&lifter,
         X86,&code,entry,&[entry,at(entry.context,X86+5)])?;
     let contract = Contract { outputs: vec![(Output::Register(RegId(0)),Output::Return(0))], ..Default::default() };
     let request = Request::verification(program.clone(),ir_core::text::parse("fn @value() -> bv64 { entry: ret 42:bv64 }")?,
@@ -129,7 +129,7 @@ fn stack_package_reopens_with_a_relocated_dynamic_token() -> Result<(), Refusal>
     assert!(statement.domain().conjuncts.iter().any(|r| matches!(r,Requirement::Mapped { range, write: true } if range.base == Base::EntrySp)));
     let b = plan.originals(entry)?;
     let state = |sp, token: u64| InitialState {
-        registers: [(arch_x86::RSP,word(sp))].into(),
+        registers: [(arch_common::registers::x86::RSP,word(sp))].into(),
         memory: token.to_le_bytes().into_iter().enumerate().map(|(i,b)| (sp+i as u64,b)).collect(),
         ..Default::default()
     };
@@ -147,8 +147,8 @@ fn stack_package_reopens_with_a_relocated_dynamic_token() -> Result<(), Refusal>
 fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() -> Result<(), Refusal>
 {
     for (kind, abi, home) in [
-        (MachineKind::X86SysVElf64, &arch_x86::SYSV, 0),
-        (MachineKind::X86Win64Pe32Plus, &arch_x86::WIN64, 32),
+        (MachineKind::X86SysVElf64, &arch_common::abi::SYSV, 0),
+        (MachineKind::X86Win64Pe32Plus, &arch_common::abi::WIN64, 32),
     ] {
         let p = Program::lift(
             kind,
@@ -156,12 +156,12 @@ fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() ->
             &arch_x86::X86,
             X86,
             &[0xc3],
-            at(arch_x86::LONG, X86),
+            at(arch_common::registers::x86::LONG, X86),
         )?;
         let mut bank = bank(&arch_x86::X86);
         let sp = bank
             .iter_mut()
-            .find(|r| r.0 == arch_x86::RSP)
+            .find(|r| r.0 == arch_common::registers::x86::RSP)
             .expect("x86 stack pointer");
         sp.2 = TOP;
         sp.3 = TOP;
@@ -202,15 +202,15 @@ fn x86(
     image.resize(32, 0);
     image.extend_from_slice(callee);
     let abi = if kind == MachineKind::X86Win64Pe32Plus {
-        &arch_x86::WIN64
+        &arch_common::abi::WIN64
     } else {
-        &arch_x86::SYSV
+        &arch_common::abi::SYSV
     };
     let bodies = programs(
         kind,
         abi,
         &arch_x86::X86,
-        at(arch_x86::LONG, X86),
+        at(arch_common::registers::x86::LONG, X86),
         &image,
         &[&[0, 5, 10, 15], offsets],
     )?;
@@ -224,8 +224,8 @@ fn x86(
     let xmm = Bits::from_le_bytes(Width::new(128).expect("XMM"), &[0x96; 16]);
     let mut s = InitialState {
         registers: [
-            (arch_x86::RSP, word(TOP)),
-            (arch_x86::CF, Bits::from_u64(Width::B1, 1)),
+            (arch_common::registers::x86::RSP, word(TOP)),
+            (arch_common::registers::x86::CF, Bits::from_u64(Width::B1, 1)),
             (RegId(38), xmm),
         ]
         .into(),
@@ -251,10 +251,10 @@ fn x86_ordinary_ret_pops_once_keeps_flags_vector_and_real_home_bytes() -> Result
         let r = run(&b, s.clone())?;
         let o = r.observation();
         assert_eq!(o.exit, Some(Exit::Returned));
-        assert_eq!(o.target, Some(at(arch_x86::LONG, RET)));
-        assert_eq!(o.registers[&arch_x86::RSP], word(TOP + 8));
+        assert_eq!(o.target, Some(at(arch_common::registers::x86::LONG, RET)));
+        assert_eq!(o.registers[&arch_common::registers::x86::RSP], word(TOP + 8));
         assert_eq!(o.memory[&(TOP - 40)], 0x55);
-        for reg in [arch_x86::CF, RegId(38)] {
+        for reg in [arch_common::registers::x86::CF, RegId(38)] {
             assert_eq!(o.registers[&reg], s.registers[&reg]);
         }
     }
@@ -266,11 +266,11 @@ fn x86_ordinary_ret_pops_once_keeps_flags_vector_and_real_home_bytes() -> Result
     assert!(
         Program::lift(
             MachineKind::X86Win64Pe32Plus,
-            &arch_x86::SYSV,
+            &arch_common::abi::SYSV,
             &arch_x86::X86,
             X86,
             &[0xc3],
-            at(arch_x86::LONG, X86)
+            at(arch_common::registers::x86::LONG, X86)
         )
         .is_err()
     );
@@ -283,9 +283,9 @@ fn x86_one_damaged_slot_byte_is_an_unmatched_exit_not_a_resume() -> Result<(), R
         let r = run(&b, s)?;
         assert_eq!(
             r.observation().exit,
-            Some(Exit::Indirect(at(arch_x86::LONG, RESUME + 1)))
+            Some(Exit::Indirect(at(arch_common::registers::x86::LONG, RESUME + 1)))
         );
-        assert_eq!(r.observation().registers[&arch_x86::RSP], word(TOP - 40));
+        assert_eq!(r.observation().registers[&arch_common::registers::x86::RSP], word(TOP - 40));
         assert_eq!(r.observation().memory[&(TOP - 48)], 11);
     }
     Ok(())
@@ -303,7 +303,7 @@ fn x86_wrong_sp_matching_pc_ret_imm16_wrap_and_residue_refuse() -> Result<(), Re
     let (b, s) = x86(MachineKind::X86SysVElf64, &[0xc3], &[32], 0)?;
     for sp in [TOP - 8, u64::MAX - 7, u64::MAX - 3] {
         let mut bad = s.clone();
-        bad.registers.insert(arch_x86::RSP, word(sp));
+        bad.registers.insert(arch_common::registers::x86::RSP, word(sp));
         assert_eq!(run(&b, bad).expect_err("invalid SP"), Refusal::AbiMismatch);
     }
     Ok(())
@@ -332,8 +332,8 @@ fn gba(
 fn gba_state(lr: u64) -> InitialState {
     InitialState {
         registers: [
-            (arch_gba::LR, Bits::from_u64(Width::B32, lr)),
-            (arch_gba::SP, Bits::from_u64(Width::B32, RAM + 32)),
+            (arch_common::registers::gba::LR, Bits::from_u64(Width::B32, lr)),
+            (arch_common::registers::gba::SP, Bits::from_u64(Width::B32, RAM + 32)),
         ]
         .into(),
         ..Default::default()
@@ -342,33 +342,33 @@ fn gba_state(lr: u64) -> InitialState {
 #[test]
 fn gba_four_interworking_pairs_lr_mode_and_arm_mask() -> Result<(), Refusal> {
     for (mode, code) in [
-        (arch_gba::THUMB, &[0x70, 0x47][..]),
-        (arch_gba::ARM, &[0x1e, 0xff, 0x2f, 0xe1]),
+        (arch_common::registers::gba::THUMB, &[0x70, 0x47][..]),
+        (arch_common::registers::gba::ARM, &[0x1e, 0xff, 0x2f, 0xe1]),
     ] {
         let p = Program::lift(
             MachineKind::GbaAapcs,
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             &arch_gba::Gba,
             GBA,
             code,
             at(mode, GBA),
         )?;
         for (low, expected) in [
-            (0, at(arch_gba::ARM, GBA)),
-            (1, at(arch_gba::THUMB, GBA)),
-            (2, at(arch_gba::ARM, GBA)),
-            (3, at(arch_gba::THUMB, GBA + 2)),
+            (0, at(arch_common::registers::gba::ARM, GBA)),
+            (1, at(arch_common::registers::gba::THUMB, GBA)),
+            (2, at(arch_common::registers::gba::ARM, GBA)),
+            (3, at(arch_common::registers::gba::THUMB, GBA + 2)),
         ] {
             let b = gba(vec![p.clone()], expected, vec![])?;
             let r = run(&b, gba_state(GBA + low))?;
             assert_eq!(r.observation().target, Some(expected));
-            assert_eq!(r.observation().registers[&arch_gba::T].low_u64(), low & 1);
+            assert_eq!(r.observation().registers[&arch_common::registers::gba::T].low_u64(), low & 1);
             assert_eq!(
                 run(&b, gba_state(GBA + (low ^ 1))).expect_err("mode mismatch"),
                 Refusal::AbiMismatch
             );
         }
-        let wrong = gba(vec![p], at(arch_gba::ARM, GBA + 2), vec![])?;
+        let wrong = gba(vec![p], at(arch_common::registers::gba::ARM, GBA + 2), vec![])?;
         assert!(run(&wrong, gba_state(GBA + 2)).is_err());
     }
     Ok(())
@@ -382,19 +382,19 @@ fn gba_nested_bl_restores_lr_from_shared_stack_and_returns_thumb() -> Result<(),
     ]);
     let ps = programs(
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         &arch_gba::Gba,
-        at(arch_gba::ARM, GBA),
+        at(arch_common::registers::gba::ARM, GBA),
         &code,
         &[&[0, 4, 8, 12], &[16, 20, 24, 28], &[32, 36]],
     )?;
-    let b = gba(ps, at(arch_gba::THUMB, GBA + 64), vec![mapped(RAM, 32)])?;
+    let b = gba(ps, at(arch_common::registers::gba::THUMB, GBA + 64), vec![mapped(RAM, 32)])?;
     let r = run(&b, gba_state(GBA + 65))?;
     let o = r.observation();
     assert_eq!(o.exit, Some(Exit::Returned));
     assert_eq!(o.registers[&RegId(0)].low_u64(), 42);
-    assert_eq!(o.registers[&arch_gba::SP].low_u64(), RAM + 32);
-    assert_eq!(o.registers[&arch_gba::LR].low_u64(), GBA + 65);
+    assert_eq!(o.registers[&arch_common::registers::gba::SP].low_u64(), RAM + 32);
+    assert_eq!(o.registers[&arch_common::registers::gba::LR].low_u64(), GBA + 65);
     assert_eq!(o.memory[&(RAM + 28)], 65);
     assert_eq!(o.memory[&(RAM + 20)], 8);
     Ok(())
@@ -406,9 +406,9 @@ fn gba_physical_rom_read_and_ordered_ram_mmio_stores_exclude_gpio_and_eeprom() -
     let code = arm(&[0xe5910000, 0xe5820000, 0xe5830000, 0xe12fff1e]);
     let ps = programs(
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         &arch_gba::Gba,
-        at(arch_gba::ARM, GBA),
+        at(arch_common::registers::gba::ARM, GBA),
         &code,
         &[&[0, 4, 8, 12]],
     )?;
@@ -420,7 +420,7 @@ fn gba_physical_rom_read_and_ordered_ram_mmio_stores_exclude_gpio_and_eeprom() -
         }
         let b = gba(
             ps.clone(),
-            at(arch_gba::ARM, GBA + 32),
+            at(arch_common::registers::gba::ARM, GBA + 32),
             vec![
                 Region {
                     kind: RegionKind::ObservedRam,
@@ -476,7 +476,7 @@ fn mips(
     let code: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
     let ps = programs(
         MachineKind::MipsO32N64,
-        &arch_mips::O32,
+        &arch_common::abi::O32,
         &arch_mips::Vr4300,
         at(ctx, MIPS),
         &code,
@@ -503,7 +503,7 @@ fn mips(
 }
 #[test]
 fn o32_nonwrapping_keeps_the_base_half_for_both_spellings() -> Result<(), Refusal> {
-    let p = Program::supplied(at(arch_mips::MIPS,MIPS),MachineKind::MipsO32N64,&arch_mips::O32,
+    let p = Program::supplied(at(arch_common::registers::mips::MIPS,MIPS),MachineKind::MipsO32N64,&arch_common::abi::O32,
         ir_core::text::parse("fn @noop() -> () { entry: ret }")?)?;
     for (base,valid) in [(0x8000_0000,false),(0xffff_ffff_8000_0000,false),(0xffff_ffff_8000_0001,true),(0x8000_0001,true)] {
         let d = Domain { registers: vec![], regions: vec![], gba: false, target: None };
@@ -529,10 +529,10 @@ fn direct_link_leaves_close_their_original_call_sites() -> Result<(), Refusal> {
     let arm_code = arm(&[0xeb000000,0xe12fff1e,0xe12fff1e]);
     let mips_code: Vec<_> = [0x0c000404u32,0,0x03e00008,0,0x03e00008,0].into_iter().flat_map(u32::to_be_bytes).collect();
     for (programs, reg, width, resume) in [
-        (programs(MachineKind::GbaAapcs,&arch_gba::AAPCS,&arch_gba::Gba,at(arch_gba::ARM,GBA),&arm_code,&[&[0,4],&[8]])?,
-            arch_gba::LR, Width::B32,at(arch_gba::ARM,GBA+4)),
-        (programs(MachineKind::MipsO32N64,&arch_mips::O32,&arch_mips::Vr4300,at(arch_mips::MIPS,MIPS),&mips_code,&[&[0,8],&[16]])?,
-            RegId(31),Width::B64,at(arch_mips::MIPS,MIPS+8)),
+        (programs(MachineKind::GbaAapcs,&arch_common::abi::AAPCS,&arch_gba::Gba,at(arch_common::registers::gba::ARM,GBA),&arm_code,&[&[0,4],&[8]])?,
+            arch_common::registers::gba::LR, Width::B32,at(arch_common::registers::gba::ARM,GBA+4)),
+        (programs(MachineKind::MipsO32N64,&arch_common::abi::O32,&arch_mips::Vr4300,at(arch_common::registers::mips::MIPS,MIPS),&mips_code,&[&[0,8],&[16]])?,
+            RegId(31),Width::B64,at(arch_common::registers::mips::MIPS,MIPS+8)),
     ] {
         let root = &programs[0];
         let callee = &programs[1];
@@ -555,7 +555,7 @@ fn direct_link_leaves_close_their_original_call_sites() -> Result<(), Refusal> {
 
 #[test]
 fn o32_jal_jalr_capture_delay_slot_spill_and_sign_extended_address() -> Result<(), Refusal> {
-    for ctx in [arch_mips::MIPS, arch_mips::MIPS_FR1] {
+    for ctx in [arch_common::registers::mips::MIPS, arch_common::registers::mips::MIPS_FR1] {
         for indirect in [false, true] {
             let (b, s) = mips(
                 ctx,
@@ -590,7 +590,7 @@ fn o32_jal_jalr_capture_delay_slot_spill_and_sign_extended_address() -> Result<(
 }
 #[test]
 fn o32_call_or_return_delay_trap_and_wrong_context_do_not_resume() -> Result<(), Refusal> {
-    let ctx = arch_mips::MIPS;
+    let ctx = arch_common::registers::mips::MIPS;
     for (call, ret) in [(0x8fa40001, 0), (0, 0x8fa40001)] {
         let (b, s) = mips(ctx, true, call, ret, ctx)?;
         let r = run(&b, s)?;
@@ -601,7 +601,7 @@ fn o32_call_or_return_delay_trap_and_wrong_context_do_not_resume() -> Result<(),
             if call == 0 { 0x80 } else { 0 }
         );
     }
-    let (b, s) = mips(ctx, true, 0, 0, arch_mips::MIPS_FR1)?;
+    let (b, s) = mips(ctx, true, 0, 0, arch_common::registers::mips::MIPS_FR1)?;
     assert_eq!(
         run(&b, s).expect_err("same pc, wrong context"),
         Refusal::AbiMismatch

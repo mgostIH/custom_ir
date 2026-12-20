@@ -4,7 +4,7 @@
 //! boundaries, not a simulation of the CP0 exception vector, EPC/BD, caches or TLB.
 //! COP1 contexts assume CU1 is enabled. `MIPS` selects Status.FR=0 (O32 pairs);
 //! `MIPS_FR1` selects FR=1. A privileged status transition requires a new context.
-use arch_common::{Abi, ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
+use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::{Builder, Val, lit};
 use ir_core::{
     ast::*,
@@ -17,62 +17,7 @@ mod memory;
 pub use integer::{UNPREDICTABLE_HI, UNPREDICTABLE_LO};
 
 pub struct Vr4300;
-pub const MIPS: ContextId = ContextId(0);
-pub const MIPS_FR1: ContextId = ContextId(1);
-pub const HI: RegId = RegId(32);
-pub const LO: RegId = RegId(33);
-pub const PC: RegId = RegId(34);
-pub const FPR0: RegId = RegId(35);
-pub const FCSR: RegId = RegId(67);
-/// O32 argument registers and stack layout, viewed through the CPU's 64-bit registers.
-/// Pointers in this ABI are sign-extended words, not arbitrary 64-bit C pointers. `$gp`
-/// is caller-saved under O32 PIC. `$ra` is written by link instructions, before the slot.
-/// An O32 `sw`/`lw` spill round trip preserves the low word of a GPR and
-/// sign-extends it; it does not preserve arbitrary 64-bit entry data.
-pub const O32: Abi<'static> = Abi {
-    name: "o32",
-    stack_pointer: RegId(29),
-    program_counter: Some(PC),
-    stack_alignment: 8,
-    entry_stack: None,
-    open_call_flags: &[],
-    call_return_stack_adjust: 0,
-    pointer_width: Width::B64,
-    pointer_displacement: arch_common::PointerDisplacement::SignExtended(Width::B32),
-    call_stack_home: 16,
-    return_address: arch_common::ReturnAddress::Link { reg: RegId(31), contexts: &[MIPS, MIPS_FR1] },
-    literal_pool_address: None,
-    code_pointer: arch_common::CodePointerKind::MipsO32,
-    args: &[RegId(4), RegId(5), RegId(6), RegId(7)],
-    results: &[RegId(2), RegId(3)],
-    // In FR=0 each even cell holds both halves of a double; the odd names
-    // alias the upper halves rather than adding separate O32 lanes.
-    fp_args: &[RegId(FPR0.0 + 12), RegId(FPR0.0 + 14)],
-    fp_results: &[FPR0, RegId(FPR0.0 + 2)],
-    arg_banks: arch_common::ArgBankLayout::LeadingFpPrefix,
-    callee_saved: &[
-        RegId(16),
-        RegId(17),
-        RegId(18),
-        RegId(19),
-        RegId(20),
-        RegId(21),
-        RegId(22),
-        RegId(23),
-        RegId(29),
-        RegId(30),
-    ],
-};
-
-const NAMES: [&str; 68] = [
-    "$zero", "$at", "$v0", "$v1", "$a0", "$a1", "$a2", "$a3", "$t0", "$t1", "$t2", "$t3", "$t4",
-    "$t5", "$t6", "$t7", "$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6", "$s7", "$t8", "$t9",
-    "$k0", "$k1", "$gp", "$sp", "$fp", "$ra", "$hi", "$lo", "$pc", "$f0", "$f1", "$f2", "$f3",
-    "$f4", "$f5", "$f6", "$f7", "$f8", "$f9", "$f10", "$f11", "$f12", "$f13", "$f14", "$f15",
-    "$f16", "$f17", "$f18", "$f19", "$f20", "$f21", "$f22", "$f23", "$f24", "$f25", "$f26", "$f27",
-    "$f28", "$f29", "$f30", "$f31", "$fcsr",
-];
-
+use arch_common::registers::mips::*;
 #[derive(Clone, Copy)]
 enum Test {
     Always,
@@ -268,11 +213,7 @@ fn lift_control(
 }
 impl Lifter for Vr4300 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
-        Some(RegDesc {
-            id,
-            name: NAMES.get(usize::from(id.0))?,
-            width: if id == FCSR { Width::B32 } else { Width::B64 },
-        })
+        BANK.register(id)
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         self.lift_with_load_contract(w, false)
@@ -323,7 +264,10 @@ impl Vr4300 {
             (4, Transfer::Other)
         };
         let (function, provenance, fallthrough) = b.finish();
-        Ok(Lifted::new(function, provenance, len)
-            .with_exits(Exits::new(transfer, [fallthrough, None])))
+        let mut unit = Lifted::new(function, provenance, len)
+            .with_exits(Exits::new(transfer, [fallthrough, None]))
+            .with_traps(|reason| reason == integer::SYSCALL);
+        if len == 8 { unit.facts.instruction_phases = arch_common::InstructionPhases::Delayed; }
+        Ok(unit)
     }
 }

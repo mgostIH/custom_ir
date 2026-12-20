@@ -3,9 +3,8 @@
 //! fold and its public loss marker instead of inventing a binary join.
 use super::*;
 use crate::{Access, GlobalFootprint, GlobalSpan, Index, RegisterFact, ReturnRange, whole::{memory, record::ArgumentUse}};
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::{Pc, value::AbsVal};
-
 struct Seed(u64);
 impl Seed {
     fn next(&mut self) -> u64 {

@@ -192,7 +192,7 @@ impl PcSelector {
     /// An explicit ARM instruction context never consumes a pointer tag.
     pub fn instruction(self, isa: &str) -> Result<Self, String> {
         if matches!(isa, "gba" | "arm") && let Some(ctx) = self.context
-            && (self.pc & 1 != 0 || ctx != arch_gba::ARM.0 && ctx != arch_gba::THUMB.0) {
+            && (self.pc & 1 != 0 || ctx != arch_common::registers::gba::ARM.0 && ctx != arch_common::registers::gba::THUMB.0) {
             return Err(format!("invalid or conflicting instruction context at {self}"));
         }
         self.normalize(isa)
@@ -203,7 +203,7 @@ impl PcSelector {
     /// Explicit contexts name instructions, not tagged pointers.
     pub fn arm(self) -> Self {
         if self.context.is_none() && self.pc & 1 != 0 {
-            Self { pc: self.pc & !1, context: Some(arch_gba::THUMB.0) }
+            Self { pc: self.pc & !1, context: Some(arch_common::registers::gba::THUMB.0) }
         } else { self }
     }
 

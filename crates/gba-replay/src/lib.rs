@@ -7,7 +7,8 @@ mod native;
 pub mod ram;
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB, trace::{Boundary, Step, Trace}};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{Gba, trace::{Boundary, Step, Trace}};
 use cpu::CpuFile;
 use ir_analysis::value::optimize_with_facts;
 use ir_core::{ast::{Function, Operand, Term}, provenance::{Address, Site}};

@@ -16,8 +16,8 @@ use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAc
 use ir_analysis::Pc;
 
 fn pop_bx(abi: &Abi<'_>, inst: &ir_core::provenance::SourceInst, sites: &Provenance) -> bool {
-    if !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { reg: arch_gba::LR })
-        || inst.address.context != arch_gba::THUMB { return false; }
+    if !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { reg: arch_common::registers::gba::LR })
+        || inst.address.context != arch_common::registers::gba::THUMB { return false; }
     let [lo, 0x47] = *inst.bytes else { return false };
     if lo & !0x38 != 0 { return false; }
     let mask = 1u8 << (lo >> 3);

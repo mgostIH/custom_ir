@@ -492,7 +492,7 @@ mod tests {
         let raw = 0x8000_0100;
         let signed = 0xffff_ffff_8000_0100;
         let mut index = Index { header: Header { semantic_contract: crate::SemanticContract {
-            isa: "mips".into(), abi: arch_mips::O32.name.into(), ..Default::default()
+            isa: "mips".into(), abi: arch_common::abi::O32.name.into(), ..Default::default()
         }, ..Default::default() }, functions: vec![FunctionSummary {
             entry: Pc(0, 0x1000), accesses: vec![crate::Access {
                 base: 0x100, stride: 4, width: 32, address_bits: 64, ..Default::default()
@@ -538,7 +538,7 @@ mod tests {
         let short = 0x8000_0100;
         let body = Pc(0, 0xffff_ffff_8000_0100);
         let index = Index { header: Header { semantic_contract: crate::SemanticContract {
-            isa: "mips".into(), abi: arch_mips::O32.name.into(), ..Default::default()
+            isa: "mips".into(), abi: arch_common::abi::O32.name.into(), ..Default::default()
         }, ..Default::default() }, functions: vec![FunctionSummary {
             entry: body, name: "body".into(), calls: vec![call(short, body.1, EdgeKind::IndirectTableRun)],
             data_refs: vec![DataRef { addr: 0x1234, source: Some(body) }], ..Default::default()
@@ -560,7 +560,7 @@ mod tests {
         let raw = Pc(0, 0x8000_0100);
         let body = Pc(0, 0xffff_ffff_8000_0100);
         let index = Index { header: Header { semantic_contract: crate::SemanticContract::new(
-            &"a".repeat(40), "mips", arch_mips::O32.name, Default::default()), ..Default::default()
+            &"a".repeat(40), "mips", arch_common::abi::O32.name, Default::default()), ..Default::default()
         }, functions: vec![FunctionSummary {
             entry: body, name: "body".into(), calls: vec![call(raw.1, body.1, EdgeKind::Direct)],
             transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default()

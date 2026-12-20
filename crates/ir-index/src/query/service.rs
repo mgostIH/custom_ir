@@ -149,7 +149,7 @@ mod tests {
         let archive = tempfile::NamedTempFile::new()?;
         Index {
             header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40),
-                "x86", arch_x86::SYSV.name, Default::default()), ..Default::default() },
+                "x86", arch_common::abi::SYSV.name, Default::default()), ..Default::default() },
             functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "worker".into(), blocks: 1, ops: 1,
                 ..Default::default() }],
             ..Default::default()

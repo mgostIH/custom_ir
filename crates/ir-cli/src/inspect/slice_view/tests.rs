@@ -7,7 +7,7 @@ fn report<'a>(f: &'a Function, source: &'a Provenance, discovery: &'a Discovery,
 ) -> Result<Report<'a>, String> {
     run(Body {
         entry: Address { context: ContextId(0), pc: 0x4000 }, name: &f.name, function: f, source, discovery,
-        lifter: &arch_x86::X86, abi: &arch_x86::SYSV, view: IrView::Canonical, frame, memory,
+        lifter: &arch_x86::X86, abi: &arch_common::abi::SYSV, view: IrView::Canonical, frame, memory,
         image_contract: "synthetic", aligned_loads: false, non_ram: None,
     }, query)
 }
@@ -29,7 +29,7 @@ fn strictly_parse_selectors() -> Result<(), String> {
 
 #[test]
 fn backward_return_observes_reaching_writes_and_explicit_values() -> Result<(), String> {
-    let result_reg = arch_x86::SYSV.results[0].0;
+    let result_reg = arch_common::abi::SYSV.results[0].0;
     let f = parse(&format!("fn @result(%explicit:bv64) -> bv64 {{
         bb0:
           write_reg[{result_reg}, bv64] 0:bv64
@@ -60,7 +60,7 @@ fn backward_return_observes_reaching_writes_and_explicit_values() -> Result<(), 
 
 #[test]
 fn entry_register_flows_only_to_reads_that_can_observe_it() -> Result<(), String> {
-    let reg = arch_x86::SYSV.args[0].0;
+    let reg = arch_common::abi::SYSV.args[0].0;
     let f = parse(&format!("fn @entry() -> (bv64, bv64) {{
         bb0:
           %old:bv64 = read_reg[{reg}, bv64]
@@ -80,7 +80,7 @@ fn entry_register_flows_only_to_reads_that_can_observe_it() -> Result<(), String
 
 #[test]
 fn opaque_and_weak_alias_dependencies_are_disclosed() -> Result<(), String> {
-    let reg = arch_x86::SYSV.results[0].0;
+    let reg = arch_common::abi::SYSV.results[0].0;
     let f = parse(&format!("fn @alias(%addr:bv64, %other:bv64) -> bv8 {{
         bb0:
           write_mem[bv8, le, align=1] %addr, 42:bv8
@@ -118,7 +118,7 @@ fn opaque_and_weak_alias_dependencies_are_disclosed() -> Result<(), String> {
 
 #[test]
 fn indirect_call_target_does_not_observe_unrelated_opaque_arguments() -> Result<(), String> {
-    let reg = arch_x86::SYSV.args[0].0;
+    let reg = arch_common::abi::SYSV.args[0].0;
     let f = parse(&format!("fn @dispatch(%idx:bv64, %unrelated:bv64) -> () {{
         bb0:
           %ok:bv1 = ult %idx, 4:bv64
@@ -213,14 +213,14 @@ fn fixed_thumb_returns_seed_register_writes_and_disclose_link_bit() -> Result<()
           %lr:bv32 = read_reg[14, bv32]
           %pc:bv32 = and %lr, 0xfffffffe:bv32
           indirect_jump {}:bv32, %pc
-    }}", arch_gba::THUMB.0))?;
+    }}", arch_common::registers::gba::THUMB.0))?;
     let d = Discovery::default();
     let source = Provenance::new();
     for spec in ["return", "reg:r0", "indirect"] {
         let q = Query::new(Direction::Backward, spec.into())?;
         let r = run(Body {
-            entry: Address { context: arch_gba::THUMB, pc: 0x4000 }, name: &f.name, function: &f, source: &source,
-            discovery: &d, lifter: &arch_gba::Gba, abi: &arch_gba::AAPCS, view: IrView::Canonical,
+            entry: Address { context: arch_common::registers::gba::THUMB, pc: 0x4000 }, name: &f.name, function: &f, source: &source,
+            discovery: &d, lifter: &arch_gba::Gba, abi: &arch_common::abi::AAPCS, view: IrView::Canonical,
             frame: FrameContract::StrictFlatMemory, memory: MemoryContract::Normal, image_contract: "synthetic",
             aligned_loads: false, non_ram: None,
         }, &q)?;

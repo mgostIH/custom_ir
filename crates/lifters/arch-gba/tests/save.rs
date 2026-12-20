@@ -1,5 +1,6 @@
 mod common;
-use arch_gba::{ARM, bus::GbaBus};
+use arch_common::registers::gba::ARM;
+use arch_gba::bus::GbaBus;
 use ir_core::ast::{Access, Bits, Endian, RegId, Width};
 use ir_eval::{Event, MachineEnv};
 // Measured single-transfer values: https://github.com/mgba-emu/suite/blob/master/src/memory.c (SRAM load).

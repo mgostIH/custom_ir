@@ -1,5 +1,6 @@
 mod common;
 use arch_common::{Lifter, Window};
+use arch_common::registers::gba::*;
 use arch_gba::*;
 use common::{run, state};
 use ir_core::{ast::*, provenance::*};
@@ -11,6 +12,23 @@ fn at(context: ContextId, pc: u32) -> Address {
         pc: pc.into(),
     }
 }
+#[test]
+fn interior_facts_distinguish_link_overwrite_from_a_plain_write() -> Result<(), String> {
+    use arch_common::InteriorFacts::*;
+    let decode = |bytes: &[u8]| Gba.lift(Window { address: at(THUMB, 0x1000), bytes });
+    let facts = |word: u16| decode(&word.to_le_bytes()).map(|unit| unit.facts.interior);
+    assert_eq!(decode(&[0, 0xf0, 0, 0xf8])?.facts.interior,
+        DirectLink { resume: at(THUMB, 0x1004), overwrites_before_read: true });
+    assert_eq!(facts(0x469e)?, Ordinary { reads_incoming_link: false, popped: None });
+    assert_eq!(facts(0x4770)?, Ordinary { reads_incoming_link: true, popped: None });
+    assert_eq!(facts(0xbc02)?, Ordinary { reads_incoming_link: false, popped: Some(RegId(1)) });
+    assert_eq!(facts(0x4708)?, RegisterExit { reg: RegId(1) });
+    assert_eq!(facts(0xdf01)?, Unsupported);
+    assert!(decode(&[1, 0xdf])?.facts.traps.is_empty());
+    assert!(Gba.lift(Window { address: at(ARM, 0x1000), bytes: &[0, 0, 0, 0xef] })?.facts.traps.is_empty());
+    Ok(())
+}
+
 #[test]
 fn invalid_windows_do_not_lift() {
     for (ctx, pc, bytes) in [

@@ -82,7 +82,7 @@ fn write_temp_rom(tag: &str) -> (PathBuf, Vec<u8>) {
 /// Shared reversible contract identical in spirit to `ir-runtime/tests/reversible_conformance.rs`.
 fn check_gba_reversible_contract<M: MutableMachine + ReversibleMachine>(machine: &mut M) {
     let query = StateQuery {
-        regs: vec![RegId(0), RegId(3), RegId(15), arch_gba::T],
+        regs: vec![RegId(0), RegId(3), RegId(15), arch_common::registers::gba::T],
         mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 8).unwrap())],
     };
     let initial = machine.snapshot(&query).expect("initial snapshot");
@@ -201,7 +201,7 @@ fn check_gba_reversible_contract<M: MutableMachine + ReversibleMachine>(machine:
     assert_eq!(*kind, TransferKind::IndirectJump);
 
     let after_a = machine.snapshot(&query).unwrap();
-    assert_eq!(after_a.regs[&arch_gba::T].low_u64(), 1);
+    assert_eq!(after_a.regs[&arch_common::registers::gba::T].low_u64(), 1);
     assert_eq!(after_a.mem.read_exact(u64::from(GBA_IWRAM_BASE), 8).unwrap(), [0x11, 0, 0, 0, 0xa5, 0, 0, 0]);
 
     machine.restore(cp_run).unwrap();
@@ -251,7 +251,7 @@ fn mgba_adapter_binary_satisfies_irpb_reversible_conformance() {
         .expect("spawn ir-mgba-adapter");
 
     let contract = ImageContract {
-        arch: ir_runtime::Arch::Gba,
+        arch: arch_common::MachineTarget::GBA,
         sha1: ImageDigest(arch_common::image_sha1(&rom_bytes)),
         placement: Placement {
             static_base: u64::from(GBA_ROM_BASE),
@@ -312,17 +312,17 @@ fn thumb_pop_r0_bx_r0_counts_as_link_register_return() {
     machine
         .apply(&StateDelta {
             regs: BTreeMap::from([
-                (arch_gba::SP, Bits::from_u64(Width::B32, 0x0300_7f00)),
-                (arch_gba::LR, Bits::from_u64(Width::B32, sentinel_lr)),
-                (arch_gba::T, Bits::from_u64(Width::B1, 1)),
-                (arch_gba::PC, Bits::from_u64(Width::B32, entry_pc)),
+                (arch_common::registers::gba::SP, Bits::from_u64(Width::B32, 0x0300_7f00)),
+                (arch_common::registers::gba::LR, Bits::from_u64(Width::B32, sentinel_lr)),
+                (arch_common::registers::gba::T, Bits::from_u64(Width::B1, 1)),
+                (arch_common::registers::gba::PC, Bits::from_u64(Width::B32, entry_pc)),
             ]),
             ..StateDelta::default()
         })
         .expect("force enter thumb function");
 
     let stop = machine
-        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR }))
+        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR }))
         .expect("run until pop/bx return");
     assert_eq!(
         stop.reason,
@@ -373,13 +373,13 @@ fn hardware_irq_during_return_stops_at_interrupt_boundary() {
     let mut machine = MgbaMachine::open(&cfg).expect("open MgbaMachine");
     machine
         .apply(&StateDelta {
-            regs: BTreeMap::from([(arch_gba::LR, Bits::from_u64(Width::B32, 0x09ff_fff0))]),
+            regs: BTreeMap::from([(arch_common::registers::gba::LR, Bits::from_u64(Width::B32, 0x09ff_fff0))]),
             ..StateDelta::default()
         })
         .expect("set sentinel lr");
 
     let stop = machine
-        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR }))
+        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR }))
         .expect("run until timer irq boundary");
     assert!(
         matches!(stop.reason, StopReason::ExternalBoundary(Boundary::Interrupt(TargetAddr::Module(_)))),

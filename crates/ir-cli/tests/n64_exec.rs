@@ -1,6 +1,7 @@
 use ir_cli::n64::fixture;
 
-use arch_mips::{MIPS, O32, PC};
+use arch_common::registers::mips::{MIPS, PC};
+use arch_common::abi::O32;
 use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
 use ir_analysis::discover::{Diagnostic, DiagnosticKind, Limits, discover};
 use ir_core::{

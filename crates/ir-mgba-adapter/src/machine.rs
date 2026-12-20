@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use arch_common::image_sha1;
 use ir_core::ast::{Bits, RegId, Width};
+use arch_common::MachineTarget;
 use ir_runtime::{
-    AccessKind, AddrSpan, Arch, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
+    AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
     EventPayload, ImageContract, ImageDigest, MAX_QUEUED_EVENT_BYTES, MemoryOp,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, PartialState, Placement,
     ProbeId, ProbeMode, ProbeSpec, ProtocolError, ReturnBoundary, ReversibleMachine, RunUntil,
@@ -296,7 +297,7 @@ impl MgbaMachine {
             mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), u64::from(rom_size))?],
         };
         let contract = ImageContract {
-            arch: Arch::Gba,
+            arch: MachineTarget::GBA,
             sha1: digest,
             placement,
         };
@@ -513,7 +514,7 @@ impl ObservableMachine for MgbaMachine {
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
-        spec.validate_for_arch(Arch::Gba)?;
+        spec.validate_for_arch(MachineTarget::GBA)?;
         if let Trigger::MemAccess { span, .. } = spec.trigger {
             let existing_watches = self.probes.iter().filter(|p| matches!(p.spec.trigger, Trigger::MemAccess { .. })).count();
             if existing_watches >= MAX_WATCHES {
@@ -556,12 +557,18 @@ impl ObservableMachine for MgbaMachine {
         };
 
         let init_cpu = self.core.read_cpu();
+        let decode = |raw| -> Result<Coord, RuntimeError> {
+            let target = self.contract.arch;
+            let pc = target.pc(ir_core::ast::ContextId(u32::from(init_cpu.thumb != 0)), 0)
+                .map_err(|_| RuntimeError::InvalidAddress(raw))?;
+            let boundary = target.return_boundary(pc).map_err(|_| RuntimeError::InvalidAddress(raw))?;
+            let address = boundary.capture(raw).and_then(|token| boundary.decode(token))
+                .map_err(|_| RuntimeError::InvalidAddress(raw))?;
+            Ok(address.address().into())
+        };
         let return_target: Option<Coord> = match until {
             RunUntil::Return(ReturnBoundary::LinkRegister { reg }) => {
-                let raw_lr = read_reg_from_cpu(&init_cpu, reg)?.low_u64() as u32;
-                let ctx = u32::from(raw_lr & 1 != 0);
-                let pc = u64::from(raw_lr & if ctx == 1 { !1u32 } else { !3u32 });
-                Some(Coord { context: ctx, addr: pc })
+                Some(decode(read_reg_from_cpu(&init_cpu, reg)?.low_u64())?)
             }
             RunUntil::Return(ReturnBoundary::Address(at)) => Some(at),
             RunUntil::Return(ReturnBoundary::StackSlot { sp, offset, width, endian }) => {
@@ -575,10 +582,8 @@ impl ObservableMachine for MgbaMachine {
                 let raw = match endian {
                     ir_core::ast::Endian::Little => u64::from_le_bytes(word),
                     ir_core::ast::Endian::Big => u64::from_be_bytes(word),
-                } as u32;
-                let ctx = u32::from(raw & 1 != 0);
-                let pc = u64::from(raw & if ctx == 1 { !1u32 } else { !3u32 });
-                Some(Coord { context: ctx, addr: pc })
+                };
+                Some(decode(raw)?)
             }
             RunUntil::Steps(_) | RunUntil::Trigger(_) | RunUntil::Exit => None,
         };
@@ -845,11 +850,11 @@ impl MutableMachine for MgbaMachine {
         }
         // Apply `T` mode before `PC` so a forced Thumb PC aligns to 2 bytes, not 4.
         let mut cpu = self.core.read_cpu();
-        if let Some(t_val) = delta.regs.get(&arch_gba::T) {
-            apply_reg_to_cpu(&mut cpu, arch_gba::T, t_val)?;
+        if let Some(t_val) = delta.regs.get(&arch_common::registers::gba::T) {
+            apply_reg_to_cpu(&mut cpu, arch_common::registers::gba::T, t_val)?;
         }
         for (&reg, val) in &delta.regs {
-            if reg != arch_gba::T {
+            if reg != arch_common::registers::gba::T {
                 apply_reg_to_cpu(&mut cpu, reg, val)?;
             }
         }

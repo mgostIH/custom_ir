@@ -172,9 +172,9 @@ fn bind(
 mod tests {
     use super::*;
     use crate::{audit_test, fast_test};
-    use arch_gba::{PC, THUMB, trace::Trace};
+    use arch_common::registers::gba::{PC, THUMB};
+    use arch_gba::trace::Trace;
     use ir_core::ast::{Bits, Term};
-
     fn imm(width: Width, value: u32) -> Operand {
         Operand::Imm(Bits::from_u64(width, value.into()))
     }

@@ -266,10 +266,10 @@ pub(crate) struct VerifiedBoot<'a> {
 impl Image {
     pub(crate) fn abi(&self) -> &'static arch_common::Abi<'static> {
         match self {
-            Self::Real { .. } => &arch_gba::AAPCS,
-            Self::N64 { .. } => &arch_mips::O32,
-            Self::Elf(_) => &arch_x86::SYSV,
-            Self::Pe(_) => &arch_x86::WIN64,
+            Self::Real { .. } => &arch_common::abi::AAPCS,
+            Self::N64 { .. } => &arch_common::abi::O32,
+            Self::Elf(_) => &arch_common::abi::SYSV,
+            Self::Pe(_) => &arch_common::abi::WIN64,
         }
     }
 
@@ -305,10 +305,10 @@ impl Image {
 
     pub(crate) fn target_identity(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Pe(_) => crate::inspect::target::Target::Win64.identity(),
-            Self::Elf(_) => crate::inspect::target::Target::X86.identity(),
-            Self::Real { .. } => crate::inspect::target::Target::Gba.identity(),
-            Self::N64 { .. } => ("mips", "o32"),
+            Self::Pe(_) => arch_common::MachineTarget::X86_WIN64.identity(),
+            Self::Elf(_) => arch_common::MachineTarget::X86_SYSV.identity(),
+            Self::Real { .. } => arch_common::MachineTarget::GBA.identity(),
+            Self::N64 { .. } => arch_common::MachineTarget::MIPS_O32.identity(),
         }
     }
 
@@ -384,7 +384,7 @@ impl Image {
             Ok((start, span.bytes.get(..(end - start) as usize).ok_or("boot range exceeds payload")?))
         }).collect::<Result<Vec<_>, &str>>()?;
         let code = [ir_analysis::project::CodeRange {
-            context: arch_mips::MIPS.0, start: payload.start, end: payload.end,
+            context: arch_common::registers::mips::MIPS.0, start: payload.start, end: payload.end,
         }];
         let admission = ir_index::ImageAdmission::from_ranges(&code, &spans);
         if admission.readonly_sha256 != c.admission.readonly_sha256
@@ -445,11 +445,11 @@ impl Image {
                 if ptr_bits != 32 || raw > u64::from(u32::MAX) { return None; }
                 let ctx = site.map_or(function_ctx, |s| s.0);
                 let interworks = match site {
-                    Some(s) if s.0 == arch_gba::ARM.0 => self.locate(s.1)
+                    Some(s) if s.0 == arch_common::registers::gba::ARM.0 => self.locate(s.1)
                         .and_then(|(_, span)| span.bytes.get(..4))
                         .and_then(|b| b.try_into().ok().map(u32::from_le_bytes))
                         .is_some_and(|w| (w & 0x0fff_fff0) == 0x012f_ff10),
-                    Some(s) if s.0 == arch_gba::THUMB.0 => self.locate(s.1)
+                    Some(s) if s.0 == arch_common::registers::gba::THUMB.0 => self.locate(s.1)
                         .and_then(|(_, span)| span.bytes.get(..2))
                         .and_then(|b| b.try_into().ok().map(u16::from_le_bytes))
                         .is_some_and(|hw| (hw & 0xff87) == 0x4700),
@@ -457,14 +457,14 @@ impl Image {
                 };
                 if interworks {
                     if raw & 1 != 0 {
-                        Some(Address { context: arch_gba::THUMB, pc: raw & !1 })
+                        Some(Address { context: arch_common::registers::gba::THUMB, pc: raw & !1 })
                     } else {
-                        Some(Address { context: arch_gba::ARM, pc: raw & !3 })
+                        Some(Address { context: arch_common::registers::gba::ARM, pc: raw & !3 })
                     }
-                } else if ctx == arch_gba::THUMB.0 {
-                    Some(Address { context: arch_gba::THUMB, pc: raw & !1 })
+                } else if ctx == arch_common::registers::gba::THUMB.0 {
+                    Some(Address { context: arch_common::registers::gba::THUMB, pc: raw & !1 })
                 } else {
-                    Some(Address { context: arch_gba::ARM, pc: raw & !3 })
+                    Some(Address { context: arch_common::registers::gba::ARM, pc: raw & !3 })
                 }
             }
             Self::N64 { .. } => {

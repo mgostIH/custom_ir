@@ -3,7 +3,9 @@ use ir_analysis::{Analysis, discover::{Discovery, Limits, ObservedTargetKind, Ob
 use crate::dossier::{Focus, Image, Supplements};
 use ir_analysis::value::{SatSample, SatStatus};
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
 use ir_core::{ast::{BlockId, Operand}, provenance::SourceInst, text::parse};
 use std::collections::BTreeMap;
 
@@ -555,7 +557,7 @@ fn o32_leaf_effects(fault: &str) -> Result<String, Box<dyn std::error::Error>> {
 
 /// The same leaf with `exit` after the fault block's trap notification.
 fn o32_leaf_effects_ending(fault: &str, exit: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let entry = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_0000 };
+    let entry = Address { context: arch_common::registers::mips::MIPS, pc: 0xffff_ffff_8000_0000 };
     let body = parse(&format!("fn @leaf() -> () {{
         entry:
             %a0: bv64 = read_reg[4, bv64]
@@ -574,8 +576,8 @@ fn o32_leaf_effects_ending(fault: &str, exit: &str) -> Result<String, Box<dyn st
     }}"))?;
     let mut discovery = Discovery::default();
     discovery.functions.insert(entry, body);
-    let analysis = ir_analysis::analyze(&discovery.functions, &arch_mips::O32)?;
-    let input = Input { isa: "mips", abi_name: "o32", abi: &arch_mips::O32, ..input(&discovery, &analysis) };
+    let analysis = ir_analysis::analyze(&discovery.functions, &arch_common::abi::O32)?;
+    let input = Input { isa: "mips", abi_name: "o32", abi: &arch_common::abi::O32, ..input(&discovery, &analysis) };
     let mut brief = Vec::new();
     write(&mut brief, &input)?;
     let brief = String::from_utf8(brief)?;

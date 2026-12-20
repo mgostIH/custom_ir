@@ -1,5 +1,6 @@
 use crate::image::{Image, Pipeline};
-use arch_gba::{AAPCS, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
 use ir_analysis::{AccessKind, Analysis, Field, Inferred, Node, Tag, analyze, layout::Layout};
 use ir_core::{
     ast::{BlockId, Function, Op, RegId, Width},

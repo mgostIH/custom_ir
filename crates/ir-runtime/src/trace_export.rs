@@ -12,7 +12,8 @@ use ir_core::ast::{Bits, RegId};
 use ir_index::trace::{EdgeKind, Trace};
 use serde::Serialize;
 
-use crate::{AddrSpan, Arch, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TraceProjectionReport, TransferKind};
+use arch_common::MachineTarget;
+use crate::{AddrSpan, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TraceProjectionReport, TransferKind};
 
 #[derive(Serialize)]
 struct Document {
@@ -61,9 +62,9 @@ fn reg_hex(value: &Bits) -> String {
     if let Some(value) = value.as_biguint() { format!("0x{value:x}") } else { format!("0x{:x}", value.low_u64()) }
 }
 
-fn named<V, R>(arch: Arch, regs: &BTreeMap<RegId, V>, encode: impl Fn(&V) -> R) -> Result<BTreeMap<&'static str, R>, RuntimeError> {
+fn named<V, R>(arch: MachineTarget, regs: &BTreeMap<RegId, V>, encode: impl Fn(&V) -> R) -> Result<BTreeMap<&'static str, R>, RuntimeError> {
     regs.iter().map(|(&reg, value)| {
-        let name = arch.register_name(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+        let name = arch.bank().name(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
         Ok((name, encode(value)))
     }).collect()
 }
@@ -128,15 +129,15 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
             }
             EventPayload::Snapshot { id, state, note } => {
                 let TargetAddr::Module(coord) = state.location else { continue; };
-                if contract.arch == Arch::MipsO32 {
+                if contract.arch.profile().isa() == arch_common::Isa::MipsO32 {
                     return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsSnapshot });
                 }
-                contract.arch.validate_regs(&state.regs)?;
-                contract.arch.validate_position(coord, &state.regs, Some(&contract.placement))?;
+                crate::contract::validate_regs(contract.arch, &state.regs)?;
+                crate::contract::validate_position(contract.arch, coord, &state.regs, Some(&contract.placement))?;
                 let mut regs = named(contract.arch, &state.regs, reg_hex)?;
                 // V2 keeps the ARM/Thumb snapshot mode in the architectural T bit.
-                if contract.arch == Arch::Gba {
-                    let name = contract.arch.register_name(arch_gba::T).ok_or(RuntimeError::UnknownRegister(arch_gba::T))?;
+                if contract.arch.profile().isa() == arch_common::Isa::Gba {
+                    let name = contract.arch.bank().name(arch_common::registers::gba::T).ok_or(RuntimeError::UnknownRegister(arch_common::registers::gba::T))?;
                     let mode = coord.context;
                     regs.entry(name).or_insert_with(|| format!("0x{mode:x}"));
                 }
@@ -153,13 +154,13 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
         projected_records: records.len(),
         dropped_events: events.len() - represented_events,
     };
-    let text = serde_json::to_string(&Document { trace_version: 2, truncated: completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))?;
+    let text = serde_json::to_string(&Document { trace_version: 2, truncated: completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.profile().isa().as_str(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))?;
     Ok((text, report))
 }
 
 fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
     Trace::parse(text, &contract.sha1.to_string(), contract.placement.static_base)
-        .and_then(|trace| trace.bind_isa(contract.arch.isa())).map_err(RuntimeError::Trace)
+        .and_then(|trace| trace.bind_isa(contract.arch.profile().isa().as_str())).map_err(RuntimeError::Trace)
 }
 
 pub(crate) fn json_with_report(contract: &ImageContract, events: &[RuntimeEvent], completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
@@ -193,7 +194,7 @@ mod tests {
     use ir_core::ast::Width;
 
     fn verify(static_base: u64, runtime_base: u64) {
-        let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base, runtime_base, mapping_spans: vec![] } };
+        let c = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base, runtime_base, mapping_spans: vec![] } };
         let at = |rva| Coord { context: 0, addr: static_base + rva };
         let event = |epoch, payload| RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload };
         let transfer = EventPayload::Transfer { src: at(4), dst: at(8).into(), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(at(24).addr)), vptr_offset: Some(-8), owner: Some(at(1)) };
@@ -226,7 +227,7 @@ mod tests {
 
     #[test]
     fn bounded_watch_recording_has_no_decoded_operations() {
-        let contract = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
+        let contract = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
         let location = TargetAddr::External { context: 0, addr: 0x70 };
         let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::WatchHit {
             stop_location: location, watched: AddrSpan { start: 0x5030, len: 8 }, trigger: AccessKind::ReadWrite, delta: None,
@@ -244,7 +245,7 @@ mod tests {
 
     #[test]
     fn exact_transfer_evidence_is_preserved_and_register_captures_are_not_hits() {
-        let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
+        let c = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let at = |addr| Coord { context: 0, addr };
         let event = |epoch, payload| RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload };
         let edge = |vptr, off, owner| EventPayload::Transfer { src: at(4), dst: at(8).into(), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(vptr)), vptr_offset: Some(off), owner: Some(at(owner)) };
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn thumb_snapshot_retains_the_coordinate_when_t_was_not_queried() {
-        let c = ImageContract { arch: Arch::Gba, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x0800_0000, runtime_base: 0x0800_0000, mapping_spans: vec![] } };
+        let c = ImageContract { arch: MachineTarget::GBA, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x0800_0000, runtime_base: 0x0800_0000, mapping_spans: vec![] } };
         let coord = Coord { context: 1, addr: 0x0800_0020 };
         let state = PartialState { chase_ends: vec![], location: coord.into(), epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
         let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
@@ -275,11 +276,11 @@ mod tests {
 
     #[test]
     fn snapshot_pc_must_match_the_rebased_coordinate() {
-        let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([8; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
+        let c = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([8; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
         let coord = Coord { context: 0, addr: 0x1010 };
         let event = |pc| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot {
             id: "capture".into(), note: None,
-            state: PartialState { chase_ends: vec![], location: coord.into(), epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() },
+            state: PartialState { chase_ends: vec![], location: coord.into(), epoch: Epoch(1), regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() },
         } };
         let trace = export(&c, &[event(0x5010)]).expect("relocated snapshot");
         assert_eq!(trace.exact(trace.snapshot_pc(&trace.snapshots["capture"])), Some(coord.into()));
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn external_coordinates_and_v2_losses_are_not_silently_rebased() {
-        let arch = Arch::X86_64;
+        let arch = MachineTarget::X86_SYSV;
         let placement = Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![AddrSpan { start: 0x5000, len: 0x20 }] };
         let contract = ImageContract { arch, sha1: ImageDigest([8; 20]), placement };
         let src = Coord { context: 0, addr: 0x1004 };
@@ -304,7 +305,7 @@ mod tests {
         let trace = export(&contract, &[plain, transfer, sample]).expect("paired evidence");
         assert_eq!(trace.vptr_samples[&src.addr][0].vptr, ir_index::trace::Vptr::External(0x1008));
         assert_eq!(trace.edges[&src.addr].values().copied().collect::<Vec<_>>(), [1]);
-        let mips = ImageContract { arch: Arch::MipsO32, ..contract };
+        let mips = ImageContract { arch: MachineTarget::MIPS_O32, ..contract };
         for context in [0, 1] {
             let state = PartialState { chase_ends: vec![], location: Coord { context, ..src }.into(), epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
             let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };

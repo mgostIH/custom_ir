@@ -10,7 +10,7 @@
 //! fresh path. Every affine step records the translated field on its base.
 use super::{FIELD_LIMITS, FieldLimits, FieldWork, Observation, Projected, project_fields};
 use crate::model::{AccessKind, Affine, AffineKind, Field, Graph, Node, Origin, Witnesses};
-use arch_gba::ARM;
+use arch_common::registers::gba::ARM;
 use ir_core::{
     ast::{BlockId, Width},
     provenance::{Address, Site},

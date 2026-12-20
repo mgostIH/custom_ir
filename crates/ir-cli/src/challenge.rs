@@ -305,7 +305,7 @@ fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenan
 fn resolve(f: &Function, arch: &dyn Lifter, gba: bool, claims: Vec<Claim<'_>>) -> Result<Vec<RegisterAtom>, String> {
     claims.into_iter().map(|(name, cmp, constant)| {
         let register = check::register(name, Some(arch))?;
-        if gba && register == arch_gba::T {
+        if gba && register == arch_common::registers::gba::T {
             return Err("the ARM/Thumb mode register t is not modeled as a live register at the observation site".into());
         }
         let desc = arch.register(register).ok_or_else(|| format!("unknown register {name:?}"))?;

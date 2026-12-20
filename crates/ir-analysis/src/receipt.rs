@@ -60,7 +60,7 @@ pub enum Termination {
 }
 #[derive(Clone, Debug)]
 pub struct ExitContract {
-    pub boundary: ReturnBoundary,
+    pub boundary: Option<ReturnBoundary>,
     pub finite: BTreeSet<FiniteExit>,
     pub termination: Termination,
 }

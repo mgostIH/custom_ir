@@ -47,7 +47,7 @@ fn ir(pc: u64, s: &str) -> Program {
     Program::supplied(
         at(pc),
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         parse(s).expect("IR"),
     )
     .expect("verified")

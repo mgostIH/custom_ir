@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, Function, RegId, Width};
+use arch_common::MachineTarget;
 use ir_runtime::{
-    AddrSpan, Arch, CheckpointBudget, CheckpointId, Coord, ImageContract, ImageDigest,
+    AddrSpan, CheckpointBudget, CheckpointId, Coord, ImageContract, ImageDigest,
     IrEvalMachine, MemoryMap, MutableMachine, Placement, ReversibleMachine, RunUntil,
     RuntimeError, StateDelta, StateQuery, StopReason,
     engines::{Comparison, find_branch_divergence},
@@ -14,7 +15,7 @@ use ir_runtime::{
 
 fn contract() -> ImageContract {
     ImageContract {
-        arch: Arch::X86_64,
+        arch: MachineTarget::X86_SYSV,
         sha1: ImageDigest([0x11; 20]),
         placement: Placement {
             static_base: 0,
@@ -49,7 +50,7 @@ fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> I
             (RegId(0), Bits::from_u64(Width::B64, 0)),
             (RegId(3), Bits::from_u64(Width::B64, 0)),
             (RegId(4), Bits::from_u64(Width::B64, 0x2000)),
-            (arch_x86::RIP, Bits::from_u64(Width::B64, 0x1000)),
+            (arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, 0x1000)),
         ]),
         mem,
         epoch: ir_runtime::Epoch(0),

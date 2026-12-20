@@ -1,4 +1,5 @@
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_analysis::{
     AccessKind, Analysis, Field, Tag, analyze, frame::SlotLifetime,
     slice::{MemoryPolicy, Seed, SliceGraph},

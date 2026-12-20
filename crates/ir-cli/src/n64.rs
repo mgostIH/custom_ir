@@ -2,7 +2,8 @@
 //! printed boot mapping. No execution, decompression, PIF boot simulation or
 //! implicit ROM search.
 use arch_common::Lifted;
-use arch_mips::{MIPS, O32};
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
 use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
 use ir_index::{AnalysisAssumptions, BootMemory, Header, ImageAdmission, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};

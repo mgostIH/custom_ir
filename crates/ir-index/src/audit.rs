@@ -1146,7 +1146,7 @@ mod tests {
             stride: 8, index_kind: Some(crate::AccessIndexKind::Value), bounds: Some((0, 3)), source: Some(Pc(0, 12)),
             local_guard_upper: Some(3), ..Default::default() };
         let mut idx = Index::default();
-        idx.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default());
+        idx.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", arch_common::abi::SYSV.name, Default::default());
         let site = crate::IndirectRecord { source: read.source, block: Some(0), kind: crate::SiteKind::IndirectJump,
             origin: crate::SiteOrigin::Table, completeness: crate::Completeness::Open, location: Some(read.base),
             reason: None, targets: vec![], evidence: Default::default() };
@@ -1205,7 +1205,7 @@ mod tests {
             Access { bounds: None, ..read.clone() }, Access { local_guard_upper: Some(2), ..read.clone() },
             Access { source: None, ..read.clone() }] {
             let mut idx = Index { header: crate::Header { semantic_contract: crate::SemanticContract::new(
-                &"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default()), ..Default::default() }, ..Default::default() };
+                &"a".repeat(40), "x86", arch_common::abi::SYSV.name, Default::default()), ..Default::default() }, ..Default::default() };
             idx.functions.push(FunctionSummary { accesses: vec![read.clone()], direct_globals: crate::GlobalFootprint::unknown(),
                 transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
             let mut bytes = vec![];

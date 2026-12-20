@@ -1,9 +1,12 @@
 //! Machine-return anchors. Use the actual lossless lifters and interpreter, not
 //! return classification, an inlined body or a receipt. No guest files needed.
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, Gba, LR, THUMB};
-use arch_mips::{MIPS, MIPS_FR1, Vr4300};
-use arch_x86::{LONG, RSP, X86};
+use arch_common::registers::gba::{ARM, LR, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::mips::{MIPS, MIPS_FR1};
+use arch_mips::Vr4300;
+use arch_common::registers::x86::{LONG, RSP};
+use arch_x86::X86;
 use ir_core::{
     ast::{Bits, ContextId, RegId, TrapReason, Width},
     provenance::Address,
@@ -99,7 +102,7 @@ fn gba_bx_lr_selects_both_return_mode_and_pc() -> Result<(), String> {
                 cpu.execute(&Gba, at(mode, 0x0800_0200), bx_lr)?,
                 Exit::IndirectJump(expected)
             );
-            assert_eq!(cpu.0.regs[&arch_gba::T].low_u64(), lr & 1);
+            assert_eq!(cpu.0.regs[&arch_common::registers::gba::T].low_u64(), lr & 1);
         }
     }
     Ok(())

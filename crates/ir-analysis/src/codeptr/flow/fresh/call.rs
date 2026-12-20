@@ -152,7 +152,7 @@ mod oracle {
     // Run the same verified caller and helpers in both machines. Only the
     // abstract call boundary changes, never the IR, catalog or load callback.
     fn check(mutant: Mutant) -> Result<(), String> {
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let (a, b, result) = (abi.args[0].0, abi.args[1].0, abi.results[0].0);
         let caller = parse(&format!("fn @caller() -> () {{
           entry:

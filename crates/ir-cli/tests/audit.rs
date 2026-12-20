@@ -95,7 +95,7 @@ fn mips_division_with_two_occurrences_keeps_the_reachable_zero_arm() {
     let report = audit_divisions("--n64", rom, index, "0xffffffff80001000");
     assert_eq!(report["checked_divisions"], 2, "{report}");
     assert_eq!(report["div_zero_count"], 1, "{report}");
-    assert_eq!(report["div_zeros"][0]["pc"], json!([arch_mips::MIPS.0, "0xffffffff80001008"]));
+    assert_eq!(report["div_zeros"][0]["pc"], json!([arch_common::registers::mips::MIPS.0, "0xffffffff80001008"]));
     assert_eq!(report["div_zeros"][0]["op"], "udiv");
     assert_eq!(report["div_zeros"][0]["replayed"], true);
 }

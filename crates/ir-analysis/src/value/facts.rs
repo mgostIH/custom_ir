@@ -118,7 +118,7 @@ mod tests {
                 %overwritten: bv32 = read_reg[13, bv32]
                 ret %post_call, %copied, %clobbered, %restored, %overwritten
         }")?;
-        let abi = Abi { call_return_stack_adjust: 6, ..arch_gba::AAPCS };
+        let abi = Abi { call_return_stack_adjust: 6, ..arch_common::abi::AAPCS };
         let bits = analyze_verified_with_abi_stack(&f, &abi)?.definition_known_bits();
         let read = |i: usize| bits.get(&f.blocks[1].insts[i].results[0].id).copied();
         assert_eq!(read(0), Some(KnownBits { zero: 1, one: 6 })); // -24 + 6
@@ -141,7 +141,7 @@ mod tests {
                 %restored: bv64 = read_reg[4, bv64]
                 ret %restored
         }")?;
-        for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+        for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
             let bits = analyze_verified_with_abi_stack(&f, abi)?.definition_known_bits();
             assert_eq!(bits[&f.blocks[0].insts[0].results[0].id], KnownBits { zero: 7, one: 8 });
             assert_eq!(bits[&f.blocks[1].insts[0].results[0].id], KnownBits { zero: 15, one: 0 });
@@ -165,7 +165,7 @@ mod tests {
             pointer_width: Width::B8,
             stack_alignment: 512,
             call_return_stack_adjust: 261,
-            ..arch_gba::AAPCS
+            ..arch_common::abi::AAPCS
         };
         let bits = analyze_verified_with_abi_stack(&f, &abi)?.definition_known_bits();
         let insts = &f.blocks[1].insts;
@@ -190,7 +190,7 @@ mod tests {
             done:
                 ret %sp
         }")?;
-        let bits = analyze_verified_with_abi_stack(&f, &arch_gba::AAPCS)?.definition_known_bits();
+        let bits = analyze_verified_with_abi_stack(&f, &arch_common::abi::AAPCS)?.definition_known_bits();
         assert!(!bits.contains_key(&f.blocks[1].insts[0].results[0].id));
         Ok(())
     }

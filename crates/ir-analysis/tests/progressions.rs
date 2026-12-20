@@ -5,8 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::Abi;
-use arch_gba::{AAPCS, ARM};
-use arch_mips::{MIPS, O32};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_analysis::{
     analyze,
     effects::{Effects, MemoryRegion, RegionBase, Stride, summarize},

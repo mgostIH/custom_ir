@@ -12,9 +12,9 @@
 //! The table holds absolute 32-bit addresses; LW sign-extends their KSEG0
 //! representations just as the loads that restore S0 and RA do.
 use arch_common::{Lifted, Window};
-use arch_mips::{MIPS, Vr4300};
+use arch_common::registers::mips::MIPS;
+use arch_mips::Vr4300;
 use ir_core::provenance::Address;
-
 pub const CODE: u64 = 0xffff_ffff_8000_1000;
 pub const ENTRY: Address = Address {
     context: MIPS,

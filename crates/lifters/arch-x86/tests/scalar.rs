@@ -1,7 +1,23 @@
 use arch_common::{Lifter, Window};
+use arch_common::registers::x86::*;
 use arch_x86::*;
 use ir_core::{ast::*, provenance::*};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
+
+#[test]
+fn syscall_facts_require_an_actual_decoded_syscall() -> Result<(), String> {
+    use arch_common::TrapClass;
+    let decode = |bytes: &[u8]| X86.lift(Window { address: Address { context: LONG, pc: 0x1000 }, bytes });
+    for bytes in [&[0x0f, 0x05][..], &[0x66, 0x48, 0x0f, 0x05]] {
+        let unit = decode(bytes)?;
+        assert_eq!(unit.facts.traps.get(&Site::Inst(BlockId(0), 0)), Some(&TrapClass::Syscall));
+        assert_eq!(unit.facts.traps.get(&Site::Term(BlockId(0))), Some(&TrapClass::Syscall));
+    }
+    assert!(decode(&[0xf0, 0x0f, 0x05]).is_err());
+    let other = decode(&[0x0f, 0x07])?;
+    assert_eq!(other.facts.traps.get(&Site::Term(BlockId(0))), Some(&TrapClass::Unmodeled));
+    Ok(())
+}
 const BASE: u64 = 0x1000;
 fn code(bytes: &[u8]) -> Result<arch_common::Lifted, String> {
     X86.lift(Window {

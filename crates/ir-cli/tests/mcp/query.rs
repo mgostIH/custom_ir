@@ -496,7 +496,7 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
         guards: vec![FieldGuard { block: 0, register: 1, equal: true, width: 8, value: 7 }] };
     let digest = "a".repeat(40);
     let index = Index {
-        header: Header { semantic_contract: ir_index::SemanticContract::new(&digest, "gba", arch_gba::AAPCS.name,
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&digest, "gba", arch_common::abi::AAPCS.name,
             ir_index::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() },
         functions: vec![
             FunctionSummary { entry: pc(0x1000), name: "Construct".into(), blocks: 1, ops: 2, inputs: vec![0],

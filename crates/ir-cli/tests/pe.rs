@@ -37,7 +37,7 @@ fn win64_bounded_writer_crossing() -> Result<(),Box<dyn Error>> {
         let code = &raw[start..start+f.ranges[&HELPER]];
         let starts:Vec<_> = arch_x86::instruction_starts(code,HELPER).map(at).collect();
         let sysv = ir_sat::receipt::Program::mapped(ir_sat::receipt::MachineKind::X86SysVElf64,
-            &arch_x86::SYSV,&arch_x86::assume_canonical_memory_and_control_targets(),
+            &arch_common::abi::SYSV,&arch_x86::assume_canonical_memory_and_control_targets(),
             HELPER,(&raw,IMAGE,code),at(HELPER),&starts)?;
         assert_eq!(plan.checked_frames([sysv],[(at(HELPER),f.bound())]).err(),Some(ir_sat::receipt::Refusal::AbiMismatch));
         let frames = plan.checked_frames(programs.values().cloned(),[(at(HELPER),f.bound())])?;
@@ -301,7 +301,7 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
     assert!(!writer.calls.iter().any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal)));
     assert!(!index.functions.iter().any(|row| row.entry.1 == IMAGE_BASE + u64::from(FRAGMENT_RVA)));
     assert_eq!(writer.unlisted.entry, [0, 1], "{writer:?}");
-    let rcx = arch_x86::WIN64.args[0].0;
+    let rcx = arch_common::abi::WIN64.args[0].0;
     let field = writer.out_writes.iter().find(|field| (field.register, field.offset, field.bits) == (rcx, 8, 8))
         .expect("byte write through the first Win64 argument");
     let value = field.value.as_ref().expect("known field payload");
@@ -796,8 +796,8 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
         assert_eq!(scalar["references"], json!([]));
         let witnesses: Value = serde_json::from_str(&run(&["--xrefs", &address(DATA + 0x60), "--format", "json"]))?;
         let witnesses = witnesses["references"].as_array().expect("references");
-        assert!(witnesses.iter().any(|r| r["kind"] == "read" && r["source"] == json!([arch_x86::LONG.0, va(ENTRY_RVA + 40)])));
-        assert!(witnesses.iter().any(|r| r["kind"] == "operand" && r["source"] != json!([arch_x86::LONG.0, va(ENTRY_RVA + 40)])));
+        assert!(witnesses.iter().any(|r| r["kind"] == "read" && r["source"] == json!([arch_common::registers::x86::LONG.0, va(ENTRY_RVA + 40)])));
+        assert!(witnesses.iter().any(|r| r["kind"] == "operand" && r["source"] != json!([arch_common::registers::x86::LONG.0, va(ENTRY_RVA + 40)])));
         let from: Value = serde_json::from_str(&run(&["--refs-from", "constructor", "--format", "json"]))?;
         let data = from["references"].as_array().expect("referenced data");
         assert!(data.iter().any(|r| r["address"] == va(TABLE) && r["label"].as_str().is_some_and(|s| s.contains("PlayLayer"))));
@@ -806,7 +806,7 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
         let calls = calls["call_sites"].as_array().expect("call sites");
         assert_eq!(calls.len(), 2);
         for (row, (rva, arg, call_pc)) in calls.iter().zip([(TABLE, 7, 16), (DATA + 0x20, 9, 34)]) {
-            assert_eq!(row["call_pc"], json!([arch_x86::LONG.0, va(ENTRY_RVA + call_pc)]));
+            assert_eq!(row["call_pc"], json!([arch_common::registers::x86::LONG.0, va(ENTRY_RVA + call_pc)]));
             let args = row["args"].as_array().expect("call arguments");
             // Binding a summary changes the concrete transfer. Keep both
             // static sites but publish no scalar facts about their arguments.
@@ -815,8 +815,8 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
                 continue;
             }
             let constant = |reg| args.iter().find(|arg| arg["register"] == reg).expect("argument register")["value"]["v"].clone();
-            assert_eq!(constant(arch_x86::WIN64.args[0].0), va(rva));
-            assert_eq!(constant(arch_x86::WIN64.args[1].0), arg);
+            assert_eq!(constant(arch_common::abi::WIN64.args[0].0), va(rva));
+            assert_eq!(constant(arch_common::abi::WIN64.args[1].0), arg);
         }
         let field = format!("{}..{}", address(DATA + 0x60), address(DATA + 0x64));
         let layout: Value = serde_json::from_str(&run(&["--global-struct", &field, "--pe", path_arg(&source), "--format", "json"]))?;

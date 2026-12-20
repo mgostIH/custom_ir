@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::Path};
 
-use arch_gba::{ARM, THUMB};
+use arch_common::registers::gba::{ARM, THUMB};
 use ir_core::ast::{ContextId, RegId};
 use ir_sat::spec::{DifferentialOptions, ExactLimits};
 
@@ -231,13 +231,13 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             (None, Some(elf), Some(rom), None, Some(name), mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Symbol(name), mode },
             (None, Some(elf), Some(rom), Some(sel), None, mode, false) =>
-                Guest::Elf { elf, rom, entry: ElfEntry::Address(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?), mode },
+                Guest::Elf { elf, rom, entry: ElfEntry::Address(ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?), mode },
             (None, Some(elf), None, None, Some(symbol), None, false) =>
                 Guest::StackElf { elf, entry: StackEntry::Symbol(symbol) },
             (None, Some(elf), None, Some(sel), None, None, false) =>
                 Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) },
             (None, None, Some(rom), Some(sel), None, Some(_), false) =>
-                Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?.code() },
+                Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?.code() },
             (None, None, None, None, None, None, true) => Guest::Fixture,
             _ => return Err("choose --guest-ir, --elf with --rom and one --symbol/--entry, x86-64 --elf with one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
         };
@@ -333,7 +333,7 @@ pub(super) fn resolve_entry(entry: Option<ir_index::overlay::PcSelector>, mode: 
         return Err("--mode disagrees with --entry context".into());
     }
     if selector.pc & 1 == 0 { selector.context = selector.context.or(mode.map(|m| m.0)); }
-    let at = ir_index::GuestSite::resolve(&arch_gba::AAPCS, selector)?;
+    let at = ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, selector)?;
     if mode.is_some_and(|mode| mode != at.code().address().context) { return Err("--mode disagrees with --entry tag".into()); }
     Ok((Some(at), at.selector().context.map(ContextId).or(mode)))
 }

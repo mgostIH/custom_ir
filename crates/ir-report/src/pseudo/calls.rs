@@ -1449,7 +1449,7 @@ mod tests {
         check(ArgBankLayout::LeadingFpPrefix, &ints, &fps, &["$f12", "$a1"], "($f12, $a1)");
         check(ArgBankLayout::LeadingFpPrefix, &ints, &fps, &["$f12", "$f14", "$a2"], "($f12, $f14, $a2)");
         let abi = Abi { args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
-            fp_args: &[RegId(4), RegId(5)], ..arch_mips::O32 };
+            fp_args: &[RegId(4), RegId(5)], ..arch_common::abi::O32 };
         let args = [RegId(4), RegId(5), RegId(2)].map(|reg| CallArg {
             reg, assignment: None, entry: None, live_after: false,
         });

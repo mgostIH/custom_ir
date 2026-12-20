@@ -343,10 +343,11 @@ pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arch, Coord, ImageContract, ImageDigest, MemoryOp, ProbeId, StopReport, WriteDelta};
+    use arch_common::MachineTarget;
+    use crate::{Coord, ImageContract, ImageDigest, MemoryOp, ProbeId, StopReport, WriteDelta};
 
     fn recorded(events: Vec<RuntimeEvent>, reason: StopReason) -> Recording {
-        let contract = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
+        let contract = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let stop = StopReport { location: Coord { context: 0, addr: 9 }.into(), epoch: Epoch(8), reason, steps: 4 };
         Recording::new(contract, events, stop, TruncationReason::EventLimit)
     }

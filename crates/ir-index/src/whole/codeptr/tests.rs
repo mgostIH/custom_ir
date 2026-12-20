@@ -267,7 +267,7 @@ fn check_partially_resolved_linked_tail_jump(overlap: bool) -> Result<(), String
                     name: "dependency".into(), sha1: "0".repeat(40), exports_sha256: "0".repeat(64), bound: 1, declared: false,
                     placement: ir_analysis::effects::Placement { start: 0, end: 0x100, window: 0x1000 },
                 }],
-                ..crate::SemanticContract::new(&"1".repeat(40), "gba", arch_gba::AAPCS.name, Default::default())
+                ..crate::SemanticContract::new(&"1".repeat(40), "gba", arch_common::abi::AAPCS.name, Default::default())
             },
             contracts: Vec::new(),
         },

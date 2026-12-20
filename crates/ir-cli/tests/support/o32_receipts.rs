@@ -1,4 +1,6 @@
-use arch_mips::{MIPS, MIPS_FR1, O32, Vr4300};
+use arch_common::registers::mips::{MIPS, MIPS_FR1};
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use ir_core::{
     ast::{Bits, Endian, RegId, Width},
     provenance::Address,
@@ -176,7 +178,7 @@ fn o32_big_endian_delay_slots_and_replayed_swapped_model() -> Result<()> {
     for (p, valid) in [(PTR, true), (0x7fff_fffc, false)] {
         let mut regs = entry.to_vec();
         regs[1].1 = p;
-        regs.push((arch_mips::PC.0, BASE + 32));
+        regs.push((arch_common::registers::mips::PC.0, BASE + 32));
         let d = Domain {
             registers: regs
                 .iter()

@@ -1,6 +1,6 @@
 mod common;
 
-use arch_gba::{ARM, C, N, T, THUMB, V, Z};
+use arch_common::registers::gba::{ARM, C, N, T, THUMB, V, Z};
 use common::{run, state};
 use ir_core::{
     ast::{Bits, ContextId, RegId, TrapReason, Width},

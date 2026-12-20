@@ -1,7 +1,7 @@
 //! A starter is output only: `verify` never consumes an implicit interface.
 use std::{collections::BTreeSet, io::Write, path::Path};
 use serde_json::json;
-use arch_gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
+use arch_common::registers::gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
 use super::{cli, demo, load};
 
 pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Result<()> {
@@ -40,7 +40,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         return scaffold_x86_elf(e, target_sym, target_addr.map(|s| s.pc), out);
     }
     let address = address
-        .map(|sel| ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel))
+        .map(|sel| ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel))
         .transpose()?;
     let paired;
     let fixture_rom;
@@ -81,9 +81,9 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         _ => return Err("select a single scaffold entry".into()),
     };
     let [entry] = selected.roots.as_slice() else { return Err("ambiguous scaffold entry".into()); };
-    let discovered = ir_analysis::discover::discover(&[*entry], &arch_gba::AAPCS, cart.readonly(),
+    let discovered = ir_analysis::discover::discover(&[*entry], &arch_common::abi::AAPCS, cart.readonly(),
         ir_analysis::discover::Limits { max_functions: 1, ..Default::default() }, |a| cart.decode(a, &arch_gba::Gba), None)?;
-    let analysis = ir_analysis::analyze_with_readonly(&discovered.functions, &arch_gba::AAPCS, 100_000,
+    let analysis = ir_analysis::analyze_with_readonly(&discovered.functions, &arch_common::abi::AAPCS, 100_000,
         &discovered.provenance, ir_analysis::frame::FrameContract::AbiPrivateLocals, cart.readonly())?;
     let mut regions = Vec::new();
     let frame = analysis.frames.get(entry).ok_or("scaffold entry not decoded")?;
@@ -129,7 +129,7 @@ fn scaffold_x86_elf(
     let entry = match (symbol, entry_pc) {
         (Some(name), None) => crate::inspect::executable::elf_symbol(&image, name)?,
         (None, Some(pc)) => {
-            let at = ir_core::provenance::Address { context: arch_x86::LONG, pc };
+            let at = ir_core::provenance::Address { context: arch_common::registers::x86::LONG, pc };
             if image.extent(at).is_none() {
                 return Err(format!("x86-64 entry {pc:#x} has no executable function extent").into());
             }
@@ -137,7 +137,7 @@ fn scaffold_x86_elf(
         }
         _ => return Err("select a single x86-64 scaffold entry".into()),
     };
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let mut registers: Vec<_> = abi
         .args
         .iter()

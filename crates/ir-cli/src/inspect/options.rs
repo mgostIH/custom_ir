@@ -1,6 +1,6 @@
 use std::{cell::OnceCell, path::PathBuf};
 
-use arch_gba::{ARM, THUMB};
+use arch_common::registers::gba::{ARM, THUMB};
 use ir_analysis::discover::Limits;
 use ir_core::ast::ContextId;
 
@@ -392,9 +392,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--index-exports requires --index-all/--index-out".into());
     }
     let abi = match source.as_deref() {
-        Some("--elf") => &arch_x86::SYSV,
-        Some("--pe") => &arch_x86::WIN64,
-        _ => &arch_gba::AAPCS,
+        Some("--elf") => &arch_common::abi::SYSV,
+        Some("--pe") => &arch_common::abi::WIN64,
+        _ => &arch_common::abi::AAPCS,
     };
     for mut entry in entries {
         if !executable && u32::try_from(entry.pc).is_err() { return Err("a GBA --entry is a 32-bit address".into()); }

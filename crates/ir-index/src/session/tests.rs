@@ -30,7 +30,7 @@ fn raw_mips_global_dependencies_match_without_competing_functions() -> Result<()
     let (source, cache) = (dir.path().join("archive"), dir.path().join("cache"));
     let index = Index {
         header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40),
-            "mips", arch_mips::O32.name, Default::default()), ..Default::default() },
+            "mips", arch_common::abi::O32.name, Default::default()), ..Default::default() },
         functions: vec![FunctionSummary {
             name: "writer".into(), entry: Pc(0, 0x1000), blocks: 1, ops: 1,
             accesses: vec![crate::Access { base: 0x8000_0100, width: 32, write: true, address_bits: 64,
@@ -61,7 +61,7 @@ fn fixture() -> Index {
     let import = Pc(0, 0x3000);
     let elf_import = Pc(0, 0x4000);
     let edge = |target, kind| CallEdge { target, kind, source: caller, reads: Some(vec![]), location: None,
-        args: vec![crate::CallSiteArg { register: arch_x86::WIN64.args[0].0, value: crate::CallArgValue::Const { v: 0x3000 } }] };
+        args: vec![crate::CallSiteArg { register: arch_common::abi::WIN64.args[0].0, value: crate::CallArgValue::Const { v: 0x3000 } }] };
     let mut index = Index {
         header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
         functions: vec![

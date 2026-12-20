@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Abi, Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB};
-use arch_mips::{MIPS, Vr4300};
-use arch_x86::{LONG, X86};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::mips::MIPS;
+use arch_mips::Vr4300;
+use arch_common::registers::x86::LONG;
+use arch_x86::X86;
 use ir_core::{ast::ContextId, provenance::Address};
 use ir_passes::{canonicalize, cfg, returns::residual_register_branch};
 
@@ -26,12 +29,12 @@ fn proved(lifter: &dyn Lifter, abi: &Abi<'_>, context: ContextId, step: Option<u
 
 fn thumb(halfwords: &[u16]) -> Result<bool, String> {
     let code: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
-    proved(&Gba, &arch_gba::AAPCS, THUMB, Some(2), 0x0800_0000, &code)
+    proved(&Gba, &arch_common::abi::AAPCS, THUMB, Some(2), 0x0800_0000, &code)
 }
 
 fn mips(words: &[u32]) -> Result<bool, String> {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-    proved(&Vr4300, &arch_mips::O32, MIPS, None, 0x8000_0400, &code)
+    proved(&Vr4300, &arch_common::abi::O32, MIPS, None, 0x8000_0400, &code)
 }
 
 #[test]
@@ -100,13 +103,13 @@ fn narrow_link_spills_are_not_returns() -> Result<(), String> {
     // sub sp,sp,#8; strb lr,[sp]; ldrb r1,[sp]; add sp,sp,#8; bx r1: only LR's low byte returns.
     let code: Vec<u8> = [0xe24d_d008u32, 0xe5cd_e000, 0xe5dd_1000, 0xe28d_d008, 0xe12f_ff11]
         .iter().flat_map(|w| w.to_le_bytes()).collect();
-    assert!(!proved(&Gba, &arch_gba::AAPCS, ARM, None, 0x0800_0000, &code)?);
+    assert!(!proved(&Gba, &arch_common::abi::AAPCS, ARM, None, 0x0800_0000, &code)?);
     Ok(())
 }
 
 #[test]
 fn stack_return_slot_must_still_hold_the_entry_return_address() -> Result<(), String> {
-    let x86 = |code: &[u8]| proved(&X86, &arch_x86::SYSV, LONG, None, 0x0800_0000, code);
+    let x86 = |code: &[u8]| proved(&X86, &arch_common::abi::SYSV, LONG, None, 0x0800_0000, code);
     // ret; push rbx; pop rbx; ret: the entry return slot is untouched.
     assert!(x86(&[0xc3])?);
     assert!(x86(&[0x53, 0x5b, 0xc3])?);
@@ -123,7 +126,7 @@ fn fixed_mode_return_needs_the_current_context_and_unclobbered_link() -> Result<
             %lr: bv64 = read_reg[31, bv64]
             indirect_jump {mode}:bv32, %lr
         }}"))?;
-        assert_eq!(residual_register_branch(&ir, &arch_mips::O32, MIPS), Some(0));
+        assert_eq!(residual_register_branch(&ir, &arch_common::abi::O32, MIPS), Some(0));
     }
     Ok(())
 }

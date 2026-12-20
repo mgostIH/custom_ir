@@ -338,10 +338,10 @@ mod tests {
     #[test]
     fn missing_provenance_rejects_borrowed_and_rewritten_views() -> Result<(), String> {
         let mut d = Discovery::default();
-        let entry = Address { context: arch_gba::THUMB, pc: 0x1000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x1000 };
         d.functions.insert(entry, ir_core::text::parse("fn @leaf() -> () { entry: ret }")?);
         for view in [IrView::Canonical, IrView::FactGuided] {
-            let err = prepare_module(&d, &arch_gba::AAPCS, FrameContract::default(), view).err().ok_or("accepted missing provenance")?;
+            let err = prepare_module(&d, &arch_common::abi::AAPCS, FrameContract::default(), view).err().ok_or("accepted missing provenance")?;
             assert_eq!(err, format!("missing provenance for {entry:?}"));
         }
         Ok(())
@@ -351,12 +351,12 @@ mod tests {
     fn register_proof_rejects_discovery_without_terminator_observation() -> Result<(), String> {
         use arch_common::Lifter;
 
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_0000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0000 };
         let bytes = [0x70, 0x47]; // bx lr
         let ranges = [(entry.pc, bytes.as_slice())];
         let image = ReadOnlyImage::new(&ranges)?;
         let code = ExecutableMap::new(&bytes, [(Window { address: entry, bytes: &bytes }, 2)])?;
-        let discovery = CheckDiscovery::new(entry, &arch_gba::AAPCS, &image, &code,
+        let discovery = CheckDiscovery::new(entry, &arch_common::abi::AAPCS, &image, &code,
             Limits::default(), &arch_gba::Gba, None, false)?;
         let registers = [arch_gba::Gba.register(ir_core::ast::RegId(0)).ok_or("missing r0")?];
         let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &registers };

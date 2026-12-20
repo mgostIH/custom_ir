@@ -101,7 +101,7 @@ fn elf64_rtti_address_point_and_xref_survive_real_loader() -> Result<(), Box<dyn
     assert_eq!(found["objects"][0]["base"], 0x402010);
     let refs: Value = serde_json::from_slice(&checked(&["query", index, "--xrefs", "demo::Thing", "--format", "json"]))?;
     let hits = refs["references"].as_array().expect("xref list");
-    assert!(hits.iter().any(|hit| hit["function"] == serde_json::json!([arch_x86::LONG.0, 0x401000]) && hit["kind"] == "operand"));
+    assert!(hits.iter().any(|hit| hit["function"] == serde_json::json!([arch_common::registers::x86::LONG.0, 0x401000]) && hit["kind"] == "operand"));
     let preview: Value = serde_json::from_slice(&checked(&["read-bytes", "--elf", elf, "--address", "0x402060", "--length", "14", "--format", "json"]))?;
     assert_eq!(preview["utf8"], "N4demo5ThingE");
     assert_eq!(preview["immutable"], true);

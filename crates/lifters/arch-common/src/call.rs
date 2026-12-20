@@ -1,29 +1,98 @@
 //! Call coordinates derived from a transfer and its linked IR edge. Descriptors
 //! are not evidence that the callee actually returns through this boundary.
-use crate::{Abi, CodePointerKind, Lifted, ReturnAddress, TargetProfile, Transfer};
+use crate::{Lifted, MachineTarget, ReturnAddress, Transfer, registers::gba, target::{ExecutionPc, ReturnToken, TargetError}};
 use ir_core::{
     ast::{BlockId, ContextId, Endian, Function, Operand, RegId, Term, Width},
     provenance::{Address, Site},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReturnBoundary {
-    StackSlot {
-        sp: RegId,
-        offset: i64,
-        width: Width,
-        endian: Endian,
-        context: ContextId,
-        adjust: u16,
-    },
-    Link {
-        reg: RegId,
-        context: ContextId,
-    },
-    Interwork {
-        reg: RegId,
-    },
-    IrReturn,
+pub enum ReturnStorage {
+    Link { reg: RegId },
+    Stack { sp: RegId, offset: i64, width: Width, endian: Endian, adjust: u16 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TokenRule {
+    Exact { context: ContextId },
+    Interwork { arm: ContextId, thumb: ContextId, tag_bit: u8, arm_mask: u64, thumb_mask: u64 },
+}
+
+/// A checked convention, not proof of a machine return.
+/// ```compile_fail
+/// use arch_common::call::*;
+/// fn retarget(b: ReturnBoundary, r: TokenRule) -> ReturnBoundary {
+///     ReturnBoundary { rule: r, ..b }
+/// }
+/// ```
+/// ```
+/// use arch_common::{MachineTarget, call::*};
+/// use ir_core::ast::ContextId;
+/// let t = MachineTarget::X86_WIN64;
+/// let pc = t.pc(ContextId(0), 0x401000).expect("PC");
+/// let b = t.return_boundary(pc).expect("boundary");
+/// assert_eq!(b.decode(b.encode_resume(pc).expect("token")), Ok(pc));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReturnBoundary {
+    target: MachineTarget,
+    storage: ReturnStorage,
+    rule: TokenRule,
+}
+
+impl MachineTarget {
+    pub fn return_boundary(self, resume: ExecutionPc) -> Result<ReturnBoundary, TargetError> {
+        let Address { context, pc } = resume.address();
+        self.pc(context, pc).map_err(TargetError::InvalidPc)?;
+        let abi = self.abi();
+        let (storage, rule) = match abi.return_address {
+            ReturnAddress::Stack { context, endian } => (
+                ReturnStorage::Stack { sp: abi.stack_pointer, offset: 0, width: abi.pointer_width,
+                    endian, adjust: abi.call_return_stack_adjust },
+                TokenRule::Exact { context },
+            ),
+            ReturnAddress::Link { reg, .. } => (ReturnStorage::Link { reg }, TokenRule::Exact { context }),
+            ReturnAddress::Interwork { reg } => (ReturnStorage::Link { reg }, TokenRule::Interwork {
+                arm: gba::ARM, thumb: gba::THUMB, tag_bit: 0, arm_mask: !3, thumb_mask: !1,
+            }),
+            ReturnAddress::None => return Err(TargetError::InvalidContinuation),
+        };
+        Ok(ReturnBoundary { target: self, storage, rule })
+    }
+}
+
+impl ReturnBoundary {
+    pub const fn target(&self) -> MachineTarget { self.target }
+    pub const fn storage(&self) -> ReturnStorage { self.storage }
+    pub const fn rule(&self) -> TokenRule { self.rule }
+
+    pub fn capture(&self, raw: u64) -> Result<ReturnToken, TargetError> {
+        let token = ReturnToken(raw);
+        self.decode(token)?;
+        Ok(token)
+    }
+
+    pub fn decode(&self, token: ReturnToken) -> Result<ExecutionPc, TargetError> {
+        let raw = token.raw();
+        let (context, pc) = match self.rule {
+            TokenRule::Exact { context } => (context, raw),
+            TokenRule::Interwork { arm, thumb, tag_bit, arm_mask, thumb_mask } => {
+                if raw & (1 << tag_bit) == 0 { (arm, raw & arm_mask) } else { (thumb, raw & thumb_mask) }
+            }
+        };
+        self.target.pc(context, pc).map_err(TargetError::InvalidPc)
+    }
+
+    pub fn encode_resume(&self, pc: ExecutionPc) -> Result<ReturnToken, TargetError> {
+        let address = pc.address();
+        let raw = match self.rule {
+            TokenRule::Interwork { thumb, tag_bit, .. } if address.context == thumb => address.pc | (1 << tag_bit),
+            TokenRule::Exact { .. } | TokenRule::Interwork { .. } => address.pc,
+        };
+        let token = ReturnToken(raw);
+        if self.decode(token)? != pc { return Err(TargetError::InvalidContinuation); }
+        Ok(token)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,73 +108,7 @@ pub struct CallBoundary {
     pub target: Address,
     pub machine_target: Address,
     pub continuation: Continuation,
-    pub return_boundary: ReturnBoundary,
-}
-
-impl ReturnBoundary {
-    pub fn from_abi(abi: &Abi<'_>, resume: Address) -> Result<Self, &'static str> {
-        let profile = match abi.code_pointer {
-            CodePointerKind::X86Long => TargetProfile::x86_64_elf(),
-            CodePointerKind::GbaInterwork => TargetProfile::gba_rom(),
-            CodePointerKind::MipsO32 => TargetProfile::mips_o32_n64(),
-            CodePointerKind::None => return Err("no machine convention"),
-        };
-        profile
-            .canonicalize_pc(resume.context, resume.pc)
-            .map_err(|_| "invalid continuation")?;
-        match abi.return_address {
-            ReturnAddress::Stack { context, endian }
-                if context == resume.context
-                    && abi.pointer_width == Width::B64
-                    && abi.call_return_stack_adjust == 8
-                    && endian == Endian::Little
-                    && abi.code_pointer == CodePointerKind::X86Long =>
-            {
-                Ok(Self::StackSlot {
-                    sp: abi.stack_pointer,
-                    offset: 0,
-                    width: abi.pointer_width,
-                    endian,
-                    context,
-                    adjust: 8,
-                })
-            }
-            ReturnAddress::Link { reg, contexts }
-                if abi.code_pointer == CodePointerKind::MipsO32
-                    && contexts.contains(&resume.context) =>
-            {
-                Ok(Self::Link {
-                    reg,
-                    context: resume.context,
-                })
-            }
-            ReturnAddress::Interwork { reg }
-                if abi.code_pointer == CodePointerKind::GbaInterwork =>
-            {
-                Ok(Self::Interwork { reg })
-            }
-            ReturnAddress::None
-            | ReturnAddress::Stack { .. }
-            | ReturnAddress::Link { .. }
-            | ReturnAddress::Interwork { .. } => Err("incompatible return convention"),
-        }
-    }
-
-    /// For an interworking token ARM clears bit 1 too, unlike code-pointer admission.
-    pub fn decode(self, token: u64) -> Option<Address> {
-        let (profile, context, pc) = match self {
-            Self::StackSlot { context, .. } => (TargetProfile::x86_64_elf(), context, token),
-            Self::Link { context, .. } => (TargetProfile::mips_o32_n64(), context, token),
-            Self::Interwork { .. } => (
-                TargetProfile::gba_rom(),
-                ContextId((token & 1) as u32),
-                token & if token & 1 == 0 { !3 } else { !1 },
-            ),
-            Self::IrReturn => return None,
-        };
-        profile.canonicalize_pc(context, pc).ok()?;
-        Some(Address { context, pc })
-    }
+    pub return_boundary: Option<ReturnBoundary>,
 }
 
 /// Saved before attaching the synthetic continuation consumes the lift's transfer.
@@ -115,10 +118,9 @@ pub struct LiftedCall {
     resume: Address,
     transfer: Transfer,
     boundary: ReturnBoundary,
-    profile: TargetProfile,
 }
 impl LiftedCall {
-    pub fn capture(abi: &Abi<'_>, lifted: &Lifted) -> Result<Self, &'static str> {
+    pub fn capture(target: MachineTarget, lifted: &Lifted) -> Result<Self, &'static str> {
         let (block, resume) = lifted.exits.call_site().ok_or("not a lifted call")?;
         let source = lifted
             .provenance
@@ -126,16 +128,11 @@ impl LiftedCall {
             .and_then(|b| b.first())
             .ok_or("missing call provenance")?
             .address;
-        let boundary = ReturnBoundary::from_abi(abi, resume)?;
-        let profile = match boundary {
-            ReturnBoundary::StackSlot { .. } => TargetProfile::x86_64_elf(),
-            ReturnBoundary::Link { .. } => TargetProfile::mips_o32_n64(),
-            ReturnBoundary::Interwork { .. } => TargetProfile::gba_rom(),
-            ReturnBoundary::IrReturn => return Err("not a machine call"),
-        };
+        let pc = target.pc(resume.context, resume.pc).map_err(|_| "invalid continuation")?;
+        let boundary = target.return_boundary(pc).map_err(|_| "incompatible return convention")?;
         if source.context != resume.context
             || source.pc.checked_add(lifted.len as u64) != Some(resume.pc)
-            || profile.canonicalize_pc(source.context, source.pc).is_err()
+            || target.pc(source.context, source.pc).is_err()
         {
             return Err("invalid lifted resume");
         }
@@ -144,7 +141,6 @@ impl LiftedCall {
             resume,
             transfer: lifted.exits.transfer,
             boundary,
-            profile,
         })
     }
 
@@ -165,11 +161,9 @@ impl LiftedCall {
         at: BlockId,
         captured: Address,
     ) -> Result<CallBoundary, &'static str> {
-        self.profile
-            .canonicalize_pc(captured.context, captured.pc)
+        self.boundary.target.pc(captured.context, captured.pc)
             .map_err(|_| "invalid captured target")?;
-        self.profile
-            .canonicalize_pc(caller.context, caller.pc)
+        self.boundary.target.pc(caller.context, caller.pc)
             .map_err(|_| "invalid caller")?;
         let Some(Term::Call {
             context,
@@ -180,7 +174,7 @@ impl LiftedCall {
             return Err("not a linked call");
         };
         if continuation.block.0 as usize >= linked.blocks.len()
-            || matches!(self.boundary, ReturnBoundary::Link { .. })
+            || matches!(self.boundary.rule(), TokenRule::Exact { .. })
                 && captured.context != self.source.context
             || matches!(context, Operand::Imm(v) if v.low_u64() as u32 != captured.context.0)
             || matches!(target, Operand::Imm(v) if v.low_u64() != captured.pc)
@@ -196,8 +190,7 @@ impl LiftedCall {
                 return Err("machine call mismatch");
             }
         };
-        self.profile
-            .canonicalize_pc(machine_target.context, machine_target.pc)
+        self.boundary.target.pc(machine_target.context, machine_target.pc)
             .map_err(|_| "invalid machine target")?;
         Ok(CallBoundary {
             target: captured,
@@ -208,20 +201,20 @@ impl LiftedCall {
                 resume: self.resume,
                 edge: continuation.block,
             },
-            return_boundary: self.boundary,
+            return_boundary: Some(self.boundary),
         })
     }
 }
 
 impl CallBoundary {
     pub fn from_lifted(
-        abi: &Abi<'_>,
+        target: MachineTarget,
         caller: Address,
         lifted: &Lifted,
         linked: &Function,
         at: BlockId,
         captured: Address,
     ) -> Result<Self, &'static str> {
-        LiftedCall::capture(abi, lifted)?.bind(caller, linked, at, captured)
+        LiftedCall::capture(target, lifted)?.bind(caller, linked, at, captured)
     }
 }

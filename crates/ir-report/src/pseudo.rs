@@ -413,9 +413,9 @@ fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box
     let functions = BTreeMap::from([(entry, body)]);
     let provenance = BTreeMap::new();
     let frame = FrameContract::AbiPrivateLocals;
-    let analysis = ir_analysis::analyze_with_options(&functions, &arch_gba::AAPCS, 100_000, &provenance, frame)?;
+    let analysis = ir_analysis::analyze_with_options(&functions, &arch_common::abi::AAPCS, 100_000, &provenance, frame)?;
     // Effect analysis explicitly rejects wide pointers before inspecting the body.
-    let abi = arch_common::Abi { pointer_width: Width::try_from(128)?, ..arch_gba::AAPCS };
+    let abi = arch_common::Abi { pointer_width: Width::try_from(128)?, ..arch_common::abi::AAPCS };
     let discovery = Discovery::default();
     let mut input = Input {
         module: "fixture", isa: "gba", abi_name: abi.name, abi: &abi,
@@ -437,7 +437,7 @@ fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box
         assert!(text.contains("write_reg[0, bv32] 7:bv32"), "{text}");
         assert!(!text.contains("continuation-live may-writes"), "{text}");
     }
-    input.abi = &arch_gba::AAPCS;
+    input.abi = &arch_common::abi::AAPCS;
     input.supplements.residual_entry = None;
     assert!(matches!(EffectRun::compute(&input, opts.strict).at(entry), EffectAvailability::Available(_)));
     Ok(())

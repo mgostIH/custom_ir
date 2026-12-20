@@ -3,7 +3,8 @@
 //! must not taint the entry return-address and callee-saved spills.
 use std::collections::BTreeMap;
 
-use arch_gba::{AAPCS, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
 use ir_analysis::{
     analyze,
     effects::summarize,

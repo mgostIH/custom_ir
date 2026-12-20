@@ -20,7 +20,15 @@ pub(crate) fn resolve_return(
     image: &ImageContract, boundary: ReturnBoundary, coord: Coord, mem: &MemoryMap,
     reg: impl Fn(RegId) -> Result<u64, RuntimeError>,
 ) -> Result<(Address, Option<ReturnSlot>), RuntimeError> {
-    let decode = |raw| image.arch.return_address(coord.context, raw);
+    let decode = |raw| {
+        let runtime_pc = image.placement.static_to_runtime(coord.addr)
+            .ok_or(RuntimeError::InconsistentPosition(coord))?;
+        let entry = image.arch.pc(ir_core::ast::ContextId(coord.context), runtime_pc)
+            .map_err(|_| RuntimeError::InconsistentPosition(coord))?;
+        let rule = image.arch.return_boundary(entry).map_err(|_| RuntimeError::InconsistentPosition(coord))?;
+        rule.capture(raw).and_then(|token| rule.decode(token)).map(|pc| pc.address())
+            .map_err(|_| RuntimeError::InvalidAddress(raw))
+    };
     Ok(match boundary {
         ReturnBoundary::Address(at) => {
             if image.placement.module_rva(at.addr).is_none() {
@@ -30,12 +38,12 @@ pub(crate) fn resolve_return(
             addr.pc = image.placement.static_to_runtime(at.addr).ok_or(RuntimeError::InvalidAddress(at.addr))?;
             (addr, None)
         }
-        ReturnBoundary::LinkRegister { reg: id } => (decode(reg(id)?), None),
+        ReturnBoundary::LinkRegister { reg: id } => (decode(reg(id)?)?, None),
         ReturnBoundary::StackSlot { sp, offset, width, endian } => {
             let start = relative(reg(sp)?, offset)?;
             let raw = read_word(mem, start, width, endian)?;
             let slot = AddrSpan::new(start, u64::from(width.bits() / 8))?;
-            (decode(raw), Some((sp, slot, endian)))
+            (decode(raw)?, Some((sp, slot, endian)))
         }
     })
 }

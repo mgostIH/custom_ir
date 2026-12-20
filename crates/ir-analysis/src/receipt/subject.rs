@@ -2,7 +2,7 @@ pub use super::encode::ir_key;
 use super::*;
 use arch_common::{
     Abi, ArgBankLayout, CodePointerKind, Lifter, PointerDisplacement, ReturnAddress,
-    StackCongruence, TargetProfile, Window, call::LiftedCall,
+    MachineTarget, StackCongruence, Window, call::LiftedCall,
 };
 use ir_core::{
     ast::{BlockId, Function, Term},
@@ -24,12 +24,12 @@ impl MachineKind {
         i.bytes(file);
         i.finish()
     }
-    pub fn profile(self) -> TargetProfile {
+    pub fn target(self) -> MachineTarget {
         match self {
-            Self::X86SysVElf64 => TargetProfile::x86_64_elf(),
-            Self::X86Win64Pe32Plus => TargetProfile::x86_64_pe(),
-            Self::GbaAapcs => TargetProfile::gba_rom(),
-            Self::MipsO32N64 => TargetProfile::mips_o32_n64(),
+            Self::X86SysVElf64 => MachineTarget::X86_SYSV,
+            Self::X86Win64Pe32Plus => MachineTarget::X86_WIN64,
+            Self::GbaAapcs => MachineTarget::GBA,
+            Self::MipsO32N64 => MachineTarget::MIPS_O32,
         }
     }
     fn tag(self) -> u8 {
@@ -435,7 +435,7 @@ pub struct Program {
     abi: Key<AbiTag>,
     original: Arc<OwnedVerifiedFunction>,
     provenance: Key<IrTag>,
-    boundary: ReturnBoundary,
+    boundary: Option<ReturnBoundary>,
     body: Option<Arc<MachineBody>>,
 }
 impl Program {
@@ -453,7 +453,7 @@ impl Program {
             abi: abi_key(abi, &[]),
             original,
             provenance: provenance_key(&Provenance::new(), &[]),
-            boundary: ReturnBoundary::IrReturn,
+            boundary: None,
             body: None,
         })
     }
@@ -492,32 +492,12 @@ impl Program {
         let offset = (image.as_ptr() as usize).checked_sub(file.as_ptr() as usize)
             .filter(|&start| start.checked_add(image.len()).is_some_and(|end|end<=file.len()))
             .ok_or("executable mapping not backed by file")?;
-        let profile = machine.profile();
-        let home = match machine {
-            MachineKind::X86Win64Pe32Plus => 32,
-            MachineKind::MipsO32N64 => 16,
-            MachineKind::X86SysVElf64 | MachineKind::GbaAapcs => 0,
-        };
+        let target = machine.target();
+        if abi != target.abi() { return Err("machine/ABI mismatch".into()); }
         let stack = abi.entry_stack_congruence();
-        if !matches!(
-            (machine, abi.code_pointer),
-            (MachineKind::GbaAapcs, CodePointerKind::GbaInterwork)
-                | (MachineKind::MipsO32N64, CodePointerKind::MipsO32)
-                | (
-                    MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus,
-                    CodePointerKind::X86Long
-                )
-        ) || abi.pointer_width != profile.register_pointer_width()
-            || abi.call_stack_home != home
-            || (stack.modulus, stack.residue)
-                != if abi.code_pointer == CodePointerKind::X86Long {
-                    (16, 8)
-                } else {
-                    (8, 0)
-                }
-        {
-            return Err("machine/ABI mismatch".into());
-        }
+        let home = abi.call_stack_home;
+        let pc = target.pc(entry.context, entry.pc).map_err(|e| e.to_string())?;
+        let boundary = target.return_boundary(pc).map_err(|e| e.to_string())?;
         image
             .len()
             .checked_sub(1)
@@ -526,8 +506,7 @@ impl Program {
         let mut units = BTreeMap::new();
         let mut transfers = BTreeMap::new();
         for &address in windows {
-            profile
-                .canonicalize_pc(address.context, address.pc)
+            target.pc(address.context, address.pc)
                 .map_err(|_| "invalid machine PC")?;
             let offset = address
                 .pc
@@ -540,7 +519,7 @@ impl Program {
                 return Err("empty or truncated lift".into());
             }
             if let Some((block, _)) = unit.exits.call_site() {
-                let call = LiftedCall::capture(abi, &unit)?;
+                let call = LiftedCall::capture(target, &unit)?;
                 if call.source() != address {
                     return Err("wrong transfer provenance".into());
                 }
@@ -597,9 +576,7 @@ impl Program {
             extents: extents.into(),
             bytes: b.finish(),
         });
-        let bank: Vec<_> = (0..=u16::MAX)
-            .filter_map(|r| lifter.register(RegId(r)).map(|d| (d.id, d.width)))
-            .collect();
+        let bank: Vec<_> = target.bank().physical().collect();
         let original =
             Arc::new(OwnedVerifiedFunction::verify(function).map_err(|e| e.to_string())?);
         Ok(Self {
@@ -608,7 +585,7 @@ impl Program {
             abi: abi_key(abi, &bank),
             original,
             provenance: provenance_key(&provenance, &[]),
-            boundary: ReturnBoundary::from_abi(abi, entry)?,
+            boundary: Some(boundary),
             body: Some(Arc::new(MachineBody {
                 base: placement,
                 mapped_start: base,
@@ -653,11 +630,9 @@ impl Program {
     /// Select only a machine ABI known to this checker, never an ABI proposed
     /// by the package. The fingerprint includes the live register bank.
     pub fn stack_abi(&self) -> Option<&'static Abi<'static>> {
-        let abi = match self.machine {
-            MachineKind::X86SysVElf64 => &arch_x86::SYSV,
-            MachineKind::X86Win64Pe32Plus => &arch_x86::WIN64,
-            MachineKind::GbaAapcs | MachineKind::MipsO32N64 => return None,
-        };
+        let boundary = self.boundary()?;
+        if !matches!(boundary.storage(), arch_common::call::ReturnStorage::Stack { .. }) { return None; }
+        let abi = boundary.target().abi();
         let bank: Vec<_> = self.machine_body()?.registers.iter().map(|(&r,&w)| (r,w)).collect();
         (abi_key(abi,&bank) == self.abi).then_some(abi)
     }
@@ -667,7 +642,7 @@ impl Program {
     pub fn entry(&self) -> Address {
         self.origin.entry()
     }
-    pub fn boundary(&self) -> ReturnBoundary {
+    pub fn boundary(&self) -> Option<ReturnBoundary> {
         self.boundary
     }
     pub fn shared_original(&self) -> Arc<OwnedVerifiedFunction> {

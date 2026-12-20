@@ -1,7 +1,10 @@
 //! `custom-ir check`: bounded SAT/SMT queries at block terminators and sinks.
 use arch_common::Lifter;
-use arch_gba::{AAPCS, Gba, THUMB};
-use arch_mips::{O32, Vr4300};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use gba_image::{ExecutableRom, Images, checkout, read_images};
 use ir_analysis::{
     codeptr::Trampoline,

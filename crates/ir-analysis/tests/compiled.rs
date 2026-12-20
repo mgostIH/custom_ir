@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use arch_x86::{LONG, SYSV, X86, assume_canonical_memory_and_control_targets};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::x86::LONG;
+use arch_common::abi::SYSV;
+use arch_x86::{X86, assume_canonical_memory_and_control_targets};
 use ir_analysis::{
     Analysis, analyze, analyze_with_readonly,
     frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract},
@@ -97,7 +101,7 @@ fn proven_alignment_removes_load_rotation_in_lifted_arm_and_thumb() -> Result<()
 
 #[test]
 fn mask_mips_fact_guided_profile() -> Result<(), String> {
-    let (entry, units) = lift_fixture(arch_mips::Vr4300, arch_mips::MIPS,
+    let (entry, units) = lift_fixture(arch_mips::Vr4300, arch_common::registers::mips::MIPS,
         include_str!("fixtures/mask-mips.hex"))?;
     let f = canonicalize(&link(entry, &units)?)?;
     let counts = ir_analysis::value::compare_saturation(&f)?;
@@ -112,7 +116,7 @@ fn mask_mips_fact_guided_profile() -> Result<(), String> {
             regs: BTreeMap::from([(RegId(4), bits(0)), (RegId(31), bits(0x1000))]),
         };
         assert_eq!(executable.start(&[])?.run(&mut ram, 100)?,
-            ir_eval::Exit::IndirectJump(Address { context: arch_mips::MIPS, pc: 0x1000 }));
+            ir_eval::Exit::IndirectJump(Address { context: arch_common::registers::mips::MIPS, pc: 0x1000 }));
         assert_eq!(ram.regs[&RegId(2)].low_u64(), u64::from((word & 0x00ff_ffff) + 1));
     }
     Ok(())

@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn machine_contracts_bind_exits_and_all_flat_memory_to_the_guest() {
-        let arm = Some(&arch_gba::AAPCS);
+        let arm = Some(&arch_common::abi::AAPCS);
         let exit = |pc: u64, ctx: u32| EMPTY.replace(r#""return""#, &json!({"indirect":{"address":pc,"context":ctx}}).to_string());
         for (pc, ctx) in [(0x800_0100, 2), (0x1_0000_0000, 1), (0x800_0102, 0)] {
             let raw = exit(pc, ctx);
@@ -591,7 +591,7 @@ mod tests {
             assert!(matches!(ir.binary_exit, BinaryExit::Indirect(at) if at.pc == pc && at.context.0 == ctx));
         }
         let thumb = decode(exit(0x800_0102,1).as_bytes(), None, BUDGET, arm).expect("Thumb exit");
-        assert!(matches!(thumb.binary_exit, BinaryExit::Indirect(at) if at.context == arch_gba::THUMB));
+        assert!(matches!(thumb.binary_exit, BinaryExit::Indirect(at) if at.context == arch_common::registers::gba::THUMB));
         let memory = json!({"memory":{"address":"0xffffffff","width":16,"endian":"le"}});
         for (field, value) in [("regions",json!([{"kind":"ram","base":"0xffffffff","bytes":[{"hex":"0000"}]}])),
             ("spec_args",json!([memory])), ("binary_args",json!([memory])),

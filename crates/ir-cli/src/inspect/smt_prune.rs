@@ -65,7 +65,7 @@ mod tests {
     use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{PseudoOptions, render_pseudo_to_string}};
 
     const ENTRY: Address = Address { context: ContextId(0), pc: 0x1000 };
-    const ABI: &arch_common::Abi<'static> = &arch_x86::SYSV;
+    const ABI: &arch_common::Abi<'static> = &arch_common::abi::SYSV;
     const FRAME: FrameContract = FrameContract::StrictFlatMemory;
     const OPAQUE: &str = "fn @opaque(%x: bv32) -> bv32 { entry:
         %y: bv32 = add %x, 1:bv32
@@ -260,7 +260,7 @@ mod tests {
             %pc: bv32 = and %lr, %mask
             indirect_jump %mode, %pc
         }")?;
-        let proofs = prepare(&mut module, &arch_gba::AAPCS, IrView::Canonical, FrameContract::StrictFlatMemory,
+        let proofs = prepare(&mut module, &arch_common::abi::AAPCS, IrView::Canonical, FrameContract::StrictFlatMemory,
             &[], None, false)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         assert!(matches!(module.functions[&ENTRY].blocks[1].term, Term::IndirectJump { .. }));

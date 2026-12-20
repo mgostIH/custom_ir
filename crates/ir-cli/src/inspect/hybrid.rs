@@ -1,3 +1,4 @@
+use arch_common::MachineTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -6,12 +7,12 @@ use std::{
 };
 
 use arch_common::image_sha1;
-use arch_gba::{
-    AAPCS, ARM, Gba, THUMB, assume_aligned_loads,
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{Gba, assume_aligned_loads,
     bus::{Region, region},
     hardware::{Label, registers_at},
-    trace::{Boundary, Bus, Step, Trace},
-};
+    trace::{Boundary, Bus, Step, Trace},};
 use gba_replay::{Stats, verify};
 use gba_image::{Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
 use ir_analysis::{AccessKind, discover::{
@@ -30,7 +31,7 @@ use super::{
     Inspection, inspect_static, load_index, report_discovery,
     Format,
     options::{Options, View},
-    target::{Target, hex_digest},
+    target::hex_digest,
     real::Program,
     report::{Module, ir_site, operand, pc, preview, reg, rows},
 };
@@ -419,7 +420,7 @@ fn show_slice(module: &Module<'_>, out: &mut impl Write, location: LocatedSite, 
         writeln!(out, "  {label} backward from store at {}: {} may-dependence sites", location.label(module), slice.sites.len())?;
         for (kind, arg, data) in operands {
             writeln!(out, "    {kind} operand {}, entry registers [{}]; memory reads: {}", operand(arg),
-                preview(data.input_regs.iter().copied(), WITNESSES, |id| reg(Target::Gba, id)),
+                preview(data.input_regs.iter().copied(), WITNESSES, |id| reg(MachineTarget::GBA, id)),
                 slice_sites(module, function, data.memory_reads))?;
         }
         writeln!(out, "    branch decisions in store slice: {}", slice_sites(module, function, branch_sites(body, &slice)))?;
@@ -561,14 +562,14 @@ pub(super) fn run(
     let readonly = &verified_rom(&elf, &rom)?;
     let digest_bytes = image_sha1(&rom);
     let digest = hex_digest(digest_bytes);
-    let callee_index = load_index(options, Target::Gba, Some(&digest))?;
+    let callee_index = load_index(options, MachineTarget::GBA, Some(&digest))?;
     let frame = if matches!(options.view, View::Clean { private_stack: true }) {
         FrameContract::AbiPrivateLocals
     } else {
         FrameContract::StrictFlatMemory
     };
     if let Some(project) = &options.project {
-        let (isa, abi) = Target::Gba.identity();
+        let (isa, abi) = MachineTarget::GBA.identity();
         project.check_image(&digest, isa, abi)?;
         let project_frame = super::index::project_contract(project, frame)?;
         if matches!(options.view, View::Clean { private_stack: true }) && project_frame != FrameContract::AbiPrivateLocals {
@@ -620,7 +621,7 @@ pub(super) fn run(
     };
     let exact = Inspection {
         label: "GBA hardware — exact-load report (trace target hints are non-exhaustive)",
-        target: Target::Gba, abi: &AAPCS, names: &program.names, roots: &roots,
+        target: MachineTarget::GBA, abi: &AAPCS, names: &program.names, roots: &roots,
         image, initial_data: &[], frame, index: callee_index.as_ref(), starts: &|_| false,
         decode_admission: None,
         local_tables: None,
@@ -791,11 +792,11 @@ use ir_report::{dossier::Input, dossier::Supplements};
         let generate = || -> Result<Vec<u8>, String> {
             let mut out = Vec::new();
             dossier::write(&mut out, Input {
-                module: "replayed Thumb", isa: Target::Gba.identity().0, abi_name: Target::Gba.identity().1, abi: &AAPCS,
+                module: "replayed Thumb", isa: MachineTarget::GBA.identity().0, abi_name: MachineTarget::GBA.identity().1, abi: &AAPCS,
                 image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped, readonly_contract: Default::default() },
                 discovery: &discovery, view: IrView::Canonical, functions, provenance,
                 analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,
-                supplements: Supplements { names: Some(&names), hardware: dossier::hardware_map(Target::Gba), ..Default::default() },
+                supplements: Supplements { names: Some(&names), hardware: dossier::hardware_map(MachineTarget::GBA), ..Default::default() },
             })?;
             structured::write(&mut out, &captures, &digest, &discovery, &observations, &module, &memory)
                 .map_err(|error| error.to_string())?;

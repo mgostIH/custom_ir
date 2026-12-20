@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, io::Write};
 
 use ir_core::ast::{Bits, RegId};
-use ir_runtime::{AddrSpan, Arch, Boundary, Completeness, Coord, EventPayload, FaultKind, ObservedVptr, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason, TargetAddr, Trigger, engines::{BoundaryKind, DifferentialReport}};
+use arch_common::MachineTarget;
+use ir_runtime::{AddrSpan, Boundary, Completeness, Coord, EventPayload, FaultKind, ObservedVptr, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason, TargetAddr, Trigger, engines::{BoundaryKind, DifferentialReport}};
 use serde_json::{Value, json};
 
 use super::{DiffRun, DivergeRun, ProbePlanOptions};
@@ -9,7 +10,7 @@ use crate::{elf::Executable, format::Format};
 
 mod text;
 
-fn name(arch: Arch, reg: RegId) -> &'static str { arch.register_name(reg).expect("validated register") }
+fn name(arch: MachineTarget, reg: RegId) -> &'static str { arch.bank().name(reg).expect("validated register") }
 fn tag(kind: impl std::fmt::Debug) -> String { format!("{kind:?}") }
 fn coord(at: Coord) -> Value { json!({"context":at.context,"addr":at.addr}) }
 fn span(s: AddrSpan) -> Value { json!({"start":s.start,"len":s.len}) }
@@ -25,10 +26,10 @@ fn vptr(t: ObservedVptr) -> Value {
         ObservedVptr::External(addr) => json!({"kind":"External","addr":addr}),
     }
 }
-fn reg_bits(arch: Arch, regs: &BTreeMap<RegId, Bits>) -> Value {
+fn reg_bits(arch: MachineTarget, regs: &BTreeMap<RegId, Bits>) -> Value {
     Value::Object(regs.iter().map(|(&reg, value)| (name(arch, reg).to_owned(), json!({"bits":value.width().bits(),"value":value.to_string()}))).collect())
 }
-fn fault(arch: Arch, fault: FaultKind) -> Value {
+fn fault(arch: MachineTarget, fault: FaultKind) -> Value {
     match fault {
         FaultKind::Trap(ir_core::ast::TrapReason::Arch(code)) => json!({"kind":"Trap","reason":"Arch","code":code}),
         FaultKind::Trap(reason) => json!({"kind":"Trap","reason":tag(reason)}),
@@ -40,7 +41,7 @@ fn fault(arch: Arch, fault: FaultKind) -> Value {
             json!({"kind":tag(other)}),
     }
 }
-fn boundary(arch: Arch, kind: BoundaryKind) -> Value {
+fn boundary(arch: MachineTarget, kind: BoundaryKind) -> Value {
     match kind {
         BoundaryKind::MissingMemorySpan(s) => json!({"kind":"MissingMemorySpan","span":span(s)}),
         BoundaryKind::ExternalCall(t) => json!({"kind":"ExternalCall","target":target(t)}),
@@ -79,7 +80,7 @@ fn stop_detail(reason: StopReason) -> StopDetail {
     })
 }
 
-fn stop(arch: Arch, reason: StopReason) -> Value {
+fn stop(arch: MachineTarget, reason: StopReason) -> Value {
     match stop_detail(reason) {
         StopDetail::Returned(t) => json!({"kind":"Returned","target":target(t)}),
         StopDetail::Boundary(kind) if matches!(reason, StopReason::ExternalBoundary(_)) =>
@@ -88,7 +89,7 @@ fn stop(arch: Arch, reason: StopReason) -> Value {
     }
 }
 
-fn probe_spec(arch: Arch, p: &ProbeSpec) -> Value {
+fn probe_spec(arch: MachineTarget, p: &ProbeSpec) -> Value {
     let trigger = match p.trigger {
         Trigger::Exec(at) => json!({"kind":"Exec","coord":coord(at)}),
         Trigger::CallBoundary(at) => json!({"kind":"CallBoundary","coord":coord(at)}),
@@ -118,7 +119,7 @@ fn function(elf: &Executable, at: Coord) -> Option<(&str, u64)> {
     (entry.context == key.context && (offset == 0 || offset < elf.extent(entry)?)).then_some((name, offset))
 }
 
-fn payload(arch: Arch, e: &EventPayload) -> Value {
+fn payload(arch: MachineTarget, e: &EventPayload) -> Value {
     match e {
         EventPayload::Hit { coord: at, regs } => json!({"kind":"Hit","coord":coord(*at),"regs":reg_bits(arch,regs)}),
         EventPayload::RegCapture { location, regs } => json!({"kind":"RegCapture","location":target(*location),"regs":reg_bits(arch,regs)}),
@@ -150,7 +151,7 @@ fn json_line(out: &mut impl Write, value: &Value) -> Result<(), String> {
     writeln!(out).map_err(|e| e.to_string())
 }
 
-pub(super) fn write_plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, options: &ProbePlanOptions,
+pub(super) fn write_plan(arch: MachineTarget, specs: &[ProbeSpec], index: &ir_index::Index, options: &ProbePlanOptions,
     format: Format, out: &mut impl Write) -> Result<(), String>
 {
     if format == Format::Json {
@@ -174,7 +175,7 @@ pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, 
             }
             json!({"epoch":e.epoch.0,"probe_id":e.probe_id.0,"payload":data})
         }).collect();
-        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.arch.isa(),
+        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.arch.profile().isa().as_str(),
             "placement":{"static_base":contract.placement.static_base,"runtime_base":contract.placement.runtime_base,
                 "mapping_spans":contract.placement.mapping_spans.iter().copied().map(span).collect::<Vec<_>>()},
             "stop":{"location":target(stopped.location),"reason":stop(contract.arch, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},

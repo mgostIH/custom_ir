@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
 use ir_analysis::{AccessKind, Field, analyze_with_provenance, discover::{Limits, discover}, view::IrView, frame::FrameContract, view::prepare};
 use ir_core::{
     ast::{BarrierReason, Binary, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},

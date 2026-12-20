@@ -81,13 +81,14 @@ mod tests {
     use ir_core::ast::{Bits, RegId, Width};
 
     use super::*;
-    use crate::{AddrSpan, Arch, Coord, EventPayload, ImageDigest, MemoryOp, Placement, StopReport, TargetAddr, TransferKind, TruncationReason, WriteDelta, to_ir_trace_v2_json};
+    use arch_common::MachineTarget;
+    use crate::{AddrSpan, Coord, EventPayload, ImageDigest, MemoryOp, Placement, StopReport, TargetAddr, TransferKind, TruncationReason, WriteDelta, to_ir_trace_v2_json};
 
     const SITE: Coord = Coord { context: 0, addr: 0x1010 };
     const DESTINATION: Coord = Coord { context: 0, addr: 0x1020 };
 
     fn contract() -> ImageContract {
-        ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0x42; 20]), placement: Placement {
+        ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([0x42; 20]), placement: Placement {
             static_base: 0x1000, runtime_base: 0x2000, mapping_spans: vec![AddrSpan { start: 0x2010, len: 0x20 }],
         } }
     }

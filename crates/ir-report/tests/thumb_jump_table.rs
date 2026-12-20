@@ -1,6 +1,8 @@
 //! A Thumb switch table seen through the analysis and its rendered brief.
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{
     Analysis, Tag, analyze_with_readonly,
     discover::{Discovery, Limits},

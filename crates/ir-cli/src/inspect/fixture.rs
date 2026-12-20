@@ -1,12 +1,15 @@
+use arch_common::MachineTarget;
 use std::collections::BTreeMap;
 
 use arch_common::{Abi, Lifted, Lifter, Window, image_sha1};
-use arch_gba::{ARM, Gba, THUMB};
-use arch_x86::{LONG, assume_canonical_memory_and_control_targets};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::x86::LONG;
+use arch_x86::assume_canonical_memory_and_control_targets;
 use ir_core::{ast::ContextId, provenance::Address};
 use ir_report::{dossier::Image, dossier::ImageMapping};
 
-use super::target::{Target, hex_digest};
+use super::target::hex_digest;
 
 macro_rules! corpus {
     ($mode:literal) => {
@@ -32,12 +35,15 @@ pub fn visit(
     let x86 = assume_canonical_memory_and_control_targets();
     for mode in mode.as_ref().map_or(modes.as_slice(), std::slice::from_ref) {
         let (context, target, lifter, (bytes, manifest)): (_, _, &dyn Lifter, _) = match *mode {
-            "arm" => (ARM, Target::Gba, &Gba, corpus!("arm")),
-            "thumb" => (THUMB, Target::Gba, &Gba, corpus!("thumb")),
+            "arm" => (ARM, MachineTarget::GBA, &Gba, corpus!("arm")),
+            "thumb" => (THUMB, MachineTarget::GBA, &Gba, corpus!("thumb")),
             // Fixture objects, near targets, and stack occupy canonical ranges.
-            "x86" => (LONG, Target::X86, &x86, corpus!("x86")),
+            "x86" => (LONG, MachineTarget::X86_SYSV, &x86, corpus!("x86")),
             _ => return Err(format!("unknown fixture architecture {mode:?}; expected arm, thumb or x86")),
         };
+        let profile = arch_common::TargetProfile::for_format(target.profile().isa(), arch_common::BinaryFormat::Raw)
+            .ok_or("invalid fixture target")?;
+        let target = MachineTarget::bind(profile, target.abi_id()).map_err(|e| e.to_string())?;
         load(mode, context, target, lifter, bytes, manifest, &mut inspect)?;
     }
     Ok(())
@@ -45,7 +51,7 @@ pub fn visit(
 
 pub struct Fixture<'a> {
     pub mode: &'a str,
-    pub target: Target,
+    pub target: MachineTarget,
     pub abi: &'static Abi<'static>,
     pub lifter: &'a dyn Lifter,
     pub names: BTreeMap<Address, String>,
@@ -60,7 +66,7 @@ pub struct Fixture<'a> {
 impl Fixture<'_> {
     pub fn image(&self) -> Image<'_> {
         Image {
-            origin: self.target.fixture_origin(),
+            origin: super::target::fixture_origin(self.target),
             readonly_contract: Default::default(),
             digest: Some(&self.digest),
             placement: ir_index::ImagePlacement::Unmapped,
@@ -76,12 +82,7 @@ impl Fixture<'_> {
     }
 
     pub fn code_window(&self, address: Address) -> Option<&[u8]> {
-        let alignment = match self.target {
-            Target::X86 | Target::Win64 => 1,
-            Target::Gba if self.context == THUMB => 2,
-            Target::Gba => 4,
-        };
-        if address.context != self.context || !address.pc.is_multiple_of(alignment) {
+        if address.context != self.context || self.target.pc(address.context, address.pc).is_err() {
             return None;
         }
         for &(start, bytes) in &self.code {
@@ -104,7 +105,7 @@ impl Fixture<'_> {
 fn load(
     mode: &str,
     context: ContextId,
-    target: Target,
+    target: MachineTarget,
     lifter: &dyn Lifter,
     hex: &str,
     manifest: &str,

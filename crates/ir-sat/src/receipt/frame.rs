@@ -322,7 +322,7 @@ impl Transition<'_> {
         let st = e.entry()?;
         let p = &self.bodies.programs[&self.bodies.entry];
         let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
-        let arch_common::call::ReturnBoundary::StackSlot { sp, adjust, .. } = p.boundary() else {
+        let arch_common::call::ReturnStorage::Stack { sp, adjust, .. } = p.boundary().ok_or(Refusal::AbiMismatch)?.storage() else {
             return Err(Refusal::AbiMismatch);
         };
         e.stack_separation(&st, sp, u64::from(adjust) + u64::from(body.home), protected)
@@ -565,8 +565,8 @@ impl Plan {
             WriteEffect::MayWrite(ByteFootprint::Bounded(w)) => e.bounds(&entry, w)?,
             _ => return Err(Refusal::Overlap),
         };
-        if let arch_common::call::ReturnBoundary::StackSlot { sp, adjust, .. } =
-            inv.boundary().return_boundary
+        if let Some(arch_common::call::ReturnStorage::Stack { sp, adjust, .. }) =
+            inv.boundary().return_boundary.map(|b| b.storage())
         {
             let home = child.programs[&at]
                 .machine_body()

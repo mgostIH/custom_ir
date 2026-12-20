@@ -27,7 +27,7 @@ fn abstention_callback_catalog_order_and_conflicting_writer() -> Result<(), Stri
 #[test]
 fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(), String> {
     let (owner, method) = (at(0x100), at(0x200));
-    for abi in [&arch_gba::AAPCS, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::AAPCS, &arch_common::abi::WIN64] {
         let bits = abi.pointer_width.bits();
         let w = format!("bv{bits}");
         let bytes = usize::from(bits / 8);

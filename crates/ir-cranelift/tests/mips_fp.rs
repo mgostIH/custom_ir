@@ -1,5 +1,6 @@
 use arch_common::{Lifter, Window};
-use arch_mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC, Vr4300};
+use arch_common::registers::mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC};
+use arch_mips::Vr4300;
 use ir_core::{
     MemoryContract,
     ast::{Access, Bits, ContextId, Endian, RegId, TrapReason, Width},

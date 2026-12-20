@@ -1176,7 +1176,7 @@ fn frame_arguments_with_unverified_offsets_are_skipped() {
         let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
         for arg in &mut call.args {
             if let ir_index::CallArgValue::Frame { off } = &mut arg.value {
-                *off = if arg.register == arch_x86::SYSV.args[0].0 { -7 } else { 9 };
+                *off = if arg.register == arch_common::abi::SYSV.args[0].0 { -7 } else { 9 };
             }
         }
     });

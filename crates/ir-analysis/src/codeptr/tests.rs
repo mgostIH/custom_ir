@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use arch_gba::{AAPCS, ARM, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
 use ir_core::{ast::{BlockId, RegId}, provenance::{Address, Site}, text::parse};
 use ir_passes::ReadOnlyImage;
 
@@ -87,7 +88,7 @@ fn facts_with(text: &str, setup: Setup<'_>) -> Result<Facts, String> {
 fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Result<(), String> {
     use ir_core::provenance::{Bundle, SourceInst};
 
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let block = BlockId(0);
     let store = Site::Inst(block, 2);
     let target = Address { context: ContextId(0), pc: 0x2000 };
@@ -132,7 +133,7 @@ fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Resul
 
 #[test]
 fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for (write, expected) in [
         ("write_mem[bv64, le, align=1] %save, %saved", Some(DispatchReceiver::EntryShape)),
         ("write_mem[bv64, le, align=1] %other, %saved", None),
@@ -171,7 +172,7 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
 
 #[test]
 fn win64_entry_receiver_dispatch_uses_owned_home_even_when_a_slot_escapes() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let rbx = RegId(3);
     for publish in ["", "write_reg[2, bv64] %save"] {
         let body = parse(&format!("fn @dispatch() -> () {{
@@ -229,7 +230,7 @@ fn win64_entry_receiver_dispatch_uses_owned_home_even_when_a_slot_escapes() -> R
 
 #[test]
 fn entry_shape_joins_and_captured_vptr_needs_only_register_preservation() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let bytes = [0; 8];
     let spans = [(0x2000, bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?;
@@ -286,7 +287,7 @@ fn entry_shape_joins_and_captured_vptr_needs_only_register_preservation() -> Res
 
 #[test]
 fn captured_vptr_across_call_bypass_requires_preservation_on_both_paths() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for (reg, after, expected) in [(3, "", true), (3, "write_reg[3, bv64] 0:bv64", false), (0, "", false)] {
         let body = parse(&format!("fn @dispatch() -> () {{
             entry:
@@ -333,7 +334,7 @@ fn win64_dispatch(f: &Function, closed_writes: &BTreeMap<Address, BTreeSet<RegId
     let empty = BTreeMap::new();
     let trampolines = Evaluations::new(&empty, 0);
     let cx = Context {
-        abi: &arch_x86::WIN64, image: None, entry: &|_| true, entry_pc: &|_| true,
+        abi: &arch_common::abi::WIN64, image: None, entry: &|_| true, entry_pc: &|_| true,
         trampolines: &trampolines, frame: None, closed_writes, returns: &|_| None,
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
@@ -385,7 +386,7 @@ fn return_adjusted_stack_pointer_does_not_prune_a_vptr_clobber() -> Result<(), S
             call 0:bv32, %method, done
         done: ret
     }")?;
-    for closed in [BTreeMap::new(), BTreeMap::from([(Address { context: arch_x86::LONG, pc: 0x3000 }, BTreeSet::new())])] {
+    for closed in [BTreeMap::new(), BTreeMap::from([(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 }, BTreeSet::new())])] {
         let found = win64_dispatch(&f, &closed)?;
         let [site] = found.sites.as_slice() else { return Err("expected one indirect site".into()); };
         assert!(site.origin.is_none(), "{site:?}");
@@ -519,7 +520,7 @@ fn callback_initializer_marks_only_the_spilled_head() -> Result<(), String> {
             call 0:bv32, %target, done
         done: ret
     }")?;
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let ranges = analyze_verified_with_image(&body, None)?;
     let frame = frame::recover(&body, abi)?;
     let empty = BTreeMap::new();
@@ -559,7 +560,7 @@ fn callback_initializer_keeps_baseline_indirection_with_an_abi_exact_head() -> R
     let empty = BTreeMap::new();
     let trampolines = Evaluations::new(&empty, 0);
     let cx = Context {
-        abi: &arch_x86::WIN64, image: Some(&image), entry: &|_| false, entry_pc: &|_| false,
+        abi: &arch_common::abi::WIN64, image: Some(&image), entry: &|_| false, entry_pc: &|_| false,
         trampolines: &trampolines, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
@@ -628,7 +629,7 @@ fn callback_join_ignores_infeasible_edge_from_reachable_predecessor() -> Result<
 
 #[test]
 fn callback_initializer_follows_distinct_register_definitions_at_a_join() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let padding = "write_reg[0, bv64] 0:bv64\n".repeat(128);
     for (reg, suffix, expected, conditional) in [
         (3, "", Some(&[0x2000, 0x2008][..]), true),
@@ -708,7 +709,7 @@ fn callback_initializer_fallback_augments_a_partial_phi() -> Result<(), String> 
     let empty = BTreeMap::new();
     let trampolines = Evaluations::new(&empty, 0);
     let cx = Context {
-        abi: &arch_x86::WIN64, image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines,
+        abi: &arch_common::abi::WIN64, image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines,
         frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
@@ -1184,7 +1185,9 @@ fn a_load_matches_stores_of_its_size_among_its_cells() {
 #[test]
 fn a_mips_jalr_dispatch_decodes_its_pre_delay_slot_loaded_target() -> Result<(), String> {
     use arch_common::{Lifter, Window};
-    use arch_mips::{MIPS, O32, Vr4300};
+    use arch_common::registers::mips::MIPS;
+    use arch_common::abi::O32;
+    use arch_mips::Vr4300;
 
     const ENTRY: u64 = 0xffff_ffff_8000_0400;
     const WORDS: u64 = 0xffff_ffff_8000_1028;
@@ -1253,7 +1256,7 @@ fn extensions_sign_or_zero_extend_their_low_bits() {
 /// PC is an entry, for the consumer to validate with its own decoding.
 #[test]
 fn a_raw_store_is_kept_when_its_zero_extended_value_is_an_entry() -> Result<(), String> {
-    use arch_mips::O32;
+    use arch_common::abi::O32;
     let f = parse("fn @producer() -> () {
   entry:
     write_mem[bv32, be, align=4] 0x80200000:bv32, 0x80001000:bv32
@@ -1288,7 +1291,7 @@ entry:
     let known_pc = |pc| pc == 0xffff_ffff_ffff_8000;
     let trampolines = BTreeMap::new();
     let eval = Evaluations::new(&trampolines, 8);
-    let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
+    let cx = Context { abi: &arch_common::abi::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
         trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
     assert_eq!(collect(&f, &ranges, &cx).stores, [(Site::Inst(BlockId(0), 0), Location::cell(4096, 2, true), 0x8000)]);
     Ok(())
@@ -1313,7 +1316,7 @@ fn hoisted_got_candidate_needs_the_exact_external_binding_and_register_premise()
     let spans = [(0x3000,bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
     let view = ir_passes::canonicalize_with_sources(&mut body, &Default::default(), &image)?;
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let ranges = analyze_verified_with_image(&body,Some(&image))?;
     let frame = frame::recover(&body,abi)?;
     let empty = BTreeMap::new();
@@ -1345,7 +1348,7 @@ fn elf_import_requires_an_unadjusted_bound_word_even_after_a_spill() -> Result<(
     let bytes = [target.pc,adjacent.pc,target.pc].map(u64::to_le_bytes).concat();
     let spans = [(0x3000,bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     for (payload,expected) in [("%word",Some(Origin::Constant(target))),("0x8000:bv64",None),("%adjusted",None),("%copy",None)] {
         let mut body = parse(&format!("fn @caller() -> () {{
           entry:
@@ -1465,11 +1468,11 @@ fn a_stack_reloaded_parameter_table_is_not_a_direct_parameter() -> Result<(), St
 }";
     let analyze = |text| -> Result<Facts, String> {
         let f = parse(text)?;
-        let frame = crate::frame::recover(&f, &arch_mips::O32)?;
+        let frame = crate::frame::recover(&f, &arch_common::abi::O32)?;
         let ranges = analyze_verified_with_image(&f, None)?;
         let empty = BTreeMap::new();
         let trampolines = Evaluations::new(&empty, 0);
-        let cx = Context { abi: &arch_mips::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
+        let cx = Context { abi: &arch_common::abi::O32, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
             image: None, entry: &|_| false, entry_pc: &|_| false, trampolines: &trampolines, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
         Ok(collect(&f, &ranges, &cx))
     };

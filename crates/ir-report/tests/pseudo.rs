@@ -237,9 +237,9 @@ impl Fixture {
                 frame,
                 limits: Limits::default(),
                 supplements: Supplements {
-                    reg_names: Some(if abi.name == arch_gba::AAPCS.name {
+                    reg_names: Some(if abi.name == arch_common::abi::AAPCS.name {
                         &|reg| arch_common::Lifter::register(&arch_gba::Gba, reg).map(|d| d.name)
-                    } else if abi.name == arch_mips::O32.name {
+                    } else if abi.name == arch_common::abi::O32.name {
                         &|reg| arch_common::Lifter::register(&arch_mips::Vr4300, reg).map(|d| d.name)
                     } else {
                         &reg_name
@@ -1621,14 +1621,14 @@ fn seeded_fault_snapshots_keep_private_spills_and_only_observed_commits() {
     for (abi, saved, sp_name, pc_name, endian, return_setup, context) in [
         (&x86, 3, "rsp", "rip", "le",
             "%target: bv64 = read_mem[bv64, le, align=1] %sp\n%pop: bv64 = add %sp, 8:bv64", "0:bv32"),
-        (&arch_gba::AAPCS, 4, "sp", "pc", "le",
+        (&arch_common::abi::AAPCS, 4, "sp", "pc", "le",
             "%lr: bv32 = read_reg[14, bv32]
              %bit: bv1 = extract[0, bv1] %lr
              %ctx: bv32 = zext[bv32] %bit
              %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
              %target: bv32 = and %lr, %mask
              write_reg[20, bv1] %bit", "%ctx"),
-        (&arch_mips::O32, 16, "$sp", "$pc", "be", "%target: bv64 = read_reg[31, bv64]", "0:bv32"),
+        (&arch_common::abi::O32, 16, "$sp", "$pc", "be", "%target: bv64 = read_reg[31, bv64]", "0:bv32"),
     ] {
         let w = abi.pointer_width.bits();
         let sp = abi.stack_pointer.0;
@@ -1769,7 +1769,7 @@ fn normal_return_mechanics_respect_caller_pc_and_mode_reads() {
                   indirect_jump %ctx, %target
             }}", if equivalent { "%bit" } else { "0:bv1" }, if equivalent { "%target" } else { "7:bv32" })).unwrap());
             let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
-                (FrameContract::AbiPrivateLocals, &arch_gba::AAPCS));
+                (FrameContract::AbiPrivateLocals, &arch_common::abi::AAPCS));
             for write in ["t:bv1 = ", "pc:bv32 = "] {
                 assert_eq!(text.contains(write), read || !equivalent, "{text}");
             }
@@ -1890,7 +1890,7 @@ fn seeded_call_graph_observations_across_views_and_abis() {
     use EdgeKind::*;
     use Event::*;
     let mut next = seeded_choices(0x41c0_ffee);
-    for abi in [&ABI, &arch_gba::AAPCS, &arch_mips::O32] {
+    for abi in [&ABI, &arch_common::abi::AAPCS, &arch_common::abi::O32] {
         let w = abi.pointer_width.bits();
         for edge in [Direct, Computed, Trampoline, Tail] {
             for event in [Quiet, Barrier, Read, Continuation, Produced, Failed, Unknown] {
@@ -2066,7 +2066,7 @@ fn only_policy_compatible_fault_observations_are_host_evidence() {
 fn resident_candidate_reads_cross_wrappers_but_not_overwrites() {
     let x86 = Abi { program_counter: Some(RegId(16)), ..ABI };
     for (abi, reg, width) in [(&ABI, ABI.open_call_flags[0].0, 1),
-        (&arch_gba::AAPCS, arch_gba::AAPCS.open_call_flags[0].0, 1), (&x86, 16, 64)] {
+        (&arch_common::abi::AAPCS, arch_common::abi::AAPCS.open_call_flags[0].0, 1), (&x86, 16, 64)] {
         let w = abi.pointer_width.bits();
         for overwrite in [false, true] {
             let mut f = Fixture::new(&format!("fn @root() -> () {{
@@ -2107,7 +2107,7 @@ fn resident_candidate_reads_cross_wrappers_but_not_overwrites() {
 
 #[test]
 fn returned_lanes_cross_snapshot_wrappers_and_immediate_trampolines_as_possible_only() {
-    for abi in [&ABI, &arch_gba::AAPCS, &arch_mips::O32] {
+    for abi in [&ABI, &arch_common::abi::AAPCS, &arch_common::abi::O32] {
         let w = abi.pointer_width.bits();
         let (reg, width) = abi.open_call_flags.first().map_or((5, w), |reg| (reg.0, 1));
         for trampoline in [false, true] {
@@ -6276,7 +6276,7 @@ entry:
 
 #[test]
 fn a_link_register_return_does_not_prove_a_restored_stack() {
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let fixture = Fixture::new("fn @unbalanced() -> () {
 entry:
     %sp: bv64 = read_reg[29, bv64]
@@ -6395,7 +6395,7 @@ fn v20_aapcs_link_mode_requires_a_matching_direct_link_write() {
         }],
         ..Default::default()
     };
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "gba", abi.name).unwrap();
     for (setup, closed) in [
         ("write_reg[14, bv32] 0x1010:bv32", true),

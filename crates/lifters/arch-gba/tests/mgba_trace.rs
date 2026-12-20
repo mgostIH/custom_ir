@@ -1,10 +1,8 @@
 use std::io::BufReader;
 
-use arch_gba::{
-    ARM, THUMB,
-    bus::GbaBus,
-    trace::{Boundary, Bus, Trace},
-};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{bus::GbaBus,
+    trace::{Boundary, Bus, Trace},};
 use ir_core::{
     ast::{Access, Bits, Endian, Width},
     provenance::Address,

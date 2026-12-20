@@ -1,104 +1,43 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use arch_common::{
-    BinaryFormat, ByteSpan, CoordError, ImagePlacement, Isa, MappedAddress, RuntimeVa, Rva, StaticVa,
-    TargetProfile,
+    ByteSpan, CoordError, ImagePlacement, MachineTarget, MappedAddress, RuntimeVa, Rva, StaticVa,
+    registers::x86::{FLAGS, RFLAGS},
 };
-use ir_core::{ast::{Bits, ContextId, RegId, Width}, provenance::Address};
+use ir_core::{ast::{Bits, ContextId, RegId}, provenance::Address};
 
 use crate::RuntimeError;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Arch { X86_64, Gba, MipsO32 }
-
-/// Aggregate x86 status word. The IR also exposes individual flag registers.
-pub const X86_RFLAGS: RegId = RegId(u16::MAX);
-
-pub const X86_FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
-
-impl Arch {
-    pub const fn isa(self) -> &'static str { self.isa_kind().as_str() }
-
-    pub const fn isa_kind(self) -> Isa {
-        match self { Self::X86_64 => Isa::X86_64, Self::Gba => Isa::Gba, Self::MipsO32 => Isa::MipsO32 }
+pub(crate) fn validate_position(arch: MachineTarget, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
+    if arch.profile().isa() == arch_common::Isa::Gba && (coord.context > 1 || regs.get(&arch_common::registers::gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))) {
+        return Err(RuntimeError::InconsistentPosition(coord));
     }
-
-    pub const fn profile(self, format: BinaryFormat) -> Option<TargetProfile> {
-        TargetProfile::for_format(self.isa_kind(), format)
+    if let Some(placement) = placement
+        && let Some(pc) = regs.get(&arch.bank().pc)
+        && placement.to_runtime(StaticVa(coord.addr)) != Some(RuntimeVa(pc.low_u64()))
+    {
+        return Err(RuntimeError::InconsistentPosition(coord));
     }
+    Ok(())
+}
 
-    pub const fn register_pointer_bits(self) -> Width {
-        match self { Self::X86_64 | Self::MipsO32 => Width::B64, Self::Gba => Width::B32 }
-    }
+pub(crate) fn validate_reg(arch: MachineTarget, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
+    let expected = arch.bank().width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+    let actual = value.width();
+    if expected != actual { return Err(RuntimeError::RegisterWidth { reg, expected, actual }); }
+    Ok(())
+}
 
-    pub const fn stored_pointer_bytes(self) -> u16 {
-        match self { Self::X86_64 => 8, Self::Gba | Self::MipsO32 => 4 }
-    }
-
-    pub(crate) fn validate_position(self, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
-        if self == Self::Gba && (coord.context > 1 || regs.get(&arch_gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))) {
-            return Err(RuntimeError::InconsistentPosition(coord));
-        }
-        if let Some(placement) = placement
-            && let Some(pc) = regs.get(&self.pc_register())
-            && placement.to_runtime(StaticVa(coord.addr)) != Some(RuntimeVa(pc.low_u64()))
-        {
-            return Err(RuntimeError::InconsistentPosition(coord));
-        }
-        Ok(())
-    }
-
-    pub fn lifter(self) -> &'static dyn arch_common::Lifter {
-        match self { Self::X86_64 => &arch_x86::X86, Self::Gba => &arch_gba::Gba, Self::MipsO32 => &arch_mips::Vr4300 }
-    }
-
-    pub fn register_name(self, reg: RegId) -> Option<&'static str> {
-        if self == Self::X86_64 && reg == X86_RFLAGS { Some("rflags") } else { self.lifter().register(reg).map(|r| r.name) }
-    }
-
-    pub(crate) fn pc_register(self) -> RegId {
-        match self { Self::X86_64 => arch_x86::RIP, Self::Gba => arch_gba::PC, Self::MipsO32 => arch_mips::PC }
-    }
-
-    pub fn register_width(self, reg: RegId) -> Option<Width> {
-        if self == Self::X86_64 && reg == X86_RFLAGS { Some(Width::B64) } else { self.lifter().register(reg).map(|r| r.width) }
-    }
-
-    pub(crate) fn is_gpr(self, reg: RegId) -> bool {
-        reg.0 < match self { Self::X86_64 | Self::Gba => 16, Self::MipsO32 => 32 }
-    }
-
-    pub(crate) fn validate_reg(self, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
-        let expected = self.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
-        let actual = value.width();
-        if expected != actual { return Err(RuntimeError::RegisterWidth { reg, expected, actual }); }
-        Ok(())
-    }
-
-    pub(crate) fn validate_regs(self, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
-        for (&reg, value) in regs { self.validate_reg(reg, value)?; }
-        if self == Self::X86_64 && let Some(flags) = regs.get(&X86_RFLAGS) {
-            for &(reg, bit) in &X86_FLAGS {
-                if regs.get(&reg).is_some_and(|value| value.low_u64() != (flags.low_u64() >> bit & 1)) {
-                    return Err(RuntimeError::ContradictoryFlags(reg));
-                }
+pub(crate) fn validate_regs(arch: MachineTarget, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
+    for (&reg, value) in regs { validate_reg(arch, reg, value)?; }
+    if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(flags) = regs.get(&RFLAGS) {
+        for &(reg, bit) in &FLAGS {
+            if regs.get(&reg).is_some_and(|value| value.low_u64() != (flags.low_u64() >> bit & 1)) {
+                return Err(RuntimeError::ContradictoryFlags(reg));
             }
         }
-        Ok(())
     }
-
-    /// Normalize an architectural return token, before comparing it with the
-    /// taken transfer. GBA uses bit zero as an instruction-set tag.
-    pub(crate) fn return_address(self, context: u32, addr: u64) -> Address {
-        match self {
-            Self::Gba => {
-                let thumb = addr & 1 != 0;
-                Address { context: ContextId(u32::from(thumb)), pc: addr & if thumb { !1 } else { !3 } }
-            }
-            Self::MipsO32 => Address { context: ContextId(context), pc: if addr <= u64::from(u32::MAX) { i64::from(addr as i32) as u64 } else { addr } },
-            Self::X86_64 => Address { context: ContextId(context), pc: addr },
-        }
-    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -387,7 +326,7 @@ impl Placement {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ImageContract { pub arch: Arch, pub sha1: ImageDigest, pub placement: Placement }
+pub struct ImageContract { pub arch: MachineTarget, pub sha1: ImageDigest, pub placement: Placement }
 
 impl ImageContract {
     pub fn verify_identity(&self, expected: &Self) -> Result<(), RuntimeError> {
@@ -525,15 +464,10 @@ mod tests {
 
     #[test]
     fn profiles_match_lifter_code_pointer_rules() {
-        for (arch, format, abi) in [
-            (Arch::X86_64, BinaryFormat::Elf, &arch_x86::SYSV),
-            (Arch::X86_64, BinaryFormat::Pe, &arch_x86::WIN64),
-            (Arch::Gba, BinaryFormat::GbaRom, &arch_gba::AAPCS),
-            (Arch::MipsO32, BinaryFormat::N64, &arch_mips::O32),
-        ] {
-            let profile = arch.profile(format).expect("supported target");
-            assert_eq!(profile.register_pointer_width(), arch.register_pointer_bits());
-            assert_eq!(profile.stored_pointer_bytes(), arch.stored_pointer_bytes());
+        for arch in [MachineTarget::X86_SYSV, MachineTarget::X86_WIN64, MachineTarget::GBA, MachineTarget::MIPS_O32] {
+            let profile = arch.profile();
+            let abi = arch.abi();
+            assert_eq!(profile.register_pointer_width(), abi.pointer_width);
             for pc in [0, 1, 2, 3, 4, 0x7fff_fffc, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000,
                 0x0000_7fff_ffff_ffff, 0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff,
                 0xffff_8000_0000_0000, 0xffff_ffff_8000_0000, u64::MAX] {
@@ -541,37 +475,24 @@ mod tests {
                     abi.code_pointer.decode(pc), "{profile:?} {pc:#x}");
             }
         }
-        assert_eq!(Arch::Gba.profile(BinaryFormat::Pe), None);
     }
 
     #[test]
-    fn execution_and_return_tokens_are_not_abi_code_pointers() {
-        let gba = TargetProfile::gba_rom();
-        // BX LR clears bits 0 and 1 when returning to ARM; an ABI pointer
-        // with that untagged value is misaligned and must be rejected.
-        let token = 0x0800_0002;
-        assert_eq!(arch_gba::AAPCS.code_pointer.decode(token), None);
-        assert!(matches!(gba.decode_code_pointer(token), Err(CoordError::MisalignedPc { .. })));
-        let arm = Arch::Gba.return_address(arch_gba::THUMB.0, token);
-        assert_eq!(arm, Address { context: arch_gba::ARM, pc: 0x0800_0000 });
-        assert_eq!(gba.canonicalize_pc(arm.context, arm.pc), Ok((arm.context, arm.pc)));
-
-        let mips = TargetProfile::mips_o32_n64();
-        let fr1 = arch_mips::MIPS_FR1;
-        let pc = 0x1_8000_0000;
-        let entry = Address { context: fr1, pc };
-        let nop = arch_common::Window { address: entry, bytes: &[0; 4] };
-        let lifted = Arch::MipsO32.lifter().lift(nop).expect("FR1 instruction at a wide PC");
-        let lifted_entry = lifted.provenance.values().flat_map(|bundle| bundle.iter())
-            .map(|source| source.address).next();
-        assert_eq!(lifted_entry, Some(entry));
-        assert_eq!(mips.canonicalize_pc(fr1, pc), Ok((fr1, pc)));
-        assert_eq!(Arch::MipsO32.return_address(fr1.0, pc), entry);
-        assert!(matches!(mips.decode_code_pointer(pc), Err(CoordError::NonCanonicalAddress { .. })));
-
-        let word = 0x8000_0000;
-        let ret = Arch::MipsO32.return_address(fr1.0, word);
-        assert_eq!(ret, Address { context: fr1, pc: 0xffff_ffff_8000_0000 });
-        assert_eq!(mips.decode_code_pointer(word), Ok((arch_mips::MIPS, ret.pc)));
+    fn live_link_retains_fr_and_full_register_instead_of_decoding_a_pointer_word() {
+        let target = MachineTarget::MIPS_O32;
+        let image = ImageContract { arch: target, sha1: ImageDigest([0; 20]), placement: Placement {
+            static_base: 0, runtime_base: 0, mapping_spans: vec![],
+        } };
+        let boundary = crate::ReturnBoundary::LinkRegister { reg: RegId(31) };
+        for context in [0, 1] {
+            let coord = Coord { context, addr: 0x1000 };
+            for raw in [0x8000_0000, 0xffff_ffff_8000_0000, 0x1_8000_0000] {
+                let (address, _) = crate::machine::resolve_return(&image, boundary, coord,
+                    &crate::MemoryMap::default(), |_| Ok(raw)).expect("link");
+                assert_eq!(address, Address { context: ContextId(context), pc: raw });
+            }
+            assert!(crate::machine::resolve_return(&image, boundary, coord,
+                &crate::MemoryMap::default(), |_| Ok(0x8000_0002)).is_err());
+        }
     }
 }

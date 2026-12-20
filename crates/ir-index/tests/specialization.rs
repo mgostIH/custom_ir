@@ -1,6 +1,7 @@
 //! Guarded call-site specialization observed through whole-program indexing.
 use arch_common::Lifted;
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_analysis::{discover::{DiagnosticKind, Discovery, Limits, discover}, specialization::MAX_HELD_NODES};
 use ir_core::{ast::{BlockId, RegId}, provenance::{Address, Provenance, Site, SourceInst}, text::parse};
 use ir_index::{FunctionSummary, whole};

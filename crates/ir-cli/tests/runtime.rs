@@ -3,7 +3,9 @@
 use std::{fs, io::{BufReader, BufWriter, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio}, sync::{OnceLock, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 
 use ir_core::ast::{Bits, Endian, RegId, Width};
-use ir_runtime::{AccessKind, AddrSpan, Arch, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, X86_RFLAGS, transport::TransportMachine};
+use arch_common::MachineTarget;
+use arch_common::registers::x86::RFLAGS;
+use ir_runtime::{AccessKind, AddrSpan, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, transport::TransportMachine};
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
@@ -55,7 +57,7 @@ impl Fixture {
 
     fn connect_with_limit(&self, args: &[&str], limit: usize) -> (Child, Wire) {
         let data = fs::read(&self.image).expect("guest image");
-        let expected = ImageContract { arch: Arch::X86_64, sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&data)),
+        let expected = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&data)),
             placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let mut adapter = Command::new(&self.adapter).arg(&self.image).args(args)
             .env("IRPB_EVENT_LIMIT", limit.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("adapter");
@@ -125,12 +127,12 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
     assert_eq!(wire.run(RunUntil::Trigger(second)).expect("native entry").reason, StopReason::ProbeHit(second));
     wire.remove(second).expect("restore instruction");
     let state = fixture.symbol("state");
-    let query = StateQuery { regs: vec![RegId(6), arch_x86::RIP, arch_x86::ZF, X86_RFLAGS],
+    let query = StateQuery { regs: vec![RegId(6), arch_common::registers::x86::RIP, arch_common::registers::x86::ZF, RFLAGS],
         mem_spans: vec![MemSpanQuery::RegRelative { reg: RegId(7), offset: 0, len: 8 }, MemSpanQuery::Absolute(AddrSpan { start: state+4, len: 12 })] };
     let initial = wire.snapshot(&query).expect("entry state with overlapping memory projections");
     assert_eq!(initial.location, at.into());
     assert_eq!(initial.regs[&RegId(6)].low_u64(), u64::from(b'a'));
-    assert_eq!(initial.regs[&arch_x86::ZF].low_u64(), initial.regs[&X86_RFLAGS].low_u64() >> 6 & 1);
+    assert_eq!(initial.regs[&arch_common::registers::x86::ZF].low_u64(), initial.regs[&RFLAGS].low_u64() >> 6 & 1);
     assert_eq!(initial.mem.read_exact(state, 16).expect("coalesced state"), [5u64.to_le_bytes(), [0;8]].concat());
     for bad in [1, at.addr] {
         let error = wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 1))].into(),
@@ -141,7 +143,7 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
     }
     wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 3))].into(), mem: vec![(state, 8u64.to_le_bytes().to_vec())], ..StateDelta::default() }).expect("mutate entry inputs");
     assert_eq!(wire.run(RunUntil::Steps(1)).expect("one native instruction").steps, 1);
-    let stop = wire.run(RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })).expect("native return");
+    let stop = wire.run(RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })).expect("native return");
     assert!(matches!(stop.reason, StopReason::Returned(TargetAddr::Module(_))));
     let final_state = wire.snapshot(&StateQuery { regs: vec![RegId(0)], mem_spans: query.mem_spans }).expect("return state");
     assert_eq!(final_state.regs[&RegId(0)].low_u64(), 17);
@@ -418,7 +420,7 @@ fn short_chain_and_adjusting_return_survive_observer_breaks() {
     let entry = wire.install(at("visit_node")).expect("entry");
     let inside = wire.install(at("inside_node")).expect("after push");
     assert_eq!(wire.run(RunUntil::Trigger(entry)).expect("entry").reason, StopReason::ProbeHit(entry));
-    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
     assert_eq!(wire.run(goal).expect("inside").reason, StopReason::ProbeHit(inside));
     assert!(matches!(wire.run(goal).expect("ret imm").reason, StopReason::Returned(TargetAddr::Module(_))));
     drop(wire);
@@ -434,12 +436,12 @@ fn redirected_frame_does_not_inherit_the_paused_return_goal() {
     let entry = wire.install(at("visit_node")).expect("entry");
     let inside = wire.install(at("inside_node")).expect("after push");
     wire.run(RunUntil::Trigger(entry)).expect("entry");
-    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
     assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
     let sp = fixture.symbol("state");
     let destination = fixture.symbol("exit_guest");
     wire.apply(&StateDelta {
-        regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, fixture.symbol("marker"))), (arch_x86::RSP, Bits::from_u64(Width::B64, sp))].into(),
+        regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, fixture.symbol("marker"))), (arch_common::registers::x86::RSP, Bits::from_u64(Width::B64, sp))].into(),
         mem: vec![(sp, destination.to_le_bytes().to_vec())],
         ..StateDelta::default()
     }).expect("redirect");
@@ -458,8 +460,8 @@ fn apply_retargets_a_paused_return_after_the_callee_moves_sp() {
         let entry = wire.install(at("visit_node")).expect("entry");
         let inside = wire.install(at("inside_node")).expect("after push");
         wire.run(RunUntil::Trigger(entry)).expect("entry");
-        let query = StateQuery { regs: vec![arch_x86::RSP], mem_spans: vec![] };
-        let slot = wire.snapshot(&query).expect("saved return slot").regs[&arch_x86::RSP].low_u64();
+        let query = StateQuery { regs: vec![arch_common::registers::x86::RSP], mem_spans: vec![] };
+        let slot = wire.snapshot(&query).expect("saved return slot").regs[&arch_common::registers::x86::RSP].low_u64();
         let reg = RegId(12);
         let goal = if link {
             wire.apply(&StateDelta {
@@ -468,7 +470,7 @@ fn apply_retargets_a_paused_return_after_the_callee_moves_sp() {
             }).expect("original link");
             RunUntil::Return(ReturnBoundary::LinkRegister { reg })
         } else {
-            RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })
+            RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })
         };
         assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
         let destination = fixture.symbol("exit_guest");
@@ -488,11 +490,11 @@ fn immutable_flags_and_reserved_mxcsr_bits_fail_before_any_write() {
     let pid = guest_pid(&adapter);
     let addr = fixture.symbol("state");
     let query = StateQuery {
-        regs: vec![X86_RFLAGS, arch_x86::MXCSR],
+        regs: vec![RFLAGS, arch_common::registers::x86::MXCSR],
         mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: addr, len: 8 })],
     };
     let before = wire.snapshot(&query).expect("flags and writable memory");
-    for (reg, mask) in [(X86_RFLAGS, 1 << 9), (X86_RFLAGS, 1 << 21), (X86_RFLAGS, 2), (arch_x86::MXCSR, 1 << 16)] {
+    for (reg, mask) in [(RFLAGS, 1 << 9), (RFLAGS, 1 << 21), (RFLAGS, 2), (arch_common::registers::x86::MXCSR, 1 << 16)] {
         let original = &before.regs[&reg];
         let value = Bits::from_u64(original.width(), original.low_u64() ^ mask);
         let error = wire.apply(&StateDelta { regs: [(reg, value)].into(), mem: vec![(addr, vec![88])], ..StateDelta::default() })
@@ -873,8 +875,8 @@ fn runtime_pie_uses_link_coordinates_and_relocates_named_watches() {
     runtime_elf::build(&fixture.image, true);
     let (adapter, mut wire) = fixture.connect(&[]);
     let pid = guest_pid(&adapter);
-    let state = wire.snapshot(&StateQuery { regs: vec![arch_x86::RIP], mem_spans: vec![] }).expect("initial loader stop");
-    assert_eq!(state.location, TargetAddr::External { context: 0, addr: state.regs[&arch_x86::RIP].low_u64() });
+    let state = wire.snapshot(&StateQuery { regs: vec![arch_common::registers::x86::RIP], mem_spans: vec![] }).expect("initial loader stop");
+    assert_eq!(state.location, TargetAddr::External { context: 0, addr: state.regs[&arch_common::registers::x86::RIP].low_u64() });
     drop(wire);
     reaps(adapter, pid);
     let at = fixture.symbol("xor_value");

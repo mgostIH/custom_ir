@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, cmp::Ordering, collections::{BTreeMap, BTreeSet}};
 
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::{
     effects::{self, Effects, MemoryRegion, RegionBase},
     stride::AddressArithmetic,

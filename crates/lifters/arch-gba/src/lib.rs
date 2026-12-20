@@ -1,7 +1,7 @@
 //! ARM7TDMI L0 lifter. GPRs are bv32; NZCV and T are separate bv1 registers.
 //! Context and R15 identify the current instruction. Architectural PC reads include the pipeline bias.
 //! Privileged state transitions and unmapped devices are never approximated.
-use arch_common::{DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
+use arch_common::{InteriorFacts, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::{Builder, Val, word};
 use ir_core::{ast::*, provenance::*};
 use unarm::{Cond, Ins, Options, Reg, Version};
@@ -15,16 +15,7 @@ mod multiply;
 mod shift;
 mod transfer;
 
-pub const ARM: ContextId = ContextId(0);
-pub const THUMB: ContextId = ContextId(1);
-pub const SP: RegId = RegId(13);
-pub const LR: RegId = RegId(14);
-pub const PC: RegId = RegId(15);
-pub const N: RegId = RegId(16);
-pub const Z: RegId = RegId(17);
-pub const C: RegId = RegId(18);
-pub const V: RegId = RegId(19);
-pub const T: RegId = RegId(20);
+use arch_common::registers::gba::*;
 /// Lossless ARM7TDMI lifter. Use this to retain the original L0 and byte provenance.
 pub struct Gba;
 
@@ -65,52 +56,78 @@ struct GbaLifter {
     load_alignment: LoadAlignment,
 }
 
-pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
-    name: "aapcs",
-    stack_pointer: SP,
-    program_counter: Some(PC),
-    stack_alignment: 8,
-    entry_stack: None,
-    open_call_flags: &[C, Z, N, V],
-    call_return_stack_adjust: 0,
-    call_stack_home: 0,
-    pointer_width: Width::B32,
-    pointer_displacement: arch_common::PointerDisplacement::Native,
-    return_address: arch_common::ReturnAddress::Interwork { reg: LR },
-    literal_pool_address: Some(arch_common::LiteralPoolKind::GbaPcRelativeWord),
-    code_pointer: arch_common::CodePointerKind::GbaInterwork,
-    args: &[RegId(0), RegId(1), RegId(2), RegId(3)],
-    results: &[RegId(0), RegId(1)],
-    fp_args: &[],
-    fp_results: &[],
-    arg_banks: arch_common::ArgBankLayout::Independent,
-    callee_saved: &[
-        RegId(4),
-        RegId(5),
-        RegId(6),
-        RegId(7),
-        RegId(8),
-        RegId(9),
-        RegId(10),
-        RegId(11),
-        SP,
-    ],
-};
-
-/// Conventional BX LR, MOV PC, LR and stack-pop PC encodings. Classification
-/// says nothing about whether LR or the saved return word survived.
-/// Deliberately excludes `bx r0..r7` (which also covers `_call_via_rN` trampolines
-/// in `ir-index` V29 records); receipt preflight in `ir-sat::receipt::bind::ram`
-/// admits `bx r0..r7` separately because `equiv::ram` proves LR + SP recovery.
-pub fn is_return_encoding(source: &SourceInst) -> bool {
-    match (source.address.context, &*source.bytes) {
-        (THUMB, [lo, hi]) => matches!(u16::from_le_bytes([*lo, *hi]), 0x4770 | 0x46f7 | 0xbd00..=0xbdff),
-        (ARM, [a, b, c, d]) => {
-            let raw = u32::from_le_bytes([*a, *b, *c, *d]);
-            raw >> 28 != 15 && (matches!(raw & 0x0fff_ffff, 0x012f_ff1e | 0x01a0_f00e | 0x049d_f004) || raw & 0x0fff_8000 == 0x08bd_8000)
+fn thumb_interior(unit: &Lifted, ins: &Ins, raw: u32) -> InteriorFacts {
+    use InteriorFacts::*;
+    let blocks = &unit.function.blocks;
+    let direct = unit.exits.direct_call();
+    let mut reads_incoming_link = false;
+    let mut written = false;
+    for inst in blocks.iter().flat_map(|b| &b.insts) {
+        match inst.op {
+            Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..)
+            | Op::ReadInput(..) | Op::Havoc(_) => return Unsupported,
+            Op::ReadReg(LR, _) if !written => reads_incoming_link = true,
+            Op::WriteReg(LR, _) if direct.is_some() => written = true,
+            Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+            | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
+            | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+            | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)
+            | Op::WriteMem(_) => {}
         }
-        _ => false,
     }
+    if let Some(call) = direct {
+        // A paired Thumb BL internally reads the prefix it just wrote. No
+        // other write to LR is evidence for following a call continuation.
+        return DirectLink { resume: call.resume,
+            overwrites_before_read: blocks.len() == 1 && written && !reads_incoming_link };
+    }
+    if let Ins::Bx { rm, .. } = *ins && let [block] = blocks.as_slice() {
+        let reg = RegId(rm as u16);
+        if !reads_incoming_link && unit.exits.is_jump() && matches!(block.term, Term::IndirectJump { .. })
+            && bare_exchange(block, reg) { return RegisterExit { reg }; }
+    }
+    // Only a contiguous singleton POP into a low register can feed BX.
+    let popped = if let [block] = blocks.as_slice() && !unit.exits.is_jump()
+        && raw & 0xff00 == 0xbc00 && (raw & 0xff).is_power_of_two()
+    {
+        let reg = RegId(raw.trailing_zeros() as u16);
+        let mut sp = None;
+        let mut loaded = None;
+        let mut pop = None;
+        for inst in &block.insts {
+            if inst.op == Op::ReadReg(SP, Width::B32) { sp = inst.results.first().map(|r| r.id); }
+            if let Op::ReadMem(access) = inst.op && access.width == Width::B32
+                && let [Operand::Value(addr)] = inst.args.as_slice() && Some(*addr) == sp
+            { loaded = inst.results.first().map(|r| r.id); }
+            if let Op::WriteReg(r, _) = inst.op && r != SP && r != PC {
+                if r != reg || pop.is_some() || !matches!(inst.args.as_slice(), [Operand::Value(v)] if Some(*v) == loaded) {
+                    return Unsupported;
+                }
+                pop = Some(r);
+            }
+            if matches!(inst.op, Op::WriteMem(_)) { return Unsupported; }
+        }
+        pop
+    } else { None };
+    Ordinary { reads_incoming_link, popped }
+}
+
+fn bare_exchange(block: &Block, reg: RegId) -> bool {
+    let mut read_target = false;
+    for inst in &block.insts {
+        match inst.op {
+            Op::ReadReg(r, _) if r == reg => read_target = true,
+            Op::WriteReg(r, _) if r == PC => {}
+            Op::WriteReg(r, w) if r != reg && r != LR && r != SP && w == Width::B1 => {}
+            Op::Extract { .. } | Op::Select | Op::Binary(_) | Op::ZExt(_) | Op::Const(_) => {}
+            Op::Unary(_) | Op::Adc | Op::Sbb | Op::Concat | Op::SExt(_) | Op::Trunc(_)
+            | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
+            | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
+            | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
+            | Op::DeviceWrite(..) => return false,
+        }
+    }
+    read_target
 }
 
 fn predicate(b: &mut Builder, cond: Cond) -> Option<Val> {
@@ -230,17 +247,8 @@ fn svc(b: &mut Builder, ins: &Ins) -> bool {
 
 impl Lifter for Gba {
     fn register(&self, id: RegId) -> Option<RegDesc> {
-        const NAMES: [&str; 21] = [
-            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp",
-            "lr", "pc", "n", "z", "c", "v", "t",
-        ];
-        Some(RegDesc {
-            id,
-            width: if id.0 < 16 { Width::B32 } else { Width::B1 },
-            name: NAMES.get(usize::from(id.0))?,
-        })
+        BANK.register(id)
     }
-
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         GbaLifter { load_alignment: LoadAlignment::Lossless }.lift(w)
     }
@@ -359,7 +367,10 @@ impl Lifter for GbaLifter {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted::new(function, provenance, len as usize)
-            .with_exits(Exits::new(transfer, fallthroughs)))
+        let mut unit = Lifted::new(function, provenance, len as usize)
+            .with_exits(Exits::new(transfer, fallthroughs))
+            .with_traps(|_| false);
+        if thumb { unit.facts.interior = thumb_interior(&unit, &ins, raw); }
+        Ok(unit)
     }
 }

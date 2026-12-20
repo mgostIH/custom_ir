@@ -267,7 +267,7 @@ fn check(shape: Shape, abi: &Abi<'_>, seed: u64) -> Result<(), String> {
 #[test]
 fn return_slot_against_concrete_paths() -> Result<(), String> {
     let mut seed = 0x63ac_70eb_07d2_b389u64;
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         for shape in [Local, Restore, Loan, Canary, LoadThenOverwrite, LateCanary, IndexedRead, PrivatePointer,
             IndexedWrite, Escaped, InteriorArgument, Dynamic, WrongPop, Partial, LostFrame,
             Clobbered, Duplicate, Overlap, BelowLoan, IndexedAlias, CanaryAtReturn, CanaryEscape,
@@ -287,7 +287,7 @@ fn return_slot_against_concrete_paths() -> Result<(), String> {
 
 #[test]
 fn tail_pointer_can_expose_the_entry_word() -> Result<(), String> {
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         let arg = abi.args[0].0;
         let f = parse(&format!("fn @tail_pointer() -> () {{
             entry:
@@ -333,7 +333,7 @@ fn tail_pointer_can_expose_the_entry_word() -> Result<(), String> {
 
 #[test]
 fn tail_transfer_needs_the_entry_word() -> Result<(), String> {
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         for store in ["", "write_mem[bv8, le, align=1] %sp, 0:bv8"] {
             let f = parse(&format!("fn @tail() -> () {{
                 entry:
@@ -376,7 +376,7 @@ fn weakened(f: &Function, abi: &Abi<'_>, mutant: Mutant) -> Result<Frame, String
 
 #[test]
 fn pointer_publication_cannot_reach_a_sibling_return() -> Result<(), String> {
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         for offset in [-64, 8] {
             if offset > 0 && abi.call_stack_home == 0 { continue; }
             let f = parse(&format!("fn @paths() -> () {{
@@ -453,7 +453,7 @@ fn execute_link(f: &Function, abi: &Abi<'_>, token: u64, overwrite: Option<usize
 
 #[test]
 fn saved_word_across_alignment_traps() -> Result<(), String> {
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let token = 0xffff_ffff_8123_4000;
     for (side, before, valid) in [
         ("trap_exit[5]", "jump save", true),
@@ -499,7 +499,7 @@ fn saved_word_across_alignment_traps() -> Result<(), String> {
 
 #[test]
 fn tail_callee_can_follow_an_owned_home_pointer_to_the_return_word() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let f = parse("fn @home() -> () {
       entry:
         %sp: bv64 = read_reg[4, bv64]
@@ -538,7 +538,7 @@ fn tail_callee_can_follow_an_owned_home_pointer_to_the_return_word() -> Result<(
 
 #[test]
 fn a_link_outside_the_private_spill_region_requires_a_borrower() -> Result<(), String> {
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     // The link slot has two writes, so only the higher s0 spill qualifies
     // for lower-local isolation. The actual argument aliases the link.
     let f = parse("fn @owner() -> () {
@@ -575,7 +575,7 @@ fn a_link_outside_the_private_spill_region_requires_a_borrower() -> Result<(), S
 
 #[test]
 fn upper_loan_requires_a_non_capturing_leaf_and_disjoint_link() -> Result<(),String> {
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let token = 0xffff_ffff_8123_4000;
     let callee = ir_core::provenance::Address { context:ContextId(0), pc:8 };
     for (offset, access, suffix, accepted) in [
@@ -721,7 +721,7 @@ fn upper_loan_requires_a_non_capturing_leaf_and_disjoint_link() -> Result<(),Str
 #[test]
 fn forwarded_loans_require_every_body_and_no_capture() -> Result<(),String> {
     use ir_core::provenance::Address;
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let at = |pc| Address { context: ContextId(0), pc };
     let private = "%next: bv64 = sub %sp, 16:bv64";
     let owner = parse("fn @owner() -> () {
@@ -821,7 +821,7 @@ fn forwarded_loans_require_every_body_and_no_capture() -> Result<(),String> {
 
 #[test]
 fn publication_is_ordered_against_the_return_load() -> Result<(), String> {
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         for seed in [0x0137, 0x8c21, 0xb917, 0xf321] {
             let local = 8 * (2 + seed % 9);
             let publish = format!("write_mem[bv64, le, align=1] {CELL}:bv64, %local");
@@ -860,7 +860,7 @@ fn publication_is_ordered_against_the_return_load() -> Result<(), String> {
 
 #[test]
 fn a_checked_cookie_does_not_publish_the_sibling_paths_pointer() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let f = parse("fn @cookie() -> () {
       entry: %sp: bv64 = read_reg[4, bv64]
         %key: bv64 = read_reg[10, bv64]
@@ -904,7 +904,7 @@ fn a_checked_cookie_does_not_publish_the_sibling_paths_pointer() -> Result<(),St
 
 #[test]
 fn publication_on_a_backedge_reaches_the_next_load() -> Result<(), String> {
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let f = parse("fn @loop() -> () {
       entry: %sp: bv64 = read_reg[4, bv64]
         jump header(1:bv1)
@@ -943,7 +943,7 @@ fn mmio_programming_cannot_be_treated_as_disjoint_after_publication() -> Result<
             Ok(None)
         }
     }
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     for (trigger, reason) in [
         ("device_write[3, bv32] 1:bv32", "opaque_effect"),
         ("write_mem[bv32, le, align=1] 0x040000dc:bv32, 1:bv32", "pointer_store_before_load"),
@@ -983,7 +983,7 @@ fn mmio_programming_cannot_be_treated_as_disjoint_after_publication() -> Result<
 #[test]
 fn bounded_borrows_on_interwork_and_pushed_returns() -> Result<(), String> {
     use ir_core::provenance::Address;
-    for abi in [&arch_gba::AAPCS, &arch_x86::WIN64, &arch_x86::SYSV] {
+    for abi in [&arch_common::abi::AAPCS, &arch_common::abi::WIN64, &arch_common::abi::SYSV] {
         let stack = has_stack_return(abi);
         let width = abi.pointer_width;
         let reg = abi.args[0];
@@ -1060,7 +1060,7 @@ fn bounded_borrows_on_interwork_and_pushed_returns() -> Result<(), String> {
 
 #[test]
 fn interwork_result_escape_does_not_restore_an_unrelated_pop() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     for saved in [true, false] {
         let save = if saved { "write_mem[bv32, le, align=1] %slot, %lr" } else { "" };
         let f = parse(&format!("fn @pop() -> () {{
@@ -1098,7 +1098,7 @@ fn interwork_result_escape_does_not_restore_an_unrelated_pop() -> Result<(), Str
 
 #[test]
 fn frame_record_sp_restore_is_not_a_general_alias() -> Result<(), String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     for (damage, valid) in [
         ("", true),
         ("write_mem[bv32, le, align=1] 8:bv32, 0:bv32", true),
@@ -1140,7 +1140,7 @@ fn frame_record_sp_restore_is_not_a_general_alias() -> Result<(), String> {
 
 #[test]
 fn counterexamples_kill_return_proof_mutants() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for (shape, mutant) in [(IndexedWrite, Mutant::InexactWrite), (WrongPop, Mutant::ExitSp),
         (Partial, Mutant::PartialWrite), (Escaped, Mutant::Publication)] {
         let f = program(shape, abi, 3 << 16)?;

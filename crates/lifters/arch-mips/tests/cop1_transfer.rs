@@ -1,6 +1,6 @@
 mod common;
 
-use arch_mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC};
+use arch_common::registers::mips::{FCSR, FPR0, MIPS, MIPS_FR1, PC};
 use common::run_observed_in_context;
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Exit, memory::Ram, trace::Request};

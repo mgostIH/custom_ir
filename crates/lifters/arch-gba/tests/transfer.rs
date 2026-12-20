@@ -3,7 +3,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use arch_common::{Lifter, Window};
-use arch_gba::{ARM, C, Gba, N, T, THUMB, V, Z, assume_aligned_loads, bus::GbaBus, checked_assume_aligned_loads};
+use arch_common::registers::gba::{ARM, C, N, T, THUMB, V, Z};
+use arch_gba::{Gba, assume_aligned_loads, bus::GbaBus, checked_assume_aligned_loads};
 use common::{run, state};
 use ir_core::{
     ast::{Access, Binary, Bits, ContextId, Endian, Function, Op, RegId, TrapReason, Width},

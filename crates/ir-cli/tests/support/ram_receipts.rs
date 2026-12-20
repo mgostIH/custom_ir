@@ -21,7 +21,7 @@ const SYSV: MachineKind = MachineKind::X86SysVElf64;
 const WIN: MachineKind = MachineKind::X86Win64Pe32Plus;
 fn at(pc: u64) -> Address {
     Address {
-        context: arch_x86::LONG,
+        context: arch_common::registers::x86::LONG,
         pc,
     }
 }
@@ -30,9 +30,9 @@ fn lift(kind: MachineKind, raw: &[u8], base: u64, code: &[u8], entry: Address) -
         .map(at)
         .collect();
     let abi = if kind == WIN {
-        &arch_x86::WIN64
+        &arch_common::abi::WIN64
     } else {
-        &arch_x86::SYSV
+        &arch_common::abi::SYSV
     };
     Ok(Program::mapped(
         kind,
@@ -72,7 +72,7 @@ fn invalid_entry_precedes_callee_fault_but_not_faulting_call_setup() -> Result<(
         let mut bytes = vec![0xbc];
         bytes.extend(sp.to_le_bytes());
         bytes.extend([0xe8,1,0,0,0,0xc3,0x48,0xc7,0xc0,0xff,0xff,0xff,0xff,0x48,0x8b,0x00,0xc3]);
-        let lift = |pcs:&[u64]| Program::linked(SYSV,&arch_x86::SYSV,
+        let lift = |pcs:&[u64]| Program::linked(SYSV,&arch_common::abi::SYSV,
             &arch_x86::assume_canonical_memory_and_control_targets(),0x1000,&bytes,at(pcs[0]),&pcs.iter().copied().map(at).collect::<Vec<_>>());
         let plan = RamPlan::originals(lift(&[0x1000,0x1005,0x100a])?,[lift(&[0x100b,0x1012,0x1015])?]).map_err(|e|e.to_string())?;
         verify_ram_equivalence(plan.original(),plan.original(),&RamContract { calls:[Some(&plan);2],private_stack:None },RamLimits::default())
@@ -195,7 +195,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         parse("fn @leaf() -> bv64 { entry: ret 42:bv64 }")?,
         Contract {
             binary_exit: BinaryExit::Indirect(at(inner)),
-            registers: [(arch_x86::RSP, fixed(0x7fe8))].into(),
+            registers: [(arch_common::registers::x86::RSP, fixed(0x7fe8))].into(),
             regions: vec![ram(0x7fe8, inner.to_le_bytes().map(Byte::fixed).into())],
             outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
             ..Default::default()
@@ -209,7 +209,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         parse(&format!("fn @write() -> bv8 {{ entry: ret {store}:bv8 }}"))?,
         Contract {
             binary_exit: BinaryExit::Indirect(at(token)),
-            registers: [(arch_x86::RSP, fixed(0x7ff8)), (RegId(7), fixed(1))].into(),
+            registers: [(arch_common::registers::x86::RSP, fixed(0x7ff8)), (RegId(7), fixed(1))].into(),
             regions: vec![ram(1, vec![Byte::ANY]), stack(0x7fe8, token)],
             outputs: vec![(cell(1), Output::Return(0))],
             ..Default::default()
@@ -398,7 +398,7 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
     for (kind, name) in [(WIN, "win"), (SYSV, "sysv")] {
         let program = lift(kind, &raw, IMAGE_BASE, &raw[start..start + 6], at(IMAGE_BASE + 0x6000))?;
         let c = Contract {
-            registers: [(arch_x86::RSP, fixed(0x7ff8))].into(),
+            registers: [(arch_common::registers::x86::RSP, fixed(0x7ff8))].into(),
             regions: vec![
                 ram(0x7ff8, token.to_le_bytes().map(Byte::fixed).into()),
                 ram(0x8000, vec![Byte::ANY; 32]),

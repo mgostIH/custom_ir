@@ -1,7 +1,10 @@
 use super::*;
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
-use arch_mips::{MIPS, O32};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_analysis::value::{SatSample, SatStatus};
 use ir_core::{ast::{Bits, BlockId, Operand, Width}, provenance::SourceInst, text::parse};
 
@@ -389,7 +392,7 @@ fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() 
 /// computed-call edges to independent callees, not as local indirect jumps.
 #[test]
 fn static_computed_call_targets_are_call_edges() -> TestResult {
-    let entry = Address { context: arch_gba::ARM, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::gba::ARM, pc: 0x1000 };
     let unit = |text: &str| -> Result<Option<arch_common::Lifted>, String> {
         Ok(Some(arch_common::Lifted::new(parse(text)?, BTreeMap::new(), 4)))
     };

@@ -2,7 +2,8 @@ use ir_cli::n64::{dossier, fixture};
 
 use std::collections::BTreeSet;
 
-use arch_mips::{MIPS_FR1, O32};
+use arch_common::registers::mips::MIPS_FR1;
+use arch_common::abi::O32;
 use fixture::{CODE, ENTRY, HELPER, RAM, STOP, TABLE, decode, image};
 use ir_analysis::{AccessKind, Analysis, Field, Tag, analyze_with_readonly, discover::{DiagnosticKind, Discovery, Limits, discover}, effects::{MemoryRegion, RegionBase, Stride, summarize}, frame::{FrameContract, SlotKind, SlotLifetime}, globals::{StrideKey, aggregate}, layout::Layout, slice::{MemoryPolicy, Seed, SliceGraph}, stride::AddressArithmetic};
 use ir_report::dossier::ImageMapping;

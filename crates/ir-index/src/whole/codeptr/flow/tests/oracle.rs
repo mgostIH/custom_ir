@@ -60,7 +60,7 @@ fn worlds() -> Vec<[u64; 7]> {
 
 #[test]
 fn cartesian_aliases_and_writer_identities() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let f = function("%loaded: bv64 = read_mem[bv64, le, align=1] 0x800:bv64
         %entry: bv64 = read_reg[4, bv64]
         %pushed: bv64 = sub %entry, 8:bv64
@@ -164,7 +164,7 @@ fn cartesian_aliases_and_writer_identities() -> Result<(), String> {
 
 #[test]
 fn writer_coordinates_follow_actuals_and_displacements() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let catalog = [
         local_abi(at(OWNER), "%x: bv64 = read_reg[1, bv64]
             %y: bv64 = read_reg[2, bv64]
@@ -679,7 +679,7 @@ fn check(case: Case, abi: &Abi<'_>, seed: u64) -> Result<(), String> {
 #[test]
 fn concrete_heap_against_flow_catalog() -> Result<(), String> {
     let mut seed = 0xc28b_6493_12fd_e5a7u64;
-    for abi in [&arch_x86::WIN64, &arch_x86::SYSV] {
+    for abi in [&arch_common::abi::WIN64, &arch_common::abi::SYSV] {
         for case in [Secondary, Merge, Retry, Partial, Rebind, Allocate, FreshPartial, External,
             Setter, Swapped, Constructor, Alias, Retire, Rsp, Rbp, Reassigned, Clobbered, Home, SharedHome, Narrow, Overflow,
             FpEscape, FpAlias, FpSibling, FpJoin, FpConflict, FpRealign] {
@@ -713,7 +713,7 @@ fn callback_can_publish_a_live_frame_register() -> Result<(), String> {
         }
     }
 
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for callback in ["", "barrier[fence]", "trap[1]"] {
         // The callback precedes the reaching store. A backwards reload
         // walk stops at that store and cannot by itself see the escape.
@@ -760,7 +760,7 @@ fn callback_can_publish_a_live_frame_register() -> Result<(), String> {
 
 #[test]
 fn exhausted_store_is_a_clobber_not_a_body_failure() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for clobber in [false, true] {
         // The slow address is the same cell as the fast one. Only the
         // ordering of the two writes determines the concrete target.
@@ -817,7 +817,7 @@ fn exhausted_store_is_a_clobber_not_a_body_failure() -> Result<(), String> {
 
 #[test]
 fn counterexamples_kill_object_flow_mutants() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     // Argument and retirement are mutated at the helper boundary in
     // ir-analysis's fresh-call oracle, where the prover is built with cfg(test).
     for (case, mutant) in [(Secondary, Mutant::Field), (Swapped, Mutant::Invocation),

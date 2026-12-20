@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use arch_gba::THUMB;
+use arch_common::registers::gba::THUMB;
 use ir_core::{
     ast::{Endian, Function, Op, RegId, Term, Width},
     provenance::Address,

@@ -114,7 +114,7 @@ fn names_only_exports_cannot_smuggle_link_evidence() -> Result {
     index.exports = Some(table);
     matrix(&index, &[
         ("hidden summary", |i| i.exports.as_mut().expect("exports").symbols[0].summary =
-            Some(ir_analysis::effects::ExportSummary::dispatch_only(&arch_x86::WIN64))),
+            Some(ir_analysis::effects::ExportSummary::dispatch_only(&arch_common::abi::WIN64))),
         ("hidden table", |i| i.exports.as_mut().expect("exports").tables.push(crate::DispatchTable {
             base: 0x4000, bits: 64, big_endian: false, targets: vec![i.functions[0].entry],
         })),
@@ -268,7 +268,7 @@ fn static_only_rows_cannot_certify_registers_or_semantic_exports() -> Result {
     ], &[("--function","reader"),("--function","leaf"),("--list-functions","")])?;
     index.exports = Some(crate::ExportTable { image: (0x1000,0x6000), summaries_included: true, tables:vec![], symbols:vec![crate::Export {
         name:Some("reader".into()), entry:Some(entry), ordinal:None, forward:None,
-        summary:Some(ExportSummary::dispatch_only(&arch_x86::WIN64)),
+        summary:Some(ExportSummary::dispatch_only(&arch_common::abi::WIN64)),
     }] });
     static_only_mutations(&index)?;
     index.header.semantic_contract.placement = crate::ImagePlacement::Pe32Plus {
@@ -330,7 +330,7 @@ fn static_only_mutations(index: &Index) -> Result {
         ("spurious preservation", |i| i.functions[0].preserved.push(1)),
         ("spurious overwrite", |i| i.functions[0].must_write_regs.push(1)),
         ("semantic export", |i| {
-            let (_, scheme) = ExportSummary::opaque_declared(&arch_x86::WIN64).import(&[]).expect("interface");
+            let (_, scheme) = ExportSummary::opaque_declared(&arch_common::abi::WIN64).import(&[]).expect("interface");
             i.exports.as_mut().expect("exports").symbols[0].summary = Some(ExportSummary::new(&Default::default(), &scheme));
         }),
     ], &[("--function","reader")])
@@ -467,7 +467,7 @@ fn sparse_forwarded_ranges_require_an_independent_seed() -> Result {
     let fact = RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar");
     for cycle in [false,true] {
         let mut index = fixture(&["seed","one","two","last"]);
-        index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"gba",arch_gba::AAPCS.name,Default::default());
+        index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"gba",arch_common::abi::AAPCS.name,Default::default());
         index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
         for dst in 1..=3 {
             let from = if cycle && dst == 1 { 3 } else { dst-1 };
@@ -485,7 +485,7 @@ fn sparse_forwarded_ranges_require_an_independent_seed() -> Result {
                 else { crate::CallArgValue::Param { reg:0,off:0,arithmetic:Default::default() } } });
         }
         let roots = BTreeMap::from([(index.functions[0].entry.into(),"seed".into())]);
-        crate::numeric::join(&mut index.functions,&arch_gba::AAPCS,&roots,None,true,
+        crate::numeric::join(&mut index.functions,&arch_common::abi::AAPCS,&roots,None,true,
             (&ir_passes::ReadOnlyImage::new(&[])?,None),Default::default());
         assert_eq!(index.functions[3].caller_ranges.is_none(),cycle);
         sparse_function(&index,"last",if cycle { 3 } else { 4 })?;
@@ -605,7 +605,7 @@ fn primary_and_structural_leaf_partition_roundtrip() -> Result {
     let source = leaf.entry;
     call(leaf, 0, source, primary.entry);
     leaf.transitive_globals = GlobalFootprint::unknown();
-    crate::whole::append_partition(&mut index.functions, leaves, &arch_x86::WIN64);
+    crate::whole::append_partition(&mut index.functions, leaves, &arch_common::abi::WIN64);
 
     let mut bytes = vec![];
     index.write(&mut bytes)?;
@@ -855,7 +855,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     row.installed_tables.clone_from(&tables);
     row.installations.extend(p.installations());
     row.installed_return = Some(Box::new(p));
-    let mut summary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_x86::WIN64);
+    let mut summary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_common::abi::WIN64);
     summary.flow = Some(Box::new(flow));
     index.exports = Some(crate::ExportTable {image:(0x1000,0x6000),summaries_included:true,tables,symbols:vec![crate::Export {
         name:Some("produce".into()),entry:Some(producer),ordinal:None,forward:None,summary:Some(summary),
@@ -1317,7 +1317,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
     let row = &mut index.functions[0];
     row.confined_loads[0] = row.indirect_sites.as_ref().expect("sites")[0].confined_load(reader).expect("buffer");
     let mut exported = index.clone();
-    let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_x86::WIN64);
+    let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_common::abi::WIN64);
     let returned = exported.functions[1].confined_return.as_ref().expect("return");
     let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: factory,
         installed: None,
@@ -1329,7 +1329,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
             name: Some("make".into()), entry: Some(factory), ordinal: None, forward: None, summary: Some(summary) }] });
     matrix(&exported, &[
         ("undeclared argument extent from declared body", |i| {
-            let mut ordinary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_x86::WIN64);
+            let mut ordinary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_common::abi::WIN64);
             ordinary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
                 entry: i.functions[1].entry, stamps: vec![], fresh: None,
                 installed: None,
@@ -1676,7 +1676,7 @@ fn exported_flow(i: &mut Index) -> &mut ir_analysis::codeptr::flow::ExportFlow {
 
 fn numeric() -> Index {
     let mut index = fixture(&["value", "caller"]);
-    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name, Default::default());
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name, Default::default());
     let fact = RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 7)).expect("scalar");
     let row = &mut index.functions[0];
     row.inputs.push(0);
@@ -1698,7 +1698,7 @@ fn numeric() -> Index {
     call(caller, 0, caller.entry, target);
     caller.calls[0].args.push(crate::CallSiteArg { register: 0, value: crate::CallArgValue::Const { v: 7 } });
     let roots = BTreeMap::from([(caller.entry.into(), caller.name.clone())]);
-    crate::numeric::join(&mut index.functions, &arch_gba::AAPCS, &roots, None, true,
+    crate::numeric::join(&mut index.functions, &arch_common::abi::AAPCS, &roots, None, true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
     assert!(index.functions[0].caller_ranges.as_ref().expect("observed").callers_closed);
     index.objects.push(ObjectName { base: 0x2000, size: 4, name: "Counter".into(), ..Default::default() });
@@ -1742,19 +1742,19 @@ fn full_object_views_validate_directory_and_rows() -> Result {
 
 #[test]
 fn section_split_pointer_exposes_an_otherwise_closed_helper() -> Result {
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let mut index = fixture(&["helper","root"]);
     index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"x86",abi.name,Default::default());
     let reg = abi.args[0].0;
     let fact = RegisterFact::new(reg,AbsVal::constant(ir_core::ast::Width::B64,7)).expect("scalar");
     let helper = &mut index.functions[0];
-    helper.entry = Pc(arch_x86::LONG.0,0x401140);
+    helper.entry = Pc(arch_common::registers::x86::LONG.0,0x401140);
     helper.inputs.push(reg);
     helper.caller_arguments.push(crate::CallerArgument { register:reg,sites:1,value:Some(fact),constants:vec![7],
         origins:vec![],origins_truncated:false,constants_truncated:false,nonconstant_sites:0 });
     let target = helper.entry;
     let root = &mut index.functions[1];
-    root.entry = Pc(arch_x86::LONG.0,0x401200);
+    root.entry = Pc(arch_common::registers::x86::LONG.0,0x401200);
     call(root,0,root.entry,target);
     root.call_observations.push((0,target,reg,Some(fact)));
     root.calls[0].args.push(crate::CallSiteArg { register:reg,value:crate::CallArgValue::Const { v:7 } });
@@ -1784,7 +1784,7 @@ fn sparse_numeric_exposures_include_unrelated_bodies() -> Result {
     let mut index = numeric();
     index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
     let roots = BTreeMap::from([(index.functions[1].entry.into(),"caller".into())]);
-    let join = |index:&mut Index| crate::numeric::join(&mut index.functions,&arch_gba::AAPCS,&roots,None,true,
+    let join = |index:&mut Index| crate::numeric::join(&mut index.functions,&arch_common::abi::AAPCS,&roots,None,true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"),None),Default::default());
     join(&mut index);
     let reference = crate::DataRef { addr:0x1000,source:None };
@@ -1805,7 +1805,7 @@ fn sparse_dependency_plans_bind_to_the_validated_source() -> Result {
     // Unrelated bodies must never be needed for a one-caller numeric join.
     index.functions.extend((0..32).map(|i| FunctionSummary { entry: Pc(0,0x3000+i*4), ..Default::default() }));
     let roots = BTreeMap::from([(index.functions[1].entry.into(), "caller".to_string())]);
-    crate::numeric::join(&mut index.functions, &arch_gba::AAPCS, &roots, None, true,
+    crate::numeric::join(&mut index.functions, &arch_common::abi::AAPCS, &roots, None, true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
     // Jointly forged source and cache: full admission and any targeted
     // decode of the writer must reject it. An empty plan reads no writer.

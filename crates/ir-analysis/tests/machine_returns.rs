@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Abi, Lifter, ReturnAddress, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
-use arch_mips::{MIPS, MIPS_FR1, O32};
-use arch_x86::{LONG, SYSV, X86};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
+use arch_common::registers::mips::{MIPS, MIPS_FR1};
+use arch_common::abi::O32;
+use arch_common::registers::x86::LONG;
+use arch_common::abi::SYSV;
+use arch_x86::X86;
 use ir_analysis::{
     analyze,
     discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectTargets, Limits, ObservedTargetKind, ObservedTargets, discover_with_observed},

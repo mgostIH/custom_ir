@@ -1,9 +1,15 @@
 use std::collections::BTreeSet;
 
 use arch_common::{Abi, Lifted, Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
-use arch_mips::{MIPS, O32, Vr4300};
-use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
+use arch_common::registers::x86::LONG;
+use arch_common::abi::SYSV;
+use arch_x86::assume_canonical_memory_and_control_targets;
 use ir_analysis::discover::{
     DiagnosticKind, Discovery, IndirectRequest, IndirectTargets, Limits, discover,
 };

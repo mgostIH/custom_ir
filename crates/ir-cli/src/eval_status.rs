@@ -2,7 +2,8 @@
 use std::{collections::{BTreeMap, BTreeSet}, mem, sync::Arc};
 
 use arch_common::Lifted;
-use arch_x86::{AF, CF, OF, PF, SF, UNDEFINED_FLAGS, ZF};
+use arch_common::registers::x86::{AF, CF, OF, PF, SF, ZF};
+use arch_x86::UNDEFINED_FLAGS;
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, Edge, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
     provenance::{Provenance, Site, SourceInst},

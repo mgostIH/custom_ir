@@ -1,7 +1,8 @@
 use std::{io::Write, path::{Path, PathBuf}};
 
 use ir_index::WorkspaceSession;
-use ir_runtime::{Arch, Coord, RuntimeEvent, StopReport, engines::{DifferentialReport, Divergence, ProbePlanOptions, plan_probes}};
+use arch_common::MachineTarget;
+use ir_runtime::{Coord, RuntimeEvent, StopReport, engines::{DifferentialReport, Divergence, ProbePlanOptions, plan_probes}};
 use serde::Deserialize;
 
 use crate::{elf, format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
@@ -170,12 +171,12 @@ pub(crate) struct DiffArgs {
 }
 
 pub(crate) struct DiffRun {
-    pub arch: Arch,
+    pub arch: MachineTarget,
     pub report: DifferentialReport,
 }
 
 pub(crate) struct DivergeRun {
-    pub arch: Arch,
+    pub arch: MachineTarget,
     pub divergence: Option<Divergence>,
     pub events_a: usize,
     pub events_b: usize,
@@ -198,9 +199,10 @@ pub(crate) fn write_plan(session: &mut WorkspaceSession, args: PlanArgs, format:
         include_global_writes: args.include_global_writes,
         ..ProbePlanOptions::default()
     };
-    let isa = &session.header().semantic_contract.isa;
-    let arch = [Arch::X86_64, Arch::Gba, Arch::MipsO32].into_iter()
-        .find(|arch| arch.isa() == isa).ok_or_else(|| format!("unsupported runtime ISA {isa}"))?;
+    let contract = &session.header().semantic_contract;
+    let profile = arch_common::TargetProfile::for_format(contract.isa.parse()?, arch_common::BinaryFormat::Raw)
+        .ok_or("unsupported runtime ISA")?;
+    let arch = MachineTarget::bind(profile, contract.abi.parse()?).map_err(|e| e.to_string())?;
     let index = session.report_snapshot()?;
     let specs = plan_probes(index, &options);
     render::write_plan(arch, &specs, index, &options, format, out)

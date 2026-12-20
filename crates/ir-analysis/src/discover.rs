@@ -7,7 +7,7 @@ mod thunk;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use arch_common::{Abi, Lifted};
+use arch_common::{Abi, InteriorFacts, Lifted};
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}};
 use ir_passes::{ReadOnlyImage, cfg};
 
@@ -908,27 +908,17 @@ struct DecodedWindow {
 
 const MAX_INTERIOR_PROBE_WINDOWS: usize = 32;
 
-/// Bounded BFS proving that every path from an intra-function Thumb `bl`
-/// target cannot observe the incoming link register and positively reaches a
-/// `pop {rN}; bx rN` epilogue (returned in the set so `Local::recover` verifies
-/// every one as `MachineReturn` on the grown graph).
-///
-/// An arbitrary `WriteReg(lr, _)` (e.g. `mov lr, r3; b wrapper`) does NOT
-/// terminate the probe. Only a direct `bl` (which unconditionally overwrites
-/// `lr` with its own constant resume address) permits its own internal `lr`
-/// read, and the probe continues along `call.resume` to require a verified
-/// enclosing-function exit there too.
-fn probe_interior_branch<D>(
+/// Bounded traversal of authenticated interior paths. A direct overwrite
+/// permits following the resume, never assuming that the callee returns.
+/// Every candidate exit must prove MachineReturn on the grown graph.
+fn interior_exits<D>(
     input: &mut Inputs<'_, '_, '_, '_, D>,
     entry: Address,
     target: Address,
-    lr: RegId,
 ) -> Option<BTreeSet<Address>>
 where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 {
     let same_function = input.tails.same_function?;
-    let sp = input.abi.stack_pointer;
-    let pc_reg = input.abi.program_counter;
     let mut epilogues = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -952,110 +942,31 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         if unit.function.blocks.is_empty() || !unit.function.params.is_empty() {
             return None;
         }
-        if unit.function.blocks.len() == 1
-            && let Some(reg) = popped
-            && matches!(unit.exits.transfer, arch_common::Transfer::Jump)
-            && matches!(unit.function.blocks[0].term, Term::IndirectJump { .. })
-            && is_bare_bx(&unit.function.blocks[0], reg, lr, sp, pc_reg)
-        {
-            epilogues.insert(at);
-            continue;
-        }
-        let direct_call = unit.exits.direct_call();
-        if let Some(call) = direct_call {
-            // A Thumb BL pair writes its own constant prefix into LR before reading
-            // LR to form the target, then writes `call.resume | 1` into LR. Follow
-            // `call.resume` rather than trusting the overwrite alone.
-            if call.original_target.is_some()
-                || unit.function.blocks.len() != 1
-                || !unit.function.blocks[0].insts.iter().all(|inst| !matches!(
-                    inst.op,
-                    Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..)
-                        | Op::DeviceWrite(..) | Op::ReadInput(..) | Op::Havoc(_)
-                ))
-            {
-                return None;
+        let next_pop = match unit.facts.interior {
+            InteriorFacts::RegisterExit { reg } if popped == Some(reg) => {
+                epilogues.insert(at);
+                continue;
             }
-            let mut bl_lr_written = false;
-            for inst in &unit.function.blocks[0].insts {
-                match inst.op {
-                    Op::ReadReg(reg, _) if reg == lr && !bl_lr_written => return None,
-                    Op::WriteReg(reg, _) if reg == lr => bl_lr_written = true,
-                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
-                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
-                    | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
-                    | Op::Fp(_) | Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)
-                    | Op::WriteMem(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
-                    | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
-                }
+            InteriorFacts::DirectLink { resume, overwrites_before_read: true } => {
+                let call = unit.exits.direct_call()?;
+                if call.original_target.is_some() || call.resume != resume { return None; }
+                queue.push_back((resume, None));
+                continue;
             }
-            if !bl_lr_written {
-                return None;
-            }
-            queue.push_back((call.resume, None));
-            continue;
-        }
+            InteriorFacts::Ordinary { reads_incoming_link: false, popped } => popped,
+            InteriorFacts::Unsupported | InteriorFacts::Ordinary { .. }
+            | InteriorFacts::DirectLink { .. } | InteriorFacts::RegisterExit { .. } => return None,
+        };
         let (_, exits) = cfg::window_exits(at, &unit).ok()?;
         let sequential = Address { pc: at.pc.checked_add(unit.len as u64)?, ..at };
         let mut local_seen = BTreeSet::new();
         let mut local_q = VecDeque::new();
-        let mut sp_vals = BTreeSet::new();
-        let mut sp_loaded = BTreeSet::new();
         local_q.push_back(BlockId(0));
         while let Some(bid) = local_q.pop_front() {
             if !local_seen.insert(bid) {
                 continue;
             }
             let block = unit.function.blocks.get(bid.0 as usize)?;
-            let mut pop_count = 0usize;
-            let mut pop_reg = None;
-            let mut bad_pop = false;
-            for inst in &block.insts {
-                match inst.op {
-                    Op::ReadReg(reg, _) => {
-                        if reg == lr {
-                            return None;
-                        }
-                        if reg == sp && let Some(res) = inst.results.first() {
-                            sp_vals.insert(res.id);
-                        }
-                    }
-                    Op::ReadMem(access) => {
-                        if access.width == input.abi.pointer_width
-                            && let Some(Operand::Value(addr)) = inst.args.first()
-                            && sp_vals.contains(addr)
-                            && let Some(res) = inst.results.first()
-                        {
-                            sp_loaded.insert(res.id);
-                        }
-                    }
-                    Op::WriteReg(reg, _) => {
-                        if reg != lr && reg != sp && Some(reg) != pc_reg {
-                            if let Some(Operand::Value(val)) = inst.args.first()
-                                && sp_loaded.contains(val)
-                            {
-                                pop_count += 1;
-                                pop_reg = Some(reg);
-                            } else {
-                                bad_pop = true;
-                            }
-                        }
-                    }
-                    Op::WriteMem(_) => {
-                        bad_pop = true;
-                    }
-                    Op::Barrier(_)
-                    | Op::Trap(_)
-                    | Op::DeviceRead(..)
-                    | Op::DeviceWrite(..)
-                    | Op::ReadInput(..)
-                    | Op::Havoc(_) => return None,
-                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
-                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
-                    | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
-                    | Op::Fp(_) => {}
-                }
-            }
             match &block.term {
                 Term::Jump(edge) => {
                     local_q.push_back(edge.block);
@@ -1066,9 +977,6 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
                 }
                 Term::IndirectJump { .. } => {
                     let mut found_exit = false;
-                    let next_pop = (unit.function.blocks.len() == 1 && !bad_pop && pop_count == 1 && !unit.exits.is_jump())
-                        .then_some(pop_reg)
-                        .flatten();
                     for &(exit_bid, next) in &exits {
                         if exit_bid == bid {
                             found_exit = true;
@@ -1085,26 +993,6 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         }
     }
     (!epilogues.is_empty()).then_some(epilogues)
-}
-
-/// True iff `block` is a bare interworking `bx reg` (no memory, traps, calls,
-/// or reads of any register other than `reg`).
-fn is_bare_bx(block: &Block, reg: RegId, lr: RegId, sp: RegId, pc_reg: Option<RegId>) -> bool {
-    let mut read_target = false;
-    for inst in &block.insts {
-        match inst.op {
-            Op::ReadReg(r, _) if r == reg => read_target = true,
-            Op::WriteReg(r, _) if Some(r) == pc_reg => {}
-            Op::WriteReg(r, w) if r != reg && r != lr && r != sp && w == Width::B1 => {}
-            Op::Extract { .. } | Op::Select | Op::Binary(_) | Op::ZExt(_) | Op::Const(_) => {}
-            Op::Unary(_) | Op::Adc | Op::Sbb | Op::Concat | Op::SExt(_) | Op::Trunc(_)
-            | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
-            | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
-            | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
-            | Op::DeviceWrite(..) => return false,
-        }
-    }
-    read_target
 }
 
 fn decode_raw(
@@ -1170,10 +1058,9 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     let mut interior = None;
     if let Some(call) = call
         && call.original_target.is_none()
-        && input.abi.name == "aapcs"
-        && address.context.0 == 1
+        && let InteriorFacts::DirectLink { resume, overwrites_before_read: true } = unit.facts.interior
+        && resume == call.resume
         && call.target.context == address.context
-        && let arch_common::ReturnAddress::Interwork { reg: lr } = input.abi.return_address
         && let Some(same_function) = input.tails.same_function
         && !refused_interior.contains(&address)
         && call.target != entry
@@ -1183,7 +1070,7 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         && let source = view::source_address(&unit.provenance, Site::Term(call.block), address)
         && input.observed.targets(source).next().is_none()
         && hints_at(input.hints, source).is_empty()
-        && let Some(epilogues) = probe_interior_branch(input, entry, call.target, lr)
+        && let Some(epilogues) = interior_exits(input, entry, call.target)
         && view::fits(input.abi.pointer_width, call.target.pc)
         && view::fits(input.abi.pointer_width, call.resume.pc)
         && unit.function.blocks.get(call.block.0 as usize)
@@ -2045,7 +1932,7 @@ struct Round {
 #[cfg(test)]
 #[test]
 fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(), String> {
-    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
     // mov rax,[rsp]; mov [rsp+8],rax; mov [rcx],rdx;
     // mov rax,[rsp+8]; add rsp,8; jmp rax.
     let bytes = [0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x11,
@@ -2053,7 +1940,7 @@ fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
     for (contract, private) in [(frame::FrameContract::AbiPrivateLocals, true),
         (frame::FrameContract::StrictFlatMemory, false)] {
-        let found = discover_scoped(&[entry], &arch_x86::WIN64, &[], Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::WIN64, &[], Limits::default(), |_, address| {
             use arch_common::Lifter;
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
                 .filter(|slice| !slice.is_empty()) else { return Ok(None) };
@@ -2068,14 +1955,14 @@ fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(
 #[test]
 fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -> Result<(), String> {
     use arch_common::Lifter;
-    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
     // mov eax,[rip+disp]; cmp eax,4; ja default; jmp [rax*8+0x2000]; default: ret
     let bytes = [0x8b, 5, 0, 0x20, 0, 0, 0x83, 0xf8, 4, 0x77, 7, 0xff, 0x24, 0xc5, 0, 0x20, 0, 0, 0xc3];
     let targets: BTreeSet<_> = (0..5).map(|i| Address { pc: 0x4000 + 16 * i, ..entry }).collect();
     let words: Vec<_> = targets.iter().flat_map(|t| t.pc.to_le_bytes()).collect();
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
     for (len, admitted) in [(0, true), (39, true), (40, false), (40, true)] {
-        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words[..len])], Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::SYSV, &[(0x2000, &words[..len])], Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|i| bytes.get(i as usize..))
                 .filter(|s| !s.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
@@ -2096,7 +1983,7 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
     // mapping. A section boundary halfway through must precede folding.
     for size in [4,8] {
         let code = [0xff,0x15,0xfa,0x0f,0,0,0xc3];
-        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
             let Some(bytes) = address.pc.checked_sub(entry.pc).and_then(|i| code.get(i as usize..))
                 .filter(|s| !s.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes }).map(Some)
@@ -2120,7 +2007,7 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
             assert_eq!(req.readonly, &[(0x2000, &words[..size])]);
             Ok(IndirectTargets::default())
         };
-        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|i| code.get(i as usize..))
                 .filter(|s| !s.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
@@ -2143,7 +2030,7 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
 #[test]
 fn unchecked_local_table_stops_at_first_untrusted_word_without_closing_jump() -> Result<(), String> {
     use arch_common::Lifter;
-    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
     // jmp [rax*8+0x2000]; mov eax,1; ret; mov eax,2; ret.
     let bytes = [0xff, 0x24, 0xc5, 0, 0x20, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3];
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
@@ -2156,7 +2043,7 @@ fn unchecked_local_table_stops_at_first_untrusted_word_without_closing_jump() ->
         (0x100d, 0x2008, 0), // Competing data boundary before the second word.
     ] {
         let data: Vec<_> = [0x1007u64, barrier, 0x100d].into_iter().flat_map(u64::to_le_bytes).collect();
-        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &data)], Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::SYSV, &[(0x2000, &data)], Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
                 .filter(|slice| !slice.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
@@ -2179,7 +2066,7 @@ fn unchecked_local_table_stops_at_first_untrusted_word_without_closing_jump() ->
 #[test]
 fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> Result<(), String> {
     use arch_common::Lifter;
-    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
     for (bounded, extent_known, hole, negative) in [
         (false, true, false, false), (true, true, false, false), (true, false, false, false),
@@ -2194,7 +2081,7 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
         let data: Vec<_> = [first, first + 6].into_iter()
             .flat_map(|pc| ((pc as i32) - if negative { 0x2004 } else { 0x2000 }).to_le_bytes()).collect();
         let readonly = if hole { [(0x2004, &data[4..])] } else { [(0x2000, data.as_slice())] };
-        let found = discover_scoped(&[entry], &arch_x86::SYSV, &readonly, Limits::default(), |_, address| {
+        let found = discover_scoped(&[entry], &arch_common::abi::SYSV, &readonly, Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|off| bytes.get(off as usize..))
                 .filter(|slice| !slice.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
@@ -2237,7 +2124,7 @@ mod interior_thumb_bl_tests {
         let lifter = arch_gba::Gba;
         discover_scoped(
             &[entry],
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             &[],
             Limits::default(),
             |_, at| {
@@ -2257,8 +2144,8 @@ mod interior_thumb_bl_tests {
 
     #[test]
     fn conditional_interior_bl_to_call_and_epilogue_rewrites_to_jump() -> Result<(), String> {
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
-        let callee = Address { context: arch_gba::THUMB, pc: 0x0800_2000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_1000 };
+        let callee = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_2000 };
         // 0x1000: push {r4, lr}
         // 0x1002: bl 0x1008  (interior target: cmp r0, #0; beq.n 0x1010; bl callee; 0x1010: pop {r4}; pop {r0}; bx r0)
         // 0x1006: movs r0, #1
@@ -2296,7 +2183,7 @@ mod interior_thumb_bl_tests {
 
     #[test]
     fn interior_bl_to_bx_lr_helper_or_unproved_pop_bx_stays_call() -> Result<(), String> {
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_1000 };
         // Case 1: real interior helper returning via `bx lr` (reads lr!).
         let mut bx_lr = Vec::new();
         emit_u16(&mut bx_lr, 0xb510); // push {r4, lr}
@@ -2327,8 +2214,8 @@ mod interior_thumb_bl_tests {
 
     #[test]
     fn interior_bl_with_mov_lr_does_not_drop_call_or_resume() -> Result<(), String> {
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
-        let wrapper = Address { context: arch_gba::THUMB, pc: 0x0800_2000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_1000 };
+        let wrapper = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_2000 };
         // 0x1000: push {r4, lr}
         // 0x1002: bl 0x1008  (interior target: mov lr, r3; b.n out-of-extent? simulate with bl -> mov lr, r3; bl external? No, b.n to external wrapper!)
         // 0x1006: movs r0, #1
@@ -2350,7 +2237,7 @@ mod interior_thumb_bl_tests {
 
     #[test]
     fn interior_bl_rollback_frees_speculative_blocks_for_real_resume() -> Result<(), String> {
-        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_1000 };
         let lifter = arch_gba::Gba;
         // 0x1000: bl 0x1006 (speculatively probed: 0x1006 pop {r0}; 0x1008 bx r0)
         // 0x1004: movs r0, #1 (resume block!)
@@ -2367,7 +2254,7 @@ mod interior_thumb_bl_tests {
         let end = entry.pc + code.len() as u64;
         let found = discover_scoped(
             &[entry],
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             &[],
             Limits { max_blocks_per_function: 3, ..Limits::default() },
             |_, at| {

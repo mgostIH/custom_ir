@@ -7,7 +7,7 @@ fn proof(program: &str, source: Source, helper: Option<&str>) -> Result<Certific
 }
 
 fn proof_crossing(program: &str, source: Source, helper: Option<&str>, preserves: impl Fn(Address, RegId) -> bool) -> Result<Certificates, String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let body = local_abi(at(10), program, abi)?.flow.expect("catalog");
     let f = parse(&format!("fn @local() -> () {{ entry: {program} }}"))?;
     ir_core::verify::verify(&f).map_err(|e| e.to_string())?;
@@ -34,7 +34,7 @@ const STAMP: &str = "write_mem[bv64, le, align=1] %p, 0x4000:bv64";
 
 #[test]
 fn frame_reload_preserves_the_saved_register_premise_but_not_an_exact_size() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let prefix = "%sp: bv64 = read_reg[4, bv64]
         %cell: bv64 = sub %sp, 16:bv64
         %push: bv64 = sub %sp, 80:bv64
@@ -71,7 +71,7 @@ fn frame_reload_preserves_the_saved_register_premise_but_not_an_exact_size() -> 
 
 #[test]
 fn virtual_init_and_buffer_publication_require_intact_fresh_slots() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let function = |text: &str| parse(&format!("fn @local() -> () {{ entry: {text} }}"));
     for (known, delta, off, suffix, allowed) in [
         (true, 8, 0, "", true),
@@ -408,7 +408,7 @@ const RELOADED_DISPATCH: &str = "%sp: bv64 = read_reg[4, bv64]
 fn retry_uses_untouched_saved_lanes_on_cold_and_replayed_components() -> Result<(), String> {
     use crate::whole::{BuildOptions, build_exporting};
     use ir_analysis::discover::{Discovery, Limits};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let op = Allocation::Allocate { bytes: 1, count: None, result: 0, nullable: true, zeroed: false, exclusive: true };
     let allocators = BTreeMap::from([(at(1), op)]);
     let declared = BTreeMap::from([(at(1), parse("fn @allocate() -> () { entry:
@@ -497,7 +497,7 @@ fn only_literal_null_can_join_a_fresh_result() -> Result<(), String> {
 
 #[test]
 fn demanded_export_distinguishes_no_seed_from_an_observing_callee() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let owner = at(10);
     let program = format!("{ALLOCATE}\n{STAMP}\nwrite_reg[1, bv64] %p\ncall 0:bv32, 2:bv64, done\ndone: write_reg[0, bv64] %p\nret");
     let body = parse(&format!("fn @factory() -> () {{ entry: {program} }}"))?;
@@ -537,7 +537,7 @@ fn demanded_export_distinguishes_no_seed_from_an_observing_callee() -> Result<()
 
 #[test]
 fn earlier_escape_and_returned_generation_have_independent_rejections() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let owner = at(10);
     let program = format!("{ALLOCATE}
         write_mem[bv64, le, align=1] 0x5000:bv64, %p
@@ -581,7 +581,7 @@ fn fresh_walk_distinguishes_work_depth_and_helper_visits() -> Result<(), String>
         let failure = proof(&program, birth(), Some(helper))?.rejection.expect("helper budget");
         assert_eq!((failure.owner, failure.reason), (at(2), expected));
     }
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let mut f = parse(&format!("fn @factory() -> () {{ entry: {ALLOCATE}\nwrite_reg[0, bv64] %p\nret }}"))?;
     let insts = &mut f.blocks[1].insts;
     insts.resize(32768, insts[1].clone());
@@ -681,7 +681,7 @@ fn multi_block_constructor_requires_every_arm_to_preserve_and_not_publish() -> R
 
 #[test]
 fn nested_direct_borrow_propagates_aliases_and_vetoes_publication() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let program = format!("{ALLOCATE}\nwrite_reg[1, bv64] %p\ncall 0:bv32, 2:bv64, next\nnext: ret");
     let middle = "call 0:bv32, 3:bv64, next\nnext: ret";
     let function = |text: &str| parse(&format!("fn @local() -> () {{ entry: {text} }}"));
@@ -753,12 +753,12 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
         let catalog = [caller, unused];
         let mut transport = Transport::default();
         let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
-        transport.certify(options, &arch_x86::WIN64, &joined, &items, &catalog, &[vec![0], vec![1]],
+        transport.certify(options, &arch_common::abi::WIN64, &joined, &items, &catalog, &[vec![0], vec![1]],
             &BTreeMap::from([(owner, 0), (at(30), 1)]), |entry| {
                 assert_eq!(entry, owner, "undemanded result was re-lifted");
                 Some(body.clone())
             });
-        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), transport);
+        resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(), transport);
         let row = &joined.records[&owner][0];
         assert_eq!(row.evidence.fresh.is_some(), expected, "{row:?}");
         assert_eq!(row.targets, if expected { vec![method.into()] } else { vec![] });

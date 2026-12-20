@@ -1,6 +1,6 @@
-use arch_gba::{ARM, PC, THUMB, cpu::{Mode, RegisterFile}, trace::Cpu};
+use arch_common::registers::gba::{ARM, PC, THUMB};
+use arch_gba::{cpu::{Mode, RegisterFile}, trace::Cpu};
 use ir_core::{ast::{Bits, RegId, Width}, provenance::Address};
-
 const THUMB_BIT: u32 = 0x20;
 const IRQ_MASK: u32 = 0x80;
 const IRQ_MODE: u32 = 0x12;

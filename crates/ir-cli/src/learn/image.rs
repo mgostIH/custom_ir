@@ -31,7 +31,7 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
             return Err("--n64 with --project is only for a legacy admitted ROM table".into());
         }
         let mut setup = Setup::default();
-        bind_coordinates(c, &arch_mips::O32, &mut setup)?;
+        bind_coordinates(c, &arch_common::abi::O32, &mut setup)?;
         let (Some(rom), Some(table)) = (rom, &c.table) else {
             return Err("--project requires --n64 and an admitted ROM table".into());
         };
@@ -39,7 +39,8 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
         if c.abi.is_some_and(|abi| abi != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
         c.abi = Some(wire::Abi::O32);
         let program = crate::n64::learning::load(Path::new(&rom), Path::new(&dir), table, &c.assume_disjoint)?;
-        setup.targets.extend(program.bodies.keys().map(|&pc| (Address { pc, context: arch_mips::MIPS }, pc)));
+        setup.lifted = true;
+        setup.targets.extend(program.bodies.keys().map(|&pc| (Address { pc, context: arch_common::registers::mips::MIPS }, pc)));
         return Ok((program, setup, format));
     }
     if let Some(rom) = rom {

@@ -100,7 +100,7 @@ fn request(pc: u64, src: &str, method: ExactMethod) -> Request {
     let program = Program::supplied(
         at(pc),
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         parse(src).expect("parse body"),
     )
     .expect("verify original");
@@ -177,7 +177,7 @@ fn admitted_replay_uses_the_original_nested_calls_not_the_bare_model() {
 #[test]
 fn admitted_writes_survive_paired_cuts_and_failed_induction_replays_from_entry() -> Result<(), Refusal> {
     use ir_sat::{compare::{Contract,Proof,Verdict,compare},equiv::RamLimits};
-    let root = Program::supplied(at(0),MachineKind::GbaAapcs,&arch_gba::AAPCS,parse("fn @root() -> bv8 {
+    let root = Program::supplied(at(0),MachineKind::GbaAapcs,&arch_common::abi::AAPCS,parse("fn @root() -> bv8 {
         entry:
             write_mem[bv8, le, align=1] 16:bv64, 0:bv8
             jump head
@@ -270,7 +270,7 @@ fn machine(base: u64, word: u32) -> Request {
     let image = [word.to_le_bytes(), 0xe3a0_0001_u32.to_le_bytes()].concat();
     let program = Program::lift(
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         &arch_gba::Gba,
         base,
         &image,
@@ -329,7 +329,7 @@ fn admitted_arguments_bind_replay_and_normal_projection() -> Result<(), Refusal>
 fn executable_mapping_binds_offset_length_mode_and_exclusions() -> Result<(), String> {
     let file = [0xe3a0_0001u32.to_le_bytes(); 3].concat();
     let entry = at(0x0800_0004);
-    let map = |start: usize,end: usize| Program::mapped(MachineKind::GbaAapcs, &arch_gba::AAPCS,
+    let map = |start: usize,end: usize| Program::mapped(MachineKind::GbaAapcs, &arch_common::abi::AAPCS,
         &arch_gba::Gba, 0x0800_0000 + start as u64, (&file,0x0800_0000,&file[start..end]), entry, &[entry]);
     let full = map(0,12)?;
     for clipped in [map(0,8)?,map(4,12)?,full.clone().restrict_code([(entry,entry.pc+4)])?] {
@@ -341,32 +341,23 @@ fn executable_mapping_binds_offset_length_mode_and_exclusions() -> Result<(), St
 
 #[test]
 fn boundaries_follow_machine_token_rules() {
-    use arch_common::{CodePointerKind, ReturnAddress, call::ReturnBoundary};
-    use ir_core::ast::Endian;
-    let mut abi = arch_gba::AAPCS;
-    let interwork = ReturnBoundary::from_abi(&abi, at(0x1000)).expect("interworking return");
-    assert_eq!(interwork.decode(0x1002), Some(at(0x1000)));
-    assert_eq!(interwork.decode(0x1003), Some(Pc(1, 0x1002).into()));
-    abi.code_pointer = CodePointerKind::X86Long;
-    abi.return_address = ReturnAddress::Stack {
-        context: ContextId(0),
-        endian: Endian::Little,
+    use arch_common::{MachineTarget, call::ReturnStorage};
+    let boundary = |target: MachineTarget| {
+        let pc = target.pc(ContextId(0), 0x1000).expect("entry");
+        target.return_boundary(pc).expect("machine boundary")
     };
-    abi.pointer_width = Width::B64;
-    abi.call_return_stack_adjust = 8;
-    let stack = ReturnBoundary::from_abi(&abi, at(0x1000)).expect("stack return");
-    assert!(matches!(stack, ReturnBoundary::StackSlot { adjust: 8, .. }));
-    assert!(stack.decode(1 << 48).is_none());
-    abi.call_return_stack_adjust = 0;
-    assert!(ReturnBoundary::from_abi(&abi, at(0x1000)).is_err());
-    abi.code_pointer = CodePointerKind::MipsO32;
-    abi.return_address = ReturnAddress::Link {
-        reg: RegId(31),
-        contexts: &[ContextId(0)],
-    };
-    let link = ReturnBoundary::from_abi(&abi, at(0x1008)).expect("O32 link");
-    assert_eq!(link.decode(0x1008), Some(at(0x1008)));
-    assert!(link.decode(0x1009).is_none());
+    let interwork = boundary(MachineTarget::GBA);
+    for (raw, expected) in [(0x1002, at(0x1000)), (0x1003, Pc(1, 0x1002).into())] {
+        let token = interwork.capture(raw).expect("token");
+        assert_eq!(interwork.decode(token).expect("return").address(), expected);
+    }
+    let stack = boundary(MachineTarget::X86_WIN64);
+    assert!(matches!(stack.storage(), ReturnStorage::Stack { adjust: 8, .. }));
+    assert!(stack.capture(1 << 48).is_err());
+    let link = boundary(MachineTarget::MIPS_O32);
+    let token = link.capture(0x1008).expect("aligned");
+    assert_eq!(link.decode(token).expect("return").address(), at(0x1008));
+    assert!(link.capture(0x1009).is_err());
 }
 #[test]
 fn exact_methods_and_public_route() {
@@ -440,7 +431,7 @@ fn mutation_03_context() {
     r.program = Program::supplied(
         Pc(1, 4).into(),
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         parse(RET).expect("parse return"),
     )
     .expect("alternate context");
@@ -451,7 +442,7 @@ fn mutation_04_abi() {
     let mut r = plain(ExactSmtUnsat);
     let p = Package::new(std::slice::from_ref(&r));
     for i in 0..5 {
-        let mut abi = arch_gba::AAPCS;
+        let mut abi = arch_common::abi::AAPCS;
         match i {
             0 => abi.call_stack_home += 8,
             1 => abi.call_return_stack_adjust += 8,
@@ -768,7 +759,7 @@ fn mutation_22_replay_budget() {
     r.program = Program::supplied(
         at(4),
         MachineKind::GbaAapcs,
-        &arch_gba::AAPCS,
+        &arch_common::abi::AAPCS,
         parse("fn @loop() -> () {entry: jump again\nagain: jump again}").expect("loop body"),
     )
     .expect("verified loop");

@@ -1,5 +1,6 @@
 //! Folded literal-pool reads stay out of the whole-program index's global accesses.
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_analysis::discover::{Discovery, Limits};
 use ir_core::{
     ast::BlockId,

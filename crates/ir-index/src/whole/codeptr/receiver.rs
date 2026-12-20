@@ -532,7 +532,7 @@ mod tests {
         let loader = LeafVtables { word: &word, leaf_end: &|_| None };
         let veneers = BTreeMap::new();
         let trampolines = Evaluations::new(&veneers, 0);
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let block = BlockId(0);
         for (contract, save, scoped) in [
             (AbiPrivateLocals, "add %sp, 40:bv64", false), // Just beyond the incoming home.
@@ -612,7 +612,7 @@ mod tests {
         };
         use ir_core::{ast::ContextId, provenance::{Site, SourceInst}, text::parse};
 
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let at = |pc| Address { context: ContextId(0), pc };
         let (owner, helper) = (at(0x4000), at(0x5000));
         let call_block = BlockId(0);

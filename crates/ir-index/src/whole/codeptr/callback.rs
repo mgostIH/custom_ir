@@ -885,7 +885,7 @@ mod tests {
         let data = ReadOnlyImage::new(&spans)?;
         let trampolines = BTreeMap::new();
         let evaluations = Evaluations::new(&trampolines, 0);
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         for align in [8, 16] {
             let body = parse(&format!("fn @reader() -> () {{
             entry:
@@ -1036,7 +1036,7 @@ mod tests {
                 row.kind = crate::SiteKind::TrampolineCall;
                 items.get_mut(&owner).expect("reader").facts.sites[0].transfer = Some(Transfer::Trampoline(at(0x300)));
             }
-            super::super::flow::resolve(&[],&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),Default::default());
+            super::super::flow::resolve(&[],&items,&mut joined,&arch_common::abi::WIN64,&image,None,None,&|_| Default::default(),Default::default());
             assert_eq!(joined.records[&owner][0].evidence.writer_accounting.is_some(),!veneer);
             assert_eq!(joined.callback_checks.contains_key(&owner),!veneer);
         }

@@ -1,9 +1,7 @@
-use arch_gba::{
-    THUMB,
-    bus::{Region, region},
+use arch_common::registers::gba::THUMB;
+use arch_gba::{bus::{Region, region},
     hardware::{IO_BASE, Label},
-    trace::{Bus, Cpu, Step, Trace},
-};
+    trace::{Bus, Cpu, Step, Trace},};
 use ir_core::{ast::{Access, Bits, Endian, Width}, provenance::Address};
 use ir_eval::{Event, Exit, MachineEnv};
 use ir_sat::concolic::Inputs;

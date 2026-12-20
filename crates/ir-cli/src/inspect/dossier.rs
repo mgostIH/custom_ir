@@ -8,7 +8,7 @@ use ir_core::{ast::{Function, Width}, verify::verify};
 use ir_passes::{ReadOnlyImage, saturate, simplify};
 use ir_sat::dossier::sample_facts;
 
-use super::target::Target;
+use arch_common::MachineTarget;
 
 pub(super) fn hardware(address: u32) -> bool {
     matches!(region(address), Region::Io | Region::Palette | Region::Vram | Region::Oam | Region::GamePakSave)
@@ -19,11 +19,8 @@ fn gba_label(address: u64, width: Width) -> Option<String> {
     Some(Label(address, width.bits().div_ceil(8)).to_string())
 }
 
-pub(super) fn hardware_map(target: Target) -> Option<&'static HardwareLookup<'static>> {
-    match target {
-        Target::Gba => Some(&gba_label),
-        Target::X86 | Target::Win64 => None,
-    }
+pub(super) fn hardware_map(target: MachineTarget) -> Option<&'static HardwareLookup<'static>> {
+    if target.profile().isa() == arch_common::Isa::Gba { Some(&gba_label) } else { None }
 }
 
 pub(crate) fn indexed_hardware(isa: &str) -> Option<ir_index::driver::HardwareNames<'static>> {
@@ -89,15 +86,19 @@ pub(super) fn rows(out: &[u8]) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
     use arch_common::{Abi, Lifter, Window};
-    use arch_gba::{AAPCS, Gba, THUMB};
-    use arch_x86::{LONG, SYSV, assume_canonical_memory_and_control_targets};
+    use arch_common::abi::AAPCS;
+    use arch_common::registers::gba::THUMB;
+    use arch_gba::Gba;
+    use arch_common::registers::x86::LONG;
+    use arch_common::abi::SYSV;
+    use arch_x86::assume_canonical_memory_and_control_targets;
     use ir_analysis::{analyze_with_readonly, discover::{Limits, discover}, frame::FrameContract};
 use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
     use ir_core::provenance::Address;
     use ir_passes::MemoryContract;
 
     fn render(
-        target: Target, abi: &Abi<'_>, lifter: impl Lifter, entry: Address, code: &[u8],
+        target: MachineTarget, abi: &Abi<'_>, lifter: impl Lifter, entry: Address, code: &[u8],
         align: u64, readonly: &[(u64, &[u8])],
     ) -> Result<Vec<u8>, String> {
         let limits = Limits::default();
@@ -122,7 +123,7 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
             abi_name: target.identity().1,
             abi,
             image: Image {
-                origin: target.fixture_origin(),
+                origin: crate::inspect::target::fixture_origin(target),
                 readonly_contract: Default::default(),
                 digest: None,
                 placement: ir_index::ImagePlacement::Unmapped,
@@ -149,8 +150,8 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
         let entry = Address { context: THUMB, pc: 0x0800_0000 };
         let literal = 0x0400_0130u32.to_le_bytes();
         let readonly = [(entry.pc + code.len() as u64, literal.as_slice())];
-        let first = render(Target::Gba, &AAPCS, Gba, entry, &code, 2, &readonly)?;
-        assert_eq!(first, render(Target::Gba, &AAPCS, Gba, entry, &code, 2, &readonly)?);
+        let first = render(MachineTarget::GBA, &AAPCS, Gba, entry, &code, 2, &readonly)?;
+        assert_eq!(first, render(MachineTarget::GBA, &AAPCS, Gba, entry, &code, 2, &readonly)?);
         let rows = rows(&first);
         let header = &rows[0];
         assert_eq!(header["format"], FORMAT);
@@ -178,7 +179,7 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
         // movzx eax, word ptr [0x04000130]; ret
         let code = [0x0f, 0xb7, 0x04, 0x25, 0x30, 0x01, 0x00, 0x04, 0xc3];
         let entry = Address { context: LONG, pc: 0x0800_0000 };
-        let data = render(Target::X86, &SYSV, assume_canonical_memory_and_control_targets(), entry, &code, 1, &[])?;
+        let data = render(MachineTarget::X86_SYSV, &SYSV, assume_canonical_memory_and_control_targets(), entry, &code, 1, &[])?;
         let rows = rows(&data);
         assert_eq!(rows[0]["supplements"]["hardware_mapper"], false);
         let origin = rows[0]["image"]["origin"].as_str().expect("fixture source");

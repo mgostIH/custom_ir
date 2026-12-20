@@ -1,11 +1,11 @@
 //! Recover a bounded reset machine's persistent tuple and post-tick outputs.
-use arch_common::ReturnAddress as AbiReturn;
+use arch_common::{MachineTarget, ReturnAddress as AbiReturn, call::ReturnStorage};
 use ir_core::{
     ast::{Access, Bits, BlockId, ContextId, Endian, Function, Op, Operand, RegId, Term, Width},
     provenance::{Address, Site},
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
-use ir_sat::machine::{Domain, Location, ReturnAddress, StackReturn};
+use ir_sat::machine::{Domain, Location, ResetPolicy, TickReturn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -108,7 +108,7 @@ fn resolve_cell(coords: Coordinates<'_>, width: u16, abi: Option<wire::Abi>, reg
                     return Err("relative cell crosses the ABI address gap or exceeds the ABI pointer width".into());
                 }
             } else if matches!(abi, Some(wire::Abi::Sysv | wire::Abi::Win64)) {
-                if ![base, start, end].into_iter().all(arch_x86::canonical)
+                if ![base, start, end].into_iter().all(arch_common::registers::x86::canonical)
                     || base >> 47 != start >> 47 || start >> 47 != end >> 47
                 {
                     return Err("relative cell exceeds the ABI canonical address range".into());
@@ -710,7 +710,7 @@ struct Machine<'a> {
     program: &'a Program,
     exe: BTreeMap<u64, Executable<'a>>,
     registers: BTreeMap<RegId, u64>,
-    return_address: ReturnAddress,
+    return_address: TickReturn,
     result: RegId,
     states: Vec<(Location, Width)>,
     observe: Vec<(Location, Width)>,
@@ -756,7 +756,7 @@ fn call_alias(abi: Option<wire::Abi>, addr: Address) -> Option<Address> {
 
 fn key(abi: Option<wire::Abi>, addr: Address) -> u64 {
     if abi == Some(wire::Abi::Aapcs) {
-        addr.pc | u64::from(addr.context == arch_gba::THUMB)
+        addr.pc | u64::from(addr.context == arch_common::registers::gba::THUMB)
     } else {
         addr.pc
     }
@@ -788,23 +788,6 @@ impl<'a> Machine<'a> {
         }
         let abi = c.abi.map(wire::Abi::frame);
         let link = c.link_register.as_ref().map(|r| r.resolve(c.abi).map(RegId)).transpose()?;
-        let return_address = match abi.map(|a| a.return_address) {
-            Some(AbiReturn::Stack { context, endian }) => {
-                if link.is_some() { return Err("link_register does not apply to a stack return ABI".into()); }
-                if c.big_endian != (endian == Endian::Big) { return Err("contract endianness conflicts with stack ABI".into()); }
-                let a = abi.ok_or("stack return requires ABI")?;
-                ReturnAddress::Stack(StackReturn {
-                    sp: a.stack_pointer, width: a.pointer_width, endian, context,
-                    adjust: a.call_return_stack_adjust, alignment: 16, sentinel: STACK_RETURN,
-                })
-            }
-            Some(AbiReturn::Link { reg, .. }) => ReturnAddress::Link(link.unwrap_or(reg)),
-            Some(AbiReturn::Interwork { reg }) if setup.lifted => ReturnAddress::Interwork {
-                reg: link.unwrap_or(reg), arm: arch_gba::ARM, thumb: arch_gba::THUMB,
-            },
-            Some(AbiReturn::Interwork { reg }) => ReturnAddress::Link(link.unwrap_or(reg)),
-            None | Some(AbiReturn::None) => ReturnAddress::Link(link.ok_or("link_register or a return ABI is required")?),
-        };
         let result = c.result_register.as_ref().map(|r| r.resolve(c.abi).map(RegId)).transpose()?
             .or_else(|| abi.and_then(|a| a.results.first().copied())).ok_or("result_register or an ABI is required")?;
         let mut registers = c.reset_registers(c.abi)?;
@@ -830,6 +813,42 @@ impl<'a> Machine<'a> {
         {
             return Err("expected an admitted entry or 1..64 admitted handlers".into());
         }
+        let root = setup.entry.unwrap_or_else(|| p.handlers[0]);
+        let context = contexts[&root];
+        let return_address = match abi.map(|a| a.return_address) {
+            Some(AbiReturn::Link { reg, .. } | AbiReturn::Interwork { reg }) if !setup.lifted =>
+                TickReturn::SyntheticLink { reg: link.unwrap_or(reg), context },
+            None | Some(AbiReturn::None) => TickReturn::SyntheticLink {
+                reg: link.ok_or("link_register or a return ABI is required")?, context,
+            },
+            Some(AbiReturn::Stack { .. } | AbiReturn::Link { .. } | AbiReturn::Interwork { .. }) => {
+                let model = c.abi.ok_or("missing machine ABI")?;
+                let image = match model {
+                    wire::Abi::O32 => MachineTarget::MIPS_O32,
+                    wire::Abi::Aapcs => MachineTarget::GBA,
+                    wire::Abi::Sysv => MachineTarget::X86_SYSV,
+                    wire::Abi::Win64 => MachineTarget::X86_WIN64,
+                };
+                let target = if setup.lifted { image } else {
+                    let profile = arch_common::TargetProfile::for_format(image.profile().isa(), arch_common::BinaryFormat::Raw)
+                        .ok_or("invalid raw image")?;
+                    MachineTarget::bind(profile, image.abi_id()).map_err(|e| e.to_string())?
+                };
+                let pc = target.pc(context, 0).map_err(|e| e.to_string())?;
+                let boundary = target.return_boundary(pc).map_err(|e| e.to_string())?;
+                match boundary.storage() {
+                    ReturnStorage::Stack { endian, .. } => {
+                        if link.is_some() { return Err("link_register does not apply to a stack return ABI".into()); }
+                        if c.big_endian != (endian == Endian::Big) { return Err("contract endianness conflicts with stack ABI".into()); }
+                    }
+                    ReturnStorage::Link { reg } => {
+                        if link.is_some_and(|r| r != reg) { return Err("link_register conflicts with image ABI".into()); }
+                    }
+                }
+                let reset = ResetPolicy { sentinel: STACK_RETURN, alignment: target.abi().entry_stack_congruence().modulus };
+                TickReturn::Machine { boundary, reset }
+            }
+        };
         let mut cells = Vec::new();
         let mut locations = Vec::new();
         let mut axes = Vec::new();
@@ -862,17 +881,17 @@ impl<'a> Machine<'a> {
             memory.push((i.address, width, i.value));
             locations.push((Location::Ram(i.address), width));
         }
-        if let ReturnAddress::Stack(stack) = return_address {
-            let start = *registers.entry(stack.sp).or_insert(STACK_SP);
-            stack.after(start)?;
+        if let Some((sp, width, _, adjust, reset)) = return_address.stack() {
+            let start = *registers.entry(sp).or_insert(STACK_SP);
+            reset.after(start, adjust)?;
             if p.bodies.contains_key(&STACK_RETURN) || setup.targets.keys().any(|at| at.pc == STACK_RETURN)
                 || p.immutable.iter().chain(&setup.initial_data)
                     .any(|(b, d)| overlaps_span(Cell { address: STACK_RETURN, width: 8 }, STACK_RETURN, *b, d))
             {
                 return Err("stack return sentinel overlaps the image or admitted code".into());
             }
-            memory.push((start, stack.width, STACK_RETURN));
-            locations.push((Location::Ram(start), stack.width));
+            memory.push((start, width, reset.sentinel));
+            locations.push((Location::Ram(start), width));
         }
         // Explicit reset bindings win over initial image data and default registers.
         setup.registers.append(&mut registers);
@@ -900,7 +919,6 @@ impl<'a> Machine<'a> {
             }
             ram.push(cell);
         }
-        let root = setup.entry.unwrap_or_else(|| p.handlers[0]);
         return_address.validate_reset(&registers, &states, &cells, contexts[&root], &p.bodies, &setup.tails)?;
         let exe = p
             .bodies
@@ -941,7 +959,7 @@ impl<'a> Machine<'a> {
                     continue;
                 };
                 let kind = if let Some(body) = p.bodies.get(&dest) {
-                    if setup.lifted || result_is_state || !observe.is_empty() || matches!(return_address, ReturnAddress::Stack(_)) {
+                    if setup.lifted || result_is_state || !observe.is_empty() || return_address.stack().is_some() {
                         Helper::Execute
                     } else if let Some(&known) = mode.get(&dest) {
                         known
@@ -952,7 +970,7 @@ impl<'a> Machine<'a> {
                     if result_is_state {
                         return Err("an abstract helper result cannot overwrite the state register".into());
                     }
-                    if matches!(return_address, ReturnAddress::Stack(stack) if stack.sp == result) {
+                    if matches!(return_address.storage(), ReturnStorage::Stack { sp, .. } if sp == result) {
                         return Err("an abstract helper result cannot overwrite the ABI stack pointer".into());
                     }
                     Helper::Assumed
@@ -1024,11 +1042,11 @@ impl<'a> Machine<'a> {
     }
 
     fn stack_frame(&self, bus: &Bus<'_>, token: u64, parent: Option<&StackFrame>) -> Result<Option<StackFrame>, String> {
-        let ReturnAddress::Stack(stack) = self.return_address else { return Ok(None); };
-        let entry = bus.host.regs.get(&stack.sp).copied().unwrap_or_default();
-        let after = stack.after(entry)?;
-        if parent.is_some_and(|p| after > p.entry || token == stack.sentinel)
-            || bus.read(Cell { address: entry, width: stack.width.bits() }, stack.endian)? != token
+        let Some((sp, width, endian, adjust, reset)) = self.return_address.stack() else { return Ok(None); };
+        let entry = bus.host.regs.get(&sp).copied().unwrap_or_default();
+        let after = reset.after(entry, adjust)?;
+        if parent.is_some_and(|p| after > p.entry || token == reset.sentinel)
+            || bus.read(Cell { address: entry, width: width.bits() }, endian)? != token
         {
             return Err("ABI stack slot does not hold a pushed continuation return PC".into());
         }
@@ -1047,14 +1065,14 @@ impl<'a> Machine<'a> {
             return Err("state-mutating call depth exceeded".into());
         }
         let read_reg = |bus: &Bus<'_>, reg| bus.host.regs.get(&reg).copied().unwrap_or(0);
-        let token = match self.return_address {
-            ReturnAddress::Link(reg) | ReturnAddress::Interwork { reg, .. } => read_reg(bus, reg),
-            ReturnAddress::Stack(_) => stack.as_ref().ok_or("missing stack boundary")?.token,
+        let token = match self.return_address.storage() {
+            ReturnStorage::Link { reg } => read_reg(bus, reg),
+            ReturnStorage::Stack { .. } => stack.as_ref().ok_or("missing stack boundary")?.token,
         };
-        let returned = self.return_address.target(token, self.context(pc));
+        let returned = self.return_address.target(token)?;
         let check_sp = |bus: &Bus<'_>, tail: bool| {
-            if let (ReturnAddress::Stack(abi), Some(frame)) = (self.return_address, &stack)
-                && read_reg(bus, abi.sp) != if tail { frame.entry } else { frame.after }
+            if let (ReturnStorage::Stack { sp, .. }, Some(frame)) = (self.return_address.storage(), &stack)
+                && read_reg(bus, sp) != if tail { frame.entry } else { frame.after }
             {
                 return Err("ABI stack pointer mismatch at return or tail transfer".into());
             }
@@ -1085,7 +1103,7 @@ impl<'a> Machine<'a> {
                         return Err("non-terminator call".into());
                     };
                     let &(dest, _) = self.calls.get(&(pc, at)).ok_or("unclassified helper")?;
-                    let callee_stack = if matches!(self.return_address, ReturnAddress::Stack(_)) {
+                    let callee_stack = if self.return_address.stack().is_some() {
                         let resume = *self.setup.continuations.get(&(pc, at)).ok_or("stack call requires continuation PC provenance")?;
                         self.stack_frame(bus, resume, stack.as_ref())?
                     } else {
@@ -1100,8 +1118,8 @@ impl<'a> Machine<'a> {
                             self.invoke((dest, callee_stack), bus, letter, events, fuel, depth + 1)?
                         }
                         Helper::Disjoint | Helper::Private | Helper::Assumed => {
-                            if let (ReturnAddress::Stack(abi), Some(frame)) = (self.return_address, callee_stack) {
-                                bus.host.regs.insert(abi.sp, frame.after);
+                            if let (ReturnStorage::Stack { sp, .. }, Some(frame)) = (self.return_address.storage(), callee_stack) {
+                                bus.host.regs.insert(sp, frame.after);
                             }
                             bus.host.regs.insert(self.result, letter[self.predicates[&(pc, at)]]);
                         }

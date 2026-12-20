@@ -263,7 +263,7 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
     let index = scratch.0.join("contexts.index");
     let trace = scratch.0.join("contexts.trace");
     let sha = "e".repeat(40);
-    let mut contract = ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
+    let mut contract = ir_index::SemanticContract::new(&sha,"gba",arch_common::abi::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base:0 });
     // Link order need not match synthetic address order.
     contract.linked_exports.push(ir_index::whole::LinkedLibrary {
@@ -342,7 +342,7 @@ fn audit_comparison_budget_rejects_large_cross_products() {
     let sites = (0..256).map(|i| IndirectRecord { block: Some(i), source: Some(Pc(0,0x1000)),
         kind:SiteKind::ComputedCall, origin:SiteOrigin::Field, completeness:Completeness::Open,
         location:None, reason:None, targets:vec![], evidence:Default::default() }).collect();
-    Index { header: Header { semantic_contract:ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
+    Index { header: Header { semantic_contract:ir_index::SemanticContract::new(&sha,"gba",arch_common::abi::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base:0x1000 }), ..Default::default() },
         functions:vec![FunctionSummary { name:"owner".into(), entry:Pc(0,0x1000), blocks:256, ops:512,
             transitive_globals: ir_index::GlobalFootprint::unknown(),

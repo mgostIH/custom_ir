@@ -1,6 +1,7 @@
 use ir_core::ast::RegId;
 
-use crate::{AddrSpan, Arch, Coord, RuntimeError};
+use arch_common::MachineTarget;
+use crate::{AddrSpan, Coord, RuntimeError};
 
 pub const MAX_MEM_SLICE_BYTES: u32 = 64 * 1024;
 pub const MAX_PROJECTIONS_PER_PROBE: usize = 32;
@@ -83,16 +84,16 @@ impl ProbeSpec {
         Ok(())
     }
 
-    pub fn validate_for_arch(&self, arch: Arch) -> Result<(), RuntimeError> {
+    pub fn validate_for_arch(&self, arch: MachineTarget) -> Result<(), RuntimeError> {
         self.validate()?;
         for projection in &self.projections {
             match projection {
                 Projection::Regs(regs) => for &reg in regs {
-                    let width = arch.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+                    let width = arch.bank().width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
                     if matches!(self.trigger, Trigger::CallBoundary(_)) && width.bits() > 64 { return Err(RuntimeError::InvalidProbe); }
                 },
                 Projection::ReceiverVptr { reg, .. } | Projection::MemSlice { base: reg, .. } => {
-                    if !arch.is_gpr(*reg) { return Err(RuntimeError::InvalidProbe); }
+                    if !arch.bank().is_gpr(*reg) { return Err(RuntimeError::InvalidProbe); }
                 }
                 Projection::Count | Projection::TransferTarget | Projection::WriteDelta => {}
             }

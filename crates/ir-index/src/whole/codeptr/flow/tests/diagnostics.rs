@@ -13,7 +13,7 @@ fn frontier(item: CatalogEntry, block: BlockId, capped: bool) -> Result<(FlowLos
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     if capped { joined.records.get_mut(&owner).expect("owner")[0].evidence.scan_incomplete = true; }
-    resolve(&[item], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+    resolve(&[item], &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let notes = joined.leaf_relays.remove(&owner).unwrap_or_default();
     let row = &joined.records[&owner][0];
     let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("frontier");
@@ -35,7 +35,7 @@ fn unmapped_big_endian_words_report_origins_without_admitting_targets() {
     let items = BTreeMap::from([(owner,reader)]);
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(),0),
         &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
-    diagnose_unmapped(&mut joined,&items,&arch_mips::O32);
+    diagnose_unmapped(&mut joined,&items,&arch_common::abi::O32);
     let losses = &joined.losses[&owner];
     assert_eq!(losses[0].coordinate,Some(cell));
     assert_eq!(losses[0].blocker,Blocker::MutableRegistrationLookup);
@@ -56,7 +56,7 @@ fn writable_only_and_unmapped_dispatch_share_slot_diagnostics() -> Result<(),Str
                 access:Access { width,endian:Endian::Little,align:1 },vptr:None,linked_table:None }) });
     }
     let items = BTreeMap::from([(owner,reader)]);
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for mapped in [false,true] {
         let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
             &|_| true,&|_| false,mapped.then_some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
@@ -74,7 +74,7 @@ fn writable_only_and_unmapped_dispatch_share_slot_diagnostics() -> Result<(),Str
 
 #[test]
 fn collection_and_admission_limits_survive_site_encoding() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let mut f = parse("fn @caller() -> () { entry: write_reg[3, bv64] 0:bv64\ncall 0:bv32, 2:bv64, out\nout: ret }")?;
     let mut large = f.clone();
     large.blocks.resize(4097, f.blocks[1].clone());
@@ -119,7 +119,7 @@ fn operand_depth_and_stack_search_are_distinct() -> Result<(), String> {
     deep.push_str("call 0:bv32, %v129, done\ndone: ret");
     search.push_str("%target: bv64 = read_mem[bv64, le, align=1] %cell\ncall 0:bv32, %target, done\ndone: ret");
     for (text, id, reason) in [(deep, 0, BudgetKind::OperandDepth), (search, 129, BudgetKind::StackSearch)] {
-        let (loss, _) = frontier(local_abi(at(1), &text, &arch_x86::WIN64)?, BlockId(id), false)?;
+        let (loss, _) = frontier(local_abi(at(1), &text, &arch_common::abi::WIN64)?, BlockId(id), false)?;
         assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(reason)));
     }
     Ok(())
@@ -183,7 +183,7 @@ fn stack_rejections_identify_exposure_and_saved_register_roots() -> Result<(), S
             %value: bv64 = read_mem[bv64, le, align=1] %slot
             call 0:bv32, %value, done
           done: ret");
-        let (loss, notes) = frontier(local_abi(at(1), &text, &arch_x86::WIN64)?, BlockId(0), false)?;
+        let (loss, notes) = frontier(local_abi(at(1), &text, &arch_common::abi::WIN64)?, BlockId(0), false)?;
         assert!(notes.iter().any(|d| d.starts_with(&format!("stack-reject bb0 {reason}"))), "{notes:?}");
         if reason == "exposed" { assert_eq!(loss.stack_interval, Some((-16, -8))); }
         if reason == "fp_untracked" { assert_eq!(loss.store, Some(at(4).into())); }
@@ -200,7 +200,7 @@ fn register_and_parameter_queues_have_distinct_frontiers() -> Result<(), String>
     registers.push_str("%target: bv64 = read_reg[1, bv64]\ncall 0:bv32, %target, done\ndone: ret");
     params.push_str("call 0:bv32, %p33, done\ndone: ret");
     for (program, block, tag) in [(registers,129,BudgetKind::RegisterQueue), (params,33,BudgetKind::ParameterQueue)] {
-        let (loss, _) = frontier(local_abi(at(1), &program, &arch_x86::WIN64)?, BlockId(block), false)?;
+        let (loss, _) = frontier(local_abi(at(1), &program, &arch_common::abi::WIN64)?, BlockId(block), false)?;
         assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(tag)));
     }
     Ok(())
@@ -216,7 +216,7 @@ fn exhausted_store_addresses_cannot_supply_fallback_aliases_or_payloads() -> Res
     depth.push_str("%address: bv64 = add %p24, 8:bv64");
     for (text, id, reason) in [(queue, 129, BudgetKind::RegisterQueue), (depth, 0, BudgetKind::OperandDepth)] {
         let text = format!("{text}\nwrite_mem[bv64, le, align=1] %address, 0x4000:bv64\nret");
-        let body = local_abi(at(1), &text, &arch_x86::WIN64)?.flow.expect("catalog");
+        let body = local_abi(at(1), &text, &arch_common::abi::WIN64)?.flow.expect("catalog");
         let store = &body.blocks[id].stores[0];
         let point = At { block: BlockId(id as u32), index: store.index };
         assert!(matches!(store.address_loss, Some((SliceFailure::Budget(tag), _)) if tag == reason));
@@ -275,7 +275,7 @@ fn refused_sibling(stores: &str, budget: BudgetKind) -> Result<(), String> {
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     joined.prefixes.insert(0x2000, leaf::Run::immutable(vec![owner, method]));
-    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+    resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let row = &joined.records[&owner][0];
     assert!(row.evidence.scan_incomplete && !row.evidence.target_set_incomplete, "{row:?}");
     assert_eq!(row.virtual_word(), None);
@@ -335,7 +335,7 @@ fn guarded_jump_factory_notes_use_the_published_block() -> Result<(), String> {
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     let mut transport = Transport::default();
     transport.facts.rejections.insert((owner, BlockId(0)), "fresh escape".into());
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), transport);
     let site = &joined.records[&owner][0];
     assert_eq!((site.block, site.completeness), (Some(1), Completeness::Open));
@@ -382,7 +382,7 @@ fn loss_emission_keeps_the_first_sites_in_inventory_order() -> Result<(), String
         origin: crate::SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
         reason: (id % 2 == 0).then_some(IndirectReason::JoinBudgetCapped), targets: Vec::new(), evidence: Default::default(),
     }).collect());
-    resolve(&[], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+    resolve(&[], &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let notes = &joined.losses[&owner];
     assert!(notes.iter().filter_map(|loss| loss.block).eq(0..cap as u32));
     Ok(())
@@ -400,7 +400,7 @@ fn exposed_reload_is_the_store_address_frontier() -> Result<(), String> {
         %m: bv64 = read_mem[bv64, le, align=1] %v
         call 0:bv32, %m, done
       done: ret";
-    let (loss, notes) = frontier(local_abi(at(1), program, &arch_x86::WIN64)?, BlockId(0), false)?;
+    let (loss, notes) = frontier(local_abi(at(1), program, &arch_common::abi::WIN64)?, BlockId(0), false)?;
     assert_eq!((loss.instruction, loss.stack_interval), (Some(3), Some((-16,-8))), "{notes:?}");
     assert!(notes.iter().any(|s| s.contains("stack-reject bb0 exposed at=bb0:3")));
     Ok(())
@@ -471,7 +471,7 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         let opts = BuildOptions { reusable: Some("fixture"), jobs, reuse, declared: Some(&declared), declared_allocators: Some(&allocators),
             frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
         let image = [(0x7000, &[0; 8][..])];
-        let (functions, profile, products) = build_exporting(&entries, &arch_x86::WIN64, &image, Limits::default(), opts, load)?;
+        let (functions, profile, products) = build_exporting(&entries, &arch_common::abi::WIN64, &image, Limits::default(), opts, load)?;
         let table = crate::ReuseTable { fingerprint: "fixture".into(), schedule: products.schedule, components: products.components,
             evicted: products.evicted, evaluations_refused: products.evaluations_refused, ..Default::default() };
         let mut semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());

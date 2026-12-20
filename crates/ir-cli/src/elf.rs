@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1, static_to_file};
-use arch_x86::LONG;
+use arch_common::registers::x86::LONG;
 use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
 use object::{
@@ -160,15 +160,15 @@ impl Executable {
             return Err("--base places a position-independent executable; this one has fixed addresses".into());
         }
         let validate_base = |base: u64| {
-            if !base.is_multiple_of(0x1000) || !arch_x86::canonical(base) {
+            if !base.is_multiple_of(0x1000) || !arch_common::registers::x86::canonical(base) {
                 return Err(format!("load base {base:#x} is not a canonical page address"));
             }
             Ok(())
         };
         let place_at = |base: u64, VAddr(vaddr): VAddr, len: u64| -> Result<VAddr, String> {
-            let start = base.checked_add(vaddr).filter(|&a| arch_x86::canonical(a));
+            let start = base.checked_add(vaddr).filter(|&a| arch_common::registers::x86::canonical(a));
             match start.and_then(|s| s.checked_add(len).map(|end| (s, end))) {
-                Some((start, end)) if end == start || arch_x86::canonical(end - 1) => Ok(VAddr(start)),
+                Some((start, end)) if end == start || arch_common::registers::x86::canonical(end - 1) => Ok(VAddr(start)),
                 _ => Err(format!("segment at {vaddr:#x} does not fit the canonical address space at base {base:#x}")),
             }
         };
@@ -540,7 +540,7 @@ impl Executable {
             .filter(|s| s.undefined && !s.weak && !s.indirect && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
         let first = end.checked_add(1 << 20).map(|a| a & !((1 << 20) - 1)).ok_or("no room above the image for imports")?;
         let bound: BTreeMap<String, u64> = names.into_iter().zip(0..).map(|(name, n)| (name.to_owned(), first + n * IMPORT_STRIDE)).collect();
-        if bound.values().next_back().is_some_and(|&last| !arch_x86::canonical(last + IMPORT_STRIDE)) {
+        if bound.values().next_back().is_some_and(|&last| !arch_common::registers::x86::canonical(last + IMPORT_STRIDE)) {
             return Err("imports do not fit the canonical address space".into());
         }
         // A weak import may be null; an indirect function's slot holds what its resolver returns.

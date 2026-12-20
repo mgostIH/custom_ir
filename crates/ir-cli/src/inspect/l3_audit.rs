@@ -140,12 +140,12 @@ mod tests {
 
     #[test]
     fn auxiliary_windows_cannot_preempt_either_primary_recovery() -> Result<(), String> {
-        let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
         let solver = SolverBudget::new(1, ir_sat::resolve::RESOLVER_TICKS);
         let mut output = None;
         let code = [0xe8, 1, 0, 0, 0, 0xc3, 0xc3];
         Audit { solver: &solver, output: &mut output }.run_with(Source {
-            entry, abi: &arch_x86::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &BTreeMap::new(),
+            entry, abi: &arch_common::abi::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &BTreeMap::new(),
             limits: Limits { max_functions: 1, ..Limits::default() }, tails: Tails::REFUSED, resolve_indirect: false, restrict_support: false,
         }, false, 4, |_,_,at| {
             arch_x86::X86.lift(Window { address:at, bytes:&code[(at.pc-entry.pc) as usize..] }).map(Some)
@@ -159,12 +159,12 @@ mod tests {
 
     #[test]
     fn both_projections_keep_a_residual_target_when_the_shared_solver_budget_expires() -> Result<(), String> {
-        let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
         let mut output = None;
         let solver = SolverBudget::new(1, ir_sat::resolve::RESOLVER_TICKS);
         let bodies = BTreeMap::new();
         Audit { solver: &solver, output: &mut output }.run(Source {
-            entry, abi: &arch_x86::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &bodies,
+            entry, abi: &arch_common::abi::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &bodies,
             limits: Limits::default(), tails: Tails::REFUSED, resolve_indirect: true, restrict_support: false,
         }, |_, at| {
             (at == entry).then(|| arch_x86::X86.lift(Window { address: entry, bytes: &[0xff, 0xe7] })).transpose()

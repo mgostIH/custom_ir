@@ -1,7 +1,9 @@
 //! Checked Emerald instruction windows and independent machine, dispatch, and type views.
 use crate::ROM;
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::Gba;
 use ir_core::{
     ast::*,
     provenance::{Address, Provenance},
@@ -506,7 +508,7 @@ fn thumb_bl(pc: u64, target: u64) -> Result<[u16; 2], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arch_gba::ARM;
+    use arch_common::registers::gba::ARM;
     use ir_eval::{Executable, Exit, memory::Ram};
     use std::collections::BTreeSet;
 

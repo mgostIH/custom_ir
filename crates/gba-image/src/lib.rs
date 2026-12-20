@@ -8,7 +8,7 @@ use std::{
 };
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{ARM, THUMB};
+use arch_common::registers::gba::{ARM, THUMB};
 use ir_core::{ast::ContextId, provenance::Address};
 use object::{
     Architecture, LittleEndian, Object, ObjectKind, ObjectSection, ObjectSymbol,

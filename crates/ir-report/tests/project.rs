@@ -1,5 +1,7 @@
 use arch_common::{Lifter, Window, image_sha1};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{analyze_with_readonly, discover::{DiagnosticKind, EdgeEvidence, Limits}, view::IrView, frame::FrameContract, project::{CodeRange, ObjectKind, Project, TargetKind, TargetOrigin}};
 use ir_report::{brief, dossier, dossier::Image, dossier::Input, dossier::Supplements};
 use ir_core::{ast::Term, memory::MemoryContract, provenance::Address};
@@ -237,7 +239,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
     dir.write("manifest.json", manifest.to_string());
     let width = |id| Gba.register(id).map(|register| register.width);
     let project = Project::load(&dir.0)?;
-    let bodies = project.declared_bodies(&arch_gba::AAPCS, &width)?;
+    let bodies = project.declared_bodies(&arch_common::abi::AAPCS, &width)?;
     assert_eq!(bodies.keys().copied().collect::<Vec<_>>(), [TARGET]);
     assert!(matches!(bodies[&TARGET].blocks.last().expect("declared body").term, Term::Return(_)));
 
@@ -267,7 +269,7 @@ fn declared_contracts_need_their_manifest_contract_and_a_body_they_can_name() ->
         let mut bad = contract.clone();
         for (key, value) in edit.as_object().expect("edit") { bad[key] = value.clone(); }
         dir.write("facts/contracts.jsonl", bad.to_string());
-        let error = Project::load(&dir.0)?.declared_bodies(&arch_gba::AAPCS, &width).expect_err("unbuildable body");
+        let error = Project::load(&dir.0)?.declared_bodies(&arch_common::abi::AAPCS, &width).expect_err("unbuildable body");
         assert!(error.contains(expected), "{error}");
     }
     Ok(())

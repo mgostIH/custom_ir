@@ -1,6 +1,7 @@
 use super::delegation::summarize_region;
 use super::summary::{AccessPath, DelegationLimits, Effects, ParameterAccess, RegionEffects, Transfers, Truncation};
-use arch_gba::{AAPCS, ARM};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
 use ir_core::{ast::Function, provenance::Address, text::parse};
 use std::collections::{BTreeMap, BTreeSet};
 

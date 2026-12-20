@@ -165,8 +165,8 @@ mod tests {
 
     #[test]
     fn recovered_arguments_are_not_reused_for_an_uncoupled_o32_bank() -> Result<(), String> {
-        let abi = &arch_mips::O32;
-        let entry = Address { context: arch_mips::MIPS, pc: 0x1000 };
+        let abi = &arch_common::abi::O32;
+        let entry = Address { context: arch_common::registers::mips::MIPS, pc: 0x1000 };
         let mut discovery = Discovery::default();
         discovery.functions.insert(entry, ir_core::text::parse("fn @leading_fp() -> () {
             entry: %arg: bv64 = read_reg[47, bv64]
@@ -191,7 +191,7 @@ mod tests {
         }));
         let mut discovery = Discovery::default();
         discovery.functions.insert(Address { context: ContextId(0), pc: 0 }, f);
-        match CalleeInputs::recover(&discovery, &arch_gba::AAPCS) {
+        match CalleeInputs::recover(&discovery, &arch_common::abi::AAPCS) {
             Err(error) => assert!(error.contains("register-transfer work budget"), "{error}"),
             Ok(_) => panic!("register-transfer work exhaustion must be reported"),
         }

@@ -1,7 +1,8 @@
 mod common;
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_mips::{HI, LO, MIPS, PC, UNPREDICTABLE_HI, UNPREDICTABLE_LO, Vr4300};
+use arch_common::registers::mips::{HI, LO, MIPS, PC};
+use arch_mips::{UNPREDICTABLE_HI, UNPREDICTABLE_LO, Vr4300};
 use common::run;
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram, trace::Request};

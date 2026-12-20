@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::Lifted;
-use arch_gba::AAPCS;
+use arch_common::abi::AAPCS;
 use ir_analysis::discover::{DiagnosticKind, EdgeEvidence, IndirectRequest, IndirectResolver, ResolverStop, discover};
 use ir_analysis::effects;
 use ir_core::{

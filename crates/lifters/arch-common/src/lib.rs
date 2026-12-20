@@ -1,9 +1,11 @@
 //! A lifter consumes one architectural instruction or ordered instruction bundle.
 use ir_core::{
-    ast::{Access, BlockId, ContextId, Endian, Function, RegId, Width},
-    provenance::{Address, Provenance},
+    ast::{Access, BlockId, ContextId, Endian, Function, Op, RegId, Term, TrapReason, Width},
+    provenance::{Address, Provenance, Site},
 };
+pub mod abi;
 pub mod annotation;
+pub mod registers;
 pub mod call;
 pub mod sha256;
 pub mod coord;
@@ -16,7 +18,35 @@ pub use coord::{
     RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
 };
 pub use fingerprint::{Sha1, image_sha1};
-pub use target::{ArchitecturePolicy, BinaryFormat, Isa, ProjectPolicy, TargetProfile};
+pub use target::{AbiId, BinaryFormat, Isa, MachineTarget, ProjectPolicy, TargetProfile};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InteriorFacts {
+    #[default]
+    Unsupported,
+    Ordinary { reads_incoming_link: bool, popped: Option<RegId> },
+    DirectLink { resume: Address, overwrites_before_read: bool },
+    RegisterExit { reg: RegId },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrapClass { Syscall, Architectural, Unmodeled }
+
+/// In a delayed bundle the final transfer belongs to the branch, not a
+/// second execution of it after the slot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InstructionPhases {
+    #[default]
+    Single,
+    Delayed,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LiftFacts {
+    pub interior: InteriorFacts,
+    pub traps: std::collections::BTreeMap<Site, TrapClass>,
+    pub instruction_phases: InstructionPhases,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Window<'a> {
@@ -30,6 +60,7 @@ pub struct Lifted {
     pub provenance: Provenance,
     pub annotations: Annotations,
     pub exits: Exits,
+    pub facts: LiftFacts,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
@@ -38,9 +69,30 @@ impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
         // Abstract IR has explicit jumps. Machine lifters distinguish those
         // from the implicit advancement they also encode as IndirectJump.
-        Self { function, provenance, annotations: Annotations::new(), len, exits: Exits::new(Transfer::Jump, [None; 2]) }
+        Self { function, provenance, facts: LiftFacts::default(), annotations: Annotations::new(), len, exits: Exits::new(Transfer::Jump, [None; 2]) }
     }
 
+    /// Classify both the trapping effect and its terminator. A decoder may
+    /// refine an exact instruction's trap to a syscall; provenance alone cannot.
+    pub fn with_traps(mut self, syscall: impl Fn(TrapReason) -> bool) -> Self {
+        let classify = |reason| {
+            if syscall(reason) { TrapClass::Syscall }
+            else if reason == TrapReason::Unimplemented { TrapClass::Unmodeled }
+            else { TrapClass::Architectural }
+        };
+        for (i, block) in self.function.blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            if let Term::TrapExit(reason) = block.term {
+                self.facts.traps.insert(Site::Term(id), classify(reason));
+            }
+            for (j, inst) in block.insts.iter().enumerate() {
+                if let Op::Trap(reason) = inst.op {
+                    self.facts.traps.insert(Site::Inst(id, j), classify(reason));
+                }
+            }
+        }
+        self
+    }
     pub fn with_annotations(mut self, annotations: Annotations) -> Self {
         self.annotations = annotations;
         self
@@ -239,7 +291,7 @@ impl CodePointerKind {
     pub fn decode(self, value: u64) -> Option<Address> {
         let profile = match self {
             Self::None => return None,
-            Self::X86Long => TargetProfile::x86_64_elf(),
+            Self::X86Long => TargetProfile::for_format(Isa::X86_64, BinaryFormat::Raw)?,
             Self::GbaInterwork => TargetProfile::gba_rom(),
             Self::MipsO32 => TargetProfile::mips_o32_n64(),
         };
@@ -276,7 +328,7 @@ impl StackCongruence {
 }
 
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Abi<'a> {
     /// Attribution for observations made under this register convention.
     pub name: &'a str,

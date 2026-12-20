@@ -43,11 +43,11 @@ pub(super) fn package(
         None => (
             Program::supplied(
                 Address {
-                    context: arch_gba::THUMB,
+                    context: arch_common::registers::gba::THUMB,
                     pc: 0,
                 },
                 MachineKind::GbaAapcs,
-                &arch_gba::AAPCS,
+                &arch_common::abi::AAPCS,
                 binary.clone(),
             )?,
             vec![],

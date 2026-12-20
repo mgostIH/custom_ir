@@ -122,7 +122,7 @@ fn execute(
             && options.counterexample.is_none()
             && !options.houdini
             && !options.trace_obligations
-            && contract::read(contract_path, None, options.max_bytes, Some(&arch_x86::SYSV))
+            && contract::read(contract_path, None, options.max_bytes, Some(&arch_common::abi::SYSV))
                 .is_ok_and(|c| {
                     c.binary_exit == ir_sat::spec::BinaryExit::Return
                         && c.regions.is_empty()
@@ -178,7 +178,7 @@ fn execute(
                         contract,
                         Some(cartridge.readonly()),
                         options.max_bytes,
-                        Some(&arch_gba::AAPCS),
+                        Some(&arch_common::abi::AAPCS),
                     )?;
                     writeln!(out, "View: {layer}{view}")?;
                     let at = load::elf_entry(&cartridge, entry, mode)?;
@@ -192,7 +192,7 @@ fn execute(
                     (contract, binary, prepared, None)
                 }
                 guest @ (Guest::Raw { .. } | Guest::Fixture) if proof_dir.is_some() => {
-                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_gba::AAPCS))?;
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::AAPCS))?;
                     let program = load::raw_program(guest, options.lift_budget)?;
                     let binary = program.original().function().clone();
                     writeln!(out, "View: {layer}{view}")?;
@@ -201,7 +201,7 @@ fn execute(
                 Guest::StackElf { elf, entry } => {
                     let raw = load::read_elf(elf)?;
                     let image = crate::elf::Executable::load(&raw, None)?;
-                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_x86::SYSV))?;
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
                     let at = stack_return::resolve_entry(&image, entry)?;
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
                     let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.lift_budget)?;
@@ -214,7 +214,7 @@ fn execute(
                 guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {
                         Guest::Ir(_) => None,
-                        Guest::Raw { .. } | Guest::Fixture => Some(&arch_gba::AAPCS),
+                        Guest::Raw { .. } | Guest::Fixture => Some(&arch_common::abi::AAPCS),
                         Guest::Elf { .. } | Guest::StackElf { .. } => unreachable!("paired ELF handled above"),
                     };
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
@@ -348,7 +348,7 @@ fn execute(
             let sp = prepared
                 .program
                 .machine_body()
-                .map_or(arch_gba::SP, |body| body.sp);
+                .map_or(arch_common::registers::gba::SP, |body| body.sp);
             let below = contract
                 .registers
                 .get(&sp)

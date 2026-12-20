@@ -468,7 +468,7 @@ impl Code {
 
     fn new(isa: &str, pc: u64, context: Option<u32>) -> Self {
         match isa {
-            "gba" if pc & 1 != 0 => Self(pc & !1, Some(arch_gba::THUMB.0)),
+            "gba" if pc & 1 != 0 => Self(pc & !1, Some(arch_common::registers::gba::THUMB.0)),
             "mips" => Self(canonical_mips(pc), context),
             _ => Self(pc, context),
         }
@@ -576,7 +576,7 @@ impl Trace {
 
     fn spellings(&self, at: Pc) -> impl Iterator<Item=u64> {
         let other = match self.isa {
-            "gba" if at.0 == arch_gba::THUMB.0 => Some(at.1 | 1),
+            "gba" if at.0 == arch_common::registers::gba::THUMB.0 => Some(at.1 | 1),
             "mips" if !self.rvas => Some(u64::from(at.1 as u32)),
             _ => None,
         };
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn computed_facts_require_an_existing_call_and_unique_abi_arguments() {
         let mut f = crate::FunctionSummary { blocks: 1, transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() };
-        let header = crate::Header { semantic_contract:crate::SemanticContract::new(SHA,"gba",arch_gba::AAPCS.name,
+        let header = crate::Header { semantic_contract:crate::SemanticContract::new(SHA,"gba",arch_common::abi::AAPCS.name,
             crate::ImagePlacement::Cartridge { load_base:0x0800_0000 }), ..Default::default() };
         f.call_facts.computed.push((0,vec![(0,42)]));
         assert!(f.validate_row(&header).is_err());

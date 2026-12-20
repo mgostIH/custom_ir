@@ -302,7 +302,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let raw = fs::read(&path)?;
     let image = ir_cli::elf::Executable::load(&raw, None)?;
     let mappings = image.mappings();
-    let abi = &arch_x86::SYSV;
+    let abi = &arch_common::abi::SYSV;
     let (&leaf, (_,len)) = image.functions.iter().find(|(_, (name,_))| name=="receipt_leaf").ok_or("leaf")?;
     let code = mappings.iter().find_map(|m| {
         let d = leaf.pc.checked_sub(m.guest.pc)?;
@@ -465,7 +465,8 @@ fn executable_dependence_distinguishes_unread_input_from_unavailable_output() ->
 
 #[test]
 fn sysv_frame_contract_keeps_the_fs_thread_pointer_but_not_gs() -> Result<(), String> {
-    use arch_x86::{FS_BASE, GS_BASE, SYSV};
+    use arch_common::registers::x86::{FS_BASE, GS_BASE};
+    use arch_common::abi::SYSV;
     use ir_analysis::frame::recover;
     use ir_core::text::parse;
 
@@ -666,7 +667,8 @@ fn n64_declared_callee_is_live_or_indexed_according_to_discovery_limit() -> Resu
 
 #[test]
 fn n64_local_exact_result_cannot_authorize_a_legacy_receipt() -> Result<(), String> {
-    use arch_mips::{MIPS, O32};
+    use arch_common::registers::mips::MIPS;
+    use arch_common::abi::O32;
     use ir_core::{ast::{Bits, RegId, Width}, provenance::Address, text::parse};
     use ir_sat::spec::{BinaryExit, Contract, ExactLimits, Output, Verdict, WordInit, exact};
 
@@ -1001,7 +1003,7 @@ fn root_only_index_does_not_import_overwrite_from_a_locally_replaced_callee() ->
         "contracts": ["declared-callee-contracts"]});
     fs::write(dir.0.join("manifest.json"), manifest.to_string()).map_err(|e| e.to_string())?;
     fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
-    let replaces_leaf = serde_json::json!({"address": [arch_gba::THUMB.0, LOAD], "evidence": "preserves r1",
+    let replaces_leaf = serde_json::json!({"address": [arch_common::registers::gba::THUMB.0, LOAD], "evidence": "preserves r1",
         "reads": [], "writes": [], "memory_reads": "none", "memory_writes": "none"});
     fs::write(dir.0.join("facts/contracts.jsonl"), format!("{replaces_leaf}\n")).map_err(|e| e.to_string())?;
     let declared = String::from_utf8(run(&[&args[..], &["--project", dir.path()]].concat())?)
@@ -1050,7 +1052,7 @@ fn write_clobbering_preservation_declaration(dir: &TestDir, rom: &[u8]) -> std::
         "contracts": ["declared-callee-contracts"],
     }).to_string())?;
     fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
-        "address": [arch_gba::THUMB.0, PRESERVATION_LEAF], "evidence": "may change r4",
+        "address": [arch_common::registers::gba::THUMB.0, PRESERVATION_LEAF], "evidence": "may change r4",
         "reads": [], "writes": [4], "memory_reads": "none", "memory_writes": "none",
     }).to_string())
 }
@@ -1150,7 +1152,7 @@ fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), Stri
     let (file, index, _) = raw_thumb_call_index(&dir, &[0x70, 0x47])?; // bx lr
     let reader = fs::File::open(&index).map_err(|e| e.to_string())?;
     let snapshot = ir_index::Index::read(std::io::BufReader::new(reader))?;
-    let row = snapshot.functions.iter().find(|row| row.entry == ir_analysis::Pc(arch_gba::THUMB.0, u64::from(LOAD)))
+    let row = snapshot.functions.iter().find(|row| row.entry == ir_analysis::Pc(arch_common::registers::gba::THUMB.0, u64::from(LOAD)))
         .ok_or("missing indexed leaf")?;
     assert!(row.direct_inputs.contains(&14), "{row:?}");
     let text = String::from_utf8(run(&["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb",
@@ -1349,7 +1351,7 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
     let callee = [0x10, 0x00, 0x05, 0x22, 0x70, 0x47];
     cartridge_fixture_with_code(&dir.0, &caller, &callee);
     let offset = 0x104 + caller.len();
-    let entry = ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + offset as u64);
+    let entry = ir_analysis::Pc(arch_common::registers::gba::THUMB.0, 0x0800_0000 + offset as u64);
     let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
     let project = export_helper(&dir,spec,Some(2),false)?;
 
@@ -1610,7 +1612,7 @@ use ir_analysis::Pc;
 
 #[test]
 fn live_index_enriches_unavailable_direct_callees_without_replacing_live_ir() -> Result<(), String> {
-    use arch_gba::THUMB;
+    use arch_common::registers::gba::THUMB;
     use ir_index::{Access, Index};
 use ir_analysis::Pc;
 
@@ -1721,7 +1723,7 @@ use ir_analysis::Pc;
     assert!(!after.contains("preserved=[r4]") && !after.contains("pointer-cell 0x2000004"));
 
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
-    callee.entry.0 = arch_gba::ARM.0;
+    callee.entry.0 = arch_common::registers::gba::ARM.0;
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("not recorded; effects, register facts and caller-dead outputs unknown"), "{after}");

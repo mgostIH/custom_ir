@@ -24,7 +24,7 @@ pub(super) fn resolve_entry(image: &elf::Executable, entry: StackEntry<'_>) -> R
     match entry {
         StackEntry::Symbol(name) => Ok(elf_symbol(image, name)?),
         StackEntry::Pc(pc) => {
-            let at = Address { context: arch_x86::LONG, pc };
+            let at = Address { context: arch_common::registers::x86::LONG, pc };
             if image.extent(at).is_none() {
                 return Err(format!("x86-64 entry {pc:#x} has no executable function extent").into());
             }
@@ -48,7 +48,7 @@ pub(super) fn run(
     let image = elf::Executable::load(&raw, None)?;
     let entry = resolve_entry(&image, input.entry)?;
     let prepared = export::prepare_x86(&image, &raw, entry, options.callee_summary, options.lift_budget)?;
-    let mut contract = contract::read(input.contract, None, options.max_bytes, Some(&arch_x86::SYSV))?;
+    let mut contract = contract::read(input.contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
     if let Some(claim) = options.guarded_return {
         export::predicate(&mut contract, &spec, claim)?;
         writeln!(
@@ -61,7 +61,7 @@ pub(super) fn run(
     let binary = stack_obligation(&prepared.program, &spec, &mut payload, limits.max_bytes)?;
     if let Some(record) = record {
         record["contract"] = evidence::contract(&contract);
-        record["stack_return_adjust"] = arch_x86::SYSV.call_return_stack_adjust.into();
+        record["stack_return_adjust"] = arch_common::abi::SYSV.call_return_stack_adjust.into();
     }
     let certificate = match exact(&binary, &spec, &payload, ExactLimits { drat: true, ..limits })? {
         Verdict::ProvedEquivalent { certificate } => certificate,
@@ -88,7 +88,7 @@ pub(super) fn run(
         out,
         "{}: normal stack return, intact return slot, exit SP = entry SP + {}",
         decision.heading(),
-        arch_x86::SYSV.call_return_stack_adjust
+        arch_common::abi::SYSV.call_return_stack_adjust
     )?;
     Ok(Outcome::Success)
 }

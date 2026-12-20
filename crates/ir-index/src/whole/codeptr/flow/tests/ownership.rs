@@ -5,7 +5,7 @@ use ir_analysis::memory::Preservation;
 #[test]
 fn confined_publications_preserve_only_disjoint_words() -> Result<(), String> {
     use flow::fresh::{analyze, Environment, Source};
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let function = |text: &str| parse(&format!("fn @local() -> () {{ entry: {text} }}"));
     let program = "write_reg[1, bv64] 32:bv64
         call 0:bv32, 1:bv64, allocated
@@ -91,7 +91,7 @@ fn confined_publications_preserve_only_disjoint_words() -> Result<(), String> {
 
 #[test]
 fn paired_argument_requires_both_lanes_and_the_forwarded_data() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     for (lane, data, expected) in [
         ("%t: bv64 = read_reg[2, bv64]", "%p", Some(crate::PairSource::Registers { data: 1, table: 2 })),
         ("%v: bv64 = read_reg[2, bv64]\n%sp: bv64 = read_reg[4, bv64]\n%cell: bv64 = sub %sp, 16:bv64\nwrite_mem[bv64, le, align=1] %cell, %v\n%t: bv64 = read_mem[bv64, le, align=1] %cell", "%p", Some(crate::PairSource::Registers { data: 1, table: 2 })),
@@ -141,7 +141,7 @@ fn paired_argument_requires_both_lanes_and_the_forwarded_data() -> Result<(), St
 
 #[test]
 fn spilled_table_gets_the_actual_callers_metadata_word_only() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let bytes = [0u64, 32, 8, 0x400, 0x500].map(u64::to_le_bytes).concat();
     let spans = [(0x4000, bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?;
@@ -206,7 +206,7 @@ fn spilled_table_gets_the_actual_callers_metadata_word_only() -> Result<(), Stri
 #[test]
 fn recursive_register_callbacks_follow_only_the_forwarded_formal() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let runs = BTreeMap::new();
     let catalog = [
         local(at(1), "write_reg[1, bv64] 0x400:bv64\nwrite_reg[2, bv64] 0x500:bv64
@@ -233,7 +233,7 @@ fn recursive_register_callbacks_follow_only_the_forwarded_formal() -> Result<(),
 #[test]
 fn stack_argument_callbacks_are_callee_relative_and_not_shadow_space() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let runs = BTreeMap::new();
     for (offset, write, overwrite, expected) in [(48, "", "", true), (32, "", "", false),
         (48, "write_mem[bv8, le, align=1] %q, 0:bv8", "", false),
@@ -299,7 +299,7 @@ fn stack_argument_site_overflow_is_not_an_incomplete_scan() -> Result<(), String
         conditions: Default::default(), extension: None, origin: None });
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(),
+    resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(),
         Transport { all_image_roots: true, ..Default::default() });
     let row = &joined.records[&owner][0];
     assert_eq!(row.completeness, Completeness::Open);
@@ -312,7 +312,7 @@ fn stack_argument_site_overflow_is_not_an_incomplete_scan() -> Result<(), String
 #[test]
 fn parameter_callback_requires_shared_object_not_same_offset() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let owner = at(3);
     let runs = BTreeMap::new();
     for reg in [1, 2] {
@@ -374,7 +374,7 @@ fn physical_join_rebases_both_field_and_writer_on_the_reader() -> Result<(),Stri
         extension:None,conditions:Default::default(),origin:None });
     let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
         &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
-    resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),
+    resolve(&catalog,&items,&mut joined,&arch_common::abi::WIN64,&image,None,None,&|_| Default::default(),
         Transport { all_image_roots:true,..Default::default() });
     let row = &joined.records[&owner][0];
     assert_eq!(row.targets,[at(0x400).into()]);
@@ -412,7 +412,7 @@ fn callback_cursor_discloses_the_premise_of_a_disjoint_store() -> Result<(), Str
             call 0:bv32, %f, done
           done: ret"), &image)?];
         let world = test_world(&catalog, &image, &runs);
-        let observed = writers::Observed::build(&world, &arch_x86::WIN64, &|t| t == at(0x400), &Default::default());
+        let observed = writers::Observed::build(&world, &arch_common::abi::WIN64, &|t| t == at(0x400), &Default::default());
         let (cell, _, conditions, _) = observed.lookup(&world, owner, &site, &mut RefusalState::default()).expect("intact cursor");
         assert!(cell.targets.contains_key(&at(0x400)));
         assert_eq!(conditions.open_call_preservation, conditional);
@@ -438,7 +438,7 @@ fn known_replacement_separates_callback_pointer_fields() -> Result<(), String> {
                 call 0:bv32, %f, done
               done: ret"), &image)?];
             let world = test_world(&catalog,&image,&runs);
-            let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x400), &Default::default());
+            let observed = writers::Observed::build(&world,&arch_common::abi::WIN64,&|t| t == at(0x400), &Default::default());
             assert_eq!(observed.lookup(&world,at(1),&site,&mut RefusalState::default()).is_some(),!replaced,"{cell}");
         }
     }
@@ -466,7 +466,7 @@ fn grounded_coordinates_beat_shape_and_distant_conflicts_veto_it() -> Result<(),
                 next: write_reg[1, bv64] %p\ncall 0:bv32, 3:bv64, out\nout: ret",&image)?);
         }
         let world = test_world(&catalog,&image,&runs);
-        let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x400) || t == at(0x500), &Default::default());
+        let observed = writers::Observed::build(&world,&arch_common::abi::WIN64,&|t| t == at(0x400) || t == at(0x500), &Default::default());
         let result = observed.lookup(&world,at(3),&site,&mut RefusalState::default());
         if conflict { assert!(result.is_none()); } else {
             let (cell,_,_,_) = result.expect("callback");
@@ -507,7 +507,7 @@ fn overflowing_shape_and_grounded_alternatives_cannot_hide_one_another() -> Resu
         items.insert(owner, reader);
         let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(),
+        resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(),
             Transport { all_image_roots: true, ..Default::default() });
         let row = &joined.records[&owner][0];
         assert_eq!(row.evidence.target_set_incomplete, shape_count > MAX_ALTERNATIVES, "{row:?}");
@@ -587,7 +587,7 @@ fn class_callback_requires_complete_membership_and_discloses_installation_condit
             let stores = format!("write_mem[bv64, le, align=1] %p, {competitor}:bv64\n").repeat(MAX_SITE_WORK + 1);
             catalog.push(local(at(4), &format!("%p: bv64 = read_reg[1, bv64]\n{stores}ret"), &image)?);
         }
-        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None,
+        resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None,
             &|_| Default::default(), Transport { all_image_roots: true, ..Default::default() });
         let row = &joined.records[&owner][0];
         if competitor != 0 {
@@ -612,7 +612,7 @@ fn exhausted_alternative_walk_poisons_the_current_and_later_stores() -> Result<(
             write_mem[bv64, le, align=1] 0x4000:bv64, %sel{i}\n"));
     }
     text.push_str("write_mem[bv64, le, align=1] 0x4100:bv64, 32:bv64\nret");
-    let body = local_abi(at(1), &text, &arch_x86::WIN64)?.flow.expect("writer");
+    let body = local_abi(at(1), &text, &arch_common::abi::WIN64)?.flow.expect("writer");
     let last = body.blocks[0].stores.last().expect("last store").index;
     for index in [last - 1, last] {
         assert!(matches!(body.alternatives.get(&At { block: BlockId(0), index }), Some(flow::Alternatives::Overflow)));
@@ -625,7 +625,7 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
     use crate::{FieldBase, FieldKey, ownership::CallbackStore};
     let runs = method_prefix();
     let image = ReadOnlyImage::new(&[])?;
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let known = |a| [at(0x100), at(0x200), at(0x300)].contains(&a);
     for global in [false, true] {
         let prefix = "%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 16:bv64\n";
@@ -727,7 +727,7 @@ fn literal_corroboration_keeps_select_alternatives_and_their_store_sites() -> Re
     let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
         &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
     assert_eq!(joined.records[&owner][0].targets, [at(0x200).into()]);
-    resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),
+    resolve(&catalog,&items,&mut joined,&arch_common::abi::WIN64,&image,None,None,&|_| Default::default(),
         Transport { all_image_roots:true,..Default::default() });
     let row = &joined.records[&owner][0];
     assert_eq!(row.targets,[at(0x200).into(),at(0x300).into()]);
@@ -756,7 +756,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
         caller.wire.call_facts.direct.push((0,at(0x500).into(),Some(at(0x301).into())));
         let reader = local(at(0x100),"%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret",&image)?;
         caller.direct.push((BlockId(0),at(0x500)));
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let f = parse(&format!("fn @setter() -> () {{ entry:
             %arg: bv64 = read_reg[2, bv64]
             %sp: bv64 = read_reg[4, bv64]
@@ -832,7 +832,7 @@ fn object_callback_checks_the_grounded_load_alignment() -> Result<(),String> {
             local(at(3),&format!("write_mem[bv64, le, align=8] {}:bv64, 0x200:bv64\nret",base+8),&image)?,
         ];
         let world = test_world(&catalog,&image,&runs);
-        let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x200),&Default::default());
+        let observed = writers::Observed::build(&world,&arch_common::abi::WIN64,&|t| t == at(0x200),&Default::default());
         let result = observed.lookup(&world,at(2),&site,&mut RefusalState::default());
         assert_eq!(result.map(|(_,a,_,_)| a.field),accepted.then_some(crate::FieldKey {
             base:crate::FieldBase::Object(at(2).into()),byte_offset:8 }));
@@ -842,7 +842,7 @@ fn object_callback_checks_the_grounded_load_alignment() -> Result<(),String> {
 
 #[test]
 fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
+    let abi = &arch_common::abi::WIN64;
     let bytes = 0x200u64.to_le_bytes();
     let spans = [(0x6000,&bytes[..]),(0x7000,&bytes[..])];
     let image = ReadOnlyImage::new(&spans)?;
@@ -905,7 +905,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
 
 #[test]
 fn rotated_record_copy_is_bound_to_the_actual_trampoline() -> Result<(),String> {
-    let abi = &arch_gba::AAPCS;
+    let abi = &arch_common::abi::AAPCS;
     let thumb = |pc| Address { pc, context:ContextId(1) };
     let bytes = 0x201u32.to_le_bytes();
     let spans = [(0x6004,&bytes[..])];
@@ -962,7 +962,7 @@ fn third_pointer_in_256_bit_copy_survives_archive_and_query_cache() -> Result<()
         extension:None, conditions:Default::default(),origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000,8,false))) });
     let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
         &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
-    resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),
+    resolve(&catalog,&items,&mut joined,&arch_common::abi::WIN64,&image,None,None,&|_| Default::default(),
         Transport { all_image_roots:true,..Default::default() });
     let row = &joined.records[&owner][0];
     assert_eq!(row.targets,[at(0x200).into()]);

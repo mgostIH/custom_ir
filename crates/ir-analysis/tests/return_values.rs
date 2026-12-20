@@ -1,7 +1,8 @@
 //! Callee return-register summaries and their use on call continuations.
 use std::collections::BTreeMap;
 
-use arch_gba::{AAPCS, ARM, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
 use ir_analysis::{Analysis, analyze, effects::summarize};
 use ir_core::{
     ast::{BlockId, Operand, RegId, ValueId},

@@ -18,7 +18,7 @@ pub(crate) fn is_backed_by(image: &[u8], body: &[u8]) -> bool {
 }
 
 use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, Pc};
-use arch_common::{Abi, ArchitecturePolicy, Isa, Lifted, ProjectPolicy};
+use arch_common::{Abi, Isa, Lifted, ProjectPolicy};
 use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -521,8 +521,8 @@ impl Project {
 }
 
 impl Manifest {
-    pub fn architecture_policy(&self) -> Result<ArchitecturePolicy, String> {
-        self.isa.parse::<Isa>().map(ArchitecturePolicy::from)
+    pub fn architecture_policy(&self) -> Result<Isa, String> {
+        self.isa.parse::<Isa>()
             .map_err(|error| format!("{error} {:?}", self.isa))
     }
 
@@ -567,9 +567,9 @@ impl Manifest {
         let unsupported = || format!("unsupported ISA/ABI {}/{}", self.isa, self.abi);
         let architecture = self.architecture_policy().map_err(|_| unsupported())?;
         let arch_pack = match (architecture, self.abi.as_str()) {
-            (ArchitecturePolicy::Gba, "aapcs") => "arch_arm",
-            (ArchitecturePolicy::MipsO32, "o32") => "arch_mips",
-            (ArchitecturePolicy::X86_64, "sysv" | "win64") => "arch_x86",
+            (Isa::Gba, "aapcs") => "arch_arm",
+            (Isa::MipsO32, "o32") => "arch_mips",
+            (Isa::X86_64, "sysv" | "win64") => "arch_x86",
             _ => return Err(unsupported()),
         };
         unique(self.contracts.iter().map(|name| (name, name.as_str())), "contract")?;
@@ -578,8 +578,8 @@ impl Manifest {
             match contract.as_str() {
                 "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg"
                 | contracts::DECLARED_CALLEE_CONTRACTS => {}
-                "assume-aligned-loads" if architecture == ArchitecturePolicy::Gba => {}
-                "immutable-boot-ranges" if architecture == ArchitecturePolicy::MipsO32 => {}
+                "assume-aligned-loads" if architecture == Isa::Gba => {}
+                "immutable-boot-ranges" if architecture == Isa::MipsO32 => {}
                 _ => return Err(format!("unknown or incompatible contract {contract:?}")),
             }
         }
@@ -729,9 +729,9 @@ mod tests {
     #[test]
     fn manifest_resolves_typed_policy_without_changing_json() {
         for (isa, abi, architecture) in [
-            ("x86", "sysv", ArchitecturePolicy::X86_64),
-            ("gba", "aapcs", ArchitecturePolicy::Gba),
-            ("mips", "o32", ArchitecturePolicy::MipsO32),
+            ("x86", "sysv", Isa::X86_64),
+            ("gba", "aapcs", Isa::Gba),
+            ("mips", "o32", Isa::MipsO32),
         ] {
             let json = serde_json::json!({
                 "version": 1, "sha1": "0000000000000000000000000000000000000000", "isa": isa, "abi": abi,

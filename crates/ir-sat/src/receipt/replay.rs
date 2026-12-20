@@ -2,7 +2,7 @@
 //! bindings when `step` yields Call. Neither SSA nor the host is reconstructed.
 use super::*;
 use crate::spec;
-use arch_common::call::{CallBoundary, Continuation, ReturnBoundary};
+use arch_common::call::{CallBoundary, Continuation, ReturnBoundary, ReturnStorage, TokenRule};
 use ir_core::{
     ast::{Access, Endian, Op, Operand, Term, TrapReason, Width},
     verified::DefSite,
@@ -127,7 +127,7 @@ impl OriginalBodies {
         let o = &self.observation;
         o.host.validate()?;
         let dynamic = matches!(o.host.stack, StackPolicy::ReturnWindow { .. });
-        if dynamic && (!matches!(root.boundary(), ReturnBoundary::StackSlot { .. })
+        if dynamic && (!matches!(root.boundary().map(|b| b.storage()), Some(ReturnStorage::Stack { .. }))
             || self.domain.target.is_some() || !self.domain.regions.is_empty()) {
             return Err(Refusal::HostMismatch);
         }
@@ -218,7 +218,7 @@ impl OriginalBodies {
                         resume: caller,
                         edge: continuation.block,
                     },
-                    return_boundary: ReturnBoundary::IrReturn,
+                    return_boundary: None,
                 },
                 caller,
             )
@@ -571,29 +571,30 @@ struct Token {
 impl Token {
     fn capture(
         p: &Program,
-        boundary: ReturnBoundary,
+        boundary: Option<ReturnBoundary>,
         resume: Option<Address>,
         env: &mut impl BoundaryHost,
     ) -> Result<Option<Self>, Refusal> {
         let Some(body) = p.machine_body() else {
-            return if boundary == ReturnBoundary::IrReturn {
+            return if boundary.is_none() {
                 Ok(None)
             } else {
                 Err(Refusal::AbiMismatch)
             };
         };
+        let boundary = boundary.ok_or(Refusal::AbiMismatch)?;
         let sp = env.register_value(body.sp,body.registers[&body.sp])?;
         // An original internal ARM link in path replay uses the universal word-alignment rule. No public-entry
         // stack theorem is consumed. Full receipt replay retains the ABI rule.
-        let modulus = if env.internal_link() && matches!(boundary,ReturnBoundary::Interwork { .. }) {
+        let modulus = if env.internal_link() && matches!(boundary.rule(), TokenRule::Interwork { .. }) {
             4
         } else { u64::from(body.stack.modulus) };
         if sp % modulus != u64::from(body.stack.residue) {
             return Err(Refusal::AbiMismatch);
         }
         env.check_pointer(sp)?;
-        let raw = match boundary {
-            ReturnBoundary::StackSlot { adjust, .. } => {
+        let raw = match boundary.storage() {
+            ReturnStorage::Stack { adjust, .. } => {
                 let after = sp
                     .checked_add(u64::from(adjust))
                     .ok_or(Refusal::AbiMismatch)?;
@@ -601,15 +602,15 @@ impl Token {
                 env.stack_range(sp, u64::from(adjust) + u64::from(body.home))?;
                 env.slot(sp)?
             }
-            ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => {
+            ReturnStorage::Link { reg } => {
                 env.register_value(reg,body.registers[&reg])?
             }
-            ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
         };
-        let decoded = boundary.decode(raw).ok_or(Refusal::AbiMismatch)?;
-        let resume = match (resume, boundary) {
+        let decoded = boundary.capture(raw).and_then(|token| boundary.decode(token))
+            .map_err(|_| Refusal::AbiMismatch)?.address();
+        let resume = match (resume, boundary.storage()) {
             (Some(address), _) => address,
-            (None, ReturnBoundary::StackSlot { .. }) => decoded,
+            (None, ReturnStorage::Stack { .. }) => decoded,
             _ => return Err(Refusal::AbiMismatch),
         };
         if decoded != resume {
@@ -649,16 +650,16 @@ impl Token {
             };
             Some(&f.blocks[block.0 as usize].insts[inst])
         };
-        let valid = match self.boundary {
-            ReturnBoundary::StackSlot { adjust, .. } => {
+        let valid = match self.boundary.storage() {
+            ReturnStorage::Stack { adjust, .. } => {
                 body.ordinary_ret(site)
                     && self.sp.checked_add(u64::from(adjust)) == Some(sp)
                     && env.slot(self.sp)? == self.raw
             }
-            ReturnBoundary::Link { reg, .. } => {
+            ReturnStorage::Link { reg } if matches!(self.boundary.rule(), TokenRule::Exact { .. }) => {
                 sp == self.sp && def(target).is_some_and(|i| i.op == Op::ReadReg(reg, Width::B64))
             }
-            ReturnBoundary::Interwork { reg } => {
+            ReturnStorage::Link { reg } => {
                 sp == self.sp
                     && bind::return_token(context, target, reg, def).is_some_and(|op| {
                         match op {
@@ -669,7 +670,6 @@ impl Token {
                         }
                     })
             }
-            ReturnBoundary::IrReturn => false,
         };
         if !valid {
             return Err(Refusal::AbiMismatch);

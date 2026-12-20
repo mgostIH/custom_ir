@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifter, Window};
-use arch_mips::{MIPS, O32, Vr4300};
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
+use arch_mips::Vr4300;
 use ir_analysis::{
     AccessKind, Field, Tag, analyze,
     effects::{MemoryRegion, RegionBase, Stride, summarize},
@@ -42,7 +44,7 @@ fn lift(words: &[u32]) -> Result<Function, String> {
 
 #[test]
 fn o32_fp_cells_are_argument_and_return_lanes() -> Result<(), String> {
-    let f0 = arch_mips::FPR0;
+    let f0 = arch_common::registers::mips::FPR0;
     let f2 = RegId(f0.0 + 2);
     let f12 = RegId(f0.0 + 12);
     let f14 = RegId(f0.0 + 14);
@@ -70,8 +72,8 @@ fn o32_fp_cells_are_argument_and_return_lanes() -> Result<(), String> {
 #[test]
 fn cop1_payload_crosses_a_known_call_without_integer_abi_bindings() -> Result<(), String> {
     let leaf = Address { pc: 8192, ..ENTRY };
-    let f12 = RegId(arch_mips::FPR0.0 + 12);
-    let f0 = arch_mips::FPR0;
+    let f12 = RegId(arch_common::registers::mips::FPR0.0 + 12);
+    let f0 = arch_common::registers::mips::FPR0;
     let callee = parse(&format!("fn @leaf() -> () {{
         entry:
             %x: bv64 = read_reg[{}, bv64]
@@ -95,7 +97,7 @@ fn cop1_payload_crosses_a_known_call_without_integer_abi_bindings() -> Result<()
 
 #[test]
 fn cop1_word_transfers_only_demand_retained_bits_when_consumed() -> Result<(), String> {
-    let f4 = RegId(arch_mips::FPR0.0 + 4);
+    let f4 = RegId(arch_common::registers::mips::FPR0.0 + 4);
     let cop = |sub: u32, rt: u32, fs: u32| (0x11 << 26) | (sub << 21) | (rt << 16) | (fs << 11);
     let mtc1_even = cop(4, 4, 4);
     let mtc1_odd = cop(4, 5, 5);
@@ -131,7 +133,7 @@ fn cop1_word_transfer_flushed_after_alignment_branch_is_not_an_input() -> Result
     ])?;
     let fs = BTreeMap::from([(ENTRY, f)]);
     let analysis = analyze(&fs, &O32)?;
-    let f4 = RegId(arch_mips::FPR0.0 + 4);
+    let f4 = RegId(arch_common::registers::mips::FPR0.0 + 4);
     assert!(!analysis.signatures[&ENTRY].inputs.contains_key(&f4), "{}", fs[&ENTRY]);
     assert!(analysis.closed_writes[&ENTRY].contains(&f4));
     let effects = summarize(&fs, &analysis, &O32)?;

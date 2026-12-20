@@ -1,5 +1,7 @@
-use arch_gba::{AAPCS, ARM};
-use arch_x86::{LONG, SYSV};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
+use arch_common::registers::x86::LONG;
+use arch_common::abi::SYSV;
 use ir_analysis::{AccessKind, Field, Tag, analyze};
 use ir_core::{
     ast::{BlockId, Endian, ValueId, Width},

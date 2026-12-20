@@ -4,7 +4,7 @@ use ir_core::ast::*;
 
 // CP0 Cause.ExcCode values. The code fields in SYSCALL, BREAK and register
 // traps are software parameters fetched from the instruction, not ExcCodes.
-const SYSCALL: TrapReason = TrapReason::Arch(8);
+pub(crate) const SYSCALL: TrapReason = TrapReason::Arch(8);
 const BREAKPOINT: TrapReason = TrapReason::Arch(9);
 const OVERFLOW: TrapReason = TrapReason::Arch(12);
 const TRAP: TrapReason = TrapReason::Arch(13);

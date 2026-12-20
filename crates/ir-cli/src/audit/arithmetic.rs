@@ -900,7 +900,7 @@ fn native_guards_preserve_only_architectural_inputs() -> Result<(), String> {
     }
 
     for (signed, modrm) in [(false, 0xf7), (true, 0xff)] {
-        let address = Address { context: arch_x86::LONG, pc: 0x1000 };
+        let address = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
         let mut unit = arch_x86::X86.lift(Window { address, bytes: &[0xf7, modrm] })?;
         let original = unit.function.clone();
         let mut checks = DivisionAudit::default();
@@ -922,7 +922,7 @@ fn native_guards_preserve_only_architectural_inputs() -> Result<(), String> {
         assert_eq!(ir_eval::Executable::new(&unit.function)?.start(&[])?.run(&mut host, 64)?, Exit::Trap(TrapReason::Arch(6)));
     }
 
-    let address = Address { context: arch_mips::MIPS, pc: 0x1000 };
+    let address = Address { context: arch_common::registers::mips::MIPS, pc: 0x1000 };
     for (word, signed) in [(0x0022_001bu32, false), (0x0022_001a, true)] {
         let mut unit = arch_mips::Vr4300.lift(Window { address, bytes: &word.to_be_bytes() })?;
         let original = unit.function.clone();
@@ -943,8 +943,8 @@ fn native_guards_preserve_only_architectural_inputs() -> Result<(), String> {
         }
         let exit = ir_eval::Executable::new(&unit.function)?.start(&[])?.run(&mut ram, 64)?;
         assert_eq!(exit, Exit::IndirectJump(Address { pc: 0x1004, ..address }));
-        assert_eq!(ram.regs[&arch_mips::LO].low_u64(), 3);
-        assert_eq!(ram.regs[&arch_mips::HI].low_u64(), 1);
+        assert_eq!(ram.regs[&arch_common::registers::mips::LO].low_u64(), 3);
+        assert_eq!(ram.regs[&arch_common::registers::mips::HI].low_u64(), 1);
     }
     Ok(())
 }
@@ -955,7 +955,7 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
     use ir_core::ast::{RegId, Width};
     use ir_analysis::{value::AbsVal, view::PreparedFunction};
 
-    let address = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_1000 };
+    let address = Address { context: arch_common::registers::mips::MIPS, pc: 0xffff_ffff_8000_1000 };
     // div $1,$2; jr $ra; nop
     let bytes = [0x00, 0x22, 0x00, 0x1a, 0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0];
     let decode = |_: Address, at: Address| {
@@ -963,7 +963,7 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
         if at.context != address.context || !matches!(offset, 0 | 4) { return Ok(None); }
         arch_mips::Vr4300.lift(Window { address: at, bytes: &bytes[offset as usize..] }).map(Some)
     };
-    let abi = &arch_mips::O32;
+    let abi = &arch_common::abi::O32;
     let limits = DiscoveryLimits::default();
     let mut checks = DivisionAudit::default();
     let mut canonical = ir_analysis::discover::discover_scoped(&[address], abi, &[], limits, |root, at| {
@@ -994,7 +994,7 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
 #[test]
 fn literal_mips_zero_tracks_the_real_fault_after_the_guard_folds() -> Result<(), String> {
     use arch_common::{Lifter, Window};
-    let address = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_1000 };
+    let address = Address { context: arch_common::registers::mips::MIPS, pc: 0xffff_ffff_8000_1000 };
     // ddivu $1,$zero has no SSA ID for the immediate divisor.
     let mut unit = arch_mips::Vr4300.lift(Window { address, bytes: &[0x00, 0x20, 0x00, 0x1f] })?;
     let mut checks = DivisionAudit::default();

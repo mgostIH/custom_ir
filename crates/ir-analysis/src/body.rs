@@ -773,7 +773,7 @@ mod tests {
             CanonicalBody::with_canonical_map(address, function, Provenance::new(), map)?;
         let module = AnalyzedModule::analyze(
             vec![original],
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             1_000,
             frame::FrameContract::default(),
             &[],
@@ -803,7 +803,7 @@ mod tests {
         let body = CanonicalBody::new(address, function, Provenance::new())?;
         let module = AnalyzedModule::analyze(
             vec![body],
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             1_000,
             frame::FrameContract::AbiPrivateLocals,
             &[],
@@ -811,7 +811,7 @@ mod tests {
         let analyzed = module.analyzed_body(address).ok_or("missing analyzed body")?;
         let expected_body = analyzed.body();
         let exact = AnalysisContext::from_image(
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
             MemoryContract::Normal,
             None,
@@ -820,21 +820,21 @@ mod tests {
         analyzed.verify_owner_and_context(expected_body, exact)?;
 
         let diff_frame = AnalysisContext::from_image(
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             frame::FrameContract::StrictFlatMemory,
             MemoryContract::Normal,
             None,
             BodyView::Canonical,
         );
         let diff_mem = AnalysisContext::from_image(
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
             MemoryContract::PreciseFaults,
             None,
             BodyView::Canonical,
         );
         let diff_view = AnalysisContext::from_image(
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
             MemoryContract::Normal,
             None,
@@ -844,7 +844,7 @@ mod tests {
         let ro_ranges = [(0x0800_0000u64, ro_bytes.as_slice())];
         let ro_img = ReadOnlyImage::new(&ro_ranges)?;
         let diff_ro = AnalysisContext::from_image(
-            &arch_gba::AAPCS,
+            &arch_common::abi::AAPCS,
             frame::FrameContract::AbiPrivateLocals,
             MemoryContract::Normal,
             Some(&ro_img),

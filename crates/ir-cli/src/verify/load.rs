@@ -1,7 +1,8 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path};
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::{Gba, checked_assume_aligned_loads};
 use gba_image::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, parse_elf};
 use ir_analysis::view::ExecutableMap;
 use ir_core::{
@@ -57,7 +58,7 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
             elf_guest(&code, elf_entry(&cartridge, entry, mode)?, aligned, budget)
         }
         Guest::Raw { rom, entry } => raw_guest(&read_rom(rom)?, entry, aligned, budget),
-        Guest::Fixture => raw_guest(&FIXTURE_ROM, ir_index::GuestCodePc::resolve(&arch_gba::AAPCS,
+        Guest::Fixture => raw_guest(&FIXTURE_ROM, ir_index::GuestCodePc::resolve(&arch_common::abi::AAPCS,
             ir_index::overlay::PcSelector { pc: FIXTURE_ENTRY, context: Some(THUMB.0) })?, aligned, budget),
         Guest::StackElf { .. } => Err("x86-64 ELF leaf receipt requires the stack-return verifier".into()),
     }
@@ -125,7 +126,7 @@ pub(super) fn raw_program(guest: Guest<'_>, budget: usize) -> Result<ir_sat::rec
         let address = Address { pc, ..entry };
         window(address).map(|w| (address, pc + w.bytes.len() as u64))
     });
-    ir_sat::receipt::Program::linked(ir_sat::receipt::MachineKind::GbaAapcs, &arch_gba::AAPCS,
+    ir_sat::receipt::Program::linked(ir_sat::receipt::MachineKind::GbaAapcs, &arch_common::abi::AAPCS,
         &Gba, ROM, bytes, entry, &sites)?.restrict_code(ranges)
 }
 

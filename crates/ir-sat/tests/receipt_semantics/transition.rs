@@ -158,7 +158,7 @@ fn resolver(src: &str, child: Option<&str>, d: Domain, h: HostContract) -> Origi
         MachineKind::GbaAapcs
     };
     let program = |a, src: &str| {
-        Program::supplied(at(a), kind, &arch_gba::AAPCS, parse(src).expect(src))
+        Program::supplied(at(a), kind, &arch_common::abi::AAPCS, parse(src).expect(src))
             .expect("valid byte-map case")
     };
     let p = program(0, src);

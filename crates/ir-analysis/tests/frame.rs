@@ -1,6 +1,6 @@
 use arch_common::Abi;
-use arch_gba::AAPCS;
-use arch_x86::SYSV;
+use arch_common::abi::AAPCS;
+use arch_common::abi::SYSV;
 use ir_analysis::frame::{FrameContract, SlotKind, SlotLifetime, recover, recover_with_contract};
 use ir_core::{
     ast::{BlockId, RegId, Width},

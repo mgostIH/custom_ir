@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{ARM, Gba, THUMB};
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_core::{
     ast::{
         BarrierReason, Binding, Bits, Block, ContextId, Function, Inst, Op, Operand, RegId, Term,

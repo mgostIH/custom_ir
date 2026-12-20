@@ -7,7 +7,7 @@ use crate::AnalysisError;
 use crate::model::{
     AccessKind, Affine, AffineKind, Claim, Direction, Field, Graph, Inferred, Node, Origin, Strength, Tag, Witnesses,
 };
-use arch_gba::ARM;
+use arch_common::registers::gba::ARM;
 use ir_core::{
     ast::{BlockId, Width},
     provenance::{Address, Site},

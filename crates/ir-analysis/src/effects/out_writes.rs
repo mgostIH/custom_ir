@@ -364,7 +364,7 @@ pub(super) fn lend(frame: &crate::frame::Frame, block: BlockId, abi: &Abi<'_>, s
 mod tests {
     use super::*;
     use crate::effects::summarize;
-    use arch_gba::AAPCS;
+    use arch_common::abi::AAPCS;
     use ir_core::{ast::ContextId, provenance::Address, text::parse};
     use std::collections::BTreeMap;
 

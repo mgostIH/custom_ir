@@ -1,5 +1,7 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed}, effects::DelegationLimits, Pc};
 use ir_index::{Completeness, FunctionSummary, Header, Index, SiteKind, SiteOrigin, VIA_CALL_TRUNCATED, whole};
 use ir_core::{ast::BlockId, provenance::{Address, Site, SourceInst}, text::parse};
@@ -2057,7 +2059,7 @@ fn site_inventory_keeps_closed_and_residual_versions_of_the_same_jump() -> Resul
 
 #[test]
 fn site_inventory_o32_cell_has_word_storage_and_full_width_address_geometry() -> Result<(), String> {
-    let mips = |pc| Address { context: arch_mips::MIPS, pc };
+    let mips = |pc| Address { context: arch_common::registers::mips::MIPS, pc };
     let main = mips(0xffff_ffff_8000_1000);
     let callee = mips(0xffff_ffff_8000_2000);
     let cell = 0xffff_ffff_8030_0010;
@@ -2085,13 +2087,13 @@ fn site_inventory_o32_cell_has_word_storage_and_full_width_address_geometry() ->
             ret
     }";
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let (functions, _) = whole::build(&BTreeMap::from([(main, "caller".into())]), &arch_mips::O32, &[], Limits::default(), |entry| {
-        discover(&[entry], &arch_mips::O32, &[], limits, |a| {
+    let (functions, _) = whole::build(&BTreeMap::from([(main, "caller".into())]), &arch_common::abi::O32, &[], Limits::default(), |entry| {
+        discover(&[entry], &arch_common::abi::O32, &[], limits, |a| {
             let text = if a == main { &caller } else if a == callee { body } else { return Ok(None); };
             Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
         }, None)
     })?;
-    let (index, _) = snapshot_for(functions, "mips", arch_mips::O32.name)?;
+    let (index, _) = snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     let owner = index.functions.iter().find(|f| f.entry == main.into()).expect("caller");
     let fields = owner.accesses.iter().filter(|a| a.cell).collect::<Vec<_>>();
     assert_eq!(fields.len(), 2, "{owner:?}");
@@ -2361,7 +2363,7 @@ fn a_constant_at_every_known_call_site_does_not_close_the_callees_site() -> Resu
 /// An O32 chain: the caller loads a pointer word from a cell, the wrapper adds
 /// `inner` to it inside the 32-bit word, and the leaf reads `[a0 + 0x18]`.
 fn o32_word_chain(inner: u32) -> Result<Vec<FunctionSummary>, String> {
-    let mips = |pc| Address { context: arch_mips::MIPS, pc };
+    let mips = |pc| Address { context: arch_common::registers::mips::MIPS, pc };
     let (leaf, wrapper, caller) = (mips(0xffff_ffff_8000_1000), mips(0xffff_ffff_8000_2000), mips(0xffff_ffff_8000_3000));
     let texts = [
         (leaf, "fn @leaf() -> () {
@@ -2392,8 +2394,8 @@ fn o32_word_chain(inner: u32) -> Result<Vec<FunctionSummary>, String> {
     ];
     let entries = BTreeMap::from([(leaf, "leaf".to_owned()), (wrapper, "wrapper".to_owned()), (caller, "caller".to_owned())]);
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let (functions, profile) = whole::build(&entries, &arch_mips::O32, &[], Limits::default(), |entry| {
-        discover(&[entry], &arch_mips::O32, &[], limits, |a| {
+    let (functions, profile) = whole::build(&entries, &arch_common::abi::O32, &[], Limits::default(), |entry| {
+        discover(&[entry], &arch_common::abi::O32, &[], limits, |a| {
             let Some((_, text)) = texts.iter().find(|(at, _)| *at == a) else { return Ok(None) };
             Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
         }, None)
@@ -2424,7 +2426,7 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     let [via] = top.delegated_accesses.as_slice() else { panic!("one leaf field: {:?}", top.delegated_accesses) };
     assert_eq!((via.access.base, via.access.offset, via.access.field_offset), (0xffff_ffff_8036_1160, 8, Some(0x20)));
     assert!(!top.delegation_truncated && !top.effects.unknown_read, "{top:?}");
-    let (index, _) = snapshot_for(functions, "mips", arch_mips::O32.name)?;
+    let (index, _) = snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     let mut out = Vec::new();
     index.query("--function", Some("leaf"), &mut out)?;
     let report = String::from_utf8(out).map_err(|e| e.to_string())?;
@@ -2444,7 +2446,7 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     assert!(top.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED) && d.contains("omitted 1 delegated witnesses whose coordinate has no index form")),
         "{:?}", top.diagnostics);
     assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 0x7fff_fffc, 32)]);
-    snapshot_for(functions, "mips", arch_mips::O32.name)?;
+    snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     Ok(())
 }
 
@@ -3034,7 +3036,7 @@ fn unadjusted_declared_bodies_are_refused_where_the_return_pops_the_stack() -> R
     let declared = BTreeMap::from([(at(CALLEE), contract.model(ir_core::ast::Width::B64, &|_| Some(ir_core::ast::Width::B64))?)]);
     let programs = [(MAIN, "fn @main() -> () {\n  entry:\n    call 0:bv64, 8192:bv64, back\n  back:\n    ret\n}")];
     let entries = BTreeMap::from([named(MAIN, "main")]);
-    let error = whole::build_with_options(&entries, &arch_x86::SYSV, &[], Limits::default(),
+    let error = whole::build_with_options(&entries, &arch_common::abi::SYSV, &[], Limits::default(),
         whole::BuildOptions { declared: Some(&declared), ..Default::default() }, |entry| root(entry, &programs))
         .err().ok_or("a declared body on an ABI whose return pops was analyzed")?;
     assert!(error.contains("moves the stack pointer by 8 bytes"), "{error}");
@@ -3314,13 +3316,13 @@ fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_bod
 /// x86-64 machine code by address, one instruction per window.
 fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<FunctionSummary>, String> {
     use ir_analysis::discover::discover_scoped;
-    let x86 = |pc| Address { context: arch_x86::LONG, pc };
+    let x86 = |pc| Address { context: arch_common::registers::x86::LONG, pc };
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
     let entries: BTreeMap<_, _> = roots.iter().map(|&(pc, name)| (x86(pc), name.to_owned())).collect();
     let starts = |at: Address| entries.contains_key(&at);
-    let (functions, _) = whole::build(&entries, &arch_x86::SYSV, &[], Limits::default(), |entry| {
+    let (functions, _) = whole::build(&entries, &arch_common::abi::SYSV, &[], Limits::default(), |entry| {
         let limits = Limits { max_functions: 1, ..Limits::default() };
-        discover_scoped(&[entry], &arch_x86::SYSV, &[], limits, |_, at| {
+        discover_scoped(&[entry], &arch_common::abi::SYSV, &[], limits, |_, at| {
             let Some(&(_, bytes)) = code.iter().find(|(pc, _)| x86(*pc) == at) else { return Ok(None) };
             lifter.lift(Window { address: at, bytes }).map(Some)
         }, None, ir_analysis::discover::Tails { starts: &starts, ..ir_analysis::discover::Tails::REFUSED })
@@ -3329,7 +3331,7 @@ fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<Functio
 }
 
 fn x86_summary(functions: &[FunctionSummary], pc: u64) -> &FunctionSummary {
-    functions.iter().find(|f| f.entry == Pc::from(Address { context: arch_x86::LONG, pc })).expect("function summary")
+    functions.iter().find(|f| f.entry == Pc::from(Address { context: arch_common::registers::x86::LONG, pc })).expect("function summary")
 }
 
 const X86_LEAF: [(u64, &[u8]); 3] = [
@@ -3354,7 +3356,7 @@ fn an_x86_tail_wrapper_passes_its_callee_through() -> Result<(), String> {
     let code: Vec<_> = X86_CALLER.iter().chain(&wrapper).chain(&X86_LEAF).copied().collect();
     let functions = x86_build(&code, &[(0x1000, "caller"), (0x2000, "wrapper"), (0x3000, "leaf")])?;
     let wrapper = x86_summary(&functions, 0x2000);
-    assert!(wrapper.calls.iter().any(|c| c.target == Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 })
+    assert!(wrapper.calls.iter().any(|c| c.target == Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 })
         && c.kind == ir_index::EdgeKind::Direct), "{:?}", wrapper.calls);
     let e = &wrapper.effects;
     assert!(!wrapper.local_unresolved && !e.unresolved_indirect && !e.unknown_call && !e.unknown_read && !e.unknown_write,
@@ -3415,7 +3417,7 @@ fn x86_a_grown_body_rejudges_its_tail_calls() -> Result<(), String> {
     ];
     let code: Vec<_> = wrapper.iter().chain(&X86_LEAF).copied().collect();
     let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x4000, "back")])?;
-    let leaf = Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 });
+    let leaf = Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 });
     let tail = |f: &FunctionSummary| f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct && c.target == leaf);
     let wrapper = x86_summary(&functions, 0x2000);
     assert!(!tail(wrapper), "{:?}", wrapper.calls);
@@ -3439,7 +3441,7 @@ fn x86_a_call_above_the_entry_stack_spoils_a_later_tail_call() -> Result<(), Str
     let helper: [(u64, &[u8]); 5] = [(0x5000, &[0x53]), (0x5001, &[0x55]), (0x5002, &[0x5d]), (0x5003, &[0x5b]), (0x5004, &[0xc3])];
     let code: Vec<_> = wrapper.iter().chain(&helper).chain(&X86_LEAF).copied().collect();
     let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x5000, "helper")])?;
-    let leaf = Pc::from(Address { context: arch_x86::LONG, pc: 0x3000 });
+    let leaf = Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 });
     let wrapper = x86_summary(&functions, 0x2000);
     assert!(wrapper.calls.iter().all(|c| !(c.kind == ir_index::EdgeKind::Direct && c.target == leaf)), "{:?}", wrapper.calls);
     Ok(())

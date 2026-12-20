@@ -411,9 +411,9 @@ impl Encoder {
         }
     }
     fn exits(&mut self, x: &ExitContract) {
-        match x.boundary {
-            ReturnBoundary::IrReturn => self.tag(0),
-            ReturnBoundary::StackSlot {
+        match wire::Boundary::from(x.boundary) {
+            wire::Boundary::IrReturn => self.tag(0),
+            wire::Boundary::StackSlot {
                 sp,
                 offset,
                 width,
@@ -426,15 +426,15 @@ impl Encoder {
                 self.u64(offset as u64);
                 self.u16(width.bits());
                 self.endian(endian);
-                self.u32(context.0);
+                self.u32(context);
                 self.u16(adjust)
             }
-            ReturnBoundary::Link { reg, context } => {
+            wire::Boundary::Link { reg, context } => {
                 self.tag(2);
                 self.u16(reg.0);
-                self.u32(context.0)
+                self.u32(context)
             }
-            ReturnBoundary::Interwork { reg } => {
+            wire::Boundary::Interwork { reg } => {
                 self.tag(3);
                 self.u16(reg.0)
             }

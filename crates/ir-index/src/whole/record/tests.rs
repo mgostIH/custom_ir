@@ -1,7 +1,9 @@
 use super::*;
 use ir_analysis::{analyze, analyze_with_provenance, effects};
-use arch_gba::{AAPCS, ARM};
-use arch_mips::{MIPS, O32};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::ARM;
+use arch_common::registers::mips::MIPS;
+use arch_common::abi::O32;
 use ir_core::{provenance::SourceInst, text::parse};
 
 fn at(pc: u64) -> Address {
@@ -421,7 +423,7 @@ fn address_operand_at_another_pc_survives_direct_access_deduplication() -> Resul
 fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Result<(), String> {
     for (context, raw, native) in [
         (ARM, 0xe1a0_f00eu32, true), (ARM, 0xe49d_f004, true), (ARM, 0xe490_f004, false),
-        (arch_gba::THUMB, 0x46f7, true), (arch_gba::THUMB, 0xbd10, true), (arch_gba::THUMB, 0x4708, false),
+        (arch_common::registers::gba::THUMB, 0x46f7, true), (arch_common::registers::gba::THUMB, 0xbd10, true), (arch_common::registers::gba::THUMB, 0x4708, false),
     ] {
         let entry = Address { context, pc: 0x1000 };
         let mask = if context == ARM { 0xffff_fffcu32 } else { 0xffff_fffe };
@@ -452,7 +454,7 @@ fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Resul
 
 #[test]
 fn scratch_bx_requires_a_matching_pop_and_entry_link_save() -> Result<(),String> {
-    let entry = Address { context:arch_gba::THUMB, pc:0x1000 };
+    let entry = Address { context:arch_common::registers::gba::THUMB, pc:0x1000 };
     for (saved, pop, bx, expected) in [(true,1,0,true),(true,2,0,false),(true,1,8,false),(false,1,0,false)] {
         let save = if saved { "write_mem[bv32, le, align=1] %slot, %lr" } else { "" };
         let f = parse(&format!("fn @pop(%dest: bv32) -> () {{ entry:
@@ -552,7 +554,7 @@ fn type_ports_export_only_transfer_sources_from_the_current_image_and_owner() {
     for other in [
         ir_analysis::Origin { image: Some("a".repeat(40).parse().expect("image digest")), ..origin },
         ir_analysis::Origin { function: at(0x2000), ..origin },
-        ir_analysis::Origin { function: Address { context: arch_gba::THUMB, ..owner }, ..origin },
+        ir_analysis::Origin { function: Address { context: arch_common::registers::gba::THUMB, ..owner }, ..origin },
         ir_analysis::Origin { address: None, ..origin },
     ] {
         assert_eq!(local_transfer_source(owner, &other), None);
@@ -685,8 +687,8 @@ fn result_use_crosses_loops_and_distinguishes_known_and_opaque_calls() -> Result
 
 #[test]
 fn fp_continuation_use_requires_a_known_output_or_a_concrete_read() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
-    let entry = |pc| Address { context: arch_x86::LONG, pc };
+    let abi = &arch_common::abi::WIN64;
+    let entry = |pc| Address { context: arch_common::registers::x86::LONG, pc };
     let fs = BTreeMap::from([
         (entry(4096), parse("fn @float_wrapper() -> () {
             entry: call 0:bv32, 8192:bv64, done
@@ -723,8 +725,8 @@ fn fp_continuation_use_requires_a_known_output_or_a_concrete_read() -> Result<()
 
 #[test]
 fn trapping_continuation_callee_still_observes_concrete_fp_input() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
-    let entry = |pc| Address { context: arch_x86::LONG, pc };
+    let abi = &arch_common::abi::WIN64;
+    let entry = |pc| Address { context: arch_common::registers::x86::LONG, pc };
     let mut fs = BTreeMap::from([(entry(12288), parse("fn @observer() -> () {
         entry:
             %value: bv128 = read_reg[32, bv128]

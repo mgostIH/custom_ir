@@ -17,8 +17,9 @@ use std::{
 };
 
 use ir_core::ast::RegId;
+use arch_common::MachineTarget;
 use ir_runtime::{
-    AccessKind, AddrSpan, Arch, CheckpointId, Coord, EventPayload, ImageContract, MemSpanQuery,
+    AccessKind, AddrSpan, CheckpointId, Coord, EventPayload, ImageContract, MemSpanQuery,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, Placement, ProbeId, ProbeMode,
     ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
     StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
@@ -304,7 +305,7 @@ impl SessionManager {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
                 let expected = ImageContract {
-                    arch: Arch::X86_64,
+                    arch: MachineTarget::X86_SYSV,
                     sha1,
                     placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: spans },
                 };
@@ -326,7 +327,7 @@ impl SessionManager {
                     return Err("ROM file is empty".into());
                 }
                 let expected = ImageContract {
-                    arch: Arch::Gba,
+                    arch: MachineTarget::GBA,
                     sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&rom_bytes)),
                     placement: Placement {
                         static_base: GBA_ROM_BASE,
@@ -657,25 +658,19 @@ impl SessionManager {
                 res
             }
             ControlAction::ContinueToReturn { sentinel_lr } => {
-                let boundary = match (arch, sentinel_lr) {
-                    (Arch::Gba, Some(lr_s)) => {
-                        let raw = parse_u64(&lr_s, "sentinel_lr")?;
-                        let is_thumb = (raw & 1) != 0;
-                        let ctx = if is_thumb { arch_gba::THUMB.0 } else { arch_gba::ARM.0 };
-                        let pc = raw & if is_thumb { !1 } else { !3 };
-                        ReturnBoundary::Address(Coord { context: ctx, addr: pc })
+                use arch_common::call::ReturnStorage;
+                let entry = arch.pc(ir_core::ast::ContextId(default_context(arch)), 0).map_err(|e| e.to_string())?;
+                let rule = arch.return_boundary(entry).map_err(|e| e.to_string())?;
+                let boundary = match (rule.storage(), sentinel_lr) {
+                    (ReturnStorage::Link { .. }, Some(lr)) if arch.profile().isa() == arch_common::Isa::Gba => {
+                        let raw = parse_u64(&lr, "sentinel_lr")?;
+                        let token = rule.capture(raw).map_err(|e| e.to_string())?;
+                        ReturnBoundary::Address(rule.decode(token).map_err(|e| e.to_string())?.address().into())
                     }
-                    (Arch::Gba, None) => ReturnBoundary::LinkRegister { reg: arch_gba::LR },
-                    (Arch::X86_64, Some(_)) => {
-                        return Err("sentinel_lr applies only to GBA sessions; x86-64 uses the entry stack return slot".into());
-                    }
-                    (Arch::X86_64, None) => ReturnBoundary::StackSlot {
-                        sp: RegId(4),
-                        offset: 0,
-                        width: ir_core::ast::Width::B64,
-                        endian: ir_core::ast::Endian::Little,
-                    },
-                    (other, _) => return Err(format!("continue_to_return unsupported for {other:?}")),
+                    (_, Some(_)) => return Err("sentinel_lr applies only to GBA sessions; x86-64 uses the entry stack return slot".into()),
+                    (ReturnStorage::Link { reg }, None) => ReturnBoundary::LinkRegister { reg },
+                    (ReturnStorage::Stack { sp, offset, width, endian, .. }, None) =>
+                        ReturnBoundary::StackSlot { sp, offset, width, endian },
                 };
                 run_and_report(id, session, RunUntil::Return(boundary))
             }
@@ -810,41 +805,26 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
     }))
 }
 
-fn default_context(arch: Arch) -> u32 {
-    match arch {
-        Arch::X86_64 => arch_x86::LONG.0,
-        Arch::Gba => arch_gba::THUMB.0,
-        Arch::MipsO32 => 0,
-    }
+fn default_context(arch: MachineTarget) -> u32 {
+    u32::from(arch.profile().isa() == arch_common::Isa::Gba)
 }
 
-fn parse_reg(arch: Arch, name: &str) -> Result<RegId, String> {
+fn parse_reg(arch: MachineTarget, name: &str) -> Result<RegId, String> {
     if let Some(num) = name.strip_prefix("reg").or_else(|| name.strip_prefix('r'))
         && let Ok(id) = num.parse::<u16>()
-        && !(arch == Arch::X86_64 && matches!(name, "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15"))
+        && !(arch.profile().isa() == arch_common::Isa::X86_64 && matches!(name, "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15"))
     {
         let reg = RegId(id);
-        if arch.register_width(reg).is_some() {
+        if arch.bank().width(reg).is_some() {
             return Ok(reg);
         }
         return Err(format!("register ID {id} is not valid for {arch:?}"));
     }
-    match arch {
-        Arch::X86_64 => {
-            if name == "rflags" {
-                return Ok(ir_runtime::X86_RFLAGS);
-            }
-            (0..48)
-                .map(RegId)
-                .find(|&r| arch_common::Lifter::register(&arch_x86::X86, r).is_some_and(|d| d.name == name))
-                .ok_or_else(|| format!("unknown x86 register {name:?}"))
-        }
-        Arch::Gba => (0..24)
-            .map(RegId)
-            .find(|&r| arch_common::Lifter::register(&arch_gba::Gba, r).is_some_and(|d| d.name == name))
-            .ok_or_else(|| format!("unknown GBA register {name:?}")),
-        Arch::MipsO32 => Err(format!("register lookup by name unsupported for MIPS O32 ({name:?}); use regN")),
+    if arch.profile().isa() == arch_common::Isa::X86_64 && name == "rflags" {
+        return Ok(arch_common::registers::x86::RFLAGS);
     }
+    arch.bank().physical().map(|(r, _)| r).find(|&r| arch.bank().name(r) == Some(name))
+        .ok_or_else(|| format!("unknown {} register {name:?}", arch.profile().isa()))
 }
 
 #[derive(Default, Deserialize)]
@@ -981,13 +961,13 @@ mod tests {
 
     #[test]
     fn parse_reg_validates_isa_register_ids() {
-        assert_eq!(parse_reg(Arch::X86_64, "rdi").expect("rdi"), RegId(7));
-        assert_eq!(parse_reg(Arch::X86_64, "r8").expect("r8"), RegId(8));
-        assert_eq!(parse_reg(Arch::X86_64, "rflags").expect("rflags"), ir_runtime::X86_RFLAGS);
-        assert_eq!(parse_reg(Arch::Gba, "r0").expect("r0"), RegId(0));
-        assert_eq!(parse_reg(Arch::Gba, "lr").expect("lr"), arch_gba::LR);
-        assert!(parse_reg(Arch::X86_64, "reg999").is_err());
-        assert!(parse_reg(Arch::Gba, "reg999").is_err());
-        assert!(parse_reg(Arch::X86_64, "no_such_reg").is_err());
+        assert_eq!(parse_reg(MachineTarget::X86_SYSV, "rdi").expect("rdi"), RegId(7));
+        assert_eq!(parse_reg(MachineTarget::X86_SYSV, "r8").expect("r8"), RegId(8));
+        assert_eq!(parse_reg(MachineTarget::X86_SYSV, "rflags").expect("rflags"), arch_common::registers::x86::RFLAGS);
+        assert_eq!(parse_reg(MachineTarget::GBA, "r0").expect("r0"), RegId(0));
+        assert_eq!(parse_reg(MachineTarget::GBA, "lr").expect("lr"), arch_common::registers::gba::LR);
+        assert!(parse_reg(MachineTarget::X86_SYSV, "reg999").is_err());
+        assert!(parse_reg(MachineTarget::GBA, "reg999").is_err());
+        assert!(parse_reg(MachineTarget::X86_SYSV, "no_such_reg").is_err());
     }
 }

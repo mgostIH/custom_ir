@@ -166,7 +166,7 @@ fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
     let dir = TempDir::new();
     let source = dir.join("interworking.index");
     let index = Index { header: Header {
-        semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+        semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name,
             ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }),
         ..Default::default()
     }, functions: ["arm_body", "thumb_body"].into_iter().enumerate().map(|(ctx, name)| {

@@ -425,11 +425,11 @@ mod tests {
         let image = ReadOnlyImage::new(&[])?;
         let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
         let scope = Scope::new(&prepared, Limits::default());
-        let abi = &arch_gba::AAPCS;
+        let abi = &arch_common::abi::AAPCS;
         let contract = Contract { readonly: &image, abi, context: None, frame: FrameContract::StrictFlatMemory,
             ordinary_ram: false };
         let site = Site::Term(BlockId(0));
-        let source = Address { context: arch_gba::ARM, pc: 0x1000 };
+        let source = Address { context: arch_common::registers::gba::ARM, pc: 0x1000 };
         let src = Provenance::from([(site, Arc::from([SourceInst { address: source, bytes: Box::new([0x10]) }]))]);
         let proof = || plan(&scope, &src, abi, 8, None);
         let selected = plan_branch(&scope, &src, abi, None, BlockId(0))?;
@@ -484,11 +484,11 @@ mod tests {
         let scope = Scope::new(&prepared, Limits::default());
         let abi = &Abi {
             return_address: arch_common::ReturnAddress::Link {
-                reg: ir_core::ast::RegId(14), contexts: &[arch_gba::ARM],
+                reg: ir_core::ast::RegId(14), contexts: &[arch_common::registers::gba::ARM],
             },
-            ..arch_gba::AAPCS
+            ..arch_common::abi::AAPCS
         };
-        let context = Some(arch_gba::ARM);
+        let context = Some(arch_common::registers::gba::ARM);
         let contract = Contract { readonly: &image, abi, context, frame: FrameContract::StrictFlatMemory,
             ordinary_ram: false };
         let src = Provenance::new();
@@ -496,12 +496,12 @@ mod tests {
         let probe = proof()?;
         assert!(probe.changes_cfg() && probe.has_constants());
         let wrong_abi = Abi { return_address: arch_common::ReturnAddress::None, ..*abi };
-        for (admission_abi, admission_context) in [(&wrong_abi, context), (abi, Some(arch_gba::THUMB))] {
+        for (admission_abi, admission_context) in [(&wrong_abi, context), (abi, Some(arch_common::registers::gba::THUMB))] {
             let rejected = plan(&scope, &src, admission_abi, 8, admission_context)?;
             assert!(!rejected.changes_cfg() && !rejected.has_constants());
         }
         let copied_abi = *abi;
-        for (replay_abi, replay_context) in [(&wrong_abi, context), (&copied_abi, context), (abi, Some(arch_gba::THUMB)), (abi, None)] {
+        for (replay_abi, replay_context) in [(&wrong_abi, context), (&copied_abi, context), (abi, Some(arch_common::registers::gba::THUMB)), (abi, None)] {
             let mut matching = f.clone();
             let mut provenance = src.clone();
             let mismatch = Some("proof subject does not match the ABI or entry context");

@@ -2,7 +2,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter};
-use arch_x86::LONG;
+use arch_common::registers::x86::LONG;
 use ir_analysis::frame::FrameContract;
 use ir_analysis::project::Project;
 use ir_core::provenance::Address;
@@ -10,7 +10,8 @@ use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
 use ir_report::dossier::{Image, ImageMapping, ReadonlyContract};
 
-use super::{Inspection, index::ImportRef, options::Options, target::Target};
+use super::{Inspection, index::ImportRef, options::Options};
+use arch_common::MachineTarget;
 use crate::{elf, pe};
 use crate::image_bytes::{LoadedExecutable, ReadonlyPurpose};
 
@@ -26,8 +27,8 @@ impl Kind {
         match self { Self::Elf => "ELF", Self::Pe => "PE" }
     }
 
-    pub(crate) const fn target(self) -> Target {
-        match self { Self::Elf => Target::X86, Self::Pe => Target::Win64 }
+    pub(crate) const fn target(self) -> MachineTarget {
+        match self { Self::Elf => MachineTarget::X86_SYSV, Self::Pe => MachineTarget::X86_WIN64 }
     }
 }
 

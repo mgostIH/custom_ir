@@ -1,5 +1,7 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, ARM, Gba, THUMB};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::{ARM, THUMB};
+use arch_gba::Gba;
 use ir_analysis::{Tag, analyze, analyze_bounded, view::link_calls};
 use ir_core::{ast::*, provenance::Address, text::parse};
 use std::collections::BTreeMap;

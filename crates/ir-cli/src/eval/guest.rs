@@ -10,10 +10,10 @@ pub(crate) struct Guest<'a, 'e> {
 impl<'a, 'e> Guest<'a, 'e> {
     pub(crate) fn new(image: &'a Image, elf: Option<&'e gba_image::Elf<'e>>) -> Result<Self, String> {
         let (lifter, abi): (&dyn Lifter, _) = match image {
-            Image::Pe(_) => (&arch_x86::X86, &arch_x86::WIN64),
-            Image::Elf(_) => (&arch_x86::X86, &arch_x86::SYSV),
-            Image::Real { .. } => (&arch_gba::Gba, &arch_gba::AAPCS),
-            Image::N64 { .. } => (&arch_mips::Vr4300, &arch_mips::O32),
+            Image::Pe(_) => (&arch_x86::X86, &arch_common::abi::WIN64),
+            Image::Elf(_) => (&arch_x86::X86, &arch_common::abi::SYSV),
+            Image::Real { .. } => (&arch_gba::Gba, &arch_common::abi::AAPCS),
+            Image::N64 { .. } => (&arch_mips::Vr4300, &arch_common::abi::O32),
         };
         let cartridge = match (image, elf) {
             (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
@@ -238,7 +238,7 @@ impl<'a, 'e> Guest<'a, 'e> {
                 let Some(offset) = at.pc.checked_sub(gba_image::ROM).and_then(|off| usize::try_from(off).ok()) else {
                     return Ok(None);
                 };
-                let end = if at.pc < gba_image::OVERLAY_START && at.context == arch_gba::ARM {
+                let end = if at.pc < gba_image::OVERLAY_START && at.context == arch_common::registers::gba::ARM {
                     bytes.len().min(gba_image::OVERLAY_START as usize - gba_image::ROM as usize)
                 } else if at.pc >= gba_image::HEADER_END {
                     bytes.len()
@@ -282,7 +282,7 @@ impl<'a, 'e> Guest<'a, 'e> {
             has_delay_slots: matches!(self.image, Image::N64 { .. }),
             max_steps,
             assume_default_mxcsr: assume_mxcsr,
-            mxcsr_reg: self.x86().then_some(arch_x86::MXCSR),
+            mxcsr_reg: self.x86().then_some(arch_common::registers::x86::MXCSR),
             ..Default::default()
         };
         config.callee_saved = self
@@ -375,8 +375,8 @@ fn presentation_symbols<'a>(
 
 pub(super) fn interwork_return(at: Address) -> Option<u64> {
     match at.context {
-        arch_gba::ARM => Some(at.pc),
-        arch_gba::THUMB => Some(at.pc | 1),
+        arch_common::registers::gba::ARM => Some(at.pc),
+        arch_common::registers::gba::THUMB => Some(at.pc | 1),
         _ => None,
     }
 }

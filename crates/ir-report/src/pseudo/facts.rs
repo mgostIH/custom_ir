@@ -1230,7 +1230,7 @@ fn call_transfer(
 #[test]
 fn missing_resident_summary_is_not_an_external_abi_call() -> Result<(), String> {
     use crate::dossier::Image;
-    use arch_gba::AAPCS;
+    use arch_common::abi::AAPCS;
     use ir_core::text::parse;
     let entry = Address { context: ContextId(0), pc: 0x1000 };
     let callee = Address { pc: 0x2000, ..entry };

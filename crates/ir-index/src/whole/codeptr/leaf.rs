@@ -463,7 +463,7 @@ mod tests {
                 let words = &mut joined.prefixes.get_mut(&table).expect("admitted run").words;
                 words.resize(crate::dispatch::MAX_WORDS, owner);
                 words.push(later);
-                super::super::flow::record_layouts(&mut [], &mut joined, &arch_x86::WIN64,
+                super::super::flow::record_layouts(&mut [], &mut joined, &arch_common::abi::WIN64,
                     &ir_passes::ReadOnlyImage::new(&[]).expect("empty image"),
                     &crate::whole::BuildOptions { leaf_vtables: Some(loader), ..Default::default() }, &BTreeMap::new());
                 assert_eq!(joined.leaf_vtables[&thunk].method_slots, [(table, 1)]);
@@ -664,7 +664,7 @@ mod tests {
 
         let (owner, leaf, unsupported) = (at(0x110), at(0x120), at(0x130));
         let table = 0x1000;
-        let abi = &arch_x86::WIN64;
+        let abi = &arch_common::abi::WIN64;
         let empty = BTreeMap::new();
         let evaluations = Evaluations::new(&empty, 0);
         let other_table = 0x2000;

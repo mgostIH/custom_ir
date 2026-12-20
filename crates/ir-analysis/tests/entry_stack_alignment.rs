@@ -1,5 +1,7 @@
 use arch_common::{Lifter, Window};
-use arch_gba::{AAPCS, Gba, THUMB, bus::GbaBus};
+use arch_common::abi::AAPCS;
+use arch_common::registers::gba::THUMB;
+use arch_gba::{Gba, bus::GbaBus};
 use ir_analysis::value::{analyze, analyze_with_entry_stack_alignment, optimize_with_rule_packs};
 use ir_core::{
     ast::{Binary, Bits, BlockId, Function, Op, Operand, RegId, Width},
@@ -52,7 +54,7 @@ fn amd64_call_push_sets_bit_three_at_entry_only() -> Result<(), String> {
             ret %initial, %slot, %replacement
     }")?;
     let [initial, slot, replacement] = [0, 1, 3].map(|i| f.blocks[0].insts[i].results[0].id);
-    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+    for abi in [&arch_common::abi::SYSV, &arch_common::abi::WIN64] {
         let known = analyze_with_entry_stack_alignment(&f, abi)?.definition_known_bits();
         assert_eq!(known[&initial], KnownBits { zero: 7, one: 8 });
         assert_eq!(known[&slot], KnownBits { zero: 15, one: 0 });

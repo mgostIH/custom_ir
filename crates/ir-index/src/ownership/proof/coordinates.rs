@@ -127,7 +127,7 @@ impl Binding {
             // direct edge of a paired Thumb BL names its issuing halfword.
             Self::Veneer { call,source,alignment } => !call.tail && bound(call) && alignment.is_power_of_two()
                 && (source == call.source || matches!(abi.return_address,arch_common::ReturnAddress::Interwork { .. })
-                    && source.0 == arch_gba::THUMB.0 && source.0 == call.source.0 && source.1.checked_add(2) == Some(call.source.1)),
+                    && source.0 == arch_common::registers::gba::THUMB.0 && source.0 == call.source.0 && source.1.checked_add(2) == Some(call.source.1)),
             Self::Decode { word,target,.. } => abi.code_pointer.decode(word).map(Pc::from) == Some(target),
             Self::Class { register,table,.. } => table != 0 && abi.args.first() == Some(&RegId(register)),
             Self::Field { block,instruction,cursor,lane,.. } => block < row.blocks && instruction.is_none_or(|i| i < row.ops as usize)
