@@ -533,15 +533,16 @@ in the image. Where the ABI's return pops the stack (x86-64), a returning
 declared body pops it too; live inspection refuses declared bodies there. A
 declared absolute range is one access at a bounded index.
 
-The index, and live `inspect` reports given the same project, also analyze
-each receipt in the project's `facts/summaries.jsonl` (written by `verify
---export-summary`) in place of the lifted body, and mark every row resting
-on one `proved-receipt` (schema V12). The header names the receipt contract
-and each receipt's SHA-1. A receipt is admitted only if its proof is exact,
-with termination and no precondition, and is checked parametric in the entry
-link, which only the interworking ABI (GBA) checks. Any other receipt
-refuses the index. A register the receipt does not list may come back with
-any value. A declared body at the same entry takes precedence.
+Checked compositional callee receipts use the **Round 50 Track Y** package
+formats — `custom-ir-receipts-v3`, `custom-ir-proof-dag-v3`, and
+`custom-ir-verify-v3` — admitted and rechecked by `ir_sat::receipt` (rebuilding
+obligations, eager CNF/DRAT checks, SMT UNSAT re-verification, exhaustive
+enumeration, and inductive proof DAGs on every reopen). Legacy
+`facts/summaries.jsonl` receipts and hash-only seals are rejected rather than
+upgraded. **Schema V29**, **QIDX v12**, and **IRPB v4** remain frozen; static
+`codeptr` frame-assisted crossings are strictly transient and evidence-carrying
+(`observed_vptr_stability = false`) and are explicitly refused for V29
+persistence.
 
 ### Real Emerald ROM
 

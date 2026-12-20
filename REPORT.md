@@ -9,6 +9,54 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 50 freeze and live certification
+
+Frozen Rust commit on `master`: `a65ab794e0fd0b04b4ad8f68d9f42215403393e5`
+(`"r50 phase 8 fix: resolve all 15 checkpoint #2 dual-review findings"`),
+completing **Track Y — Unified Compositional Executable-Receipt Calculus** across
+Phases 0–8 (`e3e6fea` P0, `d733293` P1, `3ac3386` P2, `ebb6259` P3, `5d0b043`
+P4, `8d953ea` P5, `b285693` P5 dual-review fixes, `727f718` P6, `7b88986` P7,
+`880f3f9` P8 deletion gate, `a65ab79` P8 dual-review fixes).
+Release binaries built from `a65ab79`:
+- `target/release/custom-ir`: `bedaedeac422ecb983cf4388c7d211f36cdae97b8487611e81f3b48db842b43a`
+- `target/release/ir-linux-adapter`: `dc8122af1e3c950dea34738330077741e2dd8fd2f872bf934b256f1bbbb66095`
+- `target/release/ir-mgba-adapter`: `40525f17e97f229288478a3cd4d22abb3f685cd51bea2efb6c856eb54a4fc988`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29** (`CURRENT_SCHEMA_VERSION = 29`), **QIDX v12**
+(`IRQIDX\x0c\0`), and **IRPB v4** (`VERSION = 4`) stayed strictly frozen
+(byte-identical to R49 `364a40f` on all 25 certified targets). New receipt
+formats shipped with a clean cutover and zero legacy shims:
+`custom-ir-receipts-v3`, `custom-ir-proof-dag-v3`, `custom-ir-verify-v3`.
+`Cargo.lock` retains **184/184 identical external packages** (only the
+permitted internal edge `ir-index -> ir-sat` was added, plus `sat-testkit`
+promoted to normal dep in `ir-sat`). Audited `unsafe_code`: `forbid` in all 18
+ordinary crates (`tools/check_workspace_policy.py` PASS).
+Net delta vs. R49 docs freeze (`f4750bf..a65ab79`):
+`216 files changed, 23,829 insertions(+), 11,645 deletions(-)` (Phase 8 alone
+deleted **`5,730` lines** across 92 files: **`-5,151` net LOC**).
+
+Verified non-PE/non-ROM/non-ELF evidence archive:
+`/home/dennis/.cache/custom_ir-round50-a65ab79-evidence.tar.gz`
+(9,303,277 bytes; SHA-256
+`2f3ab97521bc941a101978e7eecf1613982f81ba50aec01e43f2d8a73c0c0065`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+35 files (15 non-PE `j1` V29 indexes — 11 baseline + `dyn_{easy,medium,hard,medium.stripped}.index` —
+`cert_b_summary.{md,json}`, `deletion_inventory.txt`, all 15 certification
+`.log`/`.txt` files under `logs/`, and `sha256sums.txt`; `0` PE files, ROMs, or
+ELF binaries).
+
+Summary of Round 50 outcomes (`f4750bf..a65ab79`):
+- **Single checked authority (`ir_sat::receipt`) replacing all six legacy summary mechanisms:** unforgeable `Key<K>`, `Checked<K, T>`, `Evidence<T>`, `Declared`, `Application`, `Preservation`, `ReplayedRun`, `ReplayedCounterexample`, and sealed `Host` (zero public constructors, zero `Deserialize`, zero `Default`; `16/16` `ir-sat` compile-fail doctests including all `14/14` Track Y receipt compile-fails). Three independent axes preserved (judgment / proof method / use); mixed-method DAGs retain every leaf method; `Sample` can never promote to proof; `AbstractCountermodel` cannot convert to `ReplayedCounterexample`.
+- **Phases 0–3 — Oracles, v3 package, nested replay, shared-RAM transitions & frames:** extracted streaming SHA-256 to `arch-common/src/sha256.rs`; added `arch-common::call`, `ir-analysis::receipt::{subject,effect,predicate,encode,wire,replay}`, `ir-analysis/src/pe.rs`, and `ir-sat::receipt::{admit,evidence,host,obligation,replay,transition,frame,bind,environment,interface,stack}`. Reader-side proof reconstruction verified across all 4 exact methods (`ExactSatDrat`, `ExactSmtUnsat`, `ExactExhaustive`, `ExactInductive`) and 22 adversarial mutations. Nested `ir_eval::Machine` original-body replay enforces x86-64/GBA/MIPS O32 boundaries and ordered replies. Shared byte-addressed RAM passed `26/26` §7.4 memory/aliasing cases, killed `9/9` deliberate mutants, and passed `16/16` §7.5 guard/nesting/control cases.
+- **Phases 4–5 — `verify`, `check`, `path`, `dep`, `why`, `mcp` cutovers:** deleted `Composition`, `compose`, `call_windows`, `Source::write`/`write_guarded`, `spec/guarded.rs`, `GuardedCalls`, `ValidatedSummaries`, `ReceiptUse`, `project_receipts`, synthetic divisor seeding, and receipt-specific ignored-`Havoc`. Unified `verify` onto `custom-ir-receipts-v3`/`proof-dag-v3`/`verify-v3`, `check`/`path`/`dep`/`why`/`mcp` onto `receipt::PathPlan`, and surfaced typed `Refusal`, `Conditional` premises, proof-DAG leaf methods, and witness provenance cleanly across CLI and MCP (exact CLI == MCP JSON parity).
+- **Phase 6 — `equiv::ram`, relational `compare`, and `theorem`:** deleted `calls: None` in relational comparison, `CallContract`/`OpaqueCalls`, and old theorem abstraction declarations; added side-specific checked plans (`--left-receipts`/`--right-receipts`, including PE), typed environmental axioms (`PureSymbol`, `EntropySource`, `ExternalTransition`, manual-only conditional `Injective`), dynamic entropy occurrence ordinals, coupled channels, and transitive cut-state write freshening.
+- **Phase 7 — Narrow static `codeptr` frame consumer:** added `ir-index -> ir-sat`, `CheckedFrames`, `flow/preservation.rs`, opaque authenticated PE `SeparationBasis`, and verified factory/provider return boundaries. Paired §7.8 installed-return oracle passed `18/18` targeted cases (all 12 adversarial variants, `0` oracle counterexamples). Live PE32+ Win64 bounded-writer crossing (`0x401000` call `0x401012->0x401100` resume `0x401017`, dispatch `0x401021->0x4011a0`) discharged `InterveningCallClobber -> Corroborated` with `observed_vptr_stability = false`; 1-byte overlap rejected with `Overlap`, SysV rejected with `AbiMismatch`, and `PersistV29` explicitly refused.
+- **Phase 8 — Deletion gate & two blind dual reviews (`Astra high` + `Sol Max`):** `logs/deletion_inventory.log` confirms **`0` matches** across the entire workspace for `VerifiedSummary`, `BoundSummaries`, `BoundSummary`, `ValidatedSummaries`, `GuardedCalls`, `GuardedReturnBound`, `receipt_projection`, `assumed_guarded_calls`, `write_guarded`, `struct Composition`, `fn call_windows`, `fn project_receipts`, and `enum ReceiptUse`. Project v1 accepts typed v3 package references and rejects legacy `facts/summaries.jsonl`. Checkpoint #1 (`r50-rev5-astra` + `r50-rev5-sol-b`) caught **24 verified findings** (all fixed in `b285693`); Checkpoint #2 (`r50-rev8-astra` + `r50-rev8-sol-b`) caught **15 verified findings** (all fixed in `a65ab79`, with representable unconditional V29 body replacement conservatively rejected).
+- **Quiet-host certification & multi-ISA demonstrations (§7.9 A–E):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS; `clippy --locked --workspace --all-targets -- -D warnings` `0` errors / `0` workspace warnings; `fast_gate.sh` PASS; Python suites (`contracts/runtime` `10/10`, `test_cert_round.py` `7/7`, `test_pseudo_scorecard.py` `7/7`, `test_workspace_policy.py` `43/43`, `tools/trace` `17/17`); `ir-lean -- --ignored` `17/17`; `arch-x86 native_differential` `1/1` (`9.28s`); `ir-fuzz` release (`256`, `0xdee95eed`) `46/46` (`2` z3-ignored, `9.22s`); 3-seed `codeptr`/`slot_join` `156/156`; `emerald_receipt` debug `3/3` (`100.25s`, §7.9 A+B) and release `3/3` (`16.52s`); `x86_benchmarks` `3/3` (`2.77s`); `real_emerald_regions` `1/1` (`2.91s`); `damage_alignment` `1/1`; `ir-cli --test mcp` release `113/113`; `ir-sat --doc` `16/16` compile-fail + `1` positive. Workspace tests (`logs/workspace_tests.log`): `3,320 passed, 1 failed, 35 ignored` — `win64_bounded_writer_crossing` hit a transient `WouldBlock` `try_lock` race under parallel test load and passed `13/13` immediately on rerun (`logs/pe_rerun.log`). Live N64 (§7.9 E, normalized SHA-1 `9bef1128717f958171a4afac3ed78ee2bb4e86ce`, ctx `0`): caller `0xffffffff80292a20` (`44 B`), JAL `0xffffffff80292a2c`, helper `0xffffffff8029ab94` (`20 B`), resume `0xffffffff80292a34`, byte `9` at `0xffffffff8033c5a0`, plus `0x802471a4`/`0x8033b06c` dependence regressions green. `cert_round.py --jobs 12` fast mode (`913 s`, B.1 wall `353.722 s`, `logs/cert_round_fast.log`) passed `21/21` baseline + `4/4` `dyn_*` (`logs/dyn_cert.log`): **exact same V29 bytes & SHA-256 as R49 `364a40f` on all 25 targets**, `0` warm misses, `0` soundness deltas, `4/4` `trace-audit` v2 clean. See [PROFILE §52](PROFILE.md#52--round-50) for full tables.
+- **Honest limits / follow-ups:** (1) Pure-`std` `admit.rs` checks canonical parent paths and Unix `(dev, ino)` identities without `openat`, so a theoretical swap-and-restore race remains outside `unsafe_code = "forbid"`. (2) `admit.rs` uses `try_lock`/`try_lock_shared`, which caused one transient `WouldBlock` under parallel `cargo test --workspace` (`pe` `13/13` on rerun); switching to retry/blocking lock removes that flake. (3) Representable unconditional V29 body replacement via checked issuance is conservatively rejected because `PersistV29` remains forbidden and original provenance is unavailable on the declaration path. (4) Device replay requires a trusted executable adapter; synthetic poststates remain `AbstractCountermodel`.
+
 ## Round 49 freeze and live certification
 
 Frozen Rust commit on `master`: `364a40f03f8bc3e122f2ccee7132102438b444bc`
