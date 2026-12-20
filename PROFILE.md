@@ -4743,3 +4743,41 @@ Frozen Rust commit: `9cc70459ac82d511a7ce2c1788a8c5495f932c61` (`cert_round.py -
 - **Exact parity:** All `21/21` baseline + `4/4` non-reusable `dyn_*` indexes are **byte-identical to R50 `a65ab79`**; `0` warm misses, `0` soundness deltas (`Lost exhaustive = 0`, `Open → exhaustive = 0`, `Lost return PCs = 0`, `Lost returns = 0`). Reusable `dyn_*` indexes match internally (`j1 == j12 == warm`) and embed the revision digest in reusable metadata.
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Track 3 black-box challenge suite:** `proof_easy`/`proof_medium`/`proof_hard` (unstripped + stripped) all `j1 == j12 == warm` byte-identical; live persistent MCP runtime session observed `0x401606` (normal + `--faulty`) and `0x401695` and fed `UntrustedProposal` into `proof lemma` (`ExactSmtUnsat`, `Conditional`); Emerald `agbcc` vs. GCC 15 `compare` proved `SanitizeItemId` `Equivalent` (`complete_paths`), and `verify` + `inspect --receipts` emitted `root=4652be209a6451cf73b39a040d86e74ba7e3764146c9d1a5a062f8f703614f70`.
+
+## 54 — Round 52
+
+Frozen Rust commit: `de8bfcb0ab598c6a235ad5edaf30be9314e740aa` (`cert_round.py --jobs 12` fast mode vs rebuilt R51 `9cc7045`). Mode: full, `jobs = 12`, Schema V29 + QIDX v12 + IRPB v4 (all frozen), SM64 roots: `2300`.
+
+- **Wall time:** **`15m18s`** `cert_round.py` (+ `48s` `dyn_*` parity = `16m06s` total), B.1 wall **`354.867 s`** (R51 fast mode: `15m35s` / `361.248 s`).
+
+| Target | R51 → R52 s (B.2) | Left jobs / s → j12 s (B.1) | Warm s (Reused / Misses) | Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.009 → 0.009 | 1 / 0.019 → 0.009 | 0.007 (22 / 0) | 6,670 (`686bb210af24`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.013 → 0.013 | 1 / 0.027 → 0.014 | 0.010 (29 / 0) | 8,002 (`f29fab6708eb`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.010 → 0.010 | 1 / 0.022 → 0.011 | 0.007 (18 / 0) | 7,127 (`5e2f8d0cc6ca`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.069 → 0.068 | 1 / 0.187 → 0.074 | 0.037 (100 / 0) | 26,491 (`6e03971ea387`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.012 | 1 / 0.022 → 0.012 | 0.007 (25 / 0) | 7,159 (`2e8b0b9ef476`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.019 → 0.018 | 1 / 0.025 → 0.018 | 0.008 (22 / 0) | 6,652 (`e167bfad9832`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.024 → 0.024 | 1 / 0.041 → 0.024 | 0.009 (23 / 0) | 6,470 (`93581f232f1a`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 1 / 0.023 → 0.014 | 0.009 (21 / 0) | 6,825 (`614fda79d44d`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.36 → 7.32 | 1 / 30.40 → 11.11 | 0.86 (577 / 0) | 351,151 (`1bb941df3149`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.58 → 9.51 | 4 / 25.19 → 12.42 | 3.99 (15,903 / 0) | 7,312,083 (`87c67e6cfa00`) | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 4.05 → 4.09 | 1 / 33.10 → 5.29 | 1.14 (2,300 / 0) | 1,101,725 (`ccc5ad35be8d`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.47 → 1.41 | 1 / 6.41 → 1.58 | 0.26 (185 / 0) | 264,922 (`c19105a60959`) | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.14 → 15.28 | 4 / 27.11 → 20.06 | 1.88 (1,470 / 0) | 2,694,087 (`77c794076b19`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.78 → 22.97 | 4 / 63.57 → 22.83 | 3.41 (3,838 / 0) | 5,449,032 (`e0553903efdd`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.05 → 4.00 | 1 / 30.46 → 5.08 | 3.13 (5,361 / 0) | 14,142,683 (`07d5a897eb4b`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.39 → 0.39 | 1 / 2.24 → 0.54 | 0.35 (1,071 / 0) | 920,062 (`aa76b8fece8a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.06 → 3.95 | 1 / 23.17 → 4.02 | 3.21 (5,361 / 0) | 14,105,874 (`c6d63b642166`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 2.03 → 2.05 | 1 / 4.65 → 2.18 | 1.98 (1,071 / 0) | 625,085 (`942d8029c0d8`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 44.22 → 44.40 | 4 / 122.84 → 69.79 | 14.55 (16,119 / 0) | 11,424,598 (`05e7b425ede2`) | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 2.02 → 2.02 | 1 / 4.64 → 2.20 | 1.98 (1,071 / 0) | 625,225 (`8aa195ebb10a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 44.35 → 44.63 | 4 / 122.43 → 70.27 | 14.91 (16,119 / 0) | 11,645,935 (`efabe69b36eb`) | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+| `dyn_easy` (non-reusable) | V29 `j1 == j12` | — | — | 8,332 (`2e6ddc2e4e40`) | Exact R51/R50 bytes (reusable `cold == warm`: `6f0da3a84072`) |
+| `dyn_medium` (non-reusable) | V29 `j1 == j12` | — | — | 10,823 (`aa3304f5fbbf`) | Exact R51/R50 bytes (reusable `cold == warm`: `606cfe3eab17`) |
+| `dyn_hard` (non-reusable) | V29 `j1 == j12` | — | — | 324,917 (`f7d399f2c116`) | Exact R51/R50 bytes (reusable `cold == warm`: `568a1761e018`) |
+| `dyn_medium.stripped` (non-reusable) | V29 `j1 == j12` | — | — | 10,151 (`75df57275209`) | Exact R51/R50 bytes (reusable `cold == warm`: `3325deaf935e`) |
+
+- **Exact parity:** All `21/21` baseline + `4/4` non-reusable `dyn_*` indexes are **byte-identical to R51 `9cc7045` (and R50 `a65ab79`)**; `0` warm misses, `0` soundness deltas (`Lost exhaustive = 0`, `Open → exhaustive = 0`, `Lost return PCs = 0`, `Lost returns = 0`). Reusable `dyn_*` indexes match internally (`cold == warm`).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Track 5 black-box exam highlights:** `proof_easy.elf` (`clamp_id` unstripped/stripped `ExactSatDrat`, `mod_bucket` `ExactSmtUnsat`, `update_stats` `ExactSmtUnsat`); `proof_medium.elf` (`obf_score` `ExactSatDrat`, `check_session_access` UF self-`compare` `Conditional`, `check_session_access_buggy` backdoor `rcx=0x80000003, rdx=0x0`, `issue_challenge_pair` `Entropy`); `proof_hard.elf` (all safe handlers/hooks + `record_telemetry` `ExactSmtUnsat`, `FaultyHandler::step` `counterexample` at `rdx=0xb16b`, symbolic `ConditionalDispatch` `run_step` `handlers_ok` + `run_masked_hook` `hooks_ok` `Conditional`/`Total`, `handlers_faulty` catching `0x401370` at `r2=0xb16b`); Emerald `agbcc` vs. GCC 15 (`SanitizeItemId` and multi-function `GetItemHoldEffect` both `Equivalent` across compilers).

@@ -9,6 +9,52 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 52 freeze and live certification
+
+Frozen Rust commit on `master`: `de8bfcb0ab598c6a235ad5edaf30be9314e740aa`
+(`"fix(ir-sat): enforce ConditionalDispatch target-set guard on symbolic paths"`),
+completing **Closing the 4 Exam Seams & Passing All 4 Black-Box Proof Challenges End-to-End**
+across Tracks 1–5 (`14dee1f` Tracks 1–4, `361d818` 13 Sol Max review fixes [9 P1, 4 P2],
+`1ce3ff9` GBA `root_interwork` bitwidth widening, `3369689` workspace clippy cleanup,
+`de8bfcb` `ConditionalDispatch` symbolic target-set guard fix + regression test).
+Release binaries built from `de8bfcb`:
+- `target/release/custom-ir`: `41544a39f2c8b942dfc728f99d697559cdec0bffb68a00b6f1935207548d6cfa`
+- `target/release/ir-linux-adapter`: `9058fc3aabc5baabb7a23e3cbc913eb21f2c06fcfa4cb5bf2030ce9c11f6ba23`
+- `target/release/ir-mgba-adapter`: `560fe8c672646d3cd236f2ede1f9f9510e9b2c886ea6ae821751e1b2efdcbaa5`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29**, **QIDX v12**, and **IRPB v4** stayed strictly frozen
+(byte-identical to R51 `9cc7045` and R50 `a65ab79` on all 21 baseline targets and all 4
+non-reusable `dyn_*` targets). Zero new external Cargo crates (`Cargo.lock`
+diff vs. R51 `9cc7045`: **`0` lines**). Audited `unsafe_code`: `forbid` in all
+18 ordinary crates (`tools/check_workspace_policy.py` PASS).
+Net delta vs. R51 `9cc7045` (`9cc7045..de8bfcb`):
+`31 files changed, 2298 insertions(+), 255 deletions(-)`.
+
+Verified non-PE/non-ROM/non-ELF evidence archive:
+`/home/dennis/.cache/custom_ir-round52-de8bfcb-evidence.tar.gz`
+(165,730 bytes; SHA-256
+`007ed1d70a6f03d66cdec540ab2691a2182117db12804a8322bca3949d6b51cd`).
+Fresh extraction passed `sha256sum -c SHA256SUMS` `62/62` OK, `0` PE/ROM/ELF files:
+`cert_b_summary.{md,json}`, `dyn_summary.json`, `release_sha256.txt`, `solver_pin.txt`,
+`workspace_policy.txt`, `cargo_lock_diff.txt`, all certification logs, and Track 5
+challenge JSONs under `challenges/`.
+
+Summary of Round 52 outcomes (`9cc7045..de8bfcb`):
+- **Track 1 — x86-64 ELF64 `verify` (`spec/exact.rs`, `native.rs`, `native/host.rs`, `inductive.rs`, `stack.rs`):** added sound symbolic handling of `arch_x86::UNDEFINED_FLAGS` (`Op::ReadInput(0, Width::B16)`) gated behind explicit `Contract::symbolic_undefined_flags: bool` (enabled only for `X86SysVElf64 | X86Win64Pe32Plus`), unlocking `contract.loops` and `--guarded-return` postconditions on GCC-compiled x86-64 ELF64 functions; inductive verification fails closed when undefined-flag replay values are unavailable.
+- **Track 2 — GBA `agbcc` `pop {r1}; bx r1` epilogue (`receipt/bind/ram.rs`, `equiv/ram.rs`):** widened `gba_return_encoding` to admit Thumb `bx r0..r7` (excluding `bx r8..r13` and `bx pc` `0x4778`) and enforced `RamPlan::root_interwork` LR/mode/SP checks (with 64-bit vs. 32-bit `expected_pc` widening in `1ce3ff9`), while leaving `arch_gba::is_return_encoding` untouched so V29 `emerald` index bytes stay unchanged.
+- **Track 3 — ELF64 `elf_basis` for `proof frame` (`ir-analysis/src/elf.rs`, `ir-sat/src/receipt/frame/preservation.rs`, `ir-cli/src/elf.rs`, `ir-cli/src/proof.rs`):** added zero-dependency ELF64 LE x86-64 `PT_LOAD`/`PT_GNU_RELRO`/`PT_DYNAMIC` validation (`writable` left empty whenever `elf.has_dynamic` is true), switched `proof.rs::run_frame` and `verify/export.rs::x86_program` to `admitted_elf_decode`, and extended `proof frame` + MCP schema to accept `pe` or `elf`.
+- **Track 4 — Binary call-site `Axiom` / `ConditionalDispatch` + single-snapshot `inspect --receipts` (`spec/axioms.rs`, `spec/exact.rs`, `ir-cli/src/proof.rs`, `compare.rs`, `inspect/`):** added `SiteAxiomPlan`, `SiteAxiom::{Pure, Entropy, ConditionalDispatch}`, and `AxiomVerdict` (strictly separated from `Verdict` so conditional proofs cannot masquerade as `Closed`), wired `--axioms` / `--left-axioms` / `--right-axioms` into `verify`, `compare`, and MCP schemas, and refactored `inspect --receipts` to reuse the already-loaded image snapshot.
+- **Sol Max review (`r52-rev-sol`, `361d818`) + live audit fix (`de8bfcb`):** resolved all 13 review findings (`9` P1, `4` P2): `DispatchReturn` return context/PC/SP/stack-token checks, `site_addr.pc == declared_dispatch_site` + `LiftedCall::resume`, fresh unconstrained high bits on narrow `Pure`/`Entropy` results, `Stream`-keyed entropy ordinals with `SharedChannel` width checks, sealing `contract.calls.premises()`, canonical 48-bit return token `0x409000` in `compare_with_axioms_cli`, `root_interwork`, `admitted_elf_decode` + `PT_DYNAMIC` guard, `Contract::symbolic_undefined_flags`, pre-output `postcondition` validation, inductive fail-closed guard, explicit `compare_mode: bool`, and preallocated nullary `Pure` constants. Follow-up live testing on `proof_hard.elf` then caught and fixed a real P1 defect in `ConditionalDispatch`: asserting `state.path => (target ∈ targets)` via `Engine::dispatch_guards` (`de8bfcb`) so symbolic vtable/hook tables are properly restricted instead of failing with `unsupported symbolic path under axioms` (with new regression test `conditional_dispatch_restricts_symbolic_target_and_catches_faulty`).
+- **Track 5 — Black-box exam results (zero guest source reads):**
+  - **Challenge 1 (`proof_easy.elf` + `.stripped.elf`):** `clamp_id` (unstripped + stripped) `proved_equivalent` (`ExactSatDrat`, `Total`); `mod_bucket` `proved_equivalent` (`ExactSmtUnsat`, `Total`, exact `urem` over `m ∈ [4,16], x ∈ [0,1030]`); `update_stats` `proved_equivalent` (`ExactSmtUnsat`, `Total`, header preservation).
+  - **Challenge 2 (`proof_medium.elf`):** `obf_score` `proved_equivalent` (`ExactSatDrat`, `Total`); `check_session_access` self-`compare` with pure UF `mix_sha256_block` `Equivalent` (`Conditional`, `premise_ids: ["eb9d4e58f037be973465140f941dc3f3ae14058529c1115cf9d50d291915e5c3"]`); `check_session_access` vs. `check_session_access_buggy` surfaced exact backdoor `rcx = 0x80000003, rdx = 0x0` (`AbstractCountermodel`, `OpaqueExternal`); `issue_challenge_pair` (`Independent`) returned `AbstractCountermodel` (`reasons: ["Entropy"]`).
+  - **Challenge 3 (`proof_hard.elf`):** `record_telemetry`, `ClampHandler::step`, `RotateHandler::step`, `ToggleHandler::step`, `hook_clamp`, and `hook_xor` all `proved_equivalent` (`ExactSmtUnsat`, `Total`); `FaultyHandler::step` caught as `counterexample` (`rdx = 0xb16b`, `*arena_magic: 1 -> 0`). Composing `record_telemetry`'s v3 receipt with `ConditionalDispatch` over **symbolic** tables proved `run_step` (`handlers_ok`: `proved_equivalent`, `Conditional`, `ExactSmtUnsat`, `Total`, `premise_ids: ["f5079256..."]`) and `run_masked_hook` (`hooks_ok`: `proved_equivalent`, `Conditional`, `ExactSmtUnsat`, `Total`, `premise_ids: ["32442ffd..."]`, inverting XOR mask automatically), while `run_step` with `handlers_faulty` caught `FaultyHandler::step` (`dispatched_target: "0x401370"`, `r2: "0xb16b"`, `r7: "0x3"`, `witness_provenance: "Abstract"`).
+  - **Challenge 4 (Emerald `agbcc` vs. GCC 15 `emerald_modern`):** `SanitizeItemId` `agbcc` v3 receipt (`proved_equivalent`, `ExactSmtUnsat`, `Total`), `inspect --receipts` single-snapshot output, and cross-compiler `compare` **`Equivalent`**; **`GetItemHoldEffect`** `agbcc` v3 receipt (composing `SanitizeItemId`: `proved_equivalent`, `ExactSmtUnsat`, `Total`) and cross-compiler `compare` (**`Equivalent`**, verified with `root_interwork` active).
+- **Quiet-host certification (all PASS on `de8bfcb`):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS (`43/43`); `clippy --locked --workspace --all-targets -- -D warnings` `0` workspace warnings; `fast_gate.sh` PASS; `cargo test --locked --workspace --no-fail-fast`: **`3,336 passed, 0 failed, 35 ignored`** (`+7` vs. R51); `ir-sat --doc` **`16/16`**; `ir-lean -- --ignored` **`17/17`** (`6+8+1+1+1`); `arch-x86 native_differential` **`1/1`**; `ir-fuzz` release (`256`, `0xdee95eed`) **`44 passed, 2 ignored`**; 3-seed `ir-index` (`0x1`, `0x5eed2121`, `0xdee95eed`) **`226/226` each** (`0.08s`); `emerald_receipt` debug **`3/3`** (`99.10s`) and release **`3/3`** (`16.61s`); `x86_benchmarks` **`3/3`** (`3.08s`); `real_emerald_regions` **`1/1`** (`2.91s`); `o32_fixture` **`3/3`** (`2.04s`); `ir-cli --test mcp` release **`113/113`** (`0.53s`); Python suites: `contracts/runtime` `10/10`, `test_cert_round.py` `7/7`, `test_pseudo_scorecard.py` `7/7`, `test_workspace_policy.py` `43/43`, `tools/trace` `17/17`. `cert_round.py --jobs 12` fast mode (`15m18s`, B.1 wall `354.867 s`): **`21/21` baseline targets byte-identical to R51 `9cc7045` (and R50 `a65ab79`)**, `0` warm misses, `0` soundness deltas, **`4/4` `trace-audit` v2 clean**; **`4/4` non-reusable `dyn_*` byte-identical to R51/R50** (`dyn_easy` `2e6ddc2e4e40`, `dyn_medium` `aa3304f5fbbf`, `dyn_hard` `f7d399f2c116`, `dyn_medium.stripped` `75df57275209`; reusable `cold == warm` internal parity). See [PROFILE §54](PROFILE.md#54--round-52) for full tables.
+- **Honest limits / Round 53 candidates:** (1) `validate_and_apply` (`0x4012b0`) jumps to GCC cold block `validate_and_apply.cold` (`0x401040` in `.text.unlikely`), outside `image.extent(at)` (`unmapped machine window`). (2) `compare_with_axioms_cli` does not yet attach real callee bodies for concrete `ReplayedCounterexample` replay, map pointer RAM regions for `SharedChannel`, or handle SysV `entry_rsp % 16 == 8` alignment under `--private-stack rsp:64:8`. (3) Inductive `--houdini` verification on `mod_bucket` fails closed with `undefined-flag replay values unavailable`. (4) Minor cleanups flagged during R52 audit: refuse (instead of truncate) `target_w < lr_w` in `equiv/ram.rs` `root_interwork`, and give `ConditionalDispatch` its own typed premise variant rather than reusing `Axiom::Pure`.
+
 ## Round 51 freeze and live certification
 
 Frozen Rust commit on `master`: `9cc70459ac82d511a7ce2c1788a8c5495f932c61`
