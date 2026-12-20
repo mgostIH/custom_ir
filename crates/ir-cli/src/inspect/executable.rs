@@ -557,6 +557,7 @@ fn run_loaded(
         frame: FrameContract::AbiPrivateLocals, index: callee_index.as_ref(),
         starts: &|at| starts.contains(&at),
         local_tables,
+        same_function: None,
         resources: None,
     }, decode, true, false)
 }

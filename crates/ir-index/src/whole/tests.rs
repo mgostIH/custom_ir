@@ -461,7 +461,7 @@ fn failed_split_elf_caller_keeps_folded_targets_as_candidates_only() -> Result<(
         discover_scoped(&[entry], abi, &image, Limits { max_functions:1, ..Default::default() },
             |_, a| if a == entry { Ok(Some(Lifted::new(parse(text)?, Provenance::new(), 1))) } else { Ok(None) },
             None, Tails { starts:&|_| false, enabled:false, contract:FrameContract::AbiPrivateLocals,
-                local_tables:None, numeric_readonly:options.numeric_readonly })
+                local_tables:None, numeric_readonly:options.numeric_readonly, same_function:None })
     })?;
     let row = rows.iter().find(|r| r.entry == owner.into()).expect("caller");
     assert!(row.failure.is_some() && row.static_only_reads());

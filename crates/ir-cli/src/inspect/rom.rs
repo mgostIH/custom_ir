@@ -167,6 +167,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         index: callee_index.as_ref(), starts: &|at| names.contains_key(&at)
             || options.project.as_ref().is_some_and(|p| p.entries.contains_key(&at)),
         local_tables: None,
+        same_function: None,
         resources: None,
     }, |address| decoder.decode(address, lifter), false)
 }

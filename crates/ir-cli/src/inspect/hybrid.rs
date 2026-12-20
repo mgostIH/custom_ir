@@ -624,6 +624,7 @@ pub(super) fn run(
         image, initial_data: &[], frame, index: callee_index.as_ref(), starts: &|_| false,
         decode_admission: None,
         local_tables: None,
+        same_function: None,
         resources: None,
     };
     if options.project.is_some() {

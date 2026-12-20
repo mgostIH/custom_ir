@@ -282,6 +282,36 @@ impl<'f> Query<'_, 'f, '_> {
         let key = (scope.key, inst.results[0].id);
         if let Some(raw) = self.loads.get(&key) { return Rc::clone(raw); }
 
+        // If the load's own ValueAnalysis address interval cannot overlap any
+        // readable immutable range (or the section policy already rejected it),
+        // skip evaluating its address arithmetic so complex RAM indexing
+        // (e.g. `base + 40 * id`) never burns the switch-table projection budget.
+        let bytes = u64::from(access.width.bits() / 8);
+        let section_empty = self.sections.incomplete
+            || self.sections.loads.get(&key.1).is_some_and(|&(lo, hi)| {
+                lo.checked_add(bytes).is_none_or(|end| end > hi)
+            });
+        let disjoint_from_rom = bytes > 0 && (section_empty
+            || self.facts.operand(scope.block, &inst.args[0])
+                .and_then(AbsVal::unsigned)
+                .is_some_and(|(lo, hi)| {
+                    hi.checked_add(bytes - 1).is_some_and(|hi_end| {
+                        self.image.ranges().iter().all(|&(base, span)| {
+                            base.checked_add(span.len() as u64)
+                                .is_some_and(|end| hi_end < base || lo >= end)
+                        })
+                    })
+                }));
+        if disjoint_from_rom {
+            let miss = Rc::new(Values {
+                exhaustive: false,
+                depends_on_memory: true,
+                missing_memory: true,
+                ..Values::default()
+            });
+            return miss;
+        }
+
         let addresses = self.eval(&inst.args[0], depth, Projection::LoadAddress, scope);
         let mut out = Values {
             exhaustive: true,

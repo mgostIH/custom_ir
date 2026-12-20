@@ -144,6 +144,8 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
         let scoped = callee_index.is_some() && super::executable::compact_pseudo(options);
         let map = cartridge_map(&cartridge, &catalog, scoped)?;
+        let fn_scopes = cartridge_scopes(&catalog);
+        let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
         let r = super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
@@ -158,6 +160,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
+            same_function: Some(&same_function),
             resources: None,
         }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
         if r.is_ok() && let Some(receipts) = receipts {

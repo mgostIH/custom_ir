@@ -84,7 +84,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 local_tables: Some(LocalTables {
                     instruction_starts: &|root| image.local_instruction_starts(root),
                     data_range: &|base, stop| image.table_data_range(base, stop),
-                }), resources: resources_opt,
+                }), same_function: None, resources: resources_opt,
             }, executable::elf_listing_decoder(image, &lifter, &options, scoped), true, false, audit)
         }
         Image::Pe(image) => {
@@ -111,7 +111,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
                     numeric_readonly: numeric.as_deref(), executable: Some(loaded), ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
-                starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
+                starts: &|at| image.roots.contains(&at), local_tables: None, same_function: None, resources: resources_opt,
             }, |root, at| decoder.decode(root, at, purpose), true, false, audit)
         }
         Image::Real { bytes, path, .. } => {
@@ -128,12 +128,14 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 let code = real::cartridge_code(cartridge);
                 let scoped = resources.index.is_some() && executable::compact_pseudo(&options);
                 let map = real::cartridge_map(cartridge, &catalog, scoped)?;
+                let fn_scopes = real::cartridge_scopes(&catalog);
+                let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
                 return super::inspect_static_with_audit(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly(), readonly_contract: Default::default() },
                     decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
                     initial_data: &[], frame, index: resources.index,
-                    starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
+                    starts: &|at| catalog.contains_key(&at), local_tables: None, same_function: Some(&same_function), resources: resources_opt,
                 }, |root, at| map.decode_scoped(root, at, lifter), true, aligned, audit);
             }
             let readonly = bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..).filter(|b| !b.is_empty())
@@ -162,7 +164,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
                     .then(|| super::DecodeAdmission::ranges(&code)),
                 initial_data: &[], frame, index: resources.index,
-                starts: &|at| at == entry, local_tables: None, resources: resources_opt,
+                starts: &|at| at == entry, local_tables: None, same_function: None, resources: resources_opt,
             }, |_, at| decoder.decode(at, lifter), false, aligned, None)
         }
         Image::N64 { image, digest } => crate::n64::inspect_bound(out, image, digest, entry, options, resources, audit),

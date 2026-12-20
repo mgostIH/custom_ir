@@ -377,6 +377,10 @@ pub struct Tails<'a> {
     /// If distinct from the static image, track substitutions outside this
     /// verified subset and give only this subset to the SAT resolver.
     pub numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
+    /// Optional authenticated symbol-extent check `(entry, target)`: true only
+    /// when `target` lies strictly inside `entry`'s known symbol extent.
+    /// Never enabled on raw ROMs without symbol extents.
+    pub same_function: Option<&'a (dyn Fn(Address, Address) -> bool + Sync)>,
 }
 
 #[derive(Clone, Copy)]
@@ -407,7 +411,7 @@ fn resolver_ranges<'a>(ranges: &'a [(u64, &'a [u8])], extent: Option<(u64, u64)>
 impl Tails<'_> {
     /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
     pub const REFUSED: Tails<'static> = Tails {
-        starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true, local_tables: None, numeric_readonly: None,
+        starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true, local_tables: None, numeric_readonly: None, same_function: None,
     };
 }
 
@@ -643,20 +647,33 @@ fn discover_inner(
             result.declared.insert(entry);
             continue;
         }
-        let mut local = Local::new(entry);
-        let exits = match local.admit(&mut input, entry, 0) {
-            Ok(exits) => exits,
-            Err(kind) => {
-                diagnostics.insert(site(kind.clone()));
-                failed.insert(entry, kind);
-                continue;
+        let mut refused_interior = BTreeSet::new();
+        let Some((mut local, Recovered { linked, mut analysis })) = ('attempt: loop {
+            let mut local = Local::new(entry);
+            local.refused_interior.clone_from(&refused_interior);
+            let exits = match local.admit(&mut input, entry, 0) {
+                Ok(exits) => exits,
+                Err(kind) => {
+                    diagnostics.insert(site(kind.clone()));
+                    failed.insert(entry, kind);
+                    break 'attempt None;
+                }
+            };
+            local.follow(&mut input, exits);
+            match local.recover(&mut input)? {
+                RecoverOutcome::Done(recovered) => break 'attempt Some((local, recovered)),
+                RecoverOutcome::RetryWithoutInterior(bad) => {
+                    let prev = refused_interior.len();
+                    refused_interior.extend(bad);
+                    assert!(refused_interior.len() > prev, "interior retry must grow refused set");
+                }
             }
+        }) else {
+            continue;
         };
-        local.follow(&mut input, exits);
         if limits.max_functions > 1 && !input.image.is_empty() {
             input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));
         }
-        let Recovered { linked, mut analysis } = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
         let mut definitions = None;
         let mut windows: Vec<(Address, u64)> = Vec::new();
@@ -885,6 +902,200 @@ struct DecodedWindow {
     resume: Option<BlockId>,
     /// Encoded target of a loader-redirected call that survived thunk expansion.
     redirect: Option<(BlockId, Address)>,
+    /// Tentative intra-function long-branch epilogue PCs awaiting `MachineReturn` proof.
+    interior: Option<(BlockId, BTreeSet<Address>)>,
+}
+
+const MAX_INTERIOR_PROBE_WINDOWS: usize = 32;
+
+/// Bounded BFS proving that every path from an intra-function Thumb `bl`
+/// target cannot observe the incoming link register and positively reaches a
+/// `pop {rN}; bx rN` epilogue (returned in the set so `Local::recover` verifies
+/// every one as `MachineReturn` on the grown graph).
+///
+/// An arbitrary `WriteReg(lr, _)` (e.g. `mov lr, r3; b wrapper`) does NOT
+/// terminate the probe. Only a direct `bl` (which unconditionally overwrites
+/// `lr` with its own constant resume address) permits its own internal `lr`
+/// read, and the probe continues along `call.resume` to require a verified
+/// enclosing-function exit there too.
+fn probe_interior_branch<D>(
+    input: &mut Inputs<'_, '_, '_, '_, D>,
+    entry: Address,
+    target: Address,
+    lr: RegId,
+) -> Option<BTreeSet<Address>>
+where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+{
+    let same_function = input.tails.same_function?;
+    let sp = input.abi.stack_pointer;
+    let pc_reg = input.abi.program_counter;
+    let mut epilogues = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((target, None::<RegId>));
+    while let Some((at, popped)) = queue.pop_front() {
+        if !seen.insert((at, popped)) {
+            continue;
+        }
+        if seen.len() > MAX_INTERIOR_PROBE_WINDOWS {
+            return None;
+        }
+        if at == entry
+            || at.context != target.context
+            || (input.tails.starts)(at)
+            || (input.declared.entry)(at)
+            || !same_function(entry, at)
+        {
+            return None;
+        }
+        let unit = decode_raw(&mut input.decode, input.abi.pointer_width, entry, at).ok()?;
+        if unit.function.blocks.is_empty() || !unit.function.params.is_empty() {
+            return None;
+        }
+        if unit.function.blocks.len() == 1
+            && let Some(reg) = popped
+            && matches!(unit.exits.transfer, arch_common::Transfer::Jump)
+            && matches!(unit.function.blocks[0].term, Term::IndirectJump { .. })
+            && is_bare_bx(&unit.function.blocks[0], reg, lr, sp, pc_reg)
+        {
+            epilogues.insert(at);
+            continue;
+        }
+        let direct_call = unit.exits.direct_call();
+        if let Some(call) = direct_call {
+            // A Thumb BL pair writes its own constant prefix into LR before reading
+            // LR to form the target, then writes `call.resume | 1` into LR. Follow
+            // `call.resume` rather than trusting the overwrite alone.
+            if call.original_target.is_some()
+                || unit.function.blocks.len() != 1
+                || !unit.function.blocks[0].insts.iter().all(|inst| !matches!(
+                    inst.op,
+                    Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..)
+                        | Op::DeviceWrite(..) | Op::ReadInput(..) | Op::Havoc(_)
+                ))
+            {
+                return None;
+            }
+            let mut bl_lr_written = false;
+            for inst in &unit.function.blocks[0].insts {
+                match inst.op {
+                    Op::ReadReg(reg, _) if reg == lr && !bl_lr_written => return None,
+                    Op::WriteReg(reg, _) if reg == lr => bl_lr_written = true,
+                    _ => {}
+                }
+            }
+            if !bl_lr_written {
+                return None;
+            }
+            queue.push_back((call.resume, None));
+            continue;
+        }
+        let (_, exits) = cfg::window_exits(at, &unit).ok()?;
+        let sequential = Address { pc: at.pc.checked_add(unit.len as u64)?, ..at };
+        let mut local_seen = BTreeSet::new();
+        let mut local_q = VecDeque::new();
+        let mut sp_vals = BTreeSet::new();
+        let mut sp_loaded = BTreeSet::new();
+        local_q.push_back(BlockId(0));
+        while let Some(bid) = local_q.pop_front() {
+            if !local_seen.insert(bid) {
+                continue;
+            }
+            let block = unit.function.blocks.get(bid.0 as usize)?;
+            let mut pop_count = 0usize;
+            let mut pop_reg = None;
+            let mut bad_pop = false;
+            for inst in &block.insts {
+                match inst.op {
+                    Op::ReadReg(reg, _) => {
+                        if reg == lr {
+                            return None;
+                        }
+                        if reg == sp && let Some(res) = inst.results.first() {
+                            sp_vals.insert(res.id);
+                        }
+                    }
+                    Op::ReadMem(access) => {
+                        if access.width == input.abi.pointer_width
+                            && let Some(Operand::Value(addr)) = inst.args.first()
+                            && sp_vals.contains(addr)
+                            && let Some(res) = inst.results.first()
+                        {
+                            sp_loaded.insert(res.id);
+                        }
+                    }
+                    Op::WriteReg(reg, _) => {
+                        if reg != lr && reg != sp && Some(reg) != pc_reg {
+                            if let Some(Operand::Value(val)) = inst.args.first()
+                                && sp_loaded.contains(val)
+                            {
+                                pop_count += 1;
+                                pop_reg = Some(reg);
+                            } else {
+                                bad_pop = true;
+                            }
+                        }
+                    }
+                    Op::WriteMem(_) => {
+                        bad_pop = true;
+                    }
+                    Op::Barrier(_)
+                    | Op::Trap(_)
+                    | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..)
+                    | Op::ReadInput(..)
+                    | Op::Havoc(_) => return None,
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_)
+                    | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect
+                    | Op::Fp(_) => {}
+                }
+            }
+            match &block.term {
+                Term::Jump(edge) => {
+                    local_q.push_back(edge.block);
+                }
+                Term::BranchIf { yes, no, .. } => {
+                    local_q.push_back(yes.block);
+                    local_q.push_back(no.block);
+                }
+                Term::IndirectJump { .. } => {
+                    let mut found_exit = false;
+                    let next_pop = (unit.function.blocks.len() == 1 && !bad_pop && pop_count == 1 && !unit.exits.is_jump())
+                        .then_some(pop_reg)
+                        .flatten();
+                    for &(exit_bid, next) in &exits {
+                        if exit_bid == bid {
+                            found_exit = true;
+                            let carried = (next == sequential).then_some(next_pop).flatten();
+                            queue.push_back((next, carried));
+                        }
+                    }
+                    if !found_exit {
+                        return None;
+                    }
+                }
+                Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => return None,
+            }
+        }
+    }
+    (!epilogues.is_empty()).then_some(epilogues)
+}
+
+/// True iff `block` is a bare interworking `bx reg` (no memory, traps, calls,
+/// or reads of any register other than `reg`).
+fn is_bare_bx(block: &Block, reg: RegId, lr: RegId, sp: RegId, pc_reg: Option<RegId>) -> bool {
+    let mut read_target = false;
+    for inst in &block.insts {
+        match inst.op {
+            Op::ReadReg(r, _) if r == reg => read_target = true,
+            Op::WriteReg(r, _) if Some(r) == pc_reg => {}
+            Op::WriteReg(r, w) if r != reg && r != lr && r != sp && w == Width::B1 => {}
+            Op::Extract { .. } | Op::Select | Op::Binary(_) | Op::ZExt(_) | Op::Const(_) => {}
+            _ => return false,
+        }
+    }
+    read_target
 }
 
 fn decode_raw(
@@ -938,6 +1149,7 @@ fn decode_window<D>(
     address: Address,
     remaining: usize,
     probed: Option<Lifted>,
+    refused_interior: &BTreeSet<Address>,
 ) -> Result<DecodedWindow, DiagnosticKind>
 where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 {
@@ -946,6 +1158,37 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         None => decode_raw(&mut input.decode, input.abi.pointer_width, entry, address)?,
     };
     let call = unit.exits.direct_call();
+    let mut interior = None;
+    if let Some(call) = call
+        && call.original_target.is_none()
+        && input.abi.name == "aapcs"
+        && address.context.0 == 1
+        && call.target.context == address.context
+        && let arch_common::ReturnAddress::Interwork { reg: lr } = input.abi.return_address
+        && let Some(same_function) = input.tails.same_function
+        && !refused_interior.contains(&address)
+        && call.target != entry
+        && !(input.tails.starts)(call.target)
+        && !(input.declared.entry)(call.target)
+        && same_function(entry, call.target)
+        && let source = view::source_address(&unit.provenance, Site::Term(call.block), address)
+        && input.observed.targets(source).next().is_none()
+        && hints_at(input.hints, source).is_empty()
+        && let Some(epilogues) = probe_interior_branch(input, entry, call.target, lr)
+    {
+        if view::fits(input.abi.pointer_width, call.target.pc)
+            && view::fits(input.abi.pointer_width, call.resume.pc)
+            && unit.function.blocks.get(call.block.0 as usize)
+                .is_some_and(|b| matches!(b.term, Term::IndirectJump { .. }))
+        {
+            let (ctx_op, pc_op) = view::address_operands(input.abi.pointer_width, call.target);
+            unit.function.blocks[call.block.0 as usize].term = Term::IndirectJump { context: ctx_op, target: pc_op };
+            unit.exits.transfer = arch_common::Transfer::Jump;
+            interior = Some((call.block, epilogues));
+        }
+    }
+    let rewritten_interior = unit.exits.direct_call().is_none() && call.is_some();
+    let call = if rewritten_interior { None } else { call };
     let mut resume = view::attach_call(&mut unit, input.abi.pointer_width).map_err(DiagnosticKind::InvalidLift)?;
     if unit.function.blocks.len() > remaining {
         return Err(DiagnosticKind::BlockLimit);
@@ -974,12 +1217,17 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
     let redirect = call.filter(|_| resume.is_some())
         .and_then(|call| call.original_target.map(|target| (call.block, target)));
-    Ok(DecodedWindow { unit, count, exits, resume, redirect })
+    Ok(DecodedWindow { unit, count, exits, resume, redirect, interior })
 }
 
 struct Recovered {
     linked: Linked,
     analysis: Option<Result<value::ValueAnalysis, String>>,
+}
+
+enum RecoverOutcome {
+    Done(Recovered),
+    RetryWithoutInterior(Vec<Address>),
 }
 
 struct Local {
@@ -1016,6 +1264,10 @@ struct Local {
     tails: BTreeMap<Location, Untail>,
     /// Transfers found no tail call once the graph grew: never again one.
     not_tails: BTreeSet<Location>,
+    /// Tentative intra-function Thumb `bl` rewrites awaiting epilogue `MachineReturn` proof.
+    interior_branches: BTreeMap<Location, BTreeSet<Address>>,
+    /// Window addresses whose tentative intra-function `bl` rewrite was undone.
+    refused_interior: BTreeSet<Address>,
 }
 
 /// A tail call's original transfer and the decision it replaced.
@@ -1037,6 +1289,7 @@ impl Local {
             redirects: BTreeMap::new(),
             edges: BTreeMap::new(), resumes: BTreeSet::new(), deferred: BTreeMap::new(), probed: BTreeMap::new(),
             tails: BTreeMap::new(), not_tails: BTreeSet::new(),
+            interior_branches: BTreeMap::new(), refused_interior: BTreeSet::new(),
             closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(), tables: BTreeMap::new(),
             proofs: BTreeMap::new(),
         }
@@ -1166,11 +1419,14 @@ impl Local {
     }
 
     fn insert_window(&mut self, address: Address, window: DecodedWindow) -> StaticExits {
-        let DecodedWindow { unit, count, exits, resume, redirect } = window;
+        let DecodedWindow { unit, count, exits, resume, redirect, interior } = window;
         self.blocks += count;
         self.resumes.extend(resume.map(|block| (address, block)));
         if let Some((block, target)) = redirect {
             self.redirects.insert((address, block), target);
+        }
+        if let Some((block, epilogues)) = interior {
+            self.interior_branches.insert((address, block), epilogues);
         }
         self.units.insert(address, unit);
         exits
@@ -1191,7 +1447,7 @@ impl Local {
         }
         if reserve >= remaining { return Err(DiagnosticKind::BlockLimit); }
         let probed = self.probed.remove(&address);
-        let window = match decode_window(input, self.entry, address, remaining, probed) {
+        let window = match decode_window(input, self.entry, address, remaining, probed, &self.refused_interior) {
             Ok(window) => window,
             // The budget is no property of the address: undoing a tail call
             // frees a block, and the window may fit then.
@@ -1250,7 +1506,7 @@ impl Local {
         linked
     }
 
-    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Recovered, String>
+    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<RecoverOutcome, String>
     where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let mut instruction_starts = None;
@@ -1275,6 +1531,26 @@ impl Local {
             if !stale.is_empty() {
                 for site in stale { self.untail(input, site); }
                 continue;
+            }
+            if !self.interior_branches.is_empty() {
+                let frame = (abi.return_address != arch_common::ReturnAddress::None)
+                    .then(|| returns.get_or_insert_with(|| frame::recover_verified(&linked.function, &abi, contract, Some(mode)).ok()).as_ref())
+                    .flatten();
+                let proved_returns: BTreeSet<Address> = frame.map(|frame| {
+                    frame.machine_returns.keys()
+                        .filter_map(|&id| {
+                            let site = linked.terminators.get(id.0 as usize)?;
+                            Some(view::source_address(&linked.provenance, Site::Term(id), site.0))
+                        })
+                        .collect()
+                }).unwrap_or_default();
+                let bad_interior: Vec<_> = self.interior_branches.iter()
+                    .filter(|(_, epilogues)| !epilogues.iter().all(|pc| proved_returns.contains(pc)))
+                    .map(|(&site, _)| site.0)
+                    .collect();
+                if !bad_interior.is_empty() {
+                    return Ok(RecoverOutcome::RetryWithoutInterior(bad_interior));
+                }
             }
             let mut table_bases = None;
             for (index, block) in linked.function.blocks.iter().enumerate() {
@@ -1516,7 +1792,7 @@ impl Local {
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
             if round.close.is_empty() {
                 self.residual_jumps = round.residual_jumps;
-                return Ok(Recovered { linked, analysis });
+                return Ok(RecoverOutcome::Done(Recovered { linked, analysis }));
             }
             for ((window, guard), sat_source) in round.close {
                 dispatch::close(self.units.get_mut(&window).ok_or("missing dispatch window")?, guard)?;
@@ -1534,7 +1810,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return Ok(Recovered { linked: self.link(&input.image, input.observation)?, analysis: None });
+            return Ok(RecoverOutcome::Done(Recovered { linked: self.link(&input.image, input.observation)?, analysis: None }));
         }
     }
 
@@ -1589,7 +1865,7 @@ impl Local {
                 if let Some(kind) = self.refuted.get(&target) {
                     return Err(kind.clone());
                 }
-                let window = decode_window(input, self.entry, target, remaining, self.probed.remove(&target))?;
+                let window = decode_window(input, self.entry, target, remaining, self.probed.remove(&target), &self.refused_interior)?;
                 if unimplemented_entry(&window.unit) {
                     return Err(DiagnosticKind::UnsupportedInstruction);
                 }
@@ -1931,4 +2207,177 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
         assert_eq!(arms, if hole { BTreeSet::from([first + 6]) } else { BTreeSet::from([first, first + 6]) });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interior_thumb_bl_tests {
+    use super::*;
+    use arch_common::Lifter;
+
+    fn emit_u16(out: &mut Vec<u8>, v: u16) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn emit_bl(out: &mut Vec<u8>, base: u64, target: u64) {
+        let pc = base + out.len() as u64;
+        let off = (target as i32) - ((pc as i32) + 4);
+        assert!(off % 2 == 0);
+        emit_u16(out, 0xf000 | (((off >> 12) as u16) & 0x07ff));
+        emit_u16(out, 0xf800 | (((off >> 1) as u16) & 0x07ff));
+    }
+
+    fn run_thumb(entry: Address, code: &[u8], end: u64, ext_callee: Option<Address>, same_fn: bool) -> Result<Discovery, String> {
+        let lifter = arch_gba::Gba;
+        discover_scoped(
+            &[entry],
+            &arch_gba::AAPCS,
+            &[],
+            Limits::default(),
+            |_, at| {
+                if at.context != entry.context { return Ok(None); }
+                let Some(off) = at.pc.checked_sub(entry.pc) else { return Ok(None) };
+                let Some(slice) = code.get(off as usize..).filter(|s| !s.is_empty()) else { return Ok(None) };
+                lifter.lift(arch_common::Window { address: at, bytes: slice }).map(Some)
+            },
+            None,
+            Tails {
+                starts: &|at| ext_callee == Some(at),
+                same_function: same_fn.then_some(&|root, at| root == entry && at.context == entry.context && (entry.pc..end).contains(&at.pc)),
+                ..Tails::REFUSED
+            },
+        )
+    }
+
+    #[test]
+    fn conditional_interior_bl_to_call_and_epilogue_rewrites_to_jump() -> Result<(), String> {
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        let callee = Address { context: arch_gba::THUMB, pc: 0x0800_2000 };
+        // 0x1000: push {r4, lr}
+        // 0x1002: bl 0x1008  (interior target: cmp r0, #0; beq.n 0x1010; bl callee; 0x1010: pop {r4}; pop {r0}; bx r0)
+        // 0x1006: movs r0, #1
+        // 0x1008: cmp r0, #0
+        // 0x100a: beq.n 0x1010
+        // 0x100c: bl 0x2000
+        // 0x1010: pop {r4}
+        // 0x1012: pop {r0}
+        // 0x1014: bx r0
+        let mut code = Vec::new();
+        emit_u16(&mut code, 0xb510); // push {r4, lr}
+        emit_bl(&mut code, entry.pc, entry.pc + 8);
+        emit_u16(&mut code, 0x2001); // movs r0, #1
+        emit_u16(&mut code, 0x2800); // cmp r0, #0
+        emit_u16(&mut code, 0xd001); // beq.n +2 -> 0x1010 (pc=0x100a, pc+4+2=0x1010)
+        emit_bl(&mut code, entry.pc, callee.pc);
+        emit_u16(&mut code, 0xbc10); // pop {r4}
+        emit_u16(&mut code, 0xbc01); // pop {r0}
+        emit_u16(&mut code, 0x4700); // bx r0
+        let end = entry.pc + code.len() as u64;
+
+        // With symbol extent: interior bl is rewritten to a jump, and epilogue proves MachineReturn.
+        let found = run_thumb(entry, &code, end, Some(callee), true)?;
+        let f = found.functions.get(&entry).expect("discovered function");
+        assert!(!f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
+        assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == callee.pc)));
+        assert!(found.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x14 && d.kind == DiagnosticKind::MachineReturn));
+
+        // Without symbol extent (raw ROM): must stay a direct call.
+        let raw = run_thumb(entry, &code, end, Some(callee), false)?;
+        let f_raw = raw.functions.get(&entry).expect("raw discovered function");
+        assert!(f_raw.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
+        Ok(())
+    }
+
+    #[test]
+    fn interior_bl_to_bx_lr_helper_or_unproved_pop_bx_stays_call() -> Result<(), String> {
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        // Case 1: real interior helper returning via `bx lr` (reads lr!).
+        let mut bx_lr = Vec::new();
+        emit_u16(&mut bx_lr, 0xb510); // push {r4, lr}
+        emit_bl(&mut bx_lr, entry.pc, entry.pc + 8);
+        emit_u16(&mut bx_lr, 0xbc10); // pop {r4}
+        emit_u16(&mut bx_lr, 0x4770); // bx lr
+        let end = entry.pc + bx_lr.len() as u64;
+        let found = run_thumb(entry, &bx_lr, end, None, true)?;
+        let f = found.functions.get(&entry).expect("bx lr helper");
+        assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
+
+        // Case 2: sneaky `pop {r0}; bx r0` NOT restoring entry SP / entry LR!
+        // `push {r4, lr}; bl 0x1008; pop {r4}; pop {r0}; bx r0; 0x100c: ...`
+        // At 0x1008, `pop {r0}; bx r0` pops `r4`, NOT `entry_lr`, so frame.rs refuses MachineReturn -> undo!
+        let mut sneaky = Vec::new();
+        emit_u16(&mut sneaky, 0xb510); // push {r4, lr}
+        emit_bl(&mut sneaky, entry.pc, entry.pc + 8);
+        emit_u16(&mut sneaky, 0x2001); // movs r0, #1
+        emit_u16(&mut sneaky, 0xbc01); // pop {r0}  (wrong slot: saved r4, not entry_lr!)
+        emit_u16(&mut sneaky, 0x4700); // bx r0
+        let end = entry.pc + sneaky.len() as u64;
+        let found = run_thumb(entry, &sneaky, end, None, true)?;
+        let f = found.functions.get(&entry).expect("sneaky pop bx");
+        assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
+        assert!(!found.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x0a && d.kind == DiagnosticKind::MachineReturn));
+        Ok(())
+    }
+
+    #[test]
+    fn interior_bl_with_mov_lr_does_not_drop_call_or_resume() -> Result<(), String> {
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        let wrapper = Address { context: arch_gba::THUMB, pc: 0x0800_2000 };
+        // 0x1000: push {r4, lr}
+        // 0x1002: bl 0x1008  (interior target: mov lr, r3; b.n out-of-extent? simulate with bl -> mov lr, r3; bl external? No, b.n to external wrapper!)
+        // 0x1006: movs r0, #1
+        // 0x1008: mov lr, r3  (0x469e)
+        // 0x100a: b.n +0x10   (jumps past end of symbol extent!)
+        let mut code = Vec::new();
+        emit_u16(&mut code, 0xb510); // push {r4, lr}
+        emit_bl(&mut code, entry.pc, entry.pc + 8);
+        emit_u16(&mut code, 0x2001); // movs r0, #1
+        emit_u16(&mut code, 0x469e); // mov lr, r3
+        // b.n to 0x1010 (past end = 0x100c)
+        emit_u16(&mut code, 0xe001); // pc=0x100a, pc+4+2=0x1010
+        let end = entry.pc + code.len() as u64;
+        let found = run_thumb(entry, &code, end, Some(wrapper), true)?;
+        let f = found.functions.get(&entry).expect("mov lr helper");
+        assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
+        Ok(())
+    }
+
+    #[test]
+    fn interior_bl_rollback_frees_speculative_blocks_for_real_resume() -> Result<(), String> {
+        let entry = Address { context: arch_gba::THUMB, pc: 0x0800_1000 };
+        let lifter = arch_gba::Gba;
+        // 0x1000: bl 0x1006 (speculatively probed: 0x1006 pop {r0}; 0x1008 bx r0)
+        // 0x1004: movs r0, #1 (resume block!)
+        // 0x1006: pop {r0}
+        // 0x1008: bx r0
+        // With max_blocks_per_function == 3:
+        //   Speculative graph uses 0x1000 (1) + 0x1006 (1) + 0x1008 (1) = 3 blocks, fails MachineReturn.
+        //   Clean rebuild without interior rewrite uses 0x1000 + resume (2) + 0x1004 (1) = 3 blocks, NO BlockLimit!
+        let mut code = Vec::new();
+        emit_bl(&mut code, entry.pc, entry.pc + 6);
+        emit_u16(&mut code, 0x4770); // 0x1004: bx lr (returns immediately, 3 blocks total)
+        emit_u16(&mut code, 0xbc01); // 0x1006: pop {r0}
+        emit_u16(&mut code, 0x4700); // 0x1008: bx r0
+        let end = entry.pc + code.len() as u64;
+        let found = discover_scoped(
+            &[entry],
+            &arch_gba::AAPCS,
+            &[],
+            Limits { max_blocks_per_function: 3, ..Limits::default() },
+            |_, at| {
+                if at.context != entry.context { return Ok(None); }
+                let Some(off) = at.pc.checked_sub(entry.pc) else { return Ok(None) };
+                let Some(slice) = code.get(off as usize..).filter(|s| !s.is_empty()) else { return Ok(None) };
+                lifter.lift(arch_common::Window { address: at, bytes: slice }).map(Some)
+            },
+            None,
+            Tails {
+                same_function: Some(&|root, at| root == entry && at.context == entry.context && (entry.pc..end).contains(&at.pc)),
+                ..Tails::REFUSED
+            },
+        )?;
+        let f = found.functions.get(&entry).expect("rebuilt function");
+        assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 6)));
+        assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BlockLimit));
+        Ok(())
+    }
 }

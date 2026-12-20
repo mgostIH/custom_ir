@@ -684,3 +684,62 @@ fn pair_and_context_caps_are_global() {
         assert!(!found.exhaustive && found.truncated && !found.missing_memory);
     }
 }
+
+#[test]
+fn ram_struct_array_index_does_not_exhaust_switch_budget() {
+    // Mirrors Task_MysteryGift: `idx = *(u8*)(0x03005e10 + 40 * taskId)` with
+    // `taskId: bv8` (256 * 256 Cartesian product if address arithmetic is evaluated).
+    let mut table = Vec::new();
+    for target in [0x0801_9300u32, 0x0801_9320, 0x0801_9340, 0x0801_9360] {
+        table.extend_from_slice(&target.to_le_bytes());
+    }
+    let text = "fn @f(%task_raw: bv8) -> () {
+    entry:
+        %id: bv32 = zext[bv32] %task_raw
+        %id4: bv32 = shl %id, 2:bv32
+        %id5: bv32 = add %id4, %id
+        %off: bv32 = shl %id5, 3:bv32
+        %ram: bv32 = add 0x03005e10:bv32, %off
+        %idx8: bv8 = read_mem[bv8, le, align=1] %ram
+        %ok: bv1 = ule %idx8, 3:bv8
+        br_if %ok, switch, exit
+    switch:
+        %idx: bv32 = zext[bv32] %idx8
+        %scaled: bv32 = shl %idx, 2:bv32
+        %slot: bv32 = add 0x08019220:bv32, %scaled
+        %pc: bv32 = read_mem[bv32, le, align=4] %slot
+        indirect_jump 1:bv32, %pc
+    exit:
+        ret
+    }";
+    let found = query(text, &[(0x0801_9220, &table)]);
+    assert_targets(&found, &[(1, 0x0801_9300), (1, 0x0801_9320), (1, 0x0801_9340), (1, 0x0801_9360)]);
+    assert!(found.exhaustive && !found.missing_memory && !found.truncated);
+}
+
+#[test]
+fn load_disjointness_check_respects_boundary_overlap_and_empty_sections() {
+    // Upper byte of 4-byte read touches the first byte of the ROM range at 0x1000.
+    let mut table = Vec::new();
+    table.extend_from_slice(&0x0000_0200u32.to_le_bytes());
+    let text = "fn @f(%pick: bv1) -> () {
+    entry:
+        %addr: bv32 = select %pick, 0x0ffd:bv32, 0x1000:bv32
+        %pc: bv32 = read_mem[bv32, le, align=1] %addr
+        indirect_jump 1:bv32, %pc
+    }";
+    let found = query(text, &[(0x1000, &table)]);
+    assert_targets(&found, &[(1, 0x0200)]);
+    assert!(!found.exhaustive && found.missing_memory && !found.truncated);
+
+    // An incomplete section policy skips the load without truncating budget.
+    let f = ir_core::text::parse(text).expect("parse fixture");
+    let facts = crate::value::analyze(&f).expect("analyze fixture");
+    let ranges = [(0x1000, table.as_slice())];
+    let image = ReadOnlyImage::new(&ranges).expect("image");
+    let Term::IndirectJump { context, target } = &f.blocks[0].term else { unreachable!() };
+    let sections = Sections { incomplete: true, ..Sections::default() };
+    let blocked = Definitions::new(&f).targets(&facts, BlockId(0), &image, context, target, &sections);
+    assert!(blocked.targets.is_empty());
+    assert!(!blocked.exhaustive && blocked.missing_memory && !blocked.truncated);
+}

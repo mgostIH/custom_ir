@@ -521,8 +521,11 @@ pub(super) fn build(
         };
         let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
+        let scopes = decode_admission.scopes;
+        let same_function_check = |entry: Address, target: Address| super::scopes_contain(scopes, entry, target);
+        let same_function = (!scopes.is_empty()).then_some(&same_function_check as &(dyn Fn(Address, Address) -> bool + Sync));
         let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables,
-            numeric_readonly: decode_admission.numeric_readonly, ..ir_analysis::discover::Tails::REFUSED };
+            numeric_readonly: decode_admission.numeric_readonly, same_function, ..ir_analysis::discover::Tails::REFUSED };
         let mut d = if let Some(p) = project {
             p.discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
         } else {

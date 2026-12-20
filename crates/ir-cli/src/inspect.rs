@@ -96,7 +96,17 @@ struct Inspection<'a> {
     /// is a tail call, as in the index (see `discover::discover_scoped`).
     starts: &'a dyn Fn(Address) -> bool,
     local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
+    same_function: Option<&'a (dyn Fn(Address, Address) -> bool + Sync)>,
     resources: Option<bound::Resources<'a>>,
+}
+
+pub(super) fn scopes_contain(scopes: &[(ir_analysis::Pc, u64, u64)], entry: Address, target: Address) -> bool {
+    entry.context == target.context
+        && scopes.binary_search_by_key(&ir_analysis::Pc::from(entry), |&(pc, _, _)| pc)
+            .is_ok_and(|i| {
+                let (_, lo, hi) = scopes[i];
+                lo <= target.pc && target.pc < hi
+            })
 }
 
 impl<'a> Inspection<'a> {
@@ -186,7 +196,7 @@ fn inspect_static_with_audit(
         entry_abi = Abi { entry_stack: None, ..*module.abi };
         Inspection { abi: &entry_abi, ..module }
     } else { module };
-    let Inspection { target, abi, roots, image, frame, starts, local_tables, .. } = module;
+    let Inspection { target, abi, roots, image, frame, starts, local_tables, same_function, .. } = module;
     if options.directional_or_specialized() && roots.len() != 1 {
         return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
     }
@@ -223,7 +233,7 @@ fn inspect_static_with_audit(
         .as_ref().map_err(Clone::clone)?;
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables, numeric_readonly: None };
+    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables, numeric_readonly: None, same_function };
     if let Some(audit) = audit {
         let [entry] = *roots else { return Err("L3 explanation requires exactly one root".into()); };
         return audit.run(l3_audit::Source { entry, abi, view: IrView::Canonical, readonly: image.readonly,
@@ -661,6 +671,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     index: callee_index.as_ref(),
                     starts: &|at| fixture.roots.contains(&at),
                     local_tables: None,
+                    same_function: None,
                     resources: None,
                 }, |address| fixture.decode(address, lifter), true)
             })?;
