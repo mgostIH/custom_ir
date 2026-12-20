@@ -232,7 +232,8 @@ impl Drop for LockGuard {
 /// Directory lock discipline:
 /// - Exclusive lock for writers (`publish`, `invalidate`, `publish_sample`).
 /// - Shared lock for readers (`admit`, `inventory`, `session`, `proposals`).
-/// - Blocking `lock()` / `lock_shared()` waits cleanly for concurrent holders.
+/// - Bounded-retry `try_lock()` / `try_lock_shared()` (2 s budget) waits
+///   for transient contention while still refusing a permanently held lock.
 /// - `Drop` unlocks explicitly on the open file description before closing the
 ///   FD, so a sibling thread's pre-`exec` `fork`+`exec` child cannot extend the
 ///   lock beyond `Store`'s lifetime.
@@ -253,12 +254,23 @@ impl<'a> Store<'a> {
         directory(dir, writing)?;
         let mut parents = BTreeMap::from([(dir.to_owned(), DirectoryId::capture(dir)?)]);
         let lock = acquire(&dir.join(".receipt.lock"), writing)?;
-        if writing {
-            lock.lock()
-        } else {
-            lock.lock_shared()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            let attempt = if writing {
+                lock.try_lock()
+            } else {
+                lock.try_lock_shared()
+            };
+            match attempt {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(Refusal::Io(e.to_string())),
+            }
         }
-        .map_err(|e| Refusal::Io(e.to_string()))?;
         let lock = LockGuard(lock);
         if DirectoryId::capture(dir)? != parents[dir] { return Err(Refusal::UnavailableProof); }
         let manifest = dir.join("manifest.json");
@@ -522,6 +534,7 @@ fn store_unlocks_explicitly_and_handles_concurrent_readers_and_subprocesses() ->
             while !stop.load(Ordering::Relaxed) {
                 let store = Store::open(&root, false)?;
                 drop(store);
+                std::thread::yield_now();
             }
             Ok(())
         }));
