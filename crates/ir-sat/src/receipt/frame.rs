@@ -9,6 +9,10 @@ use transition::{
     memory::{add, fits, inside, read},
 };
 
+mod preservation;
+pub use preservation::*;
+pub use super::host::Preservation;
+
 type Span = (Term, u64);
 fn overlaps(s: &mut Terms, (a, n): Span, (b, m): Span) -> Term {
     let x = inside(s, a, b, m);
@@ -333,6 +337,9 @@ impl Transition<'_> {
     }
 }
 fn structural(p: &Program) -> Result<(), Refusal> {
+    if p.machine_body().is_some() {
+        return preservation::leaf(p);
+    }
     // Deliberately restrictive first generation rule: no implicit publication
     // via branches, store operands, returned aliases, or changing register roots.
     for block in &p.original().function().blocks {
@@ -587,6 +594,7 @@ impl Plan {
             invocation: inv.id(),
             frame: frame.statement().id(),
             basis: preservation_key(inv.id(), frame.evidence().root(), &protected),
+            crossing: None,
             protected,
         })
     }

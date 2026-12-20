@@ -10,6 +10,89 @@ const INIT: u64 = 0x500;
 const IMPORT: u64 = 0x600;
 const CELL: u64 = 0x800;
 
+#[path = "../../../../../../tests/support/frame_crossing.rs"]
+mod machine;
+
+#[test]
+fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
+    use machine::{Variant, Fixture, HELPER, METHOD, OBJECT, OWNER, TABLE, at};
+    use crate::whole::{FrameDestination, LeafVtables, resolve_frames};
+    use ir_sat::receipt::{Refusal,frame::PreservationRefusal as Reject};
+    let plain = Variant::default();
+    let cases = [
+        ("disjoint",plain,None),
+        ("one byte overlap",Variant {earlier:true,..plain},Some(Reject::Overlap)),
+        ("symbolic offset",Variant {symbolic:true,..plain},Some(Reject::UnknownActual)),
+        ("unknown generation",Variant {unknown:true,..plain},Some(Reject::UnknownGeneration)),
+        ("wrong actual",Variant {other_arg:true,..plain},Some(Reject::UnknownActual)),
+        ("overwrite and restore",Variant {restore:true,..plain},Some(Reject::Overlap)),
+        ("publication",Variant {publish:true,..plain},Some(Reject::Capture)),
+        ("retirement",Variant {retire:true,..plain},Some(Reject::Retirement)),
+        ("second call",Variant {second:true,..plain},Some(Reject::UnavailableProof)),
+        ("wrong subject",plain,Some(Reject::UnavailableProof)),
+        ("missing prefix",Variant {missing_prefix:true,..plain},None),
+        ("conditional",Variant {conditional:true,..plain},Some(Reject::UnavailableProof)),
+    ];
+    for (name,v,rejection) in cases {
+        let f = Fixture::new(v);
+        let mut programs = f.programs(&f.text,0)?;
+        let dir = tempfile::tempdir()?;
+        let plan = f.plan(dir.path(),&programs[&at(HELPER)])?;
+        if name == "wrong subject" {
+            let mut other = f.text.clone();
+            other[(HELPER-OWNER) as usize+20] = 44;
+            programs = f.programs(&other,0)?;
+        }
+        if v.restore {
+            // Final equality does not license a smaller trace footprint.
+            let narrow = Fixture::new(plain).bound();
+            assert_eq!(plan.byte_frame(at(HELPER),narrow).expect_err("temporary overwrite"),Refusal::Overlap);
+        }
+        let issue = plan.checked_frames(programs.values().cloned(),[(at(HELPER),f.bound())]);
+        let frames = if name == "wrong subject" || v.conditional {
+            assert_eq!(issue.err(),Some(if v.conditional {Refusal::UnavailableProof} else {Refusal::ImageMismatch}));
+            plan.checked_frames(programs.values().cloned(),[])?
+        } else { issue? };
+        drop(dir); // Neither collection nor the read recheck can consult the package.
+        let word = |pc:u64| {
+            let n = usize::try_from(pc.checked_sub(TABLE)?).ok()?;
+            Some(at(u64::from_le_bytes(*f.table.get(n..)?.first_chunk()?)))
+        };
+        let loader = LeafVtables {word:&word,leaf_end:&|_| None};
+        let retired = if v.retire {BTreeSet::from([at(HELPER)])} else {BTreeSet::new()};
+        let resolve = |mode| resolve_frames(&frames,&[(TABLE,&f.table)],&[(OBJECT,&[0;16])],Some(loader),&retired,mode);
+        assert!(resolve(FrameDestination::PersistV29).expect_err("unsupported persistence").contains("V29"));
+        let rows = resolve(FrameDestination::Transient)?;
+        let row = rows.iter().find(|r| r.owner == at(OWNER) && r.site == Some(at(f.dispatch).into()))
+            .unwrap_or_else(|| panic!("{name}: no paired dispatch: {rows:?}"));
+        eprintln!("{name}: {:?} -> {:?}; {:?}",row.initial.blocker,row.remaining.as_ref().map(|l| l.blocker),row.metrics);
+        assert_eq!(row.initial.blocker,Blocker::InterveningCallClobber,"{name}: {row:?}");
+        if let Some(reason) = rejection {
+            assert_eq!(row.metrics.rejected,BTreeMap::from([(reason,1)]),"{name}: {row:?}");
+            assert_eq!(row.metrics.examined,1+usize::from(v.second));
+            assert_eq!(row.metrics.discharged,usize::from(v.second));
+            assert_eq!(row.remaining.as_ref().map(|l| l.blocker),Some(row.initial.blocker));
+        } else {
+            assert_eq!((row.metrics.examined,row.metrics.discharged),(1,1),"{name}: {row:?}");
+        }
+        if name == "disjoint" {
+            assert_eq!(row.metrics.unlocked,1,"{row:?}");
+            assert_eq!(row.completeness,Completeness::Corroborated);
+            let actual = f.execute(&programs)?;
+            assert_eq!(actual,at(METHOD));
+            assert!(row.targets.contains(&actual.into()));
+            assert!(!row.provider.as_ref().expect("installed provider").conditions.observed_vptr_stability);
+            assert!(row.remaining.is_none());
+        } else {
+            assert_eq!(row.metrics.unlocked,0);
+            assert!(row.targets.is_empty() && row.provider.is_none());
+            assert_eq!(row.completeness,Completeness::Open);
+            if v.missing_prefix { assert_eq!(row.remaining.as_ref().map(|l| l.blocker),Some(Blocker::UnvalidatedTablePrefix)); }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum Shape { Forward, SecondaryBase, Singleton, Overwrite, Import, Virtual, Delete, CleanupMethod, Replace, Unknown, NullOnly, Short }
 use Shape::*;

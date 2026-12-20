@@ -243,6 +243,22 @@ pub fn projection_key(
     e.seq(obligations, |e, id| e.key(*id));
     e.finish()
 }
+/// Identity of a static instantiation, not a certificate. Bind the exact
+/// producer, live object, actual coordinates and post-setup stack reservation.
+pub fn crossing_key(
+    base: Key<DependencyTag>, generation: [Key<BodyTag>; 2],
+    sites: [Address; 2], allocation: ByteSpan, stack: ByteSpan, actuals: &[(RegId, i64)],
+) -> Key<DependencyTag> {
+    let mut e = Encoder::new(b"installed-crossing");
+    e.key(base);
+    for id in generation { e.key(id); }
+    for source in sites { e.address(source); }
+    e.span(&allocation);
+    e.span(&stack);
+    e.seq(actuals, |e, (reg, offset)| { e.u16(reg.0); e.u64(*offset as u64); });
+    e.finish()
+}
+
 pub fn preservation_key(
     invocation: Key<InvocationTag>,
     proof: Key<ProofTag>,

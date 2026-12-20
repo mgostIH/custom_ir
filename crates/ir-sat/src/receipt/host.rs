@@ -129,8 +129,12 @@ pub struct Preservation {
     pub(super) frame: Key<ClaimTag>,
     pub(super) protected: Box<[ByteSpan]>,
     pub(super) basis: Key<DependencyTag>,
+    pub(super) crossing: Option<Box<frame::Crossing>>,
 }
 impl Preservation {
+    pub fn crossing(&self) -> Option<&frame::Crossing> {
+        self.crossing.as_deref()
+    }
     pub fn invocation(&self) -> Key<InvocationTag> {
         self.invocation
     }

@@ -524,6 +524,36 @@ impl Executable {
         self.section(rva).filter(|s| s.flags & (EXECUTE | WRITE) == EXECUTE && rva - s.start < s.backed)
     }
 
+    /// Transient, single-image static resolution. Rebind every instruction
+    /// to the loaded executable mapping before supplying loader data and
+    /// DIR64-backed table words. Never import edges into the PE index.
+    pub fn resolve_frames(file:&[u8], frames:&ir_sat::receipt::frame::CheckedFrames)
+        -> Result<Vec<ir_index::whole::FrameResolution>,String> {
+        use ir_sat::receipt::{MachineKind, Origin};
+        use ir_index::whole::{FrameDestination, LeafVtables, resolve_frames};
+        let image = Self::load(file,None)?;
+        let key = MachineKind::X86Win64Pe32Plus.image_key(file);
+        for program in frames.programs().values() {
+            if !matches!(program.origin(), Origin::Machine(m) if m.image == key) {
+                return Err("frame image or ABI mismatch".into());
+            }
+            let m = program.machine_body().ok_or("missing machine body")?;
+            for source in m.provenance.values().flat_map(|b| b.iter()) {
+                let rva = va_to_rva(image.base,VAddr(source.address.pc)).ok_or("invalid code placement")?;
+                let section = image.backed_code(rva).ok_or("unmapped frame code")?;
+                let start = (rva-section.start) as usize;
+                let offset = u64::from(section.offset) + start as u64;
+                if m.base.checked_add(offset) != Some(source.address.pc)
+                    || section.bytes.get(start..start+source.bytes.len()) != Some(&*source.bytes) {
+                    return Err("frame code mismatch".into());
+                }
+            }
+        }
+        let loader = LeafVtables {word:&|pc| image.table_word(pc),leaf_end:&|_| None};
+        resolve_frames(frames,&image.readonly(ReadonlyPurpose::StaticDispatch),&image.initial_data_spans(),
+            Some(loader),&BTreeSet::new(),FrameDestination::Transient)
+    }
+
     pub(crate) fn table_word(&self, pc: u64) -> Option<Address> {
         let rva = va_to_rva(self.base, VAddr(pc))?;
         self.table_fixups.binary_search(&rva).ok()?;

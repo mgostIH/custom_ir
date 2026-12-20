@@ -18,6 +18,12 @@ pub enum MachineKind {
     MipsO32N64,
 }
 impl MachineKind {
+    pub fn image_key(self, file: &[u8]) -> Key<ImageTag> {
+        let mut i = Encoder::new(b"image");
+        i.tag(self.tag());
+        i.bytes(file);
+        i.finish()
+    }
     pub fn profile(self) -> TargetProfile {
         match self {
             Self::X86SysVElf64 => TargetProfile::x86_64_elf(),
@@ -559,10 +565,7 @@ impl Program {
         if used.len() != units.len() {
             return Err("unreachable machine window".into());
         }
-        let mut i = Encoder::new(b"image");
-        i.tag(machine.tag());
-        i.bytes(file);
-        let image_id = i.finish();
+        let image_id = machine.image_key(file);
         let mut m = Encoder::new(b"executable-map");
         m.key(image_id);
         m.u64(placement);

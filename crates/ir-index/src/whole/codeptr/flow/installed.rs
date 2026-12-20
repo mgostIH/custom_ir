@@ -762,6 +762,12 @@ impl World<'_, '_, '_> {
                 }
                 crossed.push(LiveCall::Virtual {block:at.0,table,slot,target:target.into()});
             } else if let Some(target) = call.callee {
+                if self.links.frames.is_some() && !self.checked_crossing(&start,at,p,work)? {
+                    work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;
+                    return None;
+                }
+                // A frame refines only the unknown writer. Replay every
+                // modeled coordinate and all independent vetoes as usual.
                 let mut preserved = true;
                 for stamp in &p.stamps {
                     if !self.preserves_result(call,&start,at,stamp.offset,work)? { preserved = false; break; }

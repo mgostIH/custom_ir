@@ -102,7 +102,7 @@ mod bind;
 mod interface;
 mod stack;
 pub use stack::stack_obligation;
-mod frame;
+pub mod frame;
 mod transition;
 pub(crate) use bind::{SiteBinding, stack_range_valid};
 pub use bind::{BindingDecision, CallPlan, ControlClosure, PathPlan, PathSite, RamPlan, Transition};

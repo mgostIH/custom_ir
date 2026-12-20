@@ -4,6 +4,76 @@
 mod pe_fixture;
 #[path = "support/ram_receipts.rs"]
 mod ram_receipts;
+#[path = "../../ir-index/tests/support/frame_crossing.rs"]
+mod frame_crossing;
+
+#[test]
+fn win64_bounded_writer_crossing() -> Result<(),Box<dyn Error>> {
+    use frame_crossing::*;
+    use ir_sat::receipt::{ByteSpan,frame::PreservationRefusal};
+    use ir_analysis::codeptr::flow::Blocker;
+    use ir_core::ast::RegId;
+    use pe_fixture::{CODE,READ_WRITE,PeBuilder,RuntimeFunction,Unwind,file_offset};
+    for earlier in [false,true] {
+        let f = Fixture::new(Variant {earlier,..Default::default()});
+        let mut pe = PeBuilder::new(false);
+        pe.base = IMAGE;
+        pe.entry = ENTRY_RVA;
+        pe.section(".text",0x1000,0x1000,CODE,f.text.clone());
+        pe.section(".data",0x3000,16,READ_WRITE,vec![0;16]);
+        pe.dir64.extend([0x2000,0x2008]);
+        for (&pc,&len) in &f.ranges {
+            let rva = (pc-IMAGE) as u32;
+            pe.runtime_functions.push(RuntimeFunction { code:rva..rva+len as u32, unwind:Unwind::Info(&[1,0,0,0]) });
+        }
+        let mut raw = pe.build();
+        // PeBuilder reserves this .rdata prefix for optional loader metadata.
+        let table = file_offset(&raw,0x2000);
+        raw[table..table+16].copy_from_slice(&f.table);
+        let programs = f.programs(&raw,file_offset(&raw,ENTRY_RVA))?;
+        let dir = Scratch::new()?;
+        let plan = f.plan(&dir.0,&programs[&at(HELPER)])?;
+        let start = file_offset(&raw,(HELPER-IMAGE) as u32);
+        let code = &raw[start..start+f.ranges[&HELPER]];
+        let starts:Vec<_> = arch_x86::instruction_starts(code,HELPER).map(at).collect();
+        let sysv = ir_sat::receipt::Program::mapped(ir_sat::receipt::MachineKind::X86SysVElf64,
+            &arch_x86::SYSV,&arch_x86::assume_canonical_memory_and_control_targets(),
+            HELPER,(&raw,code),at(HELPER),&starts)?;
+        assert_eq!(plan.checked_frames([sysv],[(at(HELPER),f.bound())]).err(),Some(ir_sat::receipt::Refusal::AbiMismatch));
+        let frames = plan.checked_frames(programs.values().cloned(),[(at(HELPER),f.bound())])?;
+        drop(dir);
+        let rows = ir_cli::pe::Executable::resolve_frames(&raw,&frames)?;
+        let row = rows.iter().find(|r| r.site == Some(at(f.dispatch).into())).unwrap_or_else(||panic!("{rows:?}"));
+        assert_eq!(row.initial.blocker,Blocker::InterveningCallClobber);
+        assert_eq!(row.metrics.examined,1,"{row:?}");
+        if earlier {
+            assert_eq!(row.metrics.rejected.get(&PreservationRefusal::Overlap),Some(&1));
+            assert!(row.targets.is_empty());
+            assert_eq!(row.remaining.as_ref().expect("overlap blocker").blocker,row.initial.blocker);
+        } else {
+            assert_eq!(row.metrics.unlocked,1,"{row:?}");
+            assert_eq!(row.completeness,ir_index::Completeness::Corroborated);
+            let proof = &row.proofs[0];
+            assert_eq!(proof.protected(),&[ByteSpan::absolute(OBJECT,8)?]);
+            let crossing = proof.crossing().expect("static machine crossing");
+            assert_eq!((crossing.source,crossing.key.entry,crossing.resume),(at(f.resume-5),at(HELPER),at(f.resume)));
+            assert_eq!(&*crossing.bindings,&[(RegId(1),8)]);
+            assert_eq!(crossing.writes.len(),1);
+            assert_eq!(crossing.writes[0],i128::from(OBJECT+8)..i128::from(OBJECT+16));
+            assert_eq!((crossing.stack.displacement,crossing.stack.len.get()),(-48,40));
+            assert_eq!(crossing.dependencies.len(),1);
+            assert_eq!(row.targets,vec![at(METHOD).into()]);
+            assert!(row.targets.contains(&f.execute(&programs)?.into()));
+            let provider = row.provider.as_ref().expect("installed provider");
+            assert!(provider.installed.is_some() && !provider.conditions.observed_vptr_stability);
+            assert!(row.remaining.is_none());
+            eprintln!("PE {:#x} call {:#x}->{:#x} resume {:#x}, dispatch {:#x}->{:#x}: {:?} -> {:?}; {:?}; {:?}",
+                OWNER,crossing.source.pc,HELPER,crossing.resume.pc,f.dispatch,METHOD,
+                row.initial.blocker,row.completeness,row.metrics,provider.conditions);
+        }
+    }
+    Ok(())
+}
 
 use ir_index::IndirectReason;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};

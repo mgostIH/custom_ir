@@ -110,7 +110,8 @@ pub(super) struct EvidenceContext<'a, 'options, 'image, 'data, 'evaluations> {
 }
 
 pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &mut [CatalogEntry],
-    mut products: Option<&mut Products>, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    mut products: Option<&mut Products>, overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<codeptr::Joined, String> {
     let EvidenceContext { options, abi, image, initial_data, addresses, directory, edges,
         linked_tables, catalog_coverage, known_entry, known_entry_pc, evaluations } = context;
@@ -183,6 +184,25 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
+        if let Some(pass) = overlay {
+            // Different scratch join and transport; never publish its edges,
+            // producers, slots or cache products through the ordinary build.
+            let mut transient = codeptr::join(boot_memory, &collected, evaluations, known_entry, known_entry_pc,
+                Some(image), &marked, linked_tables, leaf_vtables, initial_data);
+            if leaf_vtables.is_none() && let Some(l) = layout_loader {
+                transient.recover_layouts(l,&collected,known_entry,&marked);
+            }
+            let mut trial = codeptr::flow::Transport { evaluations:Some(evaluations), all_image_roots:catalog_coverage,
+                data_ranges:options.data_ranges, object_bases:options.object_bases, tables:Some(linked_tables), ..Default::default() };
+            let mut reload = |a| Some(pass.frames.programs().get(&a)?.original().function().clone());
+            trial.filter_copies(abi,image,catalog,indices,&mut reload);
+            trial.certify(options,abi,&transient,&collected,catalog,components,indices,reload);
+            trial.links.frames = Some(pass.frames);
+            trial.links.retiring.extend(pass.retiring.iter().copied());
+            trial.attempts = Some(&mut pass.attempts);
+            codeptr::flow::resolve(catalog,&collected,&mut transient,abi,image,initial_data,loader,&marked,trial);
+            pass.finish(&joined,transient);
+        }
         for (entry, producer) in std::mem::take(&mut joined.producers) {
             for installation in producer.installations() {
                 catalog[indices[&installation.stamp.writer.into()]].wire.installations.push(installation);

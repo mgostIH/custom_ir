@@ -290,6 +290,7 @@ impl World<'_, '_, '_> {
             return Some(Probe::Conflict);
         }
         let Some(summary) = self.writes.get(&callee) else { return Some(mode.opaque(work)); };
+        let checked = own.is_none() && self.certified(call,base,offset,work);
         join_conditions(&mut work.conditions, summary.conditions);
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {
@@ -303,6 +304,7 @@ impl World<'_, '_, '_> {
                 // A missing local body or lost write coordinate is never
                 // exportable. Ordinary heap witnesses may still rely on
                 // explicit call preservation; static probes remain strict.
+                WriteRoot::Unknown if checked => continue,
                 WriteRoot::Unknown if work.exporting => return Some(Probe::Conflict),
                 WriteRoot::Unknown | WriteRoot::OpaqueCall => {
                     // This premise covers only the unknown part of the call.

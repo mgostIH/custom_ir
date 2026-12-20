@@ -27,6 +27,7 @@ mod registry;
 mod rejection;
 mod writers;
 mod pairs;
+pub(in crate::whole) mod preservation;
 pub(in crate::whole) use linked::Transport;
 
 const MAX_ALTERNATIVES: usize = 16;
@@ -1228,6 +1229,7 @@ struct Work {
     check_return: bool,
     reached_return: bool,
     installed: Option<crate::InstalledLoad>,
+    crossings: Option<Box<preservation::Attempts>>,
     conditions: CodePtrConditions,
 }
 
@@ -1236,7 +1238,7 @@ impl Work {
         Self { remaining, fuel_tag: BudgetKind::Work, pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
             refusals: RefusalState::default(),
             publications: 0, lookup: None, exporting: false, conditions: Default::default(),
-            check_return:false, reached_return:false, installed:None }
+            check_return:false, reached_return:false, installed:None, crossings:None }
     }
 
     fn for_site(image_remaining: usize) -> Self {
@@ -1859,7 +1861,7 @@ fn epoch_order(body: &Body, rows: &[IndirectRecord]) -> Option<Vec<usize>> {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<Address, Collected>,
     joined: &mut Joined, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, initial: Option<&ReadOnlyImage<'_>>,
-    loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions, transport: Transport<'_>) {
+    loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions, mut transport: Transport<'_>) {
     let Some(&this) = abi.args.first() else { return };
     // A later unsupported terminator is not on the backwards slice of
     // an earlier call. Never export stores or returns from such a body.
@@ -2364,6 +2366,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let handled = transport.facts.resolve(&world, &query, &mut work)
                 || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),&mut work);
             let complete = (handled || world.providers(query.start, &mut work).is_some()) && work.exhausted.is_none();
+            if let Some(ledger) = transport.attempts.as_deref_mut() && let Some(attempts) = work.crossings.take() {
+                ledger.insert((owner,site.block),*attempts);
+            }
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
