@@ -77,6 +77,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
     project_data: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<(), String> {
+    let mut sessions = crate::runtime::session::SessionManager::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -91,7 +92,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, active, bound, project_data, overlay, trace, live, cap)
+            respond(content, active, bound, project_data, overlay, trace, live, &mut sessions, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -196,7 +197,8 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
 #[allow(clippy::too_many_arguments)]
 fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
+    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
@@ -236,7 +238,7 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         "tools/list" => Ok(schema::tools(&StartupCapabilities {
             indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(), live: live.is_some(),
         })),
-        "tools/call" => call(params, active, bound, project, overlay, trace, live, cap),
+        "tools/call" => call(params, active, bound, project, overlay, trace, live, sessions, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -343,6 +345,7 @@ struct ToolContext<'a, 'guest, 'elf> {
     overlay: &'a mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
     live: Option<crate::runtime::LiveImage<'a>>,
+    sessions: &'a mut crate::runtime::session::SessionManager,
     cap: usize,
     out: Bounded,
     query_error: bool,
@@ -352,7 +355,8 @@ struct ToolContext<'a, 'guest, 'elf> {
 #[allow(clippy::too_many_arguments)]
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
+    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
     let spec = registry::specs().iter().find(|spec| spec.name == name);
@@ -363,7 +367,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
-    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, cap, out: Bounded::new(cap),
+    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, sessions, cap, out: Bounded::new(cap),
         query_error: false, index_metadata };
     let result = spec.invoke(arguments, &mut context)?;
     let ToolContext { active, mut out, query_error, index_metadata, .. } = context;

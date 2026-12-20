@@ -13,6 +13,8 @@ mod live;
 #[cfg(unix)]
 mod process;
 mod render;
+#[cfg(unix)]
+pub(crate) mod session;
 
 pub(crate) const LIVE_SUPPORTED: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 pub(crate) const MAX_TIMEOUT_MS: u64 = 10_000;

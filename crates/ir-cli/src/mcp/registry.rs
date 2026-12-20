@@ -167,6 +167,13 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(runtime_probe, runtime::runtime_probe).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_diff_exec, runtime::runtime_diff_exec).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_diverge, runtime::runtime_diverge).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_start, runtime::runtime_session_start).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_inspect, runtime::runtime_session_inspect).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_control, runtime::runtime_session_control).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_diff_exec, runtime::runtime_session_diff_exec).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_diverge, runtime::runtime_session_diverge).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_close, runtime::runtime_session_close).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_session_extract_observations, runtime::runtime_session_extract_observations).requires(&[RequiresLiveRuntime]).startup_only(),
     ];
     SPECS
 }
@@ -201,9 +208,10 @@ mod tests {
     #[test]
     fn missing_startup_capabilities_preserve_wire_errors() -> Result<(), String> {
         let mut overlay = overlay::State::open(None, None, false, None, None)?;
+        let mut sessions = crate::runtime::session::SessionManager::new();
         let mut call = |name, arguments| {
             let request = json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}});
-            respond(request.to_string().as_bytes(), &mut None, None, None, &mut overlay, None, None, 4096)
+            respond(request.to_string().as_bytes(), &mut None, None, None, &mut overlay, None, None, &mut sessions, 4096)
                 .expect("JSON-RPC response")
         };
         let no_index = "no active index; use --index at startup";

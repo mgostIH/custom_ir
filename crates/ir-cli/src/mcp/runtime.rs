@@ -43,3 +43,85 @@ pub(super) fn runtime_diverge(arguments: Value, context: &mut ToolContext<'_, '_
     Ok(runtime::diverge(image, index, options, &a, &b, None)
         .and_then(|r| runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out)))
 }
+
+fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    Ok(result.and_then(|value| {
+        serde_json::to_writer(&mut context.out, &value)
+            .and_then(|()| std::io::Write::write_all(&mut context.out, b"\n").map_err(serde_json::Error::io))
+            .map_err(|e| e.to_string())
+    }))
+}
+
+pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let linux = live(&arguments, context)?;
+    let req: runtime::session::StartRequest = parse(arguments)?;
+    let res = context.sessions.start(Some(linux), None, req);
+    emit_json(res, context)
+}
+
+pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let _ = live(&arguments, context)?;
+    let req: runtime::session::InspectRequest = parse(arguments)?;
+    let res = context.sessions.inspect(req);
+    emit_json(res, context)
+}
+
+pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let _ = live(&arguments, context)?;
+    let req: runtime::session::ControlRequest = parse(arguments)?;
+    let res = context.sessions.control(req);
+    emit_json(res, context)
+}
+
+pub(super) fn runtime_session_diff_exec(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let image = live(&arguments, context)?;
+    let mut obj = match arguments {
+        Value::Object(map) => map,
+        _ => return Err(invalid("expected an object")),
+    };
+    let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
+        return Err(invalid("runtime_session_diff_exec requires session_id"));
+    };
+    if context.sessions.active_count() == 0 {
+        return Err(invalid("no active runtime session"));
+    }
+    let args: DiffArgs = parse(Value::Object(obj))?;
+    Ok(runtime::diff(image, args, None).and_then(|r| {
+        let _ = session_id;
+        runtime::write_diff(&r, image.elf, Format::Json, &mut context.out)
+    }))
+}
+
+pub(super) fn runtime_session_diverge(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let image = live(&arguments, context)?;
+    let mut obj = match arguments {
+        Value::Object(map) => map,
+        _ => return Err(invalid("expected an object")),
+    };
+    let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
+        return Err(invalid("runtime_session_diverge requires session_id"));
+    };
+    if context.sessions.active_count() == 0 {
+        return Err(invalid("no active runtime session"));
+    }
+    let index = context.active.as_mut().map(|active| &mut active.session);
+    let (options, a, b) = parse::<DivergeArgs>(Value::Object(obj))?.split();
+    Ok(runtime::diverge(image, index, options, &a, &b, None).and_then(|r| {
+        let _ = session_id;
+        runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out)
+    }))
+}
+
+pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let _ = live(&arguments, context)?;
+    let req: runtime::session::CloseRequest = parse(arguments)?;
+    let res = context.sessions.close(req.session_id);
+    emit_json(res, context)
+}
+
+pub(super) fn runtime_session_extract_observations(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let _ = live(&arguments, context)?;
+    let req: runtime::session::ExtractRequest = parse(arguments)?;
+    let res = context.sessions.extract_observations(req.session_id, req.label);
+    emit_json(res, context)
+}

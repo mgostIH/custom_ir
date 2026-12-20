@@ -554,3 +554,48 @@ pub(super) fn proof_compare(name: &str) -> Value {
         json!({"left":{"type":"object"},"right":{"type":"object"},"options":{"type":"object"}}),
         &["left", "right"])
 }
+
+pub(super) fn runtime_session_start(name: &str) -> Value {
+    tool(name, "Start a persistent interactive runtime session (Linux ELF or GBA ROM) over IRPB v4 with bounded resources and guaranteed Drop reaping.",
+        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0},"savestate":string(),"timeout_ms":count(MAX_TIMEOUT_MS),"adapter":string()}),
+        &[])
+}
+
+pub(super) fn runtime_session_inspect(name: &str) -> Value {
+    tool(name, "Read registers, memory slices, loaded objects, epochs, or drained events from a live runtime session.",
+        json!({"session_id":{"type":"integer","minimum":1},"registers":strings(64),"memory":strings(64),"include_objects":{"type":"boolean"},"include_events":{"type":"boolean"}}),
+        &["session_id"])
+}
+
+pub(super) fn runtime_session_control(name: &str) -> Value {
+    tool(name, "Control a live runtime session: install/remove probes or watches, step, continue to PC/return/exit, checkpoint/restore/release, or set GBA keys.",
+        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys"]},"addr":string(),"context":{"type":"integer"},"regs":strings(32),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string"},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string()}),
+        &["session_id", "action"])
+}
+
+pub(super) fn runtime_session_diff_exec(name: &str) -> Value {
+    tool(name, "Run differential native-vs-IR execution check anchored to an active runtime session.",
+        json!({"session_id":{"type":"integer","minimum":1},"symbol":string(),"entry":string(),"mem_span":strings(MAX_SPANS),"mem_abs":strings(MAX_SPANS),"stack_bytes":count(MAX_STACK_BYTES),"max_steps":count(MAX_STEPS),"timeout_ms":count(MAX_TIMEOUT_MS),"chase_depth":count(MAX_CHASE_DEPTH),"args":runtime_args()}),
+        &["session_id"])
+}
+
+pub(super) fn runtime_session_diverge(name: &str) -> Value {
+    let mut observe = observation_properties();
+    observe["session_id"] = json!({"type":"integer","minimum":1});
+    let args = runtime_args();
+    observe["run_a"] = args.clone();
+    observe["run_b"] = args;
+    tool(name, "Run input-divergence observation anchored to an active runtime session.", observe, &["session_id", "run_a", "run_b"])
+}
+
+pub(super) fn runtime_session_close(name: &str) -> Value {
+    tool(name, "Close a persistent runtime session and immediately reap its child adapter process.",
+        json!({"session_id":{"type":"integer","minimum":1}}),
+        &["session_id"])
+}
+
+pub(super) fn runtime_session_extract_observations(name: &str) -> Value {
+    tool(name, "Extract witnessed indirect targets and snapshots from a runtime session into an UntrustedProposal JSON for Track 1 (never Closed).",
+        json!({"session_id":{"type":"integer","minimum":1},"label":string()}),
+        &["session_id"])
+}
