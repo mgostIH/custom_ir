@@ -290,6 +290,7 @@ impl<'f> Query<'_, 'f, '_> {
         // only `+16` on `ret`) previously yielded `missing_memory: false`.
         let bytes = u64::from(access.width.bits() / 8);
         let disjoint_from_rom = bytes > 0
+            && !self.image.ranges().is_empty()
             && self.facts.operand(scope.block, &inst.args[0])
                 .and_then(AbsVal::unsigned)
                 .is_some_and(|(lo, hi)| {
