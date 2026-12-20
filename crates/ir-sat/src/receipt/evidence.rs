@@ -107,7 +107,12 @@ impl Declared {
         match &axiom {
             Axiom::Pure(p) if p.results.is_empty() => return Err(Refusal::UnsupportedOperation),
             Axiom::External(t) => t.effects.validate(false)?,
-            Axiom::Pure(_) | Axiom::Entropy(_) => {}
+            Axiom::ConditionalDispatch(d)
+                if d.targets.is_empty() || !d.targets.windows(2).all(|w| w[0] < w[1]) =>
+            {
+                return Err(Refusal::Invalid("conditional dispatch targets must be non-empty, sorted, and unique".into()));
+            }
+            Axiom::Pure(_) | Axiom::Entropy(_) | Axiom::ConditionalDispatch(_) => {}
         }
         let premise = PremiseId(premise_key(&axiom));
         Ok(Self {

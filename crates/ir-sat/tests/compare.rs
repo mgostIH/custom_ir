@@ -676,3 +676,26 @@ fn impossible_aligned_path_does_not_materialize_rom() -> Result<(), String> {
     assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
     Ok(())
 }
+
+#[test]
+fn private_stack_nonzero_residue_enforces_congruence_and_rejects_invalid() -> Result<(), String> {
+    let sp_mod = "fn @sp_mod() -> bv64 {
+        entry:
+            %sp:bv64 = read_reg[4, bv64]
+            %rem:bv64 = urem %sp, 16:bv64
+            ret %rem
+    }";
+    let eight = "fn @eight() -> bv64 { entry: ret 8:bv64 }";
+    let c = Contract {
+        private_stack: Some(PrivateStack { sp: RegId(4), frame: 64, alignment: 16 }),
+        entry_stack_residue: 8,
+        ..Contract::default()
+    };
+    let result = run(sp_mod, eight, &c)?;
+    assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+    let bad = Contract { entry_stack_residue: 16, ..c };
+    let res = run(sp_mod, eight, &bad)?;
+    assert!(matches!(res, Verdict::Unknown { kind: "contract", ref reason } if reason.contains("residue")),
+        "unexpected verdict: {res:?}");
+    Ok(())
+}

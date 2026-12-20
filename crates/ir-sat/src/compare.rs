@@ -195,6 +195,10 @@ pub struct Contract<'a> {
     /// whole stack range must be disjoint from both immutable overlays and,
     /// with `canonical_48`, must lie within one canonical half.
     pub private_stack: Option<PrivateStack>,
+    /// Required residue of `entry SP` modulo `private_stack.alignment`
+    /// (e.g. `8` with `alignment = 16` for SysV x86-64 `entry_rsp % 16 == 8`).
+    /// Must be strictly less than `private_stack.alignment` when `private_stack` is `Some`.
+    pub entry_stack_residue: u64,
     pub sides: [Side<'a>; 2],
     /// Ordered independently bound originals, never a shared address index.
     pub calls: [Option<&'a crate::receipt::RamPlan>; 2],

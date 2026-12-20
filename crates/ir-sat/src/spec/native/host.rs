@@ -126,6 +126,9 @@ pub(super) struct Host<'a> {
     windows: [FastRegion<'a>; MAX_FAST_REGIONS],
     window_count: usize,
     undef_flags: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
+    /// Only enabled when replaying an axiom-abstracted real callee body whose
+    /// internal `UNDEFINED_FLAGS` (`input 0, bv16`) reads were not in the SMT model.
+    default_undef_flags: bool,
 }
 
 impl<'a> Host<'a> {
@@ -148,6 +151,20 @@ impl<'a> Host<'a> {
         stores: &'a mut Vec<Store>,
         fast_count: usize,
         undef_flags: &[u16],
+    ) -> Self {
+        Self::with_undef_flags_mode(contract, bus, memory, registers, stores, fast_count, undef_flags, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_undef_flags_mode(
+        contract: &'a Contract,
+        bus: Bus,
+        memory: &'a [Backing],
+        registers: &'a mut BTreeMap<RegId, Bits>,
+        stores: &'a mut Vec<Store>,
+        fast_count: usize,
+        undef_flags: &[u16],
+        default_undef_flags: bool,
     ) -> Self {
         let alignment = match bus {
             Bus::Flat => FastAlignment::AccessAlign,
@@ -174,7 +191,7 @@ impl<'a> Host<'a> {
         }
         let undef_flags = (!undef_flags.is_empty())
             .then(|| std::cell::RefCell::new(undef_flags.iter().copied().collect()));
-        Self { contract, bus, memory, registers, stores, windows, window_count, undef_flags }
+        Self { contract, bus, memory, registers, stores, windows, window_count, undef_flags, default_undef_flags }
     }
 
     /// The register bank as the run has left it so far.
@@ -207,6 +224,21 @@ impl<'a> Host<'a> {
         }
         Ok(None)
     }
+
+    pub(super) fn swap_undef_mode(
+        &mut self,
+        queue: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
+        default_undef_flags: bool,
+    ) -> (Option<std::cell::RefCell<std::collections::VecDeque<u16>>>, bool) {
+        (
+            std::mem::replace(&mut self.undef_flags, queue),
+            std::mem::replace(&mut self.default_undef_flags, default_undef_flags),
+        )
+    }
+
+    pub(super) fn read_reg(&self, reg: RegId) -> Option<Bits> {
+        self.registers.get(&reg).cloned()
+    }
 }
 
 impl MachineEnv for Host<'_> {
@@ -230,6 +262,9 @@ impl MachineEnv for Host<'_> {
                     && let Some(val) = queue.borrow_mut().pop_front()
                 {
                     return Ok(Some(Bits::from_u64(Width::B16, u64::from(val))));
+                }
+                if self.default_undef_flags {
+                    return Ok(Some(Bits::from_u64(Width::B16, 0)));
                 }
                 Err("unconfigured input 0".into())
             }

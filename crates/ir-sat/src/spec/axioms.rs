@@ -74,6 +74,12 @@ pub struct SiteAxiomPlan {
     /// Call-site bindings keyed by `(owner_entry, block_id)` where `owner_entry` is
     /// `None` for the root function and `Some(addr)` for a child callee.
     pub sites: BTreeMap<(Option<Address>, BlockId), SiteAxiom>,
+    /// Real lifted callee bodies used exclusively for concrete
+    /// `ReplayedCounterexample` replay (never trusted by the SMT solver).
+    pub callee_bodies: BTreeMap<Address, Arc<Function>>,
+    /// Expected resume address for each `Term::Call` site in the root function
+    /// (checked during concrete callee replay before popping a frame).
+    pub call_resumes: BTreeMap<(Option<Address>, BlockId), Address>,
 }
 
 impl SiteAxiomPlan {

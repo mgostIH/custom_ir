@@ -39,8 +39,8 @@ Stage 2: relational behavior
       no registers for standalone IR. Use regN or an architectural name for binaries.
   --zero-extend REG:BITS         Repeatable entry premise: bits above the low BITS are zero.
       For narrow arguments only when guaranteed by the caller, never inferred.
-  --private-stack REG:BYTES:ALIGN Hide [entry SP - BYTES, SP); aligned entry SP with room
-      for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
+  --private-stack REG:BYTES:ALIGN[:RESIDUE] Hide [entry SP - BYTES, SP); SP % ALIGN == RESIDUE (default 0)
+      with room for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
       For binaries [SP - BYTES, SP + 8) must lie in one 48-bit canonical half.
   --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
   --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
@@ -49,6 +49,8 @@ Stage 2: relational behavior
   --axioms FILE.json             Bind typed Axiom/ConditionalDispatch premises to both sides
   --left-axioms FILE.json        Bind typed Axiom/ConditionalDispatch premises to the left side
   --right-axioms FILE.json       Bind typed Axiom/ConditionalDispatch premises to the right side
+  --ram ADDR:BYTES               Repeatable writable observed RAM span for --axioms comparisons
+  --init-reg REG:HEX             Repeatable fixed entry register value for --axioms comparisons
   --format text|json             Default text. Status 0 proof/agreement, 1 difference or
       failed assertion, 2 unknown/error. No termination or multi-iteration
       canonical-trace existence claim for lockstep proofs.";
@@ -88,6 +90,8 @@ pub(super) struct Options {
     left_axioms: Option<String>,
     #[serde(deserialize_with = "present")]
     right_axioms: Option<String>,
+    ram: Vec<String>,
+    init_reg: Vec<String>,
     pub(crate) format: TextFormat,
 }
 
@@ -416,7 +420,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     let mut args = args.into_iter();
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
-        if !matches!(flag.as_str(), "--register" | "--zero-extend") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
+        if !matches!(flag.as_str(), "--register" | "--zero-extend" | "--ram" | "--init-reg") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
         let value = image_bytes::value(&flag, &mut args)?;
         match flag.as_str() {
             "--format" => o.format = match value.as_str() {
@@ -435,6 +439,8 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             "--axioms" => o.axioms = Some(value),
             "--left-axioms" => o.left_axioms = Some(value),
             "--right-axioms" => o.right_axioms = Some(value),
+            "--ram" => o.ram.push(value),
+            "--init-reg" => o.init_reg.push(value),
             _ => {
                 let (input, field) = if let Some(field) = flag.strip_prefix("--left-") { (&mut inputs[0], field) }
                     else if let Some(field) = flag.strip_prefix("--right-") { (&mut inputs[1], field) }
@@ -486,7 +492,8 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     let property = queries.next();
     if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
         || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()
-        || o.axioms.is_some() || o.left_axioms.is_some() || o.right_axioms.is_some()) {
+        || o.axioms.is_some() || o.left_axioms.is_some() || o.right_axioms.is_some()
+        || !o.ram.is_empty() || !o.init_reg.is_empty()) {
         return Err("select a single shared query or a behavioral contract, not both".into());
     }
     let left_ax = o.left_axioms.as_deref().or(o.axioms.as_deref());
@@ -588,7 +595,7 @@ fn compare_with_axioms_cli(
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
         axioms::{AxiomVerdict, compare_with_axioms},
     };
-    type LoadedAxiomSide = (ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>);
+    type LoadedAxiomSide = (ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>, Vec<(u64, Vec<u8>)>);
     let [left_src, right_src] = sources;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
@@ -598,6 +605,12 @@ fn compare_with_axioms_cli(
             return Err("--axioms in compare currently requires x86-64 ELF64 sides".into());
         };
         let raw = raw_opt.ok_or("missing ELF64 image bytes for axiom binding")?;
+        let ro: Vec<(u64, Vec<u8>)> = elf_img
+            .readonly(crate::image_bytes::ReadonlyPurpose::EvalNumeric)
+            .into_iter()
+            .filter(|&(base, bytes)| !bytes.is_empty() && bytes.len() <= 65536 && base.checked_add(bytes.len() as u64 - 1).is_some())
+            .map(|(base, bytes)| (base, bytes.to_vec()))
+            .collect();
         let at = match target {
             Target::Symbol(name) => crate::inspect::executable::elf_symbol(elf_img, &name)?,
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
@@ -610,10 +623,10 @@ fn compare_with_axioms_cli(
         } else {
             (None, Vec::new())
         };
-        Ok((program, plan, descs))
+        Ok((program, plan, descs, ro))
     };
-    let (l_prog, l_plan, l_descs) = load_side(left_src, left_ax)?;
-    let (r_prog, r_plan, r_descs) = load_side(right_src, right_ax)?;
+    let (l_prog, l_plan, l_descs, l_ro) = load_side(left_src, left_ax)?;
+    let (r_prog, r_plan, r_descs, r_ro) = load_side(right_src, right_ax)?;
     let abi = &arch_x86::SYSV;
     let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
     let mut registers = std::collections::BTreeMap::new();
@@ -630,15 +643,110 @@ fn compare_with_axioms_cli(
         return Err("--axioms in compare does not support --zero-extend or --left-table/--right-table yet".into());
     }
     let stack_base = 0x7000_0000_u64;
-    let stack_size = o.private_stack.as_deref()
-        .and_then(|s| s.split(':').nth(1)?.parse::<usize>().ok())
-        .unwrap_or(256);
+    let raw_stack_size = if let Some(spec) = o.private_stack.as_deref() {
+        let mut parts = spec.split(':');
+        let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
+        let sp = check::register(sp_name, Some(lifter))?;
+        if sp != arch_x86::RSP {
+            return Err("--axioms in compare currently requires rsp as the --private-stack register".into());
+        }
+        let bytes = parts.next().and_then(|v| v.parse::<usize>().ok()).ok_or("invalid --private-stack frame size")?;
+        let align = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("invalid --private-stack alignment")?;
+        let residue = match parts.next() {
+            Some(v) => v.parse::<u64>().map_err(|_| "invalid --private-stack residue")?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return Err("expected REG:BYTES:ALIGN[:RESIDUE]".into());
+        }
+        if !align.is_power_of_two() || residue >= align {
+            return Err("invalid --private-stack alignment or residue".into());
+        }
+        // The fixed SysV layout places entry_rsp at `8 mod 16`; reject incompatible requests.
+        if (align < 16 && (8 % align) != residue) || (align >= 16 && (residue & 15) != 8) {
+            return Err("--axioms in compare uses SysV entry_rsp % 16 == 8; incompatible --private-stack congruence".into());
+        }
+        bytes
+    } else {
+        256
+    };
+    if raw_stack_size < 16 {
+        return Err("--axioms stack size must be at least 16 bytes".into());
+    }
+    // Round up to a multiple of 16 so `sp_entry = stack_base + stack_size - 8`
+    // always satisfies SysV x86-64 `entry_rsp % 16 == 8`.
+    let stack_size = raw_stack_size.next_multiple_of(16);
     let sp_entry = stack_base + stack_size as u64 - 8;
     // Must be a valid 48-bit canonical address (bit 47 == 0).
     let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+    for spec in &o.init_reg {
+        let (name, val_str) = spec.split_once(':').ok_or("expected REG:HEX for --init-reg")?;
+        let reg = check::register(name, Some(lifter))?;
+        if reg == arch_x86::RSP {
+            return Err("--init-reg cannot override rsp under --axioms (return token is bound to entry rsp)".into());
+        }
+        let w = lifter.register(reg).ok_or_else(|| format!("unknown register width for {name}"))?.width;
+        if w.bits() > 64 {
+            return Err(format!("--init-reg {name} width {w} exceeds 64 bits"));
+        }
+        let hex = val_str.strip_prefix("0x").or_else(|| val_str.strip_prefix("0X")).unwrap_or(val_str);
+        let val = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex value in --init-reg {spec}"))?;
+        let max = u64::MAX >> (64 - w.bits());
+        if val > max {
+            return Err(format!("--init-reg {name} value {val:#x} exceeds {w} bits"));
+        }
+        registers.insert(reg, WordInit::Fixed(Bits::from_u64(w, val)));
+    }
+    let canonical_half = |lo: u64, hi: u64| {
+        const LOW_MAX: u64 = 0x0000_7fff_ffff_ffff;
+        const HIGH_MIN: u64 = 0xffff_8000_0000_0000;
+        lo <= hi && (hi <= LOW_MAX || lo >= HIGH_MIN)
+    };
     let mut stack_bytes = vec![Byte::ANY; stack_size];
     stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    let mut regions = vec![Region { base: stack_base, bytes: stack_bytes, kind: RegionKind::Ram }];
+    for spec in &o.ram {
+        let (addr_str, len_str) = spec.split_once(':').ok_or("expected ADDR:BYTES for --ram")?;
+        let hex = addr_str.strip_prefix("0x").or_else(|| addr_str.strip_prefix("0X")).unwrap_or(addr_str);
+        let base = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex address in --ram {spec}"))?;
+        let len = len_str.parse::<usize>().map_err(|_| format!("invalid byte length in --ram {spec}"))?;
+        if len == 0 || len > 1024 * 1024 {
+            return Err(format!("--ram length {len} must be in 1..=1048576"));
+        }
+        let end = base.checked_add(len as u64 - 1).ok_or_else(|| format!("--ram region {spec} wraps"))?;
+        if !canonical_half(base, end) {
+            return Err(format!("--ram region {spec} crosses or lies in the noncanonical 48-bit hole"));
+        }
+        regions.push(Region { base, bytes: vec![Byte::ANY; len], kind: RegionKind::ObservedRam });
+    }
+    // Map matching immutable read-only spans individually (within an aggregate
+    // byte budget so stack + `.rodata` stay inside default `max_bytes`), using
+    // inclusive endpoints to avoid overflow at `u64::MAX`.
+    const MAX_AUTO_RO_BYTES: usize = 32_768;
+    let mut auto_ro_used = 0usize;
+    let r_ro_map: std::collections::BTreeMap<u64, &[u8]> = r_ro.iter().map(|(b, v)| (*b, v.as_slice())).collect();
+    for (base, bytes) in l_ro {
+        if r_ro_map.get(&base).copied() != Some(bytes.as_slice()) {
+            continue;
+        }
+        let Some(end) = base.checked_add(bytes.len() as u64 - 1) else { continue };
+        if !canonical_half(base, end) || auto_ro_used.saturating_add(bytes.len()) > MAX_AUTO_RO_BYTES {
+            continue;
+        }
+        let overlaps = regions.iter().any(|r| {
+            let r_end = r.base.saturating_add(r.bytes.len() as u64 - 1);
+            base <= r_end && r.base <= end
+        });
+        if !overlaps {
+            auto_ro_used += bytes.len();
+            regions.push(Region {
+                base,
+                bytes: bytes.into_iter().map(Byte::fixed).collect(),
+                kind: RegionKind::ReadOnly,
+            });
+        }
+    }
     let mut obs_regs = std::collections::BTreeSet::new();
     for name in &o.registers {
         obs_regs.insert(check::register(name, Some(lifter))?);
@@ -649,7 +757,7 @@ fn compare_with_axioms_cli(
     let outputs = obs_regs.into_iter().map(|r| (Output::Register(r), Output::Register(r))).collect();
     let contract = SpecContract {
         registers,
-        regions: vec![Region { base: stack_base, bytes: stack_bytes, kind: RegionKind::Ram }],
+        regions,
         outputs,
         binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_x86::LONG, pc: token }),
         binary_bus: Bus::Flat,
@@ -697,6 +805,9 @@ fn compare_with_axioms_cli(
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
+    if !o.ram.is_empty() || !o.init_reg.is_empty() {
+        return Err("--ram and --init-reg are currently supported with --axioms comparisons only".into());
+    }
     let abi = match &sources[0] {
         Source::Ir(_) => None,
         Source::Machine(img, ..) => Some(bound(img).abi()),
@@ -714,14 +825,18 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
         let bits = bits.parse::<u16>().map_err(|_| "invalid zero-extension width")?;
         if zero_extend.insert(reg(name)?, bits).is_some() { return Err(format!("duplicate zero-extension for {name}")); }
     }
-    let private_stack = if let Some(stack) = &o.private_stack {
+    let (private_stack, entry_stack_residue) = if let Some(stack) = &o.private_stack {
         let mut parts = stack.split(':');
         let sp = reg(parts.next().expect("register"))?;
         let frame = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid frame size")?;
         let alignment = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid alignment")?;
-        if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN".into()); }
-        Some(PrivateStack { sp, frame, alignment })
-    } else { None };
+        let residue = match parts.next() {
+            Some(v) => v.parse().map_err(|_| "invalid stack residue")?,
+            None => 0,
+        };
+        if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN[:RESIDUE]".into()); }
+        (Some(PrivateStack { sp, frame, alignment }), residue)
+    } else { (None, 0) };
     let entry_widths = registers.iter().chain(zero_extend.keys()).copied().chain(private_stack.map(|p| p.sp))
         .filter_map(|id| arch?.register(id).map(|desc| (id, desc.width))).collect();
     let mode = o.observe.as_deref().unwrap_or("return");
@@ -731,7 +846,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
+    let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend, canonical_48: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
     left.with_prepared("left",o.left_table.as_deref(),c, |l,c| right.with_prepared("right",o.right_table.as_deref(),c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
@@ -774,7 +889,7 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "events":if c.observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
         "final_public_ram":c.observe == Observe::Ram,
-        "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,
+        "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,"residue":c.entry_stack_residue,
             "single_canonical_half":c.canonical_48,
             "premise":if c.canonical_48 {
                 "[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"

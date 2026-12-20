@@ -239,6 +239,7 @@ impl<'a> Encoding<'a> {
                 Axiom::Pure(f) => f.id,
                 Axiom::Entropy(e) => e.id,
                 Axiom::External(t) => t.id,
+                Axiom::ConditionalDispatch(d) => d.id,
             };
             if !ids.insert(id) {
                 return Err(unsupported("conflicting symbol signatures"));
@@ -306,6 +307,9 @@ impl<'a> Encoding<'a> {
                     entropy.insert(id, e);
                 }
                 Axiom::External(t) => t.effects.validate(false).map_err(unsupported)?,
+                Axiom::ConditionalDispatch(_) => {
+                    return Err(unsupported("conditional dispatch premise is not supported in theorem checker"));
+                }
             }
         }
         for AdditionalAxiom::Injective(id) in additional {

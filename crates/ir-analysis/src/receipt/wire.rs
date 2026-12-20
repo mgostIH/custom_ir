@@ -71,7 +71,8 @@ records! {
     enum Signature {
         Pure{arguments:Vec<Width>,results:Vec<Width>},
         Entropy{width:Width,coupling:Coupling,status:EntropyStatus},
-        External{arguments:Vec<RegId>,effects:EffectRecord,exits:ExitRecord,coupling:Coupling}
+        External{arguments:Vec<RegId>,effects:EffectRecord,exits:ExitRecord,coupling:Coupling},
+        ConditionalDispatch{site:Pc,targets:Vec<Pc>}
     }
     enum RegionKind {Ram,ReadOnly,ObservedRam,MmioWrite}
     struct Region {pub base:u64,pub kind:RegionKind,pub bytes:Vec<(u8,u8)>}
@@ -168,6 +169,13 @@ impl From<&Axiom> for Declaration {
                     coupling: p.coupling,
                 },
             ),
+            Axiom::ConditionalDispatch(p) => (
+                p.id,
+                Signature::ConditionalDispatch {
+                    site: p.site.into(),
+                    targets: p.targets.iter().copied().map(Pc::from).collect(),
+                },
+            ),
         };
         Self {
             premise: premise_key(a).0,
@@ -208,6 +216,20 @@ impl TryFrom<&Declaration> for Axiom {
                 let exits = ExitContract { boundary, finite: exits.finite.iter().copied().collect(),
                     termination: if exits.total { Termination::Total } else { Termination::Partial } };
                 Axiom::External(ExternalTransition { id, arguments: arguments.as_slice().into(), effects, exits, coupling: *coupling })
+            }
+            Signature::ConditionalDispatch { site, targets } => {
+                if targets.is_empty() {
+                    return Err("empty conditional dispatch target set".into());
+                }
+                let targets: Box<[Address]> = targets.iter().copied().map(Address::from).collect();
+                if !targets.windows(2).all(|w| w[0] < w[1]) {
+                    return Err("conditional dispatch targets must be strictly sorted and unique".into());
+                }
+                Axiom::ConditionalDispatch(DispatchRestriction {
+                    id,
+                    site: Address::from(*site),
+                    targets,
+                })
             }
         };
         // Recompute the premise identity and reject duplicate or reordered

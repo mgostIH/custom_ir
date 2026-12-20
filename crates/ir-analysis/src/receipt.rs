@@ -143,11 +143,19 @@ pub struct ExternalTransition {
 pub enum AdditionalAxiom {
     Injective(SymbolId),
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchRestriction {
+    pub id: SymbolId,
+    pub site: Address,
+    /// Strictly ascending, non-empty list of allowed target addresses.
+    pub targets: Box<[Address]>,
+}
 #[derive(Clone, Debug)]
 pub enum Axiom {
     Pure(PureSymbol),
     Entropy(EntropySource),
     External(ExternalTransition),
+    ConditionalDispatch(DispatchRestriction),
 }
 
 impl AdditionalAxiom {

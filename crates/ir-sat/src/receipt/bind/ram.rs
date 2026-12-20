@@ -45,13 +45,13 @@ impl RamHost<'_> {
             mapping: domain().key(),
             policy_version: VERSION.memory,
         };
-        let (stack, registers) = match self {
+        let (stack, residue, registers) = match self {
             Self::Direct(stack) => {
                 let mut bank = BTreeSet::new();
                 for inst in programs.values().flat_map(|p| &p.original().function().blocks).flat_map(|b| &b.insts) {
                     if let Op::ReadReg(r, _) | Op::WriteReg(r, _) = inst.op { bank.insert(r); }
                 }
-                (stack, bank.into_iter().collect())
+                (stack, 0, bank.into_iter().collect())
             }
             Self::Comparison(c, side) => {
                 if c.canonical_48 { host.address = AddressRule::X86Canonical48; }
@@ -60,14 +60,22 @@ impl RamHost<'_> {
                 if c.observe != Observe::Ram { host.memory = MemoryObservation::None; }
                 host.mapping = ram_mapping(side.image.0, side.table.as_ref().map(|t| (t.base, t.bytes.as_slice())),
                     &c.entry_widths, &c.zero_extend);
-                (c.private_stack, c.registers.iter().copied().collect())
+                (c.private_stack, c.entry_stack_residue, c.registers.iter().copied().collect())
             }
         };
         if let Some(stack) = stack {
+            // `HiddenWindow` encodes a zero-residue power-of-two alignment; when
+            // a nonzero residue is declared (e.g. SysV `rsp % 16 == 8`), pass the
+            // exact greatest power-of-two divisor implied by `sp % align == residue`.
+            let effective_align = if residue == 0 {
+                stack.alignment
+            } else {
+                stack.alignment.min(1u64 << residue.trailing_zeros())
+            };
             host.stack = StackPolicy::HiddenWindow {
                 sp: stack.sp,
                 below: NonZeroU64::new(stack.frame).ok_or(Refusal::HostMismatch)?,
-                align: NonZeroU64::new(stack.alignment).ok_or(Refusal::HostMismatch)?,
+                align: NonZeroU64::new(effective_align).ok_or(Refusal::HostMismatch)?,
             };
         }
         Ok(Observation { host, registers, words: Box::default(), exits: ExitObservation::AllFinite,

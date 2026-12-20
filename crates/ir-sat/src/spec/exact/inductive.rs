@@ -600,7 +600,7 @@ impl Prover<'_> {
                 let outside = self.s().not(among);
                 let context = [self.domain, invariant];
                 if let Some(model) = self.query(&context, outside, Obligation::SplitRange, Some(header), None)? {
-                    return self.failure(&model, Obligation::SplitRange, &start, None, None).map(Some);
+                    return self.failure(&model, Obligation::SplitRange, &start, None, None, None).map(Some);
                 }
                 cases
             }
@@ -683,7 +683,7 @@ impl Prover<'_> {
                 if self.holds(&model, exits.clipped) {
                     return Err("inductive verification incomplete: block or path-state budget exhausted".into());
                 }
-                return self.failure(&model, obligation, start, case, Some(arrivals)).map(Some);
+                return self.failure(&model, obligation, start, case, Some(exits), Some(arrivals)).map(Some);
             }
         }
         Ok(None)
@@ -760,7 +760,8 @@ impl Prover<'_> {
         obligation: Obligation,
         start: &Start,
         case: Option<u64>,
-        _arrivals: Option<&[(usize, State)]>,
+        exits: Option<&Summary>,
+        arrivals: Option<&[(usize, State)]>,
     ) -> Result<Verdict, String> {
         let contract = self.engine.contract;
         let inputs = self.entry.decode(&self.engine.s, model, contract)?;
@@ -789,7 +790,29 @@ impl Prover<'_> {
             let invariant = self.concrete_invariant(0, &inputs, &arrived)?;
             StepReplay::Arrived { header: 0, state: arrived, invariant, measure_before: None, measure_after: None }
         } else {
-            match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget) {
+            let undef_flags: Vec<u16> = {
+                let s = &self.engine.s;
+                let from_exit = exits.and_then(|sum| {
+                    sum.undef_paths
+                        .iter()
+                        .find(|(path, _)| model.eval_bool(s, *path) == Some(true))
+                        .map(|(_, vals)| vals.as_slice())
+                });
+                let from_arrival = arrivals.and_then(|list| {
+                    list.iter()
+                        .find(|(_, st)| model.eval_bool(s, st.path) == Some(true) && !st.undef_flags.is_empty())
+                        .map(|(_, st)| st.undef_flags.as_slice())
+                });
+                from_exit
+                    .or(from_arrival)
+                    .map(|vals| {
+                        vals.iter()
+                            .filter_map(|&v| model.eval_bv(s, v).map(|b| b.low_u64() as u16))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
                 Err(error) if error.contains("unconfigured input 0") => {
                     return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
                 }
@@ -836,6 +859,17 @@ impl Prover<'_> {
         // Whatever the obligation, the witness's entry inputs are a real input: when the
         // whole run from them mismatches, that is a counterexample of the contract (it
         // does not depend on the invariant).
+        if from.is_none()
+            && let StepReplay::Exited { binary, spec } = &replay
+            && binary != spec
+        {
+            return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
+                inputs,
+                binary_outputs: binary.clone(),
+                spec_outputs: spec.clone(),
+                case: None,
+            })));
+        }
         if let Ok((binary_outputs, spec_outputs)) = crate::spec::replay(self.binary, self.spec_function, contract, &inputs, budget)
             && binary_outputs != spec_outputs
         {

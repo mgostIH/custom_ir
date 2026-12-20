@@ -138,22 +138,101 @@ pub fn x86_program(
     let len = image
         .extent(at)
         .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} has no executable function extent")))?;
-    let bytes = crate::inspect::executable::elf_body_bytes(image, raw, &image.mappings(), at, len)
-        .map_err(Refusal::Invalid)?;
+    let mappings = image.mappings();
+    let entry_mapping = mappings
+        .iter()
+        .find(|m| {
+            m.guest.context == at.context
+                && at.pc >= m.guest.pc
+                && at.pc
+                    .checked_add(len)
+                    .zip(m.guest.pc.checked_add(m.len))
+                    .is_some_and(|(ext_end, map_end)| ext_end <= map_end)
+        })
+        .ok_or_else(|| {
+            Refusal::Invalid(format!("x86-64 entry {at:#x?} is not inside a file-backed executable mapping"))
+        })?;
+    let map_start = entry_mapping.guest.pc;
+    let map_end = map_start
+        .checked_add(entry_mapping.len)
+        .ok_or_else(|| Refusal::Invalid("executable mapping overflows address space".into()))?;
     let lifter = crate::elf::analysis_lifter(false);
+    let mut allowed: Vec<(Address, u64)> = vec![(at, len)];
     let sites = windows(at, budget, Width::B64, |addr| {
-        crate::inspect::executable::admitted_elf_decode(image, at, addr, &lifter)
+        if let Some(&(scope, _)) = allowed.iter().find(|&&(base, ext_len)| {
+            addr.context == base.context
+                && addr.pc >= base.pc
+                && base.pc.checked_add(ext_len).is_some_and(|end| addr.pc < end)
+        }) {
+            return crate::inspect::executable::admitted_elf_decode(image, scope, addr, &lifter);
+        }
+        // Allow intra-image executable cold-split or tail-target extents (e.g.
+        // GCC `.text.unlikely` `.cold` FDEs) that sit in the same file-backed
+        // executable mapping and have an authenticated ELF function/unwind extent.
+        if addr.context == at.context
+            && let Some(ext_len) = image.extent(addr)
+            && addr.pc >= map_start
+            && addr.pc.checked_add(ext_len).is_some_and(|end| end <= map_end)
+        {
+            allowed.push((addr, ext_len));
+            return crate::inspect::executable::admitted_elf_decode(image, addr, addr, &lifter);
+        }
+        Ok(None)
     })
     .map_err(Refusal::Invalid)?;
+    if allowed.len() == 1 {
+        let bytes = crate::inspect::executable::elf_body_bytes(image, raw, &mappings, at, len)
+            .map_err(Refusal::Invalid)?;
+        return Ok(Program::mapped(
+            MachineKind::X86SysVElf64,
+            &arch_x86::SYSV,
+            &lifter,
+            at.pc,
+            (raw, image.base, bytes),
+            at,
+            &sites,
+        )?);
+    }
+    // Multiple authenticated extents within the same contiguous file-backed mapping:
+    // verify the entire mapping against `raw`, then restrict `Program` strictly to
+    // the admitted half-open `[start, end)` extents.
+    let map_len = usize::try_from(entry_mapping.len)
+        .map_err(|_| Refusal::Invalid("executable mapping exceeds host address space".into()))?;
+    let file_off = usize::try_from(entry_mapping.file_offset)
+        .map_err(|_| Refusal::Invalid("executable mapping offset exceeds host address space".into()))?;
+    let file_end = file_off
+        .checked_add(map_len)
+        .ok_or_else(|| Refusal::Invalid("executable mapping file range overflows".into()))?;
+    let map_file = raw
+        .get(file_off..file_end)
+        .ok_or_else(|| Refusal::Invalid("executable mapping extends past file".into()))?;
+    let map_loaded = image
+        .bytes(map_start)
+        .and_then(|b| b.get(..map_len))
+        .ok_or_else(|| Refusal::Invalid("executable mapping not loaded".into()))?;
+    if map_file != map_loaded {
+        return Err(Refusal::Invalid("executable mapping bytes differ from file".into()));
+    }
+    let ranges: Vec<(Address, u64)> = allowed
+        .into_iter()
+        .map(|(start, ext_len)| {
+            let end = start
+                .pc
+                .checked_add(ext_len)
+                .ok_or_else(|| Refusal::Invalid("admitted code extent overflows".into()))?;
+            Ok((start, end))
+        })
+        .collect::<Result<_, Refusal>>()?;
     Ok(Program::mapped(
         MachineKind::X86SysVElf64,
         &arch_x86::SYSV,
         &lifter,
-        at.pc,
-        (raw, image.base, bytes),
+        map_start,
+        (raw, image.base, map_file),
         at,
         &sites,
-    )?)
+    )?
+    .restrict_code(ranges)?)
 }
 
 pub(super) fn prepare_x86(

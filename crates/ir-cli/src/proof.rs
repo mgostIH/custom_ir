@@ -11,8 +11,8 @@ use std::{
 };
 
 use ir_analysis::receipt::{
-    AdditionalAxiom, Axiom, ByteFootprint, ByteSpan, ChannelId, Coupling, EntropySource,
-    EntropyStatus, PureSymbol, SymbolId,
+    AdditionalAxiom, Axiom, ByteFootprint, ByteSpan, ChannelId, Coupling, DispatchRestriction,
+    EntropySource, EntropyStatus, PureSymbol, SymbolId,
 };
 use ir_core::{
     ast::{Bits, BlockId, RegId, Width},
@@ -180,6 +180,10 @@ impl AxiomSpec {
     }
 
     fn build(&self) -> Result<(Axiom, Value), String> {
+        self.build_in_context(ir_core::ast::ContextId(0))
+    }
+
+    fn build_in_context(&self, context: ir_core::ast::ContextId) -> Result<(Axiom, Value), String> {
         match self {
             Self::Pure { label, domain, id, args, results } => {
                 let args: Box<[Width]> = args.iter().map(|&w| parse_width(w)).collect::<Result<_, _>>()?;
@@ -237,29 +241,21 @@ impl AxiomSpec {
                 }
                 target_pcs.sort_unstable();
                 target_pcs.dedup();
-                // Bind the premise ID to (domain, id, site, sorted_targets) so two
-                // declarations with different sites or targets can never collide.
-                let mut buf = Vec::with_capacity(24 + target_pcs.len() * 8);
-                buf.extend_from_slice(b"conditional-dispatch-v1\0");
-                buf.extend_from_slice(&domain.to_le_bytes());
-                buf.extend_from_slice(&id.to_le_bytes());
-                buf.extend_from_slice(&site_pc.to_le_bytes());
-                for &t in &target_pcs {
-                    buf.extend_from_slice(&t.to_le_bytes());
-                }
-                let digest = arch_common::sha256::digest(&buf);
-                let bound_id = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
-                let ax = Axiom::Pure(PureSymbol {
-                    id: SymbolId::new(*domain, bound_id),
-                    arguments: Box::new([Width::B64]),
-                    results: Box::new([Width::B1]),
+                let site_addr = Address { context, pc: site_pc };
+                let target_addrs: Box<[Address]> = target_pcs
+                    .iter()
+                    .map(|&pc| Address { context, pc })
+                    .collect();
+                let ax = Axiom::ConditionalDispatch(DispatchRestriction {
+                    id: SymbolId::new(*domain, *id),
+                    site: site_addr,
+                    targets: target_addrs,
                 });
                 let desc = json!({
                     "label": label,
                     "kind": "conditional_dispatch",
                     "domain": domain,
                     "id": id,
-                    "bound_id": bound_id,
                     "site": format!("{site_pc:#x}"),
                     "targets": target_pcs.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
                     "epistemic_note": "Restricts indirect dispatch to the listed dynamically witnessed targets; proof is strictly Conditional."
@@ -273,13 +269,13 @@ impl AxiomSpec {
 fn ax_pure_args(ax: &Axiom) -> &[Width] {
     match ax {
         Axiom::Pure(p) => &p.arguments,
-        Axiom::Entropy(_) | Axiom::External(_) => &[],
+        Axiom::Entropy(_) | Axiom::External(_) | Axiom::ConditionalDispatch(_) => &[],
     }
 }
 fn ax_pure_results(ax: &Axiom) -> &[Width] {
     match ax {
         Axiom::Pure(p) => &p.results,
-        Axiom::Entropy(_) | Axiom::External(_) => &[],
+        Axiom::Entropy(_) | Axiom::External(_) | Axiom::ConditionalDispatch(_) => &[],
     }
 }
 fn args_json(widths: &[Width]) -> Vec<u16> {
@@ -970,29 +966,17 @@ pub(crate) fn load_site_axioms(
         .stack_abi()
         .ok_or("binary call-site axiom binding requires a known ABI")?;
     let (sp, adjust) = (Some(machine.sp), i64::from(abi.call_return_stack_adjust));
-    let mut by_label = BTreeMap::<String, (Axiom, Value, Option<(u64, Vec<u64>)>)>::new();
+    let mut by_label = BTreeMap::<String, (Axiom, Value)>::new();
+    let entry_context = program.entry().context;
     for spec in &file.axioms {
         let label = spec.label().to_owned();
-        let (ax, desc) = spec.build()?;
-        let dispatch_info = match spec {
-            AxiomSpec::ConditionalDispatch { site, targets, .. } => {
-                let declared_site = site.get("conditional_dispatch.site")?;
-                let mut pcs: Vec<u64> = targets
-                    .iter()
-                    .map(|t| t.get("conditional_dispatch.target"))
-                    .collect::<Result<_, _>>()?;
-                pcs.sort_unstable();
-                pcs.dedup();
-                Some((declared_site, pcs))
-            }
-            AxiomSpec::Pure { .. } | AxiomSpec::Entropy { .. } | AxiomSpec::External { .. } => None,
-        };
+        let (ax, desc) = spec.build_in_context(entry_context)?;
         if let Axiom::Entropy(e) = &ax
             && e.status != EntropyStatus::AlwaysValue
         {
             return Err(format!("entropy axiom {label:?}: status-bearing entropy is not supported on binary call sites"));
         }
-        if by_label.insert(label.clone(), (ax, desc, dispatch_info)).is_some() {
+        if by_label.insert(label.clone(), (ax, desc)).is_some() {
             return Err(format!("duplicate axiom label {label:?}"));
         }
     }
@@ -1020,7 +1004,7 @@ pub(crate) fn load_site_axioms(
     let mut descriptors = Vec::new();
     let mut lifted_cache = BTreeMap::<u64, Arc<ir_core::ast::Function>>::new();
     for binding in &file.sites {
-        let (ax, desc, dispatch_info) = by_label
+        let (ax, desc) = by_label
             .get(&binding.axiom)
             .ok_or_else(|| format!("site binding references unknown axiom {:?}", binding.axiom))?;
         let premise = PremiseId::declaration(ax);
@@ -1056,8 +1040,30 @@ pub(crate) fn load_site_axioms(
         enriched["premise_id"] = json!(hex(premise.key().bytes()));
         descriptors.push(enriched);
         for (block_id, site_addr) in matched {
+            if let Some(call_meta) = machine.calls.get(&block_id) {
+                plan.call_resumes.insert((None, block_id), call_meta.resume());
+            }
             let site_axiom = match ax {
                 Axiom::Pure(symbol) => {
+                    if let Some((_, _, Some(direct_pc))) = call_blocks.iter().find(|(id, _, _)| *id == block_id) {
+                        let target_addr = Address { context: entry_context, pc: *direct_pc };
+                        if !plan.callee_bodies.contains_key(&target_addr) {
+                            let maybe_body = if let Some(cached) = lifted_cache.get(direct_pc) {
+                                Some(Arc::clone(cached))
+                            } else if let Ok(lifted) = lift_target(target_addr) {
+                                let body = Arc::new(lifted.original().function().clone());
+                                lifted_cache.insert(*direct_pc, Arc::clone(&body));
+                                Some(body)
+                            } else {
+                                // External or unliftable target: leave absent so
+                                // concrete replay honestly stays AbstractCountermodel.
+                                None
+                            };
+                            if let Some(body) = maybe_body {
+                                plan.callee_bodies.insert(target_addr, body);
+                            }
+                        }
+                    }
                     let arg_regs: Box<[RegId]> = if binding.arg_regs.is_empty() {
                         abi.args.iter().copied().take(symbol.arguments.len()).collect()
                     } else {
@@ -1085,50 +1091,49 @@ pub(crate) fn load_site_axioms(
                         ));
                     }
                     let preserved: Box<[RegId]> = abi.callee_saved.iter().copied().collect();
-                    if let Some((declared_site, dispatch_targets)) = dispatch_info {
-                        if site_addr.pc != *declared_site {
-                            return Err(format!(
-                                "conditional_dispatch {:?} declares site {declared_site:#x}, cannot bind to call site {:#x}",
-                                binding.axiom, site_addr.pc
-                            ));
-                        }
-                        let resume = machine
-                            .calls
-                            .get(&block_id)
-                            .map(|c| c.resume())
-                            .ok_or_else(|| format!("missing call continuation metadata at {:#x}", site_addr.pc))?;
-                        let mut targets = Vec::with_capacity(dispatch_targets.len());
-                        for &tpc in dispatch_targets {
-                            let addr = Address { context: program.entry().context, pc: tpc };
-                            let body = if let Some(cached) = lifted_cache.get(&tpc) {
-                                Arc::clone(cached)
-                            } else {
-                                let lifted = lift_target(addr).map_err(|e| e.to_string())?;
-                                let body = Arc::new(lifted.original().function().clone());
-                                lifted_cache.insert(tpc, Arc::clone(&body));
-                                body
-                            };
-                            targets.push((addr, body));
-                        }
-                        SiteAxiom::ConditionalDispatch {
-                            premise,
-                            site: site_addr,
-                            resume,
-                            targets: targets.into_boxed_slice(),
-                            stack_pointer: sp,
-                            stack_adjust: adjust,
-                        }
-                    } else {
-                        SiteAxiom::Pure {
-                            premise,
-                            site: site_addr,
-                            symbol: symbol.clone(),
-                            arg_regs,
-                            result_regs,
-                            preserved,
-                            stack_pointer: sp,
-                            stack_adjust: adjust,
-                        }
+                    SiteAxiom::Pure {
+                        premise,
+                        site: site_addr,
+                        symbol: symbol.clone(),
+                        arg_regs,
+                        result_regs,
+                        preserved,
+                        stack_pointer: sp,
+                        stack_adjust: adjust,
+                    }
+                }
+                Axiom::ConditionalDispatch(decl) => {
+                    if site_addr != decl.site {
+                        return Err(format!(
+                            "conditional_dispatch {:?} declares site {:#x}, cannot bind to call site {:#x}",
+                            binding.axiom, decl.site.pc, site_addr.pc
+                        ));
+                    }
+                    let resume = machine
+                        .calls
+                        .get(&block_id)
+                        .map(|c| c.resume())
+                        .ok_or_else(|| format!("missing call continuation metadata at {:#x}", site_addr.pc))?;
+                    let mut targets = Vec::with_capacity(decl.targets.len());
+                    for &addr in decl.targets.iter() {
+                        let body = if let Some(cached) = lifted_cache.get(&addr.pc) {
+                            Arc::clone(cached)
+                        } else {
+                            let lifted = lift_target(addr).map_err(|e| e.to_string())?;
+                            let body = Arc::new(lifted.original().function().clone());
+                            lifted_cache.insert(addr.pc, Arc::clone(&body));
+                            body
+                        };
+                        targets.push((addr, Arc::clone(&body)));
+                        plan.callee_bodies.entry(addr).or_insert(body);
+                    }
+                    SiteAxiom::ConditionalDispatch {
+                        premise,
+                        site: site_addr,
+                        resume,
+                        targets: targets.into_boxed_slice(),
+                        stack_pointer: sp,
+                        stack_adjust: adjust,
                     }
                 }
                 Axiom::Entropy(source) => {
@@ -1233,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_dispatch_stays_conditional() -> Result<(), String> {
+    fn conditional_dispatch_has_distinct_premise_ids_and_is_rejected_by_lemma() -> Result<(), String> {
         let req: LemmaRequest = serde_json::from_value(json!({
             "axioms": [{"kind": "conditional_dispatch", "label": "disp", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401100", "0x401120"]}],
             "lemmas": [{
@@ -1244,27 +1249,41 @@ mod tests {
             }]
         }))
         .map_err(|e| e.to_string())?;
+        // Typed Axiom::ConditionalDispatch is no longer disguised as Axiom::Pure,
+        // so the pure equation checker rejects it cleanly.
         let out = run_lemma(req)?;
-        assert_eq!(out["verdict"], "proved");
-        assert_eq!(out["trust"], "Conditional");
-        assert_eq!(out["lemmas"][0]["premises"][0]["kind"], "conditional_dispatch");
+        assert_eq!(out["verdict"], "not_proved");
         // Two conditional_dispatch declarations sharing (domain, id) with different
-        // sites/targets MUST get distinct premise IDs.
-        let both: LemmaRequest = serde_json::from_value(json!({
-            "axioms": [
-                {"kind": "conditional_dispatch", "label": "d1", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401100"]},
-                {"kind": "conditional_dispatch", "label": "d2", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401200"]}
-            ],
-            "lemmas": [{
-                "name": "both_refl",
-                "lhs": {"var": {"name": "x", "width": 32}},
-                "rhs": {"var": {"name": "x", "width": 32}},
-                "assumptions": ["d1", "d2"]
-            }]
-        }))
-        .map_err(|e| e.to_string())?;
-        let out_both = run_lemma(both)?;
-        assert_eq!(out_both["lemmas"][0]["premise_ids"].as_array().expect("premise_ids array").len(), 2);
+        // sites or targets MUST get distinct PremiseIds and serialize canonically.
+        let ctx = ir_core::ast::ContextId(0);
+        let d1 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address { context: ctx, pc: 0x401020 },
+            targets: Box::new([Address { context: ctx, pc: 0x401100 }]),
+        });
+        let d2 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address { context: ctx, pc: 0x401020 },
+            targets: Box::new([Address { context: ctx, pc: 0x401200 }]),
+        });
+        let d3 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address { context: ctx, pc: 0x401024 },
+            targets: Box::new([Address { context: ctx, pc: 0x401100 }]),
+        });
+        let p1 = PremiseId::declaration(&d1);
+        let p2 = PremiseId::declaration(&d2);
+        let p3 = PremiseId::declaration(&d3);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p2, p3);
+        let rec = wire::Declaration::from(&d1);
+        assert!(Axiom::try_from(&rec).is_ok());
+        let mut bad_rec = rec.clone();
+        if let wire::Signature::ConditionalDispatch { ref mut targets, .. } = bad_rec.signature {
+            targets.push(targets[0]);
+        }
+        assert!(Axiom::try_from(&bad_rec).is_err());
         Ok(())
     }
 }

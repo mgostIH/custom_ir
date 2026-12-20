@@ -50,6 +50,7 @@ pub(super) fn step(
     cuts: &[bool],
     uncut: &std::collections::BTreeSet<(usize, usize)>,
     block_budget: u64,
+    undef_flags: &[u16],
 ) -> Result<StepEnd, String> {
     let executable = Executable::new(binary)?;
     let block_id = BlockId(u32::try_from(block).map_err(|_| "block index out of range")?);
@@ -71,7 +72,7 @@ pub(super) fn step(
     let mut stores = Vec::new();
     let mut end = None;
     {
-        let mut host = Host::new(c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
+        let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, undef_flags);
         'blocks: for _ in 0..block_budget {
             loop {
                 let at = match machine.site() {
@@ -127,7 +128,7 @@ pub(super) fn step(
                 preserved: Vec::new(),
                 stores,
             };
-            observe(c, Side::Binary, exit, &registers, &memory, entry, &mut observations)?;
+            observe(c, Side::Binary, c.binary_exit, exit, &registers, &memory, entry, &mut observations)?;
             Ok(StepEnd::Exit(observations))
         }
     }
@@ -273,13 +274,14 @@ pub(super) fn spec_observations(
 fn observe(
     c: &Contract,
     side: Side,
+    expected_exit: BinaryExit,
     exit: Exit,
     registers: &BTreeMap<RegId, Bits>,
     memory: &[Backing],
     entry: &BTreeMap<RegId, Bits>,
     out: &mut Observations,
 ) -> Result<(), String> {
-    let returns = match (side.exit(c), exit) {
+    let returns = match (expected_exit, exit) {
         (BinaryExit::Return, Exit::Return(values)) => values,
         (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => Vec::new(),
         (expected, actual) => return Err(format!("wrong exit: expected {expected:?}, got {actual:?}")),
@@ -484,39 +486,65 @@ pub(super) fn replay_with_undef_flags(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     if let Some(plan) = &c.calls {
-        let mut memory = Backing::all(c);
-        Backing::reset_all(&mut memory, case);
-        let run = plan.bodies.replay_blocks(original_witness(plan, c, case), None, block_budget)
-            .map_err(|e| format!("original-body replay: {e}"))?;
-        let observed = run.observation();
-        for (r, backing) in c.regions.iter().zip(&mut memory) {
-            if let Backing::Ram(bytes) = backing {
-                for (&a, &b) in observed
-                    .memory
-                    .range(r.base..)
-                    .take_while(|(a, _)| **a - r.base < r.bytes.len() as u64)
-                {
-                    bytes[(a - r.base) as usize].set(b);
+        if c.symbolic_undefined_flags {
+            let mut callees = std::collections::BTreeMap::new();
+            let mut resumes = std::collections::BTreeMap::new();
+            let root = plan.root();
+            for (&addr, prog) in plan.bodies.programs() {
+                let owner = (addr != root).then_some(addr);
+                if addr != root {
+                    callees.insert(addr, std::sync::Arc::new(prog.original().function().clone()));
+                }
+                if let Some(m) = prog.machine_body() {
+                    for (&block, call) in &m.calls {
+                        resumes.insert((owner, block), call.resume());
+                    }
                 }
             }
+            let mut remaining = block_budget.saturating_mul(16).max(block_budget);
+            let sp_check = plan.bodies.programs().get(&root).and_then(|p| p.machine_body()).map(|m| (m.sp, 8u64));
+            state
+                .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, undef_flags, false, &mut actual, |args, host| {
+                    run_callee_frame(None, binary, &callees, &resumes, sp_check, true, args, host, &mut remaining, 0)?
+                        .ok_or_else(|| OUT_OF_FUEL.into())
+                })
+                .map_err(|error| format!("original-body replay: {error}"))?;
+        } else {
+            let mut memory = Backing::all(c);
+            Backing::reset_all(&mut memory, case);
+            let run = plan.bodies.replay_blocks(original_witness(plan, c, case), None, block_budget)
+                .map_err(|e| format!("original-body replay: {e}"))?;
+            let observed = run.observation();
+            for (r, backing) in c.regions.iter().zip(&mut memory) {
+                if let Backing::Ram(bytes) = backing {
+                    for (&a, &b) in observed
+                        .memory
+                        .range(r.base..)
+                        .take_while(|(a, _)| **a - r.base < r.bytes.len() as u64)
+                    {
+                        bytes[(a - r.base) as usize].set(b);
+                    }
+                }
+            }
+            actual.stores = observed.stores.to_vec();
+            let exit = match &observed.exit {
+                Some(crate::receipt::Exit::Returned) => observed
+                    .target
+                    .map_or_else(|| Exit::Return(observed.returned.to_vec()), Exit::IndirectJump),
+                Some(crate::receipt::Exit::Indirect(a)) => Exit::IndirectJump(*a),
+                _ => return Err("original invocation did not complete".into()),
+            };
+            observe(
+                c,
+                Side::Binary,
+                c.binary_exit,
+                exit,
+                &observed.registers,
+                &memory,
+                &case.registers,
+                &mut actual,
+            )?;
         }
-        actual.stores = observed.stores.to_vec();
-        let exit = match &observed.exit {
-            Some(crate::receipt::Exit::Returned) => observed
-                .target
-                .map_or_else(|| Exit::Return(observed.returned.to_vec()), Exit::IndirectJump),
-            Some(crate::receipt::Exit::Indirect(a)) => Exit::IndirectJump(*a),
-            _ => return Err("original invocation did not complete".into()),
-        };
-        observe(
-            c,
-            Side::Binary,
-            exit,
-            &observed.registers,
-            &memory,
-            &case.registers,
-            &mut actual,
-        )?;
     } else {
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
@@ -531,6 +559,178 @@ pub(super) fn replay_with_undef_flags(
         })
         .map_err(|error| format!("spec replay: {error}"))?;
     Ok((actual, expected))
+}
+
+/// Replay both sides concretely for `miter_with_axioms`, following direct and
+/// indirect `Term::Call`s into authenticated real machine `callee_bodies` on a
+/// bounded call stack. Returns `Err` if any target body is missing, a return
+/// target mismatches `call_resumes`, or fuel is exhausted — callers must keep
+/// such cases as `AbstractCountermodel` rather than promoting them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replay_with_callees(
+    left: &Function,
+    right: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    left_undef_flags: &[u16],
+    right_undef_flags: &[u16],
+    left_callees: Option<&std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>>,
+    right_callees: Option<&std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>>,
+    left_resumes: Option<&std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>>,
+    right_resumes: Option<&std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>>,
+    compare_mode: bool,
+) -> Result<(Observations, Observations), String> {
+    if !compare_mode && left_callees.is_none_or(std::collections::BTreeMap::is_empty) {
+        return replay_with_undef_flags(left, right, c, case, block_budget, left_undef_flags);
+    }
+    c.validate(left, right)?;
+    c.validate_case(case)?;
+    let mut state = State::new(c);
+    let mut actual = empty_observations(c);
+    let mut expected = empty_observations(c);
+    let empty_bodies = std::collections::BTreeMap::new();
+    let empty_resumes = std::collections::BTreeMap::new();
+    let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
+    let sp_check = c.symbolic_undefined_flags.then_some((RegId(4), 8u64));
+    state
+        .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, &mut actual, |args, host| {
+            run_callee_frame(
+                None,
+                left,
+                left_callees.unwrap_or(&empty_bodies),
+                left_resumes.unwrap_or(&empty_resumes),
+                sp_check,
+                c.symbolic_undefined_flags,
+                args,
+                host,
+                &mut left_remaining,
+                0,
+            )?
+            .ok_or_else(|| OUT_OF_FUEL.into())
+        })
+        .map_err(|error| format!("left replay: {error}"))?;
+    let right_bus = if compare_mode { c.binary_bus } else { c.spec_bus };
+    let right_exit = if compare_mode { c.binary_exit } else { BinaryExit::Return };
+    let right_undef = if compare_mode { right_undef_flags } else { &[] };
+    let mut right_remaining = block_budget.saturating_mul(16).max(block_budget);
+    state
+        .run_with_undef_flags_mode(case, Side::Spec, right_bus, right_exit, 0, right_undef, false, &mut expected, |args, host| {
+            if compare_mode {
+                run_callee_frame(
+                    None,
+                    right,
+                    right_callees.unwrap_or(&empty_bodies),
+                    right_resumes.unwrap_or(&empty_resumes),
+                    sp_check,
+                    c.symbolic_undefined_flags,
+                    args,
+                    host,
+                    &mut right_remaining,
+                    0,
+                )?
+            } else {
+                let exec = Executable::new(right).map_err(|error| format!("spec: {error}"))?;
+                interpret(&exec, args, host, block_budget)?
+            }
+            .ok_or_else(|| OUT_OF_FUEL.into())
+        })
+        .map_err(|error| format!("right replay: {error}"))?;
+    Ok((actual, expected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_callee_frame(
+    owner: Option<ir_core::provenance::Address>,
+    function: &Function,
+    callees: &std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>,
+    resumes: &std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>,
+    sp_check: Option<(RegId, u64)>,
+    allow_callee_undef_default: bool,
+    args: &[Bits],
+    host: &mut Host<'_>,
+    remaining: &mut u64,
+    depth: usize,
+) -> Result<Option<Exit>, String> {
+    const MAX_DEPTH: usize = 32;
+    let executable = Executable::new(function)?;
+    let mut machine = executable.start(args)?;
+    while *remaining > 0 {
+        *remaining -= 1;
+        loop {
+            let site = machine.site();
+            let terminator = matches!(site, Some(Site::Term(_)));
+            match machine.step(host)? {
+                Step::Exit(Exit::Call(target)) => {
+                    if depth >= MAX_DEPTH {
+                        return Err("callee replay depth limit exhausted".into());
+                    }
+                    let Some(callee_fn) = callees.get(&target) else {
+                        return Err(format!("missing callee body for {target:#x?}"));
+                    };
+                    let expected_resume = match site {
+                        Some(Site::Term(block)) => resumes.get(&(owner, block)).copied(),
+                        _ => None,
+                    };
+                    let Some(want) = expected_resume else {
+                        return Err(format!("missing resume metadata for call to {target:#x?}"));
+                    };
+                    let sp_before = sp_check.and_then(|(sp, adj)| Some((sp, host.read_reg(sp)?, adj)));
+                    // Keep the caller's queued SMT undefined-flag choices strictly isolated
+                    // from axiom-abstracted callee bodies (never consume caller values).
+                    let saved_undef = (depth == 0 && allow_callee_undef_default)
+                        .then(|| host.swap_undef_mode(None, true));
+                    let callee_res = run_callee_frame(
+                        Some(target),
+                        callee_fn,
+                        callees,
+                        resumes,
+                        sp_check,
+                        allow_callee_undef_default,
+                        &[],
+                        host,
+                        remaining,
+                        depth + 1,
+                    );
+                    if let Some((prev_q, prev_def)) = saved_undef {
+                        host.swap_undef_mode(prev_q, prev_def);
+                    }
+                    let Some(callee_exit) = callee_res? else {
+                        return Ok(None);
+                    };
+                    match callee_exit {
+                        Exit::IndirectJump(addr) if addr == want => {}
+                        Exit::IndirectJump(addr) => {
+                            return Err(format!(
+                                "callee return target {addr:#x?} != expected resume {want:#x?}"
+                            ));
+                        }
+                        other => return Err(format!("unexpected callee exit {other:?}")),
+                    }
+                    if let Some((sp, before, adj)) = sp_before {
+                        let after = host.read_reg(sp).ok_or("callee dropped stack pointer")?;
+                        if after.width() != before.width()
+                            || after.low_u64() != before.low_u64().wrapping_add(adj)
+                        {
+                            return Err(format!(
+                                "callee return failed to restore SP: before={:#x}, after={:#x}, expected +{adj}",
+                                before.low_u64(),
+                                after.low_u64()
+                            ));
+                        }
+                    }
+                    break;
+                }
+                Step::Exit(exit) => return Ok(Some(exit)),
+                Step::Advanced(_) => {
+                    if terminator {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A reachability witness must suspend at this exact original terminator.
@@ -732,6 +932,24 @@ impl<'a> State<'a> {
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
+        let bus = side.bus(self.contract);
+        let expected_exit = side.exit(self.contract);
+        self.run_with_undef_flags_mode(case, side, bus, expected_exit, fast_count, undef_flags, false, observations, execute)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_undef_flags_mode(
+        &mut self,
+        case: &Case,
+        side: Side,
+        bus: Bus,
+        expected_exit: BinaryExit,
+        fast_count: usize,
+        undef_flags: &[u16],
+        default_undef_flags: bool,
+        observations: &mut Observations,
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
+    ) -> Result<(), String> {
         let c = self.contract;
         Backing::reset_all(&mut self.memory, case);
         self.registers.retain(|reg, value| {
@@ -754,19 +972,21 @@ impl<'a> State<'a> {
             });
         }
         observations.stores.clear();
-        let mut host = Host::with_undef_flags(
+        let mut host = Host::with_undef_flags_mode(
             c,
-            side.bus(c),
+            bus,
             &self.memory,
             &mut self.registers,
             &mut observations.stores,
             fast_count,
             undef_flags,
+            default_undef_flags,
         );
         let exit = execute(&self.args, &mut host)?;
         observe(
             c,
             side,
+            expected_exit,
             exit,
             &self.registers,
             &self.memory,

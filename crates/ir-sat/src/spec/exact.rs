@@ -18,7 +18,7 @@ use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
     RegionKind, Source, Verdict,
     axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
-    native::{replay_binary, replay_with_undef_flags},
+    native::{replay_binary, replay_with_callees, replay_with_undef_flags},
     proof::{Certified, query},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -221,6 +221,9 @@ pub(super) fn miter_with_axioms(
         .flatten()
     {
         for (&id, ax) in &plan.premises {
+            if id != crate::receipt::PremiseId::declaration(ax) {
+                return Err("axiom plan premise ID does not match its declaration".into());
+            }
             if let Some(prev) = declarations.insert(id, ax.clone())
                 && crate::receipt::PremiseId::declaration(&prev) != crate::receipt::PremiseId::declaration(ax)
             {
@@ -237,6 +240,11 @@ pub(super) fn miter_with_axioms(
                     return Err("shared entropy channel mixes incompatible draw widths".into());
                 }
             }
+            if let Axiom::ConditionalDispatch(d) = ax
+                && (d.targets.is_empty() || !d.targets.windows(2).all(|w| w[0] < w[1]))
+            {
+                return Err("conditional dispatch axiom targets must be non-empty, sorted, and unique".into());
+            }
             premises.insert(id);
         }
         // Validate every site binding points to a declared premise of matching kind.
@@ -244,12 +252,30 @@ pub(super) fn miter_with_axioms(
             let Some(ax) = plan.premises.get(&site.premise()) else {
                 return Err("site axiom binding references undeclared premise".into());
             };
-            let ok = matches!(
-                (site, ax),
+            let ok = match (site, ax) {
                 (SiteAxiom::Pure { .. }, Axiom::Pure(_))
-                    | (SiteAxiom::Entropy { .. }, Axiom::Entropy(_))
-                    | (SiteAxiom::ConditionalDispatch { .. }, Axiom::Pure(_))
-            );
+                | (SiteAxiom::Entropy { .. }, Axiom::Entropy(_)) => true,
+                (
+                    SiteAxiom::ConditionalDispatch { site, targets, .. },
+                    Axiom::ConditionalDispatch(decl),
+                ) => {
+                    if *site != decl.site {
+                        return Err("conditional dispatch binding site does not match its declaration".into());
+                    }
+                    let mut bound: Vec<Address> = targets.iter().map(|(a, _)| *a).collect();
+                    let raw_len = bound.len();
+                    bound.sort_unstable();
+                    bound.dedup();
+                    if bound.len() != raw_len {
+                        return Err("conditional dispatch binding contains duplicate target addresses".into());
+                    }
+                    if bound.as_slice() != &*decl.targets {
+                        return Err("conditional dispatch binding target set does not match its declaration".into());
+                    }
+                    true
+                }
+                _ => false,
+            };
             if !ok {
                 return Err("site axiom binding kind does not match its declaration".into());
             }
@@ -359,7 +385,17 @@ pub(super) fn miter_with_axioms(
         return Err("exact SAT input reaches an unsupported symbolic path under axioms".into());
     }
     let inputs = entry.decode(terms, &model, contract)?;
-    let undef_flags: Vec<u16> = left_summary
+    let left_undef: Vec<u16> = left_summary
+        .undef_paths
+        .iter()
+        .find(|(path, _)| holds(*path))
+        .map(|(_, vals)| {
+            vals.iter()
+                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let right_undef: Vec<u16> = right_summary
         .undef_paths
         .iter()
         .find(|(path, _)| holds(*path))
@@ -370,11 +406,27 @@ pub(super) fn miter_with_axioms(
         })
         .unwrap_or_default();
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    // Concrete replay against the real original bodies: only emit ReplayedCounterexample
-    // when the concrete witness genuinely reproduces the mismatch.
-    if let Ok((binary_outputs, spec_outputs)) =
-        replay_with_undef_flags(left, right, contract, &inputs, budget, &undef_flags)
-        && binary_outputs != spec_outputs
+    let left_callees = contract.site_axioms.as_deref().map(|p| &p.callee_bodies);
+    let right_callees = right_axioms.as_deref().map(|p| &p.callee_bodies);
+    let left_resumes = contract.site_axioms.as_deref().map(|p| &p.call_resumes);
+    let right_resumes = right_axioms.as_deref().map(|p| &p.call_resumes);
+    // Concrete replay against the real original bodies (and authenticated callee
+    // bodies): only emit ReplayedCounterexample when the concrete witness
+    // genuinely reproduces the mismatch.
+    if let Ok((binary_outputs, spec_outputs)) = replay_with_callees(
+        left,
+        right,
+        contract,
+        &inputs,
+        budget,
+        &left_undef,
+        &right_undef,
+        left_callees,
+        right_callees,
+        left_resumes,
+        right_resumes,
+        compare_mode,
+    ) && binary_outputs != spec_outputs
     {
         return Ok(AxiomVerdict::ReplayedCounterexample(Box::new(Counterexample {
             inputs,
@@ -1376,7 +1428,7 @@ impl<'a> Engine<'a> {
                 (ast::Term::Return(_), BinaryExit::Indirect(_))
                 | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
                 | (ast::Term::TrapExit(_), _) => {}
-                (ast::Term::Call { target, continuation, .. }, _) => {
+                (ast::Term::Call { context, target, continuation }, _) => {
                     if let Some(axiom_plan) = self.active_axioms
                         && let Some(site_axiom) = axiom_plan.get(owner, BlockId(block as u32))
                     {
@@ -1529,6 +1581,7 @@ impl<'a> Engine<'a> {
                                 stack_adjust,
                                 ..
                             } => {
+                                let ctx_term = state.operand(&mut self.s, context);
                                 let target_term = state.operand(&mut self.s, target);
                                 let saved = std::mem::take(&mut state.values);
                                 let sp_info = stack_pointer.and_then(|sp| {
@@ -1536,7 +1589,9 @@ impl<'a> Engine<'a> {
                                 });
                                 let mut in_set = self.s.ff();
                                 for (target_addr, target_body) in targets.iter() {
-                                    let matches = equals_u64(&mut self.s, target_term, target_addr.pc);
+                                    let ctx_ok = equals_u64(&mut self.s, ctx_term, u64::from(target_addr.context.0));
+                                    let pc_ok = equals_u64(&mut self.s, target_term, target_addr.pc);
+                                    let matches = self.s.and2(ctx_ok, pc_ok);
                                     in_set = self.s.or2(in_set, matches);
                                     let path = self.s.and2(state.path, matches);
                                     if is_false(&self.s, path) {

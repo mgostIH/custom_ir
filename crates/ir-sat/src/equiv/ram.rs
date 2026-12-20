@@ -562,7 +562,11 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    fn new(mut s: Solver, left: &Function, bank: &BTreeMap<RegId, Width>, stack: Option<PrivateStack>) -> Result<Self, String> {
+    fn new(s: Solver, left: &Function, bank: &BTreeMap<RegId, Width>, stack: Option<PrivateStack>) -> Result<Self, String> {
+        Self::new_with_residue(s, left, bank, stack, 0)
+    }
+
+    fn new_with_residue(mut s: Solver, left: &Function, bank: &BTreeMap<RegId, Width>, stack: Option<PrivateStack>, stack_residue: u64) -> Result<Self, String> {
         let params = left.params.iter().enumerate()
             .map(|(i, p)| s.declare_bv(&format!("arg{i}"), u32::from(p.width.bits()))).collect();
         let initial: BTreeMap<RegId, Term> = bank.iter()
@@ -581,7 +585,18 @@ impl<'a> Engine<'a> {
                     return Err("private frame larger than the stack pointer's address space".into());
                 }
                 // The frame lies below the entry stack pointer without wrapping around.
-                let aligned = s.aligned(sp, stack.alignment);
+                if stack_residue >= stack.alignment {
+                    return Err("entry stack residue must be strictly less than alignment".into());
+                }
+                let aligned = if stack_residue == 0 {
+                    s.aligned(sp, stack.alignment)
+                } else {
+                    let sp64 = low(&mut s, sp, 64);
+                    let modulus = s.bv_u64(stack.alignment, 64);
+                    let rem = s.bvurem(sp64, modulus);
+                    let want = s.bv_u64(stack_residue, 64);
+                    s.eq(rem, want)
+                };
                 let frame = s.bv_u64(stack.frame, width);
                 let room = s.bvuge(sp, frame);
                 domain = s.and2(aligned, room);
@@ -1020,9 +1035,11 @@ impl<'a> Engine<'a> {
                         // entry token is read from this side's immutable overlay
                         // and initial RAM, never the post-call stack snapshot.
                         let entry = self.initial[&sp];
+                        let seven = s.bv_u64(7,64);
+                        let last = s.bvadd(entry,seven);
+                        let room = s.bvuge(last,entry);
                         let eight = s.bv_u64(8,64);
                         let next = s.bvadd(entry,eight);
-                        let room = s.bvuge(next,entry);
                         let adjusted = s.eq(state.registers[&sp],next);
                         let covered = self.sp_reg == Some(sp) && self.window.is_some();
                         if !covered { side.prepare_read(s,entry,8,&mut self.roms,&mut roms,&mut work)?; }
@@ -1060,7 +1077,9 @@ impl<'a> Engine<'a> {
                         let expected_pc = if target_w > lr_w {
                             s.zext(expected_pc, target_w - lr_w)
                         } else if target_w < lr_w {
-                            s.extract(expected_pc, target_w - 1, 0)
+                            return Err(format!(
+                                "root interwork target width {target_w} is narrower than link register width {lr_w}"
+                            ));
                         } else {
                             expected_pc
                         };

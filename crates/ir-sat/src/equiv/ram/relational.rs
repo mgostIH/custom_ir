@@ -34,11 +34,13 @@ fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Res
     if let Some(id) = c.registers.iter().find(|id| !bank.contains_key(id)) {
         return Err(format!("contract: reg{} has no declared width", id.0));
     }
-    if let Some(stack) = c.private_stack && (!bank.contains_key(&stack.sp) || !stack.alignment.is_power_of_two()) {
-        return Err("contract: expected a declared SP and power-of-two alignment".into());
+    if let Some(stack) = c.private_stack
+        && (!bank.contains_key(&stack.sp) || !stack.alignment.is_power_of_two() || c.entry_stack_residue >= stack.alignment)
+    {
+        return Err("contract: expected a declared SP, power-of-two alignment, and residue < alignment".into());
     }
     let config = Config { tick_limit: Some(limits.max_ticks), gate_limit: limits.max_gates, ..Config::default() };
-    let mut e = Engine::new(Solver::with_config(config), fs[0], &bank, c.private_stack)?;
+    let mut e = Engine::new_with_residue(Solver::with_config(config), fs[0], &bank, c.private_stack, c.entry_stack_residue)?;
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
     e.canonical_48 = c.canonical_48;

@@ -496,6 +496,12 @@ impl Encoder {
                 self.exits(&p.exits);
                 self.coupling(p.coupling)
             }
+            Axiom::ConditionalDispatch(p) => {
+                self.tag(3);
+                self.key(p.id.0);
+                self.address(p.site);
+                self.seq(&p.targets, |e, &a| e.address(a))
+            }
         }
     }
 }

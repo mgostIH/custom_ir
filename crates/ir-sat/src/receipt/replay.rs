@@ -173,6 +173,9 @@ impl OriginalBodies {
     pub fn original(&self, at: Address) -> Option<&OwnedVerifiedFunction> {
         self.programs.get(&at).map(Program::original)
     }
+    pub(crate) fn programs(&self) -> &BTreeMap<Address, Program> {
+        &self.programs
+    }
     pub fn invocation(
         &self,
         caller: Address,

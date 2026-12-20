@@ -987,7 +987,7 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
 
 #[test]
 fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result<(), String> {
-    use ir_sat::receipt::{Axiom, PremiseId, PureSymbol, SymbolId};
+    use ir_sat::receipt::{Axiom, DispatchRestriction, PremiseId, SymbolId};
     use ir_sat::spec::axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan, exact_with_axioms};
     use ir_core::ast::{BlockId, ContextId};
     use ir_core::provenance::Address;
@@ -1019,10 +1019,14 @@ fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result
     let spec_one = parse("fn @one() -> bv64 { entry: ret 1:bv64 }")?;
 
     let build_contract = |targets: Vec<(Address, Arc<Function>)>, id_num: u64| {
-        let ax = Axiom::Pure(PureSymbol {
+        let mut target_addrs: Vec<Address> = targets.iter().map(|(a, _)| *a).collect();
+        target_addrs.sort_unstable();
+        target_addrs.dedup();
+        let site = Address { context: ContextId(0), pc: 0x1ff0 };
+        let ax = Axiom::ConditionalDispatch(DispatchRestriction {
             id: SymbolId::new(1000, id_num),
-            arguments: Box::new([]),
-            results: Box::new([Width::B64]),
+            site,
+            targets: target_addrs.into_boxed_slice(),
         });
         let premise = PremiseId::declaration(&ax);
         let mut plan = SiteAxiomPlan::default();
@@ -1031,7 +1035,7 @@ fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result
             (None, BlockId(0)),
             SiteAxiom::ConditionalDispatch {
                 premise,
-                site: Address { context: ContextId(0), pc: 0x1ff0 },
+                site,
                 resume: Address { context: ContextId(0), pc: 0x2000 },
                 targets: targets.into_boxed_slice(),
                 stack_pointer: None,
@@ -1075,5 +1079,86 @@ fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result
             return Err(format!("expected AbstractCountermodel dispatching to faulty target, got {other:?}"));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn conditional_dispatch_rejects_mismatched_declaration_site_and_targets() -> Result<(), String> {
+    use std::sync::Arc;
+    use ir_core::provenance::Address;
+    use ir_sat::receipt::{Axiom, DispatchRestriction, PremiseId, SymbolId};
+    use ir_sat::spec::{SiteAxiom, SiteAxiomPlan, axioms::exact_with_axioms};
+
+    let caller = parse("fn @caller() -> () {
+        entry:
+            %t:bv64 = read_reg[0, bv64]
+            call 0:bv32, %t, cont
+        cont:
+            ret
+    }")?;
+    let callee = Arc::new(parse("fn @c() -> () {
+        entry:
+            write_reg[1, bv64] 1:bv64
+            indirect_jump 0:bv32, 0x2000:bv64
+    }")?);
+    let spec = parse("fn @one() -> bv64 { entry: ret 1:bv64 }")?;
+    let site_a = Address { context: ContextId(0), pc: 0x1ff0 };
+    let site_b = Address { context: ContextId(0), pc: 0x1ff4 };
+    let target_a = Address { context: ContextId(0), pc: 0x3000 };
+    let target_b = Address { context: ContextId(0), pc: 0x3100 };
+
+    let ax = Axiom::ConditionalDispatch(DispatchRestriction {
+        id: SymbolId::new(1001, 1),
+        site: site_a,
+        targets: Box::new([target_a]),
+    });
+    let premise = PremiseId::declaration(&ax);
+    let mut plan = SiteAxiomPlan::default();
+    plan.premises.insert(premise, ax);
+    plan.sites.insert(
+        (None, BlockId(0)),
+        SiteAxiom::ConditionalDispatch {
+            premise,
+            site: site_b,
+            resume: Address { context: ContextId(0), pc: 0x2000 },
+            targets: Box::new([(target_a, Arc::clone(&callee))]),
+            stack_pointer: None,
+            stack_adjust: 0,
+        },
+    );
+    let contract = Contract {
+        registers: [
+            (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+        ].into(),
+        outputs: vec![(Output::Register(RegId(1)), Output::Return(0))],
+        site_axioms: Some(Arc::new(plan)),
+        ..Contract::default()
+    };
+    let err = exact_with_axioms(&caller, &spec, &contract, Default::default()).expect_err("must reject site mismatch");
+    assert!(err.contains("site"), "unexpected error: {err}");
+
+    let ax2 = Axiom::ConditionalDispatch(DispatchRestriction {
+        id: SymbolId::new(1001, 2),
+        site: site_a,
+        targets: Box::new([target_a]),
+    });
+    let premise2 = PremiseId::declaration(&ax2);
+    let mut plan2 = SiteAxiomPlan::default();
+    plan2.premises.insert(premise2, ax2);
+    plan2.sites.insert(
+        (None, BlockId(0)),
+        SiteAxiom::ConditionalDispatch {
+            premise: premise2,
+            site: site_a,
+            resume: Address { context: ContextId(0), pc: 0x2000 },
+            targets: Box::new([(target_b, callee)]),
+            stack_pointer: None,
+            stack_adjust: 0,
+        },
+    );
+    let contract2 = Contract { site_axioms: Some(Arc::new(plan2)), ..contract };
+    let err2 = exact_with_axioms(&caller, &spec, &contract2, Default::default()).expect_err("must reject target mismatch");
+    assert!(err2.contains("target"), "unexpected error: {err2}");
     Ok(())
 }
