@@ -1,209 +1,120 @@
+//! One immutable admission session per image. All bodies, including the
+//! root, are relifted from the same executable mapping, never from a proof.
 use super::*;
+use crate::verify::{self, evidence::{hex, node, refusal}};
+use ir_sat::receipt::{self, Admission, MachineKind, Plan, Program, Refusal};
+use ir_core::ast::Width;
+use std::sync::Arc;
 
-pub(super) fn load_summaries<'a>(
-    dir: &Path,
-    cartridge: &'a ExecutableRom<'_, 'a>,
-    rom: &'a [u8],
-    required: bool,
-) -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
-    let mut project = Project::load(dir)?;
-    if !required {
-        crate::inspect::keep_unshadowed_summaries(&mut project);
-    }
-    let bound = bind_summaries(&project, cartridge, rom)?;
-    if required && bound.bound.is_empty() {
-        return Err(format!("{}: the project has no callee summary", dir.display()));
-    }
-    Ok(bound)
+pub(crate) struct Session<'a> {
+    plan: Arc<Plan>,
+    raw: Option<&'a [u8]>,
 }
 
-pub(crate) fn bind_summaries<'a>(
-    project: &Project,
-    cartridge: &'a ExecutableRom<'_, 'a>,
-    rom: &'a [u8],
-) -> Result<ir_analysis::project::ReadonlySummaries<'a>, String> {
-    let catalog = cartridge.function_catalog();
-    let bound =
-        project.bind_summaries_with_readonly(rom, "gba", "aapcs", &AAPCS, cartridge.readonly(), |entry, len| {
-            if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
-                return Err(format!("summary extent does not match executable ELF function {entry:?}"));
-            }
-            rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
-        })?;
-    if let Some((address, summary)) = bound.bound.iter().find(|(_, summary)| !summary.record.verification.is_exact()) {
-        let name = catalog.get(address).map_or_else(|| format!("{:#010x}", address.pc), |(name, _)| name.clone());
-        return Err(format!(
-            "callee summary {name} is differential evidence ({:?}), not a proof; --callee-summary accepts only exact receipts",
-            summary.record.verification
-        ));
-    }
-    Ok(bound)
-}
-
-/// Entry-SP offsets of the non-escaping slots of a summary-substituted `frame` that lie
-/// in an erased call's private `windows`: the call may have written them.
-pub(super) fn hidden_slots(frame: &Frame, windows: &[Range<i64>]) -> Vec<i64> {
-    frame
-        .slots
-        .iter()
-        .filter(|&(&(offset, width), slot)| {
-            let end = offset + i64::from(width.bits() / 8);
-            slot.lifetime == SlotLifetime::NonEscaping && windows.iter().any(|w| offset < w.end && end > w.start)
-        })
-        .map(|(&(offset, _), _)| offset)
-        .collect()
-}
-
-/// The caller entry-SP offset ranges the erased calls of `applied` may write: the
-/// receipt's `below_sp` bytes below SP at each call of the unsubstituted `f`. A
-/// stack-free receipt writes no window.
-pub(super) fn erased_windows(
-    f: &Function,
-    source: &Provenance,
-    applied: &[Application],
-    bound: &BoundSummaries,
-) -> Result<Vec<Range<i64>>, String> {
-    let offsets = call_stack_offsets(f);
-    let mut windows = Vec::new();
-    for application in applied {
-        let summary = bound.get(&application.callee).ok_or("an applied summary is not bound")?;
-        let below = match summary.record.contract.stack {
-            SummaryStack::AbiPrivate { below_sp } => {
-                i64::try_from(below_sp).map_err(|_| "summary stack window too large")?
-            }
-            SummaryStack::None => continue,
-        };
-        let call = (0..f.blocks.len()).map(|n| BlockId(n as u32)).find(|&at| {
-            matches!(f.blocks[at.0 as usize].term, Term::Call { .. })
-                && source.get(&Site::Term(at)).and_then(|bundle| bundle.first()).map(|inst| inst.address)
-                    == application.pc
-        });
-        let sp = call.and_then(|at| offsets.get(&at).copied().flatten()).ok_or_else(|| {
-            format!("SP at the summarized call {:?} is not a known offset of the entry SP", application.pc)
-        })?;
-        if sp.rem_euclid(i64::from(AAPCS.pointer_width.bits() / 8)) != 0 {
-            return Err(format!("SP at the summarized call {:?} is not word-aligned", application.pc));
+fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8]>, entry: Address, mxcsr: bool) -> Result<Program,Refusal> {
+    let raw = || raw.ok_or(Refusal::ImageMismatch);
+    let budget = 4096;
+    let result = match image {
+        Image::Real { .. } => return verify::gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget),
+        Image::Elf(image) => {
+            let raw = raw()?;
+            let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
+            let bytes = executable::elf_body_bytes(image,raw,&image.mappings(),entry,len)?;
+            let lifter = crate::elf::analysis_lifter(mxcsr);
+            let windows = verify::windows(entry,budget,Width::B64,|at| executable::elf_decode(image,entry,at,&lifter))?;
+            Program::mapped(MachineKind::X86SysVElf64,&arch_x86::SYSV,&lifter,entry.pc,(raw,bytes),entry,&windows)
         }
-        windows.push(sp - below..sp);
-    }
-    Ok(windows)
-}
-
-/// The entry-SP offset of SP at each call terminator of `f`, where SP is the entry SP
-/// plus one constant on every path (AAPCS calls preserve SP). Offsets wrap at the
-/// 32-bit pointer width. Every fact only weakens (a known offset to unknown), and
-/// sweeps repeat until none changes, so a call reading a dominator's value directly
-/// sees its final fact.
-pub(super) fn call_stack_offsets(f: &Function) -> BTreeMap<BlockId, Option<i64>> {
-    type Entry = (Option<i64>, Vec<Option<i64>>);
-    let join = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
-    let wrap = |x: i64| i64::from(x as i32);
-    let sp = AAPCS.stack_pointer;
-    let mut values: HashMap<ValueId, Option<i64>> = HashMap::new();
-    let mut entries: Vec<Option<Entry>> = vec![None; f.blocks.len()];
-    let mut calls: BTreeMap<BlockId, Option<i64>> = BTreeMap::new();
-    entries[0] = Some((Some(0), vec![None; f.params.len()]));
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (n, block) in f.blocks.iter().enumerate() {
-            let Some((mut at, params)) = entries[n].clone() else { continue };
-            let mut set = |values: &mut HashMap<ValueId, Option<i64>>, id: ValueId, new: Option<i64>| {
-                let joined = values.get(&id).map_or(new, |old| join(*old, new));
-                if values.insert(id, joined) != Some(joined) {
-                    changed = true;
-                }
-            };
-            for (binding, offset) in block.params.iter().zip(params) {
-                set(&mut values, binding.id, offset);
-            }
-            for inst in &block.insts {
-                let offset = |operand: &Operand| match operand {
-                    Operand::Value(id) => values.get(id).copied().flatten(),
-                    Operand::Imm(_) => None,
-                };
-                let constant = |operand: &Operand| match operand {
-                    Operand::Imm(bits) => Some(i64::from(bits.low_u64() as u32 as i32)),
-                    Operand::Value(_) => None,
-                };
-                let result = match (&inst.op, inst.args.as_slice()) {
-                    (Op::ReadReg(reg, _), []) if *reg == sp => at,
-                    (Op::WriteReg(reg, _), [value]) if *reg == sp => {
-                        at = offset(value);
-                        None
-                    }
-                    (Op::Binary(Binary::Add), [a, b]) => offset(a)
-                        .zip(constant(b))
-                        .or_else(|| offset(b).zip(constant(a)))
-                        .map(|(base, k)| wrap(base + k)),
-                    (Op::Binary(Binary::Sub), [a, b]) => offset(a).zip(constant(b)).map(|(base, k)| wrap(base - k)),
-                    _ => None,
-                };
-                for binding in &inst.results {
-                    set(&mut values, binding.id, result);
-                }
-            }
-            if matches!(block.term, Term::Call { .. }) {
-                let id = BlockId(n as u32);
-                let joined = calls.get(&id).map_or(at, |old| join(*old, at));
-                if calls.insert(id, joined) != Some(joined) {
-                    changed = true;
-                }
-            }
-            for edge in block.term.edges() {
-                let args = edge.args.iter().map(|arg| match arg {
-                    Operand::Value(id) => values.get(id).copied().flatten(),
-                    Operand::Imm(_) => None,
-                });
-                let next: Entry = (at, args.collect());
-                let slot = &mut entries[edge.block.0 as usize];
-                let joined = match slot {
-                    Some((old_sp, old_params)) => {
-                        (join(*old_sp, next.0), old_params.iter().zip(&next.1).map(|(a, b)| join(*a, *b)).collect())
-                    }
-                    None => next,
-                };
-                if slot.as_ref() != Some(&joined) {
-                    *slot = Some(joined);
-                    changed = true;
-                }
-            }
+        Image::Pe(image) => {
+            let raw = raw()?;
+            let len = image.functions.get(&entry).ok_or(Refusal::MappingMismatch)?.1;
+            let bytes = executable::pe_body_bytes(image,raw,&image.mappings(),entry,len)?;
+            let lifter = crate::pe::analysis_lifter(mxcsr);
+            let windows = verify::windows(entry,budget,Width::B64,|at| image.decode_scoped(entry,at,&lifter))?;
+            Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_x86::WIN64,&lifter,entry.pc,(raw,bytes),entry,&windows)
         }
-    }
-    calls
-}
-
-/// The report line of an applied summary and, when its precondition is guarded, the
-/// blocks of `f` that still make the original call (same callee and call address).
-pub(super) fn summary_call(application: &Application, f: &Function, source: &Provenance, callee: &str) -> SummaryCall {
-    let at = application.pc.map_or_else(String::new, |pc| format!(" at {:#010x}", pc.pc));
-    let guard = if application.guarded { "; guarded: its false edge keeps the original call" } else { "" };
-    let line = format!("summary of {callee}{at} applied ({}){guard}; {}", application.mode, application.reason);
-    let fallbacks = if application.guarded {
-        f.blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(n, block)| {
-                let at = BlockId(n as u32);
-                let Term::Call { context: Operand::Imm(context), target: Operand::Imm(target), .. } = &block.term
-                else {
-                    return None;
-                };
-                let callee =
-                    Address { context: ContextId(u32::try_from(context.low_u64()).ok()?), pc: target.low_u64() };
-                let pc = source.get(&Site::Term(at)).and_then(|bundle| bundle.first()).map(|inst| inst.address);
-                (callee == application.callee && pc == application.pc).then_some(at)
-            })
-            .collect()
-    } else {
-        Vec::new()
+        Image::N64 { image, .. } => {
+            let span = image.kernel_range();
+            let start = crate::n64::image::BOOT_START;
+            let bytes = &image.normalized[start..start + (span.end-span.start) as usize];
+            let windows = verify::windows(entry,budget,Width::B64,|at| image.decode(at,None))?;
+            Program::mapped(MachineKind::MipsO32N64,&O32,&Vr4300,span.start,(&image.normalized,bytes),entry,&windows)
+        }
     };
-    SummaryCall {
-        line,
-        entry: application.callee,
-        callee: callee.to_owned(),
-        pc: application.pc.map(Into::into),
-        guarded: application.guarded,
-        fallbacks,
+    Ok(result?)
+}
+
+impl<'a> Session<'a> {
+    pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>) -> Result<Self,String> {
+        let plan = receipt::session(dir, |entry| program(image,cart,raw,entry,false))
+            .map_err(|why| format!("receipt admission: {}",refusal(Some(&why),&why.to_string())))?;
+        Ok(Self { plan: Arc::new(plan), raw })
     }
+
+    pub(super) fn bind(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, subject: &mut Subject<'_, '_>, mxcsr: bool, aligned: bool) -> Result<(),String> {
+        let entry = subject.entry.ok_or("receipt binding needs a machine entry")?;
+        let root = program(image,cart,self.raw,entry,mxcsr).map_err(|e| e.to_string())?;
+        let body = root.machine_body().ok_or("missing machine provenance")?;
+        let abi = match root.machine() {
+            MachineKind::GbaAapcs => &AAPCS,
+            MachineKind::X86SysVElf64 => &arch_x86::SYSV,
+            MachineKind::X86Win64Pe32Plus => &arch_x86::WIN64,
+            MachineKind::MipsO32N64 => &O32,
+        };
+        let (prepared,calls) = self.plan.path_subject(&root,subject.prepared.readonly(),abi).map_err(|e|e.to_string())?;
+        if calls.sites().next().is_none() { return Ok(()); }
+        if aligned { return Err("checked applications do not discharge nested load alignment".into()); }
+        subject.calls = Some(calls);
+        subject.prepared = prepared;
+        subject.provenance.clone_from(&body.provenance);
+        subject.trampolines.clear();
+        Ok(())
+    }
+}
+
+fn evidence(admission: &Admission) -> Value {
+    let (mut value,trust) = match admission {
+        Admission::Closed(c) => (node(c.evidence()),"Closed"),
+        Admission::Conditional(c) => (node(c.evidence()),"Conditional"),
+    };
+    // Induction can have hundreds of children. Encode the field names once
+    // without dropping identities, sources, destinations or split cases.
+    let obligations = value["obligations"].as_array_mut().expect("evidence obligations");
+    for child in obligations {
+        *child = Value::Array(["id","kind","source","destination","case"].map(|key|child[key].take()).into());
+    }
+    value["obligation_fields"] = json!(["id","kind","source","destination","case"]);
+    value["trust"] = trust.into();
+    value["subject"] = hex(admission.statement().subject().id().bytes()).into();
+    value["claim"] = hex(admission.statement().id().bytes()).into();
+    value
+}
+
+pub(crate) fn binding_report(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, open: Option<&str>, filter: Option<BlockId>) -> Result<Vec<Value>,String> {
+    let Some(calls) = &subject.calls else { return Ok(vec![]) };
+    let mut rows = Vec::new();
+    for (block,binding) in calls.sites().filter(|(id,_)| filter.is_none_or(|b| b==*id)) {
+        let inv = binding.invocation();
+        let key = inv.site();
+        let proof = calls.plan().receipt(key.linked_target).expect("binding from admitted plan");
+        let guards = binding.guards().iter().map(|(r,w,lo,hi)|json!({"register":r.0,"width":w.bits(),"unsigned":[lo,hi]})).collect::<Vec<_>>();
+        let judgment = check::call_guard(scope, block)?;
+        let dag = calls.proof_nodes(block).filter(|p|p.root()!=proof.root()).map(evidence).collect::<Vec<_>>();
+        let post = binding.relation().map(|r| {
+            let predicate = &r.statement().claim().predicate;
+            json!({"arguments":predicate.arguments().iter().map(|a|format!("{a:?}")).collect::<Vec<_>>(),
+                "body":predicate.body().function().to_string(),"projection":node(r.evidence())})
+        });
+        rows.push(json!({"block":block.0,"pc":ir_analysis::Pc::from(key.source),"entry":ir_analysis::Pc::from(key.linked_target),
+            "machine_target":ir_analysis::Pc::from(key.machine_target),"resume":ir_analysis::Pc::from(key.resume),
+            "invocation":hex(inv.id().bytes()),"host":hex(inv.contract().bytes()),"observation":hex(inv.observation().bytes()),
+            "binding":if post.is_some(){"NormalReturns"}else{"Original"},"postcondition":post,
+            "countermodel":if post.is_some(){"abstract_normal_return"}else{"candidate_requires_replay"},
+            "witness_requirement":"original_body_replay",
+            "control":format!("{:?}",binding.control()),"proof_scope":if open.is_some(){"lifted_cfg_only"}else{"closed_cfg"},"open_cfg_reason":open,
+            "required_guards":guards,"discharge":judgment.discharge,"entry_values":judgment.constants,"zero_possible":judgment.zero_possible,
+            "complement":if judgment.discharge=="proved"{"unreachable"}else{"original_body"},
+            "refusal":binding.refusal().map(|e|refusal(Some(e),&e.to_string())),
+            "receipt":evidence(proof),"proof_dag":{"root":hex(proof.root().bytes()),"dependencies":dag},"witness_provenance":"no_witness"}));
+    }
+    Ok(rows)
 }

@@ -2,19 +2,18 @@
 use arch_common::Lifter;
 use arch_gba::{AAPCS, Gba, THUMB};
 use arch_mips::{O32, Vr4300};
-use gba_image::{ExecutableRom, Images, checkout, parse_elf, read_images, rom_bytes};
+use gba_image::{ExecutableRom, Images, checkout, read_images};
 use ir_analysis::{
     codeptr::Trampoline,
     discover,
     extract::destination,
-    frame::{Frame, FrameContract, SlotLifetime},
-    l3::{Application, RetainedCall},
-    project::{BoundSummaries, Project, SummaryStack},
+    frame::{Frame, FrameContract},
+    project::Project,
     value::AbsVal,
-    view::{CheckContract, CheckDiscovery, ExecutableMap, PreparedFunction, ValidatedSummaries},
+    view::{CheckContract, CheckDiscovery, ExecutableMap, PreparedFunction},
 };
 use ir_core::{
-    ast::{Binary, Bits, BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
+    ast::{Bits, BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
     provenance::{Address, Provenance, Site},
     text::Names,
 };
@@ -23,7 +22,7 @@ use ir_passes::ReadOnlyImage;
 use ir_passes::inline::{CalleeReturn, inline_call, is_acyclic};
 use ir_sat::{
     check::{
-        self, BigInt, CheckOptions, Cmp, GuardedCall, GuardedCalls, Rhs, Scope, SiteReachability, Verdict, Witness,
+        self, BigInt, CheckOptions, Cmp, Rhs, Scope, SiteReachability, Verdict, Witness,
     },
     dep,
     path::{Limits, SolverBudget},
@@ -34,9 +33,8 @@ use ir_sat::{
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io::Write,
-    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -168,20 +166,13 @@ pub(crate) struct Subject<'a, 'i> {
     trampolines: BTreeMap<BlockId, (RegId, String)>,
     /// Callees inlined into `function`, in inlining order.
     inlined: Vec<String>,
-    /// Scalar receipt applications and calls kept.
-    pub(crate) summarized: Vec<SummaryCall>,
     pub(crate) retained: Vec<KeptCall>,
-    pub(crate) guarded_calls: Option<GuardedCalls>,
-    receipts: Vec<ReceiptIdentity>,
+    pub(crate) calls: Option<ir_sat::receipt::PathPlan>,
 }
 
 impl Subject<'_, '_> {
     fn uses_receipts(&self) -> bool {
-        !self.summarized.is_empty() || self.guarded_calls.is_some()
-    }
-
-    pub(super) fn guarded_calls(&self) -> impl Iterator<Item = (&BlockId, &GuardedCall)> {
-        self.guarded_calls.iter().flat_map(|calls| calls.calls())
+        self.calls.as_ref().is_some_and(|p| p.sites().next().is_some())
     }
 
     pub(super) fn resolve_query_block(&self, text: &str, abi: &arch_common::Abi<'_>) -> Result<BlockId, String> {
@@ -233,16 +224,6 @@ impl std::fmt::Display for OpenCfg {
 }
 
 #[derive(serde::Serialize)]
-struct ReceiptIdentity {
-    entry: ir_analysis::Pc,
-    image_sha1: String,
-    body_sha1: String,
-    spec_sha1: String,
-    receipt_sha1: String,
-    verification: ir_analysis::project::Verification,
-}
-
-#[derive(serde::Serialize)]
 pub(crate) struct KeptCall {
     name: String,
     entry: Option<ir_analysis::Pc>,
@@ -266,25 +247,13 @@ pub(crate) struct Memory<'a, 'i> {
     pub(crate) ordinary_ram: bool,
 }
 
-/// A call replaced by its callee's summary: its description, and the blocks that
-/// still make the original call when the summary's precondition guard is false.
-pub(crate) struct SummaryCall {
-    pub(crate) entry: Address,
-    pub(crate) line: String,
-    pub(crate) callee: String,
-    pc: Option<ir_analysis::Pc>,
-    guarded: bool,
-    pub(crate) fallbacks: Vec<BlockId>,
-}
-
 /// Immutable resources already opened and validated by the CLI or MCP server.
 pub(super) struct BoundImage<'a, 'elf> {
     pub image: &'a Image,
     pub cartridge: Option<&'a ExecutableRom<'elf, 'a>>,
     pub readonly: Option<&'a ReadOnlyImage<'a>>,
-    pub receipts: Option<&'a ValidatedSummaries<'a, 'a>>,
+    pub receipts: Option<&'a receipts::Session<'a>>,
     pub project_data: Option<&'a Project>,
-    pub bound_summaries: Option<&'a BoundSummaries>,
 }
 
 mod assertion;
@@ -311,7 +280,7 @@ pub(crate) use cfg::{check_alignment_at, open_transfer, open_transfer_except, pc
 pub use cli::{USAGE, run_to};
 pub(crate) use lift::check_inline;
 pub(crate) use parse::{Operand2, assertion_atom, integer, register, register_name, resolve_operand};
-pub(crate) use receipts::bind_summaries;
+pub(crate) use receipts::{Session, binding_report};
 pub(crate) use render::{
     explain_steps, hex, tactic_steps, witness_json, write_analysis_error, write_error, write_text_error,
 };
@@ -325,7 +294,6 @@ pub(crate) use solve::entry_domains;
 use cfg::{check_alignment, query_block, return_blocks};
 use parse::dependence_input;
 use premise::caller_premise;
-use receipts::{erased_windows, hidden_slots, summary_call};
 use render::{bounds as render_bounds, literal, shown_block, witness_entry, write_subject};
 use seed::{publish_seed, reach_seed};
 use sinks::report_sinks;

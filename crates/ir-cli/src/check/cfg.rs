@@ -26,22 +26,6 @@ pub(crate) fn open_transfer_except(
             reason: "direct call into retained code",
         }));
     }
-    // A receipt proves boundary behavior, not which machine PCs the callee
-    // visits before returning. Substitution can erase a visit to this caller.
-    if let Some(summary) = subject.summarized.first() {
-        let source = summary.pc.map(Address::from);
-        let call = source.map(|source| discover::DirectCallSite {
-            source,
-            original_target: summary.entry,
-            linked_target: summary.entry,
-        });
-        return Ok(Some(OpenCfg {
-            block: None,
-            source,
-            call,
-            reason: "substituted receipt does not rule out re-entry",
-        }));
-    }
     for (n, block) in f.blocks.iter().enumerate() {
         if ir_sat::prune::synthetic_exit(block) {
             return Ok(Some(open(n, "synthetic lift exit")));
@@ -51,10 +35,14 @@ pub(crate) fn open_transfer_except(
             let Some(target) = destination(&block.term) else {
                 return Ok(Some(open(n, "unresolved indirect call")));
             };
-            if matched(BlockId(n as u32), target) {
+            let id = BlockId(n as u32);
+            let binding = subject.calls.as_ref().and_then(|p| p.site(id));
+            if matched(id, target) || binding.is_some_and(|site| matches!(site.control(), ir_sat::receipt::ControlEffect::Closed(_))) {
                 continue;
             }
-            let mut issue = open(n, "opaque direct call may re-enter retained code");
+            let mut issue = open(n, if binding.is_some() {
+                "receipt has no transitive control proof excluding re-entry"
+            } else { "opaque direct call may re-enter retained code" });
             issue.source = subject
                 .provenance
                 .get(&Site::Term(BlockId(n as u32)))

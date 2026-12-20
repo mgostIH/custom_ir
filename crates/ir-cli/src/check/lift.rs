@@ -1,6 +1,6 @@
 use super::*;
 
-use cartridge::{LiftMode, ReceiptUse, discovery_limits, lift_with_receipts};
+use cartridge::{LiftMode, discovery_limits, lift_original};
 use executable_view::{with_executable_subject, with_loaded_executable};
 use render::report;
 use request::ImageKind;
@@ -29,10 +29,8 @@ pub(crate) fn check_inline(
         reentry_call: None,
         redirected_calls: Vec::new(),
         inlined: Vec::new(),
-        summarized: Vec::new(),
         retained: Vec::new(),
-        receipts: Vec::new(),
-        guarded_calls: None,
+        calls: None,
         trampolines: BTreeMap::new(),
     };
     report(out, &options, &subject)
@@ -77,7 +75,7 @@ fn with_n64_subject<T>(
     options: &Options<'_>,
     root: crate::n64::CheckRoot,
     boot: Option<&VerifiedBoot<'_>>,
-    use_subject: impl FnOnce(&Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
+    use_subject: impl FnOnce(&mut Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
 ) -> Result<T, String> {
     let crate::n64::CheckRoot {
         function: f,
@@ -94,7 +92,7 @@ fn with_n64_subject<T>(
     let prepared =
         PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
-    let subject = Subject {
+    let mut subject = Subject {
         label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
         entry: Some(root),
         image_sha1: Some(digest),
@@ -110,13 +108,11 @@ fn with_n64_subject<T>(
         boot_mapping: Some(mapping),
         redirected_calls: Vec::new(),
         inlined: Vec::new(),
-        summarized: Vec::new(),
         retained: Vec::new(),
         trampolines: BTreeMap::new(),
-        guarded_calls: None,
-        receipts: Vec::new(),
+        calls: None,
     };
-    use_subject(&subject, &divisions)
+    use_subject(&mut subject, &divisions)
 }
 
 impl BoundImage<'_, '_> {
@@ -165,8 +161,8 @@ impl BoundImage<'_, '_> {
         let source = image.source(root, request.config.settings)?;
         let mut options = Options::new(source, request, &budget);
         options.caller_index = caller_index;
-        options.summary_requested = image.project_data.is_none() && image.receipts.is_some();
-        options.private_stack |= image.project_data.is_some() && image.receipts.is_some();
+        options.summary_requested = image.receipts.is_some();
+        if image.receipts.is_some() { options.private_stack = true; options.ordinary_ram = true; }
         image.prepare_subject(&options, false, |subject| report(out, &options, subject))
     }
 
@@ -237,7 +233,7 @@ impl BoundImage<'_, '_> {
                     }
                     Ok(unit)
                 },
-                use_subject,
+                |s, audit| use_subject(s, audit),
             );
         }
         if let Image::N64 { image, .. } = self.image {
@@ -250,7 +246,7 @@ impl BoundImage<'_, '_> {
                 false,
                 (true, boot),
             )?;
-            return with_n64_subject(&options, root, boot, use_subject);
+            return with_n64_subject(&options, root, boot, |s, audit| use_subject(s, audit));
         }
         self.prepare_subject(&options, false, |subject| use_subject(subject, &Default::default()))
     }
@@ -268,12 +264,11 @@ impl BoundImage<'_, '_> {
     fn options<'a>(
         &'a self,
         root: BoundRoot<'a>,
-        mut settings: BoundOptions,
+        settings: BoundOptions,
         budget: &'a SolverBudget,
     ) -> Result<Options<'a>, String> {
         self.image_kind().validate_contract(settings, self.has_overrides())?;
         let source = self.source(root, settings)?;
-        settings.private_stack |= self.receipts.is_some();
         let request = CheckRequest::new(&[], settings, crate::format::TextFormat::Text);
         Ok(Options::new(source, request, budget))
     }
@@ -285,6 +280,13 @@ impl BoundImage<'_, '_> {
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
     ) -> Result<T, String> {
         let Source::Bound { root, mxcsr, aligned, .. } = options.source else { unreachable!("bound source") };
+        let use_subject = |subject: &mut Subject<'_, '_>| {
+            if let Some(session) = self.receipts {
+                if phase || options.inline_depth != 0 { return Err("checked applications require original, unexpanded calls".into()); }
+                session.bind(self.image, self.cartridge, subject, mxcsr, aligned)?;
+            }
+            use_subject(subject)
+        };
         match self.image {
             Image::Elf(image) => with_loaded_executable(
                 options,
@@ -313,21 +315,13 @@ impl BoundImage<'_, '_> {
                 };
                 let memory =
                     Memory { readonly, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
-                // A receipt's boundary relation does not certify intermediate machine phases.
-                let receipts = self.receipts.filter(|_| !phase);
-                let mut subject = lift_with_receipts(
+                let mut subject = lift_original(
                     cartridge,
                     root.executable(self.abi())?,
                     memory,
                     options.inline_depth,
-                    receipts,
                     indirect_sink(options),
                     LiftMode {
-                        receipts: if self.project_data.is_some() && receipts.is_some() {
-                            ReceiptUse::Project
-                        } else {
-                            ReceiptUse::Check
-                        },
                         solver: options.budget.map(|budget| (options.limits, budget)),
                         bounded: true,
                         phase,
@@ -336,7 +330,7 @@ impl BoundImage<'_, '_> {
                 subject.image_sha1 = Some(digest.clone());
                 subject.admission =
                     options.caller_index.as_ref().map(|_| cartridge_admission(cartridge, readonly.ranges()));
-                use_subject(&subject)
+                use_subject(&mut subject)
             }
             Image::N64 { image, .. } => {
                 let target = match root.executable(self.abi())? {

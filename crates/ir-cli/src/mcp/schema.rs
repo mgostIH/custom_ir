@@ -325,7 +325,7 @@ pub(super) fn challenge_observation(name: &str) -> Value {
 }
 
 pub(super) fn explain_why(name: &str) -> Value {
-    let mut definition = function_tool(name, "Explain a decision in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
+    let mut definition = function_tool(name, "Explain recorded bindings, proof obligations, premises and replay provenance in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
         "target", json!({
             "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
                 "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
@@ -340,7 +340,7 @@ pub(super) fn explain_why(name: &str) -> Value {
 }
 
 pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Value {
-    let mut check = proof_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."),
+    let mut check = proof_tool(name, &format!("{description} Machine queries use the immutable startup proof session. Alternatively pass inline IR instead of a function selector."),
         json!({"ir": inline_ir(), "query": string(),
         "format": text_format(), "require_reachable": boolean(),
         "max_steps": count(DEFAULT_REPLAY_STEPS),

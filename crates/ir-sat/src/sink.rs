@@ -183,7 +183,7 @@ fn decide(scope: &Scope<'_, '_>, executable: &Executable<'_>, sink: &Sink<'_>) -
     let Encode::Projected(p) = encoded else {
         return Ok(Verdict::Unknown(encoded.unknown().expect("encoding failure has a reason")));
     };
-    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses } = *p;
+    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses, .. } = *p;
     let (params, words) = words.split_at(params.len());
     let observation = Observation { scope, executable, site: sink.site, operands: &outputs[params.len()..],
         entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words };

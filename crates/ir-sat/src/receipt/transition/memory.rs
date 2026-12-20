@@ -68,6 +68,13 @@ impl Engine<'_> {
     fn immutable(&mut self, at: Term) -> Term {
         let s = &mut self.s;
         let mut hit = s.ff();
+        if let Some(host) = &self.path_host {
+            for &(base, bytes) in host.readonly {
+                let start = s.bv_u64(base, 64);
+                let here = inside(s, at, start, bytes.len() as u64);
+                hit = s.or2(hit, here);
+            }
+        }
         for r in &self.map.regions {
             if r.kind == RegionKind::ReadOnly {
                 let here = region_hit(s, r, at, 1);
@@ -198,7 +205,7 @@ impl Engine<'_> {
         }
         let fault = self.s.and2(st.path, d.fault);
         if self.feasible(fault)? {
-            if !matches!(
+            if self.path_host.is_none() && !matches!(
                 h.fault,
                 FaultPolicy::ObservableKind | FaultPolicy::ObservableFirstAccess
             ) {
@@ -256,7 +263,32 @@ impl Engine<'_> {
             }
             Ok((None, None))
         } else {
-            Ok((Some(read(&mut self.s, st.ram, d.p, n, access.endian)), None))
+            let mut value = read(&mut self.s, st.ram, d.p, n, access.endian);
+            if self.path_host.is_some() {
+                let mut overlay = None;
+                for i in 0..n {
+                    let j = if access.endian == Endian::Little { n - i - 1 } else { i };
+                    let at = add(&mut self.s, d.p, j);
+                    let hit = self.immutable(at);
+                    let host = self.path_host.as_mut().expect("path host");
+                    host.reads.push(at);
+                    let mut byte = self.s.select(st.ram, at);
+                    if self.s.bool_value(hit) != Some(false) {
+                        if let Some(address) = self.s.bv_value(at).map(|v| v.low_u64()) {
+                            if let Some(&v) = host.readonly.iter().find_map(|&(base, bytes)| bytes.get(address.checked_sub(base)? as usize)) {
+                                byte = self.s.bv_u64(u64::from(v), 8);
+                            }
+                        } else {
+                            host.losses.push((self.s.and2(st.path, hit),crate::path::Cause::Load));
+                            let unknown = self.s.declare_bv("immutable_overlay", 8);
+                            byte = self.s.ite(hit, unknown, byte);
+                        }
+                    }
+                    overlay = Some(overlay.map_or(byte, |hi| self.s.concat(hi, byte)));
+                }
+                value = overlay.ok_or(Refusal::UnsupportedOperation)?;
+            }
+            Ok((Some(value), None))
         }
     }
 }

@@ -45,12 +45,12 @@ pub(super) fn run(
     let windows = export::windows(entry, options.lift_budget, Width::B64, |at| {
         elf_decode(&image, entry, at, &lifter)
     })?;
-    let program = Program::linked(
+    let program = Program::mapped(
         MachineKind::X86SysVElf64,
         &arch_x86::SYSV,
         &lifter,
         entry.pc,
-        bytes,
+        (&raw,bytes),
         entry,
         &windows,
     )?;

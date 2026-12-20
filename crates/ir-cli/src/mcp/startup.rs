@@ -131,27 +131,12 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
         if let Some(bound) = bound
             && let Some(project) = bound.project_data
-        {
-            if !matches!(bound.image, Image::Real { .. }) && !project.summaries.is_empty() {
-                return Err("MCP startup --project does not support ELF, PE or N64 projects with summary receipts".into());
-            }
-            if matches!(bound.image, Image::N64 { .. }) && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
-                return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
-            }
+            && matches!(bound.image, Image::N64 { .. })
+            && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
+            return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
         }
-        let project_data = bound.and_then(|bound| bound.project_data.map(|loaded| {
-            let proved = if let (Image::Real { bytes, .. }, Some(cartridge)) = (bound.image, bound.cartridge) {
-                // Check-only preconditions are valid for scoped checks, not body replacement.
-                let inspection = if loaded.summaries.iter().any(check_only_receipt) {
-                    let mut eligible = loaded.clone();
-                    eligible.summaries.retain(|receipt| !check_only_receipt(receipt));
-                    std::borrow::Cow::Owned(eligible)
-                } else { std::borrow::Cow::Borrowed(loaded) };
-                if inspection.summaries.is_empty() { Ok(ProvedBodies::default()) }
-                else { crate::inspect::prove_cartridge_bodies(&inspection, bytes, cartridge, &cartridge.function_catalog()) }
-            } else { Ok(ProvedBodies::default()) };
-            (loaded, proved)
-        })).or_else(|| index_project.as_ref().map(|p| (p,Ok(ProvedBodies::default()))));
+        let project_data = bound.and_then(|b| b.project_data).or(index_project.as_ref())
+            .map(|p|(p,Ok(ProvedBodies::default())));
         let image = bound.map(|bound| bound.image);
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
@@ -164,9 +149,4 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         Some(image) => guest::with_image(image, source, project, |bound| serve(Some(bound))),
         None => serve(None),
     }
-}
-
-
-fn check_only_receipt(receipt: &ir_analysis::project::VerifiedSummary) -> bool {
-    receipt.guarded_return.is_none() && !receipt.contract.preconditions.is_empty()
 }

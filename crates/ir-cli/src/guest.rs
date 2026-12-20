@@ -1,7 +1,7 @@
 //! CLI parsing and startup binding for single-function guest queries.
 use std::{iter::Peekable, path::Path};
 
-use ir_analysis::{project::{BoundSummaries, Project, ReadonlySummaries}, view::ValidatedSummaries};
+use ir_analysis::project::Project;
 use ir_passes::ReadOnlyImage;
 
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image, value}};
@@ -96,73 +96,30 @@ pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path
         (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
-    let mut project = project_path.map(Project::load).transpose()?;
-    if let Some(project) = &mut project { crate::inspect::keep_unshadowed_summaries(project); }
-    let other_summaries = project.as_ref().map(|project| bind_executable_summaries(image, source.as_deref(), project))
-        .transpose()?.flatten();
-    drop(source);
-    let summaries: Option<ReadonlySummaries<'_>> = match (image, cartridge.as_ref(), project.as_ref()) {
-        (Image::Real { bytes, .. }, Some(cartridge), Some(project)) => Some(check::bind_summaries(project, cartridge, bytes)?),
-        (Image::Real { .. }, None, Some(_)) => return Err("--project requires a matched cartridge ELF and ROM".into()),
-        _ => None,
-    };
-    let readonly = summaries.as_ref().map(|view| ReadOnlyImage::new(view.ranges.as_ref())).transpose()?;
-    let receipts = match (&summaries, &readonly, image) {
-        (Some(view), Some(readonly), Image::Real { bytes, .. }) => Some(ValidatedSummaries::new(&view.bound, readonly, bytes)?),
-        _ => None,
-    };
-    let bound_summaries = receipts.as_ref().map(ValidatedSummaries::bound).or(other_summaries.as_ref());
-    f(&BoundImage { image, cartridge: cartridge.as_ref(), readonly: readonly.as_ref(),
-        receipts: receipts.as_ref(), project_data: project.as_ref(), bound_summaries })
-}
-
-
-fn bind_executable_summaries(image: &Image, raw: Option<&[u8]>, project: &Project) -> Result<Option<BoundSummaries>, String> {
-    use crate::inspect::executable::{elf_body_bytes, pe_body_bytes};
-    use ir_core::provenance::Address;
-    if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
-        return Err("project requires precise faults; guest queries use normal memory".into());
+    let session = if let Some(dir) = project_path {
+        let path = dir.join("manifest.json");
+        let meta = path.symlink_metadata().map_err(|e|format!("{}: {e}",path.display()))?;
+        if !meta.is_file() || meta.len() > ir_sat::receipt::wire::MAX_RECORD as u64 { return Err("invalid project manifest".into()); }
+        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        if header["format"] == ir_sat::receipt::wire::PACKAGE {
+            Some(check::Session::load(dir,image,cartridge.as_ref(),source.as_deref())?)
+        } else { None }
+    } else { None };
+    let project = project_path.filter(|_| session.is_none()).map(Project::load).transpose()?;
+    if let Some(project) = &project {
+        if !project.summaries.is_empty() { return Err("legacy summary receipts cannot authorize checks; publish a v3 proof package".into()); }
+        if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
+            return Err("project requires precise faults; guest queries use normal memory".into());
+        }
+        let (isa, abi) = match image {
+            Image::Real { .. } => ("gba", "aapcs"), Image::Elf(_) => ("x86", "sysv"),
+            Image::Pe(_) => ("x86", "win64"), Image::N64 { .. } => ("mips", "o32"),
+        };
+        project.check_image(image.digest(),isa,abi)?;
+        project.check_placement(image.placement().load_base())?;
     }
-    let admit = |entry: Address, len: u64| {
-        if project.manifest.code.is_empty() || project.admits_code(entry, len) { Ok(()) }
-        else { Err(format!("receipt extent excluded by project code ranges at {entry:?}")) }
-    };
-    let bound = match image {
-        Image::Real { .. } => return Ok(None),
-        Image::Elf(executable) => {
-            project.check_image(image.digest(), "x86", "sysv")?;
-            if project.summaries.is_empty() { return Ok(None); }
-            let raw = raw.ok_or("receipt validation requires the startup ELF bytes")?;
-            let mappings = executable.mappings();
-            project.bind_summaries(raw, "x86", "sysv", &arch_x86::SYSV, |entry, len| {
-                admit(entry, len)?;
-                elf_body_bytes(executable, raw, &mappings, entry, len)
-            })?
-        }
-        Image::Pe(executable) => {
-            project.check_image(image.digest(), "x86", "win64")?;
-            if project.summaries.is_empty() { return Ok(None); }
-            let raw = raw.ok_or("receipt validation requires the startup PE bytes")?;
-            let mappings = executable.mappings();
-            project.bind_summaries(raw, "x86", "win64", &arch_x86::WIN64, |entry, len| {
-                admit(entry, len)?;
-                pe_body_bytes(executable, raw, &mappings, entry, len)
-            })?
-        }
-        Image::N64 { image: boot, .. } => {
-            project.check_image(image.digest(), "mips", "o32")?;
-            if project.summaries.is_empty() { return Ok(None); }
-            let span = boot.kernel_range();
-            project.bind_summaries(&boot.normalized, "mips", "o32", &arch_mips::O32, |entry, len| {
-                admit(entry, len)?;
-                let offset = entry.pc.checked_sub(span.start)
-                    .filter(|_| entry.context == arch_mips::MIPS && entry.pc.is_multiple_of(4)
-                        && len != 0 && len.is_multiple_of(4) && entry.pc.checked_add(len).is_some_and(|end| end <= span.end))
-                    .ok_or("receipt extent is outside mapped boot code")?;
-                let start = crate::n64::image::BOOT_START + offset as usize;
-                Ok(&boot.normalized[start..start + len as usize])
-            })?
-        }
-    };
-    Ok(Some(bound))
+    let ranges = cartridge.as_ref().and_then(|cart| project.as_ref().filter(|p|!p.manifest.memory.is_empty()).map(|p|p.readonly(cart.readonly())));
+    let readonly = ranges.as_deref().map(ReadOnlyImage::new).transpose()?;
+    f(&BoundImage { image, cartridge: cartridge.as_ref(), readonly: readonly.as_ref(),
+        receipts: session.as_ref(), project_data: project.as_ref() })
 }

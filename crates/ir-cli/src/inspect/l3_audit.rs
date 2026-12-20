@@ -12,7 +12,6 @@ use ir_core::{ast::Function, provenance::{Address, Provenance}};
 use ir_sat::{path::SolverBudget, resolve::PathSatResolver};
 
 pub(crate) struct Audit<'a> {
-    pub bound: &'a BoundSummaries,
     pub solver: &'a SolverBudget,
     pub output: &'a mut Option<[Explanation; 2]>,
 }
@@ -70,6 +69,7 @@ impl Audit<'_> {
         // admitted windows, declarations, and solver allowance.
         limits.max_functions = limits.max_functions.min(32);
         limits.max_blocks_per_function = limits.max_blocks_per_function.min(512);
+        let bound = BoundSummaries::default();
         let mut explain = |frame| {
             let mut decode = |root, at| {
                 if !cache { return lift(frame, root, at); }
@@ -87,10 +87,10 @@ impl Audit<'_> {
                 discover_scoped(&[entry], abi, readonly, limits, &mut decode, resolver, tails)?
             };
             let support_project = project.filter(|_| restrict_support);
-            let support = view::support_inputs(&d, abi, frame, Some(self.bound), |entries, limits| {
+            let support = view::support_inputs(&d, abi, frame, None, |entries, limits| {
                 support_discovery(entries, abi, readonly, limits, &mut decode, bodies, support_project)
             });
-            explain_view(&d, &source, frame, self.bound, support)
+            explain_view(&d, &source, frame, &bound, support)
         };
         let strict = explain(FrameContract::StrictFlatMemory)?;
         let private = explain(FrameContract::AbiPrivateLocals)?;
@@ -140,10 +140,9 @@ mod tests {
     fn both_projections_keep_a_residual_target_when_the_shared_solver_budget_expires() -> Result<(), String> {
         let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
         let mut output = None;
-        let bound = BoundSummaries::default();
         let solver = SolverBudget::new(1, ir_sat::resolve::RESOLVER_TICKS);
         let bodies = BTreeMap::new();
-        Audit { bound: &bound, solver: &solver, output: &mut output }.run(Source {
+        Audit { solver: &solver, output: &mut output }.run(Source {
             entry, abi: &arch_x86::SYSV, view: IrView::Canonical, readonly: &[], project: None, bodies: &bodies,
             limits: Limits::default(), tails: Tails::REFUSED, resolve_indirect: true, restrict_support: false,
         }, |_, at| {

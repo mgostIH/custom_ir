@@ -139,7 +139,7 @@ enum Source {
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
-    BoundImage { image, readonly: None, cartridge: None, receipts: None, project_data: None, bound_summaries: None }
+    BoundImage { image, readonly: None, cartridge: None, receipts: None, project_data: None }
 }
 
 fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }

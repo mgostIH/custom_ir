@@ -256,7 +256,7 @@ pub(super) fn contract(c: &Contract) -> Value {
     value
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -265,7 +265,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     text
 }
 
-pub(super) fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
+pub(crate) fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
     let (kind, detail) = match reason {
         Some(Refusal::Invalid(s)) => ("Invalid".into(), s.as_str()),
         Some(Refusal::Io(s)) => ("Io".into(), s.as_str()),
@@ -276,7 +276,7 @@ pub(super) fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
     json!({"kind":kind,"detail":detail})
 }
 
-fn node<T>(e: &Evidence<T>) -> Value {
+pub(crate) fn node<T>(e: &Evidence<T>) -> Value {
     json!({"method":format!("{:?}",e.method()),"proof":hex(e.root().bytes()),
         "premise_ids":e.premises().iter().map(|p|hex(p.key().bytes())).collect::<Vec<_>>(),
         "dependencies":e.dependencies().iter().map(|d|json!({"subject":hex(d.subject.bytes()),"claim":hex(d.claim.bytes()),"proof":hex(d.proof.bytes()),"site":d.site.map(|s|format!("{s:?}"))})).collect::<Vec<_>>(),

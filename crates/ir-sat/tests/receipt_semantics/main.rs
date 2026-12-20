@@ -285,6 +285,7 @@ fn check_private_spills_do_not_require_general_ram_values() -> Result<(), String
             let sp = w.registers[&arch_gba::SP].low_u64();
             assert!(sp >= 8 && sp.is_multiple_of(8));
         }
+        let w = w.into_candidate();
         let mut map = ByteMap {
             registers: w.registers,
             ram: w.memory,

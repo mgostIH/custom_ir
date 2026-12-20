@@ -22,14 +22,14 @@ pub(super) struct Plan<'f> {
 }
 
 /// An exact return or a transfer whose continuation is unknown.
-pub(super) fn ends_bypass(term: &Term) -> bool {
-    matches!(term, Term::Return(_)) || unresolved_exit(term).is_some()
+pub(super) fn ends_bypass(term: &Term, block: BlockId, calls: Option<&crate::receipt::PathPlan>) -> bool {
+    matches!(term, Term::Return(_)) || unresolved_exit(term, block, calls).is_some()
 }
 
 impl<'f> Plan<'f> {
     /// `traps[b]`: block `b` always traps before its terminator, so its edges are
     /// never taken.
-    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool], bypass: bool, first_visit: bool) -> Result<Self, Stop> {
+    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool], bypass: bool, first_visit: bool, calls: Option<&crate::receipt::PathPlan>) -> Result<Self, Stop> {
         let at = at.0 as usize;
         let count = f.blocks.len();
         if at >= count {
@@ -44,7 +44,7 @@ impl<'f> Plan<'f> {
         // A first-visit witness stops on arrival. No edge leaving the target
         // can contribute, even a self edge. Never cut these edges for bounds.
         let follows = |block: usize| !traps[block] && (!first_visit || block != at)
-            && (!bypass || !ends_bypass(&f.blocks[block].term));
+            && (!bypass || !ends_bypass(&f.blocks[block].term, BlockId(block as u32), calls));
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (from, body) in f.blocks.iter().enumerate() {
             if !avoids(from) || !follows(from) {
@@ -79,7 +79,7 @@ impl<'f> Plan<'f> {
         let completes: Vec<bool> = reachable.iter().zip(traps).map(|(&reached, &trap)| reached && !trap).collect();
         let mut ancestors: Vec<_> = if bypass {
             f.blocks.iter().enumerate().filter_map(|(block, body)| {
-                (completes[block] && ends_bypass(&body.term)).then_some(block)
+                (completes[block] && ends_bypass(&body.term, BlockId(block as u32), calls)).then_some(block)
             }).take(max_blocks.saturating_add(1)).collect()
         } else if completes[at] {
             vec![at]

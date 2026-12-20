@@ -650,7 +650,7 @@ fn division_witness<'a>(
                     checked += 1;
                     let matches_caller_ranges = callers.and_then(|c| c.matches(|r|
                         witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
-                    let candidate = DivisionWitness { site, witness, matches_caller_ranges };
+                    let candidate = DivisionWitness { site, witness: witness.into_candidate(), matches_caller_ranges };
                     if !restricted || matches_caller_ranges == Some(true) {
                         best = Some(candidate);
                         break;

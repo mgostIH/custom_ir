@@ -202,7 +202,7 @@ pub(super) struct State {
     pub regs: Bank,
     pub ram: Term,
     pub accesses: Vec<Touch>,
-    events: Vec<Event>,
+    pub(super) events: Vec<Event>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Touch {
@@ -216,7 +216,7 @@ enum Kind {
     Input(u32, Width),
 }
 #[derive(Clone)]
-struct Event {
+pub(super) struct Event {
     kind: Kind,
     data: Vec<Term>,
     memory: Option<Term>,
@@ -235,6 +235,16 @@ pub(super) struct Outcome {
     pub locals: BTreeMap<ValueId, Term>,
 }
 
+pub(super) type SolvePath<'a> = dyn FnMut(&mut Solver, Term) -> Result<bool, Refusal> + 'a;
+pub(super) struct PathHost<'a> {
+    pub solve: &'a mut SolvePath<'a>,
+    pub readonly: &'a [(u64, &'a [u8])],
+    pub reads: Vec<Term>,
+    pub losses: Vec<(Term,crate::path::Cause)>,
+    pub inputs: Vec<crate::path::InputTerm>,
+    pub stack: Vec<CallOccurrence>,
+}
+
 pub(super) struct Engine<'a> {
     pub s: Solver,
     pub scope: Rc<()>,
@@ -244,6 +254,7 @@ pub(super) struct Engine<'a> {
     pub active: Vec<Address>,
     pub visited: BTreeSet<Address>,
     pub enabled: bool,
+    pub path_host: Option<PathHost<'a>>,
     pub fresh: u64,
     work: usize,
     inputs: BTreeMap<(usize, Width), Term>,
@@ -286,6 +297,7 @@ impl<'a> Engine<'a> {
             active: vec![],
             visited: BTreeSet::new(),
             enabled: false,
+            path_host: None,
             fresh: 0,
             work: 1_000_000,
             inputs: BTreeMap::new(),
@@ -303,6 +315,9 @@ impl<'a> Engine<'a> {
         self.spend(1)?;
         if let Some(b) = self.s.bool_value(path) {
             return Ok(b);
+        }
+        if let Some(host) = &mut self.path_host {
+            return (host.solve)(&mut self.s, path);
         }
         match self.s.check_sat_assuming(&[path]) {
             SolveResult::Unsat(_) => Ok(false),

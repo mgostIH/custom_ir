@@ -104,7 +104,15 @@ pub(super) fn report_queries(
             Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
         })
     });
-    let mut outcome = report_guards(out, &scope, &ctx, || closure_issue.as_deref(), output.guards.take())?;
+    let mut outcome = Outcome::Holds;
+    for row in receipts::binding_report(subject, &scope, closure_issue.as_deref(), None)? {
+        if let Some(guards) = output.guards.as_deref_mut() {
+            writeln!(out, "  application {}: {} ({})",row["block"],row["binding"],row["discharge"]).map_err(|e|e.to_string())?;
+            guards.push(row);
+        } else {
+            writeln!(out, "  application: {row}").map_err(|e| e.to_string())?;
+        }
+    }
     // Each repeated query pays for preparation, not for the preceding query.
     let allowance = options.budget.filter(|_| options.queries.len() > 1).map(SolverBudget::remaining);
     let mut telemetry = options
@@ -134,10 +142,9 @@ fn make_scope<'a, 'i>(
     domains: &'a [(RegId, AbsVal)],
 ) -> Result<Scope<'a, 'i>, String> {
     let scope = Scope::new(&subject.prepared, options.limits).with_entry_ranges(domains)?;
-    let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
+    let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
     let scope = options.budget.map_or(scope, |budget| scope.with_solver_budget(budget));
     let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
-    let scope = if subject.summarized.is_empty() { scope } else { scope.with_receipt_projection() };
     let scope = if options.ordinary_ram { scope } else { scope.without_ram_values() };
     Ok(if options.seed.is_some() { scope.with_smt_witness_only() } else { scope })
 }
@@ -150,76 +157,6 @@ fn needs_returns(query: &CheckQuery<'_>) -> bool {
         | CheckQuery::DependsOn { block, .. } => *block == "return",
         CheckQuery::Sink { selector } => matches!(*selector, "block:return" | "indirect"),
     }
-}
-
-fn report_guards<'a>(
-    out: &mut impl Write,
-    scope: &Scope<'_, '_>,
-    ctx: &QueryContext<'_, '_, '_>,
-    closure_issue: impl Fn() -> Option<&'a str>,
-    mut guards: Option<&mut Vec<Value>>,
-) -> Result<Outcome, String> {
-    let summarized = &ctx.subject.summarized;
-    let w = |e: std::io::Error| e.to_string();
-    let entry = |witness: &Witness| ctx.entry(witness);
-    let mut outcome = Outcome::Holds;
-    // A guarded summary's false edge keeps the original call: reaching it means the
-    // precondition can fail there, and that path stays inexact (fail closed).
-    for call in summarized {
-        if call.guarded && call.fallbacks.is_empty() {
-            if let Some(events) = guards.as_deref_mut() {
-                events.push(
-                    json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":null,"status":"unlocated"}),
-                );
-            }
-            writeln!(out, "precondition of {}: UNKNOWN (the guard-failure call was not located)", call.callee)
-                .map_err(w)?;
-            outcome = outcome.max(Outcome::Unknown);
-        }
-        for &fallback in &call.fallbacks {
-            let verdict = check::reach(scope, fallback)?;
-            let open = if matches!(verdict, Verdict::Proved) { closure_issue() } else { None };
-            let (text, result, status) = match verdict {
-                Verdict::Proved => match open {
-                    Some(reason) => (
-                        format!("UNKNOWN ({reason}); bb{} unreachable only in the lifted CFG", fallback.0),
-                        Outcome::Unknown,
-                        "unknown",
-                    ),
-                    None => (
-                        format!("holds on every path (the original call at bb{} is unreachable)", fallback.0),
-                        Outcome::Holds,
-                        "unreachable",
-                    ),
-                },
-                Verdict::Witnessed(witness) => (
-                    format!(
-                        "MAY FAIL: the original call at bb{} is reachable; witness {}",
-                        fallback.0,
-                        entry(&witness)
-                    ),
-                    Outcome::Unknown,
-                    "reachable",
-                ),
-                Verdict::Unknown(why) => {
-                    (format!("UNKNOWN ({why}) at the original call at bb{}", fallback.0), Outcome::Unknown, "unknown")
-                }
-            };
-            if let Some(events) = guards.as_deref_mut() {
-                let mut event =
-                    json!({"entry":ir_analysis::Pc::from(call.entry),"pc":call.pc,"block":fallback.0,"status":status});
-                if let Some(reason) = open {
-                    event["reason"] = reason.into();
-                    event["proof_scope"] = "lifted_cfg_only".into();
-                    event["lifted_cfg_status"] = "unreachable".into();
-                }
-                events.push(event);
-            }
-            writeln!(out, "precondition of {}: {text}", call.callee).map_err(w)?;
-            outcome = outcome.max(result);
-        }
-    }
-    Ok(outcome)
 }
 
 struct QueryReport<'a, W> {

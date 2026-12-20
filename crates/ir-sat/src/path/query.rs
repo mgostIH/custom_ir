@@ -74,6 +74,10 @@ impl<'a> Queries<'a> {
         self.budget.calls
     }
 
+    pub(crate) fn path_parts(&mut self) -> (&mut Solver, &mut QueryBudget<'a>) {
+        (&mut self.solver, &mut self.budget)
+    }
+
     pub(crate) fn terms(&mut self) -> &mut Terms {
         &mut self.solver
     }

@@ -2,6 +2,7 @@
 use std::{error::Error, fs, path::{Path, PathBuf}, process::Command};
 
 use ir_sat::receipt::wire;
+#[path="support/guarded.rs"] mod guarded;
 fn key(k:&wire::Digest)->String { k.iter().map(|b|format!("{b:02x}")).collect() }
 use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
@@ -323,5 +324,5 @@ fn proved_guarded_emerald_remainder_only_sharpens_discharged_calls() -> Result<(
     assert_eq!(predicate.args,[wire::CutValue::Register(ir_core::ast::RegId(0)),wire::CutValue::Entry(ir_core::ast::RegId(1))]);
     assert!(claim.exits.total);
     assert!(proof.contains("ExactInductive"));
-    Ok(())
+    guarded::consume(&checkout,&receipts)
 }

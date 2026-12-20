@@ -1,76 +1,7 @@
 use super::*;
 use cartridge::inlined_size;
 use parse::{assertion, resolve_block, site};
-use receipts::call_stack_offsets;
 use render::report;
-
-#[test]
-fn receipt_fallback_checks_spend_the_verdicts_solver_allowance() -> Result<(), String> {
-    let image = ReadOnlyImage::new(&[])?;
-    let f = ir_core::text::parse(
-        "fn @guard(%p: bv1) -> () { entry:
-        br_if %p, fallback, continuation
-      fallback:
-        ret
-      continuation:
-        ret
-    }",
-    )?;
-    let subject = Subject {
-        entry: None,
-        image_sha1: None,
-        admission: None,
-        placement: Default::default(),
-        boot_mapping: None,
-        label: "guarded projection".into(),
-        prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
-        names: None,
-        provenance: Provenance::new(),
-        inlined: Vec::new(),
-        retained: Vec::new(),
-        reentry_call: None,
-        redirected_calls: Vec::new(),
-        trampolines: BTreeMap::new(),
-        guarded_calls: None,
-        receipts: Vec::new(),
-        summarized: vec![SummaryCall {
-            entry: Address { context: ContextId(0), pc: 0x1000 },
-            line: "guarded callee".into(),
-            callee: "guarded".into(),
-            pc: None,
-            guarded: true,
-            fallbacks: vec![BlockId(1)],
-        }],
-    };
-    let limits = Limits { max_calls: 1, ..Limits::default() };
-    let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
-    let options = Options {
-        caller_index: None,
-        source: Source::Ir,
-        queries: &[CheckQuery::Reach { block: "bb2" }],
-        limits,
-        budget: Some(&budget),
-        replay_steps: None,
-        emit_ir: false,
-        require_reachable: false,
-        json: true,
-        synthesize: false,
-        telemetry: None,
-        seed: None,
-        private_stack: false,
-        ordinary_ram: false,
-        inline_depth: 0,
-        summary_requested: false,
-    };
-    let mut out = Vec::new();
-    report(&mut out, &options, &subject)?;
-    let result: Value = serde_json::from_slice(&out).map_err(|error| error.to_string())?;
-    assert_eq!(result["solver_work"]["calls"], 1, "{result}");
-    assert_eq!(result["guards"][0]["status"], "reachable", "{result}");
-    assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
-    assert!(result["observations"][0]["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{result}");
-    Ok(())
-}
 
 #[test]
 fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), String> {
@@ -101,11 +32,9 @@ fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), S
         inlined: vec!["callee".into()],
         reentry_call: None,
         redirected_calls: Vec::new(),
-        summarized: Vec::new(),
         retained: Vec::new(),
         trampolines: BTreeMap::new(),
-        guarded_calls: None,
-        receipts: Vec::new(),
+        calls: None,
     };
     for (max_calls, expected) in [(1, "unknown"), (2, "reachable")] {
         let limits = Limits { max_calls, ..Limits::default() };
@@ -141,92 +70,6 @@ fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), S
         }
         assert_eq!(result["solver_work"]["calls"], max_calls * 2, "{result}");
     }
-    Ok(())
-}
-
-/// A caller stores a word below its SP, calls, then reads it back: the callee's
-/// private window covers that word, so erasing the call must not make it private.
-/// With SP lowered past the word before the call, the word is the caller's own.
-#[test]
-fn erasing_a_call_must_not_privatize_a_word_in_its_window() -> Result<(), String> {
-    let caller = |frame: &str, call: &str| {
-        ir_core::text::parse(&format!(
-            "fn @caller() -> () {{ entry:
-            %sp: bv32 = read_reg[13, bv32]
-            %low: bv32 = add %sp, 0xfffffff8:bv32
-            write_mem[bv32, le, align=4] %low, 0:bv32
-            %lowered: bv32 = add %sp, {frame}:bv32
-            write_reg[13, bv32] %lowered
-            {call}
-        after:
-            %slot: bv32 = add %sp, 0xfffffff8:bv32
-            %word: bv32 = read_mem[bv32, le, align=4] %slot
-            write_reg[0, bv32] %word
-            write_reg[13, bv32] %sp
-            ret
-        }}"
-        ))
-    };
-    let call = "call 1:bv32, 0x08001000:bv32, after";
-    let at_call = |frame: &str| -> Result<_, String> { Ok(call_stack_offsets(&caller(frame, call)?)) };
-    assert_eq!(at_call("0")?, BTreeMap::from([(BlockId(0), Some(0))]));
-    assert_eq!(at_call("0xfffffff0")?, BTreeMap::from([(BlockId(0), Some(-16))]));
-    let erased = ir_analysis::frame::recover_with_contract(
-        &caller("0", "jump after")?,
-        &AAPCS,
-        ir_analysis::frame::FrameContract::AbiPrivateLocals,
-    )?;
-    let window = |w: Range<i64>| hidden_slots(&erased, std::slice::from_ref(&w));
-    // An 8-byte window below SP at the call covers the word; a 4-byte one does not.
-    assert_eq!(window(-8..0), [-8]);
-    assert!(window(-4..0).is_empty());
-    // SP 16 bytes lower at the call: the window [-24, -16) leaves the word alone.
-    assert!(window(-24..-16).is_empty());
-    Ok(())
-}
-
-/// SP offsets at calls wrap at the pointer width, and a call that reads a
-/// dominator's joined value directly sees the joined (unknown) offset.
-#[test]
-fn call_stack_offsets_wrap_and_follow_joined_values() -> Result<(), String> {
-    let wrapped = ir_core::text::parse(
-        "fn @wrap() -> () { entry:
-            %sp: bv32 = read_reg[13, bv32]
-            %a: bv32 = add %sp, 0x40000000:bv32
-            %b: bv32 = add %a, 0x40000000:bv32
-            %c: bv32 = add %b, 0x40000000:bv32
-            %d: bv32 = add %c, 0x40000000:bv32
-            write_reg[13, bv32] %d
-            call 1:bv32, 0x08001000:bv32, after
-        after:
-            ret
-        }",
-    )?;
-    assert_eq!(call_stack_offsets(&wrapped), BTreeMap::from([(BlockId(0), Some(0))]));
-    let joined = ir_core::text::parse(
-        "fn @join() -> () { entry:
-            %sp: bv32 = read_reg[13, bv32]
-            %x: bv32 = read_reg[0, bv32]
-            %bit: bv1 = trunc[bv1] %x
-            br_if %bit, short, long
-        short:
-            %s8: bv32 = add %sp, 0xfffffff8:bv32
-            jump merge(%s8)
-        merge(%saved: bv32):
-            jump call
-        call:
-            write_reg[13, bv32] %saved
-            call 1:bv32, 0x08001000:bv32, after
-        after:
-            ret
-        long:
-            jump longer
-        longer:
-            %s4: bv32 = add %sp, 0xfffffffc:bv32
-            jump merge(%s4)
-        }",
-    )?;
-    assert_eq!(call_stack_offsets(&joined), BTreeMap::from([(BlockId(3), None)]));
     Ok(())
 }
 

@@ -84,6 +84,12 @@ impl<'a, 'i> Memory<'a, 'i> {
     }
 
     /// The budget a frame index or a ROM table ran out of, if any.
+    /// Application writes go through the shared array, never the isolated
+    /// private-cell cache. Retain the frame coordinates for completion checks.
+    pub(super) fn invalidate_application(&self, state: &mut State) {
+        state.clear();
+    }
+
     pub(super) fn exhausted(&self) -> Option<Budget> {
         self.exhausted
     }

@@ -27,9 +27,7 @@ mod word;
 
 pub use aig::{Aig, Encoded, Lit, Model, Word};
 pub use blast::blast;
-pub use contract::{
-    AccessPoint, Certificate, CheckedAnswer, InconclusiveReason, Precision, ProjectionRequest,
-    ReplayedWitness,
-};
+pub use contract::{AccessPoint, Certificate, InconclusiveReason, Precision, ProjectionRequest};
+pub use receipt::{AbstractCountermodel, ReplayedCounterexample, ReplayedRun};
 pub use theorem::{TheoremCountermodel, TheoremFailure};
 pub use solver::{Cdcl, SatSolver};

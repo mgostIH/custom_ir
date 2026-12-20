@@ -57,6 +57,68 @@ fn guarded(lo: u64, hi: u64) -> (OriginalBodies, Plan) {
     (resolver(&req(0, CALL, lo, hi), &[&child]), plan(&[child]))
 }
 #[test]
+fn returned_application_writes_reach_the_caller_and_paired_replay() -> Result<(), String> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::ast::Operand;
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::{check, dep};
+    use std::borrow::Cow;
+    let root = req(0, "fn @root() -> () { entry:
+        write_mem[bv8,le,align=1] 16:bv64, 77:bv8
+        call 0:bv32,4:bv64,done
+        done:
+        %v:bv8 = read_mem[bv8,le,align=1] 16:bv64
+        %r:bv8 = read_reg[0,bv8]
+        ret }", 0, 3);
+    let child = req(4, "fn @store() -> () { entry:
+        %x:bv8 = read_reg[0,bv8]
+        write_mem[bv8,le,align=1] 16:bv64, %x
+        write_reg[0,bv8] 5:bv8
+        ret }", 0, 3);
+    let image = ReadOnlyImage::new(&[])?;
+    let f = root.program.original().function();
+    let prepare = || PreparedFunction::new(Cow::Borrowed(f), &image, None, true);
+    let prepared = prepare()?;
+    let checked = Arc::new(plan(&[child])).path_calls(&root.program, &prepared).map_err(|e| e.to_string())?;
+    let scope = check::Scope::new(&prepared, Default::default()).with_calls(&checked)?;
+    assert!(check::Scope::new(&prepare()?, Default::default()).with_calls(&checked).is_err());
+    let out = |i: usize| Operand::Value(f.blocks[1].insts[i].results[0].id);
+    let at = BlockId(1);
+    assert_eq!(check::assert(&scope, at, &out(1), check::Cmp::Eq, check::Rhs::constant(5))?,check::Verdict::Proved);
+    let varied = dep::analyze(&scope, at, &out(0), dep::Input::Register(RegId(0), None))?;
+    let dep::Verdict::ValueDependent { first, second } = varied else { return Err(format!("{varied:?}")); };
+    for w in [&first, &*second] { assert_eq!(w.values[0], w.registers[&RegId(0)]); }
+    assert_ne!(first.values, second.values);
+    assert_eq!(dep::analyze(&scope,at,&out(0),dep::Input::Memory{address:16,bytes:1})?,dep::Verdict::Independent);
+    Ok(())
+}
+
+#[test]
+fn returning_application_is_a_real_bypass_not_an_unresolved_exit() -> Result<(), String> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::ast::{Bits, Operand};
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::{check, dep};
+    use std::borrow::Cow;
+    let root = req(0, "fn @root() -> () { entry:
+        %x:bv8 = read_reg[0,bv8]
+        %c:bv1 = eq %x,0:bv8
+        br_if %c, observed, bypass
+        observed: ret
+        bypass: call 0:bv32,4:bv64,done
+        done: ret }", 0, 1);
+    let image = ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(root.program.original().function()),&image,None,true)?;
+    let calls = Arc::new(plan(&[req(4,CHILD,0,1)])).path_calls(&root.program,&prepared).map_err(|e| e.to_string())?;
+    let scope = check::Scope::new(&prepared,Default::default()).with_calls(&calls)?;
+    let decision = dep::analyze(&scope,BlockId(1),&Operand::Imm(Bits::from_u64(Width::B8, 1)),dep::Input::Register(RegId(0),None))?;
+    let dep::Verdict::ExecutionDependent { reaches, exits } = decision else { return Err(format!("{decision:?}")); };
+    assert_eq!(reaches.registers[&RegId(0)].low_u64(),0);
+    assert_ne!(exits.registers[&RegId(0)].low_u64(),0);
+    Ok(())
+}
+
+#[test]
 fn g01_whole_domain_discharges() {
     let (b, p) = guarded(0, 0);
     let r = Transition::new(&b)

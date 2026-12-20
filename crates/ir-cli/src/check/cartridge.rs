@@ -64,14 +64,14 @@ impl discover::IndirectResolver for DiscoveryBudget<'_> {
 
 /// Discover the function at `entry` alone, with its provenance. Receipt checks
 /// also keep the caller's register writes visible at intermediate terminators.
-fn discover_one<'m, 'a, 'i>(
-    code: &'m ExecutableMap<'i>,
+fn discover_one<'a, 'i>(
+    code: &ExecutableMap<'i>,
     entry: Address,
     readonly: &'a ReadOnlyImage<'i>,
     (observe_terminators, phase): (bool, bool),
     budget: Option<&mut DiscoveryBudget<'_>>,
     bounded: bool,
-) -> Result<(CheckDiscovery<'m, 'a, 'i>, Function, Provenance), String> {
+) -> Result<(CheckDiscovery<'a, 'i>, Function, Provenance), String> {
     let limits = discovery_limits(bounded);
     let mut default = PathSatResolver::default();
     let resolver: &mut dyn discover::IndirectResolver = if let Some(budget) = budget {
@@ -111,31 +111,21 @@ fn direct_calls(f: &Function, provenance: &Provenance) -> Vec<(BlockId, Address,
     calls
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReceiptUse {
-    Check,
-    Project,
-}
-
 pub(super) struct LiftMode<'a> {
-    pub(super) receipts: ReceiptUse,
     pub(super) solver: Option<(Limits, &'a SolverBudget)>,
     pub(super) bounded: bool,
     pub(super) phase: bool,
 }
 
-pub(super) fn lift_with_receipts<'a, 'i>(
+pub(super) fn lift_original<'a, 'i>(
     cartridge: &ExecutableRom<'_, 'i>,
     selector: ElfRoot<'_>,
     memory: Memory<'a, 'i>,
     inline_depth: usize,
-    validated: Option<&ValidatedSummaries<'_, 'i>>,
     trampolines: bool,
     mode: LiftMode<'_>,
 ) -> Result<Subject<'a, 'i>, String> {
     let Memory { readonly, private_stack, ordinary_ram } = memory;
-    let summaries = validated.map(ValidatedSummaries::bound);
-    let receipt_use = mode.receipts;
     let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
     let catalog = cartridge.function_catalog();
     let code = crate::inspect::cartridge_map(cartridge, &catalog, true)?;
@@ -152,20 +142,13 @@ pub(super) fn lift_with_receipts<'a, 'i>(
         return Err("select one executable entry".into());
     };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
-    let observe_terminators = summaries.is_some();
-    let (discovered, mut function, mut provenance) = discover(root, observe_terminators)?;
+    let (discovered, mut function, mut provenance) = discover(root, false)?;
     let expanded = expand_calls(&mut function, &mut provenance, &selection.names, inline_depth, |callee| {
         discover(callee, false).ok().map(|(_, f, p)| (f, p))
     })?;
     let InlineExpansion { callees, names: inlined, retained: over_budget } = expanded;
     let mode = if root.context == THUMB { "thumb" } else { "arm" };
-    let label = if let Some(bound) = summaries {
-        format!(
-            "{symbol} @ {:#010x} ({mode}; from canonical discovery L1, {} bound callee summaries)",
-            root.pc,
-            bound.len()
-        )
-    } else if inline_depth == 0 {
+    let label = if inline_depth == 0 {
         format!("{symbol} @ {:#010x} ({mode}; canonical discovery L1, callees not inlined)", root.pc)
     } else {
         let names = if inlined.is_empty() { "none".to_owned() } else { inlined.join(", ") };
@@ -174,27 +157,13 @@ pub(super) fn lift_with_receipts<'a, 'i>(
             root.pc
         )
     };
-    let projection = if let Some(validated) = validated {
-        project_receipts(&discovered, root, &provenance, memory, validated, receipt_use, &catalog)?
+    let (prepared, source) = if private_stack && inlined.is_empty() {
+        let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
+        discovered.proof_function(root, 100_000, contract)?
     } else {
-        let (prepared, source) = if private_stack && inlined.is_empty() {
-            let contract = CheckContract { frame: FrameContract::AbiPrivateLocals, ordinary_ram, registers: &[] };
-            let (proof, source, _) = discovered.proof_function(root, 100_000, None, contract)?;
-            (proof, source)
-        } else {
-            let prepared =
-                PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?;
-            (prepared, provenance)
-        };
-        ReceiptProjection {
-            prepared,
-            source,
-            summarized: Vec::new(),
-            retained: over_budget,
-            guarded_calls: None,
-        }
+        let prepared = PreparedFunction::new(Cow::Owned(function), readonly, private_stack.then_some(&AAPCS), ordinary_ram)?;
+        (prepared, provenance)
     };
-    let ReceiptProjection { prepared, source, summarized, retained, guarded_calls } = projection;
     let recognized = if trampolines {
         recognize_trampolines(prepared.function(), &selection.names, &callees, |callee| {
             discover(callee, false).ok().map(|(_, body, _)| body)
@@ -202,7 +171,6 @@ pub(super) fn lift_with_receipts<'a, 'i>(
     } else {
         BTreeMap::new()
     };
-    let receipts = receipt_identities(summaries, &summarized, guarded_calls.as_ref(), prepared.function());
     Ok(Subject {
         entry: Some(root),
         image_sha1: None,
@@ -214,13 +182,11 @@ pub(super) fn lift_with_receipts<'a, 'i>(
         names: None,
         provenance: source,
         inlined,
-        summarized,
-        retained,
+        retained: over_budget,
         reentry_call: discovered.discovery().reentry_call(root),
         redirected_calls: Vec::new(),
         trampolines: recognized,
-        guarded_calls,
-        receipts,
+        calls: None,
     })
 }
 
@@ -301,75 +267,7 @@ fn expand_calls(
     Ok(InlineExpansion { callees, names: inlined, retained: over_budget })
 }
 
-struct ReceiptProjection<'a, 'i> {
-    prepared: PreparedFunction<'a, 'i>,
-    source: Provenance,
-    summarized: Vec<SummaryCall>,
-    retained: Vec<KeptCall>,
-    guarded_calls: Option<GuardedCalls>,
-}
-
-fn project_receipts<'a, 'i>(
-    discovered: &CheckDiscovery<'_, 'a, 'i>,
-    root: Address,
-    provenance: &Provenance,
-    memory: Memory<'a, 'i>,
-    validated: &ValidatedSummaries<'_, 'i>,
-    receipt_use: ReceiptUse,
-    catalog: &BTreeMap<Address, (String, u64)>,
-) -> Result<ReceiptProjection<'a, 'i>, String> {
-    let Memory { private_stack, ordinary_ram, .. } = memory;
-    let bound = validated.bound();
-    let frame = if private_stack { FrameContract::AbiPrivateLocals } else { FrameContract::StrictFlatMemory };
-    // GBA's physical register identifiers are dense.
-    let registers: Vec<_> = (0..).map_while(|id| Gba.register(RegId(id))).collect();
-    let contract = CheckContract { frame, ordinary_ram, registers: &registers };
-    let (proof, source, log) = discovered.proof_function(root, 100_000, Some(validated), contract)?;
-    let log = log.ok_or("summary projection kept no log")?;
-    let applied: Vec<Application> = log.applied.into_iter().map(|(_, application)| application).collect();
-    let kept = log.retained.into_iter().map(|(_, call)| call);
-    if private_stack {
-        // An erased call may write its private window below the caller's SP at the
-        // call: no slot there may become private once the call is gone.
-        let before = discovered.discovery().functions.get(&root).ok_or("the canonical function is missing")?;
-        let erased = erased_windows(before, provenance, &applied, bound)?;
-        let hidden = hidden_slots(proof.frame().ok_or("no private stack frame was proved for the function")?, &erased);
-        if !hidden.is_empty() {
-            return Err(format!(
-                "callee summaries would make stack bytes at entry-SP offsets {hidden:?} private although an erased call may \
-                 write them (they lie in its window below SP at the call); rerun without --callee-summary"
-            ));
-        }
-    }
-    let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
-    for application in &applied {
-        // The receipt's proof returns through a same-mode BL link from outside the
-        // callee body (see verify's parametricity check); nothing else is covered.
-        let summary = bound.get(&application.callee).ok_or("an applied summary is not bound")?;
-        let body = application.callee.pc..application.callee.pc.saturating_add(summary.record.body_len);
-        if !application.pc.is_some_and(|pc| pc.context == application.callee.context && !body.contains(&pc.pc)) {
-            return Err(format!(
-                "the summary of {} would apply at a call that is not a same-mode call from outside its body, which an exact receipt does not cover",
-                name(application.callee)
-            ));
-        }
-    }
-    let summarized = applied.iter().map(|a| summary_call(a, proof.function(), &source, &name(a.callee))).collect();
-    let retained = kept
-        .map(|call: RetainedCall| KeptCall {
-            entry: call.callee.map(Into::into),
-            pc: call.pc.map(Into::into),
-            reason: call.reason,
-            name: call.callee.map_or_else(|| "an indirect target".to_owned(), name),
-        })
-        .collect();
-    let (prepared, guarded_calls) =
-        if receipt_use == ReceiptUse::Project { GuardedCalls::from_receipts(proof, validated)? } else { (proof, None) };
-    Ok(ReceiptProjection { prepared, source, summarized, retained, guarded_calls })
-}
-
-// The final body may have new block IDs after inlining or receipt substitution.
-// Recognize against canonical callee bodies, not against projected effects.
+// Inlining can change the caller block IDs.
 fn recognize_trampolines(
     function: &Function,
     names: &BTreeMap<Address, String>,
@@ -394,36 +292,4 @@ fn recognize_trampolines(
         }
     }
     recognized
-}
-
-fn receipt_identities(
-    summaries: Option<&BoundSummaries>,
-    summarized: &[SummaryCall],
-    guarded_calls: Option<&GuardedCalls>,
-    function: &Function,
-) -> Vec<ReceiptIdentity> {
-    let Some(bound) = summaries else { return Vec::new() };
-    let used: std::collections::BTreeSet<_> = summarized
-        .iter()
-        .map(|call| call.entry)
-        .chain(
-            guarded_calls
-                .iter()
-                .flat_map(|calls| calls.calls().keys())
-                .filter_map(|site| destination(&function.blocks[site.0 as usize].term)),
-        )
-        .collect();
-    used.into_iter()
-        .filter_map(|entry| {
-            let record = &bound.get(&entry)?.record;
-            Some(ReceiptIdentity {
-                entry: entry.into(),
-                image_sha1: record.image_sha1.clone(),
-                body_sha1: record.body_sha1.clone(),
-                spec_sha1: record.spec_sha1.clone(),
-                receipt_sha1: record.receipt_sha1.clone(),
-                verification: record.verification.clone(),
-            })
-        })
-        .collect()
 }

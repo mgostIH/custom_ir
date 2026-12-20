@@ -277,18 +277,20 @@ impl Assertion<'_> {
         } else { &observed[1] }
     }
 
+    fn counterexample(&self, exe: &Executable<'_>, site: Site, lhs: &Operand, w: &Witness) -> Result<&'static str,String> {
+        let mut ops = vec![lhs.clone()];
+        if !self.constant { ops.push(self.rhs.clone()); }
+        let actual = replay(exe, site, &ops, w)?;
+        if compare(self.cmp,&actual[0],self.rhs_bits(&actual)) { return Err(format!("counterexample satisfies assertion: {actual:?}")); }
+        Ok("witness")
+    }
+
     fn validate(
         &self, exe: &Executable<'_>, site: Site, lhs: &Operand, concrete: &[&Vec<Bits>], verdict: &check::Verdict,
     ) -> Result<&'static str, String> {
         let holds = |v: &[Bits]| compare(self.cmp, &v[0], self.rhs_bits(v));
         match verdict {
-            check::Verdict::Witnessed(w) => {
-                let mut ops = vec![lhs.clone()];
-                if !self.constant { ops.push(self.rhs.clone()); }
-                let actual = replay(exe, site, &ops, w)?;
-                if holds(&actual) { return Err(format!("counterexample satisfies assertion: {actual:?}")); }
-                Ok("witness")
-            }
+            check::Verdict::Witnessed(w) => self.counterexample(exe,site,lhs,w),
             check::Verdict::Proved if concrete.iter().all(|v| holds(v)) => Ok("proved"),
             check::Verdict::Proved => Err(format!("assertion proved despite sampled violation at {site:?}: {concrete:?}")),
             check::Verdict::Unknown(_) => Ok("unknown"),
@@ -401,7 +403,7 @@ fn check_dep(
             if !vary.only_varies(reaches, exits)? { return Err("dependence witnesses do not vary only the selected entry input".into()); }
             replay(exe, at, std::slice::from_ref(output), reaches)?;
             let points = BTreeMap::from([(at, vec![output.clone()])]);
-            let trace = execute(exe, Entry::from(exits.as_ref()), &points, Some(exits.as_ref()))?;
+            let trace = execute(exe, Entry::from(exits.candidate()), &points, Some(exits.as_ref()))?;
             if !trace.returned || !trace.at(at).is_empty() || !exits.values.is_empty() {
                 return Err("execution dependence witness did not return without visiting the observation".into());
             }

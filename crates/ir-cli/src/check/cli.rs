@@ -2,7 +2,6 @@ use super::*;
 
 use crate::format::TextFormat;
 use parse::{number, positive};
-use receipts::load_summaries;
 use request::ImageKind;
 
 pub const USAGE: &str = "\
@@ -78,14 +77,11 @@ Inputs:
                            their calls, N levels deep (default 0: calls stay calls), while the
                            function stays within 512 blocks and 8192 instructions (a call past that
                            is kept and reported: call retained: expansion budget)
-  --project DIR            (--real) apply byte-matched exact receipts, not human declarations.
-                           Includes the private stack contract. Guarded postconditions constrain
-                           normal returns only where the actual caller values meet their guard.
-  --callee-summary DIR     (--real) substitute the exact callee summaries (L3 refinement receipts) of
-                           project DIR at direct calls instead of inlining; a precondition the static
-                           guard analysis cannot prove keeps the original call on the guard's false
-                           edge, and a reachable false edge is reported as a possible precondition
-                           failure (exit 2). Differential (fuzz) receipts are refused.
+  --project DIR            Bind a v3 proof package (ordinary RAM and private stack)
+                           or an image-matched project to the guest.
+                           Guarded claims constrain normal returns only on their checked domain;
+                           the complement executes the original callee.
+  --callee-summary DIR     Select a v3 proof package instead of --project.
 
 Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
@@ -134,7 +130,7 @@ enum Input<'a> {
     Ir(&'a Path),
     Cartridge { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path>, summaries: Option<&'a Path> },
     N64 { path: &'a Path, entry: GuestSite, project: Option<&'a Path> },
-    Executable { path: &'a Path, kind: Kind, root: ElfRoot<'a>, base: Option<u64> },
+    Executable { path: &'a Path, kind: Kind, root: ElfRoot<'a>, base: Option<u64>, project: Option<&'a Path> },
 }
 
 /// Run custom-ir check with arguments after the subcommand name.
@@ -190,10 +186,7 @@ impl<'a> CliArgs<'a> {
             (true, true) | (false, false) => {}
         }
         let input = self.input()?;
-        let mut settings = self.settings;
-        if matches!(input, Input::Cartridge { project: Some(_), .. }) {
-            settings.private_stack = true;
-        }
+        let settings = self.settings;
         let config = CheckConfig {
             settings,
             format: self.format,
@@ -216,12 +209,14 @@ impl<'a> CliArgs<'a> {
         if self.base.is_some() && self.executable.is_none() {
             return Err("--base places an --elf or --pe executable".into());
         }
+        if self.project.is_some() && self.summaries.is_some() {
+            return Err("choose --project or --callee-summary, not both".into());
+        }
         if let Some(path) = self.n64 {
             if self.ir.is_some()
                 || self.real
                 || self.symbol.is_some()
                 || checkout.is_some()
-                || self.summaries.is_some()
                 || self.executable.is_some()
             {
                 return Err("--n64 cannot combine GBA, ELF, PE or IR options".into());
@@ -229,24 +224,19 @@ impl<'a> CliArgs<'a> {
             let code = crate::n64::address(self.entry.ok_or("--n64 needs --entry")?)?;
             let at = code.address();
             let entry = GuestSite::resolve(&O32, PcSelector { pc: at.pc, context: Some(at.context.0) })?;
-            return Ok(Input::N64 { path, entry, project: self.project });
+            return Ok(Input::N64 { path, entry, project: self.project.or(self.summaries) });
         }
         if let Some((kind, path)) = self.executable {
             if self.ir.is_some()
                 || self.real
                 || checkout.is_some()
-                || self.summaries.is_some()
-                || self.project.is_some()
             {
-                return Err(format!("{} cannot combine GBA, N64 or IR options, or --callee-summary", kind.option()));
+                return Err(format!("{} cannot combine GBA, N64 or IR options", kind.option()));
             }
             let root = self.root(kind.target().abi())?;
-            return Ok(Input::Executable { path, kind, root, base: self.base });
+            return Ok(Input::Executable { path, kind, root, base: self.base, project: self.project.or(self.summaries) });
         }
         if self.real && self.ir.is_none() {
-            if self.project.is_some() && self.summaries.is_some() {
-                return Err("choose --project or --callee-summary, not both".into());
-            }
             return Ok(Input::Cartridge {
                 checkout,
                 root: self.root(&AAPCS)?,
@@ -260,7 +250,7 @@ impl<'a> CliArgs<'a> {
             && self.entry.is_none()
         {
             if self.summaries.is_some() {
-                return Err("--callee-summary requires --real".into());
+                return Err("--callee-summary requires a machine image".into());
             }
             if self.project.is_some() {
                 return Err("--project cannot be combined with --ir".into());
@@ -290,7 +280,7 @@ impl Input<'_> {
                 Some((ImageKind::Cartridge, project.is_some() || summaries.is_some()))
             }
             Self::N64 { project, .. } => Some((ImageKind::N64, project.is_some())),
-            Self::Executable { .. } => Some((ImageKind::X86, false)),
+            Self::Executable { project, .. } => Some((ImageKind::X86, project.is_some())),
         }
     }
 
@@ -300,78 +290,38 @@ impl Input<'_> {
         request: CheckRequest<'_>,
         index: Option<CallerSource<'_>>,
     ) -> Result<ReportStatus, String> {
-        let (image, root, project) = match self {
+        let (image, root, project, source) = match self {
             Self::Ir(path) => {
                 let request = request.validate_inline(ProofPolicy::Local)?;
                 return check_inline(out, crate::standalone::load(path)?, request);
             }
-            Self::Cartridge { checkout, root, project, summaries } => {
-                return with_cartridge(checkout, project, summaries, |image| {
-                    let request = request.validate_image(image, ProofPolicy::Local)?;
-                    BoundImage::check(out, BoundRoot::Explicit(root), request, index)
-                });
+            Self::Cartridge { checkout: dir, root, project, summaries } => {
+                let path = checkout(dir)?;
+                let Some(Images { elf, rom }) = read_images(&path)? else {
+                    return Err(format!("missing GBA cartridge ELF or ROM in {}", path.display()));
+                };
+                let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom));
+                (Image::Real { bytes: rom, digest, elf: Some(elf), path }, root, project.or(summaries), None)
             }
             Self::N64 { path, entry, project } => {
                 let image = crate::n64::image::Image::read(path)?;
                 let digest = crate::inspect::target::hex_digest(image.sha1);
-                (Image::N64 { image, digest }, ElfRoot::Entry(entry), project.map(Project::load).transpose()?)
+                (Image::N64 { image, digest }, ElfRoot::Entry(entry), project, None)
             }
-            Self::Executable { path, kind, root, base } => {
+            Self::Executable { path, kind, root, base, project } => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let image = match kind {
                     Kind::Elf => Image::Elf(crate::elf::Executable::load(&bytes, base)?),
                     Kind::Pe => Image::Pe(crate::pe::Executable::load(&bytes, base)?),
                 };
-                (image, root, None)
+                (image, root, project, Some(bytes))
             }
         };
-        let bound = BoundImage {
-            image: &image,
-            project_data: project.as_ref(),
-            cartridge: None,
-            readonly: None,
-            receipts: None,
-            bound_summaries: None,
-        };
-        let request = request.validate_image(&bound, ProofPolicy::Local)?;
-        BoundImage::check(out, BoundRoot::Explicit(root), request, index)
+        crate::guest::with_image(&image, source, project, |bound| {
+            let request = request.validate_image(bound, ProofPolicy::Local)?;
+            BoundImage::check(out, BoundRoot::Explicit(root), request, index)
+        })
     }
-}
-
-fn with_cartridge<T>(
-    dir: Option<PathBuf>,
-    project: Option<&Path>,
-    summaries: Option<&Path>,
-    run: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
-) -> Result<T, String> {
-    let path = checkout(dir)?;
-    let Some(Images { elf, rom }) = read_images(&path)? else {
-        return Err(format!("missing GBA cartridge ELF or ROM in {}", path.display()));
-    };
-    let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom));
-    let image = Image::Real { bytes: rom, digest, elf: None, path };
-    let Image::Real { bytes: rom, .. } = &image else { unreachable!("cartridge") };
-    let elf = parse_elf(&elf)?;
-    let cartridge = ExecutableRom::new(&elf, rom)?;
-    let mut project = project.map(Project::load).transpose()?;
-    let bound = if let Some(project) = &mut project {
-        crate::inspect::keep_unshadowed_summaries(project);
-        Some(bind_summaries(project, &cartridge, rom)?)
-    } else {
-        summaries.map(|dir| load_summaries(dir, &cartridge, rom, true)).transpose()?
-    };
-    let readonly =
-        ReadOnlyImage::new(bound.as_ref().map_or_else(|| cartridge.readonly(), |view| view.ranges.as_ref()))?;
-    let receipts = bound.as_ref().map(|view| ValidatedSummaries::new(&view.bound, &readonly, rom)).transpose()?;
-    let bound = BoundImage {
-        image: &image,
-        cartridge: Some(&cartridge),
-        readonly: Some(&readonly),
-        receipts: receipts.as_ref(),
-        project_data: project.as_ref(),
-        bound_summaries: receipts.as_ref().map(ValidatedSummaries::bound),
-    };
-    run(&bound)
 }
 
 fn parse<T: AsRef<str>>(args: &[T]) -> Result<CliArgs<'_>, String> {

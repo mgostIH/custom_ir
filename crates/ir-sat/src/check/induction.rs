@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ir_analysis::stride;
-use ir_core::ast::{Binary, BlockId, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
+use ir_core::ast::{Access, Binary, BlockId, Endian, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
 use sat_smt::{Config, Solver, Term, Terms};
 
 use super::{Budget, Cmp, Scope, Unknown, Witness, entry_witness, replay, tactic::{Goal, Kind, Premise, Search, Start, Tactic, Word}};
@@ -27,9 +27,51 @@ pub struct LoopProof {
 struct State {
     values: HashMap<ValueId, Term>,
     registers: HashMap<RegId, Term>,
+    ram: Option<Term>,
 }
 
 impl State {
+    // Cutpoints forget the entire array. Within a segment, byte stores and
+    // call effects share one array, including symbolic aliasing. A byte that
+    // might come from immutable storage is never forwarded from RAM.
+    fn access(&mut self, t: &mut Terms, scope: &Scope<'_, '_>, access: Access, args: &[Term]) -> Vec<Term> {
+        let n = u32::from(access.width.bits()) / 8;
+        let pad = 64 - t.width(args[0]);
+        let addr = t.zext(args[0],pad);
+        let ram = self.ram.get_or_insert_with(||t.declare_array("cut_ram",64,8));
+        let mut word = None;
+        for i in (0..n).rev() {
+            let offset = if access.endian == Endian::Little { i } else { n - i - 1 };
+            let delta = t.bv_u64(u64::from(offset),64);
+            let p = t.bvadd(addr,delta);
+            if let Some(&v) = args.get(1) {
+                // Immutable bytes are overlaid on reads, so a hidden store
+                // never affects the value at such an address.
+                let byte = t.extract(v,i*8+7,i*8);
+                *ram = t.store(*ram,p,byte);
+            } else {
+                let mut byte = t.select(*ram,p);
+                for &(base,bytes) in scope.readonly().ranges() {
+                    if let Some(at) = t.bv_value(p) {
+                        if let Some(&v) = at.low_u64().checked_sub(base).and_then(|d|bytes.get(d as usize)) {
+                            byte = t.bv_u64(u64::from(v),8);
+                            break;
+                        }
+                    } else {
+                        let start = t.bv_u64(base,64);
+                        let len = t.bv_u64(bytes.len() as u64,64);
+                        let d = t.bvsub(p,start);
+                        let hit = t.bvult(d,len);
+                        let rom = t.declare_bv("cut_immutable",8);
+                        byte = t.ite(hit,rom,byte);
+                    }
+                }
+                word = Some(word.map_or(byte,|hi|t.concat(hi,byte)));
+            }
+        }
+        word.into_iter().collect()
+    }
+
     fn value(&mut self, t: &mut Terms, widths: &HashMap<ValueId, Width>, id: ValueId) -> Term {
         *self
             .values
@@ -507,7 +549,7 @@ fn build<'a>(
         ..Config::default()
     });
     let mut q = Queries::from_budget(solver, QueryBudget::new(limits.max_calls, limits.max_ticks).with_shared(scope.budget));
-    let t = q.terms();
+    let (t, budget) = q.path_parts();
     let mut start = BTreeMap::new();
     let mut segments = Vec::new();
     let mut observations = Vec::new();
@@ -548,7 +590,7 @@ fn build<'a>(
             continue;
         }
         let mut pending = vec![(first, t.tt(), initial)];
-        while let Some((id, guard, mut state)) = pending.pop() {
+        while let Some((id, mut guard, mut state)) = pending.pop() {
             let block = &f.blocks[id.0 as usize];
             steps = steps.saturating_add(block.insts.len() + 1);
             if steps > limits.max_ops.saturating_mul(8) {
@@ -595,6 +637,9 @@ fn build<'a>(
                     },
                     // A suffix after a pre-effect observation is not executed
                     // by its replay. Still cover every possible successor.
+                    Op::ReadMem(access) | Op::WriteMem(access) if scope.calls.is_some() && t.width(args[0]) <= 64 => {
+                        state.access(t,scope,access,&args)
+                    }
                     Op::Havoc(_) if !observed => return stopped(Unknown::Unsupported),
                     Op::Havoc(_) | Op::Fp(_) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..) | Op::Trap(_) |
                     Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => {
@@ -603,6 +648,9 @@ fn build<'a>(
                             Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Trap(_)
                         ) {
                             state.registers.clear();
+                        }
+                        if matches!(inst.op, Op::WriteMem(_) | Op::ReadInput(..) | Op::DeviceWrite(..) | Op::DeviceRead(..) | Op::Barrier(_) | Op::Trap(_)) {
+                            state.ram = None;
                         }
                         inst.results
                             .iter()
@@ -627,7 +675,29 @@ fn build<'a>(
                 None
             };
             if matches!(block.term, Exit::Call { .. }) {
-                state.registers.clear();
+                if let Some(plan) = scope.calls.filter(|plan| plan.site(id).is_some()) {
+                    // Each segment starts with a fresh bank and RAM. Neither a
+                    // discharge nor any write is inherited across a cut.
+                    for (r, width) in plan.registers() {
+                        state.registers.entry(r).or_insert_with(|| t.declare_bv("cut_register",width.bits().into()));
+                    }
+                    let mut application = crate::receipt::PathState {
+                        path: guard, regs: state.registers.drain().collect(),
+                        ram: state.ram.unwrap_or_else(|| t.declare_array("cut_ram",64,8)),
+                        reads: Vec::new(), losses: Vec::new(), inputs: Vec::new(),
+                    };
+                    if let Err(e) = plan.lower(id,t,budget,scope.readonly(),&mut application) {
+                        return stopped(if matches!(e,crate::receipt::Refusal::Budget(_)) {
+                            Unknown::Budget(Budget::Ticks)
+                        } else { Unknown::Unsupported });
+                    }
+                    guard = application.path;
+                    state.registers.extend(application.regs);
+                    state.ram = Some(application.ram);
+                } else {
+                    state.registers.clear();
+                    state.ram = None;
+                }
             }
             for (i, e) in block.term.edges().enumerate() {
                 let path = if let Some(c) = condition {

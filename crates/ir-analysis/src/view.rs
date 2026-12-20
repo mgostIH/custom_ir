@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::frame::FrameContract;
 
 mod module;
-pub use module::{CheckContract, CheckDiscovery, ExecutableMap, GuardedCall, GuardedCalls, PreparedFunction, PreparedModule, SUPPORT_LIMITS, SummaryLog, SupportInputs, ValidatedSummaries, prepare_module, support_inputs};
+pub use module::{CheckContract, CheckDiscovery, ExecutableMap, PreparedFunction, PreparedModule, SUPPORT_LIMITS, SummaryLog, SupportInputs, prepare_module, support_inputs};
 
 /// In addition to the ABI frame contract, required by any client observing the promoted IR.
 pub const PRIVATE_STACK_CONTRACT: &str = "private stack bytes are mapped, nonfaulting, plain RAM; only their exact slot accesses observe them (no bus trace, aliases, host/interrupt inspection, or post-exit observations of these bytes)";

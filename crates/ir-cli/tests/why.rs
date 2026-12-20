@@ -127,7 +127,7 @@ fn l3_call_selection_is_undetermined_when_target_enumeration_is_capped() {
 }
 
 #[test]
-fn l3_why_uses_the_real_presentation_support_inputs() {
+fn why_reports_the_checked_v3_binding_and_keeps_declarations_separate() {
     let scratch = Scratch::new();
     let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/two-build");
     let elf_path = scratch.0.join("pokeemerald.elf");
@@ -136,29 +136,31 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     fs::copy(input.join("B.gba"), &rom_path).expect("paired ROM");
     let elf = fs::read(&elf_path).expect("ELF bytes");
     let elf = gba_image::parse_elf(&elf).expect("ELF header");
-    // TODO(r50-p5/p8): migrate/remove once why/inspect cut over to v3
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
     let project = scratch.0.join("project");
+    let verify = ["verify","--elf",path(&elf_path),"--rom",path(&rom_path),"--symbol","helper"];
+    let mut contract:Value = serde_json::from_slice(&cli(&[&verify[..],&["--scaffold-contract"]].concat())).expect("scaffold");
+    let region = |name| {
+        let sym = elf.symbol_by_name(name).expect("ROM symbol");
+        json!({"kind":"read_only","base":sym.address() & !1,"from_rom":sym.size()})
+    };
+    contract["regions"]=json!([region("helper"),region("key")]);
+    let config=scratch.0.join("contract.json");
+    fs::write(&config,contract.to_string()).expect("contract");
+    cli(&[&verify[..],&["--spec",path(&input.join("helper.ir")),"--contract",path(&config),"--require","exact-total","--export-summary",path(&project)]].concat());
+    let args = ["--real", "--checkout", path(&scratch.0), "--symbol", "caller", "--project", path(&project)];
+    let report = why(&[args.as_slice(), &["--kind", "l3-projection"]].concat());
+    let binding=&report["observations"][0];
+    assert_eq!(binding["receipt"]["trust"],"Closed","{report}");
+    assert!(!binding["receipt"]["obligations"].as_array().expect("obligations").is_empty());
+    assert_eq!(binding["binding"],"Original");
+    let selected=why(&[args.as_slice(), &["--guarded-return","--site",&format!("bb{}",binding["block"])]].concat());
+    assert_eq!(binding, &selected["observations"][0]);
+    let old = scratch.0.join("declarations");
     let rom = fs::read(&rom_path).expect("ROM");
-    let cart = gba_image::ExecutableRom::new(&elf,&rom).expect("cartridge");
-    let fingerprint = ir_analysis::view::ExecutableMap::new(cart.image_bytes(),cart.code_windows()).expect("mapping").fingerprint();
-    let helper = elf.symbol_by_name("helper").expect("helper symbol");
-    let start = (helper.address() & !1) - 0x0800_0000;
-    let code = &rom[start as usize..(start+helper.size()) as usize];
-    let spec = fs::read_to_string(input.join("helper.ir")).expect("spec");
-    let abi = &arch_gba::AAPCS;
-    let lane=RegisterBinding { register:0, width:32 };
-    let legacy = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0,helper.address() & !1),&rom,code,"specs/helper.ir".into(),&spec,
-        SummaryContract { domain:"scalar ABI".into(), test_domain:"fixture".into(), parameters:vec![lane], results:vec![lane],
-            preserved:abi.callee_saved.iter().map(|r|r.0).collect(),clobbers:vec![1,2,3,16,17,18,19],preconditions:vec![],
-            stack:SummaryStack::None,bus:SummaryBus::Gba }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_reads:vec![0],register_writes:vec![0,1,2,3,16,17,18,19], ..Default::default() },abi)
-        .expect("fixture").with_executable_map(fingerprint).expect("map");
-    fs::create_dir_all(project.join("facts/specs")).expect("project");
-    fs::write(project.join("manifest.json"),json!({"version":1,"sha1":legacy.image_sha1,"isa":"gba","abi":"aapcs"}).to_string()).expect("manifest");
-    fs::write(project.join("facts/specs/helper.ir"),spec).expect("write spec");
-    fs::write(project.join("facts/summaries.jsonl"),serde_json::to_string(&legacy).expect("encode")).expect("write fixture");
-
+    let digest=arch_common::image_sha1(&rom).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    fs::create_dir_all(old.join("facts")).expect("project");
+    fs::write(old.join("manifest.json"), json!({"version":1,"isa":"gba","abi":"aapcs","sha1":digest}).to_string()).expect("manifest");
+    let project=old;
     let args = ["--real", "--checkout", path(&scratch.0), "--symbol", "caller", "--project", path(&project)];
     let live = cli(&[&["inspect"][..], args.as_slice(), &["--use-summaries", "--format", "dossier"]].concat());
     let header: Value = serde_json::from_slice(live.split(|&byte| byte == b'\n').next().expect("header")).expect("dossier header");
@@ -176,7 +178,7 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     let strict = projections.iter().find(|row| row["projection"] == "no_private_stack").expect("strict projection");
     assert_eq!(strict["support"]["scanned"], 0, "{report}");
     let private = &projections.iter().find(|row| row["projection"] == "abi_private").expect("private projection")["support"];
-    assert!(private["scanned"].as_u64().unwrap_or_default() > 0, "{report}");
+    assert_eq!(private["scanned"], 0, "no v3 plan or declared bodies: {report}");
     assert_eq!(private["scanned"], live["scanned"]);
     assert_eq!(private["diagnostic"], live["diagnostic"]);
     for key in ["max_functions", "max_blocks_per_function", "max_indirect_targets"] {
@@ -185,12 +187,8 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     let reg_sets = |value: &Value, key: &str| value.as_array().expect("support sets").iter()
         .map(|row| row[key].clone()).collect::<Vec<_>>();
     let actual = reg_sets(&private["direct"], "register_ids");
-    assert!(!actual.is_empty(), "{report}");
+    assert!(actual.is_empty(), "{report}");
     assert_eq!(actual, reg_sets(&live["read_sets"], "regs"));
-    assert!(report["observations"].as_array().expect("calls").iter().any(|row|
-        row["projection"] == "abi_private" && row["callee"] == "helper" && row["decision"] == "eligible"), "{report}");
-
-    // The declaration now owns the executed callee; the byte-bound receipt remains on disk.
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DECLARED_CALLEE_CONTRACTS};
     let manifest = project.join("manifest.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("project settings");

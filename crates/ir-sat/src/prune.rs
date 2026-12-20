@@ -211,8 +211,8 @@ pub fn constant_branch(scope: &Scope<'_, '_>, at: BlockId) -> Result<Option<bool
 /// feasible. Never use these assumptions for replay or detached rewrites.
 pub fn excluded_branch(scope: &Scope<'_, '_>, at: BlockId,
     returns: &[(BlockId,RegId,ir_analysis::value::AbsVal)]) -> Result<Constancy<bool>,String> {
-    if scope.guarded_calls.is_some() || scope.receipt_projection {
-        return Err("branch proofs require a subject without receipt projections".into());
+    if scope.calls.is_some() && !returns.is_empty() {
+        return Err("checked applications cannot be mixed with unchecked continuation assumptions".into());
     }
     let Some(Term::BranchIf { cond, .. }) = scope.function().blocks.get(at.0 as usize).map(|b| &b.term) else {
         return Err(format!("bb{} is not a conditional branch", at.0));
@@ -262,8 +262,8 @@ fn plan_selected<'i, 'abi>(
     if !scope.entry_ranges.is_empty() {
         return Err("conditional entry premises cannot justify a detached rewrite".into());
     }
-    if scope.guarded_calls.is_some() || scope.receipt_projection {
-        return Err("pruning does not admit scoped call relations or receipt-only projections".into());
+    if scope.calls.is_some() {
+        return Err("a detached rewrite cannot depend on a scoped call plan".into());
     }
     let f = scope.function();
     let strict_returns = match context {

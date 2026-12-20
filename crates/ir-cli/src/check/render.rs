@@ -77,7 +77,7 @@ pub(super) fn report(
     );
     let (source, entry, isa) = report_source(options.source, subject)?;
     let view = if subject.uses_receipts() {
-        "summary_l1"
+        "original_l1"
     } else if !subject.inlined.is_empty() {
         "inlined_l1"
     } else if matches!(options.source, Source::Ir) {
@@ -101,17 +101,9 @@ pub(super) fn report(
             let (calls, ticks) = budget.work();
             json!({"calls":calls.saturating_add(extra_work.0),"ticks":ticks.saturating_add(extra_work.1)})
         }),
-        "receipt_applications":subject.summarized.iter().map(|c| json!({"name":c.callee, "entry":ir_analysis::Pc::from(c.entry),
-            "pc":c.pc, "guarded":c.guarded, "fallback_blocks":c.fallbacks.iter().map(|b| b.0).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "receipts":subject.receipts,
-        "guarded_receipt_calls":subject.guarded_calls().map(|(site, _)|site.0).collect::<Vec<_>>(),
-        "guarded_receipts":subject.guarded_calls().map(|(site, call)| json!({
-            "block":site.0, "pc":subject.provenance.get(&Site::Term(*site)).and_then(|b|b.last()).map(|i|ir_analysis::Pc::from(i.address)),
-            "callee_entry":destination(&subject.prepared.function().blocks[site.0 as usize].term).map(ir_analysis::Pc::from),
-            "result_register":call.result.0, "width":call.width.bits(), "entry_divisor_min":call.minimum,
-            "claim":"unsigned_result_below_entry_divisor_on_normal_return", "witness":false
-        })).collect::<Vec<_>>(),
-        "guards":guards, "retained_calls":subject.retained,
+        "receipt_applications":guards,
+        "guards":guards.iter().map(|g|json!({"block":g["block"],"required":g["required_guards"],
+            "discharge":g["discharge"],"complement":g["complement"]})).collect::<Vec<_>>(), "retained_calls":subject.retained,
         "reachability_required":options.require_reachable,
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
@@ -163,10 +155,20 @@ pub(crate) fn explain_steps(steps: &[Value]) -> String {
 }
 
 pub(crate) fn witness_json(w: &Witness) -> Value {
-    json!({"parameters":w.params.iter().map(hex).collect::<Vec<_>>(),
+    json!({"provenance":"original_body_replay","parameters":w.params.iter().map(hex).collect::<Vec<_>>(),
         "registers":w.registers.iter().map(|(r,b)| (r.0,hex(b))).collect::<Vec<_>>(),
         "memory":w.memory,"values":w.values.iter().map(hex).collect::<Vec<_>>(),
-        "input_replies":w.inputs.iter().map(|r|json!({"block":r.site.0.0,"inst":r.site.1,"source":r.source,"value":hex(&r.value)})).collect::<Vec<_>>()})
+        "input_replies":w.inputs.iter().enumerate().map(|(ordinal,r)|json!({
+            "ordinal":ordinal,"block":r.site.0.0,"inst":r.site.1,"source":r.source,
+            "width":r.value.width().bits(),"value":hex(&r.value),
+            "invocation":r.invocation.0.iter().map(|call|json!({
+                "caller":crate::verify::evidence::hex(call.site.caller.bytes()),
+                "site":format!("{:?}",call.site.site),"pc":ir_analysis::Pc::from(call.site.source),
+                "machine_target":ir_analysis::Pc::from(call.site.machine_target),
+                "linked_target":ir_analysis::Pc::from(call.site.linked_target),
+                "resume":ir_analysis::Pc::from(call.site.resume),"occurrence":call.occurrence,
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()})
 }
 
 pub(super) fn witness_entry(witness: &Witness, arch: Option<&dyn Lifter>) -> String {
@@ -269,7 +271,7 @@ pub(super) fn write_subject(
     subject: &Subject<'_, '_>,
     ranges: Option<&ir_index::CallerRanges>,
 ) -> Result<(), String> {
-    let Subject { label, prepared, inlined, summarized, retained, .. } = subject;
+    let Subject { label, prepared, inlined, retained, .. } = subject;
     let (function, readonly, frame) = (prepared.function(), prepared.readonly(), prepared.frame());
     let w = |error: std::io::Error| error.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
@@ -287,11 +289,8 @@ pub(super) fn write_subject(
     let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
     let calls = if subject.uses_receipts() || options.summary_requested {
-        let mut calls = format!("callee summaries: {} applied, {} calls kept", summarized.len(), retained.len());
-        if let Some(guarded) = &subject.guarded_calls {
-            calls.push_str(&format!("; guarded receipt postconditions: {}", guarded.calls().len()));
-        }
-        calls
+        let count = subject.calls.as_ref().map_or(0, |p| p.sites().count());
+        format!("checked applications: {count}; original calls retained")
     } else if inlined.is_empty() {
         "calls stay calls".to_owned()
     } else {
@@ -305,13 +304,6 @@ pub(super) fn write_subject(
         (false, false) => "",
     };
     writeln!(out, "Contracts: image: {image}; private stack: {stack}{ram}; {calls}").map_err(w)?;
-    for call in summarized {
-        writeln!(out, "  {}", call.line).map_err(w)?;
-    }
-    for (site, call) in subject.guarded_calls() {
-        writeln!(out, "  proved-receipt at bb{}: normal-return register {} is below the entry divisor when the divisor is at least {}; no call witness",
-            site.0, register_name(Some(&Gba), call.result), call.minimum).map_err(w)?;
-    }
     for call in retained {
         writeln!(out, "  {call}").map_err(w)?;
     }

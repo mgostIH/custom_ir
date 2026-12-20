@@ -2,7 +2,7 @@
 use std::io::Write;
 
 use arch_common::{Abi, Lifter};
-use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
+use ir_analysis::{Pc, frame::FrameContract, l3::Projection, value::AbsVal};
 use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
 use ir_index::{GuestSite, WorkspaceSession, overlay::PcSelector};
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
@@ -230,7 +230,7 @@ pub(crate) fn bound(
         check::BoundRoot::Explicit(check::ElfRoot::Entry(site)) => Some(site),
         check::BoundRoot::Auto(_) | check::BoundRoot::Explicit(check::ElfRoot::Symbol(_)) => site_pc(image.abi(), target)?,
     };
-    if matches!(request.kind, Kind::L3) {
+    if matches!(request.kind, Kind::L3) && image.receipts.is_none() {
         return l3_report(image, session, target, request.site, &settings).map(Report::live);
     }
     let selected_target = if let Some(site) = explicit {
@@ -239,37 +239,33 @@ pub(crate) fn bound(
         check::BoundRoot::Explicit(check::ElfRoot::Entry(
             GuestSite::resolve(image.abi(), PcSelector { pc, context: Some(ctx) })?))
     } else { root };
-    let baseline = BoundImage { receipts: None, ..*image };
     let pruning_only = matches!(request.kind, Kind::Smt) && request.value.is_none();
-    let selected_image = if pruning_only { &baseline } else { image };
     let (isa, abi_name) = abi_name(image.image);
     let abi = image.abi();
-    let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
+    let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram || image.receipts.is_some(), settings.aligned, settings.mxcsr);
     let synthesize = settings.synthesize;
-    selected_image.with_subject(selected_target, settings, false, |subject, arch, budget| {
+    image.with_subject(selected_target, settings, false, |subject, arch, budget| {
         if let Some(site) = explicit && subject.entry.is_none_or(|at| !site.matches(at)) {
             return Err(format!("entry {target:?} disagrees with the executable mapping"));
         }
         let at = request.site.map(|site| match request.kind {
-            Kind::GuardedReturn => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::GuardedReturn | Kind::L3 => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Call),
             Kind::Smt if pruning_only => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
             Kind::Smt => match site_pc(abi, site)? {
                 Some(pc) => check::pc_site(&subject.provenance, subject.prepared.facts(), pc).map(|(block, _)| block),
                 None => subject.resolve_query_block(site, abi),
             },
-            Kind::L3 | Kind::IndirectSite => unreachable!("not a check subject"),
+            Kind::IndirectSite => unreachable!("not a check subject"),
         }).transpose()?;
         let open = check::open_transfer(subject, abi)?;
         let scope = Scope::new(&subject.prepared, limits).with_solver_budget(budget);
         let scope = if replay == 0 { scope } else { scope.with_replay_steps(replay) };
         let scope = if ordinary_ram { scope } else { scope.without_ram_values() };
-        let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
-        let scope = if subject.summarized.is_empty() { scope } else { scope.with_receipt_projection() };
-        let empty = BoundSummaries::default();
-        let receipts = image.bound_summaries.unwrap_or(&empty);
+        let scope = if let Some(calls) = &subject.calls { scope.with_calls(calls)? } else { scope };
         let (observations, note) = match request.kind {
-            Kind::GuardedReturn => (guarded(subject, arch, image, receipts, at, open)?, "Postconditions constrain normal returns only; they do not supply call or result witnesses."),
-            Kind::L3 | Kind::IndirectSite => unreachable!("not a check subject"),
+            Kind::GuardedReturn | Kind::L3 => (check::binding_report(subject, &scope, open.map(|o|o.reason), at)?,
+                "Normal-return projections constrain the checked domain only. Residual paths keep original semantics; a model is not a replayed witness."),
+            Kind::IndirectSite => unreachable!("not a check subject"),
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
                     if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
@@ -298,12 +294,12 @@ pub(crate) fn bound(
             "contract":{"isa":isa, "abi":abi_name, "frame":format!("{frame:?}"),
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
                 "assume_aligned_loads":aligned, "assume_default_mxcsr":mxcsr,
-                "guarded_receipt_relations":subject.guarded_calls.is_some(), "scalar_receipt_projection":!subject.summarized.is_empty(),
+                "checked_applications":subject.calls.is_some(),
                 "open_cfg_at":open.and_then(|cause| cause.source).map(Pc::from), "open_cfg_reason":open.map(|cause| cause.reason),
                 "open_cfg_target":open.and_then(|cause| cause.call).map(|call| Pc::from(call.original_target)),
                 "open_cfg_linked_target":open.and_then(|cause| cause.call).filter(|call| call.original_target != call.linked_target)
                     .map(|call| Pc::from(call.linked_target))},
-            "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at)),
+            "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at, subject.calls.is_some())), 
             "observations":observations, "note":note}))
     }).map(Report::live)
 }
@@ -329,65 +325,6 @@ fn facts(facts: AbsVal) -> Value {
     json!({"width":facts.width().bits(), "unsigned":facts.unsigned(), "signed":facts.signed(), "known_bits_zero_one":facts.known_bits()})
 }
 
-fn identity(record: &VerifiedSummary) -> Value {
-    json!({"entry":record.entry,"image_sha1":record.image_sha1,"body_sha1":record.body_sha1,
-        "spec_sha1":record.spec_sha1,"receipt_sha1":record.receipt_sha1,"verification":record.verification,
-        "proof_replayed":false})
-}
-
-fn register(arch: &dyn Lifter, reg: RegId) -> String {
-    arch.register(reg).map_or_else(|| format!("reg{}", reg.0), |desc| desc.name.to_owned())
-}
-
-fn guarded(subject: &Subject<'_, '_>, arch: &dyn Lifter, image: &BoundImage<'_, '_>, receipts: &BoundSummaries,
-    at: Option<BlockId>, open: Option<OpenCfg>,
-) -> Result<Vec<Value>, String> {
-    if receipts.is_empty() { return Ok(Vec::new()); }
-    let prepared = &subject.prepared;
-    // The synthetic divisor operand is for the solver. Ordinary SSA value analysis
-    // does not resolve a physical ReadReg from earlier writes of that register.
-    let caller = ir_analysis::value::analyze_call_registers(prepared.function(), prepared.readonly(), &|_, _| false)?;
-    let admitted = subject.guarded_calls.as_ref().map(|calls| calls.calls());
-    let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
-    Ok(prepared.function().blocks.iter().enumerate().filter_map(|(n, block)| {
-        let id = BlockId(n as u32);
-        if at.is_some_and(|at| at != id) { return None; }
-        let callee = destination(&block.term)?;
-        let record = &receipts.get(&callee)?.record;
-        let claim = record.guarded_return?;
-        let name = catalog.as_ref().and_then(|catalog| catalog.get(&callee)).map_or_else(|| format!("{:#x}", callee.pc), |(name, _)| name.clone());
-        let call = admitted.and_then(|calls| calls.get(&id));
-        let divisor = register(arch, RegId(claim.divisor));
-        let result = register(arch, RegId(claim.result));
-        let caller_facts = caller.register(id, RegId(claim.divisor))
-            .or_else(|| arch.register(RegId(claim.divisor)).map(|reg| AbsVal::top(reg.width)));
-        let unsigned = caller_facts.and_then(AbsVal::unsigned);
-        let zero = match (unsigned, caller_facts.and_then(AbsVal::known_bits)) {
-            (Some((0, 0)), _) => "always_zero",
-            (Some((1.., _)), _) | (_, Some((_, 1..))) => "excluded",
-            (Some((0, _)), _) => "may_be_zero",
-            _ => "not_ruled_out",
-        };
-        let discharge = if call.is_none() { "receipt_not_admitted_at_site" }
-            else if !subject.prepared.facts().reachable(id) { "statically_unreachable" }
-            else if unsigned.is_some_and(|(lo, _)| lo >= claim.min) { "discharged" }
-            else if unsigned.is_some_and(|(_, hi)| hi < claim.min) { "guard_false" }
-            else { "not_discharged" };
-        let outer = if discharge == "discharged" { unsigned.map(|(_, hi)| [0, hi - 1]) } else { None };
-        let discharge = if open.is_some() && discharge == "discharged" { "discharged_in_lifted_cfg" } else { discharge };
-        Some(json!({"block":id.0, "pc":pc(&subject.provenance,id), "callee":name, "callee_entry":Pc::from(callee),
-            "receipt":identity(record), "receipt_admitted":call.is_some(), "proof_class":"exact_guarded_receipt",
-            "divisor_register":divisor, "result_register":result, "entry_divisor_min":claim.min,
-            "required_guards":record.contract.preconditions, "stack_contract":record.contract.stack,
-            "postcondition":format!("on normal return, {result} <u entry {divisor} when entry {divisor} >=u {}", claim.min),
-            "caller_divisor_facts":caller_facts.map(facts), "zero_divisor":zero, "discharge":discharge,
-            "guarded_result_outer_unsigned":outer.filter(|_| open.is_none()),
-            "lifted_cfg_guarded_result_outer_unsigned":outer.filter(|_| open.is_some()),
-            "guard_scope":if open.is_some() { "lifted_cfg_only" } else { "admitted_subject" },
-            "site_reachability":"undetermined"}))
-    }).collect())
-}
-
 fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: &str,
     selector: Option<&str>, settings: &BoundOptions,
 ) -> Result<Value, String> {
@@ -399,8 +336,6 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
 
     let (isa, abi_name) = abi_name(image.image);
     let (mut summaries, mut immutable) = (Vec::new(), false);
-    let empty = BoundSummaries::default();
-    let receipts = image.bound_summaries.unwrap_or(&empty);
     let resources = Resources { index: None, project: image.project_data, proved: None, overlay: None, trace: None };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
@@ -409,7 +344,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     let solver = ir_sat::path::SolverBudget::new(limits.max_calls, limits.max_ticks);
     let options = Options::bound(crate::format::Format::Json, settings.mxcsr, settings.aligned);
     render_with_audit(&mut std::io::sink(), image.image, session, target, options, resources,
-        Some(Audit { bound: receipts, solver: &solver, output: &mut output }))?;
+        Some(Audit { solver: &solver, output: &mut output }))?;
     let [strict, private] = output.ok_or("presentation did not produce both L3 projections")?;
     let selected = selector.map(|text| l3_selector(image.abi(), &private, text)).transpose()?;
     let function = private.function.name.clone();
@@ -451,15 +386,14 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
                 Image::Pe(image) => image.functions.get(&at),
                 Image::Real { .. } | Image::N64 { .. } => catalog.as_ref()?.get(&at),
             }).map(|(name, _)| name.as_str());
-            let record = callee.and_then(|at| receipts.get(&at)).map(|summary| &summary.record);
             let observation = continuation.map(|continuation| json!({"block":continuation.block.0,
                 "register_ids":continuation.registers.iter().map(|reg| reg.0).collect::<Vec<_>>(),
                 "host_observations":continuation.host_observations}));
             rows.push(json!({"block":block.0,"pc":source.map(Pc::from), "callee":symbol,"callee_entry":callee.map(Pc::from),
                 "projection":name,"projection_contract":projection.contract(), "decision":decision,"reason":reason,
-                "receipt":record.map(identity), "register_stack_bus_contract":record.map(|record| &record.contract),
+                "receipt":Value::Null, "register_stack_bus_contract":Value::Null,
                 "continuation_observation":observation,
-                "footprint":record.map(|record| &record.footprint)}));
+                "footprint":Value::Null}));
         }
     }
     let (calls, ticks) = solver.work();
@@ -469,7 +403,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         "contract":{"isa":isa,"abi":abi_name,"frame":"per_projection",
             "view":"canonical_discovery_l1","ordinary_ram":false,"immutable_image_reads":immutable,
             "assume_aligned_loads":settings.aligned,"assume_default_mxcsr":settings.mxcsr,
-            "guarded_receipt_relations":false,"scalar_receipt_projection":false},
+            "checked_applications":false},
         "selected_source":selected.map(|(pc, context)| json!({"pc":format!("{pc:#x}"),"context":context.map(|ctx| ctx.0)})),
         "discovery_solver":{"calls":calls,"ticks":ticks,"max_calls":limits.max_calls,"max_ticks":limits.max_ticks,
             "budget_exhausted":calls_left == 0 || ticks_left == 0},
@@ -557,8 +491,8 @@ fn bounds(subject: &Subject<'_, '_>, arch: &dyn Lifter, scope: &Scope<'_, '_>, a
         "stopped":report.stopped.map(|why| why.to_string())}))
 }
 
-fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockId>) -> Value {
-    json!({"mode":"independent_check_subject","presentation_rewrite":false,"composes_project_receipts":false,
+fn pruning_policy(limits: ir_sat::path::Limits, replay: usize, at: Option<BlockId>, composes: bool) -> Value {
+    json!({"mode":"independent_check_subject","presentation_rewrite":false,"composes_project_receipts":composes,
         "selection":if at.is_some() { "selected_branch" } else { "branches_then_constant_definitions" },
         "max_candidate_sites": if at.is_some() { 1 } else { prune::Budget::default().sites },
         "limits":{"max_blocks":limits.max_blocks,"max_ops":limits.max_ops,"max_calls":limits.max_calls,
@@ -576,14 +510,24 @@ fn pruning(subject: &Subject<'_, '_>, scope: &Scope<'_, '_>, abi: &Abi<'_>, at: 
             None => Vec::new(),
         });
     }
-    let context = subject.entry.map(|at| at.context);
-    let plan = if let Some(at) = at {
-        prune::plan_branch(scope, &subject.provenance, abi, context, at)?
+    let mut decisions = Vec::new();
+    if subject.calls.is_some() {
+        for (i,b) in scope.function().blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            if at.is_none_or(|a| a == id) && matches!(b.term, Term::BranchIf { .. })
+                && let Some(live) = prune::constant_branch(scope,id)? { decisions.push((id,live)); }
+        }
     } else {
-        prune::plan(scope, &subject.provenance, abi, prune::Budget::default().sites, context)?
-    };
+        let context = subject.entry.map(|at| at.context);
+        let plan = if let Some(at) = at {
+            prune::plan_branch(scope, &subject.provenance, abi, context, at)?
+        } else {
+            prune::plan(scope, &subject.provenance, abi, prune::Budget::default().sites, context)?
+        };
+        decisions.extend(plan.branch_decisions());
+    }
     let mut rows = Vec::new();
-    for (block, live_yes) in plan.branch_decisions().filter(|(block, _)| at.is_none_or(|at| at == *block)) {
+    for (block, live_yes) in decisions {
         let Term::BranchIf { yes, no, .. } = &scope.function().blocks[block.0 as usize].term else { unreachable!("pruning emits branches only"); };
         let rejected = if live_yes { no.block } else { yes.block };
         rows.push(json!({"block":block.0,"pc":pc(&subject.provenance,block),"decision":"pruned_edge",
@@ -682,31 +626,8 @@ pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat
                             }
                         }
                     }
-                    "guarded-return" => {
-                        writeln!(out, ": {}: {}", row["callee"].as_str().unwrap_or("indirect call"), row["postcondition"].as_str().unwrap_or("unknown"))?;
-                        writeln!(out, "    Required: divisor >= {}; guards: {}; stack: {}",
-                            row["entry_divisor_min"], row["required_guards"], row["stack_contract"])?;
-                        let reg = row["divisor_register"].as_str().unwrap_or("register");
-                        let interval = &row["caller_divisor_facts"]["unsigned"];
-                        let known = match (interval[0].as_u64(), interval[1].as_u64()) {
-                            (Some(lo), Some(hi)) if lo == hi => format!("{reg} = {lo}"),
-                            (Some(lo), Some(hi)) => format!("{reg} in [{lo}, {hi}]"),
-                            _ => format!("{reg} has no unsigned interval"),
-                        };
-                        let zero = row["zero_divisor"].as_str().unwrap_or("unknown");
-                        let decision = row["discharge"].as_str().unwrap_or("unknown").replace('_', " ");
-                        if zero == "may_be_zero" || zero == "not_ruled_out" {
-                            writeln!(out, "    Known: divisor may be zero ({known}); {decision}")?;
-                        } else {
-                            writeln!(out, "    Known: {known}; {decision}")?;
-                        }
-                        if !row["guarded_result_outer_unsigned"].is_null() {
-                            writeln!(out, "    guarded normal-return result: {}", row["guarded_result_outer_unsigned"])?;
-                        } else if !row["lifted_cfg_guarded_result_outer_unsigned"].is_null() {
-                            writeln!(out, "    guarded normal-return result in the lifted CFG only: {}", row["lifted_cfg_guarded_result_outer_unsigned"])?;
-                        } else if row["guard_scope"] == "lifted_cfg_only" {
-                            writeln!(out, "    call-site facts describe the lifted CFG only")?;
-                        }
+                    "guarded-return" | "l3-projection" if !row["binding"].is_null() => {
+                        writeln!(out, ": {}", detail(row))?;
                     }
                     "l3-projection" => {
                         writeln!(out, ": {} {}: {}", row["projection"], row["decision"], row["reason"].as_str().unwrap_or("unknown"))?;

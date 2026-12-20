@@ -48,9 +48,8 @@ scaffold_machine suggests editable contracts from the bound index alone.
 opt_ir, eval_ir and compare_functions accept verified inline L1 IR (up to 256 KiB each) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
---project binds the inspection project and exact check receipts to the startup image.
-MCP startup does not admit executable summary projects on ELF, PE or N64, or
-N64 projects that declare immutable-boot-ranges.
+--project binds one immutable v3 proof session or an inspection project to
+an ELF, PE, GBA or N64 startup image. N64 immutable-boot-ranges require inspection.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 runtime_plan_probes uses only a startup --index and does not run an executable.
 --allow-live-runtime executes the startup --elf as a real Linux x86-64 OS process

@@ -52,7 +52,8 @@ fn reachability_is_proved_or_witnessed() -> Result<(), String> {
     let [impossible, large] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(1))?, reach(scope, BlockId(3))?]))?
         .try_into().map_err(|_| "two verdicts")?;
     assert_eq!(impossible, Verdict::Proved);
-    let Verdict::Witnessed(Witness { params, .. }) = large else { return Err(format!("{large:?}")) };
+    let Verdict::Witnessed(replayed) = large else { return Err(format!("{large:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert!(params[0].low_u64() > 200, "{params:?}");
     Ok(())
 }
@@ -99,9 +100,10 @@ fn wide_witnesses_keep_every_bit() -> Result<(), String> {
     }")?;
     let image = ReadOnlyImage::new(&[])?;
     let [hit] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(1))?]))?.try_into().map_err(|_| "one verdict")?;
-    let Verdict::Witnessed(Witness { params, .. }) = hit else { return Err(format!("{hit:?}")) };
+    let Verdict::Witnessed(replayed) = hit else { return Err(format!("{hit:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     let width = Width::new(128).ok_or("width")?;
-    assert_eq!(params, [Bits::parse(width, "0x10000000000000000")?]);
+    assert_eq!(params.as_slice(), [Bits::parse(width, "0x10000000000000000")?]);
     Ok(())
 }
 
@@ -117,7 +119,8 @@ fn assertions_are_proved_or_refuted_with_the_value() -> Result<(), String> {
         assert(scope, BlockId(3), &value(0), Cmp::Ugt, Rhs::constant(200))?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved);
-    let Verdict::Witnessed(Witness { values, params, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Verdict::Witnessed(replayed) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Witness { values, params, .. } = replayed.candidate();
     let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert_eq!(v.low_u64(), 1);
     assert_eq!(params[0].low_u64() % 2, 1, "odd squares are 1 modulo 4");
@@ -184,7 +187,8 @@ fn immutable_table_loads_are_rom_reads() -> Result<(), String> {
         assert(scope, BlockId(0), &entry, Cmp::Ne, Rhs::constant(2))?,
     ]))?;
     assert_eq!(results[0], Verdict::Proved, "the largest entry is 3 * 255 + 1");
-    let Verdict::Witnessed(Witness { params, values, .. }) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Verdict::Witnessed(replayed) = &results[1] else { return Err(format!("{:?}", results[1])) };
+    let Witness { params, values, .. } = replayed.candidate();
     let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert_eq!((params[0].low_u64(), v.low_u64()), (77, 232));
     assert_eq!(results[2], Verdict::Proved, "no entry is 2");
@@ -271,10 +275,12 @@ fn private_stack_stores_keep_later_queries_exact() -> Result<(), String> {
         assert(scope, BlockId(1), &value(0), Cmp::Ugt, Rhs::constant(200))?,
     ]);
     let [reached, proved, refuted] = frame_verdicts(&f, true, queries)?.try_into().map_err(|_| "three verdicts")?;
-    let Verdict::Witnessed(Witness { params, .. }) = reached else { return Err(format!("{reached:?}")) };
+    let Verdict::Witnessed(replayed) = reached else { return Err(format!("{reached:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert!(params[0].low_u64() > 100, "{params:?}");
     assert_eq!(proved, Verdict::Proved);
-    let Verdict::Witnessed(Witness { values, .. }) = refuted else { return Err(format!("{refuted:?}")) };
+    let Verdict::Witnessed(replayed) = refuted else { return Err(format!("{refuted:?}")) };
+    let Witness { values, .. } = replayed.candidate();
     let [v] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert!((101..=200).contains(&v.low_u64()), "{v:?}");
     // Spilled and reloaded: exact through the frame, an unmodeled load without it.
@@ -284,7 +290,8 @@ fn private_stack_stores_keep_later_queries_exact() -> Result<(), String> {
     ))?;
     let [exact] = frame_verdicts(&reload, true, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    let Verdict::Witnessed(Witness { params, .. }) = exact else { return Err(format!("{exact:?}")) };
+    let Verdict::Witnessed(replayed) = exact else { return Err(format!("{exact:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert!(params[0].low_u64() > 100, "{params:?}");
     let [unmodeled] = frame_verdicts(&reload, false, |scope| Ok(vec![reach(scope, BlockId(1))?]))?
         .try_into().map_err(|_| "one verdict")?;
@@ -621,6 +628,7 @@ fn a_private_return_reload_does_not_taint_the_value_join() -> Result<(), String>
     let verdict = assert(&scope, at, &out, Cmp::Ult, Rhs::constant(376))?;
     let Verdict::Witnessed(witness) = verdict else { return Err(format!("{verdict:?}")); };
     assert_eq!(witness.values[0].low_u64(), 376);
+    let witness = witness.into_candidate();
     let base = witness.registers[&RegId(13)].low_u64() - 4;
     let mut ram = Ram { base, bytes: vec![0; 4], regs: witness.registers };
     let executable = Executable::new(&f)?;
@@ -668,7 +676,8 @@ fn signed(bits: &Bits) -> i128 {
 
 /// The one compared value of a counterexample.
 fn counterexample(verdict: &Verdict) -> Result<Bits, String> {
-    let Verdict::Witnessed(Witness { values, .. }) = verdict else { return Err(format!("{verdict:?}")) };
+    let Verdict::Witnessed(replayed) = verdict else { return Err(format!("{verdict:?}")) };
+    let Witness { values, .. } = replayed.candidate();
     let [value] = values.as_slice() else { return Err(format!("{values:?}")) };
     Ok(value.clone())
 }
@@ -768,7 +777,8 @@ fn values_compare_with_values_of_their_width_in_scope() -> Result<(), String> {
     ]))?;
     assert_eq!(results[..2], [Verdict::Proved, Verdict::Proved], "{results:?}");
     assert_eq!(results[3], Verdict::Proved, "{results:?}");
-    let Verdict::Witnessed(Witness { values, params, .. }) = &results[2] else { return Err(format!("{:?}", results[2])) };
+    let Verdict::Witnessed(replayed) = &results[2] else { return Err(format!("{:?}", results[2])) };
+    let Witness { values, params, .. } = replayed.candidate();
     let [x, y] = values.as_slice() else { return Err(format!("{values:?}")) };
     assert!(x.low_u64() < y.low_u64() && signed(x) >= signed(y), "{x:?} {y:?}");
     assert_eq!((&params[0], &params[1]), (x, y), "both values are the entry parameters");
@@ -963,7 +973,8 @@ fn floating_point_paths_are_exact() -> Result<(), String> {
         assert(scope, other, &value(2), Cmp::Ult, Rhs::constant(4))?,
         assert(scope, other, &value(8), Cmp::Eq, Rhs::constant(0))?,
     ]))?;
-    let Verdict::Witnessed(Witness { params, .. }) = &results[0] else { return Err(format!("{:?}", results[0])) };
+    let Verdict::Witnessed(replayed) = &results[0] else { return Err(format!("{:?}", results[0])) };
+    let Witness { params, .. } = replayed.candidate();
     let lt = |a: &Bits, b: &Bits| {
         let op = ir_core::ast::Op::Fp(ir_core::ast::FpInst {
             kind: ir_core::ast::FpKind::Lt,
@@ -977,7 +988,8 @@ fn floating_point_paths_are_exact() -> Result<(), String> {
     assert_eq!(lt(&params[0], &params[1]), Ok(true), "{params:?}");
     assert_eq!(results[1..4], [Verdict::Proved, Verdict::Proved, Verdict::Proved], "{results:?}");
     // An inexact sum raises inexact.
-    let Verdict::Witnessed(Witness { values, .. }) = &results[4] else { return Err(format!("{:?}", results[4])) };
+    let Verdict::Witnessed(replayed) = &results[4] else { return Err(format!("{:?}", results[4])) };
+    let Witness { values, .. } = replayed.candidate();
     assert_ne!(values[0].low_u64(), 0);
     Ok(())
 }
@@ -1001,7 +1013,8 @@ fn unused_floating_point_results_still_trap() -> Result<(), String> {
     let [high, low] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(1))?, reach(scope, BlockId(2))?]))?
         .try_into().map_err(|_| "two verdicts")?;
     assert_eq!(high, Verdict::Proved, "a rounding mode above 3 traps first");
-    let Verdict::Witnessed(Witness { params, .. }) = low else { return Err(format!("{low:?}")) };
+    let Verdict::Witnessed(replayed) = low else { return Err(format!("{low:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert!(params[0].low_u64() < 4, "{params:?}");
     Ok(())
 }
@@ -1095,7 +1108,8 @@ fn witnesses_carry_input_replies() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let [reached] = verdicts(&f, &image, |scope| Ok(vec![reach(scope, BlockId(0))?]))?
         .try_into().map_err(|_| "one verdict")?;
-    let Verdict::Witnessed(Witness { inputs, .. }) = reached else { return Err(format!("{reached:?}")) };
+    let Verdict::Witnessed(replayed) = reached else { return Err(format!("{reached:?}")) };
+    let Witness { inputs, .. } = replayed.candidate();
     let [reply] = inputs.as_slice() else { return Err(format!("{inputs:?}")) };
     assert_eq!((reply.site, reply.source), ((BlockId(0), 0), 1));
     assert!(reply.value.low_u64() < 4, "{reply:?}");
@@ -1251,7 +1265,8 @@ fn edges_past_guaranteed_traps_are_never_taken() -> Result<(), String> {
     }}"))?;
     let image = ReadOnlyImage::new(&[])?;
     let [done] = verdicts(&looped, &image, |scope| Ok(vec![reach(scope, BlockId(3))?]))?.try_into().map_err(|v| format!("{v:?}"))?;
-    let Verdict::Witnessed(Witness { params, .. }) = &done else { return Err(format!("{done:?}")) };
+    let Verdict::Witnessed(replayed) = &done else { return Err(format!("{done:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert_eq!(params[0].low_u64(), 0);
 
     // The trapping arm feeds the join directly, or through a block only it reaches.
@@ -1302,7 +1317,8 @@ fn blocks_past_guaranteed_traps_cost_no_slice_work() -> Result<(), String> {
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, None, false)?;
     let scope = Scope::new(&prepared, limits);
     let done = reach(&scope, BlockId(3))?;
-    let Verdict::Witnessed(Witness { params, .. }) = &done else { return Err(format!("{done:?}")) };
+    let Verdict::Witnessed(replayed) = &done else { return Err(format!("{done:?}")) };
+    let Witness { params, .. } = replayed.candidate();
     assert_eq!(params[0].low_u64(), 0);
     Ok(())
 }

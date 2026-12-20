@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use ir_analysis::frame::{Frame, FrameContract, Slot, SlotKind, SlotLifetime};
 
 use ir_core::{
-    ast::{Access, Bits, BlockId, ContextId, Endian, Operand, RegId, Term, Width},
+    ast::{Access, Bits, BlockId, ContextId, Endian, Op, Operand, RegId, Term, Width},
     provenance::{Address, Site},
 };
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
@@ -11,7 +11,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Model, Term as Expr};
 
 use super::{Scope, Unknown, Witness, entry_witness};
-use crate::path::query::Queries;
+use crate::{path::query::Queries, receipt::{InvocationStack, Refusal}};
 
 #[derive(Clone, Copy)]
 pub(super) enum Point {
@@ -38,7 +38,7 @@ pub(crate) struct Observation<'a, 'f, 'i> {
     pub site: Site,
     pub operands: &'a [&'a Operand],
     pub entry: &'a [(RegId, Expr)],
-    pub inputs: &'a [((BlockId, usize), u32, Expr)],
+    pub inputs: &'a [crate::path::InputTerm],
     pub memory: &'a std::collections::BTreeMap<u64, Expr>,
     pub ram_reads: &'a [(Expr, Expr)],
     pub params: &'a [Expr],
@@ -66,6 +66,17 @@ impl Observation<'_, '_, '_> {
             .map_err(Unknown::Replay)?;
         Ok(witness)
     }
+}
+
+/// Publish a pair only after both observations have survived the common
+/// entry completion. The supplied entry is replayed without further choices.
+pub(crate) fn validated_pair(scope: &Scope<'_, '_>, executable: &Executable<'_>, site: Site,
+    output: &Operand, first: Witness, second: Witness, value_pair: bool) -> Result<(super::ReplayedWitness,super::ReplayedWitness),Unknown> {
+    let observes = Outputs { operands: &[output], registers: &[] };
+    check_point(scope,executable,Point::Observe(site),observes,&first,Initial::Recorded).map_err(Unknown::Replay)?;
+    let (point, outputs) = if value_pair { (Point::Observe(site), observes) } else { (Point::ReturnWithout(site),Outputs::default()) };
+    check_point(scope,executable,point,outputs,&second,Initial::Recorded).map_err(Unknown::Replay)?;
+    Ok((super::ReplayedWitness(first),super::ReplayedWitness(second)))
 }
 
 /// Check a projected model against execution of the original, unsliced function.
@@ -102,19 +113,13 @@ fn capture(
 ) -> Result<(), String> {
     let mut registers = BTreeMap::new();
     let mut memory = BTreeMap::new();
-    let mut inputs = Vec::new();
-    // A single modeled execution may choose an explicit host: byte RAM and
-    // zero replies for unused input callbacks. A pair can complete only RAM
-    // under the shared RAM contract, never independently choose callbacks.
     let initial = Initial::Complete {
         registers: &mut registers,
         memory: matches!(completion, Completion::Ram | Completion::Host).then_some(&mut memory),
-        inputs: matches!(completion, Completion::Host).then_some(&mut inputs),
     };
     check_point(scope, executable, point, outputs, witness, initial)?;
     witness.registers.extend(registers);
     witness.memory.extend(memory);
-    witness.inputs.extend(inputs);
     Ok(())
 }
 
@@ -128,9 +133,8 @@ fn check_point(
     initial: Initial<'_>,
 ) -> Result<(), String> {
     let site = point.site();
-    let ignore_havoc = scope.receipt_projection && !matches!(point, Point::ReturnWithout(_));
     let entry = (witness, private_slots(scope, witness)?);
-    let actual = observe(scope, executable, point, outputs, entry, initial, (ignore_havoc, |_: &[Bits]| true))?;
+    let actual = observe(scope, executable, point, outputs, entry, initial, |_: &[Bits]| true)?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -143,6 +147,7 @@ fn private_frame<'a>(scope: &Scope<'a, '_>) -> Option<&'a Frame> {
 
 /// Record an aligned, canonical entry SP when the projection doesn't use it.
 pub(crate) fn complete_stack(scope: &Scope<'_, '_>, witness: &mut Witness) {
+    if let Some(plan) = scope.calls { plan.complete_stack(witness); }
     let Some(frame) = private_frame(scope) else { return };
     let (Some(reg), Some(width), Some(align)) =
         (frame.stack_pointer(), frame.stack_pointer_width(), frame.stack_alignment())
@@ -168,6 +173,9 @@ pub(super) fn sample(
         w.registers.insert(reg, Bits::from_u64(range.width(), seed));
     }
     complete_stack(scope, &mut w);
+    if let Some(plan) = scope.calls {
+        for (reg,width) in plan.registers() { w.registers.entry(reg).or_insert_with(|| Bits::from_u64(width,seed)); }
+    }
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let ir_core::ast::Op::ReadReg(reg, width) = inst.op {
             w.registers.entry(reg).or_insert_with(|| Bits::from_u64(width, seed));
@@ -177,13 +185,13 @@ pub(super) fn sample(
         w.registers.entry(reg).or_insert_with(|| Bits::from_u64(width, seed));
     }
     let mut initialized = BTreeMap::new();
-    let initial = if scope.ordinary_ram() || private_frame(scope).is_some() {
+    let initial = if scope.calls.is_some() || scope.ordinary_ram() || private_frame(scope).is_some() {
         Initial::SampleRam(fill, &mut initialized)
     } else {
         Initial::Recorded
     };
     let slots = private_slots(scope, &w).ok()?;
-    w.values = observe(scope, executable, point, outputs, (&w, slots), initial, (false, |_: &[Bits]| true)).ok()?;
+    w.values = observe(scope, executable, point, outputs, (&w, slots), initial, |_: &[Bits]| true).ok()?;
     w.memory = initialized;
     Some(w)
 }
@@ -209,10 +217,9 @@ pub(super) fn from_cut_model(
     let initial = Initial::Complete {
         registers: &mut registers,
         memory: (scope.ordinary_ram() || private_frame(scope).is_some()).then_some(&mut memory),
-        inputs: None,
     };
     let outputs = Outputs { operands, registers: &[] };
-    witness.values = observe(scope, &executable, point, outputs, (&witness, slots), initial, (false, accept)).ok()?;
+    witness.values = observe(scope, &executable, point, outputs, (&witness, slots), initial, accept).ok()?;
     witness.registers.extend(registers);
     witness.memory = memory;
     Some(witness)
@@ -223,7 +230,6 @@ enum Initial<'a> {
     Complete {
         registers: &'a mut BTreeMap<RegId, Bits>,
         memory: Option<&'a mut BTreeMap<u64, u8>>,
-        inputs: Option<&'a mut Vec<super::InputReply>>,
     },
     // Under an ordinary-RAM contract, sample a consistent initial image.
     SampleRam(u8, &'a mut BTreeMap<u64, u8>),
@@ -242,24 +248,22 @@ fn check_entry_ranges(scope: &Scope<'_, '_>, witness: &Witness) -> Result<(), St
 fn observe(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>,
     (witness, private_slots): (&Witness, Vec<PrivateSlot<'_>>), initial: Initial<'_>,
-    (ignore_havoc, accept): (bool, impl Fn(&[Bits]) -> bool),
+    accept: impl Fn(&[Bits]) -> bool,
 ) -> Result<Vec<Bits>, String> {
     check_entry_ranges(scope, witness)?;
     let site = point.site();
     let avoid = matches!(point, Point::ReturnWithout(_));
-    let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();
-    if inputs.len() != witness.inputs.len() {
-        return Err("duplicate modeled input reply site".into());
-    }
     let mut host = Host {
         readonly: scope.readonly(),
         private_slots,
         witness,
-        inputs,
+        cursor: 0,
+        path: Vec::new(),
+        machine: scope.calls.map(|plan| plan.machine()),
+        calls: scope.calls,
         registers: HashMap::new(),
         ram: HashMap::new(),
         initial,
-        ignore_havoc,
         site: Site::Inst(BlockId(0), 0),
         accept_sink: false,
         observed_sink: false,
@@ -269,33 +273,44 @@ fn observe(
             return Err(format!("replay RAM byte conflicts with immutable image at {address:#x}"));
         }
     }
-    let mut machine = executable.start(&witness.params)?;
+    let original = scope.calls.filter(|plan| plan.original() != scope.function()).map(|plan|Executable::new(plan.original())).transpose()?;
+    let mut machine = original.as_ref().unwrap_or(executable).start(&witness.params)?;
+    let mut stack = scope.calls.map(|p| InvocationStack::new(&p.bodies, crate::receipt::ReplayLimits::default().depth));
     let mut entries = 0;
     let mut remaining = scope.replay_steps.unwrap_or(usize::MAX);
     let mut observed = Vec::new();
     while let Some(current) = machine.site() {
         if remaining == 0 { return Err(format!("replay exceeded step budget before {site:?}")); }
         remaining -= 1;
+        let nested = stack.as_ref().is_some_and(InvocationStack::nested);
+        let function = stack.as_ref().map_or_else(|| scope.function(), InvocationStack::function);
         let entry = match current {
             Site::Inst(block, 0) => Some(block),
             Site::Inst(..) => None,
-            Site::Term(block) => scope.function().blocks[block.0 as usize].insts.is_empty().then_some(block),
+            Site::Term(block) => function.blocks[block.0 as usize].insts.is_empty().then_some(block),
         };
         if entry.is_some() {
             entries += 1;
             if entries > scope.limits().max_blocks { return Err(format!("replay exceeded block budget before {site:?}")); }
         }
         host.site = current;
-        let reached = current == site;
-        host.accept_sink = !avoid && matches!((current, site), (Site::Inst(block, i), Site::Term(end))
+        let reached = !nested && current == site;
+        host.accept_sink = !nested && !avoid && matches!((current, site), (Site::Inst(block, i), Site::Term(end))
             if block == end && crate::path::terminal_trap(&scope.function().blocks[block.0 as usize], i));
         host.observed_sink = false;
         let mut expected = None;
         if reached {
             if avoid { return Err(format!("replay reached the observation at {site:?} instead of bypassing it")); }
-            for output in outputs.operands { observed.push(value(&machine, output)?.clone()); }
+            for output in outputs.operands {
+                if let (Some(_), Site::Term(block), Operand::Value(id)) = (&original,site,output)
+                    && let Some(probe) = scope.function().blocks[block.0 as usize].insts[function.blocks[block.0 as usize].insts.len()..]
+                        .iter().find(|i|i.results[0].id == *id)
+                    && let Op::ReadReg(reg,width) = probe.op {
+                    observed.push(host.register(reg,width)?);
+                } else { observed.push(value(&machine, output)?.clone()); }
+            }
             for &(reg, width) in outputs.registers { observed.push(host.register(reg, width)?); }
-            if matches!(point, Point::Before(_)) { return Ok(observed); }
+            if matches!(point, Point::Before(_)) { return host.finish(observed); }
             match site {
                 Site::Inst(..) => host.accept_sink = true,
                 Site::Term(block) => {
@@ -333,14 +348,17 @@ fn observe(
                     _ => return Err(format!("replay observed an unexpected terminator transfer at {site:?}: {step:?}")),
                 }
             }
-            if accept(&observed) { return Ok(observed); }
+            if accept(&observed) { return host.finish(observed); }
             observed.clear();
         }
         if let Step::Exit(exit) = step {
-            if avoid && matches!(exit, Exit::Return(_)) {
-                return Ok(observed);
+            if let Some(stack) = &mut stack
+                && stack.advance(&mut machine, current, &exit, &mut host).map_err(|why| why.to_string())? {
+                continue;
             }
-            // In particular, do not resume a suspended call without callee semantics.
+            if avoid && !nested && (matches!(exit, Exit::Return(_)) || matches!((exit.clone(), current), (Exit::IndirectJump(_),Site::Term(b)) if crate::path::machine_return(scope.frame(),b))) {
+                return host.finish(observed);
+            }
             return Err(format!("replay exited at {current:?} before {site:?}: {exit:?}"));
         }
     }
@@ -414,18 +432,24 @@ struct Host<'a, 'i> {
     readonly: &'a ReadOnlyImage<'i>,
     private_slots: Vec<PrivateSlot<'a>>,
     witness: &'a Witness,
-    inputs: HashMap<(BlockId, usize), &'a super::InputReply>,
+    cursor: usize,
+    path: Vec<crate::receipt::CallOccurrence>,
+    machine: Option<crate::receipt::MachineKind>,
+    calls: Option<&'a crate::receipt::PathPlan>,
     // Record only writes; fall back to explicitly recorded entry state.
     registers: HashMap<RegId, Bits>,
     ram: HashMap<u64, u8>,
     initial: Initial<'a>,
-    ignore_havoc: bool,
     site: Site,
     accept_sink: bool,
     observed_sink: bool,
 }
 
 impl Host<'_, '_> {
+    fn finish(&self, values: Vec<Bits>) -> Result<Vec<Bits>,String> {
+        if self.cursor != self.witness.inputs.len() { return Err("surplus modeled input replies".into()); }
+        Ok(values)
+    }
     fn register(&mut self, id: RegId, width: Width) -> Result<Bits, String> {
         let value = if let Some(value) = self.registers.get(&id).or_else(|| self.witness.registers.get(&id)) {
             value
@@ -460,7 +484,7 @@ impl Host<'_, '_> {
         let end = address + (len - 1) as u64;
         for &PrivateSlot { base, last, slot } in &self.private_slots {
             let sites = if write { &slot.writes } else { &slot.reads };
-            if sites.contains(&self.site) {
+            if self.path.is_empty() && sites.contains(&self.site) {
                 if address != base || end != last {
                     return Err("replay access does not match the private stack slot".into());
                 }
@@ -529,9 +553,35 @@ impl Host<'_, '_> {
     }
 }
 
+impl crate::receipt::BoundaryHost for Host<'_, '_> {
+    fn register_value(&mut self, reg: RegId, width: Width) -> Result<u64, Refusal> {
+        Ok(self.register(reg, width)?.low_u64())
+    }
+    fn internal_link(&self) -> bool {
+        self.calls.is_some()
+    }
+    fn check_pointer(&self, a: u64) -> Result<(), Refusal> {
+        use crate::receipt::MachineKind::*;
+        match self.machine {
+            Some(X86SysVElf64 | X86Win64Pe32Plus) if ((a << 16) as i64 >> 16) as u64 != a => Err(Refusal::AbiMismatch),
+            Some(MipsO32N64) if a as u32 as i32 as u64 != a => Err(Refusal::AbiMismatch),
+            _ => Ok(()),
+        }
+    }
+    fn stack_range(&self, sp: u64, len: u64) -> Result<(), Refusal> {
+        self.check_pointer(sp.checked_add(len-1).ok_or(Refusal::AbiMismatch)?)?;
+        if (0..len).any(|i| self.immutable_byte(sp+i).is_some()) { return Err(Refusal::MappingMismatch); }
+        Ok(())
+    }
+    fn slot(&mut self, sp: u64) -> Result<u64, Refusal> {
+        Ok(self.load(sp, Access { width: Width::B64, endian: Endian::Little, align: 1 })?.low_u64())
+    }
+    fn path(&mut self) -> &mut Vec<crate::receipt::CallOccurrence> { &mut self.path }
+}
+
 impl MachineEnv for Host<'_, '_> {
-    fn havoc(&mut self, width: Width) -> Result<Bits, String> {
-        if self.ignore_havoc { Ok(Bits::from_u64(width, 0)) } else { Err("cannot replay an abstract output".into()) }
+    fn havoc(&mut self, _width: Width) -> Result<Bits, String> {
+        Err("cannot replay an abstract output".into())
     }
 
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
@@ -550,22 +600,12 @@ impl MachineEnv for Host<'_, '_> {
                 let Site::Inst(block, index) = self.site else {
                     return Err("input callback outside an instruction".into());
                 };
-                // Projected replies on other paths need not be consumed. A replay
-                // must have a separate modeled reply for every callback it executes.
-                if let Some(reply) = self.inputs.remove(&(block, index)) {
-                    if reply.source != source || reply.value.width() != width {
-                        return Err(format!("modeled reply does not match input {source} ({width})"));
-                    }
-                    Some(reply.value.clone())
-                } else if let Initial::Complete { inputs: Some(inputs), .. } = &mut self.initial
-                    && !self.witness.inputs.iter().chain(inputs.iter()).any(|reply| reply.site == (block, index))
-                {
-                    let value = Bits::from_u64(width, 0);
-                    inputs.push(super::InputReply { site: (block, index), source, value: value.clone() });
-                    Some(value)
-                } else {
-                    return Err(format!("unrecorded replay input {source} ({width})"));
+                let reply = self.witness.inputs.get(self.cursor).ok_or_else(|| format!("unrecorded replay input {source} ({width})"))?;
+                if reply.site != (block,index) || reply.source != source || reply.value.width() != width || reply.invocation.0.as_ref() != self.path {
+                    return Err(format!("modeled reply does not match input {source} ({width}) at ordinal {}", self.cursor));
                 }
+                self.cursor += 1;
+                Some(reply.value.clone())
             }
             Event::Trap(_) | Event::DeviceWrite(..) if self.accept_sink => {
                 self.observed_sink = true;

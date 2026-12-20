@@ -628,13 +628,22 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
 pub fn proposals(
     dir: &Path,
     root: &Program,
-    mut resolve: impl FnMut(Address) -> Result<Program, Refusal>,
+    resolve: impl FnMut(Address) -> Result<Program, Refusal>,
 ) -> Result<Vec<Request>, Refusal> {
+    inventory(dir, Some(root), resolve)
+}
+
+/// Bind all package roots to an immutable executable before serving queries.
+pub fn session(dir: &Path, resolve: impl FnMut(Address) -> Result<Program, Refusal>) -> Result<Plan, Refusal> {
+    admit(dir, &inventory(dir, None, resolve)?)
+}
+
+fn inventory(dir: &Path, root: Option<&Program>, mut resolve: impl FnMut(Address) -> Result<Program, Refusal>) -> Result<Vec<Request>, Refusal> {
     let mut store = Store::open(dir, false)?;
     let records = store.inventory()?;
     let mut requests = Vec::with_capacity(records.len());
     for (at, s) in records {
-        if let (Origin::Machine(m), Some((image, _, _))) = (root.origin(), s.subject.machine_bytes)
+        if let (Some(Origin::Machine(m)), Some((image, _, _))) = (root.map(Program::origin), s.subject.machine_bytes)
             && m.image.bytes() != &image
         {
             return Err(Refusal::ImageMismatch);

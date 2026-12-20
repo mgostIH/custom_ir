@@ -99,7 +99,7 @@ pub(super) fn replay_seed(
                 witness.registers.insert(id, Bits::parse(reg.width, value)?);
             }
             for input in seed.inputs {
-                witness.inputs.push(ir_sat::check::InputReply { site: (BlockId(input.block), input.inst),
+                witness.inputs.push(ir_sat::check::InputReply { invocation: Default::default(), site: (BlockId(input.block), input.inst),
                     source: input.source, value: Bits::parse(input.width, &input.value)? });
             }
             crate::check::replay_seed(subject, bound.abi(), &seed.target, &witness, max_steps)?;

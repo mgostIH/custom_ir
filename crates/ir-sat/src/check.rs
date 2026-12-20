@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use ir_analysis::{frame::Frame, value::ValueAnalysis, view::PreparedFunction};
-use ir_core::{ast::{BlockId, Bits, Function, Op, Operand, RegId, Term as Terminator, Width}, provenance::Site};
-pub use ir_analysis::view::{GuardedCall, GuardedCalls};
+use ir_core::{ast::{BlockId, Bits, Function, Op, Operand, RegId, Width}, provenance::Site};
+use crate::receipt::PathPlan;
 use ir_passes::ReadOnlyImage;
 use ir_eval::Executable;
 pub use num_bigint::BigInt;
@@ -19,6 +19,42 @@ use crate::path::{
 };
 
 pub(crate) mod replay;
+
+/// Guard decisions are observations of the bound invocation snapshot. They
+/// never authorize a rewrite or provide a concrete execution witness.
+pub struct CallGuard {
+    pub discharge: &'static str,
+    pub constants: Vec<Option<u64>>,
+    pub zero_possible: Vec<Option<bool>>,
+}
+pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,String> {
+    let binding = scope.calls.and_then(|p| p.site(block)).ok_or("no checked call at site")?;
+    let mut result = CallGuard { discharge:"original", constants: vec![], zero_possible: vec![] };
+    if binding.relation().is_none() { return Ok(result); }
+    let regs = binding.guards().iter().map(|&(r,w,..)| (r,w)).collect::<Vec<_>>();
+    let Encode::Projected(p) = path::encode_observation(scope,Site::Term(block),&[],&regs,false,None)? else {
+        result.discharge = "unknown";
+        return Ok(result);
+    };
+    let mut q = Queries::from_budget(p.solver,p.query_budget);
+    let pre = binding.guard(q.terms(),p.outputs.iter().copied());
+    let no = q.terms().not(pre);
+    result.discharge = match q.solve(&[p.guard,no])? {
+        Answer::Unsat => "proved",
+        Answer::Unknown(_) => "unknown",
+        Answer::Sat(_) => "residual_required",
+    };
+    for (&word,&(_,width)) in p.outputs.iter().zip(&regs) {
+        result.constants.push(q.terms().bv_value(word).map(|v|v.low_u64()));
+        let z = q.terms().bv_u64(0,width.bits().into());
+        let equal = q.terms().eq(word,z);
+        result.zero_possible.push(match q.solve(&[p.guard,equal])? {
+            Answer::Unsat => Some(false), Answer::Sat(_) => Some(true), Answer::Unknown(_) => None,
+        });
+    }
+    Ok(result)
+}
+
 pub(crate) mod induction;
 pub use induction::LoopProof;
 mod tactic;
@@ -100,6 +136,18 @@ impl Cmp {
     }
 }
 
+/// Successful validation against the original execution. Exposing a mutable
+/// candidate consumes the certificate, so it cannot accompany modified data.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayedWitness(Witness);
+impl std::ops::Deref for ReplayedWitness {
+    type Target = Witness;
+    fn deref(&self) -> &Witness { &self.0 }
+}
+impl ReplayedWitness {
+    pub fn candidate(&self) -> &Witness { &self.0 }
+    pub fn into_candidate(self) -> Witness { self.0 }
+}
 /// The right-hand side of an assertion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rhs<'a> {
@@ -115,15 +163,14 @@ impl Rhs<'_> {
     }
 }
 
-/// Concrete entry values of a witness execution prefix.
+/// Candidate entry values and expected observations, not proof of execution.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Witness {
     pub params: Vec<Bits>,
     pub registers: BTreeMap<RegId, Bits>,
     /// The checked operands' values, for assertions (the operand, then a compared value).
     pub values: Vec<Bits>,
-    /// Recorded input replies by instruction site; a site runs at most once on
-    /// the witness path. An input read without a recorded reply cannot be replayed.
+    /// Ordered dynamic input stream. Missing, mismatched and surplus replies fail replay.
     pub inputs: Vec<InputReply>,
     /// Initial mutable RAM bytes recorded for replay.
     pub memory: BTreeMap<u64, u8>,
@@ -132,6 +179,7 @@ pub struct Witness {
 /// The reply an input read (`read_input[source, width]` at `site`) gets in a witness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InputReply {
+    pub invocation: crate::receipt::InvocationPath,
     pub site: (BlockId, usize),
     pub source: u32,
     pub value: Bits,
@@ -185,8 +233,7 @@ pub struct Scope<'a, 'i> {
     limits: Limits,
     pub(crate) budget: Option<&'a path::SolverBudget>,
     pub(crate) model_ram_values: bool,
-    pub(crate) guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
-    pub(crate) receipt_projection: bool,
+    pub(crate) calls: Option<&'a PathPlan>,
     pub(crate) replay_steps: Option<usize>,
     synthesis: Option<&'a Synthesis>,
     smt_witness_only: bool,
@@ -196,8 +243,8 @@ pub struct Scope<'a, 'i> {
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
-        Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
-            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false, entry_ranges: &[], continuation_ranges:&[] }
+        Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), calls: None,
+             replay_steps: None, synthesis: None, smt_witness_only: false, entry_ranges: &[], continuation_ranges:&[] }
     }
 
     /// Conditional, not proved, entry premises. Include even lanes outside the
@@ -216,35 +263,13 @@ impl<'a, 'i> Scope<'a, 'i> {
         self
     }
 
-    /// Attach exact receipt relations only to the executable subject they certify.
-    pub fn with_guarded_calls(mut self, calls: &'a GuardedCalls) -> Result<Self, String> {
-        self.guarded_calls = Some(calls.for_subject(self.prepared)?);
-        Ok(self)
-    }
-
-    /// Assume unverified normal-return relations as premises. Proofs become
-    /// conditional on these relations; they never provide concrete witnesses.
-    pub fn with_assumed_guarded_calls(mut self, calls: &'a BTreeMap<BlockId, GuardedCall>) -> Result<Self, String> {
-        for (&at, call) in calls {
-            if !self.function().blocks.get(at.0 as usize).is_some_and(|b| matches!(b.term, Terminator::Call { .. })) {
-                return Err(format!("assumed guarded relation requires a call at bb{}", at.0));
-            }
-            if width_at(self.function(), &call.divisor, at)? != call.width {
-                return Err(format!("assumed guarded relation has the wrong divisor width at bb{}", at.0));
-            }
-        }
-        self.guarded_calls = (!calls.is_empty()).then_some(calls);
+    pub fn with_calls(mut self, calls: &'a PathPlan) -> Result<Self, String> {
+        calls.validate(self.prepared).map_err(|e| e.to_string())?;
+        self.calls = Some(calls);
         Ok(self)
     }
 
     pub(crate) fn identity(&self) -> SubjectIdentity<'i> { SubjectIdentity::new(self.prepared) }
-
-    /// The subject contains receipt clobbers. Only clobbers outside the
-    /// observation's slice may be ignored and replayed with arbitrary values.
-    pub fn with_receipt_projection(mut self) -> Self {
-        self.receipt_projection = true;
-        self
-    }
 
     /// Keep a private frame but decline ordinary-RAM value modeling outside it.
     /// The two-run dependence contract is independent of single-run projection.
@@ -289,7 +314,7 @@ impl<'a, 'i> Scope<'a, 'i> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
     /// Some normal execution from entry reaches the terminator (or violates the assertion).
-    Witnessed(Witness),
+    Witnessed(ReplayedWitness),
     /// No execution within the projection bound reaches the terminator (or violates it).
     Proved,
     /// The slice, the solver or a budget prevented an answer.
@@ -325,7 +350,7 @@ pub struct CheckReport {
     pub verdict: Verdict,
     pub site_reachability: SiteReachability,
     /// A replayed reaching run other than a witness carried by `verdict`.
-    pub reachability_witness: Option<Witness>,
+    pub reachability_witness: Option<ReplayedWitness>,
     /// Why an explicitly requested reachability check could not decide.
     pub reachability_unknown: Option<Unknown>,
     pub loop_proof: Option<LoopProof>,
@@ -334,7 +359,7 @@ pub struct CheckReport {
 #[derive(Default)]
 struct Evidence {
     unreachable: bool,
-    witness: Option<Witness>,
+    witness: Option<ReplayedWitness>,
     proof: Option<LoopProof>,
 }
 
@@ -423,7 +448,7 @@ fn first_visit_witness(scope: &Scope<'_, '_>, point: replay::Point, params: &[&O
         entry: &p.entry, inputs: &p.inputs, memory: &p.entry_memory, ram_reads: &p.ram_reads,
         params: &p.outputs, words: &[] };
     Ok(Some(match observation.validate_point(&query, &model, point, &[]) {
-        Ok(witness) => Verdict::Witnessed(witness),
+        Ok(witness) => Verdict::Witnessed(ReplayedWitness(witness)),
         Err(why) => Verdict::Unknown(why),
     }))
 }
@@ -611,7 +636,7 @@ fn assertion_reachability(
         let executable = Executable::new(f)?;
         if let Some(witness) = replay::sample(scope, &executable, point, replay::Outputs::default(), 0, 0) {
             report.site_reachability = SiteReachability::Witnessed;
-            report.reachability_witness = Some(witness);
+            report.reachability_witness = Some(ReplayedWitness(witness));
         }
     }
     if options.require_reachable && report.site_reachability == SiteReachability::Undetermined {
@@ -729,7 +754,7 @@ fn search(
             if goal.is_none_or(|x| t.bool_value(x) == Some(true)) {
                 Some(w)
             } else {
-                if evidence.witness.is_none() { evidence.witness = Some(w); }
+                if evidence.witness.is_none() { evidence.witness = Some(ReplayedWitness(w)); }
                 None
             }
         })
@@ -741,7 +766,7 @@ fn search(
         let before = tactic::Start::snapshot(scope);
         if let Some(w) = sample(true, evidence) {
             goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
-            return Ok(Verdict::Witnessed(w));
+            return Ok(Verdict::Witnessed(ReplayedWitness(w)));
         }
         let mut first_failure = None;
         if checked == 0 && let Some(hint) = first_visit_witness(scope, point, outputs.operands)? {
@@ -770,14 +795,14 @@ fn search(
                 Ok(Verdict::Proved)
             }
             induction::Decision::Unknown(why) => Ok(Verdict::Unknown(first_failure.unwrap_or(why))),
-            induction::Decision::Witnessed(w) => Ok(Verdict::Witnessed(w)),
+            induction::Decision::Witnessed(w) => Ok(Verdict::Witnessed(ReplayedWitness(w))),
         };
     }
     if let Some(why) = encoded.unknown() {
         return Ok(Verdict::Unknown(why));
     }
     let Encode::Projected(projection) = encoded else { unreachable!("an encoding without a reason is a projection") };
-    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses } = *projection;
+    let Projection { solver, query_budget, guard, outputs: words, exact, imprecise, capped, uncapped, entry, inputs, entry_memory, ram_reads, losses, .. } = *projection;
     let mut q = Queries::from_budget(solver, query_budget);
     evidence.unreachable = q.terms().bool_value(guard) == Some(false);
     let mut goal = vec![guard];
@@ -795,7 +820,7 @@ fn search(
             let observation = replay::Observation { scope, executable: &executable, site, operands: selected,
                 entry: &entry, inputs: &inputs, memory: &entry_memory, ram_reads: &ram_reads, params, words: values };
             return Ok(match observation.validate_point(&q, &model, point, outputs.registers) {
-                Ok(witness) => Verdict::Witnessed(witness),
+                Ok(witness) => Verdict::Witnessed(ReplayedWitness(witness)),
                 Err(why) => Verdict::Unknown(why),
             });
         }
@@ -815,7 +840,7 @@ fn search(
         Answer::Sat(model) => model,
         Answer::Unknown(why) => return Ok(Verdict::Unknown(why)),
     };
-    if scope.model_ram_values && let Some(w) = sample(false, evidence) { return Ok(Verdict::Witnessed(w)); }
+    if (scope.model_ram_values || scope.calls.is_some()) && let Some(w) = sample(false, evidence) { return Ok(Verdict::Witnessed(ReplayedWitness(w))); }
     Ok(Verdict::Unknown(match imprecision(&mut q, &model, &goal, capped, uncapped, &losses)? {
         Imprecision::Independent(loss) => Unknown::Imprecise(loss),
         Imprecision::Capped => Unknown::Budget(Budget::TableBytes),
@@ -827,7 +852,7 @@ pub(crate) fn entry_witness(
     q: &Queries,
     model: &Model,
     entry: &[(RegId, Term)],
-    inputs: &[((BlockId, usize), u32, Term)],
+    inputs: &[path::InputTerm],
     memory: &BTreeMap<u64, Term>,
     params: &[Term],
     values: &[Term],
@@ -838,7 +863,8 @@ pub(crate) fn entry_witness(
         values: values.iter().map(|&word| q.bits(model, word)).collect::<Result<_, _>>()?,
         inputs: inputs
             .iter()
-            .map(|&(site, source, word)| Ok(InputReply { site, source, value: q.bits(model, word)? }))
+            .filter(|(_, _, _, guard, _)| q.holds(model, *guard))
+            .map(|&(site, source, word, _, ref invocation)| Ok(InputReply { invocation: invocation.clone(), site, source, value: q.bits(model, word)? }))
             .collect::<Result<_, String>>()?,
         memory: memory.iter().map(|(&address, &word)| (address, q.value(model, word) as u8)).collect(),
     })
@@ -942,7 +968,7 @@ mod tests {
         let report = assert_formula_report(&scope, at, &clauses, CheckOptions { require_reachable: true })?;
         assert_eq!(report.verdict, Verdict::Proved);
         assert_eq!(report.site_reachability, SiteReachability::Witnessed);
-        let mut witness = report.reachability_witness.ok_or("no in-premise witness")?;
+        let mut witness = report.reachability_witness.ok_or("no in-premise witness")?.into_candidate();
         assert_eq!(witness.registers.get(&reg), Some(&Bits::from_u64(Width::B32, 1)));
         scope.replay_reach(Site::Term(at), &witness)?;
 
@@ -986,26 +1012,6 @@ mod tests {
         let witness = report.reachability_witness.ok_or("no sampled pre-effect witness")?;
         assert_eq!(witness.registers.get(&reg), Some(&Bits::from_u64(Width::B32, 0)));
         scope.replay_reach(site, &witness)
-    }
-
-    #[test]
-    fn explicitly_assumed_guarded_relation_is_a_conditional_proof() -> Result<(), String> {
-        let f = parse("fn @subject() -> bv32 {
-            entry: call 0:bv32, 4:bv32, after
-            after: %out: bv32 = read_reg[0, bv32]
-                   ret %out
-        }")?;
-        let image = ReadOnlyImage::new(&[])?;
-        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
-        let scope = Scope::new(&prepared, Limits::default());
-        let calls = BTreeMap::from([(BlockId(0), GuardedCall {
-            divisor: Operand::Imm(Bits::from_u64(Width::B32, 8)), result: RegId(0), width: Width::B32, minimum: 1,
-        })]);
-        let output = register_at_terminator(&f, BlockId(1), RegId(0))?;
-        let check = |scope: &Scope<'_, '_>| assert(scope, BlockId(1), &output, Cmp::Ult, Rhs::constant(8));
-        assert!(matches!(check(&scope)?, Verdict::Unknown(_)));
-        assert_eq!(check(&scope.with_assumed_guarded_calls(&calls)?)?, Verdict::Proved);
-        Ok(())
     }
 
     #[test]

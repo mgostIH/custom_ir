@@ -174,7 +174,7 @@ impl Engine<'_> {
         }
         Ok(g)
     }
-    fn predicate(
+    pub(super) fn predicate(
         &mut self,
         entry: &State,
         post: Option<&State>,

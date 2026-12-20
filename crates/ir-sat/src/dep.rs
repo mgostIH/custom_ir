@@ -7,7 +7,7 @@ use ir_eval::Executable;
 use sat_smt::{Model, Term, Terms};
 
 use crate::{
-    check::{self, Budget, Cause, Imprecision, Loss, Scope, Unknown, Witness, replay},
+    check::{self, Budget, Cause, Imprecision, Loss, Scope, Unknown, Witness, ReplayedWitness, replay},
     path::{self, Encode, Projection, query::{Answer, Queries}},
 };
 
@@ -31,8 +31,8 @@ pub enum Verdict {
     UnreadRegister,
     /// No execution reaches the observation.
     Unreachable,
-    ValueDependent { first: Witness, second: Box<Witness> },
-    ExecutionDependent { reaches: Witness, exits: Box<Witness> },
+    ValueDependent { first: ReplayedWitness, second: Box<ReplayedWitness> },
+    ExecutionDependent { reaches: ReplayedWitness, exits: Box<ReplayedWitness> },
     Unknown(Unknown),
 }
 
@@ -44,17 +44,19 @@ struct Run {
     params: Vec<Term>,
     word: Option<Term>,
     entry: Vec<(RegId, Term)>,
-    inputs: Vec<((BlockId, usize), u32, Term)>,
+    inputs: Vec<path::InputTerm>,
+    array: Option<Term>,
+    reads: Vec<(Term,Term)>,
     memory: BTreeMap<u64, Term>,
     losses: Vec<(Term, Loss)>,
 }
 
 impl Run {
     fn split(p: Projection<'_>, observes: bool) -> (Self, sat_smt::Solver, path::query::QueryBudget<'_>) {
-        let Projection { mut solver, query_budget, guard, mut outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, losses, .. } = p;
+        let Projection { mut solver, query_budget, guard, mut outputs, imprecise, capped, uncapped, entry, inputs, entry_memory, initial_array, ram_reads, losses, .. } = p;
         let precise = solver.not(imprecise);
         let word = if observes { outputs.pop() } else { None };
-        (Self { guard, precise, capped, uncapped, params: outputs, word, entry, inputs, memory: entry_memory, losses }, solver, query_budget)
+        (Self { guard, precise, capped, uncapped, params: outputs, word, entry, inputs, memory: entry_memory, array: initial_array, reads: ram_reads, losses }, solver, query_budget)
     }
 
     fn word(&self) -> Term {
@@ -62,7 +64,9 @@ impl Run {
     }
 
     fn witness(&self, q: &Queries, model: &Model) -> Result<Witness, String> {
-        check::entry_witness(q, model, &self.entry, &self.inputs, &self.memory, &self.params, self.word.as_slice())
+        let mut witness = check::entry_witness(q, model, &self.entry, &self.inputs, &self.memory, &self.params, self.word.as_slice())?;
+        for &(at, byte) in &self.reads { witness.memory.insert(q.value(model, at), q.value(model, byte) as u8); }
+        Ok(witness)
     }
 }
 
@@ -88,13 +92,13 @@ pub fn analyze_with_register_width(
         // A certified ABI return exits this invocation, even though its target
         // address is not known to the concrete replay.
         let block = BlockId(i as u32);
-        block != at && path::unresolved_exit(&body.term).is_some()
+        block != at && path::unresolved_exit(&body.term, block, scope.calls).is_some()
             && !path::machine_return(scope.frame(), block) && scope.facts().reachable(block)
     });
     let synthetic = unresolved_notification(f, at);
     let input = match input {
         Input::Register(reg, bits) => {
-            let mut observed_width = None;
+            let mut observed_width = scope.calls.and_then(|plan| plan.registers().get(&reg).copied());
             let mut may_read = false;
             for (n, block) in f.blocks.iter().enumerate() {
                 let reachable = scope.facts().reachable(BlockId(n as u32));
@@ -229,7 +233,7 @@ pub fn analyze_with_register_width(
 
 fn unresolved(scope: &Scope<'_, '_>, q: &mut Queries, run: &Run) -> Result<Option<Unknown>, String> {
     let losses = || run.losses.iter().filter(|(_, loss)| match (loss.site, loss.cause) {
-        (Site::Term(_), Cause::Call | Cause::Event) => true,
+        (Site::Term(_), Cause::Call | Cause::Event | Cause::OriginalResidual | Cause::NormalRelation) => true,
         (Site::Term(block), Cause::IndirectExit) => !path::machine_return(scope.frame(), block),
         _ => false,
     });
@@ -306,28 +310,25 @@ fn pair(q: &mut Queries, mut goal: Vec<Term>, a: &Run, b: &Run) -> Result<Answer
 #[allow(clippy::too_many_arguments)]
 fn witnesses(
     scope: &Scope<'_, '_>, at: BlockId, output: &Operand, q: &Queries, model: &Model, a: &Run, b: &Run, input: &Selected,
-) -> Result<(Witness, Witness), Unknown> {
-    // Ordered ReadInput replies are independent overapproximations in the proof
-    // (paths may execute different sites). Do not use such replies to manufacture
-    // different outputs for the same external input stream.
-    if !a.inputs.is_empty() || !b.inputs.is_empty() {
-        return Err(Unknown::Unsupported);
-    }
+) -> Result<(ReplayedWitness, ReplayedWitness), Unknown> {
     let mut first = a.witness(q, model).map_err(Unknown::Replay)?;
     let mut second = b.witness(q, model).map_err(Unknown::Replay)?;
+    // Only the executed prefixes matter. A SAT model that chooses different
+    // callbacks is not a two-run witness under a shared host.
+    if first.inputs != second.inputs {
+        return Err(Unknown::Replay("unrecorded replay input in the common ordered reply stream".into()));
+    }
     input.complete_pair(&mut first, &mut second);
     replay::complete_stack(scope, &mut first);
     replay::complete_stack(scope, &mut second);
     let executable = Executable::new(scope.function()).map_err(Unknown::Replay)?;
     let site = Site::Term(at);
-    let mut scope = *scope;
-    scope.receipt_projection = false;
     let value_pair = b.word.is_some();
-    replay::at(&scope, &executable, site, &[output], &mut first, value_pair).map_err(Unknown::Replay)?;
+    replay::at(scope, &executable, site, &[output], &mut first, value_pair).map_err(Unknown::Replay)?;
     if value_pair {
-        replay::at(&scope, &executable, site, &[output], &mut second, true)
+        replay::at(scope, &executable, site, &[output], &mut second, true)
     } else {
-        replay::returns_without(&scope, &executable, site, &mut second)
+        replay::returns_without(scope, &executable, site, &mut second)
     }.map_err(Unknown::Replay)?;
     // Both replays use the same zero initialization for registers absent from
     // both projections. Publish every such entry choice in both witnesses.
@@ -336,7 +337,7 @@ fn witnesses(
     if !input.only_varies(&first, &second) || (b.word.is_some() && first.values == second.values) {
         return Err(Unknown::Replay("model does not distinguish the selected input and behavior".into()));
     }
-    Ok((first, second))
+    replay::validated_pair(scope,&executable,site,output,first,second,value_pair)
 }
 
 fn range(width: Width, selection: Option<(u16, u16)>) -> Result<(u32, u32), String> {
@@ -426,6 +427,24 @@ fn couple(t: &mut Terms, a: &Run, b: &Run, input: &Selected, goal: &mut Vec<Term
             except(t, a, b, *bits, goal);
         } else {
             goal.push(t.eq(a, b));
+        }
+    }
+    if let (Some(left), Some(right)) = (a.array, b.array) {
+        // The union of the two read sets suffices, including symbolic aliasing:
+        // neither execution can observe an initial byte outside this union.
+        for &(at, _) in a.reads.iter().chain(&b.reads) {
+            let x = t.select(left, at);
+            let y = t.select(right, at);
+            let mut equal = t.eq(x, y);
+            if let Selected::Memory(range) = input {
+                let lo = t.bv_u64(*range.start(),64);
+                let hi = t.bv_u64(*range.end(),64);
+                let l = t.bvule(lo,at);
+                let h = t.bvule(at,hi);
+                let selected = t.and2(l,h);
+                equal = t.or2(selected,equal);
+            }
+            goal.push(equal);
         }
     }
     let mut same_bytes = Vec::new();

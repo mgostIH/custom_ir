@@ -378,11 +378,26 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     }).ok_or("leaf bytes")?;
     let starts: Vec<_> = arch_x86::instruction_starts(code,leaf.pc).map(|pc| ir_core::provenance::Address {pc,..leaf}).collect();
     use ir_sat::receipt::{self, MachineKind, Program};
-    let subject = Program::linked(MachineKind::X86SysVElf64, abi,
-        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, code, leaf, &starts)?;
+    let subject = Program::mapped(MachineKind::X86SysVElf64, abi,
+        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, (&raw,code), leaf, &starts)?;
     let requests = receipt::proposals(&receipts,&subject,|_| Ok(subject.clone()))?;
     let admitted = receipt::admit(&receipts,&requests)?;
     assert!(admitted.receipt(leaf).is_some());
+    let package = receipts.to_str().ok_or("non-UTF8 receipt path")?;
+    let explanation: Value = serde_json::from_slice(&custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
+        "--project",package,"--guarded-return","--format","json"])?)?;
+    let call = &explanation["observations"][0];
+    assert_eq!(call["receipt"]["method"],"ExactSatDrat","{explanation}");
+    assert!(call["control"].as_str().is_some_and(|s|s.starts_with("Closed(")),"{explanation}");
+    assert_eq!(call["proof_scope"],"closed_cfg","{explanation}");
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["mcp","--elf",elf_path,"--project",package]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    use std::io::Write;
+    writeln!(mcp.stdin.take().ok_or("MCP stdin")?,"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"explain_why","arguments":{"target":"receipt_caller","kind":"guarded-return","format":"json"}}}))?;
+    let response:Value = serde_json::from_slice(&mcp.wait_with_output()?.stdout)?;
+    let tool:Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("missing reply")?)?;
+    assert_eq!(serde_json::from_str::<Value>(tool["output"].as_str().ok_or("MCP output")?)?,explanation);
     let artifact = |ext:&str| -> Result<_,Box<dyn std::error::Error>> {
         fs::read_dir(receipts.join("artifacts"))?.filter_map(Result::ok).map(|e|e.path())
             .find(|p| p.extension().is_some_and(|s|s==ext)).ok_or_else(||"missing proof".into())
@@ -393,7 +408,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     fs::write(&proof_file, b"0\n0\n")?;
     assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");
 
-    // TODO(r50-p5/p8): migrate/remove once why/inspect cut over to v3
+    // The remaining legacy fixture exercises inspect and index only.
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, VerifiedSummary};
     let receipts = dir.0.join("project");
     let digest=|data:&[u8]| arch_common::image_sha1(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
@@ -420,7 +435,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp", "--elf", elf_path, "--project", project_path]).output()?;
     assert!(!startup.status.success() && startup.stdout.is_empty(), "{startup:?}");
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("MCP startup --project does not support ELF, PE or N64 projects with summary receipts"), "{startup:?}");
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("legacy summary receipts cannot authorize checks"), "{startup:?}");
     let index = dir.0.join("proved.index");
     let index_path = index.to_str().ok_or("non-UTF8 index path")?;
     run(&["--elf", elf_path, "--project", project_path, "--index-all", "--index-out", index_path, "--jobs", "1"])?;
@@ -1503,12 +1518,28 @@ fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dy
     Ok(())
 }
 
+/// Real admission: the producer, guest consumer and MCP read the same package.
+fn export_helper(dir: &TestDir, spec: &str, input: Option<u16>, guarded: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let elf = dir.0.join("pokeemerald.elf");
+    let rom = dir.0.join("pokeemerald.gba");
+    let spec_path = dir.0.join("helper.ir");
+    let contract_path = dir.0.join("contract.json");
+    let project = format!("{}/proof",dir.path());
+    let base = ["verify","--elf",elf.to_str().ok_or("elf")?,"--rom",rom.to_str().ok_or("rom")?,"--symbol","odd_load"];
+    let mut contract: Value = serde_json::from_slice(&custom_ir(&[&base[..], &["--scaffold-contract"]].concat())?)?;
+    contract["spec_args"] = Value::Array(input.into_iter().map(|r|json!({"register":r})).collect());
+    if guarded { contract["registers"][1]["init"]["range"]["lo"] = 4.into(); }
+    fs::write(&spec_path,spec)?;
+    fs::write(&contract_path,contract.to_string())?;
+    let proof = ["--spec",spec_path.to_str().ok_or("spec")?,"--contract",contract_path.to_str().ok_or("contract")?,"--export-summary",&project];
+    let mode = if guarded { ["--guarded-return","r0:r1:4"] } else { ["--require","exact-total"] };
+    custom_ir(&[base.as_slice(),&proof,&mode].concat())?;
+    Ok(project)
+}
+
 #[test]
-fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<(), Box<dyn std::error::Error>> {
-    use ir_core::ast::{Op, RegId, Term};
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
-    use serde_json::json;
+fn check_project_observes_volatile_outputs_of_an_original_application() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::ast::Term;
 
     let dir = TestDir::new();
     // Save entry r2 in r5, set r2 to 9, then branch on the saved value after
@@ -1526,30 +1557,17 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
     ];
     // lsls r0,r2,#0; movs r2,#5; bx lr
     let callee = [0x10, 0x00, 0x05, 0x22, 0x70, 0x47];
-    let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
+    cartridge_fixture_with_code(&dir.0, &caller, &callee);
     let offset = 0x104 + caller.len();
     let entry = ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + offset as u64);
     let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
-    let receipt = VerifiedSummary::seal(entry, &rom, &rom[offset..], "specs/copy.ir".into(), spec, SummaryContract {
-        domain: "r0 result".into(), test_domain: "fixture".into(),
-        parameters: vec![RegisterBinding { register: 2, width: 32 }],
-        results: vec![RegisterBinding { register: 0, width: 32 }],
-        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).chain([1]).collect(),
-        clobbers: vec![2, 16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-    }, Verification::ExactSmtUnsat, SummaryFootprint { register_reads: vec![2], register_writes: vec![0, 2, 16, 17],
-        ..Default::default() }, &AAPCS)?.with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
-    fs::write(dir.0.join("manifest.json"), serde_json::to_vec(&json!({
-        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name,
-    }))?)?;
-    fs::write(dir.0.join("facts/specs/copy.ir"), spec)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
+    let project = export_helper(&dir,spec,Some(2),false)?;
 
     let base = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--format", "json"];
     for mode in [
-        &["--project", dir.path()][..],
-        &["--callee-summary", dir.path(), "--private-stack"],
-        &["--callee-summary", dir.path(), "--ram"],
+        &["--project", project.as_str()][..],
+        &["--callee-summary", &project, "--private-stack"],
+        &["--callee-summary", &project, "--ram"],
     ] {
         let listing = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode).arg("--emit-ir").output()?;
         assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stdout));
@@ -1560,9 +1578,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
         let body = ir_core::text::parse(&text[start..end])?;
         let branch = body.blocks.iter().position(|b| matches!(b.term, Term::BranchIf { .. }))
             .ok_or_else(|| format!("missing post-call branch: {text}"))?;
-        let saved = body.blocks[0].insts.iter().find(|i| matches!(i.op, Op::ReadReg(RegId(2), _)))
-            .ok_or("missing entry r2 read")?.results[0].id.0;
-        let predicate = format!("bb{branch}:r2 == %{saved}");
+        let predicate = format!("bb{branch}:r2 == r5");
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
             .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9", "--assert", &predicate]).output()?;
         assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1589,7 +1605,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
     let request = |name, query| serde_json::json!({"jsonrpc":"2.0","id":name,"method":"tools/call",
         "params":{"name":name,"arguments":{"target":"arbitrary_root","query":query}}});
     let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp","--real",dir.path(),"--project",dir.path()])
+        .args(["mcp","--real",dir.path(),"--project",&project])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
     use std::io::{BufRead, BufReader, Write};
     let mut input = child.stdin.take().ok_or("MCP stdin")?;
@@ -1602,8 +1618,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
     writeln!(input, "{}", json!({"jsonrpc":"2.0","id":"ready","method":"ping"}))?;
     assert_eq!(read(&mut output)?["id"], "ready");
     // The active receipt is a startup capability, not a path re-opened on the first or later request.
-    fs::remove_dir_all(dir.0.join("facts"))?;
-    fs::remove_file(dir.0.join("manifest.json"))?;
+    fs::remove_dir_all(&project)?;
     let mut checks: Vec<Value> = Vec::new();
     for (name, query) in [
         ("check_bounds", "return:r0"), ("check_assert", "return:r2 == 9"), ("check_depends_on", "return:r0:r3"),
@@ -1629,7 +1644,7 @@ fn check_project_observes_volatile_outputs_of_a_substituted_receipt() -> Result<
 }
 
 #[test]
-fn shadowed_receipts_are_filtered_before_cli_and_mcp_bind_the_project() -> Result<(), Box<dyn std::error::Error>> {
+fn legacy_summaries_do_not_authorize_guest_checks_even_when_shadowed() -> Result<(), Box<dyn std::error::Error>> {
     use arch_gba::AAPCS;
     use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
 
@@ -1661,73 +1676,22 @@ fn shadowed_receipts_are_filtered_before_cli_and_mcp_bind_the_project() -> Resul
     fs::write(&receipts, serde_json::to_string(&receipt)?)?;
     let check_args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
         "--project", dir.path(), "--reach", "bb0", "--format", "json"];
-    let check = custom_ir(&check_args)?;
-    let row: Value = serde_json::from_slice(&check)?;
-    assert_eq!(row["contract"]["callee_summary"], false, "{row}");
-
-    // Keep the correct image hash and extent, but seal against a different range.
-    fs::write(&receipts, serde_json::to_string(&seal(&rom[0x108..0x10c])?)?)?;
-    let invalid_shadowed_check = custom_ir(&check_args)?;
-    assert_eq!(check, invalid_shadowed_check);
-
-    let why_bytes = custom_ir(&["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
-        "--project", dir.path(), "--l3-projection", "--format", "json"])?;
-    let why: Value = serde_json::from_slice(&why_bytes)?;
-    let calls = why["observations"].as_array().ok_or("missing L3 explanation")?;
-    assert_eq!(calls.len(), 2, "{why}");
-    assert!(calls.iter().all(|row| row["decision"] == "refused" && row["receipt"].is_null()), "{why}");
-
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp", "--real", dir.path(), "--project", dir.path()])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-    {
-        use std::io::Write;
-        let mut input = mcp.stdin.take().ok_or("MCP stdin")?;
-        for (id, name, arguments) in [
-            (1, "explain_why", json!({"target":"arbitrary_root","kind":"l3_projection","format":"json"})),
-            (2, "check_reach", json!({"target":"arbitrary_root","query":"bb0","format":"json"})),
-        ] {
-            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))?;
-        }
-    }
-    let reply = mcp.wait_with_output()?;
-    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
-    let replies = rows(&reply.stdout);
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    for (reply, expected) in replies.iter().zip([why_bytes, invalid_shadowed_check]) {
-        let result = &reply["result"];
-        assert_eq!(result["isError"], false, "{reply}");
-        let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("MCP text")?)?;
-        assert_eq!(body["output"].as_str().ok_or("MCP output")?.as_bytes(), expected);
-    }
-    fs::remove_file(dir.0.join("facts/contracts.jsonl"))?;
-    let error = custom_ir(&check_args).expect_err("an unshadowed receipt still binds its exact target");
-    assert!(error.contains("summary target SHA-1 mismatch"), "{error}");
-
-    let l3 = ["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
-        "--project", dir.path(), "--l3-projection", "--format", "json"];
-    fs::write(&receipts, serde_json::to_string(&receipt)?)?;
-    let report: Value = serde_json::from_slice(&custom_ir(&l3)?)?;
-    assert!(report["observations"].as_array().ok_or("missing L3 explanation")?
-        .iter().any(|row| row["decision"] == "eligible"), "{report}");
-    let mismatched = receipt.with_executable_map("0".repeat(40))?;
-    fs::write(&receipts, serde_json::to_string(&mismatched)?)?;
-    let error = custom_ir(&l3).expect_err("L3 should reject a receipt sealed for a different map");
-    assert!(error.contains("different executable mapping"), "{error}");
+    let err = custom_ir(&check_args).expect_err("legacy check package");
+    assert!(err.contains("legacy summary receipts"),"{err}");
+    let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp","--real",dir.path(),"--project",dir.path()]).output()?;
+    assert!(!startup.status.success());
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("legacy summary receipts"));
     Ok(())
 }
 
 #[test]
-fn why_reports_a_machine_reentry_source_after_receipt_projection() -> Result<(), Box<dyn std::error::Error>> {
-    // Cover both an explicit re-entry edge and a visit erased by substitution.
+fn why_reports_a_machine_reentry_source_with_original_calls() -> Result<(), Box<dyn std::error::Error>> {
+    // Cover both an explicit re-entry edge and a visit inside a callee.
     check_reentry_diagnostic(false)?;
     check_reentry_diagnostic(true)
 }
 
 fn check_reentry_diagnostic(helper_reenters: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
-
     let dir = TestDir::new();
     let caller: &[u8] = if helper_reenters {
         &[0x00, 0x29, 0x02, 0xd0, 0x00, 0xf0, 0x05, 0xf8, 0xfe, 0xe7,
@@ -1741,38 +1705,23 @@ fn check_reentry_diagnostic(helper_reenters: bool) -> Result<(), Box<dyn std::er
     let helper = if helper_reenters {
         [0x04, 0x20, 0xf9, 0xe7] // movs r0,#4; b caller+10, which returns 5
     } else { [0x05, 0x20, 0x70, 0x47] };
-    let rom = cartridge_fixture_with_code(&dir.0, caller, &helper);
-    let entry = ir_analysis::Pc(1, u64::from(ROOT) + caller.len() as u64 + 4);
-    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
-    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
-    let helper_offset = usize::try_from(entry.1 - gba_image::ROM)?;
-    let receipt = VerifiedSummary::seal(entry, &rom, &rom[helper_offset..helper_offset + helper.len()], "specs/constant.ir".into(), spec, SummaryContract {
-        domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
-        results: vec![RegisterBinding { register: 0, width: 32 }],
-        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
-        clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
-        .with_executable_map(fingerprint)?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
-    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":"aapcs"}).to_string())?;
-    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    cartridge_fixture_with_code(&dir.0,caller,&helper);
+    let project = export_helper(&dir,"fn @constant() -> bv32 { entry: ret 5:bv32 }",None,false)?;
     let args = ["why", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
         "--private-stack", "--bounds", if helper_reenters { "0x800010c:r0" } else { "0x8000106:r0" }, "--format", "json"];
     let plain: Value = serde_json::from_slice(&custom_ir(&args)?)?;
-    let projected: Value = serde_json::from_slice(&custom_ir(&[args.as_slice(), &["--project", dir.path()]].concat())?)?;
-    assert_eq!(projected["contract"]["scalar_receipt_projection"], true, "{projected}");
+    let projected: Value = serde_json::from_slice(&custom_ir(&[args.as_slice(), &["--project", &project]].concat())?)?;
+    assert_eq!(projected["contract"]["checked_applications"], true, "{projected}");
     if helper_reenters {
         let row = &projected["observations"][0];
-        assert_eq!(projected["contract"]["open_cfg_reason"], "substituted receipt does not rule out re-entry", "{projected}");
+        assert_eq!(projected["contract"]["open_cfg_reason"], "receipt has no transitive control proof excluding re-entry", "{projected}");
         assert_eq!(row["decision"], "open_cfg", "{projected}");
         assert!(row["outer"].is_null() && row["lifted_cfg_outer"].is_object(), "{projected}");
         return Ok(());
     }
-    assert_ne!(plain["observations"][0]["block"], projected["observations"][0]["block"], "{plain}\n{projected}");
+    assert_eq!(plain["contract"]["open_cfg_at"], json!([1,0x08000106]), "{plain}");
+    assert_eq!(plain["contract"]["open_cfg_target"], json!([1,0x08000104]), "{plain}");
     for report in [plain, projected] {
-        assert_eq!(report["contract"]["open_cfg_at"], json!([1,0x08000106]), "{report}");
-        assert_eq!(report["contract"]["open_cfg_target"], json!([1,0x08000104]), "{report}");
         assert_eq!(report["observations"][0]["decision"], "open_cfg", "{report}");
     }
     Ok(())
@@ -2035,102 +1984,39 @@ fn live_fixture_index_enriches_multiple_functions_and_rejects_ignored_uses() -> 
 
 #[test]
 fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    use arch_gba::{AAPCS, THUMB};
-    use ir_analysis::{Pc, project::*};
-    use serde_json::json;
-    let dir = TestDir::new();
-    let project = dir.0.join("receipts");
-    fs::create_dir_all(project.join("facts/specs"))?;
-    let spec = "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }";
-    fs::write(project.join("facts/specs/bound.ir"), spec)?;
-    let callee = [0x00, 0x20, 0x70, 0x47]; // movs r0, #0; bx lr
-    let body = |divisor: Option<u8>| {
-        let [lo, hi] = divisor.map_or([0x01, 0x1c], |divisor| [divisor, 0x21]); // adds r1,r0,#0 or movs r1,#divisor
-        [0x00, 0xb5, lo, hi, 0x00, 0xf0, 0x05, 0xf8, 0x40, 0x00, 0x08, 0xbc, 0x18, 0x47]
-        // push {lr}; assign r1; bl callee; lsls r0,r0,#1; pop {r3}; bx r3
-    };
-    for (divisor, mismatched) in [(Some(25), false), (Some(3), false), (None, false), (Some(25), true)] {
-        let caller = body(divisor);
-        let rom = cartridge_fixture_with_code(&dir.0, &caller, &callee);
-        let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
-        let at = usize::try_from(ROOT - 0x0800_0000)? + caller.len() + 4;
-        let bytes = if mismatched { &rom[at - 4..at] } else { &rom[at..] };
-        let bound = VerifiedSummary::seal_with_readonly(
-            Pc(THUMB.0, u64::from(ROOT) + caller.len() as u64 + 4), &rom, bytes, "specs/bound.ir".into(), spec,
-            SummaryContract {
-                domain: "guarded result".into(), test_domain: "fixture".into(),
-                parameters: vec![RegisterBinding { register: 1, width: 32 }],
-                results: vec![RegisterBinding { register: 0, width: 32 }],
-                preserved: AAPCS.callee_saved.iter().map(|r| r.0).collect(),
-                clobbers: vec![arch_gba::N.0, arch_gba::Z.0],
-                preconditions: vec![ValuePrecondition { register: 1, width: 32,
-                    constraint: ValueConstraint::UnsignedRange { min: 4, max: u32::MAX.into() } }],
-                stack: SummaryStack::None, bus: SummaryBus::Gba,
-            }, Verification::ExactSmtUnsat,
-            SummaryFootprint { register_reads: vec![1], register_writes: vec![0, arch_gba::N.0, arch_gba::Z.0], ..Default::default() },
-            &AAPCS, &ir_passes::ReadOnlyImage::new(&[])?,
-        )?;
-        if divisor == Some(25) && !mismatched {
-            use std::{io::Write, process::Stdio};
-            fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
-                "version": 1, "sha1": bound.record.image_sha1, "isa": "gba", "abi": AAPCS.name
-            }))?)?;
-            let receipt = bound.record.clone().with_executable_map(fingerprint.clone())?;
-            fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
-            let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-                .args(["mcp", "--real", dir.path(), "--project"]).arg(&project)
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-            writeln!(mcp.stdin.take().ok_or("MCP stdin")?, "{}", json!({
-                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_bounds",
-                    "arguments":{"target":"arbitrary_root","query":"return:r0"}}
-            }))?;
-            let result = mcp.wait_with_output()?;
-            assert!(result.status.success(), "{result:?}");
-            let reply: Value = serde_json::from_slice(&result.stdout)?;
-            assert_eq!(reply["result"]["isError"], false, "{reply}");
-            let payload: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().ok_or("MCP text")?)?;
-            let check: Value = serde_json::from_str(payload["output"].as_str().ok_or("MCP output")?)?;
-            // Startup still binds the check view even when inspection cannot
-            // substitute this preconditioned body.
-            assert_eq!(check["contract"]["private_stack"], true, "{check}");
-            assert_eq!(check["observations"][0]["verdict"], "unknown", "{check}");
-            assert_eq!(check["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{check}");
-        }
-        let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?
-            .record.with_executable_map(fingerprint)?;
-        fs::write(project.join("manifest.json"), serde_json::to_vec(&json!({
-            "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
-        }))?)?;
-        fs::write(project.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
-        let outcome = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-            .args(["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root", "--project"])
-            .arg(&project).args(["--bounds", "return:r0", "--format", "json"]).output()?;
-        let report: Value = serde_json::from_slice(&outcome.stdout)?;
+    for (divisor,mismatched) in [(Some(25),false),(Some(3),false),(None,false),(Some(25),true)] {
+        let dir = TestDir::new();
+        let [lo,hi] = divisor.map_or([0x01,0x1c],|n|[n,0x21]);
+        let caller = [0x00,0xb5,lo,hi,0x00,0xf0,0x05,0xf8,0x40,0x00,0x08,0xbc,0x18,0x47];
+        cartridge_fixture_with_code(&dir.0,&caller,&[0x00,0x20,0x70,0x47]);
+        let project = export_helper(&dir,"fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",Some(1),true)?;
+        if mismatched { cartridge_fixture_with_code(&dir.0,&caller,&[0x09,0x20,0x70,0x47]); }
+        let result = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args(["check","--real",dir.path(),"--project",&project,"--symbol","arbitrary_root","--bounds","return:r0","--format","json"]).output()?;
+        assert_eq!(result.status.code(),Some(2),"{result:?}");
+        let report:Value = serde_json::from_slice(&result.stdout)?;
         if mismatched {
-            assert_eq!(outcome.status.code(), Some(2), "{outcome:?}");
-            assert!(report["error"].as_str().ok_or("error detail")?.contains("summary target SHA-1 mismatch"), "{report}");
+            assert!(report["error"].as_str().is_some_and(|e|e.contains("ImageMismatch")),"{report}");
+            assert_eq!(report["receipt_applications"],json!([]));
+            continue;
+        }
+        assert_eq!(report["view"],"original_l1");
+        assert_eq!(report["observations"][0]["evidence_kind"],"inconclusive_open_cfg");
+        let call = &report["receipt_applications"][0];
+        if divisor == Some(25) {
+            assert_eq!(call["discharge"],"proved");
+            assert_eq!(report["observations"][0]["lifted_cfg_outer"]["unsigned"],json!([0,48]));
         } else {
-            assert_eq!(outcome.status.code(), Some(2), "{report}");
-            assert_eq!(report["observations"][0]["evidence_kind"], "inconclusive_open_cfg", "{report}");
-            assert_eq!(report["guarded_receipt_calls"].as_array().ok_or("missing guarded calls")?.len(), 1, "{report}");
-            assert_eq!(report["view"], "summary_l1", "{report}");
-            assert_eq!(report["contract"]["callee_summary"], true, "{report}");
-            let header = report["report"].as_str().ok_or("missing text report")?;
-            assert!(header.contains("guarded receipt postconditions: 1") && !header.contains("calls stay calls"), "{header}");
-            let upper = report["observations"][0]["lifted_cfg_outer"]["unsigned"][1].as_u64().ok_or("missing bound")?;
-            if divisor == Some(25) { assert_eq!(upper, 48, "{report}"); }
-            else { assert!(upper > 48, "{report}"); }
-            assert_eq!(report["observations"][0]["values"], json!([]), "{report}");
+            assert_eq!(call["discharge"],"residual_required");
+            assert_eq!(call["complement"],"original_body");
         }
     }
     Ok(())
 }
 
+
 #[test]
 fn summary_guard_unreachable_only_in_the_lifted_cfg_is_not_discharged() -> Result<(), Box<dyn std::error::Error>> {
-    use arch_gba::AAPCS;
-    use ir_analysis::project::*;
-    use serde_json::json;
     let dir = TestDir::new();
     // The local path proves (x*x & 3) <= 1, but a substituted callee
     // does not rule out re-entry with a different argument.
@@ -2139,36 +2025,15 @@ fn summary_guard_unreachable_only_in_the_lifted_cfg_is_not_discharged() -> Resul
         0x03, 0x22, 0x11, 0x40,             // movs r2,#3; ands r1,r2
         0x00, 0xf0, 0x03, 0xf8, 0x20, 0x47, // bl helper; bx r4
     ];
-    let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x08, 0x00, 0x70, 0x47]);
-    let at = 0x104 + caller.len();
-    let spec = "fn @copy(%x: bv32) -> bv32 { entry: ret %x }";
-    let receipt = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0, 0x0800_0000 + at as u64), &rom, &rom[at..],
-        "specs/copy.ir".into(), spec, SummaryContract {
-            domain: "low residue".into(), test_domain: "fixture".into(),
-            parameters: vec![RegisterBinding { register: 1, width: 32 }],
-            results: vec![RegisterBinding { register: 0, width: 32 }],
-            preserved: AAPCS.callee_saved.iter().map(|r| r.0).chain([1]).collect(),
-            clobbers: vec![arch_gba::N.0, arch_gba::Z.0], stack: SummaryStack::None, bus: SummaryBus::Gba,
-            preconditions: vec![ValuePrecondition { register: 1, width: 32,
-                constraint: ValueConstraint::UnsignedRange { min: 0, max: 1 } }],
-        }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_reads: vec![1], register_writes: vec![0,arch_gba::N.0,arch_gba::Z.0], ..Default::default() }, &AAPCS)?
-        .with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
-    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":AAPCS.name}).to_string())?;
-    fs::write(dir.0.join("facts/specs/copy.ir"), spec)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
-    let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check", "--real", "--checkout", dir.path(),
-        "--symbol", "arbitrary_root", "--callee-summary", dir.path(), "--private-stack", "--reach", "bb0", "--format", "json"]).output()?;
-    let report: Value = serde_json::from_slice(&out.stdout)?;
-    assert_eq!(out.status.code(), Some(2), "{report}");
-    let guard = &report["guards"][0];
-    assert_eq!(guard["status"], "unknown", "{report}");
-    assert_eq!(guard["lifted_cfg_status"], "unreachable", "{report}");
-    assert!(guard["reason"].as_str().is_some_and(|s| s.contains("open CFG")), "{report}");
+    cartridge_fixture_with_code(&dir.0,&caller,&[0x00,0x20,0x70,0x47]);
+    let project = export_helper(&dir,"fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }",Some(1),true)?;
+    let report:Value = serde_json::from_slice(&custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",&project,"--guarded-return","--format","json"])?)?;
+    let guard = &report["observations"][0];
+    assert_eq!(guard["discharge"],"residual_required", "{guard}");
+    assert_eq!(guard["proof_scope"],"lifted_cfg_only");
+    assert_eq!(guard["complement"],"original_body");
     Ok(())
 }
-
 #[test]
 fn guarded_stack_forwarding_is_an_explicit_index_contract() -> Result<(), String> {
     let dir = TestDir::new();

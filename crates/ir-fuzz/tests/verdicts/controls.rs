@@ -30,15 +30,16 @@ fn verdict_mutant_controls() -> Result<(), String> {
     let reach = check::reach(&scope, block)?;
     assert_eq!(check_reach(&exe, site, &samples, &reach)?, "witness");
     assert!(check_reach(&exe, site, &samples, &check::Verdict::Proved).is_err(), "false UNREACHABLE survived");
-    let check::Verdict::Witnessed(mut wrong_reach) = reach else { unreachable!() };
+    let check::Verdict::Witnessed(replayed) = reach else { unreachable!() };
+    let mut wrong_reach = replayed.into_candidate();
     wrong_reach.params.clear();
-    assert!(check_reach(&exe, site, &samples, &check::Verdict::Witnessed(wrong_reach)).is_err(), "malformed reach witness survived");
+    assert!(replay(&exe,site,&[],&wrong_reach).is_err(), "malformed reach witness survived");
 
     let checked = check::assert(&scope, block, &out, Cmp::Eq, Rhs::constant(0))?;
     assert_eq!(assertion.validate(&exe, site, &out, &samples, &checked)?, "witness");
     assert!(assertion.validate(&exe, site, &out, &samples, &check::Verdict::Proved).is_err(), "false PROVED survived");
-    let well_formed_non_refutation = check::Verdict::Witnessed(Witness { params: vec![bits(0)], values: vec![bits(0)], ..Witness::default() });
-    assert!(assertion.validate(&exe, site, &out, &samples, &well_formed_non_refutation).is_err(), "non-refuting witness survived");
+    let well_formed_non_refutation = Witness { params: vec![bits(0)], values: vec![bits(0)], ..Witness::default() };
+    assert!(assertion.counterexample(&exe, site, &out, &well_formed_non_refutation).is_err(), "non-refuting witness survived");
 
     let mut bounds = symabs::tighten(&scope, block, &out)?;
     assert_eq!(check_bounds(&scope, &exe, block, &out, &samples, &bounds)?, "witness");
@@ -52,9 +53,10 @@ fn verdict_mutant_controls() -> Result<(), String> {
     let pairs = [(run(0)?, run(1)?)];
     assert_eq!(check_dep(&exe, site, &out, vary, &pairs, &dependence)?, "witness");
     assert!(check_dep(&exe, site, &out, vary, &pairs, &dep::Verdict::Independent).is_err(), "false INDEPENDENT survived");
-    let dep::Verdict::ValueDependent { first, mut second } = dependence else { unreachable!() };
+    let dep::Verdict::ValueDependent { first, second } = dependence else { unreachable!() };
+    let mut second = second.into_candidate();
     second.params[0] = bits(second.params[0].low_u64() ^ 2);
-    assert!(check_dep(&exe, site, &out, vary, &pairs, &dep::Verdict::ValueDependent { first, second }).is_err(), "uncoupled witness pair survived");
+    assert!(!vary.only_varies(&first,&second)?, "uncoupled witness pair survived");
 
     let reports = sink::analyze(&scope, sink::Selector::Block(block), &BTreeMap::new(), |_| false)?;
     let mut corrupt = reports.into_iter().next().ok_or("missing block sink report")?.result;
@@ -124,7 +126,7 @@ fn dead_fault_witness_mutant() -> Result<(), String> {
     let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
     let scope = Scope::new(&prepared, Limits::default());
     assert_eq!(check_reach(&exe, site, &[], &check::reach(&scope, block)?)?, "unreachable");
-    assert!(check_reach(&exe, site, &[], &check::Verdict::Witnessed(Witness::default())).is_err(), "witness crossing the dead fault survived");
+    assert!(replay(&exe,site,&[],&Witness::default()).is_err(), "witness crossing the dead fault survived");
     Ok(())
 }
 

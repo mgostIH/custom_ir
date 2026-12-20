@@ -129,6 +129,11 @@ impl Engine<'_> {
                                 u32::from(w.bits()),
                             )
                         });
+                        if let Some(host) = &mut self.path_host {
+                            host.inputs.push(((c.block,index), *source, v, c.state.path, InvocationPath(host.stack.clone().into())));
+                            c.state.ram = self.s.declare_array("callback_ram",64,8);
+                            host.losses.push((c.state.path,crate::path::Cause::Event));
+                        }
                         c.state.events.push(Event {
                             kind: Kind::Input(*source, *w),
                             data: vec![v],

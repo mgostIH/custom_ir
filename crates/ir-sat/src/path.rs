@@ -16,7 +16,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Config, Solver, Term as Expr, Terms};
 
 use crate::word;
-use crate::check::{GuardedCall, Scope};
+use crate::{check::Scope, receipt::{PathPlan, PathState}};
 use query::QueryBudget;
 pub use query::SolverBudget;
 
@@ -54,6 +54,8 @@ impl Default for Limits {
     }
 }
 
+pub(crate) type InputTerm = ((BlockId, usize), u32, Expr, Expr, crate::receipt::InvocationPath);
+
 pub(crate) struct Projection<'a> {
     /// The projection's terms; queries solve over it.
     pub solver: Solver,
@@ -78,7 +80,8 @@ pub(crate) struct Projection<'a> {
     /// Entry values of the registers the slice reads, in register order.
     pub entry: Vec<(RegId, Expr)>,
     /// The selected `ReadInput` replies: instruction site, source and reply.
-    pub inputs: Vec<((BlockId, usize), u32, Expr)>,
+    pub inputs: Vec<InputTerm>,
+    pub initial_array: Option<Expr>,
     /// Symbolic entry bytes for read-only ordinary RAM in dependence queries.
     pub entry_memory: BTreeMap<u64, Expr>,
     /// Symbolically addressed initial bytes a single-run RAM witness may need.
@@ -104,6 +107,10 @@ pub struct Loss {
 pub enum Cause {
     /// A call: its effects on registers and memory.
     Call,
+    /// A checked predicate covers normal returns but leaves other outputs abstract.
+    NormalRelation,
+    /// A feasible original-body residual could not be represented exactly.
+    OriginalResidual,
     /// An indirect exit: its continuation is not resolved.
     IndirectExit,
     /// A device access, barrier or trap event, which may change registers and memory.
@@ -130,6 +137,8 @@ impl std::fmt::Display for Loss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.cause {
             Cause::Call => "call (effects not modeled)",
+            Cause::NormalRelation => "checked normal-return relation (abstract countermodel only)",
+            Cause::OriginalResidual => "original call residual (incomplete execution)",
             Cause::IndirectExit => "indirect exit (continuation unresolved)",
             Cause::Event => "device access, barrier or trap event (effects not modeled)",
             Cause::Load => "load of bytes that are not immutable image bytes",
@@ -285,14 +294,13 @@ impl Target<'_> {
 struct Inputs<'a, 'i> {
     entry_ranges: &'a [(RegId, AbsVal)],
     continuation_ranges: &'a [(BlockId,RegId,AbsVal)],
-    guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
+    calls: Option<&'a PathPlan>,
     function: &'a Function,
     facts: &'a ValueAnalysis,
     readonly: &'a ReadOnlyImage<'i>,
     frame: Option<&'a Frame>,
     ordinary_ram: bool,
     check_completion: bool,
-    receipt_projection: bool,
 }
 
 /// Project a terminator or an instruction before its effect.
@@ -347,9 +355,9 @@ pub(crate) fn encode_dependence<'a>(
 }
 
 /// Exits that do not establish either a normal return or the end of execution.
-pub(crate) fn unresolved_exit(term: &Term) -> Option<Cause> {
+pub(crate) fn unresolved_exit(term: &Term, block: BlockId, calls: Option<&PathPlan>) -> Option<Cause> {
     match term {
-        Term::Call { .. } => Some(Cause::Call),
+        Term::Call { .. } => calls.and_then(|p| p.site(block)).is_none().then_some(Cause::Call),
         Term::IndirectJump { .. } => Some(Cause::IndirectExit),
         Term::TrapExit(reason) if !matches!(reason, TrapReason::Arch(_)) => Some(Cause::Event),
         Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
@@ -370,10 +378,9 @@ fn encode_scope<'a>(
         // the general contract permits other replies. Never use it to prove absence.
         frame: scope.frame(), ordinary_ram: target.first_visit || scope.ordinary_ram() && (coupled_ram || scope.model_ram_values),
         check_completion: true,
-        guarded_calls: scope.guarded_calls,
+        calls: scope.calls,
         entry_ranges: scope.entry_ranges,
         continuation_ranges: scope.continuation_ranges,
-        receipt_projection: scope.receipt_projection && !coupled_ram,
     };
     encode_target(inputs, target, options, resume)
 }
@@ -391,8 +398,8 @@ pub(crate) fn encode<'a>(
     options: impl Into<EncodeOptions<'a>>,
 ) -> Result<Encode<'a>, String> {
     let options = options.into();
-    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None, entry_ranges: &[],
-        receipt_projection: false, continuation_ranges:&[] };
+    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, calls: None, entry_ranges: &[],
+        continuation_ranges:&[] };
     encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, first_visit: false, selected_register: None }, options, None)
 }
 
@@ -427,7 +434,7 @@ fn build<'a>(
     options: EncodeOptions<'a>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> ResultOf<Projection<'a>> {
-    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection, entry_ranges, .. } = inputs;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, calls, entry_ranges, .. } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram, budget } = options;
     if let Some(budget) = budget {
         let (calls, ticks) = budget.remaining();
@@ -452,7 +459,7 @@ fn build<'a>(
     let traps: Vec<bool> = f.blocks.iter().enumerate().map(|(index, body)| {
         target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
     }).collect();
-    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass, target.first_visit)?;
+    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass, target.first_visit, calls)?;
     if !target.bypass && target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }
@@ -464,7 +471,7 @@ fn build<'a>(
         Slice::default()
     } else {
         dependencies(f, target, &plan, facts, frame.map(|frame| (frame, &memory)), check_completion,
-            ordinary_ram && !coupled_ram && !discovery, graph_work, guarded_calls)?
+            ordinary_ram && !coupled_ram && !discovery, graph_work, calls)?
     };
     let (mut s, query_budget) = resume.unwrap_or_else(|| {
         let config = Config { gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX), ..Config::default() };
@@ -480,8 +487,8 @@ fn build<'a>(
     // differently). Each path then tracks the fixed-address bytes it writes, and where
     // a call, event, input callback or non-fixed store may have overwritten the others
     // (`Ram`). Other reads keep the existing model.
-    let coupled_ram = coupled_ram && (ordinary_ram || frame.is_some());
-    let array = (ordinary_ram && !coupled_ram && !discovery).then(|| s.declare_array("entry_ram", 64, 8));
+    let coupled_ram = coupled_ram && calls.is_none() && (ordinary_ram || frame.is_some());
+    let array = (calls.is_some() || ordinary_ram && !coupled_ram && !discovery).then(|| s.declare_array("entry_ram", 64, 8));
     let lost = s.ff();
     let mut enc = Encoder {
         s,
@@ -495,7 +502,7 @@ fn build<'a>(
         regs: BTreeMap::new(),
         stack: frame.and_then(Stack::new),
         check_completion,
-        receipt_projection,
+        shared_frame: calls.is_some(),
         derived: HashMap::new(),
         memory,
         lost,
@@ -532,6 +539,12 @@ fn build<'a>(
             }
         }
     }
+    if let Some(calls) = calls {
+        for (reg, width) in calls.registers() {
+            let index = enc.regs.len();
+            if enc.regs.entry(reg).or_insert((index, width)).1 != width { return Err(Stop::Unsupported); }
+        }
+    }
     for &(reg, width) in target.register_outputs {
         let index = enc.regs.len();
         enc.regs.entry(reg).or_insert((index, width));
@@ -563,9 +576,33 @@ fn dependencies(
     check_completion: bool,
     track_stores: bool,
     graph_work: usize,
-    guarded_calls: Option<&BTreeMap<BlockId, GuardedCall>>,
+    calls: Option<&PathPlan>,
 ) -> ResultOf<Slice> {
     let at = target.block;
+    // A call can read a register or alias a store even if the caller's local
+    // slice has no read. Preserve all effects feeding the invocation snapshot.
+    if let Some(calls) = calls {
+        let mut slice = Slice::default();
+        let mut work = Work(graph_work, Budget::Ops);
+        slice.params.extend(f.params.iter().map(|p| p.id));
+        for &n in &plan.order {
+            let b = &f.blocks[n];
+            let id = BlockId(n as u32);
+            let count = target.prefix(id, b).len();
+            work.charge(count + b.params.len())?;
+            slice.block_params.extend(b.params.iter().map(|p| (id, p.id)));
+            let original = calls.original().blocks[n].insts.len();
+            slice.sites.extend((0..count.min(original)).map(|i| Site::Inst(id,i)));
+            if id == at && count > original {
+                for (i,probe) in b.insts[original..count].iter().enumerate() {
+                    if target.outputs.iter().any(|op| **op == Operand::Value(probe.results[0].id)) {
+                        slice.sites.insert(Site::Inst(id,original+i));
+                    }
+                }
+            }
+        }
+        return Ok(slice);
+    }
     let policy = match frame {
         Some((frame, _)) => MemoryPolicy::PlainRam { frame: Some(frame) },
         None => MemoryPolicy::Generic,
@@ -574,11 +611,11 @@ fn dependencies(
     // control). Represent it with an empty body to omit its graph work.
     let view;
     let sliced = if plan.completes.contains(&false) {
-        let blocks = f.blocks.iter().zip(&plan.completes).map(|(body, &completes)| {
+        let blocks = f.blocks.iter().zip(&plan.completes).enumerate().map(|(n,(body, &completes))| {
             if completes {
                 let mut body = body.clone();
                 // A bypass stops at the first unresolved transfer.
-                if target.bypass && matches!(body.term, Term::Call { .. }) {
+                if target.bypass && matches!(body.term, Term::Call { .. }) && cfg::ends_bypass(&body.term,BlockId(n as u32),calls) {
                     body.term = Term::TrapExit(TrapReason::FpRoundingMode);
                 }
                 body
@@ -616,9 +653,6 @@ fn dependencies(
     // values. Seed every predicate in the complete entry-to-site CFG as well.
     for &block in &plan.order {
         let block_id = BlockId(block as u32);
-        if !target.bypass && block_id != at && let Some(call) = guarded_calls.and_then(|calls| calls.get(&block_id)) {
-            extend(&mut needed, Seed::Operand(&call.divisor))?;
-        }
         if block_id != at
             && matches!(f.blocks[block].term, Term::BranchIf { .. })
             && !needed.sites.contains(&Site::Term(block_id))
@@ -793,7 +827,7 @@ struct Encoder<'a, 'i, 'b> {
     regs: BTreeMap<RegId, (usize, Width)>,
     stack: Option<Stack>,
     check_completion: bool,
-    receipt_projection: bool,
+    shared_frame: bool,
     /// Whether a term depends on the free part of the entry stack pointer.
     derived: HashMap<Expr, bool>,
     memory: memory::Memory<'a, 'i>,
@@ -806,7 +840,7 @@ struct Encoder<'a, 'i, 'b> {
     losses: Vec<(Expr, Loss)>,
     fresh: usize,
     entry: Vec<(RegId, Expr)>,
-    inputs: Vec<((BlockId, usize), u32, Expr)>,
+    inputs: Vec<InputTerm>,
     /// The immutable image, when fixed-address ordinary RAM is coupled (`Ram`).
     coupled_ram: Option<&'a ReadOnlyImage<'i>>,
     entry_memory: BTreeMap<u64, Expr>,
@@ -834,7 +868,7 @@ impl<'b> Encoder<'_, '_, 'b> {
         plan: &cfg::Plan<'_>,
         needed: &Slice,
     ) -> ResultOf<Projection<'b>> {
-        let Inputs { function: f, facts, frame, guarded_calls, .. } = inputs;
+        let Inputs { function: f, facts, frame, calls, .. } = inputs;
         let at = target.block;
         let mut exits: Vec<Option<Exit>> = (0..f.blocks.len()).map(|_| None).collect();
         let mut bypass = self.s.ff();
@@ -903,8 +937,8 @@ impl<'b> Encoder<'_, '_, 'b> {
             if is_false(&self.s, reach) {
                 continue;
             }
-            if target.bypass && cfg::ends_bypass(&body.term) {
-                if let Some(cause) = unresolved_exit(&body.term) {
+            if target.bypass && cfg::ends_bypass(&body.term, id, calls) {
+                if let Some(cause) = unresolved_exit(&body.term, id, calls) {
                     self.lose(reach, Site::Term(id), cause);
                 }
                 if matches!(body.term, Term::Return(_)) || machine_return(frame, id) {
@@ -920,31 +954,40 @@ impl<'b> Encoder<'_, '_, 'b> {
             let (guards, control) = match &body.term {
                 Term::Jump(_) | Term::Call { .. } => {
                     if matches!(body.term, Term::Call { .. }) {
-                        self.lose(reach, Site::Term(id), Cause::Call);
-                        self.clobber_regs(&mut state, false)?;
-                        state.memory.clear();
-                        state.array = None;
-                        state.ram.clobber(&mut self.s);
-                        // A postcondition restricts only this call's normal
-                        // continuation. Keep Cause::Call: no replay is implied.
+                        if let Some(plan) = calls.filter(|p| p.site(id).is_some()) {
+                            let mut application = PathState {
+                                path: reach,
+                                regs: self.regs.iter().map(|(&r,&(i,_))| (r,state.regs[i])).collect(),
+                                ram: state.array.unwrap_or_else(|| self.s.declare_array("clobbered_ram",64,8)),
+                                reads: Vec::new(), losses: Vec::new(), inputs: Vec::new(),
+                            };
+                            plan.lower(id, &mut self.s, &mut self.query_budget, inputs.readonly, &mut application)
+                                .map_err(|why| if matches!(why,crate::receipt::Refusal::Budget(_)) {
+                                    Stop::Limit(Budget::Ticks)
+                                } else { Stop::Unsupported })?;
+                            self.inputs.extend(application.inputs);
+                            reach = application.path;
+                            for (&reg, &(index,_)) in &self.regs { state.regs[index] = application.regs[&reg]; }
+                            self.memory.invalidate_application(&mut state.memory);
+                            state.ram = Ram::default();
+                            state.array = Some(application.ram);
+                            for addr in application.reads {
+                                let initial = self.s.select(self.initial_array.expect("application array"), addr);
+                                self.ram_reads.push((addr, initial));
+                            }
+                            for (loss,cause) in application.losses { self.lose(loss,Site::Term(id),cause); }
+                        } else {
+                            self.lose(reach, Site::Term(id), Cause::Call);
+                            self.clobber_regs(&mut state, false)?;
+                            state.memory.clear();
+                            state.array = None;
+                            state.ram.clobber(&mut self.s);
+                        }
                         for &(_,reg,value) in inputs.continuation_ranges.iter().filter(|v| v.0 == id) {
                             if let Some(&(index,width)) = self.regs.get(&reg) && width == value.width() {
                                 let test = constraints::scalar(&mut self.s,state.regs[index],value);
                                 reach = self.s.and2(reach,test);
                             }
-                        }
-                        if let Some(call) = guarded_calls.and_then(|calls| calls.get(&id))
-                            && let Some(&(index, width)) = self.regs.get(&call.result)
-                            && width == call.width
-                        {
-                            let divisor = self.operand(&call.divisor)?;
-                            let minimum = self.s.bv_u64(call.minimum, u32::from(width.bits()));
-                            let outside = self.s.bvult(divisor, minimum);
-                            let bound = self.s.bvult(state.regs[index], divisor);
-                            // Only constrain normal continuations satisfying the premise.
-                            // The opaque call still prevents replay witnesses on either path.
-                            let implication = self.s.or2(outside, bound);
-                            reach = self.s.and2(reach, implication);
                         }
                     }
                     ([reach, none], [control, none])
@@ -1377,20 +1420,14 @@ impl<'b> Encoder<'_, '_, 'b> {
                     state.regs[index] = self.operand(&inst.args[0])?;
                 }
             }
-            // Never fabricate a witnessed value for a receipt's unknown output.
-            // An unused clobber cannot affect the sliced observation.
-            Op::Havoc(_) if self.receipt_projection && !selected => {}
             Op::Havoc(_) => return Err(Stop::Unsupported),
             Op::ReadInput(source, _) => {
                 // An input callback may write RAM.
                 state.ram.clobber(&mut self.s);
                 state.array = None;
-                if selected {
-                    self.opaque_results(inst)?;
-                    if let Some(&reply) = self.values.get(&inst.results[0].id) {
-                        self.inputs.push((site, *source, reply));
-                    }
-                }
+                self.opaque_results(inst)?;
+                let reply = self.values[&inst.results[0].id];
+                self.inputs.push((site, *source, reply, *reach,Default::default()));
             }
             Op::ReadMem(access) => {
                 let address = if selected || self.check_completion { self.optional_operand(&inst.args[0])? } else { None };
@@ -1571,7 +1608,7 @@ impl<'b> Encoder<'_, '_, 'b> {
             load
         };
         let word = match load {
-            load if state.array.is_some() && self.memory.stack_offset(site).is_none()
+            load if state.array.is_some() && (self.shared_frame || self.memory.stack_offset(site).is_none())
                 && self.s.width(addr) <= 64 && !load.as_ref().is_some_and(|l| l.complete) => {
                 let array = state.array.expect("checked above");
                 let count = u32::from(result.width.bits() / 8);
@@ -1777,7 +1814,7 @@ impl<'b> Encoder<'_, '_, 'b> {
         let mut query_budget = self.query_budget;
         query_budget.set_table_bytes_left(self.memory.table_bytes_left());
         Ok(Projection { solver: self.s, query_budget, guard, outputs, exact, imprecise, capped, uncapped, entry: self.entry, inputs,
-            entry_memory: self.entry_memory, ram_reads: self.ram_reads, losses: self.losses })
+            initial_array: self.initial_array, entry_memory: self.entry_memory, ram_reads: self.ram_reads, losses: self.losses })
     }
 }
 

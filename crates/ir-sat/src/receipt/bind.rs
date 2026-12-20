@@ -7,6 +7,10 @@ use sat_smt::Term;
 use std::rc::Rc;
 
 mod boundary;
+pub(super) use boundary::return_token;
+mod path;
+pub use path::{PathPlan, PathSite};
+pub(crate) use path::PathState;
 mod verify;
 pub use verify::CallPlan;
 pub(crate) use verify::SiteBinding;
@@ -287,7 +291,11 @@ impl Engine<'_> {
             self.active.push(at);
             let mut arm = st.clone();
             arm.path = path;
+            if let Some(host) = &mut self.path_host {
+                host.stack.push(CallOccurrence { site: *invocation.site(), occurrence: 0 });
+            }
             let ends = self.bind(&invocation, p, &arm)?;
+            if let Some(host) = &mut self.path_host { host.stack.pop(); }
             self.active.pop();
             self.cover(&arm, &ends)?;
             out.extend(ends);

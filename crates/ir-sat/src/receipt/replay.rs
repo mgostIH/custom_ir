@@ -112,7 +112,8 @@ impl OriginalBodies {
             || o.host.address == AddressRule::MipsSignExtended32
                 && root.machine() != MachineKind::MipsO32N64
             || matches!(o.host.stack, StackPolicy::AbiPrivateLocals)
-            || root.machine_body().is_some() != self.domain.target.is_some()
+            || (o.exits != ExitObservation::NormalOnly || self.domain.target.is_some())
+                && root.machine_body().is_some() != self.domain.target.is_some()
         {
             return Err(Refusal::HostMismatch);
         }
@@ -266,22 +267,16 @@ impl OriginalBodies {
         }
         let root = &self.programs[&self.entry];
         let mut env = Environment::new(self, &mut witness.initial, &witness.replies)?;
-        let mut token = Token::capture(
+        let token = Token::capture(
             root,
             root.boundary(),
             self.domain.target.map(Into::into),
-            &env,
+            &mut env,
         )?;
         env.check_premises(&witness.initial)?;
-        let executables = self
-            .programs
-            .iter()
-            .map(|(&at, p)| Ok((at, Interpreter::new(p.original().function())?)))
-            .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
-        let mut owner = self.entry;
-        let mut machine = executables[&owner].start(&witness.initial.params)?;
-        let mut stack = Vec::new();
-        let mut calls = BTreeMap::<Site, u64>::new();
+        let executable = Interpreter::new(root.original().function())?;
+        let mut machine = executable.start(&witness.initial.params)?;
+        let mut stack = InvocationStack::new(self, limits.depth);
         let mut steps = limits.steps;
         let mut visits = 0;
         let mut reached = None;
@@ -289,6 +284,7 @@ impl OriginalBodies {
         let mut returned = Vec::new();
         let mut normal_target = None;
         let exit = loop {
+            let owner = stack.owner;
             let site = machine.site().ok_or(Refusal::OpenControl)?;
             let at_point = point
                 .filter(|q| q.owner == owner && q.site == site)
@@ -331,66 +327,30 @@ impl OriginalBodies {
                 Err(_) if env.fault.is_some() => break env.fault.take().map(Exit::Fault),
                 Err(e) => return Err(Refusal::Invalid(e)),
             };
+            if stack.advance(&mut machine, site, &transfer, &mut env)? { continue; }
             match transfer {
-                Transfer::Call(target) => {
-                    if stack.len() >= limits.depth {
-                        return Err(Refusal::Budget("call depth"));
-                    }
-                    let Site::Term(block) = site else {
-                        return Err(Refusal::OpenControl);
-                    };
-                    let invocation = self.invocation(owner, block, target)?;
-                    let next = executables.get(&target).ok_or(Refusal::UnresolvedTarget)?;
-                    let boundary = invocation.boundary();
-                    let child = &self.programs[&target];
-                    let child_token = Token::capture(
-                        child,
-                        boundary.return_boundary,
-                        Some(boundary.continuation.resume),
-                        &env,
-                    )?;
-                    let occurrence = calls.entry(site).or_default();
-                    env.path.push(CallOccurrence {
-                        site: *invocation.site(),
-                        occurrence: *occurrence,
-                    });
-                    *occurrence += 1;
-                    // Call already entered the edge (including parallel assignment).
-                    stack.push((owner, machine, token, std::mem::take(&mut calls)));
-                    owner = target;
-                    machine = next.start(&[])?;
-                    token = child_token;
-                    continue;
-                }
+                Transfer::Call(_) => unreachable!("handled by invocation stack"),
                 Transfer::Trap(TrapReason::Unimplemented) => {
                     return Err(Refusal::UnsupportedOperation);
                 }
                 Transfer::Trap(reason) => break Some(Exit::Trap(reason)),
                 Transfer::Return(values) => {
-                    if token.is_some() || !stack.is_empty() && !values.is_empty() {
-                        return Err(Refusal::AbiMismatch);
-                    }
-                    if stack.is_empty() {
-                        returned = values;
-                        break Some(Exit::Returned);
-                    }
+                    if token.is_some() { return Err(Refusal::AbiMismatch); }
+                    returned = values;
+                    break Some(Exit::Returned);
                 }
                 Transfer::IndirectJump(target) => {
-                    let Some(expected) = &token else {
+                    let Some(expected) = token.as_ref().filter(|_| !stack.nested()) else {
                         break Some(Exit::Indirect(target));
                     };
                     if expected.resume != target {
                         break Some(Exit::Indirect(target));
                     }
-                    expected.validate(program, site, &machine, &env)?;
-                    if stack.is_empty() {
-                        normal_target = Some(target);
-                        break Some(Exit::Returned);
-                    }
+                    expected.validate(program, site, &machine, &mut env)?;
+                    normal_target = Some(target);
+                    break Some(Exit::Returned);
                 }
             }
-            (owner, machine, token, calls) = stack.pop().ok_or(Refusal::OpenControl)?;
-            env.path.pop();
         };
         let invocation = env.path.last().map_or_else(
             || {
@@ -433,6 +393,82 @@ impl OriginalBodies {
     }
 }
 
+/// The invocation stack is shared by full receipt replay and the check host.
+/// The step that returned Call already captured the edge's parallel arguments.
+pub(crate) trait BoundaryHost {
+    fn register_value(&mut self, r: RegId, width: Width) -> Result<u64, Refusal>;
+    fn internal_link(&self) -> bool { false }
+    fn check_pointer(&self, a: u64) -> Result<(), Refusal>;
+    fn stack_range(&self, sp: u64, len: u64) -> Result<(), Refusal>;
+    fn slot(&mut self, sp: u64) -> Result<u64, Refusal>;
+    fn path(&mut self) -> &mut Vec<CallOccurrence>;
+}
+impl BoundaryHost for Environment<'_> {
+    fn register_value(&mut self, r: RegId, _: Width) -> Result<u64, Refusal> { Ok(self.reg(r)?.low_u64()) }
+    fn check_pointer(&self, a: u64) -> Result<(), Refusal> { Environment::check_pointer(self, a) }
+    fn stack_range(&self, sp: u64, len: u64) -> Result<(), Refusal> { Environment::stack_range(self, sp, len) }
+    fn slot(&mut self, sp: u64) -> Result<u64, Refusal> { Environment::slot(self, sp) }
+    fn path(&mut self) -> &mut Vec<CallOccurrence> { &mut self.path }
+}
+struct Suspended<'a> {
+    owner: Address,
+    machine: Machine<'a>,
+    calls: BTreeMap<Site, u64>,
+    child: Option<Token>,
+}
+pub(crate) struct InvocationStack<'a> {
+    bodies: &'a OriginalBodies,
+    depth: usize,
+    frames: Vec<Suspended<'a>>,
+    calls: BTreeMap<Site, u64>,
+    pub(crate) owner: Address,
+    executables: BTreeMap<Address, Interpreter<'a>>,
+}
+impl<'a> InvocationStack<'a> {
+    pub(crate) fn new(bodies: &'a OriginalBodies, depth: usize) -> Self {
+        Self { bodies, depth, frames: vec![], calls: BTreeMap::new(), owner: bodies.entry, executables: BTreeMap::new() }
+    }
+    pub(crate) fn nested(&self) -> bool { !self.frames.is_empty() }
+    pub(crate) fn function(&self) -> &Function { self.bodies.programs[&self.owner].original().function() }
+    pub(crate) fn advance(&mut self, machine: &mut Machine<'a>, site: Site, transfer: &Transfer, env: &mut impl BoundaryHost) -> Result<bool, Refusal> {
+        if let Transfer::Call(target) = *transfer {
+            if self.frames.len() >= self.depth { return Err(Refusal::Budget("call depth")); }
+            let Site::Term(block) = site else { return Err(Refusal::OpenControl) };
+            let invocation = self.bodies.invocation(self.owner, block, target)?;
+            let child = self.bodies.programs.get(&target).ok_or(Refusal::UnresolvedTarget)?;
+            let boundary = invocation.boundary();
+            let child_token = Token::capture(child, boundary.return_boundary, Some(boundary.continuation.resume), env)?;
+            let executable = match self.executables.entry(target) {
+                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Interpreter::new(child.original().function())?),
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+            let next = executable.start(&[])?;
+            let occurrence = self.calls.entry(site).or_default();
+            env.path().push(CallOccurrence { site: *invocation.site(), occurrence: *occurrence });
+            *occurrence += 1;
+            self.frames.push(Suspended { owner: self.owner, machine: std::mem::replace(machine, next),
+                calls: std::mem::take(&mut self.calls), child: child_token });
+            self.owner = target;
+            return Ok(true);
+        }
+        let Some(frame) = self.frames.last() else { return Ok(false) };
+        match (transfer, &frame.child) {
+            (Transfer::Return(values), None) if values.is_empty() => (),
+            (Transfer::Return(_), _) => return Err(Refusal::AbiMismatch),
+            (Transfer::IndirectJump(target), Some(expected)) if *target == expected.resume => {
+                expected.validate(&self.bodies.programs[&self.owner], site, machine, env)?;
+            }
+            _ => return Ok(false),
+        }
+        let frame = self.frames.pop().expect("suspended caller");
+        self.owner = frame.owner;
+        *machine = frame.machine;
+        self.calls = frame.calls;
+        env.path().pop();
+        Ok(true)
+    }
+}
+
 struct Token {
     resume: Address,
     sp: u64,
@@ -444,7 +480,7 @@ impl Token {
         p: &Program,
         boundary: ReturnBoundary,
         resume: Option<Address>,
-        env: &Environment<'_>,
+        env: &mut impl BoundaryHost,
     ) -> Result<Option<Self>, Refusal> {
         let Some(body) = p.machine_body() else {
             return if boundary == ReturnBoundary::IrReturn {
@@ -454,8 +490,13 @@ impl Token {
             };
         };
         let resume = resume.ok_or(Refusal::AbiMismatch)?;
-        let sp = env.reg(body.sp)?.low_u64();
-        if sp % u64::from(body.stack.modulus) != u64::from(body.stack.residue) {
+        let sp = env.register_value(body.sp,body.registers[&body.sp])?;
+        // An original internal ARM link in path replay uses the universal word-alignment rule. No public-entry
+        // stack theorem is consumed. Full receipt replay retains the ABI rule.
+        let modulus = if env.internal_link() && matches!(boundary,ReturnBoundary::Interwork { .. }) {
+            4
+        } else { u64::from(body.stack.modulus) };
+        if sp % modulus != u64::from(body.stack.residue) {
             return Err(Refusal::AbiMismatch);
         }
         env.check_pointer(sp)?;
@@ -469,7 +510,7 @@ impl Token {
                 env.slot(sp)?
             }
             ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => {
-                env.reg(reg)?.low_u64()
+                env.register_value(reg,body.registers[&reg])?
             }
             ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
         };
@@ -489,10 +530,10 @@ impl Token {
         p: &Program,
         site: Site,
         machine: &Machine<'_>,
-        env: &Environment<'_>,
+        env: &mut impl BoundaryHost,
     ) -> Result<(), Refusal> {
         let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
-        let sp = env.reg(body.sp)?.low_u64();
+        let sp = env.register_value(body.sp,body.registers[&body.sp])?;
         let Site::Term(b) = site else {
             return Err(Refusal::OpenControl);
         };
@@ -519,9 +560,9 @@ impl Token {
             ReturnBoundary::Link { reg, .. } => {
                 sp == self.sp && def(target).is_some_and(|i| i.op == Op::ReadReg(reg, Width::B64))
             }
-            ReturnBoundary::Interwork { .. } => {
+            ReturnBoundary::Interwork { reg } => {
                 sp == self.sp
-                    && ir_passes::returns::interwork_token(context, target, def).is_some_and(|op| {
+                    && bind::return_token(context, target, reg, def).is_some_and(|op| {
                         match op {
                             Operand::Value(id) => {
                                 machine.value(*id).is_some_and(|v| v.low_u64() == self.raw)

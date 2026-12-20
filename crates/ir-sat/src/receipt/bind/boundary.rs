@@ -9,6 +9,20 @@ use transition::{
     operand,
 };
 
+/// In addition to BX, Thumb can return via a same-mode high-register
+/// move into PC. Require the exact LR read and normalization, not equality
+/// with a guessed return PC. The caller also checks the captured mode bit.
+pub(in crate::receipt) fn return_token<'a>(context: &Operand, target: &Operand, link: RegId,
+    def: impl Fn(&Operand) -> Option<&'a ir_core::ast::Inst>) -> Option<&'a Operand> {
+    if let Some(raw) = ir_passes::returns::interwork_token(context,target,&def) { return Some(raw); }
+    let Operand::Imm(mode) = context else { return None };
+    let and = def(target)?;
+    let [raw,Operand::Imm(mask)] = and.args.as_slice() else { return None };
+    (mode.low_u64() == 1 && and.op == Op::Binary(ir_core::ast::Binary::And)
+        && mask.width() == Width::B32 && mask.low_u64() == u64::from(!1u32)
+        && def(raw)?.op == Op::ReadReg(link,Width::B32)).then_some(raw)
+}
+
 impl Engine<'_> {
     /// A matching numeric PC alone does not turn a jump into a return. Keep
     /// provenance, captured token, stack adjustment and slot integrity separate.
@@ -47,7 +61,10 @@ impl Engine<'_> {
         let s = &mut self.s;
         let sp = low(s, sp, 64);
         let after = low(s, after, 64);
-        let modulus = s.bv_u64(u64::from(body.stack.modulus), 64);
+        let modulus = if self.path_host.is_some() && matches!(boundary,ReturnBoundary::Interwork { .. }) {
+            4 // AAPCS internal link, not an external public interface.
+        } else { u64::from(body.stack.modulus) };
+        let modulus = s.bv_u64(modulus,64);
         let residue = s.bvurem(sp, modulus);
         let mut valid = vec![
             eq64(s, residue, u64::from(body.stack.residue)),
@@ -90,7 +107,7 @@ impl Engine<'_> {
                 valid.push(eq64(s, reg(entry, r)?, resume.pc));
             }
             ReturnBoundary::Interwork { reg: r } => {
-                let captured = ir_passes::returns::interwork_token(context, target, def)
+                let captured = return_token(context, target, r, def)
                     .ok_or(Refusal::OpenControl)?;
                 let raw = reg(entry, r)?;
                 let actual = operand(s, &end.locals, captured)?;

@@ -23,7 +23,7 @@ pub(super) struct Prepared {
     pub admitted: Option<Plan>,
 }
 
-pub(super) fn windows(
+pub(crate) fn windows(
     entry: Address,
     budget: usize,
     width: Width,

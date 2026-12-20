@@ -33,7 +33,7 @@ pub(super) fn with_loaded_executable<T>(
     mxcsr: bool,
     loaded: LoadedExecutable<'_>,
     (phase, project): (bool, Option<&Project>),
-    use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+    use_subject: impl FnOnce(&mut Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let use_ranges = options.caller_index.is_some();
     let purpose = if use_ranges { ReadonlyPurpose::EvalNumeric } else { ReadonlyPurpose::StaticDispatch };
@@ -95,7 +95,7 @@ pub(super) fn with_executable_subject<T>(
     (label, digest, placement, admission): (String, &str, ir_index::ImagePlacement, Option<ir_index::ImageAdmission>),
     (phase, project, audit): (bool, Option<&Project>, bool),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
-    use_subject: impl FnOnce(&Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
+    use_subject: impl FnOnce(&mut Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
 ) -> Result<T, String> {
     if admission
         .is_some_and(|a| a.eval_readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[], spans).readonly_sha256)
@@ -127,7 +127,7 @@ pub(super) fn with_executable_subject<T>(
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared =
         PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
-    let subject = Subject {
+    let mut subject = Subject {
         entry: Some(entry),
         image_sha1: Some(digest.to_owned()),
         placement,
@@ -140,13 +140,11 @@ pub(super) fn with_executable_subject<T>(
         reentry_call: discovered.reentry_call(entry),
         redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(),
-        summarized: Vec::new(),
         retained: Vec::new(),
         trampolines: BTreeMap::new(),
-        guarded_calls: None,
-        receipts: Vec::new(),
+        calls: None,
     };
-    use_subject(&subject, &divisions)
+    use_subject(&mut subject, &divisions)
 }
 
 fn project_spans<'s, 'i>(project: Option<&Project>, spans: &'s [(u64, &'i [u8])]) -> Cow<'s, [(u64, &'i [u8])]> {

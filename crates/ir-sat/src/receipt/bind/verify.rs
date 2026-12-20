@@ -48,10 +48,18 @@ impl SiteBinding {
         }
     }
 }
+type Sites = BTreeMap<(Address, BlockId), Address>;
+
 impl Plan {
     pub fn calls(&self, root: &Program, c: &Contract) -> Result<CallPlan, Refusal> {
         let d = interface::domain(c)?;
         let obs = interface::observation(c, &d, root.original().function())?;
+        let (bodies, sites) = self.resolve_sites(root, obs, d)?;
+        self.bind_verification(bodies, sites)
+    }
+
+    pub(super) fn resolve_sites(&self, root: &Program, obs: Observation, d: wire::Domain)
+        -> Result<(OriginalBodies, Sites), Refusal> {
         let mut selected = BTreeMap::new();
         let mut pending = vec![root];
         let mut sites = BTreeMap::new();
@@ -87,6 +95,10 @@ impl Plan {
             }
         }
         let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
+        Ok((bodies, sites))
+    }
+
+    fn bind_verification(&self, bodies: OriginalBodies, sites: Sites) -> Result<CallPlan, Refusal> {
         let mut bindings = BTreeMap::new();
         for ((caller, block), target) in sites {
             let invocation = bodies.invocation(caller, block, target)?;

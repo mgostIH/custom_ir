@@ -454,7 +454,20 @@ impl Program {
         entry: Address,
         windows: &[Address],
     ) -> Result<Self, String> {
+        Self::mapped(machine, abi, lifter, base, (image,image), entry, windows)
+    }
+
+    /// A file-backed executable submapping. Identity binds the complete file,
+    /// its placement and each decoded instruction, not a detached function.
+    pub fn mapped(
+        machine: MachineKind, abi: &Abi<'_>, lifter: &impl Lifter, base: u64,
+        (file,image): (&[u8],&[u8]), entry: Address, windows: &[Address],
+    ) -> Result<Self,String> {
         use crate::view::attach_call;
+        let offset = (image.as_ptr() as usize).checked_sub(file.as_ptr() as usize)
+            .filter(|&start| start.checked_add(image.len()).is_some_and(|end|end<=file.len()))
+            .ok_or("executable mapping not backed by file")?;
+        let placement = base.wrapping_sub(offset as u64);
         let profile = machine.profile();
         let home = match machine {
             MachineKind::X86Win64Pe32Plus => 32,
@@ -533,12 +546,12 @@ impl Program {
         }
         let mut i = Encoder::new(b"image");
         i.tag(machine.tag());
-        i.bytes(image);
+        i.bytes(file);
         let image_id = i.finish();
         let mut m = Encoder::new(b"executable-map");
         m.key(image_id);
-        m.u64(base);
-        m.len(image.len());
+        m.u64(placement);
+        m.len(file.len());
         m.address(entry);
         let mut b = Encoder::new(b"machine-body");
         let mut extents = Vec::with_capacity(units.len());
@@ -571,7 +584,7 @@ impl Program {
             provenance: provenance_key(&provenance, &[]),
             boundary: ReturnBoundary::from_abi(abi, entry)?,
             body: Some(Arc::new(MachineBody {
-                base,
+                base: placement,
                 stack,
                 sp: abi.stack_pointer,
                 home,
