@@ -589,19 +589,18 @@ fn required_dependence_reachability_keeps_possible_reentry_undetermined() {
 }
 
 #[test]
-fn real_bios_div_has_a_reachable_trap() {
+fn real_bios_div_lifts_swi_as_arch_barrier() {
     if std::env::var_os("POKEEMERALD_DIR").is_none() {
         return;
     }
     let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["check", "--real", "--symbol", "Div", "--sink", "trap", "--emit-ir"]).output().expect("check real Div");
-    // The GBA lifter currently represents the SWI as an Unimplemented
-    // trap instruction followed by a trap exit, not an Arch(code) trap.
+    // Track 2 lifts GBA SWI/SVC #6 as an architectural barrier and continues to `bx lr`.
     let code = output.status.code().expect("normal process exit");
-    assert!(matches!(code, 0 | 1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output.stderr));
     let text = String::from_utf8(output.stdout).expect("UTF-8 stdout");
-    assert!(text.contains("trap[unimplemented]") && text.contains("trap_exit[unimplemented]"), "{text}");
-    assert_eq!(text.matches("REACHABLE; witness").count(), 2, "{text}");
+    assert!(text.contains("barrier[6]") && text.contains("sink trap: 0 sites"), "{text}");
+    assert!(!text.contains("trap[unimplemented]") && !text.contains("trap_exit[unimplemented]"), "{text}");
     assert!(!text.contains("UNKNOWN"), "{text}");
 }
 
