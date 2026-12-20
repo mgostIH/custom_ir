@@ -123,6 +123,9 @@ pub struct RamCounterexample {
     pub host_registers: BTreeMap<usize, BTreeMap<RegId, Bits>>,
     pub left: RamOutcome,
     pub right: RamOutcome,
+    /// Concrete exit sites in the original functions, not a specialized CFG.
+    /// Memory faults interrupt the instruction and have no terminal transfer.
+    pub exit_sites: [Option<ir_core::provenance::Site>; 2],
 }
 
 /// Returns `None` when every input yields the same observations on both sides, or a
@@ -1160,8 +1163,10 @@ impl<'a> Engine<'a> {
             path: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
-        for ((f, plan),host) in functions.into_iter().zip(plans).zip(&mut hosts) {
-            let run = receipt::ram_run(f,plan.map(|p|&p.bodies),&inputs,host,limits.max_blocks);
+        let mut exit_sites = [None; 2];
+        for (((f, plan),host), site) in functions.into_iter().zip(plans).zip(&mut hosts).zip(&mut exit_sites) {
+            let run = receipt::ram_run(f,plan.map(|p|&p.bodies),&inputs,host,limits.max_blocks)
+                .map(|(transfer, at)| { *site = Some(at); transfer });
             exits.push(match run {
                 Err(_) if host.fault.is_some() => RamExit::Fault,
                 Err(reason) => return Err(format!("RAM replay failed: {reason}")),
@@ -1196,7 +1201,7 @@ impl<'a> Engine<'a> {
             RamOutcome { exit, registers, events: host.events, host_state, memory }
         };
         let (left, right) = (outcome(l, le), outcome(r, re));
-        Ok((RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, left, right }, faults))
+        Ok((RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, left, right, exit_sites }, faults))
     }
 }
 

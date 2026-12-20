@@ -429,15 +429,7 @@ impl ImageAdmission {
             }
             digest.finish()
         });
-        let readonly_sha256 = readonly.iter().any(|(_, bytes)| !bytes.is_empty()).then(|| {
-            let mut digest = Sha256::new();
-            for &(start, bytes) in readonly.iter().filter(|(_, bytes)| !bytes.is_empty()) {
-                digest.write_all(&start.to_le_bytes()).expect("hash write");
-                digest.write_all(&(bytes.len() as u64).to_le_bytes()).expect("hash write");
-                digest.write_all(bytes).expect("hash write");
-            }
-            digest.finish()
-        });
+        let readonly_sha256 = arch_common::sha256::readonly_spans(readonly.iter().copied());
         Self { readonly_sha256, eval_readonly_sha256: readonly_sha256, split_views_sha256: None, code_sha256 }
     }
 }

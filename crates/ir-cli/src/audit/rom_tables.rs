@@ -86,7 +86,6 @@ pub(super) fn scan(
         Some(expected) => image.image.verify_boot_ranges(
             &index.header.semantic_contract.boot_rodata,
             expected,
-            |spans| ir_index::ImageAdmission::from_ranges(image.image.executable().ranges(), spans).readonly_sha256,
         )?,
         None => None,
     };

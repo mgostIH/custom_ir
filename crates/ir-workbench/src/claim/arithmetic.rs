@@ -383,7 +383,7 @@ pub fn branches(
             },
         )?;
         let result = (|| -> Result<(), String> {
-            let mut request_body = MachinePreparation::new(&memory, entry.address());
+            let mut request_body = MachinePreparation::new(&memory.0, entry.address());
             request_body.private_stack = conditional_call;
             request_body.solver = Some((discovery, &budget));
             let mut divisions = DivisionAudit::default();
@@ -857,13 +857,13 @@ impl DivisionAudit {
         abi: &Abi<'_>,
         readonly: &[(u64, &[u8])],
         limits: DiscoveryLimits,
-        canonical: &mut Discovery,
+        canonical: &Discovery,
         mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     ) -> Result<(), String> {
         if self.sites.is_empty() {
             return Ok(());
         }
-        let windows = canonical.take_admitted_windows(root);
+        let windows = canonical.admitted_windows(root);
         let mut targets = BTreeMap::<Address, BTreeSet<Address>>::new();
         for jump in canonical.indirect_jumps(root) {
             if let Some(resolved) = &jump.exhaustive_targets {
@@ -1575,7 +1575,7 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
     let abi = &arch_common::abi::O32;
     let limits = DiscoveryLimits::default();
     let mut checks = DivisionAudit::default();
-    let mut canonical = ir_analysis::discover::discover_scoped(
+    let canonical = ir_analysis::discover::discover_scoped(
         &[address],
         abi,
         &[],
@@ -1590,7 +1590,8 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
         None,
         Tails::REFUSED,
     )?;
-    checks.retain_phase(address, abi, &[], limits, &mut canonical, decode)?;
+    checks.retain_phase(address, abi, &[], limits, &canonical, decode)?;
+    assert!(!canonical.admitted_windows(address).is_empty());
     let sites = ordered_divisions(
         &canonical.functions[&address],
         &canonical.provenance[&address],

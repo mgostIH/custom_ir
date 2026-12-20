@@ -546,7 +546,7 @@ impl RamAssignments {
 pub(crate) fn ram_run<'a>(
     f: &'a Function, bodies: Option<&'a OriginalBodies>, inputs: &[Bits],
     env: &mut (impl ir_eval::MachineEnv + BoundaryHost), blocks: usize,
-) -> Result<Transfer, Refusal> {
+) -> Result<(Transfer, Site), Refusal> {
     let mut machine = Interpreter::new(f)?.start(inputs)?;
     let mut stack = bodies.map(|b|InvocationStack::new(b,wire::MAX_DEPTH));
     let mut left = blocks;
@@ -558,7 +558,7 @@ pub(crate) fn ram_run<'a>(
         let Step::Exit(exit) = machine.step(env)? else { continue };
         if let Some(stack) = &mut stack && stack.advance(&mut machine,site,&exit,env)? { continue; }
         if matches!(exit,Transfer::Call(_)) { return Err(Refusal::UnresolvedTarget); }
-        return Ok(exit);
+        return Ok((exit, site));
     }
 }
 

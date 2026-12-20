@@ -474,7 +474,7 @@ pub fn discover_with_observed(
     resolver: Option<&mut dyn IndirectResolver>,
     observed: &ObservedTargets,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, &ir_passes::CANONICAL)
+    discover_inner(entries, abi, readonly, limits, |_, address| decode(address), resolver, observed, &[], Declared::NONE, Tails::REFUSED, &ir_passes::CANONICAL, None)
 }
 
 pub(crate) fn discover_for_check(
@@ -489,7 +489,7 @@ pub(crate) fn discover_for_check(
     // Proof preparation can select strict flat memory after discovery.
     let tails = Tails { contract: frame::FrameContract::StrictFlatMemory, ..Tails::REFUSED };
     discover_inner(&[entry], abi, readonly, limits, decode, resolver,
-        &ObservedTargets::default(), &[], Declared::NONE, tails, observation)
+        &ObservedTargets::default(), &[], Declared::NONE, tails, observation, None)
 }
 
 /// Like [`discover`], but the decoder receives the function entry whose code
@@ -506,7 +506,7 @@ pub fn discover_scoped(
     resolver: Option<&mut dyn IndirectResolver>,
     tails: Tails<'_>,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, &ir_passes::CANONICAL)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, &ir_passes::CANONICAL, None)
 }
 
 /// Discover and transform each body under the caller's execution contract.
@@ -521,7 +521,20 @@ pub fn discover_scoped_observed(
     tails: Tails<'_>,
     observation: &ObservationContract,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, observation)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, observation, None)
+}
+
+type ValidateLinked = fn(Function) -> Result<(), String>;
+
+/// Validate the stabilized, unoptimized graph with all admitted dispatch,
+/// call and continuation rewrites before releasing the canonical body.
+pub fn discover_checked(
+    entry: Address, abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    observation: &ObservationContract, validate: ValidateLinked,
+) -> Result<Discovery, String> {
+    discover_inner(&[entry], abi, readonly, limits, decode, None, &ObservedTargets::default(), &[],
+        Declared::NONE, Tails::REFUSED, observation, Some(validate))
 }
 
 /// Like [`discover_scoped`], admitting each of `bodies` in place of what the
@@ -538,7 +551,7 @@ pub fn discover_with_declared(
     bodies: &BTreeMap<Address, Function>,
 ) -> Result<Discovery, String> {
     let declared = Declared { entry: &|entry| bodies.contains_key(&entry), bodies: Some(bodies) };
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, &ir_passes::CANONICAL)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], declared, Tails::REFUSED, &ir_passes::CANONICAL, None)
 }
 
 /// Discovery with project hints and the entries the project declares
@@ -556,7 +569,7 @@ pub(crate) fn discover_with_hints(
     tails: Tails<'_>,
     observation: &ObservationContract,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, observation)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, observation, None)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {
@@ -578,6 +591,7 @@ fn discover_inner(
     declared: Declared<'_>,
     tails: Tails<'_>,
     observation: &ObservationContract,
+    validate: Option<ValidateLinked>,
 ) -> Result<Discovery, String> {
     let mut image = ReadOnlyImage::new(readonly)?;
     if tails.numeric_readonly.is_some() { image = image.track_folded_writes(); }
@@ -664,6 +678,11 @@ fn discover_inner(
         }) else {
             continue;
         };
+        if let Some(validate) = validate {
+            let (raw, _, _) = cfg::link_with_phase_sources(entry, &local.units, |at, block|
+                !local.external_static.contains(&(at, block)))?;
+            validate(raw)?;
+        }
         if limits.max_functions > 1 && !input.image.is_empty() {
             input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));
         }

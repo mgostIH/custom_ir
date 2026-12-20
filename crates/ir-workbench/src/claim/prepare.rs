@@ -68,7 +68,15 @@ fn project_spans<'s, 'i>(project: Option<&Project>, spans: &'s [(u64, &'i [u8])]
         Cow::Borrowed(spans)
     }
 }
-fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
+pub(super) fn effective_code<'i>(image: &'i AdmittedImage, project: Option<&Project>) -> Cow<'i, [CodeRange]> {
+    let ranges = image.executable().ranges();
+    match project.filter(|p| !p.manifest.code.is_empty()) {
+        Some(p) => Cow::Owned(p.intersect_code(ranges)),
+        None => Cow::Borrowed(ranges),
+    }
+}
+
+pub(super) fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
         return None;
     }
@@ -137,8 +145,14 @@ impl<'i> MachineMemory<'i> {
                 let cart = ExecutableRom::new(&elf, rom)?;
                 // Restrict the numeric ROM view to ELF-verified immutable sections.
                 spans = project_spans(project, cart.readonly()).into_owned();
-                let code =
-                    ExecutableMap::new(rom, cart.code_windows())?.with_scopes(image.executable().scopes().to_vec());
+                let ranges = effective_code(image, project);
+                let windows = ranges.iter().map(|range| {
+                    let address = Address { context: ContextId(range.context), pc: range.start };
+                    let bytes = gba_image::rom_bytes(rom, range.start, (range.end - range.start) as usize)
+                        .expect("intersection of matched ROM ranges");
+                    (arch_common::Window { address, bytes }, if address.context == THUMB { 2 } else { 4 })
+                });
+                let code = ExecutableMap::new(rom, windows)?.with_scopes(image.executable().scopes().to_vec());
                 let names = image
                     .symbols()
                     .functions()
@@ -167,15 +181,11 @@ impl<'i> MachineMemory<'i> {
             ImageBytes::Elf(image) => executable_admission(LoadedExecutable::Elf(image), self.project, spans),
             ImageBytes::Pe(image) => executable_admission(LoadedExecutable::Pe(image), self.project, spans),
             ImageBytes::Gba { .. } => Some(ir_index::ImageAdmission::from_scoped_ranges(
-                self.image.executable().ranges(),
+                &effective_code(self.image, self.project),
                 self.image.executable().scopes(),
                 spans,
             )),
-            ImageBytes::N64(_) => {
-                let ranges = self.image.executable().ranges();
-                let clipped = self.project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(ranges));
-                Some(ir_index::ImageAdmission::from_ranges(clipped.as_deref().unwrap_or(ranges), spans))
-            }
+            ImageBytes::N64(_) => Some(ir_index::ImageAdmission::from_ranges(&effective_code(self.image, self.project), spans)),
         }
     }
 }
@@ -188,13 +198,24 @@ pub struct MachinePreparation<'i, 's> {
     pub aligned: bool,
     pub mxcsr: bool,
     pub inline_depth: usize,
-    pub phase: bool,
+    pub observe: CommitPoint,
     pub trampolines: bool,
     pub caller_ranges: bool,
     pub solver: Option<(Limits, &'s SolverBudget)>,
     pub receipts: Option<&'s receipts::Session<'i>>,
 }
 impl<'i> MachinePreparation<'i, '_> {
+    pub(super) fn observation(&self) -> &'static ObservationContract {
+        static TERMINATORS: ObservationContract = ObservationContract::observing_terminators(
+            ir_core::MemoryContract::Normal, ir_core::observation::HostBus::GenericBus,
+        );
+        match self.observe {
+            CommitPoint::Exit => &ir_passes::CANONICAL,
+            CommitPoint::Terminator => &TERMINATORS,
+            CommitPoint::Instruction => &ir_analysis::view::INSTRUCTION,
+        }
+    }
+
     pub fn new(memory: &'i MachineMemory<'i>, entry: Address) -> Self {
         Self {
             memory,
@@ -204,7 +225,7 @@ impl<'i> MachinePreparation<'i, '_> {
             aligned: false,
             mxcsr: false,
             inline_depth: 0,
-            phase: false,
+            observe: CommitPoint::Exit,
             trampolines: false,
             caller_ranges: false,
             solver: None,
@@ -235,7 +256,7 @@ pub(super) fn prepare<'i>(
     if r.inline_depth != 0 && (memory.cartridge.is_none() || project.is_some() || r.receipts.is_some()) {
         return Err("inlining requires a cartridge image without a project or summaries".into());
     }
-    if r.phase && r.receipts.is_some() {
+    if r.observe == CommitPoint::Instruction && r.receipts.is_some() {
         return Err("checked applications require original, unexpanded calls".into());
     }
     if r.mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
@@ -255,13 +276,11 @@ pub(super) fn prepare<'i>(
                         return Err("check --n64 does not model an immutable boot-RAM contract".into());
                     }
                 }
-                let ranges = image.executable().ranges();
-                let clipped = project.map(|p| p.intersect_code(ranges));
-                let code = clipped.as_deref().unwrap_or(ranges);
-                if code_end(code, entry).is_none() {
+                let code = effective_code(image, project);
+                if code_end(&code, entry).is_none() {
                     return Err("entry outside admitted boot code".into());
                 }
-                discover_body(r, audit.as_deref_mut(), |_, at| match code_end(code, at) {
+                discover_body(r, audit.as_deref_mut(), |_, at| match code_end(&code, at) {
                     Some(end) => n64.decode_with_contract(at, Some(end), r.aligned),
                     None => Ok(None),
                 })?
@@ -269,8 +288,7 @@ pub(super) fn prepare<'i>(
             ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
                 let lifter = ir_image::elf::analysis_lifter(r.mxcsr);
                 let restricted = project.filter(|p| !p.manifest.code.is_empty());
-                let mut guarded = audit.as_ref().map(|_| BTreeMap::new());
-                let discovered = discover_body(r, audit.as_deref_mut(), |root, at| {
+                discover_body(r, audit.as_deref_mut(), |root, at| {
                     if restricted.is_some_and(|p| !p.admits_code(at, 1)) {
                         return Ok(None);
                     }
@@ -283,21 +301,8 @@ pub(super) fn prepare<'i>(
                         },
                         |_| Err("instruction overlaps unverified loader bytes".into()),
                     )?;
-                    let unit = unit.filter(|u| restricted.is_none_or(|p| p.admits_code(at, u.len as u64)));
-                    if let (Some(map), Some(unit)) = (&mut guarded, &unit) {
-                        let mut copy = unit.clone();
-                        crate::eval_status::guard(&mut copy)?;
-                        map.insert(at, copy);
-                    }
-                    Ok(unit)
-                })?;
-                if let Some(map) = guarded
-                    && map.contains_key(&entry)
-                {
-                    let (linked, _) = ir_passes::cfg::link_with_provenance(entry, &map)?;
-                    crate::eval_status::check_reads(&linked)?;
-                }
-                discovered
+                    Ok(unit.filter(|u| restricted.is_none_or(|p| p.admits_code(at, u.len as u64))))
+                })?
             }
         };
         let control = ControlInventory::new(
@@ -367,11 +372,12 @@ pub(super) fn prepare<'i>(
         }
     }
     if let Some(session) = r.receipts {
-        session.bind(image, &mut body, &mut control, r.mxcsr, r.aligned)?;
+        session.bind(image, project, &mut body, &mut control, r.mxcsr, r.aligned)?;
     }
     let owner = SubjectOwner::new(&body.prepared);
     Ok(MachineSubject {
         image,
+        observation: r.observation(),
         body,
         control,
         owner,
@@ -390,7 +396,8 @@ fn discover_body(
     let entry = r.entry;
     let abi = r.memory.image.abi();
     let spans = r.memory.readonly.ranges();
-    let mut annotated = |root, at| {
+    let check_status = audit.is_some() && matches!(r.memory.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
+    let annotated = |root, at| {
         let mut unit = decode(root, at)?;
         if root == entry
             && let (Some(divisions), Some(unit)) = (&mut audit, &mut unit)
@@ -399,27 +406,19 @@ fn discover_body(
         }
         Ok(unit)
     };
-    let mut discovered = if r.phase {
-        discover::discover_scoped_observed(
-            &[entry],
-            abi,
-            spans,
-            limits,
-            annotated,
-            None,
-            discover::Tails::REFUSED,
-            &ir_analysis::view::INSTRUCTION,
+    let discovered = if check_status {
+        discover::discover_checked(entry, abi, spans, limits, annotated, r.observation(), crate::eval_status::check_discovered)?
+    } else if let (ImageBytes::N64(_), Some(project)) = (r.memory.image.bytes(), r.memory.project) {
+        project.discover_with_declared_observed(
+            &[entry], abi, spans, limits, annotated, None, &BTreeMap::new(), discover::Tails::REFUSED, r.observation(),
         )?
-    } else if matches!(r.memory.image.bytes(), ImageBytes::N64(_)) {
-        match r.memory.project {
-            Some(p) => p.discover(&[entry], abi, spans, limits, |at| annotated(entry, at), None)?,
-            None => discover::discover(&[entry], abi, spans, limits, |at| annotated(entry, at), None)?,
-        }
     } else {
-        discover::discover_scoped(&[entry], abi, spans, limits, annotated, None, discover::Tails::REFUSED)?
+        discover::discover_scoped_observed(
+            &[entry], abi, spans, limits, annotated, None, discover::Tails::REFUSED, r.observation(),
+        )?
     };
     if let Some(divisions) = audit {
-        divisions.retain_phase(entry, abi, spans, limits, &mut discovered, decode)?;
+        divisions.retain_phase(entry, abi, spans, limits, &discovered, decode)?;
     }
     Ok(discovered)
 }
@@ -464,8 +463,17 @@ pub fn audit_boot_ranges<'i>(
     Ok(Some(spans))
 }
 
+/// Index-declared immutable boot RAM is available only inside the audit workflow.
+/// ```compile_fail
+/// use ir_workbench::claim::{AuditMemory, MachinePreparation};
+/// fn ordinary(memory: &AuditMemory<'_>, entry: ir_core::provenance::Address) {
+///     MachinePreparation::new(memory, entry);
+/// }
+/// ```
+pub struct AuditMemory<'i>(pub(super) MachineMemory<'i>);
+
 impl<'i> MachineMemory<'i> {
-    pub fn for_audit(image: &'i AdmittedImage, index: &ir_index::Index) -> Result<Self, String> {
+    pub fn for_audit(image: &'i AdmittedImage, index: &ir_index::Index) -> Result<AuditMemory<'i>, String> {
         let contract = &index.header.semantic_contract;
         let placement = index_placement(image.mapping().placement());
         if image.digest() != contract.sha1
@@ -478,16 +486,18 @@ impl<'i> MachineMemory<'i> {
         if let Some(spans) = audit_boot_ranges(image, &index.header)? {
             memory.readonly = ReadOnlyImage::from_owned(spans)?;
         }
-        Ok(memory)
+        Ok(AuditMemory(memory))
     }
+}
+impl AuditMemory<'_> {
     pub fn audit_admission<'a>(&self, index: &'a ir_index::Index) -> ir_index::NumericAdmission<'a> {
-        let placement = if matches!(self.image.bytes(), ImageBytes::N64(_)) {
+        let placement = if matches!(self.0.image.bytes(), ImageBytes::N64(_)) {
             index.header.semantic_contract.placement
         } else {
-            index_placement(self.image.mapping().placement())
+            index_placement(self.0.image.mapping().placement())
         };
         ir_index::AdmissionCapabilities::numeric(index, placement, false, ir_index::MxcsrAssumption::Checked, || {
-            self.admission()
+            self.0.admission()
                 .ok_or(ir_index::NumericRejection::MissingConcreteEvidence)
         })
     }

@@ -229,11 +229,11 @@ fn validate_location(arch: MachineTarget, location: TargetAddr, regs: &std::coll
     match location {
         TargetAddr::Module(coord) => crate::contract::validate_position(arch, coord, regs, placement).map_err(|_| ProtocolError::InvalidValue),
         TargetAddr::External { context, addr } => {
-            if regs.get(&arch.bank().pc).is_some_and(|pc| pc.low_u64() != addr)
-                || arch.profile().isa() == arch_common::Isa::Gba && (context > 1 || regs.get(&arch_common::registers::gba::T).is_some_and(|mode| mode.low_u64() != u64::from(context))) {
+            if regs.get(&arch.bank().pc).is_some_and(|pc| pc.low_u64() != addr) {
                 return Err(ProtocolError::InvalidValue);
             }
-            Ok(())
+            crate::contract::validate_position(arch, Coord { context, addr }, regs, None)
+                .map_err(|_| ProtocolError::InvalidValue)
         }
     }
 }

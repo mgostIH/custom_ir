@@ -14,6 +14,20 @@ pub fn digest_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
     sha.finish()
 }
 
+/// Identity of ordered immutable spans, including locations and boundaries.
+pub fn readonly_spans<'a>(spans: impl IntoIterator<Item = (u64, &'a [u8])>) -> Option<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut any = false;
+    for (start, bytes) in spans {
+        if bytes.is_empty() { continue; }
+        any = true;
+        digest.update(&start.to_le_bytes());
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    any.then(|| digest.finish())
+}
+
 pub struct DigestReader<R> {
     reader: R,
     sha: Sha256,

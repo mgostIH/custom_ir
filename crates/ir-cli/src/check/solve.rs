@@ -29,8 +29,8 @@ pub(super) fn report_queries(
             if let Some(guards) = output.guards.as_deref_mut() {
                 writeln!(
                     out,
-                    "  application {}: {} ({})",
-                    row["block"], row["binding"], row["discharge"]
+                    "  application {}: {} ({}; {})",
+                    row["block"], row["binding"], row["discharge"], row["proof_scope"]
                 )
                 .map_err(|e| e.to_string())?;
                 guards.push(row);

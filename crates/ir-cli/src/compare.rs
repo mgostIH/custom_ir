@@ -19,7 +19,7 @@ Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
        custom-ir compare --left-gba-elf FILE --left-gba-rom FILE --left-symbol NAME --right-gba-elf FILE --right-gba-rom FILE --right-symbol NAME [OPTIONS]
 Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
-Compare supplied L1, closed canonical x86-64 discovery L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
+Compare supplied L1, canonical x86-64 discovery L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
 Stage 1: independent properties (check host)
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
       Independent check queries with byte RAM, synthesis and required site witnesses.
@@ -309,7 +309,7 @@ impl Source {
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
                 let image = bound(&img);
-                image.with_subject(target.root(&img)?, settings(), false, |subject, _, _| {
+                image.with_subject(target.root(&img)?, settings(), ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some((dir,raw)) = package {
@@ -334,7 +334,7 @@ impl Source {
                 let mut image = bound(&img);
                 image.cartridge = Some(&cart);
                 let root = resolve_gba_root(&cart, &target, mode)?;
-                image.with_subject(root, settings(), false, |subject, _, _| {
+                image.with_subject(root, settings(), ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some(dir) = receipts {
@@ -562,7 +562,7 @@ fn compare_with_axioms_cli(
     use ir_sat::spec::{
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
     };
-    type LoadedAxiomSide = (ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>, Vec<(u64, Vec<u8>)>);
+    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>, Vec<(u64, Vec<u8>)>);
     let [left_src, right_src] = sources;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
@@ -582,13 +582,14 @@ fn compare_with_axioms_cli(
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
         };
         let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, 4096);
-        let program = lift(at).map_err(|e| e.to_string())?;
         let (plan, descs) = if let Some(p) = ax_path {
-            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &program, lift)?;
+            let root_prog = lift(at).map_err(|e| e.to_string())?;
+            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &root_prog, lift)?;
             (Some(plan), descs)
         } else {
             (None, Vec::new())
         };
+        let program = claim::AxiomSubject::elf(img.into_admitted(), raw, at)?;
         Ok((program, plan, descs, ro))
     };
     let (l_prog, l_plan, l_descs, l_ro) = load_side(left_src, left_ax)?;
@@ -808,8 +809,8 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
     report["subjects"] = subjects.into();
     report["contract"] = json!({
         "scope":match abi {
-            Some("aapcs") => "closed GBA paired ELF/ROM L1 (flat-RAM replay, not cartridge bus alignment rounding); loader immutable bytes override mutable RAM",
-            Some(_) => "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47",
+            Some("aapcs") => "GBA paired ELF/ROM L1 (flat-RAM replay, not cartridge bus alignment rounding); loader immutable bytes override mutable RAM",
+            Some(_) => "canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47",
             None => "supplied L1; indirect jumps are terminal",
         },
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,

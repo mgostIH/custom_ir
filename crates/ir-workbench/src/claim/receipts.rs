@@ -114,6 +114,59 @@ pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> 
     )?
     .restrict_code(cart.code_ranges())?)
 }
+/// Resolve an x86-64 SysV ELF64 proof subject from the immutable binary map.
+pub fn x86_program(
+    image: &elf::Executable,
+    raw: &[u8],
+    at: Address,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    let len = image.extent(at)
+        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} has no executable function extent")))?;
+    let mappings = image.mappings();
+    let mapping = mappings.iter().find(|m| {
+        m.guest.context == at.context && at.pc >= m.guest.pc
+            && at.pc.checked_add(len).zip(m.guest.pc.checked_add(m.len))
+                .is_some_and(|(end, limit)| end <= limit)
+    }).ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} is not inside a file-backed executable mapping")))?;
+    let map_start = mapping.guest.pc;
+    let map_end = map_start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
+    let lifter = elf::analysis_lifter(false);
+    let mut allowed = vec![(at, at.pc + len)];
+    let sites = windows(at, budget, Width::B64, |addr| {
+        if addr.context != at.context { return Ok(None); }
+        let root = if let Some(&(base, _)) = allowed.iter().find(|&&(base, end)| (base.pc..end).contains(&addr.pc)) {
+            base
+        } else if addr.pc >= map_start
+            && let Some(end) = image.extent(addr).and_then(|n| addr.pc.checked_add(n))
+            && end <= map_end
+        {
+            // Cold splits must have their own authenticated ELF extent in this mapping.
+            allowed.push((addr, end));
+            addr
+        } else {
+            return Ok(None);
+        };
+        ir_image::guard_instruction(
+            |len| image.overlaps_unverified_bytes(addr.pc, len),
+            || elf_decode(image, root, addr, &lifter),
+            |_| Err("instruction overlaps unverified loader bytes".into()),
+        )
+    }).map_err(Refusal::Invalid)?;
+    let (base, bytes) = if allowed.len() == 1 {
+        (at.pc, elf_body_bytes(image, raw, &mappings, at, len)?)
+    } else {
+        let size = usize::try_from(mapping.len).map_err(|_| Refusal::MappingMismatch)?;
+        let loaded = image.bytes(map_start).and_then(|b| b.get(..size)).ok_or(Refusal::MappingMismatch)?;
+        (map_start, file_body(raw, &mappings, mapping.guest, mapping.len, loaded)?)
+    };
+    let program = Program::mapped(
+        MachineKind::X86SysVElf64, &arch_common::abi::SYSV, &lifter,
+        base, (raw, image.base, bytes), at, &sites,
+    )?;
+    if allowed.len() == 1 { Ok(program) } else { Ok(program.restrict_code(allowed)?) }
+}
+
 /// Local discharge describes the guard on the lifted continuation. Only
 /// closed control can rule out the complement on all machine executions.
 pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block: BlockId) -> Result<Value, String> {
@@ -132,6 +185,9 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
     let reach = ReachabilityResult::new(SiteReachability::Undetermined,false,None,&control);
     let mut row = record(&decision,&reach,true);
     row["discharge"] = guard.discharge.into();
+    if control.issue().is_some() && guard.discharge == "proved" {
+        row["lifted_cfg"]["discharge"] = guard.discharge.into();
+    }
     row["entry_values"] = guard.constants.into();
     row["zero_possible"] = guard.zero_possible.into();
     row["open_cfg_reason"] = json!(control.issue().map(|issue|issue.to_string()));
@@ -173,11 +229,25 @@ fn program(
     raw: Option<&[u8]>,
     entry: Address,
     mxcsr: bool,
+    project: Option<&Project>,
 ) -> Result<Program, Refusal> {
     let raw = || raw.ok_or(Refusal::ImageMismatch);
     let budget = 4096;
     let result = match image.bytes() {
-        ImageBytes::Gba { .. } => return gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget),
+        ImageBytes::Gba { .. } => {
+            let root = gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget)?;
+            let scopes = image.executable().scopes();
+            if let Ok(i) = scopes.binary_search_by_key(&entry.into(), |s| s.0) {
+                let (_, start, end) = scopes[i];
+                let ir_analysis::receipt::Origin::Machine(body) = root.origin() else {
+                    return Err(Refusal::BodyMismatch);
+                };
+                if body.extents.iter().any(|e| e.start.pc < start || e.start.pc.checked_add(e.bytes.get()).is_none_or(|past| past > end)) {
+                    return Err(Refusal::MappingMismatch);
+                }
+            }
+            return Ok(root);
+        }
         ImageBytes::Elf(image) => {
             let raw = raw()?;
             let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
@@ -210,16 +280,20 @@ fn program(
                 &windows,
             )
         }
-        ImageBytes::N64(image) => {
-            let span = image.kernel_range();
-            let bytes = image.payload();
-            let windows = windows(entry, budget, Width::B64, |at| image.decode(at, None))?;
+        ImageBytes::N64(n64) => {
+            let span = n64.kernel_range();
+            let bytes = n64.payload();
+            let code = prepare::effective_code(image, project);
+            let windows = windows(entry, budget, Width::B64, |at| match prepare::code_end(&code, at) {
+                Some(end) => n64.decode(at, Some(end)),
+                None => Ok(None),
+            })?;
             Program::mapped(
                 MachineKind::MipsO32N64,
                 &O32,
                 &Vr4300,
                 span.start,
-                (&image.normalized, span.start, bytes),
+                (&n64.normalized, span.start, bytes),
                 entry,
                 &windows,
             )
@@ -252,7 +326,7 @@ impl<'a> Session<'a> {
             None
         };
         let plan = receipt::session(dir, |entry| {
-            admit_program(program(image, cart.as_ref(), raw, entry, false)?, project)
+            admit_program(program(image, cart.as_ref(), raw, entry, false, project)?, project)
         })?;
         Ok(Self {
             image,
@@ -279,7 +353,7 @@ impl<'a> Session<'a> {
         } else {
             None
         };
-        admit_program(program(image, cart.as_ref(), self.raw, entry, mxcsr)?, self.project)
+        admit_program(program(image, cart.as_ref(), self.raw, entry, mxcsr, self.project)?, self.project)
     }
     pub fn ram(
         &self,
@@ -298,11 +372,17 @@ impl<'a> Session<'a> {
     pub(super) fn bind(
         &self,
         image: &AdmittedImage,
+        project: Option<&Project>,
         subject: &mut SubjectData<'_>,
         control: &mut ControlInventory,
         mxcsr: bool,
         aligned: bool,
     ) -> Result<(), Refusal> {
+        // Every nested body was admitted at session load. A different project
+        // could widen its code permissions even when the root bytes match.
+        if self.project.map(std::ptr::from_ref) != project.map(std::ptr::from_ref) {
+            return Err(Refusal::MappingMismatch);
+        }
         let entry = subject.entry.ok_or(Refusal::BodyMismatch)?;
         let root = self.root(image, entry, mxcsr)?;
         let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;

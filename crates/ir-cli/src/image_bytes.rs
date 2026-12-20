@@ -194,6 +194,10 @@ pub(crate) struct Image {
     pub path: PathBuf,
 }
 
+impl Image {
+    pub(crate) fn into_admitted(self) -> AdmittedImage { self.admitted }
+}
+
 impl std::ops::Deref for Image {
     type Target = AdmittedImage;
     fn deref(&self) -> &AdmittedImage { &self.admitted }

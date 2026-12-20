@@ -6,7 +6,7 @@ use crate::{
     value::{self, ValueAnalysis},
     view::IrView,
 };
-use arch_common::{Abi, Lifted, Lifter, RegDesc, Window};
+use arch_common::{Abi, Lifted, Lifter, Window};
 use ir_core::{
     ast::Function,
     provenance::{Address, Provenance},
@@ -174,11 +174,11 @@ pub struct CheckDiscovery<'a, 'i> {
     commits: ir_core::observation::CommitPoint,
 }
 
-pub struct CheckContract<'a> {
+pub struct CheckContract {
     pub frame: FrameContract,
     pub ordinary_ram: bool,
-    /// Empty for proofs that can only observe the ABI register projection.
-    pub registers: &'a [RegDesc],
+    /// Observe the register bank beyond the ABI exit projection.
+    pub registers: bool,
 }
 
 impl<'a, 'i> CheckDiscovery<'a, 'i> {
@@ -196,10 +196,10 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
     pub fn discovery(&self) -> &Discovery { &self.body }
 
     /// Prepare the unmodified discovery body; proof consumers bind applications separately.
-    pub fn proof_function(&self, entry: Address, limit: usize, contract: CheckContract<'_>)
+    pub fn proof_function(&self, entry: Address, limit: usize, contract: CheckContract)
         -> Result<(PreparedFunction<'a,'i>, Provenance), String> {
         let CheckContract { frame, ordinary_ram, registers } = contract;
-        if !registers.is_empty() && self.commits == ir_core::observation::CommitPoint::Exit {
+        if registers && self.commits == ir_core::observation::CommitPoint::Exit {
             return Err("register proofs require discovery with terminator observation enabled".into());
         }
         let source = self.body.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
@@ -336,7 +336,6 @@ mod tests {
 
     #[test]
     fn register_proof_rejects_discovery_without_terminator_observation() -> Result<(), String> {
-        use arch_common::Lifter;
 
         let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x0800_0000 };
         let bytes = [0x70, 0x47]; // bx lr
@@ -345,8 +344,7 @@ mod tests {
         let code = ExecutableMap::new(&bytes, [(Window { address: entry, bytes: &bytes }, 2)])?;
         let discovery = CheckDiscovery::new(entry, &arch_common::abi::AAPCS, &image, &code,
             Limits::default(), &arch_gba::Gba, None, &ir_passes::CANONICAL)?;
-        let registers = [arch_gba::Gba.register(ir_core::ast::RegId(0)).ok_or("missing r0")?];
-        let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: &registers };
+        let contract = CheckContract { frame: FrameContract::StrictFlatMemory, ordinary_ram: false, registers: true };
         let err = discovery.proof_function(entry, 1, contract)
             .err().ok_or("accepted a register proof without terminator observation")?;
         assert_eq!(err, "register proofs require discovery with terminator observation enabled");

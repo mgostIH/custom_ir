@@ -61,7 +61,9 @@ impl ReturnGoal {
                 Ok(self)
             }
             Self::Register { reg, .. } if target.bank().width(reg) != Some(pointer) => Err(crate::ProtocolError::InvalidValue),
-            Self::Register { .. } | Self::Address(_) => Ok(self),
+            Self::Register { .. } => Ok(self),
+            Self::Address(at) => target.pc(ContextId(at.context), at.addr)
+                .map(|_| self).map_err(|_| crate::ProtocolError::InvalidValue),
         }
     }
 }
@@ -82,9 +84,9 @@ pub fn resolve_return(
             if image.placement.module_rva(at.addr).is_none() {
                 return Err(RuntimeError::InvalidAddress(at.addr));
             }
-            let mut addr: Address = at.into();
-            addr.pc = image.placement.static_to_runtime(at.addr).ok_or(RuntimeError::InvalidAddress(at.addr))?;
-            (addr, None)
+            let pc = image.placement.static_to_runtime(at.addr).ok_or(RuntimeError::InvalidAddress(at.addr))?;
+            let addr = image.target.pc(ContextId(at.context), pc).map_err(|_| RuntimeError::InvalidAddress(pc))?;
+            (addr.address(), None)
         }
         ReturnGoal::Register { reg: id, encoding } => (decode(encoding, reg(id)?)?, None),
         ReturnGoal::StackSlot { sp, offset, width, endian, encoding } => {

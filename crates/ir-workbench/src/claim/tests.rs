@@ -96,6 +96,108 @@ fn prepare_fixture<'a>(image: &'a AdmittedImage, mem: &'a MachineMemory<'a>) -> 
     };
     prepare_machine(image, MachinePreparation::new(mem, n.entry)).map_err(|e| e.to_string())
 }
+#[test]
+fn register_queries_require_the_snapshot_that_was_lifted() -> Result<(), String> {
+    // addiu $v0,$zero,7; jr $ra; nop
+    let image = admit(&[0x2402_0007, 0x03e0_0008, 0])?;
+    let mem = MachineMemory::new(&image, None)?;
+    let canonical = prepare_fixture(&image, &mem)?;
+    let query = CheckQuery::Bounds { block: "return", operand: "reg2" };
+    let atom = check::RegisterAtom {
+        register: RegId(2), width: ir_core::ast::Width::B64, cmp: Cmp::Eq, constant: 7.into(),
+    };
+    let limits = QueryLimits::default();
+    let pre = |s: &MachineSubject<'_>, site| check_registers(s, site, std::slice::from_ref(&atom), limits);
+    assert!(check_machine(&canonical, &query, limits).err().is_some_and(|e| e.contains("terminator observation")));
+    assert!(pre(&canonical, Site::Inst(BlockId(0), 0)).is_err());
+    let entry = canonical.entry.expect("machine entry");
+    for observe in [CommitPoint::Terminator, CommitPoint::Instruction] {
+        let mut req = MachinePreparation::new(&mem, entry);
+        req.observe = observe;
+        let s = prepare_machine(&image, req).map_err(|e| e.to_string())?;
+        let row = check_machine(&s, &query, limits)?.into_record();
+        assert_eq!(row["outer"]["unsigned"], json!([7, 7]), "{row}");
+        let at = Site::Term(s.resolve_query_block("return")?);
+        if observe == CommitPoint::Instruction {
+            assert_eq!(pre(&s, at)?.outcome(), Outcome::Holds);
+        } else {
+            assert!(pre(&s, at).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boot_range_verification_binds_payload_and_image() -> Result<(), String> {
+    let a = admit(&[0x03e0_0008, 0])?;
+    let b = admit(&[0x03e0_0008, 1])?;
+    let ImageBytes::N64(n) = a.bytes() else { unreachable!() };
+    let pc = n.entry.pc;
+    let ranges = [(pc, pc + 4)];
+    let digest = ir_index::ImageAdmission::from_ranges(&[], &[(pc, &n.payload()[..4])])
+        .readonly_sha256.expect("nonempty span");
+    assert!(a.verify_boot_ranges(&ranges, [0; 32]).is_err());
+    let token = a.verify_boot_ranges(&ranges, digest)?.expect("N64");
+    assert_eq!(a.read_readonly_word(pc, 4, true, Some(&token)), Some(0x03e0_0008));
+    assert_eq!(b.read_readonly_word(pc, 4, true, Some(&token)), None);
+    Ok(())
+}
+
+#[test]
+fn different_open_targets_are_not_machine_exit_witnesses() -> Result<(), String> {
+    use ir_sat::compare::{Contract, Verdict as Comparison};
+    // jr $t9 vs jr $t8. A difference at the transfer is not a return.
+    let a = admit(&[0x0320_0008, 0])?;
+    let b = admit(&[0x0300_0008, 0])?;
+    let ma = MachineMemory::new(&a, None)?;
+    let mb = MachineMemory::new(&b, None)?;
+    let left = prepare_fixture(&a, &ma)?;
+    let right = prepare_fixture(&b, &mb)?;
+    let mut contract = Contract::default();
+    let verdict = compare(ComparisonBody::Machine(&left), ComparisonBody::Machine(&right),
+        &mut contract, Default::default())?;
+    assert!(matches!(verdict, Comparison::Unknown { kind: "open_cfg", .. }), "{verdict:?}");
+    let standalone = compare(ComparisonBody::Ir(left.prepared.function()), ComparisonBody::Ir(right.prepared.function()),
+        &mut contract, Default::default())?;
+    assert!(matches!(standalone, Comparison::Divergent(_)), "{standalone:?}");
+    Ok(())
+}
+
+#[test]
+fn replayed_events_before_open_jumps_still_diverge() -> Result<(), String> {
+    use ir_sat::compare::{Contract, Observe, Verdict as Comparison};
+    // sync emits a host barrier before the unresolved jump.
+    let a = admit(&[0x0000_000f, 0x0320_0008, 0])?;
+    let ma = MachineMemory::new(&a, None)?;
+    let left = prepare_fixture(&a, &ma)?;
+    let other = ir_core::text::parse("fn @other() -> () { entry: ret }")?;
+    let mut contract = Contract { observe: Observe::Events, ..Default::default() };
+    let verdict = compare(ComparisonBody::Machine(&left), ComparisonBody::Ir(&other),
+        &mut contract, Default::default())?;
+    assert!(matches!(verdict, Comparison::Divergent(_)), "{verdict:?}");
+    Ok(())
+}
+
+#[test]
+fn interrupted_machine_bounds_retain_only_informational_facts() -> Result<(), String> {
+    let image = admit(&[0x2482_0001, 0x03e0_0008, 0])?; // addiu $v0,$a0,1; jr $ra; nop
+    let mem = MachineMemory::new(&image, None)?;
+    let ImageBytes::N64(n) = image.bytes() else { unreachable!() };
+    let mut req = MachinePreparation::new(&mem, n.entry);
+    req.observe = CommitPoint::Terminator;
+    let s = prepare_machine(&image, req).map_err(|e| e.to_string())?;
+    let limits = QueryLimits { limits: Limits { max_calls: 0, ..Default::default() }, ..Default::default() };
+    let result = check_machine(&s, &CheckQuery::Bounds { block: "return", operand: "reg2" }, limits)?;
+    assert_eq!(result.outcome(), Outcome::Unknown);
+    assert!(matches!(result.decision(), Decision::Unknown(c) if matches!(c.reason(), Failure::Solver(check::Unknown::Budget(_)))));
+    let why = explain_bounds(&s, s.resolve_query_block("return")?, "reg2", limits)?;
+    for row in [result.into_record(), why] {
+        assert_eq!(row["status"], "unknown", "{row}");
+        assert!(row["outer"].is_null() && row["incomplete"]["facts"]["outer"].is_object(), "{row}");
+    }
+    Ok(())
+}
+
 fn universal(subject: &MachineSubject, control: &ControlAssessment, property: Property) -> Result<Decision, String> {
     let statement = BoundStatement::bind(
         Subject::Machine(subject),

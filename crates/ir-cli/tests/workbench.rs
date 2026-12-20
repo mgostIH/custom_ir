@@ -376,9 +376,7 @@ fn learn_rejects_a_loader_bound_import_at_the_stack_sentinel() {
     rejected(&["learn", path(&machine), "--pe", path(&pe), "--base", &base], "sentinel overlaps a loader-bound import");
 }
 
-#[test]
-fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
-    let dir = Temp::new();
+fn thumb_pair() -> (Vec<u8>, Vec<u8>) {
     let mut elf = vec![0; 0x258];
     let word = |bytes: &mut [u8], at, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     let code = [1, 0x20, 0x70, 0x47]; // movs r0,#1; bx lr
@@ -405,6 +403,33 @@ fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
     }
     let mut rom = vec![0; 0x2_0000];
     rom[0x100..0x104].copy_from_slice(&code);
+    (elf, rom)
+}
+
+#[test]
+fn project_clips_cartridge_discovery_and_numeric_admission() -> Result<(), String> {
+    use ir_workbench::claim::{MachineMemory, MachinePreparation, prepare_machine};
+    let (elf, rom) = thumb_pair();
+    let image = ir_image::admit(ir_image::ImageSource::Gba { rom: &rom, symbols: Some(&elf) },
+        Default::default(), Default::default()).map_err(|e| e.to_string())?;
+    let dir = Temp::new();
+    let code = ir_analysis::project::CodeRange { context: 1, start: 0x0800_0102, end: 0x0800_0104 };
+    dir.write("manifest.json", json!({"version":1,"isa":"gba","abi":"aapcs","sha1":image.digest(),"code":[code]}).to_string());
+    let project = ir_analysis::project::Project::load(&dir.0)?;
+    let memory = MachineMemory::new(&image, Some(&project))?;
+    let expected = ir_index::ImageAdmission::from_scoped_ranges(&[code], image.executable().scopes(), &[]);
+    assert_eq!(memory.admission().expect("admission").code_sha256, expected.code_sha256);
+    let at = |pc| Address { context: arch_common::registers::gba::THUMB, pc };
+    assert!(prepare_machine(&image, MachinePreparation::new(&memory, at(code.start - 2))).is_err());
+    let admitted = prepare_machine(&image, MachinePreparation::new(&memory, at(code.start))).map_err(|e| e.to_string())?;
+    assert_eq!(admitted.entry, Some(at(code.start)));
+    Ok(())
+}
+
+#[test]
+fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
+    let dir = Temp::new();
+    let (elf, rom) = thumb_pair();
     dir.write("pokeemerald.elf", elf);
     dir.write("pokeemerald.gba", rom);
     let machine = dir.write("state.json", json!({

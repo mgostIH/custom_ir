@@ -105,6 +105,8 @@ fn open_graph_does_not_prove_machine_bounds() {
     assert_eq!(report["contract"]["open_cfg_at"], json!([0,0x401164]), "{report}");
     assert_eq!(row["decision"], "open_cfg", "{report}");
     assert!(row["outer"].is_null(), "{report}");
+    assert!(row.get("projection_origin").is_none() && row.get("unreachability_evidence").is_none(), "{report}");
+    assert!(row["lifted_cfg"]["property"]["projection_origin"].is_string(), "{report}");
     assert_eq!(row["site_reachability"]["status"], "witnessed", "{report}");
     let scoped = why(&["--elf", path(&image_path), "--entry", "0x401150/ctx0", "--bounds", "0x40115e/ctx0:rax", "--private-stack"]);
     assert_eq!(scoped["observations"], report["observations"]);

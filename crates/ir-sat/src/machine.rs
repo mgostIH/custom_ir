@@ -271,7 +271,6 @@ pub struct Tick<'a> {
     pub states: &'a [(Location, Width)],
     pub observe: &'a [(Location, Width)],
     pub layout: Option<&'a ir_core::observation::ReplayLayout>,
-    pub validity: &'a [ir_core::observation::StatusSlot],
     pub initial_state: &'a [u64],
     pub endian: Endian,
     pub memory: &'a [(u64, Width, u64)],
@@ -951,16 +950,19 @@ impl Oracle {
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
-                        for &slot in c.validity {
-                            let is_valid = p.valid.get(&slot).copied().unwrap_or_else(|| me.q.terms().tt());
-                            me.require(p.guard, is_valid, "undefined architectural state at tick return")?;
-                        }
                         let mut read = |&(location, width): &(Location, Width)| match location {
                             Location::Ram(addr) => {
                                 let a = me.q.terms().bv_u64(addr, 64);
                                 me.load(&p, a, width, c.endian, &mut rom)
                             }
-                            Location::Register(reg) => Ok(resize(me.q.terms(), *p.regs.get(&reg).unwrap_or(&zero), width.bits().into())),
+                            Location::Register(reg) => {
+                                if let Some(slot) = c.layout.and_then(|layout| layout.slot(reg))
+                                    && let Some(&valid) = p.valid.get(&slot)
+                                {
+                                    me.require(p.guard, valid, "undefined architectural state at tick return")?;
+                                }
+                                Ok(resize(me.q.terms(), *p.regs.get(&reg).unwrap_or(&zero), width.bits().into()))
+                            }
                         };
                         let states = c.states.iter().map(&mut read).collect::<Result<_, _>>()?;
                         let observed = c.observe.iter().map(read).collect::<Result<_, _>>()?;
@@ -1090,6 +1092,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undefined_status_cannot_be_projected_as_state_or_output() -> Result<(), String> {
+        use ir_core::{ast::{Inst, ObservationOp}, observation::{ReplayLayout, StatusBinding, StatusSlot}};
+        let slot = StatusSlot::new(0).expect("slot");
+        let reg = RegId(3);
+        let layout = ReplayLayout::new([StatusBinding::new(slot, reg)], []).expect("layout");
+        let mut f = ir_core::text::parse("fn @tick() -> () { entry: ret }")?;
+        f.blocks[0].insts.push(Inst { op: Op::Observe(ObservationOp::Invalidate(slot)), args: vec![], results: vec![] });
+        let bodies = BTreeMap::from([(10, f)]);
+        let status = (Location::Register(reg), Width::B1);
+        let other = (Location::Register(RegId(4)), Width::B8);
+        for (state, output) in [(status, other), (other, status), (other, other)] {
+            let tick = Tick {
+                bodies: &bodies, entry: 10, abstract_calls: &BTreeSet::new(),
+                results: &BTreeMap::new(), return_address: TickReturn::SyntheticLink { reg: RegId(1), context: ContextId(0) },
+                entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
+                tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
+                states: &[state], observe: &[output], layout: Some(&layout),
+                initial_state: &[0], endian: Endian::Little, memory: &[], cells: &[],
+                initial_data: &[], axes: &[], immutable: &[], protected_code: &[],
+            };
+            let result = Oracle::encode(&tick);
+            if state == status || output == status {
+                let error = result.err().expect("invalid projected status");
+                assert!(error.contains("undefined architectural state"), "{error}");
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_observations_before_projection() {
         for (cell, reason) in [
             ((Location::Ram(u64::MAX), Width::B16), "wraps"),
@@ -1102,7 +1136,7 @@ mod tests {
                 entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
                 tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
                 states: &[(Location::Ram(16), Width::B8)], observe: &[cell],
-                layout: None, validity: &[],
+                layout: None,
                 initial_state: &[0], endian: Endian::Little, memory: &[], cells: &[],
                 initial_data: &[], axes: &[], immutable: &[], protected_code: &[],
             };

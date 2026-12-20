@@ -90,7 +90,7 @@ pub(super) fn replay_seed(
             ..Default::default()
         };
         let root = format!("{pc:#x}");
-        bound.with_subject(root.as_str().into(), settings, false, |subject, arch, _| {
+        bound.with_subject(root.as_str().into(), settings, ir_core::observation::CommitPoint::Exit, |subject, arch, _| {
             let mut witness = ir_sat::check::Witness { memory: seed.memory, ..Default::default() };
             for (name, value) in &seed.registers {
                 let id = crate::check::register(name, Some(arch))?;

@@ -9,14 +9,17 @@ use ir_core::{ast::{Bits, ContextId, RegId}, provenance::Address};
 use crate::RuntimeError;
 
 pub fn validate_position(arch: MachineTarget, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
-    if arch.profile().isa() == arch_common::Isa::Gba && (coord.context > 1 || regs.get(&arch_common::registers::gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))) {
-        return Err(RuntimeError::InconsistentPosition(coord));
-    }
-    if let Some(placement) = placement
-        && let Some(pc) = regs.get(&arch.bank().pc)
-        && placement.to_runtime(StaticVa(coord.addr)) != Some(RuntimeVa(pc.low_u64()))
+    let invalid = RuntimeError::InconsistentPosition(coord);
+    let pc = match placement {
+        Some(p) => p.to_runtime(StaticVa(coord.addr)).ok_or(RuntimeError::InconsistentPosition(coord))?.get(),
+        None => coord.addr,
+    };
+    if arch.pc(ContextId(coord.context), pc).is_err()
+        || placement.is_some() && regs.get(&arch.bank().pc).is_some_and(|v| v.low_u64() != pc)
+        || arch.profile().isa() == arch_common::Isa::Gba
+            && regs.get(&arch_common::registers::gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))
     {
-        return Err(RuntimeError::InconsistentPosition(coord));
+        return Err(invalid);
     }
     Ok(())
 }
@@ -469,6 +472,32 @@ mod tests {
                     abi.code_pointer.decode(pc), "{profile:?} {pc:#x}");
             }
         }
+    }
+
+    #[test]
+    fn execution_positions_and_fixed_returns_use_target_pc_rules() {
+        for (target, context, addr) in [
+            (MachineTarget::GBA, 0, 0x1002),
+            (MachineTarget::GBA, 1, 0x1001),
+            (MachineTarget::MIPS_O32, 2, 0x1000),
+            (MachineTarget::X86_SYSV, 0, 0x0000_8000_0000_0000),
+        ] {
+            let at = Coord { context, addr };
+            assert!(validate_position(target, at, &BTreeMap::new(), None).is_err());
+            assert!(crate::ReturnGoal::Address(at).source(target).is_err());
+        }
+        let target = MachineTarget::GBA;
+        let at = Coord { context: 0, addr: 0x1000 };
+        let mut image = ImageContract { target, sha1: ImageDigest([0; 20]), placement: Placement {
+            static_base: at.addr, runtime_base: 0x2002, mapping_spans: vec![],
+        } };
+        let resolve = |image: &ImageContract| crate::machine::resolve_return(image, crate::ReturnGoal::Address(at), at,
+            &crate::MemoryMap::default(), |_| unreachable!());
+        assert!(validate_position(target, at, &BTreeMap::new(), Some(&image.placement)).is_err());
+        assert!(resolve(&image).is_err());
+        image.placement.runtime_base = 0x2004;
+        assert!(validate_position(target, at, &BTreeMap::new(), Some(&image.placement)).is_ok());
+        assert_eq!(resolve(&image).expect("aligned return").0.pc, 0x2004);
     }
 
     #[test]

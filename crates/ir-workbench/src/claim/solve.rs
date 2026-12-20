@@ -192,6 +192,9 @@ pub fn check_machine(
     query: &CheckQuery<'_>,
     limits: QueryLimits<'_>,
 ) -> Result<CheckResult, CheckError> {
+    if query.observes_registers() {
+        subject.require_registers(false)?;
+    }
     run(Subject::Machine(subject), query, limits)
 }
 pub fn check_ir(
@@ -385,6 +388,7 @@ pub fn check_registers(
     atoms: &[check::RegisterAtom],
     limits: QueryLimits<'_>,
 ) -> Result<CheckResult, CheckError> {
+    subject.require_registers(true)?;
     let scope = limits.scope(subject)?;
     let mut obs = Observation::new();
     obs.sites.push(site);

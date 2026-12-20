@@ -245,7 +245,12 @@ pub(crate) fn bound(
     let abi = image.abi();
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram || image.receipts.is_some(), settings.aligned, settings.mxcsr);
     let synthesize = settings.synthesize;
-    image.with_subject(selected_target, settings, false, |subject, arch, budget| {
+    let observe = if request.value.is_some_and(|value| !value.trim().starts_with('%')) {
+        ir_core::observation::CommitPoint::Terminator
+    } else {
+        ir_core::observation::CommitPoint::Exit
+    };
+    image.with_subject(selected_target, settings, observe, |subject, arch, budget| {
         if let Some(site) = explicit && subject.entry.is_none_or(|at| !site.matches(at)) {
             return Err(format!("entry {target:?} disagrees with the executable mapping"));
         }
@@ -346,7 +351,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     if image.receipts.is_some() {
         let site = GuestSite::resolve(image.abi(),PcSelector { pc:entry.1, context:Some(entry.0) })?;
         let root = check::BoundRoot::Explicit(check::ElfRoot::Entry(site));
-        match image.with_subject(root,*settings,false,|subject,_,_| {
+        match image.with_subject(root,*settings,ir_core::observation::CommitPoint::Exit,|subject,_,_| {
             check::binding_rows(subject,claim::QueryLimits { limits,budget:Some(&solver),replay_steps:(settings.replay_steps!=0).then_some(settings.replay_steps),..Default::default() },None)
         }) {
             Ok(rows) => for (source,target,row) in rows {
@@ -544,13 +549,20 @@ pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat
                     _ => {
                         writeln!(out, ": {} ({})", row["decision"], row["proof_class"])?;
                         if !row["outer"].is_null() { writeln!(out, "    {}: {}", row["value"], row["outer"])?; }
-                        if let Some(origin) = row["projection_origin"].as_str() {
-                            writeln!(out, "    projection: {origin} ({})", row["scope"])?;
+                        let (projection, scope) = if !row["lifted_cfg"].is_null() {
+                            (&row["lifted_cfg"]["property"], "lifted_cfg_only")
+                        } else if !row["incomplete"].is_null() {
+                            (&row["incomplete"]["facts"], "incomplete, lifted_cfg_only")
+                        } else {
+                            (row, row["scope"].as_str().unwrap_or("unknown"))
+                        };
+                        if let Some(origin) = projection["projection_origin"].as_str() {
+                            writeln!(out, "    projection: {origin} ({scope})")?;
                             writeln!(out, "    structural refinement: {}; UNSAT refinement: {}",
-                                row["structural_refinement"], row["unsat_refinement"])?;
+                                projection["structural_refinement"], projection["unsat_refinement"])?;
                         }
                         if let Some(steps) = row["tactics"].as_array() {
-                            writeln!(out, "    Synthesis ({}):{}", row["scope"], check::explain_steps(steps))?;
+                            writeln!(out, "    Synthesis ({}):{}", row["tactics_scope"].as_str().unwrap_or(scope), check::explain_steps(steps))?;
                         }
                         if !row["witnessed_values"].is_null() { writeln!(out, "    replayed values: {}", row["witnessed_values"])?; }
                         if !row["rejected_target"].is_null() { writeln!(out, "    rejected edge to bb{} (PC {})", row["rejected_target"], row["rejected_target_pc"])?; }

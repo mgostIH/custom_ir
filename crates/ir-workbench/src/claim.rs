@@ -68,6 +68,7 @@ use ir_analysis::{
 };
 use ir_core::{
     ast::{Bits, BlockId, ContextId, Function, Op, Operand, RegId, Term, ValueId},
+    observation::{CommitPoint, ObservationContract},
     provenance::{Address, Provenance, Site},
     text::Names,
 };
@@ -114,7 +115,7 @@ mod tests;
 
 use cfg::{check_alignment, query_block, return_blocks};
 pub use cfg::{check_alignment_at, pc_site};
-pub use comparison::{ComparisonBody, Originals, PropertySummary, compare, compare_axioms, compare_properties};
+pub use comparison::{AxiomSubject, ComparisonBody, Originals, PropertySummary, compare, compare_axioms, compare_properties};
 use control::{ControlAssessment, ControlInventory, PremiseSet, assess_control};
 pub use control::{ControlIssue, OpenControlReason, Premise, machine_return};
 pub use decision::*;
@@ -123,7 +124,7 @@ use format::{bounds as render_bounds, literal, shown_block, tactic_steps, witnes
 pub use format::{explain_steps, hex, witness_json};
 use parse::{AssertionAtom, Operand2, assertion, dependence_input, register, register_name, resolve_operand, site};
 pub use prepare::{
-    MachineMemory, MachinePreparation, PreparationError, audit_boot_ranges, index_placement, prepare_machine,
+    AuditMemory, MachineMemory, MachinePreparation, PreparationError, audit_boot_ranges, index_placement, prepare_machine,
 };
 use solve::complete_reachability;
 pub use solve::{CheckError, QueryBatch, QueryLimits, check_ir, check_machine, check_registers, entry_domains};
@@ -242,6 +243,7 @@ pub struct SubjectData<'i> {
 
 pub struct MachineSubject<'i> {
     image: &'i AdmittedImage,
+    observation: &'static ObservationContract,
     body: SubjectData<'i>,
     control: ControlInventory,
     premises: PremiseSet,

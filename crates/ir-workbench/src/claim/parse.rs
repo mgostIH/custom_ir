@@ -3,6 +3,31 @@ use super::*;
 
 pub type AssertionAtom<'a> = (&'a str, Cmp, Operand2<'a>);
 
+impl CheckQuery<'_> {
+    /// Entry inputs do not require a snapshot of the register bank at the query site.
+    pub fn observes_registers(&self) -> bool {
+        let register = |text: &str| !text.trim().starts_with('%');
+        match self {
+            Self::Reach { .. } | Self::Sink { .. } => false,
+            Self::Bounds { operand, .. } | Self::DependsOn { operand, .. } => register(operand),
+            Self::Assert { clauses, .. } => clauses.iter().flatten().any(|(lhs, _, rhs)| {
+                register(lhs) || matches!(rhs, Operand2::Value(other) if register(other))
+            }),
+        }
+    }
+}
+
+impl MachineSubject<'_> {
+    pub(super) fn require_registers(&self, before_effect: bool) -> Result<(), String> {
+        match self.observation.commits() {
+            CommitPoint::Instruction => Ok(()),
+            CommitPoint::Terminator if !before_effect => Ok(()),
+            _ if before_effect => Err("pre-effect register assertions require instruction observation".into()),
+            _ => Err("register proofs require discovery with terminator observation enabled".into()),
+        }
+    }
+}
+
 /// The right-hand side of an assertion as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operand2<'a> {

@@ -309,6 +309,24 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
     // Keep nested return addresses identical: direct RAM observes both
     // consumed stack slots, even though neither is live after RET.
     let a = elf(&dir.0, "original", 42, "movzbl (%rsi),%eax; nop")?;
+    {
+        use ir_workbench::claim::{MachineMemory, MachinePreparation, PreparationError, prepare_machine, receipts::Session};
+        let raw = fs::read(&a.path)?;
+        let image = ir_image::admit(ir_image::ImageSource::Elf(&raw), Default::default(), Default::default())?;
+        let session = Session::load(&a.package, &image, Some(&raw), None)?;
+        let (&entry, (_, len)) = image.symbols().functions().iter().find(|(_, (name, _))| name == "compared")
+            .ok_or("compared symbol")?;
+        fs::write(dir.0.join("manifest.json"), serde_json::json!({
+            "version":1,"isa":"x86","abi":"sysv","sha1":image.digest(),
+            "code":[{"context":0,"start":entry.pc,"end":entry.pc + len}]
+        }).to_string())?;
+        let project = ir_analysis::project::Project::load(&dir.0)?;
+        let memory = MachineMemory::new(&image, Some(&project))?;
+        let mut request = MachinePreparation::new(&memory, entry);
+        request.receipts = Some(&session);
+        assert!(matches!(prepare_machine(&image, request), Err(PreparationError::Receipt(receipt::Refusal::MappingMismatch))));
+        assert!(Session::load(&a.package, &image, Some(&raw), Some(&project)).is_err());
+    }
     for symbol in ["root", "corrupt", "shifted"] {
         let out = invoke(&["compare", "--left-elf", path_arg(&a.path), "--left-symbol", symbol,
             "--left-receipts", path_arg(&a.package), "--right-elf", path_arg(&a.path), "--right-symbol", symbol,

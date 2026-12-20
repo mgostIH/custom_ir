@@ -73,6 +73,9 @@ pub fn explain_bounds(
     selector: &str,
     limits: QueryLimits<'_>,
 ) -> Result<Value, String> {
+    if !selector.trim().starts_with('%') {
+        subject.require_registers(false)?;
+    }
     let arch = subject.arch();
     let trace = check::Synthesis::default();
     let scope = limits.scope(subject)?;
@@ -124,8 +127,8 @@ pub fn explain_bounds(
         limits.ranges,
     );
     let control = assess_control(subject);
-    let evidence = if report.status == Status::NotProjected || matches!(report.stopped, Some(check::Unknown::Replay(_)))
-    {
+    let status = bounds::completion(&report);
+    let evidence = if matches!(status, Status::NotProjected | Status::Partial) {
         Evidence::Incomplete(
             report
                 .stopped
@@ -136,13 +139,18 @@ pub fn explain_bounds(
     } else {
         Evidence::Universal(property)
     };
-    let decision = decide(
-        stmt,
-        method,
-        json!({"outer":report.outer.map(facts),"projection_exact":report.projection_exact}),
-        evidence,
-        &control,
-    )?;
+    let mut projection = json!({
+        "outer":report.outer.map(facts),"projection_exact":report.projection_exact,
+        "projection_origin":origin,
+        "structural_refinement":report.structural_refinement,"unsat_refinement":report.unsat_refinement,
+        "unreachability_evidence":report.unreachability.map(|cause| match cause {
+            Unreachability::ValueAnalysis => "value_analysis", Unreachability::StructuralContradiction => "structural_contradiction",
+            Unreachability::Unsat => "unsat",
+        }),
+    });
+    let incomplete = matches!(evidence, Evidence::Incomplete(_));
+    let proof_facts = if incomplete { Value::Null } else { projection.take() };
+    let decision = decide(stmt, method, proof_facts, evidence, &control)?;
     let reach = if let Some(proof) = unreachable_proof {
         let reach = ReachabilityResult::new(SiteReachability::Unreachable, false, None, &control);
         let mut row = reach.record();
@@ -160,6 +168,7 @@ pub fn explain_bounds(
     };
     let (label, proof) = match &decision {
         Decision::Unknown(_) if decision.issue().is_some() => ("open_cfg", "inconclusive_open_cfg"),
+        Decision::Unknown(_) if status == Status::Partial => ("partial", "inconclusive"),
         Decision::Unknown(_) => ("not_projected", "inconclusive"),
         _ => (
             match report.status {
@@ -172,20 +181,19 @@ pub fn explain_bounds(
         ),
     };
     let mut row = record_with_reach(&decision,reach.clone(),true);
+    if incomplete {
+        row["incomplete"] = json!({"scope":"lifted_cfg","facts":projection});
+    }
     let metadata = json!({"block":at.0,"pc":pc(&subject.provenance,at),"value":shown,"decision":label,"proof_class":proof,
-        "projection_origin":origin,
-        "structural_refinement":report.structural_refinement,"unsat_refinement":report.unsat_refinement,
-        "unreachability_evidence":report.unreachability.map(|cause| match cause {
-            Unreachability::ValueAnalysis => "value_analysis", Unreachability::StructuralContradiction => "structural_contradiction",
-            Unreachability::Unsat => "unsat",
-        }),
         "site_reachability":reach,"witnessed_values":report.witnesses,"solver_calls":report.calls,
         "stopped":report.stopped.map(|why| why.to_string())});
 
     let Value::Object(metadata) = metadata else { unreachable!("bounds metadata") };
     row.as_object_mut().expect("record").extend(metadata);
     if limits.synthesize {
-        row["tactics"] = tactic_steps(&trace, decision.issue().is_some()).into();
+        let scoped_out = incomplete || !matches!(control, ControlAssessment::Closed(_));
+        row["tactics"] = tactic_steps(&trace, scoped_out).into();
+        row["tactics_scope"] = json!(if scoped_out { "lifted_cfg" } else { "machine" });
     }
     Ok(row)
 }

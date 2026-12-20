@@ -366,7 +366,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
     let (limits, replay_steps) = (settings.limits, settings.replay_steps);
     let required = request.require_reachable || settings.require_reachable;
     let flat = !settings.private_stack;
-    image.with_subject(target, settings, true, |subject, arch, budget| {
+    image.with_subject(target, settings, ir_core::observation::CommitPoint::Instruction, |subject, arch, budget| {
         let mips = matches!(image.image.bytes(), ImageBytes::N64(_));
         let gba = matches!(image.image.bytes(), ImageBytes::Gba { .. });
         let entry = subject.entry.ok_or("challenge requires a machine function entry")?;

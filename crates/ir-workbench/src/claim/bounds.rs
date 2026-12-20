@@ -1,5 +1,13 @@
 use super::*;
 
+/// Inductive projections can also stop while refining the enclosure.
+pub(super) fn completion(report: &symabs::Report) -> Status {
+    match report.status {
+        Status::OuterOnly | Status::Complete if report.stopped.is_some() => Status::Partial,
+        status => status,
+    }
+}
+
 pub(super) fn run(
     ctx: &solve::QueryContext<'_, '_>,
     scope: &Scope<'_, '_>,
@@ -71,6 +79,8 @@ pub(super) fn run(
         text += &format!("; witnesses {}", shown.join(", "));
     }
     let evidence = if result == Outcome::Unknown {
+        obs.data.as_mut().expect("bounds data")["incomplete"] =
+            json!({"scope":"lifted_cfg", "facts":obs.facts.take()});
         Evidence::Incomplete(
             report
                 .stopped
@@ -141,7 +151,6 @@ fn write_bounds(d: &mut Value, report: &JoinedBounds, exits: &[BlockId]) {
 }
 
 fn bounds_status(report: &JoinedBounds) -> ((&'static str, &'static str), String, Outcome) {
-    let replay_failed = matches!(report.stopped, Some(check::Unknown::Replay(_)));
     let why = report
         .stopped
         .as_ref()
@@ -150,8 +159,7 @@ fn bounds_status(report: &JoinedBounds) -> ((&'static str, &'static str), String
         Status::Unreachable if report.inductive => ("unreachable", "cutpoint_induction_unreachable"),
         Status::Unreachable => ("unreachable", "bounded_proof"),
         Status::NotProjected => ("not_projected", "inconclusive"),
-        Status::Partial if replay_failed => ("unknown", "inconclusive"),
-        Status::Partial => ("sound_outer_bounds", "partial_projection"),
+        Status::Partial => ("unknown", "partial_projection"),
         Status::Complete => ("complete_bounds", "bounded_proof"),
         Status::OuterOnly => ("sound_outer_bounds", "inductive_projection"),
     };
@@ -161,16 +169,9 @@ fn bounds_status(report: &JoinedBounds) -> ((&'static str, &'static str), String
             format!("not projected ({why}): value-analysis facts only"),
             Outcome::Unknown,
         ),
-        Status::Partial if replay_failed => (format!("UNKNOWN ({why}): bounds sound"), Outcome::Unknown),
-        Status::Partial => (format!("partial ({why}): bounds sound"), Outcome::Holds),
+        Status::Partial => (format!("UNKNOWN: partial ({why}): bounds sound"), Outcome::Unknown),
         Status::Complete => ("complete: optimal for the projection".to_owned(), Outcome::Holds),
-        Status::OuterOnly => (
-            report.stopped.as_ref().map_or_else(
-                || "outer only (inductive overapproximation)".to_owned(),
-                |_| format!("outer only (inductive overapproximation; {why})"),
-            ),
-            Outcome::Holds,
-        ),
+        Status::OuterOnly => ("outer only (inductive overapproximation)".to_owned(), Outcome::Holds),
     };
     (decision, status, result)
 }
@@ -213,6 +214,7 @@ impl JoinedBounds {
             }
             return Ok(());
         }
+        let status = completion(&report);
         let next = report.outer.ok_or("missing bounds for a possible return")?;
         self.outer = Some(if let Some(prev) = self.outer {
             if prev.width() != next.width() {
@@ -232,8 +234,8 @@ impl JoinedBounds {
             Status::Partial => 3,
             Status::NotProjected => 4,
         };
-        if rank(report.status) > rank(self.status) {
-            self.status = report.status;
+        if rank(status) > rank(self.status) {
+            self.status = status;
         }
         if self.stopped.is_none() || matches!(report.stopped, Some(check::Unknown::Replay(_))) {
             self.stopped = report.stopped;

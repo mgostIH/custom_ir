@@ -1,4 +1,5 @@
 use super::*;
+use ir_core::observation::CommitPoint;
 use render::report;
 use request::ImageKind;
 
@@ -79,7 +80,12 @@ impl BoundImage<'_, '_> {
             options.private_stack = true;
             options.ordinary_ram = true;
         }
-        image.prepare_subject(&options, false, |subject| {
+        let observe = if options.queries.iter().any(CheckQuery::observes_registers) {
+            CommitPoint::Terminator
+        } else {
+            CommitPoint::Exit
+        };
+        image.prepare_subject(&options, observe, |subject| {
             report(out, &options, &Subject::Machine(subject))
         })
     }
@@ -100,13 +106,13 @@ impl BoundImage<'_, '_> {
         &self,
         root: BoundRoot<'_>,
         settings: BoundOptions,
-        phase: bool,
+        observe: CommitPoint,
         use_subject: impl FnOnce(&MachineSubject<'_>, &dyn Lifter, &SolverBudget) -> Result<T, String>,
     ) -> Result<T, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let options = self.options(root, settings, &budget)?;
         let arch = options.source.arch().expect("bound guest architecture");
-        self.prepare_subject(&options, phase, |subject| use_subject(subject, arch, &budget))
+        self.prepare_subject(&options, observe, |subject| use_subject(subject, arch, &budget))
             .map_err(|e| e.to_string())
     }
 
@@ -140,7 +146,7 @@ impl BoundImage<'_, '_> {
     fn prepare_subject<T>(
         &self,
         options: &Options<'_>,
-        phase: bool,
+        observe: CommitPoint,
         use_subject: impl FnOnce(&MachineSubject<'_>) -> Result<T, String>,
     ) -> Result<T, AnalysisError> {
         let Source::Bound {
@@ -182,7 +188,7 @@ impl BoundImage<'_, '_> {
         request.aligned = aligned;
         request.mxcsr = mxcsr;
         request.inline_depth = options.inline_depth;
-        request.phase = phase;
+        request.observe = observe;
         request.trampolines = indirect_sink(options);
         request.caller_ranges = options.caller_index.is_some();
         request.solver = options.budget.map(|budget| (options.limits, budget));

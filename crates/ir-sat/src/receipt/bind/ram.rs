@@ -225,6 +225,38 @@ impl RamPlan {
         }
         Ok(())
     }
+    /// The RAM engine proves dynamic entry/return tokens and SP recovery
+    /// for each feasible activation. Additionally require complete call
+    /// coverage and disjoint machine windows across the entire call graph.
+    pub fn check_control(&self) -> Result<(), Refusal> {
+        self.check_call_coverage()?;
+        if self.root_stack().is_none() && self.root_interwork().is_none() {
+            return Err(Refusal::OpenControl);
+        }
+        let mut extents = Vec::new();
+        for program in self.bodies.programs.values() {
+            let Origin::Machine(mapped) = program.origin() else { return Err(Refusal::BodyMismatch) };
+            if program.original().function().blocks.iter().any(|b| matches!(b.term, Exit::Return(_))) {
+                return Err(Refusal::OpenControl);
+            }
+            extents.extend(mapped.extents.iter().map(|e| (e.start, e.bytes.get(), mapped.entry)));
+        }
+        extents.sort_unstable();
+        let mut active = None;
+        for (start, bytes, owner) in extents {
+            let end = start.pc.checked_add(bytes).ok_or(Refusal::MappingMismatch)?;
+            if let Some((context, past, previous)) = active
+                && context == start.context && start.pc < past
+            {
+                if previous != owner { return Err(Refusal::OpenControl); }
+                active = Some((context, past.max(end), owner));
+            } else {
+                active = Some((start.context, end, owner));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn root_stack(&self) -> Option<RegId> {
         let root = &self.bodies.programs[&self.root()];
         match root.boundary()?.storage() {

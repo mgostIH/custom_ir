@@ -320,6 +320,12 @@ impl ProofStatus {
     }
 }
 
+pub(crate) fn check_discovered(body: ir_core::ast::Function) -> Result<(), String> {
+    let mut graph = Lifted::new(body, Default::default(), 0);
+    guard(&mut graph)?;
+    check_reads(&graph.function)
+}
+
 /// Stronger check when the original executable CFG is available. Track
 /// possible invalidity along all edges; only a definite write kills it.
 pub fn check_reads(body: &ir_core::ast::Function) -> Result<(), String> {
@@ -458,6 +464,25 @@ pub fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_call_invalidates_status_at_the_resume() -> Result<(), String> {
+        use arch_common::{Lifter, Window};
+        use ir_core::provenance::Address;
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
+        // call 0x1100; setz al; ret. A raw link sees only the jump to 0x1100.
+        let bytes = [0xe8, 0xfb, 0, 0, 0, 0x0f, 0x94, 0xc0, 0xc3];
+        let result = ir_analysis::discover::discover_checked(
+            entry, &arch_common::abi::SYSV, &[], ir_analysis::discover::Limits { max_functions: 1, ..Default::default() },
+            |_, address| {
+                let Some(bytes) = bytes.get(address.pc.wrapping_sub(entry.pc) as usize..).filter(|b| !b.is_empty())
+                    else { return Ok(None) };
+                arch_x86::X86.lift(Window { address, bytes }).map(Some)
+            }, &ir_passes::CANONICAL, check_discovered,
+        );
+        assert_eq!(result.err().as_deref(), Some("possibly undefined status read"));
+        Ok(())
+    }
 
     #[test]
     fn guarded_status_read_preserves_the_sequential_exit() -> Result<(), String> {

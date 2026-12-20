@@ -130,11 +130,14 @@ pub(super) fn reject_unverified(_: Option<&Lifted>) -> Result<Option<Lifted>, St
 }
 
 /// N64 boot ranges verified against the admitted payload's digest.
-pub struct VerifiedBootRanges(Box<[(u64, u64)]>);
+pub struct VerifiedBootRanges {
+    image: [u8; 20],
+    ranges: Box<[(u64, u64)]>,
+}
 impl VerifiedBootRanges {
-    pub fn ranges(&self) -> &[(u64, u64)] { &self.0 }
+    pub fn ranges(&self) -> &[(u64, u64)] { &self.ranges }
     fn contains(&self, address: u64, bytes: usize) -> bool {
-        self.0.get(self.0.partition_point(|&(_, end)| end <= address))
+        self.ranges.get(self.ranges.partition_point(|&(_, end)| end <= address))
             .is_some_and(|&(start, end)| start <= address && address.checked_add(bytes as u64).is_some_and(|past| past <= end))
     }
 }
@@ -144,25 +147,22 @@ impl AdmittedImage {
         &self,
         ranges: &[(u64, u64)],
         expected_digest: [u8; 32],
-        digest: impl FnOnce(&[(u64, &[u8])]) -> Option<[u8; 32]>,
     ) -> Result<Option<VerifiedBootRanges>, &'static str> {
         let ImageBytes::N64(image) = &self.bytes else { return Ok(None) };
         let payload = image.kernel_range();
-        let mut normalized = Vec::with_capacity(ranges.len());
         let mut spans = Vec::with_capacity(ranges.len());
         for &(start, end) in ranges {
             if !payload.contains(&start) || start >= end { return Err("unmapped or empty boot contract"); }
-            if normalized.last().is_some_and(|&(_, prev_end)| start < prev_end) {
+            if spans.last().is_some_and(|&(base, bytes): &(u64, &[u8])| start < base + bytes.len() as u64) {
                 return Err("unsorted or overlapping boot contract");
             }
             let slice = image.payload_slice(start..end).ok_or("boot range exceeds payload")?;
-            normalized.push((start, end));
             spans.push((start, slice));
         }
-        if digest(&spans) != Some(expected_digest) {
+        if arch_common::sha256::readonly_spans(spans) != Some(expected_digest) {
             return Err("boot contract bytes disagree with expected digest");
         }
-        Ok(Some(VerifiedBootRanges(normalized.into_boxed_slice())))
+        Ok(Some(VerifiedBootRanges { image: image.sha1, ranges: ranges.into() }))
     }
 
     pub fn static_dispatch(&self) -> StaticDispatchView<'_> { StaticDispatchView(self.static_dispatch.spans(&self.bytes)) }
@@ -212,7 +212,8 @@ impl AdmittedImage {
             ImageBytes::Pe(image) => image.immutable_bytes(placed, bytes),
             ImageBytes::Elf(image) => image.immutable_bytes(placed, bytes),
             ImageBytes::Gba { .. } => placed >= gba_image::FOLDABLE_START,
-            ImageBytes::N64(_) => boot.is_some_and(|verified| verified.contains(placed, bytes)),
+            ImageBytes::N64(image) => boot.is_some_and(|verified|
+                verified.image == image.sha1 && verified.contains(placed, bytes)),
         };
         if !immutable { return None; }
         let raw = span.bytes.get(..bytes)?;

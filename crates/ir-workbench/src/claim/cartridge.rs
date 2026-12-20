@@ -169,11 +169,7 @@ pub(super) fn lift_original<'i>(
         request.trampolines,
     );
     let mut budget = request.solver.map(|solver| DiscoveryBudget::new(solver, true));
-    let observation = if request.phase {
-        &*ir_analysis::view::INSTRUCTION
-    } else {
-        &ir_passes::CANONICAL
-    };
+    let observation = request.observation();
     let mut discover = |at| discover_one(code, at, readonly, observation, budget.as_mut(), true);
     let symbol = names.get(&root).map_or("entry", String::as_str);
     let (discovered, mut function, mut provenance) = discover(root)?;
@@ -222,7 +218,7 @@ pub(super) fn lift_original<'i>(
         let contract = CheckContract {
             frame: FrameContract::AbiPrivateLocals,
             ordinary_ram,
-            registers: &[],
+            registers: request.observe != CommitPoint::Exit,
         };
         discovered.proof_function(root, 100_000, contract)?
     } else {
