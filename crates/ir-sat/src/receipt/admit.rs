@@ -216,6 +216,16 @@ impl DirectoryId {
     }
 }
 
+/// Directory lock discipline:
+/// - Exclusive lock for writers (`publish`, `invalidate`, `publish_sample`).
+/// - Shared lock for readers (`admit`, `inventory`, `session`, `proposals`).
+/// - Blocking `lock()` / `lock_shared()` waits cleanly for concurrent holders.
+/// - `Drop` unlocks explicitly on the open file description before closing the
+///   FD, so a sibling thread's pre-`exec` `fork`+`exec` child cannot extend the
+///   lock beyond `Store`'s lifetime.
+/// - `inventory()` holds only a shared lock while invoking `resolve`; callers
+///   must not call writer operations (`publish`, `invalidate`, `publish_sample`)
+///   on the same package directory from inside `resolve`.
 pub(super) struct Store<'a> {
     dir: &'a Path,
     _lock: File,
@@ -225,15 +235,20 @@ pub(super) struct Store<'a> {
     artifacts: u64,
     seen: BTreeSet<PathBuf>,
 }
+impl Drop for Store<'_> {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
 impl<'a> Store<'a> {
     fn open(dir: &'a Path, writing: bool) -> Result<Self, Refusal> {
         directory(dir, writing)?;
         let mut parents = BTreeMap::from([(dir.to_owned(), DirectoryId::capture(dir)?)]);
         let lock = acquire(&dir.join(".receipt.lock"), writing)?;
         if writing {
-            lock.try_lock()
+            lock.lock()
         } else {
-            lock.try_lock_shared()
+            lock.lock_shared()
         }
         .map_err(|e| Refusal::Io(e.to_string()))?;
         if DirectoryId::capture(dir)? != parents[dir] { return Err(Refusal::UnavailableProof); }
@@ -465,6 +480,62 @@ fn replaced_package_parent_is_refused_even_for_identical_files() -> Result<(), R
     drop(store);
     fs::remove_dir_all(root)?;
     assert_eq!(read, Err(Refusal::UnavailableProof));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn store_unlocks_explicitly_and_handles_concurrent_readers_and_subprocesses() -> Result<(), Refusal> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let root = std::env::temp_dir().join(format!("receipt-lock-stress-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    // Deterministic check: a duplicated FD (simulating fork before exec) must
+    // not keep flock held after Store is dropped. Open an independent OFD to
+    // observe whether the lock is actually released.
+    let writer = Store::open(&root, true)?;
+    let dup = writer._lock.try_clone()?;
+    let probe = acquire(&root.join(".receipt.lock"), false)?;
+    assert!(probe.try_lock_shared().is_err(), "independent OFD must block while writer holds lock");
+    drop(writer);
+    let immediate = probe.try_lock_shared();
+    assert!(immediate.is_ok(), "drop must unlock OFD despite live duplicate FD: {immediate:?}");
+    let _ = probe.unlock();
+    drop(probe);
+    drop(dup);
+
+    // Concurrent stress: write -> read interleaved with subprocess spawns and readers.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let stop = Arc::clone(&stop);
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || -> Result<(), Refusal> {
+            while !stop.load(Ordering::Relaxed) {
+                let store = Store::open(&root, false)?;
+                drop(store);
+            }
+            Ok(())
+        }));
+    }
+    let spawner_stop = Arc::clone(&stop);
+    handles.push(std::thread::spawn(move || -> Result<(), Refusal> {
+        while !spawner_stop.load(Ordering::Relaxed) {
+            let status = std::process::Command::new("/bin/true").status()?;
+            assert!(status.success());
+        }
+        Ok(())
+    }));
+    for _ in 0..64 {
+        let writer = Store::open(&root, true)?;
+        drop(writer);
+        let reader = Store::open(&root, false)?;
+        drop(reader);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().expect("lock stress thread panicked")?;
+    }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
