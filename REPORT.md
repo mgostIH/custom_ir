@@ -9,6 +9,66 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 53 freeze and live certification
+
+Frozen Rust commit on `master`: `5b53b15` (full SHA verified in `rust_head.txt` inside the evidence archive;
+`"fix(r53-t3): require non-empty readonly image ranges in disjoint_from_rom"`),
+completing **R52 Exam & Code-Quality Cleanups + Sound Emerald Breakthroughs (`SWI`, `agbcc` `bl` Switches, & Return-Token Audit)**
+across Tracks 1–4 (`e67d652` Track 1 + Sol Max `r53-t1-rev` fixes, `112bca1` Track 2 `SWI` arch barrier,
+`4ecae6b` Track 3 + Sol Max `r53-t3-rev` fixes, `63539c9` workspace clippy cleanup,
+`9c91612` `real_bios_div_lifts_swi_as_arch_barrier` test update, `ed05f7c` / `7b68b60` / `5b53b15` non-GBA `evaluation.rs` parity fixes).
+Release binaries built from `5b53b15`:
+- `target/release/custom-ir`: `34ef7edc47eef3968da3d32961e0a98656330e989affd6a398c6cf8ff22a501d`
+- `target/release/ir-linux-adapter`: `4aaf094ca858d22d7b1748f9c05d7ae84e0d76ed0e9f9f6235524d089c6df265`
+- `target/release/ir-mgba-adapter`: `17f5ded712294f9842659989e7ab9fa8a99ba4de3a6d11b6e289eb1f9a8bb9e5`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29**, **QIDX v12**, and **IRPB v4** stayed strictly frozen:
+all **`20/20` non-GBA baseline targets** and all **`4/4` non-reusable `dyn_*` targets**
+remained **bit-for-bit identical** to R52 `de8bfcb` (and R51/R50). Zero new external
+Cargo crates (`Cargo.lock` diff vs. R52 `de8bfcb`: **`0` lines**). Audited
+`unsafe_code`: `forbid` in all 18 ordinary crates (`tools/check_workspace_policy.py` PASS).
+Net delta vs. R52 `de8bfcb` (`de8bfcb..5b53b15`):
+`38 files changed, 1712 insertions(+), 238 deletions(-)`.
+
+Verified non-PE/non-ROM/non-ELF evidence archive:
+`/home/dennis/.cache/custom_ir-round53-5b53b15-evidence.tar.gz`
+(164,434 bytes; SHA-256
+`703856a6a3b669a23b6feb16bc2a3f29ff14c62ec7dd4a736a487a5d42c0e77c`).
+Fresh extraction passed `sha256sum -c SHA256SUMS` `44/44` OK, `0` PE/ROM/ELF/index files:
+`cert_b_summary.{md,json}`, `dyn_summary.json`, `emerald_byte_audit.txt`,
+`emerald_switches_audit.txt`, `release_sha256.txt`, `solver_pin.txt`,
+`workspace_policy.txt`, `cargo_lock_diff.txt`, all certification logs, and Track 1
+challenge JSONs under `challenges/`.
+
+Summary of Round 53 outcomes (`de8bfcb..5b53b15`):
+- **Track 1 — R52 exam seams & typed `ConditionalDispatch` (`e67d652`):**
+  - Refused `target_w < lr_w` in `equiv/ram.rs::root_interwork` instead of truncating, added `Engine::new_with_residue` (`sp % align == residue` computed at 64 bits), and fixed the `room` wrap check (`entry + 7` matching `relational.rs:62`).
+  - Replaced overloaded `Axiom::Pure` encoding for conditional dispatch with first-class `DispatchRestriction` and `Axiom::ConditionalDispatch` (wire tag `3`, full `Address` with `ContextId`, canonical sorted non-empty targets; rejected by pure equation `proof lemma`).
+  - Added callee-body concrete replay (`replay_with_callees`, scoped `default_undef_flags` for axiom callees when `symbolic_undefined_flags` is true), `--ram ADDR:BYTES`, `--init-reg REG:HEX`, and `--private-stack REG:BYTES:ALIGN[:RESIDUE]`, plus threaded `undef_flags` into `inductive.rs` (`mod_bucket --houdini`).
+  - Allowed authenticated intra-image executable cold-split extents (`.text.unlikely`, e.g. `validate_and_apply.cold` at `0x401040`) in `verify/export.rs::x86_program` with `.restrict_code(ranges)`.
+  - Fixed 6 P1 + 5 P2 findings from Sol Max review `r53-t1-rev` (deferred P2: `--axioms` + `--replay` in `verify/cli.rs:307-308`, requiring undefined-flag replay values in counterexample JSON).
+  - Final release-binary Track 1 exam results (archived under `challenges/`): `validate_and_apply` **`proved_equivalent`** (4-deep compositional v3 receipt proof); `validate_and_apply_buggy` **`counterexample`** (`ReplayedOriginalBodies`); `mod_bucket --houdini` **`inconclusive`** (honest `Postcondition from bb23` failure with full replay); `route_policy_v1 == route_policy_v2` **`Equivalent`** (composing `obf_score` v3 receipt + `--private-stack rsp:256:16:8`); `route_policy_v2_buggy` **`Divergent`** (`original_body_replay`); `check_session_access_buggy` **`Divergent`** (`ReplayedOriginalBodies`); `issue_challenge_pair` `SharedChannel` **`Equivalent`** (`premise_ids: ["67ab3ed3..."]`) and `Independent` **`Unknown`** (`reasons: ["Entropy"]`).
+- **Track 2 — Emerald `SWI`/`SVC` lifting (`112bca1`, `9c91612`):** lifted ARM/Thumb `unarm::Ins::Svc { imm, .. }` in `arch-gba` as `Op::Barrier(BarrierReason::Arch(imm))` continuing to `pc + len` (preserving ARM predicates and leaving Thumb `0xde00` UDF unimplemented). Reduced Emerald unmodeled instructions from **`17` (`4,081` transitive callers) → `0` (`0` callers)**. Updated `check_queries::real_bios_div_has_a_reachable_trap` → `real_bios_div_lifts_swi_as_arch_barrier`.
+- **Track 3 — Emerald CFG & switch closure (`4ecae6b`, `ed05f7c`, `7b68b60`, `5b53b15`):**
+  - **Track 3.1 (`discover.rs`, `inspect*.rs`):** added optional authenticated-symbol-extent predicate `Tails::same_function` (wired only from ELF symbol extents, never raw ROMs). Bounded BFS `probe_interior_branch` (`MAX_INTERIOR_PROBE_WINDOWS = 32`) rewrites intra-function Thumb `bl` long-branches only when **every** path avoids reading incoming `lr`, follows `call.resume` after nested `bl`s (never stopping at arbitrary `mov lr, r3`), and reaches `pop {rN}; bx rN` epilogues that all prove `MachineReturn` on the grown graph; unverified rewrites trigger a clean `RecoverOutcome::RetryWithoutInterior` rebuild with zero orphan windows. Resolved all 3 findings (2 P1, 1 P2) from Sol Max review `r53-t3-rev`.
+  - **Track 3.2 (`discover/targets/evaluation.rs`):** skipped evaluating load-address arithmetic when `ValueAnalysis` proves the address interval is disjoint from every range in a non-empty `ReadOnlyImage` (with overflow fail-closed `.all(...)` and `!self.image.ranges().is_empty()`), eliminating the `256 × 256` Cartesian-product budget exhaustion on `Task_MysteryGift`'s RAM struct-array load (`0x3005e10 + 40 * taskId`) while keeping all `20/20` non-GBA targets (including `c_sys_easy` and `sm64-default`) bit-for-bit identical to R52.
+- **Track 4 — Conservative Emerald `frame/token.rs` audit (no unsound relaxations):**
+  - `pointer_store_before_load` (`123` open sites, e.g. `ProcessDma3Requests` `0x8000ce8`): genuine `sp` escape to `REG_DMA3SAD` (`0x040000d4`) — kept rejected.
+  - `branch_condition_before_load` (`101` open sites): **not** a `ReadMem` taint bug — every sampled site (`DoRecv` `0x800bc02`, `AnimateUnionRoomPlayerSpawn` `0x8019c72`, `AssembleGroup` `0x801a0aa`) is ARMv4T's unaligned `ldrh`/`ldrsh` `addr & 1` rotation/byte-select under `abi_entry_sp_alignment_seeded: false` (`DoRecv` immediately proves `MachineReturn` under `--assume-aligned-loads`) — kept rejected pending any explicit entry-SP alignment contract.
+  - `conditional_link_bit` (`61` open sites, e.g. `GameCubeMultiBoot_Hash` `0x82ded82`): honest ARMv4T non-interworking `pop {r4, pc}` contract — kept `Open(ConditionalLinkBit)`.
+- **Emerald R52 `de8bfcb` → R53 `5b53b15` delta & 100% machine-byte audit:**
+  - Unmodeled functions: `17` (`4,081` callers) → **`0` (`0` callers)**.
+  - Closed (`Exhaustive`) indirect sites: `708` → **`754`** (**`+46`**, including `Task_MysteryGift` 37 targets, `Task_TryBecomeLinkLeader` 25, `AbilityBattleEffects` 20+8+8+4, `Task_RunUnionRoom` 56, `DoTradeAnim_Cable` 57, `DoTradeAnim_Wireless` 59, `Task_DoAppeals` 59, `BattleTv_SetDataBasedOnString` 64, and eight `Set*MonData` 51-case switches).
+  - Open indirect sites: `765` → **`721`** (**`-44`**); `Corroborated`: `318` → **`319`** (`+1`).
+  - `MachineReturn`: `15,282` → **`15,306`** (**`+24`**).
+  - Function set: `15,913` → `15,889` (`28` bogus interior `sub_1_*` orphans eliminated, `4` interior entries newly surfaced inside newly opened switch arms exceeding the `32`-window probe cap).
+  - Strict monotonicity: **`0` lost `Exhaustive`, `0` changed `Exhaustive`, `0` lost `MachineReturn` PCs, `0` lost `MachineReturn` counts**.
+  - 100% machine-byte audit: **`24/24` gained `MachineReturn`s `[OK]`** (all `pop {r0/r1}; bx r0/r1`), **`46/46` newly `Exhaustive` switches `[OK]`** (all `[4687] mov pc, r0`).
+- **Quiet-host certification (all PASS on `5b53b15`):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS; `clippy --locked --workspace --all-targets -- -D warnings` `0` workspace warnings; `fast_gate.sh` PASS; `cargo test --locked --workspace --no-fail-fast`: **`3,344 passed, 0 failed, 35 ignored`** (after updating `check_queries::real_bios_div_lifts_swi_as_arch_barrier`, passing `1/1` in `0.37s`); `ir-sat --doc` **`16/16` + `1/1`**; `ir-lean -- --ignored` **`17/17`**; `arch-x86 native_differential` **`1/1`**; `ir-fuzz` release (`256`, `0xdee95eed`) **`44 passed, 2 ignored`**; 3-seed `ir-index` (`0x1`, `0x5eed2121`, `0xdee95eed`) **`226/226` each**; `emerald_receipt` debug **`3/3`** (`99.11s`) and release **`3/3`** (`16.85s`); `x86_benchmarks` **`3/3`** (`2.80s`, `IR_BENCHMARKS_DIR=/home/dennis/Desktop/Coding/ir_benchmarks`); `real_emerald_regions` **`1/1`**; `o32_fixture` **`3/3`** (`2.08s`); `ir-cli --test mcp` release **`113/113`** (`0.53s`); Python suites: `tools/trace` **`17/17`**, `tools/test_*.py` **`57/57`**. Note: `damage_alignment` from the handoff checklist remains absent from `crates/` and `tools/`. `run_cert_round.py` (`16m09s`, B.1 wall **`350.013 s`**): **`21/21` `j1/j4 == j12` deterministic**, **`20/20` non-GBA baseline targets byte-identical to R52 `de8bfcb`**, **`0` warm misses across `21/21`**, **`4/4` `trace-audit` v2 clean** (`0` ambiguous, `0` discrepancies), **`4/4` non-reusable `dyn_*` byte-identical to R52/R51/R50** (`cold == warm`). See [PROFILE §55](PROFILE.md#55--round-53) for full tables.
+- **Deferred / Round 54 candidates:** (1) `--axioms` + `--replay` in `crates/ir-cli/src/verify/cli.rs:307-308` (needs undefined-flag replay values in counterexample JSON). (2) Separate explicit entry-SP alignment contract (distinct from `--assume-aligned-loads`) to cleanly resolve the `101` ARMv4T `ldrh`/`ldrsh` `addr & 1` `branch_condition_before_load` rejections without weakening `abi_entry_sp_alignment_seeded: false`. (3) Raising or making adaptive `MAX_INTERIOR_PROBE_WINDOWS` for the handful of giant `agbcc` functions (`HandleTurnActionSelectionState`, `DoBattlerEndTurnEffects`, `BattleStringExpandPlaceholders`, `ItemBattleEffects`, `PokemonUseItemEffects`).
+
 ## Round 52 freeze and live certification
 
 Frozen Rust commit on `master`: `de8bfcb0ab598c6a235ad5edaf30be9314e740aa`

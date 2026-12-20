@@ -4781,3 +4781,41 @@ Frozen Rust commit: `de8bfcb0ab598c6a235ad5edaf30be9314e740aa` (`cert_round.py -
 - **Exact parity:** All `21/21` baseline + `4/4` non-reusable `dyn_*` indexes are **byte-identical to R51 `9cc7045` (and R50 `a65ab79`)**; `0` warm misses, `0` soundness deltas (`Lost exhaustive = 0`, `Open → exhaustive = 0`, `Lost return PCs = 0`, `Lost returns = 0`). Reusable `dyn_*` indexes match internally (`cold == warm`).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Track 5 black-box exam highlights:** `proof_easy.elf` (`clamp_id` unstripped/stripped `ExactSatDrat`, `mod_bucket` `ExactSmtUnsat`, `update_stats` `ExactSmtUnsat`); `proof_medium.elf` (`obf_score` `ExactSatDrat`, `check_session_access` UF self-`compare` `Conditional`, `check_session_access_buggy` backdoor `rcx=0x80000003, rdx=0x0`, `issue_challenge_pair` `Entropy`); `proof_hard.elf` (all safe handlers/hooks + `record_telemetry` `ExactSmtUnsat`, `FaultyHandler::step` `counterexample` at `rdx=0xb16b`, symbolic `ConditionalDispatch` `run_step` `handlers_ok` + `run_masked_hook` `hooks_ok` `Conditional`/`Total`, `handlers_faulty` catching `0x401370` at `r2=0xb16b`); Emerald `agbcc` vs. GCC 15 (`SanitizeItemId` and multi-function `GetItemHoldEffect` both `Equivalent` across compilers).
+
+## 55 — Round 53
+
+Frozen Rust commit: `5b53b15` (`run_cert_round.py --jobs 12` fast mode vs rebuilt R52 `de8bfcb`). Mode: full, `jobs = 12`, Schema V29 + QIDX v12 + IRPB v4 (all frozen), SM64 roots: `2300`.
+
+- **Wall time:** **`16m09s`** total (`cert_round` B.1/B.2/B.3 + `dyn_*` parity), B.1 wall **`350.013 s`** (R52 fast mode: `15m18s` / `354.867 s`).
+
+| Target | R52 → R53 s (B.2) | Left jobs / s → j12 s (B.1) | Warm s (Reused / Misses) | Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.010 | 1 / 0.018 → 0.009 | 0.007 (22 / 0) | 6,670 (`686bb210af24`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.013 → 0.013 | 1 / 0.028 → 0.015 | 0.010 (29 / 0) | 8,002 (`f29fab6708eb`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.010 → 0.011 | 1 / 0.021 → 0.010 | 0.008 (18 / 0) | 7,127 (`5e2f8d0cc6ca`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.075 → 0.069 | 1 / 0.189 → 0.070 | 0.039 (100 / 0) | 26,491 (`6e03971ea387`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.013 | 1 / 0.023 → 0.012 | 0.007 (25 / 0) | 7,159 (`2e8b0b9ef476`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.020 → 0.019 | 1 / 0.025 → 0.019 | 0.009 (22 / 0) | 6,652 (`e167bfad9832`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.026 → 0.025 | 1 / 0.043 → 0.025 | 0.009 (23 / 0) | 6,470 (`93581f232f1a`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.015 → 0.013 | 1 / 0.023 → 0.014 | 0.009 (21 / 0) | 6,825 (`614fda79d44d`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.53 → 7.36 | 1 / 30.81 → 11.98 | 0.86 (577 / 0) | 351,151 (`1bb941df3149`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.70 → 10.77 | 4 / 27.98 → 14.67 | 4.52 (15,878 / 0) | 7,592,610 (`fe0ad302c6c5`) | 721 (-44) / 319 (+1) / 754 (+46) / 15,306 (+24) |
+| `sm64-default` | 4.19 → 4.07 | 1 / 32.92 → 6.35 | 1.20 (2,300 / 0) | 1,101,725 (`ccc5ad35be8d`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.44 → 1.49 | 1 / 6.59 → 1.66 | 0.27 (185 / 0) | 264,922 (`c19105a60959`) | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.75 → 15.66 | 4 / 26.33 → 19.69 | 1.95 (1,470 / 0) | 2,694,087 (`77c794076b19`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 23.03 → 23.28 | 4 / 62.61 → 22.46 | 3.54 (3,838 / 0) | 5,449,032 (`e0553903efdd`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.11 → 4.16 | 1 / 30.81 → 5.59 | 3.20 (5,361 / 0) | 14,142,683 (`07d5a897eb4b`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.42 → 0.42 | 1 / 2.24 → 0.57 | 0.33 (1,071 / 0) | 920,062 (`aa76b8fece8a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.14 → 4.11 | 1 / 23.27 → 4.00 | 3.23 (5,361 / 0) | 14,105,874 (`c6d63b642166`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 2.07 → 2.06 | 1 / 4.67 → 2.18 | 2.01 (1,071 / 0) | 625,085 (`942d8029c0d8`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 44.80 → 44.93 | 4 / 117.25 → 69.86 | 14.82 (16,119 / 0) | 11,424,598 (`05e7b425ede2`) | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 2.08 → 2.04 | 1 / 4.67 → 2.18 | 1.99 (1,071 / 0) | 625,225 (`8aa195ebb10a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 43.48 → 43.80 | 4 / 118.62 → 69.18 | 14.62 (16,119 / 0) | 11,645,935 (`efabe69b36eb`) | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+| `dyn_easy` (non-reusable) | V29 `j1 == j12` | — | — | 8,332 (`2e6ddc2e4e40`) | Exact R52/R51/R50 bytes (reusable `cold == warm`: `1b832b422923`) |
+| `dyn_medium` (non-reusable) | V29 `j1 == j12` | — | — | 10,823 (`aa3304f5fbbf`) | Exact R52/R51/R50 bytes (reusable `cold == warm`: `8b2ffbeabb59`) |
+| `dyn_hard` (non-reusable) | V29 `j1 == j12` | — | — | 324,917 (`f7d399f2c116`) | Exact R52/R51/R50 bytes (reusable `cold == warm`: `cdf8d5362578`) |
+| `dyn_medium.stripped` (non-reusable) | V29 `j1 == j12` | — | — | 10,151 (`75df57275209`) | Exact R52/R51/R50 bytes (reusable `cold == warm`: `c3bd1cb93ef9`) |
+
+- **Exact parity & monotonicity:** All `20/20` non-GBA baseline + `4/4` non-reusable `dyn_*` indexes are **bit-for-bit identical to R52 `de8bfcb` (and R51/R50)**; `0` warm misses across `21/21`. On `emerald`, unmodeled dropped **`17` (`4,081` callers) → `0` (`0` callers)**, `lost_exhaustive = 0`, `changed_exhaustive = 0`, `lost_return_pcs = 0`, `lost_return_counts = 0`, **`24/24` gained `MachineReturn`s byte-audited `[OK]`**, and **`46/46` newly `Exhaustive` switches byte-audited `[OK]`** (`28` bogus interior `sub_1_*` orphans removed, `4` interior entries newly surfaced in newly opened arms).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Track 1 final release-binary verification:** `validate_and_apply` `proved_equivalent`, `validate_and_apply_buggy` `counterexample` (`ReplayedOriginalBodies`), `mod_bucket --houdini` `inconclusive` (`Postcondition from bb23` with full replay), `route_policy_v1 == route_policy_v2` `Equivalent`, `route_policy_v2_buggy` `Divergent` (`original_body_replay`), `check_session_access_buggy` `Divergent` (`ReplayedOriginalBodies`), `issue_challenge_pair` `SharedChannel` `Equivalent` (`premise_ids: ["67ab3ed3..."]`) and `Independent` `Unknown` (`reasons: ["Entropy"]`).
