@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use ir_index::{Completeness, FunctionSummary, GlobalSpan, Index, SiteKind};
 
-use crate::{AccessKind, AddrSpan, Coord, Placement, ProbeMode, ProbeSpec, Projection, TransferKind, Trigger};
+use crate::coord_from_pc;
+use ir_protocol::{AccessKind, AddrSpan, Coord, Placement, ProbeMode, ProbeSpec, Projection, TransferKind, Trigger};
 
 #[derive(Clone, Debug)]
 pub struct ProbePlanOptions {
@@ -24,7 +25,7 @@ impl Default for ProbePlanOptions {
 
 impl ProbePlanOptions {
     fn rows<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = &'a FunctionSummary> {
-        index.functions.iter().filter(|row| self.function_entry.is_none_or(|entry| entry == Coord::from(row.entry)))
+        index.functions.iter().filter(|row| self.function_entry.is_none_or(|entry| entry == coord_from_pc(row.entry)))
     }
 
     /// Eligible semantic sites before deduplication and budgeting. A live
@@ -48,7 +49,7 @@ impl ProbePlanOptions {
                     SiteKind::TrampolineCall => return None,
                     SiteKind::IndirectJump => TransferKind::IndirectJump,
                 };
-                Some((row, Coord::from(site.source?), kind))
+                Some((row, coord_from_pc(site.source?), kind))
             })
         })
     }
@@ -123,7 +124,7 @@ mod tests {
         let placement = Placement { static_base: 0, runtime_base: 1000, mapping_spans: vec![AddrSpan { start: 1400, len: 20 }] };
         let options = ProbePlanOptions { max_probes: 5, include_global_writes: true, placement: Some(placement), ..Default::default() };
         let probes = plan_probes(&index, &options);
-        assert_eq!(probes[0], ProbeSpec { trigger: Trigger::Transfer { at: Pc(0, 102).into(), kind: TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Stream });
+        assert_eq!(probes[0], ProbeSpec { trigger: Trigger::Transfer { at: coord_from_pc(Pc(0, 102)), kind: TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Stream });
         assert_eq!(probes[1].trigger, Trigger::MemAccess { span: AddrSpan { start: 382, len: 4 }, access: AccessKind::Write });
         assert_eq!(probes[2].trigger, Trigger::MemAccess { span: AddrSpan { start: 1400, len: 2 }, access: AccessKind::Write });
         assert_eq!(probes[3].trigger, Trigger::MemAccess { span: AddrSpan { start: 1408, len: 2 }, access: AccessKind::Write });

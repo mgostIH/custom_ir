@@ -1,4 +1,4 @@
-use ir_runtime::{AccessKind, AddrSpan, ProbeId, RuntimeError, WriteDelta};
+use ir_protocol::{AccessKind, AddrSpan, ProbeId, RuntimeError, WriteDelta};
 
 use super::{Result, Tracee, memory::Memory};
 

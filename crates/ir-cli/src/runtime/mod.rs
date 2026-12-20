@@ -2,7 +2,9 @@ use std::{io::Write, path::{Path, PathBuf}};
 
 use ir_index::WorkspaceSession;
 use arch_common::MachineTarget;
-use ir_runtime::{Coord, RuntimeEvent, StopReport, engines::{DifferentialReport, Divergence, ProbePlanOptions, plan_probes}};
+use ir_protocol::{RuntimeEvent, StopReport};
+use ir_runtime::engines::{DifferentialReport, Divergence};
+use ir_workbench::{ProbePlanOptions, plan_probes};
 use serde::Deserialize;
 
 use crate::{elf, format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
@@ -190,7 +192,7 @@ pub(crate) fn write_plan(session: &mut WorkspaceSession, args: PlanArgs, format:
     let max_probes = bounded(args.max_probes, MAX_PROBES, MAX_PROBES, "max_probes")?;
     let function_entry = args.target.as_deref().map(|name| {
         crate::image_bytes::validate_selector(name)?;
-        session.select_entry(name, None).map(Coord::from)
+        session.select_entry(name, None).map(ir_workbench::coord_from_pc)
     }).transpose()?;
     let options = ProbePlanOptions {
         max_probes,
@@ -212,7 +214,7 @@ pub(crate) fn write_plan(session: &mut WorkspaceSession, args: PlanArgs, format:
 pub(crate) use live::{diff, diverge, probe};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: Option<&Path>) -> Result<ir_runtime::Recording, String> {
+pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: Option<&Path>) -> Result<ir_protocol::Recording, String> {
     Err("live runtime requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -434,7 +436,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "probe" => {
             let report = probe(image, index.as_mut(), observe, &target_args, adapter.as_deref())?;
             if let Some(path) = trace_out {
-                let text = ir_runtime::to_ir_trace_v2_json(&report).map_err(|e| e.to_string())?;
+                let text = ir_workbench::to_ir_trace_v2_json(&report).map_err(|e| e.to_string())?;
                 let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
                 writeln!(file, "{text}").map_err(|e| e.to_string())?;
             }

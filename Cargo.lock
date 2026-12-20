@@ -1022,9 +1022,11 @@ dependencies = [
  "ir-eval",
  "ir-index",
  "ir-passes",
+ "ir-protocol",
  "ir-report",
  "ir-runtime",
  "ir-sat",
+ "ir-workbench",
  "object 0.41.0",
  "sat-testkit",
  "sat-types",
@@ -1121,11 +1123,8 @@ dependencies = [
 name = "ir-linux-adapter"
 version = "0.1.0"
 dependencies = [
- "arch-common",
- "arch-x86",
  "iced-x86",
- "ir-core",
- "ir-runtime",
+ "ir-protocol",
  "libc",
  "object 0.41.0",
 ]
@@ -1134,10 +1133,7 @@ dependencies = [
 name = "ir-mgba-adapter"
 version = "0.1.0"
 dependencies = [
- "arch-common",
- "arch-gba",
- "ir-core",
- "ir-runtime",
+ "ir-protocol",
 ]
 
 [[package]]
@@ -1152,6 +1148,14 @@ dependencies = [
  "ir-core",
  "ir-eval",
  "object 0.41.0",
+]
+
+[[package]]
+name = "ir-protocol"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "ir-core",
 ]
 
 [[package]]
@@ -1178,9 +1182,8 @@ dependencies = [
  "arch-x86",
  "ir-core",
  "ir-eval",
- "ir-index",
- "serde",
- "serde_json",
+ "ir-mgba-adapter",
+ "ir-protocol",
 ]
 
 [[package]]
@@ -1199,6 +1202,19 @@ dependencies = [
  "sat-smt",
  "sat-testkit",
  "sat-types",
+]
+
+[[package]]
+name = "ir-workbench"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "ir-core",
+ "ir-index",
+ "ir-protocol",
+ "ir-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

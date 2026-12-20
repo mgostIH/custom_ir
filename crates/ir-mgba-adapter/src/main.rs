@@ -4,8 +4,8 @@ use std::io;
 use std::path::PathBuf;
 
 use ir_mgba_adapter::{MgbaConfig, MgbaMachine, parse_key_schedule};
-use ir_runtime::CheckpointBudget;
-use ir_runtime::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, serve_with_limits};
+use ir_protocol::CheckpointBudget;
+use ir_protocol::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, serve_with_limits};
 
 const DEFAULT_MAX_CHECKPOINTS: usize = 32;
 const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;

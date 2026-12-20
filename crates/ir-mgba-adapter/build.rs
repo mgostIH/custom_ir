@@ -114,6 +114,22 @@ fn main() {
         .expect("MGBA_BUILD_DIR must be valid UTF-8");
     println!("cargo::rustc-link-search=native={}", out_dir.display());
     println!("cargo::rustc-link-lib=static=mgba_shim");
+    // Link arguments (including the adapter's rpath) do not propagate to
+    // downstream integration tests. Cargo adds native search paths under
+    // target/ to their loader path, so expose the same build there.
+    #[cfg(unix)]
+    {
+        let search = out_dir.join("mgba");
+        let source = build_dir.canonicalize().expect("resolve mGBA build directory");
+        if search.read_link().as_ref().ok() != Some(&source) {
+            if search.is_symlink() {
+                fs::remove_file(&search).expect("unlink previous mGBA build");
+            }
+            std::os::unix::fs::symlink(source, &search).expect("link mGBA build");
+        }
+        println!("cargo::rustc-link-search=native={}", search.display());
+    }
+    #[cfg(not(unix))]
     println!("cargo::rustc-link-search=native={build_dir_str}");
     println!("cargo::rustc-link-lib=dylib=mgba");
     println!("cargo::rustc-link-arg=-Wl,-rpath,{build_dir_str}");

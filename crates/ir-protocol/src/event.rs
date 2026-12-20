@@ -15,15 +15,8 @@ pub enum ObservedVptr {
     External(u64),
 }
 
-impl From<ObservedVptr> for ir_index::trace::Vptr {
-    fn from(value: ObservedVptr) -> Self {
-        match value { ObservedVptr::Module(n) => Self::Module(n), ObservedVptr::External(n) => Self::External(n) }
-    }
-}
-impl From<ir_index::trace::Vptr> for ObservedVptr {
-    fn from(value: ir_index::trace::Vptr) -> Self {
-        match value { ir_index::trace::Vptr::Module(n) => Self::Module(n), ir_index::trace::Vptr::External(n) => Self::External(n) }
-    }
+pub fn check_epoch(previous: Epoch, current: Epoch) -> Result<(), crate::RuntimeError> {
+    if current < previous { Err(crate::RuntimeError::NonMonotonicEventEpoch { previous, current }) } else { Ok(()) }
 }
 
 /// Exact direction of a decoded operation, not a watch filter.

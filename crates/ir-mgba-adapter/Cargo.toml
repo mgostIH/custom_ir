@@ -5,10 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-arch-common = { path = "../lifters/arch-common" }
-arch-gba = { path = "../lifters/arch-gba" }
-ir-core = { path = "../ir-core" }
-ir-runtime = { path = "../ir-runtime" }
+ir-protocol = { path = "../ir-protocol" }
 
 [lints.rust]
 unsafe_code = "deny"

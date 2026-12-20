@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ir_runtime::{
+use ir_protocol::{
     AddrSpan, Epoch, ImageContract, MutableMachine, ObservableMachine, PartialState, Probe, ProbeId,
     ProbeSpec, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport,
     TargetAddr, TransferKind, Trigger,
@@ -35,7 +35,7 @@ pub struct LinuxPtraceMachine {
     events: EventQueue,
     epoch: Epoch,
     return_goal: Option<Goal>,
-    saved_slot: Option<(ir_runtime::ReturnBoundary, AddrSpan)>,
+    saved_slot: Option<(ir_protocol::ReturnGoal, AddrSpan)>,
     consumed_exec: bool,
     pending_signal: i32,
     terminal: Option<StopReason>,
@@ -103,7 +103,7 @@ impl LinuxPtraceMachine {
 impl ObservableMachine for LinuxPtraceMachine {
     fn contract(&self) -> &ImageContract { &self.image.contract }
 
-    fn loaded_objects(&self) -> &[ir_runtime::LoadedObject] { &self.image.objects }
+    fn loaded_objects(&self) -> &[ir_protocol::LoadedObject] { &self.image.objects }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState> {
         self.stopped()?;

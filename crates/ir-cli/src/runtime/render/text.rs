@@ -2,12 +2,13 @@ use std::{collections::BTreeMap, fmt::{self, Display}, io::{self, Write}};
 
 use ir_core::ast::{Bits, RegId};
 use arch_common::MachineTarget;
-use ir_runtime::{
+use ir_protocol::{
     AccessKind, AddrSpan, ChaseEnd, Completeness, Coord, EventPayload, FaultKind, MemoryOp,
     ObservedVptr, ProbeMode, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason,
     TargetAddr, TransferKind, Trigger, WriteDelta,
-    engines::{BoundaryKind, DiffSide, DifferentialReport, DivergenceKind, ProbePlanOptions},
 };
+use ir_runtime::engines::{BoundaryKind, DiffSide, DifferentialReport, DivergenceKind};
+use ir_workbench::ProbePlanOptions;
 
 use super::{DiffRun, DivergeRun, Executable, StopDetail, function, name, stop_detail};
 
@@ -296,7 +297,7 @@ fn write_vptr(out: &mut impl Write, value: ObservedVptr, offset: Option<i64>) ->
 
 pub(super) fn probe(report: &Recording, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
     let lookup = |at| function(elf, at).map(|(n, off)| (n.to_owned(), off));
-    let ctx = Context { arch: report.contract.arch, lookup: &lookup };
+    let ctx = Context { arch: report.contract.target, lookup: &lookup };
     let limit = if report.completeness == Completeness::Complete { "" } else { " (event limit)" };
     writeln!(out, "{} at {:#x}: {} events{limit}; {}", report.contract.sha1,
         report.contract.placement.runtime_base, report.events.len(), ctx.stop(report.stop.reason))?;
@@ -413,14 +414,14 @@ mod tests {
         };
         let render = |index: &Index, function_entry| {
             let options = ProbePlanOptions { function_entry, ..Default::default() };
-            let specs = ir_runtime::engines::plan_probes(index, &options);
+            let specs = ir_workbench::plan_probes(index, &options);
             let mut out = Vec::new();
             plan(MachineTarget::GBA, &specs, index, &options, &mut out).expect("plan");
             String::from_utf8(out).expect("text")
         };
         let all = render(&index, None);
         assert!(all.contains("indirect jump at 0x20 —"), "{all}");
-        let selected = render(&index, Some(Pc(0, 3).into()));
+        let selected = render(&index, Some(ir_workbench::coord_from_pc(Pc(0, 3))));
         assert!(selected.contains("0x20 in two —"), "{selected}");
         index.functions.pop();
         let unique = render(&index, None);

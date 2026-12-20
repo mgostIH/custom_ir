@@ -29,7 +29,7 @@ impl IntervalMap {
         self.0.iter().map(|(&start, segment)| (start, segment))
     }
 
-    pub(crate) fn into_segments(self) -> impl Iterator<Item = (u64, MemSegment)> { self.0.into_iter() }
+    pub fn into_segments(self) -> impl Iterator<Item = (u64, MemSegment)> { self.0.into_iter() }
 
     /// Map new bytes and permissions, preserving both unaffected sides of every overlap.
     pub fn insert(&mut self, addr: u64, bytes: Vec<u8>, writable: bool) -> Result<(), RuntimeError> {
@@ -74,7 +74,7 @@ impl IntervalMap {
         self.read_cow(addr, len).map(Cow::into_owned)
     }
 
-    pub(crate) fn read_cow(&self, addr: u64, len: u64) -> Result<Cow<'_, [u8]>, AddrSpan> {
+    pub fn read_cow(&self, addr: u64, len: u64) -> Result<Cow<'_, [u8]>, AddrSpan> {
         if len == 0 { return Ok(Cow::Borrowed(&[])); }
         let end = addr.checked_add(len).ok_or(AddrSpan { start: addr, len })?;
         if let Some((&start, segment)) = self.0.range(..=addr).next_back()
@@ -99,18 +99,19 @@ impl IntervalMap {
         Ok(old)
     }
 
-    pub(crate) fn write_without_delta(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemoryWriteError> {
+    pub fn write_without_delta(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemoryWriteError> {
         let end = self.check(addr, bytes.len() as u64, true)?;
         self.write_checked(addr, end, bytes, None);
         Ok(())
     }
 
-    pub(crate) fn check_write(&self, addr: u64, len: u64) -> Result<(), MemoryWriteError> {
-        self.check(addr, len, true).map(|_| ())
-    }
-
-    pub(crate) fn write_prechecked(&mut self, addr: u64, bytes: &[u8]) {
-        self.write_checked(addr, addr + bytes.len() as u64, bytes, None);
+    /// Check the entire batch before committing any writes, in request order.
+    pub fn write_batch(&mut self, writes: &[(u64, Vec<u8>)]) -> Result<(), MemoryWriteError> {
+        for (addr, bytes) in writes { self.check(*addr, bytes.len() as u64, true)?; }
+        for (addr, bytes) in writes {
+            self.write_checked(*addr, *addr + bytes.len() as u64, bytes, None);
+        }
+        Ok(())
     }
 
     fn check(&self, addr: u64, len: u64, write: bool) -> Result<u64, MemoryWriteError> {
@@ -180,7 +181,7 @@ pub struct PartialState {
 
 /// Generic hardware input-port identity (e.g. port 0 = primary button/keypad bitmask).
 /// Adapters define port semantics and active-level polarity without leaking console
-/// details into `ir-runtime`.
+/// details into the protocol.
 pub const PRIMARY_INPUT_PORT: u32 = 0;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -238,16 +239,16 @@ pub enum MemSpanQuery {
     PointerChase { reg: RegId, offsets: Vec<i64>, mode: ChaseMode, node_len: u32, width: Width, endian: Endian, offset: i64, len: u32 },
 }
 
-pub(crate) fn word(reg: RegId, value: &Bits) -> Result<u64, RuntimeError> {
+pub fn word(reg: RegId, value: &Bits) -> Result<u64, RuntimeError> {
     if value.width().bits() > 64 { return Err(RuntimeError::RegisterWidth { reg, expected: Width::B64, actual: value.width() }); }
     Ok(value.low_u64())
 }
 
-pub(crate) fn relative(base: u64, offset: i64) -> Result<u64, RuntimeError> {
+pub fn relative(base: u64, offset: i64) -> Result<u64, RuntimeError> {
     base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))
 }
 
-pub(crate) fn read_word(mem: &MemoryMap, addr: u64, width: Width, endian: Endian) -> Result<u64, RuntimeError> {
+pub fn read_word(mem: &MemoryMap, addr: u64, width: Width, endian: Endian) -> Result<u64, RuntimeError> {
     if width.bits() > 64 || !width.bits().is_multiple_of(8) { return Err(RuntimeError::InvalidAddress(addr)); }
     let span = AddrSpan::new(addr, u64::from(width.bits() / 8))?;
     let bytes = mem.read_cow(span.start, span.len).map_err(RuntimeError::MissingMemorySpan)?;
@@ -255,7 +256,7 @@ pub(crate) fn read_word(mem: &MemoryMap, addr: u64, width: Width, endian: Endian
 }
 
 impl PartialState {
-    pub(crate) fn module_coord(&self) -> Result<Coord, RuntimeError> {
+    pub fn module_coord(&self) -> Result<Coord, RuntimeError> {
         match self.location {
             TargetAddr::Module(at) => Ok(at),
             target @ TargetAddr::External { .. } => Err(RuntimeError::ExternalBoundary(Boundary::UnmappedCode(target))),
@@ -266,7 +267,7 @@ impl PartialState {
         self.select_with(query, |reg| self.regs.get(&reg).cloned().ok_or(RuntimeError::MissingRegister(reg)))
     }
 
-    pub(crate) fn select_with(&self, query: &StateQuery, read: impl Fn(RegId) -> Result<Bits, RuntimeError>) -> Result<Self, RuntimeError> {
+    pub fn select_with(&self, query: &StateQuery, read: impl Fn(RegId) -> Result<Bits, RuntimeError>) -> Result<Self, RuntimeError> {
         query.capture_with(self.location, self.epoch, read, |mem, span| self.mem.capture(mem, span))
     }
 }
@@ -363,7 +364,7 @@ mod tests {
                                 else if (initial..initial + length).contains(&at) { Some((1, true)) } else { None };
                             if let Some((byte, writable)) = expected {
                                 assert_eq!(map.read_exact(at, 1), Ok(vec![byte]));
-                                assert_eq!(map.check_write(at, 1).is_ok(), writable);
+                                assert_eq!(map.write_exact(at, &[byte]).is_ok(), writable);
                             } else {
                                 assert_eq!(map.read_exact(at, 1), Err(AddrSpan { start: at, len: 1 }));
                             }

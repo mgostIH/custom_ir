@@ -8,7 +8,7 @@ use ir_core::{ast::{Bits, ContextId, RegId}, provenance::Address};
 
 use crate::RuntimeError;
 
-pub(crate) fn validate_position(arch: MachineTarget, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
+pub fn validate_position(arch: MachineTarget, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
     if arch.profile().isa() == arch_common::Isa::Gba && (coord.context > 1 || regs.get(&arch_common::registers::gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))) {
         return Err(RuntimeError::InconsistentPosition(coord));
     }
@@ -21,14 +21,14 @@ pub(crate) fn validate_position(arch: MachineTarget, coord: Coord, regs: &BTreeM
     Ok(())
 }
 
-pub(crate) fn validate_reg(arch: MachineTarget, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
+pub fn validate_reg(arch: MachineTarget, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
     let expected = arch.bank().width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
     let actual = value.width();
     if expected != actual { return Err(RuntimeError::RegisterWidth { reg, expected, actual }); }
     Ok(())
 }
 
-pub(crate) fn validate_regs(arch: MachineTarget, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
+pub fn validate_regs(arch: MachineTarget, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
     for (&reg, value) in regs { validate_reg(arch, reg, value)?; }
     if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(flags) = regs.get(&RFLAGS) {
         for &(reg, bit) in &FLAGS {
@@ -272,14 +272,14 @@ impl Placement {
         }
     }
 
-    pub(crate) fn missing_mapping(&self, span: AddrSpan) -> Option<AddrSpan> {
+    pub fn missing_mapping(&self, span: AddrSpan) -> Option<AddrSpan> {
         if self.mapping_spans.is_empty() { return None; }
         self.fragments(span, false).find_map(|(part, mapped)| (!mapped).then_some(part))
     }
 
     /// Partition a valid span at image mapping boundaries without a hull or a
     /// relocation guess. Fragments stay in their input address space.
-    pub(crate) fn fragments(&self, span: AddrSpan, static_space: bool) -> impl Iterator<Item = (AddrSpan, bool)> {
+    pub fn fragments(&self, span: AddrSpan, static_space: bool) -> impl Iterator<Item = (AddrSpan, bool)> {
         let end = span.end().unwrap_or(span.start);
         let mut start = span.start;
         std::iter::from_fn(move || {
@@ -305,7 +305,7 @@ impl Placement {
         })
     }
 
-    pub(crate) fn module_rva(&self, addr: u64) -> Option<u64> {
+    pub fn module_rva(&self, addr: u64) -> Option<u64> {
         let runtime = self.static_to_runtime(addr)?;
         (self.mapping_spans.is_empty() || self.contains_runtime_addr(runtime)).then_some(self.static_to_rva(addr)?)
     }
@@ -326,12 +326,12 @@ impl Placement {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ImageContract { pub arch: MachineTarget, pub sha1: ImageDigest, pub placement: Placement }
+pub struct ImageContract { pub target: MachineTarget, pub sha1: ImageDigest, pub placement: Placement }
 
 impl ImageContract {
     pub fn verify_identity(&self, expected: &Self) -> Result<(), RuntimeError> {
-        if self.arch != expected.arch {
-            return Err(RuntimeError::ArchitectureMismatch { expected: expected.arch, actual: self.arch });
+        if self.target != expected.target {
+            return Err(RuntimeError::ArchitectureMismatch { expected: expected.target, actual: self.target });
         }
         if self.sha1 != expected.sha1 {
             return Err(RuntimeError::DigestMismatch { expected: expected.sha1, actual: self.sha1 });
@@ -352,12 +352,6 @@ impl From<Coord> for TargetAddr {
     fn from(coord: Coord) -> Self { Self::Module(coord) }
 }
 
-impl From<ir_index::Pc> for Coord {
-    fn from(ir_index::Pc(context, addr): ir_index::Pc) -> Self { Self { context, addr } }
-}
-impl From<Coord> for ir_index::Pc {
-    fn from(coord: Coord) -> Self { Self(coord.context, coord.addr) }
-}
 impl From<Address> for Coord {
     fn from(address: Address) -> Self { Self { context: address.context.0, addr: address.pc } }
 }
@@ -478,12 +472,26 @@ mod tests {
     }
 
     #[test]
+    fn stored_pointers_are_not_live_return_tokens() {
+        use crate::TokenEncoding::{ReturnToken, StoredCodePointer};
+        let entry = Address { context: ContextId(1), pc: 0x1000 };
+        let mips = MachineTarget::MIPS_O32;
+        assert_eq!(StoredCodePointer.decode(mips, entry, 0x8000_0000).expect("pointer"),
+            Address { context: ContextId(0), pc: 0xffff_ffff_8000_0000 });
+        assert_eq!(ReturnToken.decode(mips, entry, 0x8000_0000).expect("token"),
+            Address { context: ContextId(1), pc: 0x8000_0000 });
+        assert!(StoredCodePointer.decode(MachineTarget::GBA, entry, 0x1002).is_err());
+        assert_eq!(ReturnToken.decode(MachineTarget::GBA, entry, 0x1002).expect("ARM BX"),
+            Address { context: ContextId(0), pc: 0x1000 });
+    }
+
+    #[test]
     fn live_link_retains_fr_and_full_register_instead_of_decoding_a_pointer_word() {
         let target = MachineTarget::MIPS_O32;
-        let image = ImageContract { arch: target, sha1: ImageDigest([0; 20]), placement: Placement {
+        let image = ImageContract { target, sha1: ImageDigest([0; 20]), placement: Placement {
             static_base: 0, runtime_base: 0, mapping_spans: vec![],
         } };
-        let boundary = crate::ReturnBoundary::LinkRegister { reg: RegId(31) };
+        let boundary = crate::ReturnGoal::Abi;
         for context in [0, 1] {
             let coord = Coord { context, addr: 0x1000 };
             for raw in [0x8000_0000, 0xffff_ffff_8000_0000, 0x1_8000_0000] {

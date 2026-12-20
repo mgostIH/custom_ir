@@ -5,7 +5,7 @@ use std::{fs, io::{BufReader, BufWriter, Write}, path::{Path, PathBuf}, process:
 use ir_core::ast::{Bits, Endian, RegId, Width};
 use arch_common::MachineTarget;
 use arch_common::registers::x86::RFLAGS;
-use ir_runtime::{AccessKind, AddrSpan, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, transport::TransportMachine};
+use ir_protocol::{AccessKind, AddrSpan, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, transport::TransportMachine};
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
@@ -57,7 +57,7 @@ impl Fixture {
 
     fn connect_with_limit(&self, args: &[&str], limit: usize) -> (Child, Wire) {
         let data = fs::read(&self.image).expect("guest image");
-        let expected = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&data)),
+        let expected = ImageContract { target: MachineTarget::X86_SYSV, sha1: ir_protocol::ImageDigest(arch_common::image_sha1(&data)),
             placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let mut adapter = Command::new(&self.adapter).arg(&self.image).args(args)
             .env("IRPB_EVENT_LIMIT", limit.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("adapter");
@@ -143,7 +143,7 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
     }
     wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 3))].into(), mem: vec![(state, 8u64.to_le_bytes().to_vec())], ..StateDelta::default() }).expect("mutate entry inputs");
     assert_eq!(wire.run(RunUntil::Steps(1)).expect("one native instruction").steps, 1);
-    let stop = wire.run(RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })).expect("native return");
+    let stop = wire.run(RunUntil::Return(ReturnGoal::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little, encoding: ir_protocol::TokenEncoding::ReturnToken })).expect("native return");
     assert!(matches!(stop.reason, StopReason::Returned(TargetAddr::Module(_))));
     let final_state = wire.snapshot(&StateQuery { regs: vec![RegId(0)], mem_spans: query.mem_spans }).expect("return state");
     assert_eq!(final_state.regs[&RegId(0)].low_u64(), 17);
@@ -397,8 +397,8 @@ fn hardware_filters_do_not_assert_exact_operations_and_slices_are_unique() {
     let stop = wire.run(RunUntil::Exit).expect("observe");
     let events = wire.drain_events().expect("drain");
     assert!(events.iter().any(|e| matches!(e.payload, EventPayload::WatchHit { watched, trigger: AccessKind::ReadWrite, delta: None, .. } if watched == span)));
-    let recording = ir_runtime::Recording::new(wire.contract().clone(), events, stop, ir_runtime::TruncationReason::EventLimit);
-    let trace = ir_runtime::to_ir_trace_v2(&recording).expect("multiple distinct captures");
+    let recording = ir_protocol::Recording::new(wire.contract().clone(), events, stop, ir_protocol::TruncationReason::EventLimit);
+    let trace = ir_workbench::to_ir_trace_v2(&recording).expect("multiple distinct captures");
     assert_eq!(trace.snapshots.len(), 2);
     assert!(trace.mem_ranges.is_empty());
     drop(wire);
@@ -420,7 +420,7 @@ fn short_chain_and_adjusting_return_survive_observer_breaks() {
     let entry = wire.install(at("visit_node")).expect("entry");
     let inside = wire.install(at("inside_node")).expect("after push");
     assert_eq!(wire.run(RunUntil::Trigger(entry)).expect("entry").reason, StopReason::ProbeHit(entry));
-    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    let goal = RunUntil::Return(ReturnGoal::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little, encoding: ir_protocol::TokenEncoding::ReturnToken });
     assert_eq!(wire.run(goal).expect("inside").reason, StopReason::ProbeHit(inside));
     assert!(matches!(wire.run(goal).expect("ret imm").reason, StopReason::Returned(TargetAddr::Module(_))));
     drop(wire);
@@ -436,7 +436,7 @@ fn redirected_frame_does_not_inherit_the_paused_return_goal() {
     let entry = wire.install(at("visit_node")).expect("entry");
     let inside = wire.install(at("inside_node")).expect("after push");
     wire.run(RunUntil::Trigger(entry)).expect("entry");
-    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    let goal = RunUntil::Return(ReturnGoal::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little, encoding: ir_protocol::TokenEncoding::ReturnToken });
     assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
     let sp = fixture.symbol("state");
     let destination = fixture.symbol("exit_guest");
@@ -468,9 +468,9 @@ fn apply_retargets_a_paused_return_after_the_callee_moves_sp() {
                 regs: [(reg, Bits::from_u64(Width::B64, fixture.symbol("sample")))].into(),
                 ..StateDelta::default()
             }).expect("original link");
-            RunUntil::Return(ReturnBoundary::LinkRegister { reg })
+            RunUntil::Return(ReturnGoal::Register { reg, encoding: ir_protocol::TokenEncoding::ReturnToken })
         } else {
-            RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })
+            RunUntil::Return(ReturnGoal::StackSlot { sp: arch_common::registers::x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little, encoding: ir_protocol::TokenEncoding::ReturnToken })
         };
         assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
         let destination = fixture.symbol("exit_guest");
@@ -499,7 +499,7 @@ fn immutable_flags_and_reserved_mxcsr_bits_fail_before_any_write() {
         let value = Bits::from_u64(original.width(), original.low_u64() ^ mask);
         let error = wire.apply(&StateDelta { regs: [(reg, value)].into(), mem: vec![(addr, vec![88])], ..StateDelta::default() })
             .expect_err("kernel-masked flags");
-        assert!(matches!(error, RuntimeError::Protocol(ir_runtime::ProtocolError::InvalidValue)), "{error}");
+        assert!(matches!(error, RuntimeError::Protocol(ir_protocol::ProtocolError::InvalidValue)), "{error}");
         assert_eq!(wire.snapshot(&query).expect("state after rejection"), before);
     }
     drop(wire);
@@ -597,10 +597,10 @@ int main(int argc, char **argv) {
     let state = wire.snapshot(&StateQuery {
         regs: vec![reg], mem_spans: vec![MemSpanQuery::PointerChase {
             reg, offsets: vec![0], node_len: 64, width: Width::B64, endian: Endian::Little,
-            mode: ir_runtime::ChaseMode::ReadablePrefix, offset: 0, len: 64,
+            mode: ir_protocol::ChaseMode::ReadablePrefix, offset: 0, len: 64,
         }],
     }).expect("node crosses EOF");
-    assert_eq!(state.chase_ends, [ir_runtime::ChaseEnd::Unavailable(state.regs[&reg].low_u64())]);
+    assert_eq!(state.chase_ends, [ir_protocol::ChaseEnd::Unavailable(state.regs[&reg].low_u64())]);
     assert_eq!(state.mem.segments().len(), 0, "partial node leaked");
     drop(wire);
     reaps(adapter, pid);
@@ -763,7 +763,7 @@ int main(int argc, char **argv) {
         if arg == "private" {
             let call = wire.install(probe(Trigger::CallBoundary(site))).expect("call boundary");
             let transfer = wire.install(probe(Trigger::Transfer {
-                at: site, kind: ir_runtime::TransferKind::IndirectCall,
+                at: site, kind: ir_protocol::TransferKind::IndirectCall,
             })).expect("indirect transfer");
             let rewrite = StateDelta { mem: vec![(site.addr + 1, vec![0xe0])], ..StateDelta::default() };
             for id in [call, transfer] {
@@ -810,7 +810,7 @@ fn failed_return_breakpoint_restoration_poisons_one_framed_session() {
     let pid = guest_pid(&adapter);
     wire.install(ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol("pause_here"))),
         mode: ProbeMode::Break, projections: vec![] }).expect("interrupt the return");
-    let goal = ReturnBoundary::Address(coord(fixture.symbol("continuation")));
+    let goal = ReturnGoal::Address(coord(fixture.symbol("continuation")));
     assert!(matches!(wire.run(RunUntil::Return(goal)), Err(RuntimeError::RemoteIo)));
     // A second error left on the stream would mask this server-side diagnostic.
     assert!(matches!(wire.run(RunUntil::Steps(u64::MAX)), Err(RuntimeError::StepBudgetExceeded { .. })));

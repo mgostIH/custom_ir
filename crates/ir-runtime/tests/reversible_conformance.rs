@@ -5,17 +5,17 @@ use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, Function, RegId, Width};
 use arch_common::MachineTarget;
-use ir_runtime::{
+use ir_runtime::{IrEvalMachine, engines::{Comparison, find_branch_divergence}};
+use ir_protocol::{
     AddrSpan, CheckpointBudget, CheckpointId, Coord, ImageContract, ImageDigest,
-    IrEvalMachine, MemoryMap, MutableMachine, Placement, ReversibleMachine, RunUntil,
+    MemoryMap, MutableMachine, Placement, ReversibleMachine, RunUntil,
     RuntimeError, StateDelta, StateQuery, StopReason,
-    engines::{Comparison, find_branch_divergence},
     transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, TransportMachine, serve_with_limits},
 };
 
 fn contract() -> ImageContract {
     ImageContract {
-        arch: MachineTarget::X86_SYSV,
+        target: MachineTarget::X86_SYSV,
         sha1: ImageDigest([0x11; 20]),
         placement: Placement {
             static_base: 0,
@@ -44,7 +44,7 @@ fn program() -> BTreeMap<Coord, Function> {
 fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> IrEvalMachine<'_, &BTreeMap<Coord, Function>> {
     let mut mem = MemoryMap::default();
     mem.insert(0x2000, 0x1000u64.to_le_bytes().to_vec(), true).expect("return slot");
-    let state = ir_runtime::PartialState {
+    let state = ir_protocol::PartialState {
         location: Coord { context: 0, addr: 0x1000 }.into(),
         regs: BTreeMap::from([
             (RegId(0), Bits::from_u64(Width::B64, 0)),
@@ -53,7 +53,7 @@ fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> I
             (arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, 0x1000)),
         ]),
         mem,
-        epoch: ir_runtime::Epoch(0),
+        epoch: ir_protocol::Epoch(0),
         chase_ends: Vec::new(),
     };
     IrEvalMachine::new(contract(), prog, state)

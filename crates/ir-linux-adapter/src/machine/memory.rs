@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction};
-use ir_runtime::{AddrSpan, MAX_MEM_SEGMENTS, MemoryMap, RuntimeError, StateDelta, TransferKind};
+use ir_protocol::{AddrSpan, MAX_MEM_SEGMENTS, MemoryMap, RuntimeError, StateDelta, TransferKind};
 
 use super::{Result, Tracee, image::{Backing, Image, Mapping}};
 

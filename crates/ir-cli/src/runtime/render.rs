@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, io::Write};
 
 use ir_core::ast::{Bits, RegId};
 use arch_common::MachineTarget;
-use ir_runtime::{AddrSpan, Boundary, Completeness, Coord, EventPayload, FaultKind, ObservedVptr, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason, TargetAddr, Trigger, engines::{BoundaryKind, DifferentialReport}};
+use ir_protocol::{AddrSpan, Boundary, Completeness, Coord, EventPayload, FaultKind, ObservedVptr, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason, TargetAddr, Trigger};
+use ir_runtime::engines::{BoundaryKind, DifferentialReport};
 use serde_json::{Value, json};
 
 use super::{DiffRun, DivergeRun, ProbePlanOptions};
@@ -107,7 +108,7 @@ fn probe_spec(arch: MachineTarget, p: &ProbeSpec) -> Value {
     json!({"trigger":trigger,"projections":projections,"mode":tag(p.mode)})
 }
 
-fn delta_json(delta: &ir_runtime::WriteDelta) -> Value {
+fn delta_json(delta: &ir_protocol::WriteDelta) -> Value {
     json!({"old_bytes":delta.old_bytes,"new_bytes":delta.new_bytes})
 }
 
@@ -166,7 +167,7 @@ pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, 
     let complete = *completeness == Completeness::Complete;
     if format == Format::Json {
         let event_json: Vec<_> = events.iter().map(|e| {
-            let mut data = payload(contract.arch, &e.payload);
+            let mut data = payload(contract.target, &e.payload);
             // A watch stop gives context, not proof of the issuing instruction.
             if let EventPayload::WatchHit { stop_location: TargetAddr::Module(at), .. } = &e.payload
                 && let Some((name, _)) = function(elf, *at)
@@ -175,17 +176,17 @@ pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, 
             }
             json!({"epoch":e.epoch.0,"probe_id":e.probe_id.0,"payload":data})
         }).collect();
-        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.arch.profile().isa().as_str(),
+        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.target.profile().isa().as_str(),
             "placement":{"static_base":contract.placement.static_base,"runtime_base":contract.placement.runtime_base,
                 "mapping_spans":contract.placement.mapping_spans.iter().copied().map(span).collect::<Vec<_>>()},
-            "stop":{"location":target(stopped.location),"reason":stop(contract.arch, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},
+            "stop":{"location":target(stopped.location),"reason":stop(contract.target, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},
             "complete":complete,"event_count":events.len(),"events":event_json}));
     }
     text::probe(report, elf, out).map_err(|e| e.to_string())
 }
 
-fn chase_json(ends: &[ir_runtime::ChaseEnd]) -> Vec<Value> {
-    use ir_runtime::ChaseEnd;
+fn chase_json(ends: &[ir_protocol::ChaseEnd]) -> Vec<Value> {
+    use ir_protocol::ChaseEnd;
     ends.iter().map(|end| match end {
         ChaseEnd::Null => json!({"kind":"Null"}),
         ChaseEnd::DepthLimit => json!({"kind":"DepthLimit"}),

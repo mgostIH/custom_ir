@@ -1,5 +1,5 @@
-use crate::{AddrSpan, Completeness, Epoch, EventPayload, FaultKind, ImageDigest, LoadedObject, MemoryMap, MutableMachine, ObjectOffset, ObservedVptr, Placement, ProjectionFailure, Recording, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason, TargetAddr, TruncationReason, insert_loaded_object, resolve_loaded_object};
-use crate::checkpoint::CheckpointGuard;
+use ir_protocol::{AddrSpan, Completeness, Epoch, EventPayload, FaultKind, ImageDigest, LoadedObject, MemoryMap, MutableMachine, ObjectOffset, ObservedVptr, Placement, ProjectionFailure, Recording, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason, TargetAddr, TruncationReason, insert_loaded_object, resolve_loaded_object};
+use crate::rollback::CheckpointGuard;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DivergenceKind { EventKind, CausalGrouping, Coord, ControlTarget, WriteDelta, RegDelta, MissingInA, MissingInB, TerminalOutcome, ImageIdentity }
@@ -23,8 +23,8 @@ fn normalized(p: &Placement, addr: u64) -> GuestAddr {
     else { GuestAddr::Absolute(addr) }
 }
 
-fn same_ends(pa: &Placement, a: &[crate::ChaseEnd], pb: &Placement, b: &[crate::ChaseEnd]) -> bool {
-    use crate::ChaseEnd;
+fn same_ends(pa: &Placement, a: &[ir_protocol::ChaseEnd], pb: &Placement, b: &[ir_protocol::ChaseEnd]) -> bool {
+    use ir_protocol::ChaseEnd;
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| match (a, b) {
         (ChaseEnd::Unavailable(a), ChaseEnd::Unavailable(b)) => normalized(pa, *a) == normalized(pb, *b),
         (ChaseEnd::Null | ChaseEnd::DepthLimit | ChaseEnd::Unavailable(_), _) => a == b,
@@ -56,7 +56,7 @@ fn ordered_bytes<'a>(p: &Placement, mem: &'a MemoryMap) -> impl Iterator<Item = 
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum NormTarget {
-    Module(crate::Coord),
+    Module(ir_protocol::Coord),
     Object { context: u32, digest: ImageDigest, offset: ObjectOffset },
     Unmapped { context: u32, addr: u64 },
 }
@@ -344,10 +344,10 @@ pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &m
 mod tests {
     use super::*;
     use arch_common::MachineTarget;
-    use crate::{Coord, ImageContract, ImageDigest, MemoryOp, ProbeId, StopReport, WriteDelta};
+    use ir_protocol::{Coord, ImageContract, ImageDigest, MemoryOp, ProbeId, StopReport, WriteDelta};
 
     fn recorded(events: Vec<RuntimeEvent>, reason: StopReason) -> Recording {
-        let contract = ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
+        let contract = ImageContract { target: MachineTarget::X86_SYSV, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
         let stop = StopReport { location: Coord { context: 0, addr: 9 }.into(), epoch: Epoch(8), reason, steps: 4 };
         Recording::new(contract, events, stop, TruncationReason::EventLimit)
     }
@@ -383,7 +383,7 @@ mod tests {
         b[1].epoch = Epoch(41);
         assert!(matches!(compare_prefix(&a, &b), Some(Divergence { index: 1, kind: DivergenceKind::CausalGrouping, .. })));
         for (events, context) in [(&mut a, 0), (&mut b, 1)] {
-            events[0].payload = EventPayload::Stop { location: Coord { context: 0, addr: 9 }.into(), reason: StopReason::Returned(crate::TargetAddr::External { context, addr: 16 }) };
+            events[0].payload = EventPayload::Stop { location: Coord { context: 0, addr: 9 }.into(), reason: StopReason::Returned(ir_protocol::TargetAddr::External { context, addr: 16 }) };
         }
         assert!(matches!(compare_prefix(&a, &b), Some(Divergence { index: 0, kind: DivergenceKind::ControlTarget, .. })));
     }
@@ -407,8 +407,8 @@ mod tests {
             mem.insert(base + 0x10, vec![1, 2], true).expect("module capture");
             mem.insert(0x6000, vec![3], false).expect("absolute capture");
             let payloads = [EventPayload::MemAccess { coord: at, addr: base + 0x10, width: 2, kind: MemoryOp::Write, delta: Some(WriteDelta { old_bytes: vec![1, 2], new_bytes: vec![2, 3] }) },
-                EventPayload::VptrSample { site: at, receiver_addr: base + 0x14, vptr: crate::ObservedVptr::Module(0x1010), vptr_offset: None, vptr_at_load: false, owner: None },
-                EventPayload::Snapshot { id: format!("snapshot-{id}"), state: crate::PartialState { chase_ends: vec![], location: at.into(), regs: Default::default(), mem, epoch: Epoch(9) }, note: None },
+                EventPayload::VptrSample { site: at, receiver_addr: base + 0x14, vptr: ir_protocol::ObservedVptr::Module(0x1010), vptr_offset: None, vptr_at_load: false, owner: None },
+                EventPayload::Snapshot { id: format!("snapshot-{id}"), state: ir_protocol::PartialState { chase_ends: vec![], location: at.into(), regs: Default::default(), mem, epoch: Epoch(9) }, note: None },
                 EventPayload::Stop { location: at.into(), reason: StopReason::ProbeHit(ProbeId(id)) }];
             payloads.map(|payload| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(id), payload })
         };
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn aslr_shared_objects_compare_by_digest_and_offset() {
         let obj = |id, digest: u8, base: u64| LoadedObject {
-            id: crate::ObjectId(id),
+            id: ir_protocol::ObjectId(id),
             digest: ImageDigest([digest; 20]),
             runtime_base: base,
             spans: vec![AddrSpan { start: base, len: 0x2000 }],
@@ -437,7 +437,7 @@ mod tests {
             payload: EventPayload::Transfer {
                 src: at,
                 dst: TargetAddr::External { context: 0, addr: dst },
-                kind: crate::TransferKind::IndirectJump,
+                kind: ir_protocol::TransferKind::IndirectJump,
                 vptr: None,
                 vptr_offset: None,
                 owner: None,

@@ -1,6 +1,6 @@
 use ir_core::{ast::{Bits, RegId}, provenance::Address};
 
-use crate::{AddrSpan, Boundary, ChaseEnd, Coord, FaultKind, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, StopReport, TargetAddr, machine::resolve_return, state::word};
+use ir_protocol::{AddrSpan, Boundary, ChaseEnd, Coord, FaultKind, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnGoal, RunUntil, RuntimeError, StateQuery, StopReason, StopReport, TargetAddr, machine::resolve_return, state::word};
 
 #[derive(Clone, Debug, Default)]
 pub struct DiffConfig {
@@ -24,7 +24,7 @@ pub enum DiffSide { Live, Ir }
 pub enum BoundaryKind {
     MissingMemorySpan(AddrSpan), ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord),
     Interrupt(TargetAddr), Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
-    Exited(i32), ProbeHit(crate::ProbeId),
+    Exited(i32), ProbeHit(ir_protocol::ProbeId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,16 +78,16 @@ fn external(boundary: Boundary) -> BoundaryKind {
     }
 }
 
-fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &ImageContract, return_boundary: ReturnBoundary) -> Result<u64, DifferentialReport> {
+fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &ImageContract, return_boundary: ReturnGoal) -> Result<u64, DifferentialReport> {
     let kind = match stop.reason {
         StopReason::Returned(target) => {
             let matched = match (return_boundary, target) {
-                (ReturnBoundary::Address(at), TargetAddr::Module(target)) => at == target,
-                (ReturnBoundary::Address(_), TargetAddr::External { .. }) => false,
-                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::External { context, addr }) => {
+                (ReturnGoal::Address(at), TargetAddr::Module(target)) => at == target,
+                (ReturnGoal::Address(_), TargetAddr::External { .. }) => false,
+                (ReturnGoal::Abi | ReturnGoal::StackSlot { .. } | ReturnGoal::Register { .. }, TargetAddr::External { context, addr }) => {
                     context == expected.context.0 && addr == expected.pc
                 },
-                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::Module(at)) => {
+                (ReturnGoal::Abi | ReturnGoal::StackSlot { .. } | ReturnGoal::Register { .. }, TargetAddr::Module(at)) => {
                     expected.context.0 == at.context && image.placement.module_rva(at.addr).is_some()
                         && image.placement.static_to_runtime(at.addr) == Some(expected.pc)
                 }
@@ -125,21 +125,22 @@ fn compare_spans(entry: &PartialState, additional: &[AddrSpan]) -> Result<Vec<Ad
 
 /// Construct the reference machine directly from the live entry capture, then
 /// execute both sides to the same entry-defined return boundary.
-pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_ir: impl FnOnce(PartialState) -> Result<E, RuntimeError>, return_boundary: ReturnBoundary, config: &DiffConfig) -> Result<DifferentialReport, RuntimeError> {
+pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_ir: impl FnOnce(PartialState) -> Result<E, RuntimeError>, return_boundary: ReturnGoal, config: &DiffConfig) -> Result<DifferentialReport, RuntimeError> {
     let mut entry_query = config.entry_query.clone();
     for &reg in &config.final_regs { add_reg(&mut entry_query, reg); }
     entry_query.mem_spans.extend(config.mem_spans.iter().copied().map(MemSpanQuery::Absolute));
     let mut post_query = StateQuery::default();
     for &reg in &config.final_regs { add_reg(&mut post_query, reg); }
-    match return_boundary {
-        ReturnBoundary::StackSlot { sp, offset, width, .. } => {
+    match return_boundary.source(live.contract().target)? {
+        ReturnGoal::Abi => unreachable!("ABI goal expanded to entry storage"),
+        ReturnGoal::StackSlot { sp, offset, width, .. } => {
             add_reg(&mut entry_query, sp);
             add_reg(&mut post_query, sp);
             let len = u32::from(width.bits().div_ceil(8));
             entry_query.mem_spans.push(MemSpanQuery::RegRelative { reg: sp, offset, len });
         }
-        ReturnBoundary::LinkRegister { reg } => add_reg(&mut entry_query, reg),
-        ReturnBoundary::Address(_) => {}
+        ReturnGoal::Register { reg, .. } => add_reg(&mut entry_query, reg),
+        ReturnGoal::Address(_) => {}
     }
     if let Some(StackWindow { sp, below, above }) = config.stack_window {
         add_reg(&mut entry_query, sp);

@@ -5,11 +5,8 @@ edition.workspace = true
 publish = false
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-arch-common = { path = "../lifters/arch-common" }
-arch-x86 = { path = "../lifters/arch-x86" }
+ir-protocol = { path = "../ir-protocol" }
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-ir-core = { path = "../ir-core" }
-ir-runtime = { path = "../ir-runtime" }
 libc = "0.2"
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 

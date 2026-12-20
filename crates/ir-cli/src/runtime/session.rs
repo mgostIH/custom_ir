@@ -1,5 +1,5 @@
 //! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`
-//! and GBA `ir-mgba-adapter`) over unchanged `IRPB v4`.
+//! and GBA `ir-mgba-adapter`) over `IRPB v5`.
 //!
 //! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
 //! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
@@ -18,10 +18,10 @@ use std::{
 
 use ir_core::ast::RegId;
 use arch_common::MachineTarget;
-use ir_runtime::{
+use ir_protocol::{
     AccessKind, AddrSpan, CheckpointId, Coord, EventPayload, ImageContract, MemSpanQuery,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, Placement, ProbeId, ProbeMode,
-    ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
+    ProbeSpec, Projection, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
     StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
 };
 use object::{Object, ObjectSegment};
@@ -140,7 +140,7 @@ impl LiveSession {
         self.checkpoints.clear();
     }
 
-    fn record_events(&mut self, events: &[ir_runtime::RuntimeEvent]) -> Vec<Value> {
+    fn record_events(&mut self, events: &[ir_protocol::RuntimeEvent]) -> Vec<Value> {
         let mut out = Vec::with_capacity(events.len());
         for ev in events {
             match &ev.payload {
@@ -305,7 +305,7 @@ impl SessionManager {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
                 let expected = ImageContract {
-                    arch: MachineTarget::X86_SYSV,
+                    target: MachineTarget::X86_SYSV,
                     sha1,
                     placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: spans },
                 };
@@ -327,8 +327,8 @@ impl SessionManager {
                     return Err("ROM file is empty".into());
                 }
                 let expected = ImageContract {
-                    arch: MachineTarget::GBA,
-                    sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&rom_bytes)),
+                    target: MachineTarget::GBA,
+                    sha1: ir_protocol::ImageDigest(arch_common::image_sha1(&rom_bytes)),
                     placement: Placement {
                         static_base: GBA_ROM_BASE,
                         runtime_base: GBA_ROM_BASE,
@@ -392,7 +392,7 @@ impl SessionManager {
             "session_id": id,
             "backend": backend.as_str(),
             "state": "live",
-            "arch": format!("{:?}", contract.arch),
+            "arch": format!("{:?}", contract.target),
             "sha1": contract.sha1.to_string(),
             "objects": objects,
             "provenance": "Observed",
@@ -406,7 +406,7 @@ impl SessionManager {
         }
         let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
         let proc = session.machine(id)?;
-        let arch = proc.machine().contract().arch;
+        let arch = proc.machine().contract().target;
         let regs = request.registers.iter().map(|name| parse_reg(arch, name)).collect::<Result<Vec<_>, _>>()?;
         let mut mem_spans = Vec::new();
         for spec in &request.memory {
@@ -517,7 +517,7 @@ impl SessionManager {
 
     pub(crate) fn control(&mut self, id: u64, action: ControlAction) -> Result<Value, String> {
         let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
-        let arch = session.machine(id)?.machine().contract().arch;
+        let arch = session.machine(id)?.machine().contract().target;
         match action {
             ControlAction::InstallProbe { addr, context, regs, mode } => {
                 if session.probes.len() >= MAX_PROBES {
@@ -658,19 +658,15 @@ impl SessionManager {
                 res
             }
             ControlAction::ContinueToReturn { sentinel_lr } => {
-                use arch_common::call::ReturnStorage;
-                let entry = arch.pc(ir_core::ast::ContextId(default_context(arch)), 0).map_err(|e| e.to_string())?;
-                let rule = arch.return_boundary(entry).map_err(|e| e.to_string())?;
-                let boundary = match (rule.storage(), sentinel_lr) {
-                    (ReturnStorage::Link { .. }, Some(lr)) if arch.profile().isa() == arch_common::Isa::Gba => {
+                let boundary = match sentinel_lr {
+                    Some(lr) if arch.profile().isa() == arch_common::Isa::Gba => {
                         let raw = parse_u64(&lr, "sentinel_lr")?;
-                        let token = rule.capture(raw).map_err(|e| e.to_string())?;
-                        ReturnBoundary::Address(rule.decode(token).map_err(|e| e.to_string())?.address().into())
+                        let entry = ir_protocol::Address { context: ir_protocol::ContextId(default_context(arch)), pc: 0 };
+                        let address = ir_protocol::TokenEncoding::ReturnToken.decode(arch, entry, raw).map_err(|e| e.to_string())?;
+                        ReturnGoal::Address(address.into())
                     }
-                    (_, Some(_)) => return Err("sentinel_lr applies only to GBA sessions; x86-64 uses the entry stack return slot".into()),
-                    (ReturnStorage::Link { reg }, None) => ReturnBoundary::LinkRegister { reg },
-                    (ReturnStorage::Stack { sp, offset, width, endian, .. }, None) =>
-                        ReturnBoundary::StackSlot { sp, offset, width, endian },
+                    Some(_) => return Err("sentinel_lr applies only to GBA sessions; x86-64 uses the entry stack return slot".into()),
+                    None => ReturnGoal::Abi,
                 };
                 run_and_report(id, session, RunUntil::Return(boundary))
             }

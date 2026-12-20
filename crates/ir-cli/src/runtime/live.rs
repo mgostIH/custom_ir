@@ -5,7 +5,8 @@ use ir_core::{ast::{Bits, Endian, Operand, RegId, Term, Width}, provenance::Addr
 use ir_index::{WorkspaceSession, overlay::parse_address};
 use arch_common::MachineTarget;
 use arch_common::registers::x86::RFLAGS;
-use ir_runtime::{AccessKind, AddrSpan, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
+use ir_protocol::{AccessKind, AddrSpan, Coord, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason};
+use ir_runtime::{IrEvalMachine, IrUnit, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
 use object::{Object, ObjectSegment, ObjectSymbol};
 
 use super::{DiffArgs, DiffRun, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, ProbePlanOptions, bounded, process::{self, AdapterProcess}};
@@ -66,7 +67,7 @@ impl<'a> Image<'a> {
         let sha1 = target.digest().parse().map_err(runtime_error)?;
         let mapping_spans = file.segments().filter(|s| s.size() != 0).map(|s| AddrSpan::new(s.address(), s.size()))
             .collect::<Result<Vec<_>, _>>().map_err(runtime_error)?;
-        let expected = ImageContract { arch: MachineTarget::X86_SYSV, sha1, placement: Placement { static_base: 0, runtime_base: 0, mapping_spans } };
+        let expected = ImageContract { target: MachineTarget::X86_SYSV, sha1, placement: Placement { static_base: 0, runtime_base: 0, mapping_spans } };
         Ok(Self { input, file, expected })
     }
 
@@ -113,7 +114,7 @@ impl<'a> Image<'a> {
 
     fn index_symbol(name: &str, session: &mut WorkspaceSession) -> Result<u64, String> {
         let base = session.header().semantic_contract.placement.load_base();
-        let at = Coord::from(session.select_entry(name, None)?);
+        let at = ir_workbench::coord_from_pc(session.select_entry(name, None)?);
         at.addr.checked_sub(base).filter(|_| at.context == arch_common::registers::x86::LONG.0)
             .ok_or_else(|| format!("not an ELF coordinate: {}:{:#x}", at.context, at.addr))
     }
@@ -299,7 +300,7 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
         }
     }
     for p in &specs {
-        p.validate_for_arch(image.expected.arch).map_err(runtime_error)?;
+        p.validate_for_arch(image.expected.target).map_err(runtime_error)?;
     }
     Ok((specs, cap, duration))
 }
@@ -359,7 +360,7 @@ pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>
     let (events_a, events_b) = (a.events.len(), b.events.len());
     let event_a = divergence.and_then(|d| d.raw_index_a).and_then(|i| a.events.into_iter().nth(i));
     let event_b = divergence.and_then(|d| d.raw_index_b).and_then(|i| b.events.into_iter().nth(i));
-    Ok(DivergeRun { arch: a.contract.arch, divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
+    Ok(DivergeRun { arch: a.contract.target, divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
 }
 
 const PAGE: usize = 256;
@@ -416,7 +417,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     }
     if chase_depth.is_some() {
         let depth = bounded(chase_depth, 1, MAX_CHASE_DEPTH, "chase_depth")?;
-        query.mem_spans.push(MemSpanQuery::PointerChase { reg: RegId(7), offsets: vec![0; depth], mode: ir_runtime::ChaseMode::ReadablePrefix, node_len: 64,
+        query.mem_spans.push(MemSpanQuery::PointerChase { reg: RegId(7), offsets: vec![0; depth], mode: ir_protocol::ChaseMode::ReadablePrefix, node_len: 64,
             width: Width::B64, endian: Endian::Little, offset: 0, len: 64 });
     }
     let captures = mem_abs.iter().map(|s| {
@@ -442,7 +443,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
                 return Err(format!("did not reach entry {addr:#x}: {:?}", stop.reason)),
         };
         let report = DifferentialReport::StoppedAtBoundary { side: DiffSide::Live, kind };
-        return Ok(DiffRun { arch: machine.contract().arch, report });
+        return Ok(DiffRun { arch: machine.contract().target, report });
     }
     machine.remove(id).map_err(runtime_error)?;
     let contract = machine.contract().clone();
@@ -467,10 +468,10 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     let program = Program::new(elf);
     let flags = eval_status::FLAGS.into_iter().filter_map(eval_status::validity)
         .map(|r| (r, Bits::from_u64(Width::B1, 1))).collect();
-    let arch = contract.arch;
+    let arch = contract.target;
     let report = diff_exec(machine, |state| Ok(IrEvalMachine::new(contract, |at| program.load(at), state)?
         .with_auxiliary_regs(flags)?.with_fuel(fuel).with_deadline(deadline)),
-        ReturnBoundary::StackSlot { sp, offset: 0, width: Width::B64, endian: Endian::Little }, &config).map_err(runtime_error)?;
+        ReturnGoal::Abi, &config).map_err(runtime_error)?;
     Ok(DiffRun { arch, report })
 }
 

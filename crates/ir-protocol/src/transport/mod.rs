@@ -4,7 +4,7 @@ use std::{collections::{BTreeSet, VecDeque}, io::{Read, Write}};
 
 use arch_common::MachineTarget;
 use crate::{Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
-use crate::journal::check_epoch;
+use crate::check_epoch;
 
 pub mod protocol;
 pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
@@ -23,8 +23,8 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     /// Require the expected image identity and static coordinate convention.
     /// The peer is authoritative for the actual runtime placement.
     pub fn connect(mut reader: R, mut writer: W, expected: &ImageContract) -> Result<Self, RuntimeError> {
-        let arch = expected.arch;
-        write_message(&mut writer, arch, &Message::Hello { arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
+        let arch = expected.target;
+        write_message(&mut writer, arch, &Message::Hello { target: arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
         let response = required(&mut reader, arch, None, |tag| matches!(tag, 0x81 | 0xff))?;
         if let Message::Error(error) = response { return Err(error); }
         let Message::HelloResponse { contract, capabilities, objects } = response else {
@@ -48,13 +48,13 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
 
     fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         if self.closed { return Err(ProtocolError::Closed.into()); }
-        if let Err(error) = request(&mut self.writer, self.contract.arch) {
+        if let Err(error) = request(&mut self.writer, self.contract.target) {
             // Encoding happens before any write. Only an I/O failure makes the
             // stream unusable for the next (independent) request.
             if matches!(error, RuntimeError::Io(_)) { self.closed = true; }
             return Err(error);
         }
-        match required(&mut self.reader, self.contract.arch, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
+        match required(&mut self.reader, self.contract.target, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
             Ok(Message::Error(error)) => Err(error),
             Ok(message) => response(message).ok_or_else(|| { self.closed = true; ProtocolError::UnexpectedResponse.into() }),
             Err(error) => { self.closed = true; Err(error) }
@@ -97,7 +97,7 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
-        spec.validate_for_arch(self.contract.arch)?;
+        spec.validate_for_arch(self.contract.target)?;
         self.exchange(Message::Install(spec), 0x83, |message| if let Message::InstallResponse(id) = message { Some(id) } else { None })
     }
 
@@ -176,7 +176,7 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Mutate)?;
-        crate::contract::validate_regs(self.contract.arch, &delta.regs)?;
+        crate::contract::validate_regs(self.contract.target, &delta.regs)?;
         self.send(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, |message| matches!(message, Message::ApplyResponse).then_some(()))
     }
 }
@@ -293,11 +293,11 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
     mut optional: impl FnMut(&mut M, OptionalRequest) -> Result<Message, RuntimeError>,
 ) -> Result<(), RuntimeError> {
     let actual = machine.contract();
-    let actual_arch = actual.arch;
-    let Message::Hello { arch, sha1, static_base } = required(&mut reader, actual_arch, None, |tag| tag == 0x01)? else {
+    let actual_arch = actual.target;
+    let Message::Hello { target: arch, sha1, static_base } = required(&mut reader, actual_arch, None, |tag| tag == 0x01)? else {
         return Err(ProtocolError::UnexpectedResponse.into());
     };
-    let expected = ImageContract { arch, sha1, placement: Placement { static_base, runtime_base: 0, mapping_spans: vec![] } };
+    let expected = ImageContract { target: arch, sha1, placement: Placement { static_base, runtime_base: 0, mapping_spans: vec![] } };
     let admitted = verify_contract(actual, &expected).and_then(|()| actual.placement.validate()).and_then(|()| require(capabilities, Capability::Observe));
     if let Err(error) = admitted {
         write_message(&mut writer, arch, &Message::Error(error))?;

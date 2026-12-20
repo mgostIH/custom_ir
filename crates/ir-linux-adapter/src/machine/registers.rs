@@ -1,6 +1,4 @@
-use ir_core::ast::{Bits, RegId, Width};
-use arch_common::registers::x86::{FLAGS, RFLAGS};
-use ir_runtime::{ProtocolError, RuntimeError, StateDelta};
+use ir_protocol::{Bits, ProtocolError, RegId, RuntimeError, StateDelta, Width, registers::x86::{FLAGS, RFLAGS}};
 
 use super::{Result, Tracee};
 use crate::sys::{Fp, Gp};
@@ -36,7 +34,7 @@ impl Registers {
             RegId(1) => &mut gp.rcx,
             RegId(2) => &mut gp.rdx,
             RegId(3) => &mut gp.rbx,
-            arch_common::registers::x86::RSP => &mut gp.rsp,
+            ir_protocol::registers::x86::RSP => &mut gp.rsp,
             RegId(5) => &mut gp.rbp,
             RegId(6) => &mut gp.rsi,
             RegId(7) => &mut gp.rdi,
@@ -48,9 +46,9 @@ impl Registers {
             RegId(13) => &mut gp.r13,
             RegId(14) => &mut gp.r14,
             RegId(15) => &mut gp.r15,
-            arch_common::registers::x86::RIP => &mut gp.rip,
-            arch_common::registers::x86::FS_BASE => &mut gp.fs_base,
-            arch_common::registers::x86::GS_BASE => &mut gp.gs_base,
+            ir_protocol::registers::x86::RIP => &mut gp.rip,
+            ir_protocol::registers::x86::FS_BASE => &mut gp.fs_base,
+            ir_protocol::registers::x86::GS_BASE => &mut gp.gs_base,
             RFLAGS => &mut gp.eflags,
             _ => return Err(RuntimeError::UnknownRegister(id)),
         })
@@ -61,7 +59,7 @@ impl Registers {
             return Ok(Bits::from_u64(Width::B1, self.gp.eflags >> bit));
         }
         Ok(match id {
-            arch_common::registers::x86::MXCSR => Bits::from_u64(Width::B32, self.fp(child)?.mxcsr.into()),
+            ir_protocol::registers::x86::MXCSR => Bits::from_u64(Width::B32, self.fp(child)?.mxcsr.into()),
             RegId(n @ 32..=47) => {
                 let lanes = self.fp(child)?.xmm_space.as_chunks::<4>().0[usize::from(n - 32)];
                 let bytes = lanes.map(u32::to_le_bytes);
@@ -89,7 +87,7 @@ impl Registers {
                 RFLAGS if (value ^ self.gp.eflags) & !WRITABLE_FLAGS != 0 => {
                     return Err(ProtocolError::InvalidValue.into());
                 }
-                arch_common::registers::x86::MXCSR => {
+                ir_protocol::registers::x86::MXCSR => {
                     if value > 0xffff { return Err(ProtocolError::InvalidValue.into()); }
                     next.fp(child)?.mxcsr = value as u32;
                 }
@@ -111,7 +109,7 @@ impl Registers {
 
     pub fn commit(self, child: &Tracee, delta: &StateDelta) -> Result<Self> {
         if let Some(fp) = self.fp { child.set_fp(&fp)?; }
-        if delta.regs.keys().any(|id| !matches!(*id, arch_common::registers::x86::MXCSR | RegId(32..=47))) {
+        if delta.regs.keys().any(|id| !matches!(*id, ir_protocol::registers::x86::MXCSR | RegId(32..=47))) {
             child.set_gp(&self.gp)?;
         }
         // Some kernel register setters silently mask unsupported changes.

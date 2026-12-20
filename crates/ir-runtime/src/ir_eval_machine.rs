@@ -8,7 +8,7 @@ use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
 use arch_common::MachineTarget;
 use arch_common::registers::x86::{FLAGS, RFLAGS};
-use crate::{AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, state::{read_word, relative, word}};
+use ir_protocol::{AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, state::{read_word, relative, word}};
 
 /// One IR entry or lifted instruction bundle. Lift native instructions at their
 /// runtime address, so architectural PC-relative computations need no rewriting.
@@ -134,7 +134,7 @@ impl Frame<'_> {
         };
         if step.is_ok() && tracking && let Site::Inst(block, ip) = site {
             let inst = &function.blocks[block.0 as usize].insts[ip];
-            track_slot_results(slots, inst, env.read_return_slot, env.observation.contract.arch);
+            track_slot_results(slots, inst, env.read_return_slot, env.observation.contract.target);
         }
         let result = match (step, env.failure) {
             (Ok(step), None) => Ok(step),
@@ -201,7 +201,7 @@ fn track_slot_results(slots: &mut BTreeSet<ValueId>, inst: &ir_core::ast::Inst, 
         {
             matches!(mask.low_u64(), 0xffff_fffe | 0xffff_fffc) && from_slot(operand)
         }
-        (Op::ZExt(_) | Op::Trunc(_), [operand]) => from_slot(operand),
+        (Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_), [operand]) => from_slot(operand),
         _ => false,
     };
     for result in &inst.results {
@@ -221,7 +221,7 @@ enum Caller {
 
 #[derive(Clone, Copy)]
 struct Goal {
-    boundary: ReturnBoundary,
+    boundary: ReturnGoal,
     target: Address,
     depth: usize,
     stack: Option<(RegId, AddrSpan, Endian)>,
@@ -237,7 +237,7 @@ struct Execution<'a> {
     continuations: Vec<Frame<'a>>,
     terminal: Option<StopReason>,
     pending_probe: Option<ProbeId>,
-    pending_return: Option<TargetAddr>,
+    pending_return: Option<(ReturnGoal, TargetAddr)>,
     goal: Option<Goal>,
     returns: Vec<Bits>,
 }
@@ -252,7 +252,7 @@ impl Execution<'_> {
             .saturating_add(memory)
             .saturating_add(regs_retained_bytes(&self.state.regs))
             .saturating_add(regs_retained_bytes(&self.auxiliary_regs))
-            .saturating_add(self.state.chase_ends.len().saturating_mul(size_of::<crate::ChaseEnd>()))
+            .saturating_add(self.state.chase_ends.len().saturating_mul(size_of::<ir_protocol::ChaseEnd>()))
             .saturating_add(self.callers.len().saturating_mul(size_of::<Caller>()))
             .saturating_add(self.frame.as_ref().map_or(0, Frame::heap_bytes));
         for frame in &self.continuations {
@@ -338,10 +338,10 @@ pub struct IrEvalMachine<'a, P> {
 impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     pub fn new(contract: ImageContract, program: P, mut initial: PartialState) -> Result<Self, RuntimeError> {
         contract.placement.validate()?;
-        let arch = contract.arch;
+        let arch = contract.target;
         let entry = initial.module_coord()?;
-        crate::contract::validate_regs(arch, &initial.regs)?;
-        crate::contract::validate_position(arch, entry, &initial.regs, Some(&contract.placement))?;
+        ir_protocol::contract::validate_regs(arch, &initial.regs)?;
+        ir_protocol::contract::validate_position(arch, entry, &initial.regs, Some(&contract.placement))?;
         if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(flags) = initial.regs.get(&RFLAGS) {
             let flags = flags.low_u64();
             for &(reg, offset) in &FLAGS {
@@ -373,7 +373,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     /// Seed private instrumentation registers, disjoint from architectural
     /// registers. These survive checkpoints but never appear in guest snapshots.
     pub fn with_auxiliary_regs(mut self, regs: BTreeMap<RegId, Bits>) -> Result<Self, RuntimeError> {
-        if let Some(&reg) = regs.keys().find(|&&reg| self.contract.arch.bank().width(reg).is_some()) {
+        if let Some(&reg) = regs.keys().find(|&&reg| self.contract.target.bank().width(reg).is_some()) {
             return Err(RuntimeError::InvalidProgram(self.state.state.module_coord()?, format!("instrumentation shadows architectural register {}", reg.0)));
         }
         self.state.auxiliary_regs = regs;
@@ -398,17 +398,17 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             failure: None,
             return_slot: self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian))),
             read_return_slot: false,
-            gba_mmio: self.contract.arch.profile().isa() == arch_common::Isa::Gba,
+            gba_mmio: self.contract.target.profile().isa() == arch_common::Isa::Gba,
         }
     }
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
         let invalid = |e| RuntimeError::InvalidProgram(entry, e);
         if !unit.outputs.is_empty() && (unit.outputs.len() != unit.function.returns.len()
-            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.arch.bank().width(reg) != Some(width))) {
+            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.target.bank().width(reg) != Some(width))) {
             return Err(invalid("invalid architectural return bindings".into()));
         }
-        let args: Vec<_> = unit.inputs.iter().map(|&reg| read_reg(&self.state.state, self.contract.arch, reg)).collect::<Result<_, _>>()?;
+        let args: Vec<_> = unit.inputs.iter().map(|&reg| read_reg(&self.state.state, self.contract.target, reg)).collect::<Result<_, _>>()?;
         let exec = match self.validated.entry(std::ptr::from_ref(unit.function).addr()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Executable::new(unit.function).map_err(invalid)?),
@@ -440,10 +440,10 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         self.program.load(at)
     }
 
-    fn goal(&self, boundary: ReturnBoundary) -> Result<Goal, RuntimeError> {
+    fn goal(&self, boundary: ReturnGoal) -> Result<Goal, RuntimeError> {
         let state = &self.state.state;
-        let (target, stack) = crate::machine::resolve_return(&self.contract, boundary, state.module_coord()?, &state.mem, |reg| {
-            word(reg, &read_reg(state, self.contract.arch, reg)?)
+        let (target, stack) = ir_protocol::machine::resolve_return(&self.contract, boundary, state.module_coord()?, &state.mem, |reg| {
+            word(reg, &read_reg(state, self.contract.target, reg)?)
         })?;
         Ok(Goal { boundary, target, stack, depth: self.state.callers.len() })
     }
@@ -451,17 +451,17 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     fn goal_matches(&self, target: Address, operand: &Operand, frame: &Frame<'_>, explicit: bool) -> bool {
         self.state.goal.is_some_and(|goal| {
             self.state.callers.len() == goal.depth && goal.target == target
-                && (!matches!(goal.boundary, ReturnBoundary::LinkRegister { .. }) || explicit)
+                && (goal.stack.is_some() || matches!(goal.boundary, ReturnGoal::Address(_)) || explicit)
                 && goal.stack.is_none_or(|(sp, slot, _)| {
                     matches!(operand, Operand::Value(id) if frame.slot_values.contains(id))
-                        && read_reg(&self.state.state, self.contract.arch, sp)
+                        && read_reg(&self.state.state, self.contract.target, sp)
                             .is_ok_and(|value| value.low_u64() >= slot.start + slot.len)
                 })
         })
     }
 
     fn set_destination(&mut self, addr: Address, target: TargetAddr) {
-        let arch = self.contract.arch;
+        let arch = self.contract.target;
         self.state.state.regs.insert(arch.bank().pc, Bits::from_u64(arch.profile().register_pointer_width(), addr.pc));
         if arch.profile().isa() == arch_common::Isa::Gba {
             self.state.state.regs.insert(arch_common::registers::gba::T, Bits::from_u64(Width::B1, addr.context.0.into()));
@@ -472,11 +472,11 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     fn abstract_return(&mut self, values: Vec<Bits>, outputs: &[RegId]) -> Option<StopReason> {
         let goal = self.state.goal.filter(|g| g.depth == self.state.callers.len());
         // A bare SSA return carries results, not an architectural transfer.
-        if goal.is_some_and(|goal| !matches!(goal.boundary, ReturnBoundary::Address(_))) {
+        if goal.is_some_and(|goal| !matches!(goal.boundary, ReturnGoal::Address(_))) {
             return Some(StopReason::Fault(FaultKind::ReturnAddressMismatch));
         }
         for (&reg, value) in outputs.iter().zip(&values) {
-            write_reg(&mut self.state.state, self.contract.arch, reg, value.clone());
+            write_reg(&mut self.state.state, self.contract.target, reg, value.clone());
         }
         self.state.returns = values;
         match self.state.callers.pop() {
@@ -496,21 +496,23 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             }
             None => {}
         }
-        if let Some(Goal { boundary: ReturnBoundary::Address(at), target, .. }) = goal {
+        if let Some(Goal { boundary: ReturnGoal::Address(at), target, .. }) = goal {
             self.set_destination(target, at.into());
             return Some(StopReason::Returned(at.into()));
         }
         None
     }
 
-    fn stop(&mut self, reason: StopReason, steps: u64) -> Result<StopReport, RuntimeError> {
+    fn stop(&mut self, reason: StopReason, steps: u64, return_goal: Option<ReturnGoal>) -> Result<StopReport, RuntimeError> {
         let location = self.state.state.location;
         let epoch = self.state.state.epoch.advance()?;
         let probe_id = if let StopReason::ProbeHit(id) = reason { id } else { ProbeId(0) };
         self.events.push(RuntimeEvent { epoch, probe_id, payload: EventPayload::Stop { location, reason } });
         if let Err(error) = self.events.ready() {
             if let StopReason::ProbeHit(id) = reason { self.state.pending_probe = Some(id); }
-            if let StopReason::Returned(target) = reason { self.state.pending_return = Some(target); }
+            if let (StopReason::Returned(target), Some(goal)) = (reason, return_goal) {
+                self.state.pending_return = Some((goal, target));
+            }
             return Err(error);
         }
         Ok(StopReport { epoch, location, reason, steps })
@@ -594,7 +596,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             self.state.callers.pop();
             owner = saved;
         }
-        let reported = if matched && let Some(Goal { boundary: ReturnBoundary::Address(at), .. }) = self.state.goal {
+        let reported = if matched && let Some(Goal { boundary: ReturnGoal::Address(at), .. }) = self.state.goal {
             TargetAddr::Module(at)
         } else {
             dst
@@ -616,7 +618,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     }
 
     fn finish_step(&mut self, frame: Frame<'a>, site: Site, coord: Coord, until: RunUntil,
-        outcome: StepOutcome) -> Option<StopReason>
+        outcome: StepOutcome) -> Option<(StopReason, Option<ReturnGoal>)>
     {
         let StepOutcome { step, mut hit } = outcome;
         let mut returned = None;
@@ -653,15 +655,16 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 returned = target;
             }
         }
+        let returned_goal = returned.and_then(|_| self.state.goal.map(|g| g.boundary));
         if returned.is_some() {
             self.state.goal = None;
         }
         // A probe, return and terminal boundary can coincide, in that order.
         if let Some(id) = hit {
-            self.state.pending_return = returned;
-            return Some(StopReason::ProbeHit(id));
+            self.state.pending_return = returned_goal.zip(returned);
+            return Some((StopReason::ProbeHit(id), None));
         }
-        returned.map(StopReason::Returned).or(self.state.terminal)
+        returned.map(|t| (StopReason::Returned(t), returned_goal)).or_else(|| self.state.terminal.map(|r| (r, None)))
     }
 
     fn run_steps(&mut self, until: RunUntil, fuel: u64) -> Result<StopReport, RuntimeError> {
@@ -676,7 +679,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 {
                     let reason = stop_for(error)?;
                     self.state.terminal = Some(reason);
-                    return self.stop(reason, steps);
+                    return self.stop(reason, steps, None);
                 }
                 Err(error) => return Err(error),
             };
@@ -688,7 +691,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     if self.state.terminal.is_none() {
                         self.state.frame = Some(frame);
                     }
-                    return self.stop(reason, steps);
+                    return self.stop(reason, steps, None);
                 }
                 Err(error) => {
                     self.state.frame = Some(frame);
@@ -696,12 +699,12 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 }
             }
             let outcome = frame.step(site, self.environment(until))?;
-            if let Some(reason) = self.finish_step(frame, site, coord, until, outcome) {
-                return self.stop(reason, steps + 1);
+            if let Some((reason, return_goal)) = self.finish_step(frame, site, coord, until, outcome) {
+                return self.stop(reason, steps + 1, return_goal);
             }
             self.events.ready()?;
         }
-        self.stop(StopReason::StepLimit, fuel)
+        self.stop(StopReason::StepLimit, fuel, None)
     }
 }
 fn stop_for(error: RuntimeError) -> Result<StopReason, RuntimeError> {
@@ -738,7 +741,7 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
         self.state.state.epoch.advance()?;
         self.state.state.select_with(query, |reg| {
-            let arch = self.contract.arch;
+            let arch = self.contract.target;
             let state = &self.state.state;
             if reg == arch.bank().pc || arch.profile().isa() == arch_common::Isa::Gba && reg == arch_common::registers::gba::T {
                 // Capture coordinates describe the stopped instruction, not a
@@ -754,7 +757,7 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
-        spec.validate_for_arch(self.contract.arch)?;
+        spec.validate_for_arch(self.contract.target)?;
         let id = ProbeId(next_id(&mut self.next_probe)?);
         self.probes.insert(id, Probe::new(id, spec));
         Ok(id)
@@ -767,15 +770,23 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
         self.events.ready()?;
         if let RunUntil::Trigger(id) = until && !self.probes.contains_key(&id) { return Err(RuntimeError::UnknownProbe(id)); }
-        let pending = self.state.pending_probe.take().map(StopReason::ProbeHit)
-            .or_else(|| self.state.pending_return.take().map(StopReason::Returned));
-        if let Some(reason) = pending.or(self.state.terminal) { return self.stop(reason, 0); }
+        let mut pending_return_goal = None;
+        let pending = self.state.pending_probe.take().map(StopReason::ProbeHit).or_else(|| {
+            let saved = self.state.pending_return.take()?;
+            if matches!(until, RunUntil::Return(boundary) if boundary == saved.0) {
+                pending_return_goal = Some(saved.0);
+                Some(StopReason::Returned(saved.1))
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = pending.or(self.state.terminal) { return self.stop(reason, 0, pending_return_goal); }
         if let RunUntil::Return(boundary) = until {
             if !self.state.goal.is_some_and(|g| g.boundary == boundary) {
                 if let Some(frame) = &mut self.state.frame { frame.slot_values.clear(); }
                 match self.goal(boundary) {
                     Ok(goal) => self.state.goal = Some(goal),
-                    Err(error) => return self.stop(stop_for(error)?, 0),
+                    Err(error) => return self.stop(stop_for(error)?, 0, None),
                 }
             }
         } else {
@@ -793,13 +804,14 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         if let Some((&port, _)) = delta.inputs.iter().next() {
             return Err(RuntimeError::UnsupportedInputPort(port));
         }
-        let arch = self.contract.arch;
-        crate::contract::validate_regs(arch, &delta.regs)?;
+        let arch = self.contract.target;
+        ir_protocol::contract::validate_regs(arch, &delta.regs)?;
         let state = &mut self.state.state;
-        for (addr, bytes) in &delta.mem { state.mem.check_write(*addr, bytes.len() as u64)?; }
-        state.epoch.advance()?;
+        let mut epoch = state.epoch;
+        epoch.advance()?;
+        state.mem.write_batch(&delta.mem)?;
+        state.epoch = epoch;
         for (&reg, value) in &delta.regs { write_reg(state, arch, reg, value.clone()); }
-        for (addr, bytes) in &delta.mem { state.mem.write_prechecked(*addr, bytes); }
         let pc = arch.bank().pc;
         let mode_edit = arch.profile().isa() == arch_common::Isa::Gba && delta.regs.contains_key(&arch_common::registers::gba::T);
         if delta.regs.contains_key(&pc) || mode_edit {
@@ -848,7 +860,7 @@ fn read_reg(state: &PartialState, arch: MachineTarget, reg: RegId) -> Result<Bit
         return Ok(Bits::from_u64(Width::B64, bits));
     }
     let value = state.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?;
-    crate::contract::validate_reg(arch, reg, value)?;
+    ir_protocol::contract::validate_reg(arch, reg, value)?;
     Ok(value.clone())
 }
 
@@ -896,7 +908,7 @@ impl Observation<'_> {
             if let Projection::Regs(ids) = projection {
                 for &reg in ids {
                     if let std::collections::btree_map::Entry::Vacant(slot) = regs.entry(reg)
-                        && let Some(value) = self.capture(probe.id, read_reg(self.state, self.contract.arch, reg))
+                        && let Some(value) = self.capture(probe.id, read_reg(self.state, self.contract.target, reg))
                     {
                         slot.insert(value);
                     }
@@ -911,9 +923,9 @@ impl Observation<'_> {
             Projection::ReceiverVptr { reg, offset, vptr_offset } => Some((reg, offset, vptr_offset)),
             Projection::Count | Projection::Regs(_) | Projection::TransferTarget | Projection::MemSlice { .. } | Projection::WriteDelta => None,
         }) else { return Ok(None); };
-        let receiver = relative(word(reg, &read_reg(self.state, self.contract.arch, reg)?)?, offset)?;
+        let receiver = relative(word(reg, &read_reg(self.state, self.contract.target, reg)?)?, offset)?;
         let cell = relative(receiver, vptr_offset.unwrap_or(0))?;
-        let arch = self.contract.arch;
+        let arch = self.contract.target;
         let endian = arch.profile().endian();
         let width = Width::new(arch.profile().stored_pointer_bytes() * 8).expect("supported pointer width");
         let value = read_word(&self.state.mem, cell, width, endian)?;
@@ -932,7 +944,7 @@ impl Observation<'_> {
             Projection::Count | Projection::Regs(_) | Projection::TransferTarget | Projection::ReceiverVptr { .. } | Projection::WriteDelta => None,
         }).collect();
         if !mem_spans.is_empty() {
-            let value = self.state.select_with(&StateQuery { regs: vec![], mem_spans }, |reg| read_reg(self.state, self.contract.arch, reg));
+            let value = self.state.select_with(&StateQuery { regs: vec![], mem_spans }, |reg| read_reg(self.state, self.contract.target, reg));
             if let Some(state) = self.capture(probe.id, value) {
                 let id = format!("probe-{}-{}", probe.id.0, state.epoch.0);
                 self.emit(probe.id, EventPayload::Snapshot { id, state, note: None });
@@ -1021,7 +1033,7 @@ impl Env<'_> {
             Event::ReadReg(reg, width) => {
                 let bits = match self.auxiliary_regs.get(&reg) {
                     Some(bits) => bits.clone(),
-                    None => read_reg(obs.state, obs.contract.arch, reg)?,
+                    None => read_reg(obs.state, obs.contract.target, reg)?,
                 };
                 if bits.width() != width { return Err(RuntimeError::RegisterWidth { reg, expected: width, actual: bits.width() }); }
                 return Ok(Some(bits));
@@ -1033,8 +1045,8 @@ impl Env<'_> {
                     }
                     *slot = bits.clone();
                 } else {
-                    crate::contract::validate_reg(obs.contract.arch, reg, bits)?;
-                    write_reg(obs.state, obs.contract.arch, reg, bits.clone());
+                    ir_protocol::contract::validate_reg(obs.contract.target, reg, bits)?;
+                    write_reg(obs.state, obs.contract.target, reg, bits.clone());
                 }
             }
             Event::ReadMem(addr, access) => {

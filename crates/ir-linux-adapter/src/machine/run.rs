@@ -1,8 +1,8 @@
 use iced_x86::Code;
-use ir_core::ast::{Bits, Endian, TrapReason};
-use arch_common::registers::x86::{FLAGS, RFLAGS};
-use ir_runtime::{
-    AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnBoundary, RunUntil, RuntimeError,
+use ir_protocol::{Bits, Endian, TrapReason};
+use ir_protocol::registers::x86::{FLAGS, RFLAGS};
+use ir_protocol::{
+    AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnGoal, RunUntil, RuntimeError,
     StateDelta, StopReason, StopReport, TargetAddr, Trigger,
 };
 
@@ -11,7 +11,8 @@ use crate::sys::{Resume, Stop};
 
 #[derive(Clone, Copy)]
 pub(super) struct Goal {
-    boundary: ReturnBoundary,
+    requested: ReturnGoal,
+    boundary: ReturnGoal,
     pc: u64,
     slot: Option<AddrSpan>,
 }
@@ -39,49 +40,57 @@ impl Run {
 
 impl LinuxPtraceMachine {
     pub(super) fn invalidate_goal(&mut self, delta: &StateDelta) {
-        if let Some((ReturnBoundary::StackSlot { sp, .. }, _)) = self.saved_slot
-            && sp != arch_common::registers::x86::RSP && delta.regs.contains_key(&sp) {
+        if let Some((ReturnGoal::StackSlot { sp, .. }, _)) = self.saved_slot
+            && sp != ir_protocol::registers::x86::RSP && delta.regs.contains_key(&sp) {
             self.saved_slot = None;
         }
         let Some(goal) = self.return_goal else { return; };
         match goal.boundary {
-            ReturnBoundary::Address(_) => {}
-            ReturnBoundary::LinkRegister { reg } => {
+            ReturnGoal::Abi => unreachable!("cached goal has concrete storage"),
+            ReturnGoal::Address(_) => {}
+            ReturnGoal::Register { reg, .. } => {
                 let aliases = FLAGS.iter().any(|&(flag, _)| {
                     reg == flag && delta.regs.contains_key(&RFLAGS)
                         || reg == RFLAGS && delta.regs.contains_key(&flag)
                 });
                 if aliases || delta.regs.contains_key(&reg) { self.return_goal = None; }
             }
-            ReturnBoundary::StackSlot { sp, .. } => {
+            ReturnGoal::StackSlot { sp, .. } => {
                 let slot = goal.slot.expect("resolved stack slot");
-                if sp != arch_common::registers::x86::RSP && delta.regs.contains_key(&sp) {
+                if sp != ir_protocol::registers::x86::RSP && delta.regs.contains_key(&sp) {
                     self.return_goal = None;
                 } else if delta.mem.iter().any(|(start, data)| {
                     slot.overlaps(AddrSpan { start: *start, len: data.len() as u64 })
                 }) {
                     // A callee may already have moved SP. Keep the original
                     // slot address, but resolve its new contents on the next Run.
-                    self.saved_slot = Some((goal.boundary, slot));
+                    self.saved_slot = Some((goal.requested, slot));
                     self.return_goal = None;
                 }
             }
         }
     }
 
-    fn goal(&mut self, boundary: ReturnBoundary) -> Result<Goal> {
-        if let Some(goal) = self.return_goal && goal.boundary == boundary { return Ok(goal); }
+    fn goal(&mut self, requested: ReturnGoal) -> Result<Goal> {
+        let target = self.image.contract.target;
+        let boundary = requested.source(target)?;
+        if let Some(goal) = self.return_goal && goal.requested == requested { return Ok(goal); }
         let mut resolved = None;
+        let entry = ir_protocol::Address { context: ir_protocol::registers::x86::LONG, pc: self.regs.gp.rip };
         let pc = match boundary {
-            ReturnBoundary::Address(at) => self.image.address(at).ok_or(RuntimeError::InvalidAddress(at.addr))?,
-            ReturnBoundary::LinkRegister { reg } => self.regs.word(&self.child, reg)?,
-            ReturnBoundary::StackSlot { sp, offset, width, endian } => {
-                let span = if let Some((_, span)) = self.saved_slot.filter(|(key, _)| *key == boundary) {
+            ReturnGoal::Abi => unreachable!("ABI goal expanded to entry storage"),
+            ReturnGoal::Address(at) => self.image.address(at).ok_or(RuntimeError::InvalidAddress(at.addr))?,
+            ReturnGoal::Register { reg, encoding } => {
+                let raw = self.regs.word(&self.child, reg)?;
+                encoding.decode(target, entry, raw)?.pc
+            }
+            ReturnGoal::StackSlot { sp, offset, width, endian, encoding } => {
+                let span = if let Some((_, span)) = self.saved_slot.filter(|(key, _)| *key == requested) {
                     span
                 } else {
                     let base = self.regs.word(&self.child, sp)?;
                     let slot = base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))?;
-                    if sp.0 >= 16 || width.bits() > 64 || !width.bits().is_multiple_of(8) {
+                    if sp.0 >= 16 {
                         return Err(RuntimeError::InvalidAddress(slot));
                     }
                     AddrSpan::new(slot, u64::from(width.bits() / 8))?
@@ -89,21 +98,22 @@ impl LinuxPtraceMachine {
                 let data = self.memory.watch_bytes(&self.child, span)?;
                 resolved = Some(span);
                 let bytes = &data[..span.len as usize];
-                match endian {
+                let raw = match endian {
                     Endian::Little => Bits::from_le_bytes(width, bytes),
                     Endian::Big => Bits::from_be_bytes(width, bytes),
-                }.low_u64()
+                };
+                encoding.decode(target, entry, raw.low_u64())?.pc
             }
         };
-        self.image.contract.arch.pc(arch_common::registers::x86::LONG, pc)
+        self.image.contract.target.pc(ir_protocol::registers::x86::LONG, pc)
             .map_err(|_| RuntimeError::InvalidAddress(pc))?;
-        Ok(Goal { boundary, pc, slot: resolved })
+        Ok(Goal { requested, boundary, pc, slot: resolved })
     }
 
     fn returned(&mut self) -> Result<bool> {
         let Some(goal) = self.return_goal else { return Ok(false); };
         if self.pending_signal != 0 || self.regs.gp.rip != goal.pc { return Ok(false); }
-        if let ReturnBoundary::StackSlot { sp, .. } = goal.boundary {
+        if let ReturnGoal::StackSlot { sp, .. } = goal.boundary {
             // RET imm16 may release additional space beyond the return slot.
             let slot = goal.slot.expect("resolved stack slot");
             return Ok(self.regs.word(&self.child, sp)? >= slot.start + slot.len);
@@ -159,7 +169,7 @@ impl LinuxPtraceMachine {
             }
             if self.returned()? {
                 let loc = self.location();
-                if let ir_runtime::TargetAddr::External { addr, .. } = loc
+                if let ir_protocol::TargetAddr::External { addr, .. } = loc
                     && let Some(refresh) = self.image.discover_for(&self.child, addr)
                 {
                     self.image.commit_refresh(refresh);

@@ -7,7 +7,7 @@ use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::ptr::NonNull;
 
-use ir_runtime::RuntimeError;
+use ir_protocol::RuntimeError;
 
 pub const MAX_WATCHES: usize = 32;
 pub const MAX_WATCH_EVENTS: usize = 256;

@@ -26,10 +26,11 @@ ADAPTER_WORKSPACE_CLOSURE = {
     "ir-linux-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
     "ir-mgba-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
 }
-ADAPTER_FORBIDDEN_DEV_DEPS = frozenset({
-    "ir-runtime", "ir-index", "ir-sat", "ir-cranelift",
-    "arch-x86", "arch-gba", "arch-mips",
-})
+DIRECT_NORMAL_ALLOWLIST = {
+    "ir-protocol": frozenset({"arch-common", "ir-core"}),
+    "ir-linux-adapter": frozenset({"ir-protocol"}),
+    "ir-mgba-adapter": frozenset({"ir-protocol"}),
+}
 FORBIDDEN_NORMAL_TRANSITIVE = {
     "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
     "ir-workbench": frozenset({"ir-cli", "ir-report"}),
@@ -612,6 +613,22 @@ def check_dependency_allowlist(metadata: dict) -> None:
                 queue.append((dep_id, next_path))
         return paths
 
+    pkg_by_id = {pkg["id"]: pkg for pkg in packages}
+    local_names = {pkg["name"] for pkg in packages if pkg["id"] in local_ids}
+
+    for crate, allowed in sorted(DIRECT_NORMAL_ALLOWLIST.items()):
+        if crate not in name_to_id:
+            continue
+        pkg = pkg_by_id[name_to_id[crate]]
+        for dep in pkg.get("dependencies", ()):
+            if dep.get("kind") in (None, "build"):
+                dep_name = dep.get("name")
+                is_local = dep.get("path") is not None or dep_name in local_names
+                if is_local and dep_name not in allowed:
+                    raise ValueError(
+                        f"crates/{crate}/Cargo.toml: forbidden direct dependency on {dep_name}"
+                    )
+
     for crate, allowed in sorted(ADAPTER_WORKSPACE_CLOSURE.items()):
         if crate not in name_to_id:
             continue
@@ -623,13 +640,21 @@ def check_dependency_allowlist(metadata: dict) -> None:
                 f"crates/{crate}/Cargo.toml: forbidden transitive workspace dependency "
                 f"{forbidden} (first path: {sample})"
             )
-        if crate != "ir-protocol":
-            for dep_id in dev_deps(name_to_id[crate]):
-                dep_name = id_to_name.get(dep_id, dep_id)
-                if dep_name in ADAPTER_FORBIDDEN_DEV_DEPS:
-                    raise ValueError(
-                        f"crates/{crate}/Cargo.toml: forbidden dev-dependency on {dep_name}"
-                    )
+        # Audit transitive closure of every dev-dependency (including sibling path crates).
+        for dep_id in dev_deps(name_to_id[crate]):
+            dep_name = id_to_name.get(dep_id, dep_id)
+            if dep_id in local_ids and dep_name not in allowed:
+                raise ValueError(
+                    f"crates/{crate}/Cargo.toml: forbidden dev-dependency on {dep_name}"
+                )
+            dev_closure = transitive_workspace_closure(dep_id)
+            dev_forbidden = sorted(name for name in dev_closure if name not in allowed)
+            if dev_forbidden:
+                sample = f"{crate} -(dev)-> " + " -> ".join(dev_closure[dev_forbidden[0]])
+                raise ValueError(
+                    f"crates/{crate}/Cargo.toml: forbidden transitive dev-dependency "
+                    f"{dev_forbidden} (first path: {sample})"
+                )
 
     for crate, forbidden_set in sorted(FORBIDDEN_NORMAL_TRANSITIVE.items()):
         if crate not in name_to_id:
@@ -642,6 +667,12 @@ def check_dependency_allowlist(metadata: dict) -> None:
                 f"crates/{crate}/Cargo.toml: forbidden transitive workspace dependency "
                 f"{forbidden} (first path: {sample})"
             )
+        pkg = pkg_by_id[name_to_id[crate]]
+        for dep in pkg.get("dependencies", ()):
+            if dep.get("kind") in (None, "build") and dep.get("name") in forbidden_set:
+                raise ValueError(
+                    f"crates/{crate}/Cargo.toml: forbidden declared dependency on {dep['name']}"
+                )
 
 
 def check_determinism_policy(root: Path, extra_paths: set[Path] | None = None) -> None:
@@ -756,6 +787,7 @@ def check_workspace(root: Path) -> None:
                         scan(source, entries_are_roots or filename == "build.rs" and folder == member)
 
     check_determinism_policy(root, {source for source, _ in scanned})
+    check_dependency_allowlist(cargo_metadata_resolve(root))
 
 
 if __name__ == "__main__":

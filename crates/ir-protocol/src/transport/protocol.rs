@@ -1,16 +1,16 @@
-//! # IRPB v4 wire format
+//! # IRPB v5 wire format
 //!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
-//! `4`, `5` message tag, `6..8` flags (`u16`, zero in v4), `8..12` body size
+//! `5`, `5` message tag, `6..8` flags (`u16`, zero in v5), `8..12` body size
 //! (`u32`, at most 16 MiB), then exactly that many body bytes. The message tag
 //! is not repeated in the body. `Error` ends the exchange, not the session;
 //! malformed framing closes the stream. Unknown tags/flags are rejected.
 //!
 //! ```text
 //! tag  request body                      tag  response body
-//! 01   Hello: arch, sha1, static:u64      81   HelloResponse: image, capabilities:u16, vec<LoadedObject>
+//! 01   Hello: target, sha1, static:u64    81   HelloResponse: image, capabilities:u16, vec<LoadedObject>
 //! 02   Snapshot: StateQuery              82   SnapshotResponse: PartialState
 //! 03   Install: ProbeSpec                83   InstallResponse: ProbeId
 //! 04   Remove: ProbeId                   84   RemoveResponse: empty
@@ -48,7 +48,9 @@
 //! - Tags, booleans and option presence are `u8`. Booleans are `0`/`1`;
 //!   `Option<T>` is `0` alone or `1,T`. A vector/blob/string starts with a
 //!   `u32` element/byte count. Strings are UTF-8. Tuples concatenate fields.
-//! - `Arch`: `1` x86-64, `2` GBA, `3` MIPS O32. SHA-1 is 20 raw bytes.
+//! - `MachineTarget` is three `u8` tags: ISA (1 x86-64, 2 GBA, 3 MIPS O32),
+//!   format (1 ELF, 2 PE, 3 GBA ROM, 4 N64, 5 raw), ABI (1 SysV, 2 Win64,
+//!   3 AAPCS, 4 O32). Only bound triples are valid. SHA-1 is 20 raw bytes.
 //!   `Width` is a positive `u16` bit count. `Bits` is `Width` followed by
 //!   `ceil(width/8)` bytes, least significant byte first, unused bits zero.
 //! - `RegId` is `u16`. x86 wire indices `0..17` (inclusive) are `rax, rbx,
@@ -63,7 +65,10 @@
 //!   `ProbeId`, `CheckpointId`, `Epoch` are `u64`; probe zero denotes a stop
 //!   that is not attributed to an installed probe. Endianness tags are `0`
 //!   little, `1` big (describing target memory, not wire byte order).
-//! - `ImageContract` = arch, digest, placement. `Placement` = static base
+//! - `ReturnGoal`: 0 ABI, 1 static Coord, 2 register + encoding, 3 stack
+//!   (SP, offset:i64, width, endian, encoding). Encoding 0 is a live return
+//!   token, 1 a stored code pointer.
+//! - `ImageContract` = target, digest, placement. `Placement` = static base
 //!   `u64`, runtime base `u64`, vector of mapped runtime `AddrSpan` values.
 //!   Non-code addresses in queries, memory and watch spans are runtime values.
 //!   `TargetAddr`: `0` followed by a module `Coord`, or `1` followed by external
@@ -104,8 +109,9 @@ use std::{collections::VecDeque, io::{self, Read, Write}};
 
 use ir_core::ast::{Endian, TrapReason};
 
-use arch_common::MachineTarget;
-use crate::{AccessKind, AddrSpan, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
+use arch_common::{AbiId, BinaryFormat, Isa, MachineTarget, TargetProfile};
+use crate::TokenEncoding;
+use crate::{AccessKind, AddrSpan, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -114,7 +120,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -142,7 +148,7 @@ impl Capabilities {
 
 #[derive(Debug)]
 pub enum Message {
-    Hello { arch: MachineTarget, sha1: ImageDigest, static_base: u64 },
+    Hello { target: MachineTarget, sha1: ImageDigest, static_base: u64 },
     HelloResponse { contract: ImageContract, capabilities: Capabilities, objects: Vec<LoadedObject> },
     Snapshot(StateQuery),
     SnapshotResponse(PartialState),
@@ -213,7 +219,7 @@ structure!(Coord { context, addr });
 structure!(Epoch, u64);
 structure!(ProbeId, u64);
 structure!(CheckpointId, u64);
-structure!(ImageContract { arch, sha1, placement });
+structure!(ImageContract { target, sha1, placement });
 structure!(Placement { static_base, runtime_base, mapping_spans });
 structure!(StateDelta { regs, mem, inputs });
 structure!(WriteDelta { old_bytes, new_bytes });
@@ -357,7 +363,7 @@ impl Wire for LoadedObject {
 }
 
 union!(Message, ProtocolError::UnknownMessage, {
-    0x01 => Hello { arch, sha1, static_base }, 0x81 => HelloResponse { contract, capabilities, objects },
+    0x01 => Hello { target, sha1, static_base }, 0x81 => HelloResponse { contract, capabilities, objects },
     0x02 => Snapshot(query), 0x82 => SnapshotResponse(state),
     0x03 => Install(spec), 0x83 => InstallResponse(id),
     0x04 => Remove(id), 0x84 => RemoveResponse,
@@ -369,25 +375,20 @@ union!(Message, ProtocolError::UnknownMessage, {
     0x0a => ReleaseCheckpoint(id), 0x8a => ReleaseCheckpointResponse,
     0xff => Error(error),
 });
-// v4 has exactly three concrete adapter identities. In particular a PE or
-// explicitly raw x86 image cannot silently cross an ELF adapter handshake.
+union!(Isa, invalid, { 1 => X86_64, 2 => Gba, 3 => MipsO32 });
+union!(BinaryFormat, invalid, { 1 => Elf, 2 => Pe, 3 => GbaRom, 4 => N64, 5 => Raw });
+union!(AbiId, invalid, { 1 => SysV, 2 => Win64, 3 => Aapcs, 4 => O32 });
+
 impl Wire for MachineTarget {
     fn put(&self, out: &mut Encoder) -> Result<()> {
-        let tag = match *self {
-            Self::X86_SYSV => 1u8,
-            Self::GBA => 2,
-            Self::MIPS_O32 => 3,
-            _ => return Err(ProtocolError::InvalidValue),
-        };
-        tag.put(out)
+        self.profile().isa().put(out)?;
+        self.profile().format().put(out)?;
+        self.abi_id().put(out)
     }
     fn get(input: &mut Decoder<'_>) -> Result<Self> {
-        match u8::get(input)? {
-            1 => Ok(Self::X86_SYSV),
-            2 => Ok(Self::GBA),
-            3 => Ok(Self::MIPS_O32),
-            _ => Err(ProtocolError::InvalidValue),
-        }
+        let profile = TargetProfile::for_format(Isa::get(input)?, BinaryFormat::get(input)?)
+            .ok_or(ProtocolError::InvalidValue)?;
+        Self::bind(profile, AbiId::get(input)?).map_err(|_| ProtocolError::InvalidValue)
     }
 }
 union!(Endian, invalid, { 0 => Little, 1 => Big });
@@ -408,7 +409,39 @@ union!(Projection, invalid, {
 }, MAX_PROJECTIONS_PER_PROBE);
 union!(ProbeMode, invalid, { 0 => Stream, 1 => Break });
 union!(RunUntil, invalid, { 0 => Steps(steps), 1 => Trigger(id), 2 => Return(boundary), 3 => Exit });
-union!(ReturnBoundary, invalid, { 0 => StackSlot { sp, offset, width, endian }, 1 => LinkRegister { reg }, 2 => Address(coord) });
+union!(TokenEncoding, invalid, { 0 => ReturnToken, 1 => StoredCodePointer });
+impl Wire for ReturnGoal {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        self.source(out.arch)?;
+        match self {
+            Self::Abi => 0u8.put(out),
+            Self::Address(at) => { 1u8.put(out)?; at.put(out) }
+            Self::Register { reg, encoding } => { 2u8.put(out)?; reg.put(out)?; encoding.put(out) }
+            Self::StackSlot { sp, offset, width, endian, encoding } => {
+                3u8.put(out)?;
+                sp.put(out)?;
+                offset.put(out)?;
+                width.put(out)?;
+                endian.put(out)?;
+                encoding.put(out)
+            }
+        }
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let goal = match u8::get(input)? {
+            0 => Self::Abi,
+            1 => Self::Address(Wire::get(input)?),
+            2 => Self::Register { reg: Wire::get(input)?, encoding: Wire::get(input)? },
+            3 => Self::StackSlot {
+                sp: Wire::get(input)?, offset: Wire::get(input)?, width: Wire::get(input)?,
+                endian: Wire::get(input)?, encoding: Wire::get(input)?,
+            },
+            _ => return Err(ProtocolError::InvalidValue),
+        };
+        goal.source(input.arch)?;
+        Ok(goal)
+    }
+}
 union!(TrapReason, invalid, { 0 => Unimplemented, 1 => FpSubnormal, 2 => FpRoundingMode, 3 => FpControlState, 4 => Arch(code) });
 union!(FaultKind, invalid, {
     0 => Syscall, 1 => UnmodeledOp, 2 => Trap(reason), 3 => MissingRegister(reg), 4 => RegisterWidth(reg),
@@ -648,7 +681,7 @@ pub fn read_message(input: &mut impl Read, arch: MachineTarget) -> std::result::
 
 /// Decode using the negotiated image placement. Returns `None` only at clean EOF.
 pub fn read_for_contract(input: &mut impl Read, contract: &ImageContract) -> std::result::Result<Option<Message>, RuntimeError> {
-    read_expected(input, contract.arch, Some(&contract.placement), |_| true)
+    read_expected(input, contract.target, Some(&contract.placement), |_| true)
 }
 
 pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {

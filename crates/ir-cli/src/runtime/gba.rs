@@ -1,4 +1,4 @@
-//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v4`).
+//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v5`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -10,15 +10,17 @@ use arch_common::{Lifted, Lifter, Transfer, Window, image_sha1};
 use ir_core::ast::{Bits, ContextId, Operand, RegId, Term, Width};
 use ir_core::provenance::Address;
 use ir_index::WorkspaceSession;
+use ir_workbench::ProbePlanOptions;
+use ir_runtime::IrEvalMachine;
 use ir_runtime::engines::{
-    Comparison, DiffConfig, ProbePlanOptions, StackWindow, diff_exec,
+    Comparison, DiffConfig, StackWindow, diff_exec,
     find_branch_divergence,
 };
 use arch_common::MachineTarget;
-use ir_runtime::{
+use ir_protocol::{
     AccessKind, AddrSpan, Completeness, Coord, EventPayload, ImageContract, ImageDigest,
-    IrEvalMachine, MemSpanQuery, MemoryMap, MutableMachine, ObservableMachine,
-    PRIMARY_INPUT_PORT, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary,
+    MemSpanQuery, MemoryMap, MutableMachine, ObservableMachine,
+    PRIMARY_INPUT_PORT, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal,
     RunUntil, StateDelta, StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
     TruncationReason,
 };
@@ -70,7 +72,7 @@ impl GbaTarget {
             .transpose()?;
         let rom_len = (rom_bytes.len() as u64).min(GBA_MAX_ROM_BYTES);
         let contract = ImageContract {
-            arch: MachineTarget::GBA,
+            target: MachineTarget::GBA,
             sha1: ImageDigest(image_sha1(&rom_bytes)),
             placement: Placement {
                 static_base: GBA_ROM_BASE,
@@ -458,7 +460,7 @@ pub(super) fn run_probe(
         },
     };
     if let Some(path) = trace_out {
-        let text = ir_runtime::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
+        let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -790,7 +792,7 @@ pub(super) fn run_diff(
             IrEvalMachine::new(contract, &units, seed)
                 .map(|m| m.with_fuel(max_steps))
         },
-        ReturnBoundary::LinkRegister { reg: arch_common::registers::gba::LR },
+        ReturnGoal::Abi,
         &config,
     )
     .map_err(|e| e.to_string())?;

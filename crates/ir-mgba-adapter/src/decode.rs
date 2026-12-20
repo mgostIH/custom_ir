@@ -1,6 +1,6 @@
 //! Pure safe-Rust ARMv4T (ARM + Thumb) transfer classification.
 
-use ir_runtime::TransferKind;
+use ir_protocol::TransferKind;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodedTransfer {
@@ -161,7 +161,7 @@ pub fn classify_instruction(thumb: bool, opcode: u32, next_half: Option<u16>, cp
 #[cfg(test)]
 mod tests {
     use super::{classify_arm, classify_thumb};
-    use ir_runtime::TransferKind;
+    use ir_protocol::TransferKind;
 
     #[test]
     fn classifies_thumb_indirect_transfers() {

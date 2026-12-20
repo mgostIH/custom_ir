@@ -7,9 +7,9 @@ mod machine;
 mod sys;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn main() -> Result<(), ir_runtime::RuntimeError> {
+fn main() -> Result<(), ir_protocol::RuntimeError> {
     use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}};
-    use ir_runtime::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable};
+    use ir_protocol::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable};
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let serve = || {
@@ -20,7 +20,7 @@ fn main() -> Result<(), ir_runtime::RuntimeError> {
     };
     match serve() {
         _ if cancelled.load(Ordering::Relaxed) => Ok(()),
-        Err(ir_runtime::RuntimeError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(ir_protocol::RuntimeError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     }
 }

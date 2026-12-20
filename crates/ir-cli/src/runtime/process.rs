@@ -1,6 +1,6 @@
 use std::{env, fs, io::{self, BufReader, BufWriter, Read, Write}, net::Shutdown, os::{fd::OwnedFd, unix::net::UnixStream}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
 
-use ir_runtime::{ImageContract, RuntimeError, transport::TransportMachine};
+use ir_protocol::{ImageContract, RuntimeError, transport::TransportMachine};
 
 const ADAPTER: &str = "ir-linux-adapter";
 

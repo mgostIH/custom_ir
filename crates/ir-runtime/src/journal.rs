@@ -1,17 +1,6 @@
 //! Lossless runtime evidence, separate from trace-format projection.
 
-use crate::{Completeness, Epoch, EventPayload, ImageContract, Recording, RuntimeError, RuntimeEvent, StopReason, trace_export};
-
-/// Counts for a successful IR trace v2 projection. Several events can be
-/// represented by a single count-bearing record; unsupported fields on a
-/// represented event are not counted as dropped events.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TraceProjectionReport {
-    pub input_events: usize,
-    pub projected_records: usize,
-    /// Events omitted entirely, including duplicate observations of one occurrence.
-    pub dropped_events: usize,
-}
+use ir_protocol::{Completeness, EventPayload, ImageContract, Recording, RuntimeError, RuntimeEvent, StopReason, check_epoch};
 
 /// Original image contract and events in causal order, including events or
 /// fields that IR trace v2 cannot represent.
@@ -58,11 +47,6 @@ impl EventJournal {
     pub fn contract(&self) -> &ImageContract { &self.contract }
     pub fn events(&self) -> &[RuntimeEvent] { &self.events }
     pub fn completeness(&self) -> Completeness { self.completeness }
-
-    /// Preserve recording truncation in IR trace v2 JSON and report projection omissions separately.
-    pub fn to_ir_trace_v2_with_report(&self) -> Result<(String, TraceProjectionReport), RuntimeError> {
-        trace_export::json_with_report(&self.contract, &self.events, self.completeness)
-    }
 }
 
 fn check_event_completeness(event: &RuntimeEvent, completeness: Completeness) -> Result<(), RuntimeError> {
@@ -72,29 +56,22 @@ fn check_event_completeness(event: &RuntimeEvent, completeness: Completeness) ->
     Ok(())
 }
 
-pub(crate) fn check_epoch(previous: Epoch, current: Epoch) -> Result<(), RuntimeError> {
-    if current < previous { Err(RuntimeError::NonMonotonicEventEpoch { previous, current }) } else { Ok(()) }
-}
-
 #[cfg(test)]
 mod tests {
-    use ir_core::ast::{Bits, RegId, Width};
-
     use super::*;
     use arch_common::MachineTarget;
-    use crate::{AddrSpan, Coord, EventPayload, ImageDigest, MemoryOp, Placement, StopReport, TargetAddr, TransferKind, TruncationReason, WriteDelta, to_ir_trace_v2_json};
+    use ir_protocol::{AddrSpan, Coord, Epoch, ImageDigest, Placement, StopReport};
 
     const SITE: Coord = Coord { context: 0, addr: 0x1010 };
-    const DESTINATION: Coord = Coord { context: 0, addr: 0x1020 };
 
     fn contract() -> ImageContract {
-        ImageContract { arch: MachineTarget::X86_SYSV, sha1: ImageDigest([0x42; 20]), placement: Placement {
+        ImageContract { target: MachineTarget::X86_SYSV, sha1: ImageDigest([0x42; 20]), placement: Placement {
             static_base: 0x1000, runtime_base: 0x2000, mapping_spans: vec![AddrSpan { start: 0x2010, len: 0x20 }],
         } }
     }
 
     fn event(epoch: u64, probe: u64, payload: EventPayload) -> RuntimeEvent {
-        RuntimeEvent { epoch: Epoch(epoch), probe_id: crate::ProbeId(probe), payload }
+        RuntimeEvent { epoch: Epoch(epoch), probe_id: ir_protocol::ProbeId(probe), payload }
     }
 
     fn stop(epoch: u64) -> RuntimeEvent {
@@ -120,37 +97,6 @@ mod tests {
     }
 
     #[test]
-    fn projection_reports_actual_records_and_drops_without_altering_evidence() {
-        let contract = contract();
-        let transfer = |dst| EventPayload::Transfer { src: SITE, dst, kind: TransferKind::DirectCall, vptr: None, vptr_offset: None, owner: Some(SITE) };
-        let hit = |value| EventPayload::Hit { coord: SITE, regs: [(RegId(0), Bits::from_u64(Width::B64, value))].into() };
-        let events = vec![
-            event(1, 1, hit(10)),
-            event(1, 2, hit(20)),
-            event(2, 1, transfer(DESTINATION.into())),
-            event(2, 2, transfer(DESTINATION.into())),
-            event(3, 1, transfer(DESTINATION.into())),
-            event(4, 1, transfer(TargetAddr::External { context: 0, addr: 0x7000 })),
-            event(5, 3, EventPayload::MemAccess { coord: SITE, addr: 0x4000, width: 1, kind: MemoryOp::Write,
-                delta: Some(WriteDelta { old_bytes: vec![0x42], new_bytes: vec![0x93] }) }),
-            stop(6),
-        ];
-        let journal = EventJournal::from_events(contract.clone(), events.clone(), Completeness::Complete).expect("journal");
-        let (text, report) = journal.to_ir_trace_v2_with_report().expect("projection");
-        assert_eq!(report, TraceProjectionReport { input_events: 8, projected_records: 3, dropped_events: 4 });
-        let json: serde_json::Value = serde_json::from_str(&text).expect("v2 document");
-        let records = json["records"].as_array().expect("record list");
-        assert_eq!(records.len(), report.projected_records);
-        assert_eq!(records.last().expect("aggregated edge")["count"], 2);
-        assert_eq!(journal.contract(), &contract);
-        assert_eq!(journal.events(), events);
-        let recording = Recording::new(contract, events, StopReport {
-            location: SITE.into(), epoch: Epoch(6), reason: StopReason::Exited(0), steps: 6,
-        }, TruncationReason::EventLimit);
-        assert_eq!(text, to_ir_trace_v2_json(&recording).expect("existing exporter"));
-    }
-
-    #[test]
     fn journal_rejects_complete_step_limited_recordings() {
         let recording = Recording {
             contract: contract(), objects: vec![], events: vec![], completeness: Completeness::Complete,
@@ -160,19 +106,4 @@ mod tests {
             if message == "step-limited recording cannot be complete"));
     }
 
-    #[test]
-    fn projection_preserves_both_recording_truncation_reasons() {
-        for reason in [TruncationReason::StepLimit, TruncationReason::EventLimit] {
-            let recording = Recording::new(contract(), vec![], StopReport {
-                location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6,
-            }, reason);
-            let expected = to_ir_trace_v2_json(&recording).expect("direct projection");
-            let journal = EventJournal::from_recording(recording).expect("journal");
-            assert_eq!(journal.completeness(), Completeness::Truncated(reason));
-            let (text, _) = journal.to_ir_trace_v2_with_report().expect("projection");
-            assert_eq!(text, expected);
-            let json: serde_json::Value = serde_json::from_str(&text).expect("v2 document");
-            assert_eq!(json["truncated"], true);
-        }
-    }
 }

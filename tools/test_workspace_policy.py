@@ -34,6 +34,12 @@ class WorkspacePolicy(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        # These synthetic workspaces have no Cargo.lock. The resolved graph is
+        # exercised separately by the dependency policy tests.
+        resolve = patch("tools.check_workspace_policy.cargo_metadata_resolve",
+                        return_value={"packages": [], "workspace_members": [], "resolve": {"nodes": []}})
+        self.resolve = resolve.start()
+        self.addCleanup(resolve.stop)
         self.workspace(ROOT_LINTS)
         self.member("ordinary", INHERITED_LINTS)
         for name in ("ir-cranelift", "ir-linux-adapter"):
@@ -63,6 +69,12 @@ class WorkspacePolicy(unittest.TestCase):
     def reject(self, path: str, message: str) -> None:
         with self.assertRaisesRegex(ValueError, rf"(?s)^{re.escape(path)}(?::\d+)?: .*{re.escape(message)}"):
             check_workspace(self.root)
+
+    def test_workspace_rejects_protocol_index_dev_dependency(self):
+        self.resolve.return_value = DependencyAllowlistTests._metadata({
+            "ir-protocol": [("ir-index", "dev", None)],
+        })
+        self.reject("crates/ir-protocol/Cargo.toml", "forbidden dev-dependency on ir-index")
 
     def test_missing_workspace_manifest_is_a_policy_error(self):
         (self.root / "Cargo.toml").unlink()
@@ -712,3 +724,48 @@ class DependencyAllowlistTests(unittest.TestCase):
                 })
                 with self.assertRaisesRegex(ValueError, rf"{crate}.*{bad_dep}"):
                     check_dependency_allowlist(md)
+
+    def test_direct_declared_and_transitive_dev_edges_are_rejected(self):
+        # Adapter declaring arch-common directly is rejected even though transitive via ir-protocol is allowed.
+        md_direct = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-protocol": [("arch-common", None, None)],
+            "ir-mgba-adapter": [("ir-protocol", None, None)],
+        })
+        for pkg in md_direct["packages"]:
+            if pkg["name"] == "ir-mgba-adapter":
+                pkg["dependencies"] = [
+                    {"name": "ir-protocol", "kind": None, "path": "/ws/ir-protocol"},
+                    {"name": "arch-common", "kind": None, "path": "/ws/arch-common"},
+                ]
+        with self.assertRaisesRegex(ValueError, r"ir-mgba-adapter.*forbidden direct dependency on arch-common"):
+            check_dependency_allowlist(md_direct)
+
+        # Inactive optional declared edge in packages[].dependencies is rejected even if absent from resolve.
+        md_opt = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-protocol": [("arch-common", None, None)],
+            "ir-linux-adapter": [("ir-protocol", None, None)],
+        })
+        for pkg in md_opt["packages"]:
+            if pkg["name"] == "ir-linux-adapter":
+                pkg["dependencies"] = [
+                    {"name": "ir-protocol", "kind": None, "path": "/ws/ir-protocol"},
+                    {"name": "ir-runtime", "kind": None, "optional": True, "path": "/ws/ir-runtime"},
+                ]
+        with self.assertRaisesRegex(ValueError, r"ir-linux-adapter.*forbidden direct dependency on ir-runtime"):
+            check_dependency_allowlist(md_opt)
+
+        # Transitive dev-dependency closure pulling in forbidden crate is rejected.
+        md_tdev = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "arch-x86": [("arch-common", None, None)],
+            "test-helper": [("arch-x86", None, None)],
+            "ir-protocol": [("arch-common", None, None)],
+            "ir-mgba-adapter": [("ir-protocol", None, None), ("test-helper", "dev", None)],
+        })
+        with self.assertRaisesRegex(ValueError, r"ir-mgba-adapter.*forbidden.*dev-dependency"):
+            check_dependency_allowlist(md_tdev)

@@ -11,10 +11,9 @@ arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }
 ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }
-ir-index = { path = "../ir-index" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+ir-protocol = { path = "../ir-protocol" }
 
 [dev-dependencies]
 arch-mips = { path = "../lifters/arch-mips" }
 arch-x86 = { path = "../lifters/arch-x86" }
+ir-mgba-adapter = { path = "../ir-mgba-adapter" }

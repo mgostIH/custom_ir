@@ -1,0 +1,11 @@
+[package]
+name = "ir-protocol"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+arch-common = { path = "../lifters/arch-common" }
+ir-core = { path = "../ir-core" }
+
+[lints]
+workspace = true

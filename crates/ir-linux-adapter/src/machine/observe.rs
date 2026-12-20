@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, env};
 
-use ir_core::ast::{Bits, RegId};
-use ir_runtime::{
+use ir_protocol::{Bits, RegId};
+use ir_protocol::{
     AddrSpan, Coord, Epoch, EventPayload, LoadedObject, MemoryMap, ObservedVptr, PartialState, Probe, ProbeId,
     Projection, ProjectionFailure, RuntimeError, RuntimeEvent, TargetAddr, TransferKind, Trigger,
 };
@@ -129,7 +129,7 @@ impl Observation<'_> {
             Ok(Some(s)) => {
                 let mut refresh = None;
                 if let ObservedVptr::External(addr) = s.vptr
-                    && ir_runtime::resolve_loaded_object(staged, addr).is_none()
+                    && ir_protocol::resolve_loaded_object(staged, addr).is_none()
                 {
                     refresh = self.image.discover_for(self.child, addr);
                     if let Some(pending) = &refresh {
