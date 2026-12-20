@@ -21,6 +21,19 @@ MGBA_MAIN = Path("crates/ir-mgba-adapter/src/main.rs")
 MGBA_FFI = Path("crates/ir-mgba-adapter/src/ffi.rs")
 CARGO_TARGET_DIRS = {Path(path) for path in ("src/bin", "tests", "benches", "examples")}
 WHOLE_DIR = Path("crates/ir-index/src/whole")
+ADAPTER_WORKSPACE_CLOSURE = {
+    "ir-protocol": frozenset({"arch-common", "ir-core"}),
+    "ir-linux-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
+    "ir-mgba-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
+}
+ADAPTER_FORBIDDEN_DEV_DEPS = frozenset({
+    "ir-runtime", "ir-index", "ir-sat", "ir-cranelift",
+    "arch-x86", "arch-gba", "arch-mips",
+})
+FORBIDDEN_NORMAL_TRANSITIVE = {
+    "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
+    "ir-workbench": frozenset({"ir-cli", "ir-report"}),
+}
 # Explicit allowlist for coordinator/metrics/cache files inside `whole/`.
 NONDET_ALLOWED_FULL = {
     WHOLE_DIR / "catalog.rs",   # prefetch thread coordinator
@@ -517,6 +530,118 @@ def strip_cfg_test_items(text: str) -> list[str]:
         out.append(tokens[i])
         i += 1
     return out
+
+
+def cargo_metadata_resolve(root: Path) -> dict:
+    root_manifest = root / "Cargo.toml"
+    result = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--offline", "--locked", "--manifest-path", str(root_manifest)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise ValueError(f"Cargo.toml: cargo metadata failed: {detail}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Cargo.toml: invalid cargo metadata JSON: {error}") from error
+
+
+def check_dependency_allowlist(metadata: dict) -> None:
+    """Enforce workspace transitive dependency isolation for protocol, adapters, image, and workbench."""
+    packages = metadata.get("packages")
+    resolve = metadata.get("resolve")
+    workspace_members = set(metadata.get("workspace_members") or ())
+    if not isinstance(packages, list) or not isinstance(resolve, dict):
+        raise ValueError("Cargo.toml: cargo metadata missing packages/resolve graph")
+    nodes = resolve.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("Cargo.toml: cargo metadata resolve missing nodes")
+
+    id_to_name = {pkg["id"]: pkg["name"] for pkg in packages}
+    local_ids = {
+        pkg["id"]
+        for pkg in packages
+        if pkg["id"] in workspace_members or pkg.get("source") is None
+    }
+    name_to_id = {
+        pkg["name"]: pkg["id"]
+        for pkg in packages
+        if pkg["id"] in workspace_members
+    }
+    node_by_id = {node["id"]: node for node in nodes}
+
+    def normal_build_deps(pkg_id: str) -> list[str]:
+        node = node_by_id.get(pkg_id, {})
+        out: list[str] = []
+        for dep in node.get("deps", ()):
+            dep_kinds = dep.get("dep_kinds")
+            if dep_kinds is None:
+                continue
+            if any(dk.get("kind") in (None, "build") for dk in dep_kinds):
+                out.append(dep["pkg"])
+        return out
+
+    def dev_deps(pkg_id: str) -> list[str]:
+        node = node_by_id.get(pkg_id, {})
+        out: list[str] = []
+        for dep in node.get("deps", ()):
+            dep_kinds = dep.get("dep_kinds") or ()
+            if any(dk.get("kind") == "dev" for dk in dep_kinds):
+                out.append(dep["pkg"])
+        return out
+
+    def transitive_workspace_closure(start_id: str) -> dict[str, list[str]]:
+        """Map reachable workspace package name -> shortest path of names from start."""
+        start_name = id_to_name[start_id]
+        paths: dict[str, list[str]] = {}
+        queue: list[tuple[str, list[str]]] = [(start_id, [start_name])]
+        seen = {start_id}
+        while queue:
+            cur_id, cur_path = queue.pop(0)
+            for dep_id in normal_build_deps(cur_id):
+                if dep_id in seen:
+                    continue
+                seen.add(dep_id)
+                dep_name = id_to_name.get(dep_id, dep_id)
+                next_path = [*cur_path, dep_name]
+                if dep_id in local_ids:
+                    paths[dep_name] = next_path
+                queue.append((dep_id, next_path))
+        return paths
+
+    for crate, allowed in sorted(ADAPTER_WORKSPACE_CLOSURE.items()):
+        if crate not in name_to_id:
+            continue
+        closure = transitive_workspace_closure(name_to_id[crate])
+        forbidden = sorted(name for name in closure if name not in allowed)
+        if forbidden:
+            sample = " -> ".join(closure[forbidden[0]])
+            raise ValueError(
+                f"crates/{crate}/Cargo.toml: forbidden transitive workspace dependency "
+                f"{forbidden} (first path: {sample})"
+            )
+        if crate != "ir-protocol":
+            for dep_id in dev_deps(name_to_id[crate]):
+                dep_name = id_to_name.get(dep_id, dep_id)
+                if dep_name in ADAPTER_FORBIDDEN_DEV_DEPS:
+                    raise ValueError(
+                        f"crates/{crate}/Cargo.toml: forbidden dev-dependency on {dep_name}"
+                    )
+
+    for crate, forbidden_set in sorted(FORBIDDEN_NORMAL_TRANSITIVE.items()):
+        if crate not in name_to_id:
+            continue
+        closure = transitive_workspace_closure(name_to_id[crate])
+        forbidden = sorted(name for name in closure if name in forbidden_set)
+        if forbidden:
+            sample = " -> ".join(closure[forbidden[0]])
+            raise ValueError(
+                f"crates/{crate}/Cargo.toml: forbidden transitive workspace dependency "
+                f"{forbidden} (first path: {sample})"
+            )
 
 
 def check_determinism_policy(root: Path, extra_paths: set[Path] | None = None) -> None:

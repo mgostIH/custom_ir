@@ -4,7 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.check_workspace_policy import check_determinism_policy, check_workspace
+from tools.check_workspace_policy import (
+    check_dependency_allowlist,
+    check_determinism_policy,
+    check_workspace,
+)
 
 
 ROOT_LINTS = """
@@ -619,3 +623,92 @@ class DeterminismPolicyTests(unittest.TestCase):
         inc.write_text("use std::collections::HashSet;\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "HashSet"):
             check_determinism_policy(self.root, extra_paths={inc})
+
+
+class DependencyAllowlistTests(unittest.TestCase):
+    @staticmethod
+    def _metadata(edges: dict[str, list[tuple[str, str | None, str | None]]]) -> dict:
+        names = set(edges)
+        for deps in edges.values():
+            for dep, _, _ in deps:
+                names.add(dep)
+        ids = {name: f"path+file:///ws/{name}#{name}@0.1.0" for name in sorted(names)}
+        packages = [{"id": ids[n], "name": n} for n in sorted(names)]
+        nodes = []
+        for n in sorted(names):
+            grouped: dict[str, list[dict]] = {}
+            for dep, kind, target in edges.get(n, ()):
+                grouped.setdefault(dep, []).append({"kind": kind, "target": target})
+            nodes.append({
+                "id": ids[n],
+                "deps": [{"pkg": ids[d], "dep_kinds": kinds} for d, kinds in grouped.items()],
+            })
+        return {
+            "packages": packages,
+            "workspace_members": [ids[n] for n in sorted(names)],
+            "resolve": {"nodes": nodes},
+        }
+
+    def test_clean_round54_adapter_and_boundary_closures_pass(self):
+        md = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-protocol": [("arch-common", None, None), ("ir-core", None, None)],
+            "ir-linux-adapter": [("ir-protocol", None, "cfg(target_os = \"linux\")")],
+            "ir-mgba-adapter": [("ir-protocol", None, None)],
+            "ir-image": [("arch-common", None, None), ("ir-core", None, None)],
+            "ir-workbench": [("ir-image", None, None), ("ir-protocol", None, None)],
+        })
+        check_dependency_allowlist(md)
+
+    def test_adapter_rejects_transitive_target_specific_and_dev_edges(self):
+        md_trans = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-index": [("ir-core", None, None)],
+            "ir-runtime": [("ir-index", None, None)],
+            "ir-protocol": [("arch-common", None, None)],
+            "ir-linux-adapter": [
+                ("ir-protocol", None, None),
+                ("ir-runtime", None, "cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))"),
+            ],
+        })
+        with self.assertRaisesRegex(ValueError, r"ir-linux-adapter.*forbidden transitive.*ir-runtime -> ir-index"):
+            check_dependency_allowlist(md_trans)
+
+        md_build = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-protocol": [("arch-common", "build", None)],
+            "arch-gba": [("ir-core", None, None)],
+            "ir-mgba-adapter": [("ir-protocol", None, None), ("arch-gba", "build", None)],
+        })
+        with self.assertRaisesRegex(ValueError, r"ir-mgba-adapter.*arch-gba"):
+            check_dependency_allowlist(md_build)
+
+        md_dev = self._metadata({
+            "ir-core": [],
+            "arch-common": [("ir-core", None, None)],
+            "ir-protocol": [("arch-common", None, None)],
+            "ir-runtime": [("ir-core", None, None)],
+            "ir-mgba-adapter": [("ir-protocol", None, None), ("ir-runtime", "dev", None)],
+        })
+        with self.assertRaisesRegex(ValueError, r"ir-mgba-adapter.*forbidden dev-dependency on ir-runtime"):
+            check_dependency_allowlist(md_dev)
+
+    def test_protocol_image_and_workbench_forbid_upward_edges(self):
+        for crate, bad_dep in (
+            ("ir-protocol", "arch-x86"),
+            ("ir-image", "ir-sat"),
+            ("ir-image", "ir-index"),
+            ("ir-workbench", "ir-cli"),
+            ("ir-workbench", "ir-report"),
+        ):
+            with self.subTest(crate=crate, bad_dep=bad_dep):
+                md = self._metadata({
+                    "ir-core": [],
+                    bad_dep: [("ir-core", None, None)],
+                    crate: [(bad_dep, None, None)],
+                })
+                with self.assertRaisesRegex(ValueError, rf"{crate}.*{bad_dep}"):
+                    check_dependency_allowlist(md)
