@@ -530,3 +530,27 @@ pub(super) fn runtime_diverge(name: &str) -> Value {
     definition["inputSchema"]["allOf"] = plan_exclusion();
     definition
 }
+
+pub(super) fn proof_lemma(name: &str) -> Value {
+    tool(name, "Prove universal equations over typed Axiom/EntropySource premises via ir_sat::theorem::prove_lemma, preserving Conditional trust and AbstractCountermodel diagnostics.",
+        json!({"axioms":{"type":"array","items":{"type":"object"}},"lemmas":{"type":"array","items":{"type":"object"}}}),
+        &["lemmas"])
+}
+
+pub(super) fn proof_frame(name: &str) -> Value {
+    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ image and an admitted v3 receipt package.",
+        json!({"pe":string(),"receipts_dir":string(),"entries":{"type":"array"},"bounds":{"type":"array"}}),
+        &["pe", "receipts_dir", "entries", "bounds"])
+}
+
+pub(super) fn proof_propose(name: &str) -> Value {
+    tool(name, "Convert untrusted learn output or dynamic trace observations into editable candidate spec / Conditional dispatch axiom JSON (always UntrustedProposal, never Closed).",
+        json!({"candidate_spec_ir":string(),"observed_targets":{"type":"array"},"entry_snapshot":{"type":"object"},"label":string()}),
+        &[])
+}
+
+pub(super) fn proof_compare(name: &str) -> Value {
+    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v3 callee receipts and ReplayedCounterexample vs AbstractCountermodel output.",
+        json!({"left":{"type":"object"},"right":{"type":"object"},"options":{"type":"object"}}),
+        &["left", "right"])
+}

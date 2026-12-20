@@ -31,6 +31,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
   --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
+  --receipts DIR                Annotate --format pseudo with admitted v3 receipt provenance (incompatible with --pseudo-strict)
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
   --verbose                     Full brief details or full pseudo modeled-callee lists
@@ -115,6 +116,7 @@ pub(crate) struct Options {
     pub format: Format,
     pub pseudo_strict: bool,
     pub smt_prune: bool,
+    pub receipts: Option<PathBuf>,
     pub overlay: crate::overlay::Options,
     pub trace_path: Option<String>,
     pub trace_classes: std::collections::BTreeMap<u64, String>,
@@ -240,6 +242,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--verbose" => options.verbose = true,
             "--pseudo-strict" => options.pseudo_strict = true,
             "--smt-prune" => options.smt_prune = true,
+            "--receipts" => options.receipts = Some(PathBuf::from(value()?)),
             "--closed-image" => options.specialize.closed_image = true,
             "--inline-leaves" => options.specialize.inline_leaves = true,
             "--probe" => options.specialize.probe = true,
@@ -337,6 +340,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.smt_prune && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some()) {
         return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    }
+    if options.receipts.is_some() && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some() || options.export_ir.is_some()) {
+        return Err("--receipts requires --format pseudo without --pseudo-strict, indexing, or --export-ir".into());
     }
     if options.trace_path.is_some() && (options.format != Format::Pseudo || options.export_ir.is_some()) {
         return Err("--trace requires live --format pseudo (or --query-index)".into());

@@ -66,10 +66,12 @@ Options:\n\
 \n\
 Real checksum example: --demo CalculateChecksum --real --fuzz";
 
+pub(super) enum StackEntry<'a> { Symbol(&'a str), Pc(u64) }
+
 pub(super) enum Guest<'a> {
     Ir(&'a Path),
     Elf { elf: &'a Path, rom: &'a Path, entry: ElfEntry<'a>, mode: Option<ContextId> },
-    StackElf { elf: &'a Path, symbol: &'a str },
+    StackElf { elf: &'a Path, entry: StackEntry<'a> },
     Raw { rom: &'a Path, entry: ir_index::GuestCodePc },
     Fixture,
 }
@@ -206,7 +208,13 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         if real.is_some() || mutant || inductive || entry_range.is_some() || seen.contains("--extra-results") {
             return Err("--real, --mutant, --inductive, --entry-range and --extra-results require --demo".into());
         }
-        let (entry, mode) = resolve_entry(entry, mode)?;
+        let (entry, mode) = match (&elf, &rom, entry, mode) {
+            (Some(_), None, Some(sel), None) => (Some(sel), None),
+            _ => {
+                let (site, resolved_mode) = resolve_entry(entry, mode)?;
+                (site.map(|s| s.selector()), resolved_mode)
+            }
+        };
         let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
             (Some(path), None, None, None, None, None, false) => {
                 if aligned || seen.contains("--lift-budget") {
@@ -216,12 +224,16 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             }
             (None, Some(elf), Some(rom), None, Some(name), mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Symbol(name), mode },
-            (None, Some(elf), Some(rom), Some(addr), None, mode, false) =>
-                Guest::Elf { elf, rom, entry: ElfEntry::Address(addr), mode },
-            (None, Some(elf), None, None, Some(symbol), None, false) => Guest::StackElf { elf, symbol },
-            (None, None, Some(rom), Some(entry), None, Some(_), false) => Guest::Raw { rom, entry: entry.code() },
+            (None, Some(elf), Some(rom), Some(sel), None, mode, false) =>
+                Guest::Elf { elf, rom, entry: ElfEntry::Address(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?), mode },
+            (None, Some(elf), None, None, Some(symbol), None, false) =>
+                Guest::StackElf { elf, entry: StackEntry::Symbol(symbol) },
+            (None, Some(elf), None, Some(sel), None, None, false) =>
+                Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) },
+            (None, None, Some(rom), Some(sel), None, Some(_), false) =>
+                Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?.code() },
             (None, None, None, None, None, None, true) => Guest::Fixture,
-            _ => return Err("choose --guest-ir, --elf with --rom and exactly one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
+            _ => return Err("choose --guest-ir, --elf with --rom and one --symbol/--entry, x86-64 --elf with one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
         };
         let spec = spec.ok_or("--spec is required")?;
         let contract = contract.ok_or("--contract is required; input state is never implicit")?;
@@ -260,20 +272,17 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         return Err("--houdini and --trace-obligations require --sat".into());
     }
     let stack_elf = matches!(input, Input::Files { guest: Guest::StackElf { .. }, .. });
-    if stack_elf && (export_summary.is_none() || !matches!(check, Check::Exact { .. })
-        || aligned || houdini || trace_obligations || counterexample.is_some()
-        || callee_summary.is_some())
-    {
-        return Err("x86-64 ELF verification needs exact --export-summary without alternate views or replay".into());
+    if stack_elf && aligned {
+        return Err("x86-64 ELF verification does not accept --assume-aligned-loads".into());
     }
     if export_summary.is_some() {
-        if aligned { return Err("--export-summary requires the lossless GBA lift".into()); }
+        if aligned { return Err("--export-summary requires the lossless lift".into()); }
         if !matches!(input,Input::Demo { real:Some(_),mutant:false,.. } | Input::Files { guest:Guest::Elf { entry:ElfEntry::Symbol(_),.. } | Guest::StackElf { .. },.. }) || matches!(check, Check::Replay { .. }) {
-            return Err("--export-summary requires a real demo or paired ELF symbol and a new verification run".into());
+            return Err("--export-summary requires a real demo, paired GBA ELF symbol, or x86-64 ELF entry and a new verification run".into());
         }
     }
     if guarded_return.is_some() && (export_summary.is_none()
-        || !matches!(input, Input::Files { guest: Guest::Elf { .. }, .. })
+        || !matches!(input, Input::Files { guest: Guest::Elf { .. } | Guest::StackElf { .. }, .. })
         || !matches!(check, Check::Exact { .. }))
     {
         return Err("--guarded-return requires an exact ELF proof and --export-summary".into());
@@ -282,10 +291,11 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         let supported = match &input {
             Input::Demo { real, inductive, .. } => real.is_some() && !inductive,
             Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
-            Input::Files { guest: Guest::StackElf { .. } | Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
+            Input::Files { guest: Guest::StackElf { .. }, .. } => true,
+            Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
         if !supported || houdini || aligned {
-            return Err("--callee-summary needs a lossless real ELF symbol".into());
+            return Err("--callee-summary needs a lossless real ELF symbol or entry".into());
         }
     }
     Ok(Some(Options {

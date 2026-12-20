@@ -108,18 +108,42 @@ fn execute(
         return Err("machine proof packages require the lossless lift".into());
     }
     if let Input::Files {
-        guest: Guest::StackElf { elf, symbol },
+        guest: Guest::StackElf { elf, entry },
         spec,
-        contract,
+        contract: contract_path,
     } = &options.input
     {
-        let task = stack_return::Input {
-            elf,
-            symbol,
-            spec,
-            contract,
-        };
-        return stack_return::run(task, &options, out, record, decision);
+        // Route pure scalar stack-return leaves with --export-summary (and no
+        // alternate engines/callee composition/guarded return) through the
+        // strict affine return-slot obligation checker; richer x86-64 contracts
+        // (regions, loops, indirect exit, callee receipts, replay, fuzz) flow
+        // through the unified verifier below.
+        let use_stack_return = matches!(options.check, Check::Exact { .. })
+            && options.export_summary.is_some()
+            && options.callee_summary.is_none()
+            && options.guarded_return.is_none()
+            && options.counterexample.is_none()
+            && !options.houdini
+            && !options.trace_obligations
+            && contract::read(contract_path, None, options.max_bytes, Some(&arch_x86::SYSV))
+                .is_ok_and(|c| {
+                    c.binary_exit == ir_sat::spec::BinaryExit::Return
+                        && c.regions.is_empty()
+                        && c.loops.is_empty()
+                        && c.binary_args.is_empty()
+                });
+        if use_stack_return {
+            let task = stack_return::Input {
+                elf,
+                entry: match *entry {
+                    cli::StackEntry::Symbol(s) => cli::StackEntry::Symbol(s),
+                    cli::StackEntry::Pc(pc) => cli::StackEntry::Pc(pc),
+                },
+                spec,
+                contract: contract_path,
+            };
+            return stack_return::run(task, &options, out, record, decision);
+        }
     }
     let view = if options.aligned {
         "assume-aligned-loads (dynamic specialized word/halfword CPU addresses must be naturally aligned)"
@@ -178,12 +202,21 @@ fn execute(
                     writeln!(out, "View: {layer}{view}")?;
                     (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }))
                 }
-                guest @ (Guest::Ir(_) | Guest::StackElf { .. } | Guest::Raw { .. } | Guest::Fixture) => {
+                Guest::StackElf { elf, entry } => {
+                    let raw = load::read_elf(elf)?;
+                    let image = crate::elf::Executable::load(&raw, None)?;
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_x86::SYSV))?;
+                    let at = stack_return::resolve_entry(&image, entry)?;
+                    writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
+                    let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.lift_budget)?;
+                    let binary = prepared.program.original().function().clone();
+                    (contract, binary, Some(prepared))
+                }
+                guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {
                         Guest::Ir(_) => None,
                         Guest::Raw { .. } | Guest::Fixture => Some(&arch_gba::AAPCS),
-                        Guest::StackElf { .. } => Some(&arch_x86::SYSV),
-                        Guest::Elf { .. } => unreachable!("paired cartridge handled above"),
+                        Guest::Elf { .. } | Guest::StackElf { .. } => unreachable!("paired ELF handled above"),
                     };
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;
@@ -310,9 +343,13 @@ fn execute(
                     .saturating_sub(entry.pc),
                 receipt::Origin::SuppliedIr { .. } => 0,
             };
+            let sp = prepared
+                .program
+                .machine_body()
+                .map_or(arch_gba::SP, |body| body.sp);
             let below = contract
                 .registers
-                .get(&arch_gba::SP)
+                .get(&sp)
                 .and_then(|v| match v {
                     ir_sat::spec::WordInit::Fixed(x) => contract
                         .regions

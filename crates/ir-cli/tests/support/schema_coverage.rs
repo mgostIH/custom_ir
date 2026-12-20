@@ -13,7 +13,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
         "elf pe real n64 base checkout project rom arm thumb hardware fixture"),
     ("inspect", "decompile_pseudo export_ir", "overlay allow-sha1-mismatch format"),
     ("inspect", "decompile_pseudo export_ir slice_function", "index"),
-    ("inspect", "decompile_pseudo", "trace"),
+    ("inspect", "decompile_pseudo", "trace receipts"),
     ("inspect", "", "export-ir"),
     ("inspect", "decompile_pseudo export_ir slice_function specialize_function", "immutable-boot-payload immutable-boot-rodata"),
     // Index construction and non-pseudo presentation have no request equivalents.
@@ -34,7 +34,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("check", "check_reach check_bounds check_assert check_depends_on", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
     ("check", "", "sink"),
-    ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts"),
+    ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts"),
 ];
 
 // A binding is a CLI spelling or spelling:property for a renamed field. List

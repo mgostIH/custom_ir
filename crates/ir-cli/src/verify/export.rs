@@ -127,3 +127,54 @@ pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> 
         &sites,
     )?.restrict_code(cart.code_ranges())?)
 }
+
+/// Resolve an x86-64 SysV ELF64 proof subject from the immutable binary map.
+pub fn x86_program(
+    image: &crate::elf::Executable,
+    raw: &[u8],
+    at: Address,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    let len = image
+        .extent(at)
+        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} has no executable function extent")))?;
+    let bytes = crate::inspect::executable::elf_body_bytes(image, raw, &image.mappings(), at, len)
+        .map_err(Refusal::Invalid)?;
+    let lifter = crate::elf::analysis_lifter(false);
+    let sites = windows(at, budget, Width::B64, |addr| {
+        crate::inspect::executable::elf_decode(image, at, addr, &lifter)
+    })
+    .map_err(Refusal::Invalid)?;
+    Ok(Program::mapped(
+        MachineKind::X86SysVElf64,
+        &arch_x86::SYSV,
+        &lifter,
+        at.pc,
+        (raw, image.base, bytes),
+        at,
+        &sites,
+    )?)
+}
+
+pub(super) fn prepare_x86(
+    image: &crate::elf::Executable,
+    raw: &[u8],
+    entry: Address,
+    dir: Option<&Path>,
+    budget: usize,
+) -> Result<Prepared, Refusal> {
+    let lift = |at| x86_program(image, raw, at, budget);
+    let program = lift(entry)?;
+    let (dependencies, admitted) = if let Some(dir) = dir {
+        let requests = receipt::proposals(dir, &program, lift)?;
+        let plan = receipt::admit(dir, &requests)?;
+        (requests, Some(plan))
+    } else {
+        (vec![], None)
+    };
+    Ok(Prepared {
+        program,
+        dependencies,
+        admitted,
+    })
+}

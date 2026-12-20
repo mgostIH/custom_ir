@@ -15,8 +15,9 @@ use crate::{check::{self, BoundImage, BoundOptions, CheckKind, CheckQuery, Check
 pub(super) const USAGE: &str = "\
 Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
-Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, and --SIDE-base HEX.
-Compare supplied L1 or closed canonical x86-64 discovery L1 of one ABI, not whole images.
+       custom-ir compare --left-gba-elf FILE --left-gba-rom FILE --left-symbol NAME --right-gba-elf FILE --right-gba-rom FILE --right-symbol NAME [OPTIONS]
+Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
+Compare supplied L1, closed canonical x86-64 discovery L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
 Stage 1: independent properties (check host)
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
       Independent check queries with byte RAM, synthesis and required site witnesses.
@@ -78,7 +79,7 @@ pub(super) struct Options {
     reach: Option<String>,
     #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
-    format: TextFormat,
+    pub(crate) format: TextFormat,
 }
 
 fn options_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Options, D::Error> {
@@ -118,24 +119,101 @@ impl Target {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SideRequest {
+    #[serde(default)]
+    pub ir: Option<String>,
+    #[serde(default)]
+    pub elf: Option<String>,
+    #[serde(default)]
+    pub pe: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub gba_elf: Option<String>,
+    #[serde(default)]
+    pub gba_rom: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub receipts: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompareRequest {
+    pub left: SideRequest,
+    pub right: SideRequest,
+    #[serde(default, deserialize_with = "options_object")]
+    pub options: Options,
+}
+
+impl SideRequest {
+    fn into_input(self) -> Result<Input, String> {
+        let mut image = image_bytes::Options::default();
+        if let Some(elf) = self.elf { image.take("--elf", &mut std::iter::once(elf).peekable())?; }
+        if let Some(pe) = self.pe { image.take("--pe", &mut std::iter::once(pe).peekable())?; }
+        if let Some(base) = self.base { image.take("--base", &mut std::iter::once(base).peekable())?; }
+        let target = match (self.symbol, self.entry) {
+            (Some(s), None) => Some(Target::Symbol(s)),
+            (None, Some(e)) => Some(Target::Entry(ir_index::overlay::PcSelector::parse(&e).ok_or("expected hexadecimal entry")?)),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err("choose symbol or entry, not both".into()),
+        };
+        let mode = self.mode.as_deref().map(|m| match m {
+            "arm" => Ok(arch_gba::ARM),
+            "thumb" => Ok(arch_gba::THUMB),
+            _ => Err(format!("expected arm or thumb, got {m:?}")),
+        }).transpose()?;
+        Ok(Input { ir: self.ir, image, gba_elf: self.gba_elf, gba_rom: self.gba_rom, mode, target, receipts: self.receipts })
+    }
+}
+
+pub(crate) fn run_request(request: CompareRequest, out: &mut impl Write) -> Result<u8, String> {
+    let l = request.left.into_input()?.load()?;
+    let r = request.right.into_input()?.load()?;
+    run([l, r], request.options, out)
+}
+
 #[derive(Default)]
 struct Input {
     ir: Option<String>,
     image: image_bytes::Options,
+    gba_elf: Option<String>,
+    gba_rom: Option<String>,
+    mode: Option<ir_core::ast::ContextId>,
     target: Option<Target>,
     receipts: Option<String>,
 }
 
 impl Input {
     fn load(self) -> Result<Source, String> {
-        match (self.ir, self.image.is_set(), self.target) {
-            (Some(path), false, None) if self.receipts.is_none() => Ok(Source::Ir(standalone::load(Path::new(&path))?)),
-            (None, true, Some(target)) => {
+        match (self.ir, self.image.is_set(), self.gba_elf, self.gba_rom, self.target) {
+            (Some(path), false, None, None, None) if self.receipts.is_none() && self.mode.is_none() => {
+                Ok(Source::Ir(standalone::load(Path::new(&path))?))
+            }
+            (None, true, None, None, Some(target)) if self.mode.is_none() => {
                 let (image,raw) = self.image.load_for_project(self.receipts.is_some())?;
                 let package = self.receipts.zip(raw);
                 Ok(Source::Machine(Box::new(image.ok_or("missing image")?),target,package))
             }
-            _ => Err("each side needs one IR file or one ELF/PE with a symbol or entry".into()),
+            (None, false, Some(elf_path), Some(rom_path), Some(target)) => {
+                let elf_bytes = ir_core::io::read_file(Path::new(&elf_path), gba_image::MAX_ELF_BYTES)
+                    .map_err(|e| format!("{elf_path}: {e}"))?;
+                let rom_bytes = ir_core::io::read_file(Path::new(&rom_path), gba_image::MAX_ROM_BYTES)
+                    .map_err(|e| format!("{rom_path}: {e}"))?;
+                let parsed = gba_image::parse_elf(&elf_bytes)?;
+                let _ = gba_image::ExecutableRom::new(&parsed, &rom_bytes)?;
+                let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom_bytes));
+                let image = Image::Real { digest, bytes: rom_bytes, elf: Some(elf_bytes), path: std::path::PathBuf::from(&rom_path) };
+                Ok(Source::Gba(Box::new(image), target, self.mode, self.receipts))
+            }
+            _ => Err("each side needs one IR file, one ELF/PE, or one paired GBA ELF+ROM with a symbol or entry".into()),
         }
     }
 }
@@ -143,6 +221,7 @@ impl Input {
 enum Source {
     Ir((Function, Names)),
     Machine(Box<Image>, Target, Option<(String, Vec<u8>)>),
+    Gba(Box<Image>, Target, Option<ir_core::ast::ContextId>, Option<String>),
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
@@ -175,6 +254,34 @@ impl Source {
                     Err(check::AnalysisError::Message(reason)) => return Err(reason),
                 }
             }
+            Self::Gba(img, target, mode, receipts) => {
+                let Image::Real { bytes: rom, elf: Some(elf_bytes), .. } = img.as_ref() else {
+                    return Err("missing GBA ELF/ROM".into());
+                };
+                let parsed = gba_image::parse_elf(elf_bytes)?;
+                let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
+                let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, Some(&cart), None, None)).transpose() {
+                    Ok(session) => session,
+                    Err(why) => return Ok(receipt_refusal(which, &why)),
+                };
+                let mut bound = bound(&img);
+                bound.cartridge = Some(&cart);
+                bound.receipts = session.as_ref();
+                let root = match &target {
+                    Target::Symbol(name) => check::BoundRoot::Explicit(ElfRoot::Symbol(name)),
+                    Target::Entry(pc) => {
+                        let mut sel = *pc;
+                        if sel.context.is_none() { sel.context = mode.map(|m| m.0); }
+                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?))
+                    }
+                };
+                let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                match BoundImage::check(&mut bytes, root, request, None) {
+                    Ok(result) => result,
+                    Err(check::AnalysisError::Receipt(why)) => return Ok(receipt_refusal(which, &why)),
+                    Err(check::AnalysisError::Message(reason)) => return Err(reason),
+                }
+            }
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
@@ -195,7 +302,7 @@ impl Source {
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
                         let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw),None)
-                            .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
+                            .and_then(|session| session.ram(&img,None,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(receipt_refusal(which, &reason)),
                         };
@@ -206,6 +313,46 @@ impl Source {
                     } else {
                         let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
                         f(Subject { label:&subject.label, function:subject.prepared.function(), open, side, calls:None, applications:json!([]) },contract)
+                    }
+                })
+            }
+            Self::Gba(img, target, mode, receipts) => {
+                let Image::Real { bytes: rom, elf: Some(elf_bytes), .. } = img.as_ref() else {
+                    return Err("missing GBA ELF/ROM".into());
+                };
+                let parsed = gba_image::parse_elf(elf_bytes)?;
+                let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
+                let mut image = bound(&img);
+                image.cartridge = Some(&cart);
+                let root = match &target {
+                    Target::Symbol(name) => {
+                        let selected = cart.select(std::slice::from_ref(name), &[], mode)?;
+                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(
+                            &arch_gba::AAPCS,
+                            ir_index::overlay::PcSelector { pc: selected.roots[0].pc, context: Some(selected.roots[0].context.0) },
+                        )?))
+                    }
+                    Target::Entry(pc) => {
+                        let mut sel = *pc;
+                        if sel.context.is_none() { sel.context = mode.map(|m| m.0); }
+                        check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel)?))
+                    }
+                };
+                image.with_subject(root, settings(), false, |subject, _, _| {
+                    let readonly = subject.prepared.readonly();
+                    let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
+                    if let Some(dir) = receipts {
+                        let entry = subject.entry.ok_or("missing GBA entry")?;
+                        let (calls, applications) = match check::Session::load(Path::new(&dir), &img, Some(&cart), None, None)
+                            .and_then(|session| session.ram(&img, Some(&cart), entry, ir_sat::receipt::RamHost::Comparison(&contract, &side))) {
+                            Ok(value) => value,
+                            Err(reason) => return Ok(receipt_refusal(which, &reason)),
+                        };
+                        if let Err(why) = calls.check_call_coverage() { return Ok(receipt_refusal(which, &why)); }
+                        f(Subject { label: &subject.label, function: calls.original(), open: None, side, calls: Some(&calls), applications }, contract)
+                    } else {
+                        let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
+                        f(Subject { label: &subject.label, function: subject.prepared.function(), open, side, calls: None, applications: json!([]) }, contract)
                     }
                 })
             }
@@ -274,6 +421,13 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                     else { return Err(format!("unknown option {flag}")); };
                 match field {
                     "ir" => input.ir = Some(value),
+                    "gba-elf" => input.gba_elf = Some(value),
+                    "gba-rom" => input.gba_rom = Some(value),
+                    "mode" => input.mode = Some(match value.as_str() {
+                        "arm" => arch_gba::ARM,
+                        "thumb" => arch_gba::THUMB,
+                        _ => return Err(format!("expected arm or thumb, got {value:?}")),
+                    }),
                     "receipts" => input.receipts = Some(value),
                     "symbol" => set(&mut input.target, Target::Symbol(value), &flag)?,
                     "entry" => {
@@ -288,6 +442,10 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     }
     let [l, r] = inputs;
     run([l.load()?, r.load()?], o, out)
+}
+
+pub(crate) fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
+    cli(args.to_vec(), out)
 }
 
 fn receipt_refusal(side: &str, why: &ir_sat::receipt::Refusal) -> Value {
@@ -310,6 +468,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     let matched = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
         [Source::Machine(a, ..), Source::Machine(b, ..)] => bound(a).abi().name == bound(b).abi().name,
+        [Source::Gba(..), Source::Gba(..)] => true,
         _ => false,
     };
     let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
@@ -392,8 +551,12 @@ fn property_verdict(kind: CheckKind, l: &Value, r: &Value) -> Value {
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
-    let abi = match &sources[0] { Source::Ir(_) => None, Source::Machine(img, ..) => Some(bound(img).abi()) };
-    let arch = abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter);
+    let abi = match &sources[0] {
+        Source::Ir(_) => None,
+        Source::Machine(img, ..) => Some(bound(img).abi()),
+        Source::Gba(..) => Some(&arch_gba::AAPCS),
+    };
+    let arch = abi.map(|a| if a.name == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter });
     let reg = |name| check::register(name, arch);
     if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
     let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
@@ -422,7 +585,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some(), ..Contract::default() };
+    let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
     left.with_prepared("left",o.left_table.as_deref(),c, |l,c| right.with_prepared("right",o.right_table.as_deref(),c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
@@ -445,8 +608,12 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
                 };
                 json!({"verdict":"Equivalent","proof":proof})
             }
-            Verdict::Divergent(w) => divergence(&w, abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter)),
-            Verdict::Unknown { kind, reason } => unknown(kind, &reason),
+            Verdict::Divergent(w) => divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
+            Verdict::Unknown { kind, reason } => {
+                let mut u = unknown(kind, &reason);
+                u["counterexample_kind"] = "AbstractCountermodel".into();
+                u
+            }
         }
     };
     report["subjects"] = subjects.into();
@@ -502,7 +669,7 @@ fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
     let result = |o: &RamOutcome| describe(&o.registers, match &o.exit {
         RamExit::Return(v) => v, RamExit::IndirectJump(_) | RamExit::Fault => &[],
     });
-    json!({"verdict":"Divergent","first_difference":d.first,"witness_provenance":"original_body_replay",
+    json!({"verdict":"Divergent","first_difference":d.first,"witness_provenance":"original_body_replay","counterexample_kind":"ReplayedCounterexample",
         "witness":{"input":describe(&w.registers, &w.inputs),"left":result(&w.left),"right":result(&w.right)},
         "input":{"parameters":w.inputs.iter().map(bits).collect::<Vec<_>>(),"registers":registers(&w.registers),
             "ram":w.memory,"default_byte":w.default_byte,

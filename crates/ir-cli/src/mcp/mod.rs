@@ -22,6 +22,7 @@ mod explain;
 mod inspect;
 mod learn;
 mod overlay;
+mod proof;
 mod query;
 mod registry;
 mod runtime;

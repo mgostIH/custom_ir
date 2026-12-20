@@ -162,7 +162,10 @@ pub(super) fn header(options: &Options<'_>) -> Value {
                     json!({"rom":rom,"entry":entry.address().pc,"context":entry.address().context.0}),
                     "l0",
                 ),
-                Guest::StackElf { elf, symbol } => (json!({"elf":elf,"entry":symbol}), "stack_return_receipt"),
+                Guest::StackElf { elf, entry } => (json!({"elf":elf,"entry":match entry {
+                    super::cli::StackEntry::Symbol(name) => json!(name),
+                    super::cli::StackEntry::Pc(pc) => json!(pc),
+                }}), "x86_64_elf"),
                 Guest::Elf { elf, rom, entry, mode } => (
                     json!({"elf":elf,"rom":rom,"entry":match entry {
                     ElfEntry::Symbol(name) => json!(name), ElfEntry::Address(addr) => json!(addr.code().address().pc),

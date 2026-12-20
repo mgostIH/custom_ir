@@ -55,6 +55,9 @@ impl Plan {
     pub fn receipt(&self, at: Address) -> Option<&Admission> {
         self.receipts.get(&at)
     }
+    pub fn receipts(&self) -> impl Iterator<Item = (&Address, &Admission)> {
+        self.receipts.iter()
+    }
     pub fn original(&self, at: Address) -> Option<&OwnedVerifiedFunction> {
         Some(self.programs.get(&at)?.original())
     }

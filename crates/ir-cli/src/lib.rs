@@ -30,6 +30,7 @@ mod overlay;
 mod opt;
 pub mod output;
 pub mod pe;
+mod proof;
 mod query;
 mod runtime;
 mod scorecard;
@@ -69,6 +70,7 @@ Commands:
   compare  Compare a shared property or relational behavior of two functions
   challenge  Check a witnessed claim at its machine instruction phase
   why       Explain guarded returns, retained calls and SMT proofs
+  proof     Workbench for typed lemmas, transient ByteFrame crossings, proposals and compare
   n64      Inspect the big-endian N64 boot payload (VR4300, O32): custom-ir n64 PATH [options]
   learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
@@ -183,6 +185,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some((Some("proof"), _)) => match strings(rest).and_then(|args|
+            CliOutput::run_to_verdict(io::stdout().lock(), |out| proof::run_to(&args, out))) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("custom-ir proof: {error}");
+                ExitCode::from(2)
+            }
+        },
         Some((Some("check"), _)) => {
             let args = match verdict_args(&rest, check::write_error) {
                 Ok(args) => args,
@@ -244,6 +255,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         }
         Some((Some("check"), _)) => check::USAGE,
         Some((Some("compare"), _)) => compare::USAGE,
+        Some((Some("proof"), _)) => proof::USAGE,
         Some((Some("challenge"), _)) => challenge::USAGE,
         Some((Some("why"), _)) => why::USAGE,
         Some((Some("n64"), _)) => return finish("help", stdout(|out| n64::usage(out).map_err(|e| e.to_string()))),

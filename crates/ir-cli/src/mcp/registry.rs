@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::{check::CheckKind, runtime::LiveImage, target::TargetBindError};
 
-use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, evaluate, explain, inspect, invalid, learn, overlay, query, runtime, schema, standalone};
+use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, evaluate, explain, inspect, invalid, learn, overlay, proof, query, runtime, schema, standalone};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
@@ -117,6 +117,10 @@ macro_rules! check_tool {
 pub(super) fn specs() -> &'static [ToolSpec] {
     static SPECS: &[ToolSpec] = &[
         tool!(compare_functions, standalone::compare_functions).options(Options::Comparison).metadata(Metadata::None),
+        tool!(proof_lemma, proof::proof_lemma).metadata(Metadata::None),
+        tool!(proof_frame, proof::proof_frame).metadata(Metadata::None),
+        tool!(proof_propose, proof::proof_propose).metadata(Metadata::None),
+        tool!(proof_compare, proof::proof_compare).metadata(Metadata::None),
         tool!(index_stats, query::index_stats).requires(&[RequiresIndex]).metadata(Metadata::Full),
         tool!(trace_audit, audit::trace_audit).requires(&[RequiresIndex]),
         tool!(trace_diff, audit::trace_diff),

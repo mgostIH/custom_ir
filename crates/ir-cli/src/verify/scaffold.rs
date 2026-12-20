@@ -24,7 +24,24 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             _ => return Err(format!("{flag} does not apply to a scaffold (no proof is run)").into()),
         }
     }
-    let (address, mode) = cli::resolve_entry(address, mode)?;
+    let (address, mode) = match (&elf, &rom, address, mode) {
+        (Some(_), None, Some(sel), None) => (Some(sel), None),
+        _ => {
+            let (site, resolved_mode) = cli::resolve_entry(address, mode)?;
+            (site.map(|s| s.selector()), resolved_mode)
+        }
+    };
+    if let (None, Some(e), None, target_sym, target_addr) = (demo, elf, rom, symbol, address)
+        && !seen.contains("--real")
+        && checkout.is_none()
+        && mode.is_none()
+        && target_sym.is_some() != target_addr.is_some()
+    {
+        return scaffold_x86_elf(e, target_sym, target_addr.map(|s| s.pc), out);
+    }
+    let address = address
+        .map(|sel| ir_index::GuestSite::resolve(&arch_gba::AAPCS, sel))
+        .transpose()?;
     let paired;
     let fixture_rom;
     let raw_elf;
@@ -54,7 +71,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             raw_elf = load::read_elf(e)?; raw_rom = load::read_rom(r)?;
             (raw_elf.as_slice(), raw_rom.as_slice())
         }
-        _ => return Err("--scaffold-contract requires --real [DIR] --symbol NAME, --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
+        _ => return Err("--scaffold-contract requires --real [DIR] --symbol NAME, --demo NAME [--real], paired --elf/--rom with one --symbol/--entry, or x86-64 --elf with one --symbol/--entry".into()),
     };
     let elf = gba_image::parse_elf(elf_bytes)?;
     let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;
@@ -96,6 +113,65 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
     let contract = json!({"registers":registers,"regions":regions,"binary_args":[],"spec_args":[{"register":0}],
         "outputs":[{"binary":{"register":0},"spec":{"return":0}}],"preserved":[4,5,6,7,8,9,10,11,13],
         "binary_exit":{"indirect":{"address":"0x03007e00","mode":if thumb {"thumb"} else {"arm"}}},"binary_bus":"gba","spec_bus":"flat"});
+    serde_json::to_writer_pretty(&mut *out, &contract)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn scaffold_x86_elf(
+    path: &Path,
+    symbol: Option<&str>,
+    entry_pc: Option<u64>,
+    out: &mut impl Write,
+) -> super::Result<()> {
+    let raw = load::read_elf(path)?;
+    let image = crate::elf::Executable::load(&raw, None)?;
+    let entry = match (symbol, entry_pc) {
+        (Some(name), None) => crate::inspect::executable::elf_symbol(&image, name)?,
+        (None, Some(pc)) => {
+            let at = ir_core::provenance::Address { context: arch_x86::LONG, pc };
+            if image.extent(at).is_none() {
+                return Err(format!("x86-64 entry {pc:#x} has no executable function extent").into());
+            }
+            at
+        }
+        _ => return Err("select a single x86-64 scaffold entry".into()),
+    };
+    let abi = &arch_x86::SYSV;
+    let mut registers: Vec<_> = abi
+        .args
+        .iter()
+        .chain(abi.callee_saved.iter().filter(|r| r.0 < 16))
+        .chain([&abi.stack_pointer])
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|reg| json!({"id": reg.0, "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}))
+        .collect();
+    // Ensure result register rax (0) is visible in the editable starter.
+    if !abi.args.contains(&abi.results[0]) && !abi.callee_saved.contains(&abi.results[0]) {
+        registers.push(json!({"id": abi.results[0].0, "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}));
+    }
+    let preserved: Vec<u16> = abi
+        .callee_saved
+        .iter()
+        .copied()
+        .filter(|&r| r.0 < 16 && r != abi.stack_pointer)
+        .map(|r| r.0)
+        .collect();
+    // Output starter JSON is explicitly unverified; user edits args/outputs/regions/loops.
+    let contract = json!({
+        "registers": registers,
+        "regions": [],
+        "binary_args": [],
+        "spec_args": [{"register": abi.args[0].0}],
+        "outputs": [{"binary": {"register": abi.results[0].0}, "spec": {"return": 0}}],
+        "preserved": preserved,
+        "binary_exit": "return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    });
+    let _ = entry;
     serde_json::to_writer_pretty(&mut *out, &contract)?;
     writeln!(out)?;
     Ok(())

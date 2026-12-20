@@ -68,8 +68,29 @@ impl<'a> Session<'a> {
         Ok(Self { plan: Arc::new(plan), raw, project })
     }
 
-    pub(crate) fn ram(&self, image: &Image, entry: Address, host: receipt::RamHost<'_>) -> Result<(receipt::RamPlan,Value),Refusal> {
-        let root = admit_program(program(image,None,self.raw,entry,false)?, self.project)?;
+    pub(crate) fn write_pseudo_notes(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut wrote_header = false;
+        for (entry, admission) in self.plan.receipts() {
+            if !std::mem::replace(&mut wrote_header, true) {
+                writeln!(out, "  // Checked v3 receipts (re-verified against current image):")?;
+            }
+            let (tag, premise_count) = match admission {
+                Admission::Closed(_) => ("Proved (Closed)", 0),
+                Admission::Conditional(c) => ("Proved (Conditional)", c.evidence().premises().len()),
+            };
+            let pc = ir_analysis::Pc::from(*entry);
+            let root = hex(admission.root().bytes());
+            if premise_count == 0 {
+                writeln!(out, "  // {pc} [{tag}] root={root}")?;
+            } else {
+                writeln!(out, "  // {pc} [{tag}: {premise_count} premise(s)] root={root}")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ram(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, entry: Address, host: receipt::RamHost<'_>) -> Result<(receipt::RamPlan,Value),Refusal> {
+        let root = admit_program(program(image,cart,self.raw,entry,false)?, self.project)?;
         let calls = self.plan.ram_calls(&root,host)?;
         if calls.decisions().next().is_none() { return Err(Refusal::UnresolvedTarget); }
         let applications = calls.decisions().map(|d| {
