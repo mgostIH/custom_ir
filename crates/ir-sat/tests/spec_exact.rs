@@ -984,3 +984,96 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result<(), String> {
+    use ir_sat::receipt::{Axiom, PremiseId, PureSymbol, SymbolId};
+    use ir_sat::spec::axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan, exact_with_axioms};
+    use ir_core::ast::{BlockId, ContextId};
+    use ir_core::provenance::Address;
+    use std::sync::Arc;
+
+    // Caller invokes an unconstrained indirect target in r0 and returns r1.
+    let caller = parse("fn @dispatch() -> () {
+        entry:
+            %t: bv64 = read_reg[0, bv64]
+            call 0:bv32, %t, cont
+        cont:
+            ret
+    }")?;
+    let safe_a = Arc::new(parse("fn @safe_a() -> () {
+        entry:
+            write_reg[1, bv64] 1:bv64
+            indirect_jump 0:bv32, 0x2000:bv64
+    }")?);
+    let safe_b = Arc::new(parse("fn @safe_b() -> () {
+        entry:
+            write_reg[1, bv64] 1:bv64
+            indirect_jump 0:bv32, 0x2000:bv64
+    }")?);
+    let faulty = Arc::new(parse("fn @faulty() -> () {
+        entry:
+            write_reg[1, bv64] 9:bv64
+            indirect_jump 0:bv32, 0x2000:bv64
+    }")?);
+    let spec_one = parse("fn @one() -> bv64 { entry: ret 1:bv64 }")?;
+
+    let build_contract = |targets: Vec<(Address, Arc<Function>)>, id_num: u64| {
+        let ax = Axiom::Pure(PureSymbol {
+            id: SymbolId::new(1000, id_num),
+            arguments: Box::new([]),
+            results: Box::new([Width::B64]),
+        });
+        let premise = PremiseId::declaration(&ax);
+        let mut plan = SiteAxiomPlan::default();
+        plan.premises.insert(premise, ax);
+        plan.sites.insert(
+            (None, BlockId(0)),
+            SiteAxiom::ConditionalDispatch {
+                premise,
+                site: Address { context: ContextId(0), pc: 0x1ff0 },
+                resume: Address { context: ContextId(0), pc: 0x2000 },
+                targets: targets.into_boxed_slice(),
+                stack_pointer: None,
+                stack_adjust: 0,
+            },
+        );
+        let contract = Contract {
+            registers: [
+                (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+                (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            ].into(),
+            outputs: vec![(Output::Register(RegId(1)), Output::Return(0))],
+            site_axioms: Some(Arc::new(plan)),
+            ..Contract::default()
+        };
+        (contract, premise)
+    };
+
+    let addr_a = Address { context: ContextId(0), pc: 0x3000 };
+    let addr_b = Address { context: ContextId(0), pc: 0x3010 };
+    let addr_bad = Address { context: ContextId(0), pc: 0x3020 };
+
+    // Restricted to {safe_a, safe_b} over symbolic r0: must prove Conditional!
+    let (safe_contract, safe_premise) = build_contract(vec![(addr_a, safe_a.clone()), (addr_b, safe_b)], 1);
+    match exact_with_axioms(&caller, &spec_one, &safe_contract, Default::default())? {
+        AxiomVerdict::ProvedConditional { premises, .. } => assert!(premises.contains(&safe_premise)),
+        other @ (AxiomVerdict::ReplayedCounterexample(_)
+        | AxiomVerdict::AbstractCountermodel { .. }) => {
+            return Err(format!("expected ProvedConditional for safe dispatch, got {other:?}"));
+        }
+    }
+
+    // Adding faulty target {safe_a, faulty}: must report witness dispatching to addr_bad!
+    let (bad_contract, _) = build_contract(vec![(addr_a, safe_a), (addr_bad, faulty)], 2);
+    match exact_with_axioms(&caller, &spec_one, &bad_contract, Default::default())? {
+        AxiomVerdict::AbstractCountermodel { dispatched_target, .. } => {
+            assert_eq!(dispatched_target, Some(addr_bad));
+        }
+        other @ (AxiomVerdict::ProvedConditional { .. }
+        | AxiomVerdict::ReplayedCounterexample(_)) => {
+            return Err(format!("expected AbstractCountermodel dispatching to faulty target, got {other:?}"));
+        }
+    }
+    Ok(())
+}

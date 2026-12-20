@@ -306,6 +306,9 @@ pub(super) fn miter_with_axioms(
     let failed = s.not(both_succeeded);
     let violation = s.or2(failed, different);
     s.assert(domain);
+    for guard in engine.dispatch_guards {
+        s.assert(guard);
+    }
     s.assert(violation);
     let model = match s.check_sat() {
         SolveResult::Unsat(UnsatCert::SmtUnsat) => {
@@ -861,6 +864,7 @@ struct Engine<'a> {
     pure_funs: BTreeMap<PremiseId, sat_smt::FunId>,
     pure_consts: BTreeMap<PremiseId, Term>,
     entropy_draws: BTreeMap<(Stream, usize), Term>,
+    dispatch_guards: Vec<Term>,
     aux_counter: usize,
 }
 
@@ -882,6 +886,7 @@ impl<'a> Engine<'a> {
             pure_funs: BTreeMap::new(),
             pure_consts: BTreeMap::new(),
             entropy_draws: BTreeMap::new(),
+            dispatch_guards: Vec::new(),
             aux_counter: 0,
         }
     }
@@ -1529,8 +1534,10 @@ impl<'a> Engine<'a> {
                                 let sp_info = stack_pointer.and_then(|sp| {
                                     state.registers.get(&sp).copied().map(|before| (sp, before, *stack_adjust))
                                 });
+                                let mut in_set = self.s.ff();
                                 for (target_addr, target_body) in targets.iter() {
                                     let matches = equals_u64(&mut self.s, target_term, target_addr.pc);
+                                    in_set = self.s.or2(in_set, matches);
                                     let path = self.s.and2(state.path, matches);
                                     if is_false(&self.s, path) {
                                         continue;
@@ -1565,6 +1572,9 @@ impl<'a> Engine<'a> {
                                         self.spend(work)?;
                                     }
                                 }
+                                let not_reached = self.s.not(state.path);
+                                let guard = self.s.or2(not_reached, in_set);
+                                self.dispatch_guards.push(guard);
                                 continue;
                             }
                         }
