@@ -1056,6 +1056,14 @@ impl<'a> Engine<'a> {
                         let thumb_mask = s.bv_u64(!1u64, lr_w);
                         let mask = s.ite(is_thumb, thumb_mask, arm_mask);
                         let expected_pc = s.bvand(raw_lr, mask);
+                        let target_w = s.width(target);
+                        let expected_pc = if target_w > lr_w {
+                            s.zext(expected_pc, target_w - lr_w)
+                        } else if target_w < lr_w {
+                            s.extract(expected_pc, target_w - 1, 0)
+                        } else {
+                            expected_pc
+                        };
                         let pc_ok = s.eq(target, expected_pc);
                         let sp_ok = s.eq(state.registers[&sp], self.initial[&sp]);
                         let valid = s.and(&[mode_ok, pc_ok, sp_ok]);
