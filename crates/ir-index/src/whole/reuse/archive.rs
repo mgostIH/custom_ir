@@ -1,4 +1,4 @@
-//! V26 stores common evidence once. A reference is only an encoding: its
+//! Store common evidence once. A reference is only an encoding: its
 //! expansion must pass the same pre-join validation and result digest as a
 //! standalone component. Never infer SCC facts from the joined row.
 use super::*;
@@ -60,9 +60,9 @@ struct Uses<'a>(#[serde(with = "pairs")] &'a BTreeMap<Address, CallerUse>);
 #[derive(Debug, Deserialize)]
 struct OwnedUses(#[serde(with = "pairs")] BTreeMap<Address, CallerUse>);
 
-type BorrowedMember<'a> = Member<Evidence<crate::summary::WireComponentRef<'a>, (Pc, &'a str, crate::summary::ArchiveNotes<'a>)>, &'a Edges,
+type BorrowedMember<'a> = Member<Evidence<crate::summary::WireComponentRef<'a>, Pc>, &'a Edges,
     &'a Option<Collected>, Evidence<&'a Option<ExportSummary>, usize>>;
-type OwnedMember = Member<Evidence<Box<crate::summary::WireComponent>, (Pc, String, crate::summary::SourceAuthority)>, Edges,
+type OwnedMember = Member<Evidence<Box<crate::summary::WireComponent>, Pc>, Edges,
     Option<Collected>, Evidence<Option<ExportSummary>, usize>>;
 #[derive(Debug, Serialize)]
 pub(crate) struct Borrowed<'a>(Component<&'a str, &'a InputDigests, BorrowedMember<'a>, Uses<'a>, &'a [Passed]>);
@@ -73,8 +73,8 @@ impl SccRecord {
     pub(crate) fn archive<'a>(&'a self, rows: &[&PublishedSummary], exports: &BTreeMap<Pc, (usize, &ExportSummary)>) -> Borrowed<'a> {
         let members = self.members.iter().map(|m| {
             let f = &m.row;
-            let row = if rows.binary_search_by_key(&f.entry, |r| r.entry).is_ok_and(|i| f.shares_payload(rows[i])) {
-                Evidence::Shared((f.entry, f.name.as_str(), crate::summary::ArchiveNotes::member(f)))
+            let row = if rows.binary_search_by_key(&f.entry, |r| r.entry).is_ok_and(|i| f == rows[i].component() && rows[i].has_unprojected_calls()) {
+                Evidence::Shared(f.entry)
             } else { Evidence::Inline(crate::summary::WireComponentRef(f)) };
             let export = match (m.export.as_ref(), exports.get(&f.entry)) {
                 (Some(summary), Some(&(i, published))) if published == summary => Evidence::Shared(i),
@@ -94,13 +94,16 @@ impl Owned {
         for m in data.members {
             // Bound expansion before cloning. No published row or export may
             // supply more than one member per independently checked partition.
-            let entry = match &m.row { Evidence::Inline(row) => row.0.entry, Evidence::Shared((entry, ..)) => *entry };
+            let entry = match &m.row { Evidence::Inline(row) => row.0.entry, Evidence::Shared(entry) => *entry };
             if !seen.insert(entry) { return Err(format!("two component records list member {entry}")); }
             let row = match m.row {
                 Evidence::Inline(row) => row.0,
-                Evidence::Shared((_, name, diagnostics)) => {
+                Evidence::Shared(entry) => {
                     let i = rows.binary_search_by_key(&entry, |r| r.entry).map_err(|_| "missing shared replay row")?;
-                    diagnostics.decode_shared(name, &rows[i])?
+                    if !rows[i].has_unprojected_calls() {
+                        return Err(format!("shared replay member {entry} has projected call facts"));
+                    }
+                    rows[i].component().clone()
                 }
             };
             let export = match m.export {

@@ -1144,7 +1144,12 @@ mod ports {
 #[derive(Default)]
 struct SourceRows {
     bodies: Vec<(Pc, String)>,
-    restricted: BTreeMap<Pc, ReadAuthority>,
+    authority: SourceAuthority,
+}
+
+#[derive(Default)]
+struct SourceAuthority {
+    by_entry: BTreeMap<Pc, ReadAuthority>,
 }
 
 impl PublishedSummary {
@@ -1479,7 +1484,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 29;
+pub const CURRENT_SCHEMA_VERSION: u32 = 30;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1494,10 +1499,6 @@ const MAX_ACCESS_PLACES: u8 = 4;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 4 * 1024 * 1024;
-/// Extra bytes for the trailer beyond [`MAX_INDEX_BYTES`]. A trailer marker
-/// exists only for a row within a few bytes of [`MAX_RECORD_BYTES`], so at most
-/// 128 fit in the rows' budget; each takes under 32 bytes.
-const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1519,13 +1520,7 @@ enum Record<H, A, O, F, E, C, D, P, N = String> {
     /// Consecutive fragments of one oversized component record. No replay
     /// evidence may be dropped to make an optional cache row fit.
     ComponentPart { json: String, last: bool },
-    End {
-        objects: usize,
-        functions: usize,
-        /// Rows whose `delegation_truncated` marker alone would not fit the record limit.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        delegation_truncated: Vec<Pc>,
-    },
+    End { objects: usize, functions: usize },
 }
 
 /// Image exports. Only an explicit summary build is eligible for linking.
@@ -1709,33 +1704,31 @@ struct RequiredSlots {
 
 /// Optional evidence never stops a row from publishing. Drop exact address
 /// operands and call argument values before reducing delegated witnesses.
-/// Delegated witnesses shrink by per-field depth, then their notes shrink
-/// to the bare marker. If even the typed marker does not fit, the second
-/// result is true and [`Index::write`] puts the mark in the trailer.
-/// A row whose primary content is still too large fails to publish.
-fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> (Cow<'a, PublishedSummary>, bool) {
-    if fits_record(summary) {
-        return (Cow::Borrowed(summary), false);
-    }
+/// Delegated witnesses shrink by per-field depth. The required component
+/// flag is the only truncation marker, even at the exact byte limit.
+fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> Cow<'a, PublishedSummary> {
+    if fits_record(summary) { return Cow::Borrowed(summary); }
     let mut fitted = summary.clone();
     // Optional abstention notes must never displace analysis evidence.
+    let keep = |d: &str| !matches!(d.split_once(' '),
+        Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _)));
     let before = fitted.diagnostics().len();
-    fitted.publication_notes().retain(|d| !matches!(d.split_once(' '),
-        Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _))));
-    if before != fitted.diagnostics().len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    fitted.publication_notes().retain(|d| keep(d));
+    let removed_component = fitted.retain_component_notes(keep);
+    if (before != fitted.diagnostics().len() || removed_component) && fits_record(&fitted) { return Cow::Owned(fitted); }
     if !fitted.joined().flow_losses.is_empty() {
         fitted.joined_mut().flow_losses.clear();
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if !fitted.local().field_deps.is_empty() {
         fitted.fit_local().field_deps.clear();
         fitted.fit_local().field_deps_truncated = true;
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if !fitted.local().param_fields.is_empty() && !required.layouts.contains(&summary.entry) {
         fitted.fit_local().param_fields.clear();
         fitted.fit_local().param_fields_truncated = true;
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if !fitted.joined().method_slots.is_empty() {
         fitted.joined_mut().method_slots.retain(|&(table,slot)| required.methods.contains(&(summary.entry,table,slot)));
@@ -1751,55 +1744,42 @@ fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> (C
             if let Some(site) = site { site.clear_receiver_scan(); }
             false
         });
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if !fitted.local().data_refs.is_empty() {
         fitted.fit_local().data_refs.clear();
         fitted.fit_local().data_refs_truncated = true;
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if fitted.joined().calls.iter().any(|edge| !edge.args.is_empty()) {
         for edge in &mut fitted.joined_mut().calls { edge.args.clear(); }
         fitted.fit_local().call_args_truncated = true;
-        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
-    if fitted.failure().is_some() { return (Cow::Owned(fitted), false); }
+    // Prose must not displace delegated witnesses or set the typed flag.
+    if !fitted.diagnostics().is_empty() || !fitted.component().diagnostics().is_empty() {
+        fitted.clear_diagnostics();
+        if fits_record(&fitted) { return Cow::Owned(fitted); }
+    }
+    if fitted.local().delegated_accesses.is_empty() { return Cow::Owned(fitted); }
     let all = std::mem::take(&mut fitted.fit_local().delegated_accesses);
-    // Every path below drops a witness or a truncation note.
-    fitted.set_truncated(true);
-    if !all.is_empty() {
-        let mut ranks = BTreeMap::<_, usize>::new();
-        let rank: Vec<usize> = all.iter().map(|d| {
-            let rank = ranks.entry((d.access.base, d.access.offset, d.access.width, d.access.write)).or_default();
-            *rank += 1;
-            *rank
-        }).collect();
-        let keep = |depth: usize| all.iter().zip(&rank).filter(|&(_, &r)| r <= depth).map(|(d, _)| d.clone()).collect();
-        let note = |omitted: usize| format!("{VIA_CALL_TRUNCATED}: omitted {omitted} more delegated witnesses \
-            so the record fits the index record limit");
-        // Search with the longest possible note in place; the final count is no longer.
-        fitted.publication_notes().push(note(all.len()));
-        let (mut fits, mut over) = (0, rank.iter().copied().max().unwrap_or(0));
-        while fits + 1 < over {
-            let depth = (fits + over) / 2;
-            fitted.fit_local().delegated_accesses = keep(depth);
-            if fits_record(&fitted) { fits = depth } else { over = depth }
-        }
-        fitted.fit_local().delegated_accesses = keep(fits);
-        let omitted = all.len() - fitted.local().delegated_accesses.len();
-        *fitted.publication_notes().last_mut().expect("note pushed above") = note(omitted);
+    fitted.truncate_delegations();
+    let mut ranks = BTreeMap::<_, usize>::new();
+    let rank: Vec<usize> = all.iter().map(|d| {
+        let rank = ranks.entry((d.access.base, d.access.offset, d.access.width, d.access.write)).or_default();
+        *rank += 1;
+        *rank
+    }).collect();
+    let (mut fits, mut over) = (0, rank.iter().copied().max().expect("nonempty witnesses"));
+    while fits + 1 < over {
+        let depth = (fits + over) / 2;
+        let kept = &mut fitted.fit_local().delegated_accesses;
+        kept.clear();
+        kept.extend(all.iter().zip(&rank).filter(|&(_, &r)| r <= depth).map(|(d, _)| d.clone()));
+        if fits_record(&fitted) { fits = depth } else { over = depth }
     }
-    if !fits_record(&fitted) {
-        if !all.is_empty() { fitted.publication_notes().pop(); }
-        fitted.publication_notes().push(VIA_CALL_TRUNCATED.into());
-        if !fits_record(&fitted) {
-            fitted.publication_notes().retain(|note| !note.starts_with(VIA_CALL_TRUNCATED));
-        }
-    }
-    let trailer = !fits_record(&fitted);
-    fitted.set_truncated(!trailer);
-    fitted.publication_notes().sort();
-    (Cow::Owned(fitted), trailer)
+    fitted.fit_local().delegated_accesses = all.into_iter().zip(rank).filter_map(|(d, r)| (r <= fits).then_some(d)).collect();
+    Cow::Owned(fitted)
 }
 
 /// Framed bytes parsed as one batch.
@@ -1823,8 +1803,7 @@ struct Records<R, T = OwnedRecord> {
     jobs: usize,
     line: usize,
     remaining: usize,
-    /// Each parsed line with the byte budget left after it.
-    ready: std::collections::VecDeque<(Result<T, String>, usize)>,
+    ready: std::collections::VecDeque<Result<T, String>>,
     stop: Option<Stop>,
     /// Bytes of an unfinished line were read before the stop.
     partial: bool,
@@ -1833,17 +1812,13 @@ struct Records<R, T = OwnedRecord> {
 
 impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
     fn new(input: R) -> Self {
-        // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
-        // trailer may use the extra allowance.
-        Self { input, jobs: archive_jobs(), line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None,
+        Self { input, jobs: archive_jobs(), line: 1, remaining: MAX_INDEX_BYTES, ready: Default::default(), stop: None,
             partial: false, end: false, parse: |bytes| serde_json::from_slice(bytes) }
     }
 
-    fn next(&mut self) -> Result<Option<(T, usize)>, String> {
+    fn next(&mut self) -> Result<Option<T>, String> {
         loop {
-            if let Some((record, remaining)) = self.ready.pop_front() {
-                return record.map(|record| Some((record, remaining)));
-            }
+            if let Some(record) = self.ready.pop_front() { return record.map(Some); }
             match self.stop.take() {
                 Some(Stop::Io(error) | Stop::Frame(error)) => return Err(error),
                 Some(Stop::Records) => return Err("index exceeds total record limit".into()),
@@ -1895,7 +1870,7 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
                 Ok(_) if bytes.last() != Some(&b'\n') => Stop::Frame(format!("unterminated index record at line {}", self.line)),
                 Ok(n) => {
                     self.remaining -= n;
-                    lines.push((start..bytes.len(), self.line, self.remaining));
+                    lines.push((start..bytes.len(), self.line));
                     self.line += 1;
                     if self.line == 2 || bytes[start..].starts_with(br#"{"kind":"end""#) { break; }
                     continue;
@@ -1905,7 +1880,7 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
             break;
         }
         let decode = self.parse;
-        let parse = |(range, line, _): &(Range<usize>, usize, usize)| {
+        let parse = |(range, line): &(Range<usize>, usize)| {
             let bytes = &bytes[range.clone()];
             decode(bytes).or_else(|error| {
                 if *line == 1 {
@@ -1921,7 +1896,7 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
             })
         };
         let parsed = ordered_map(lines.len(), self.jobs, |i| parse(&lines[i]));
-        self.ready.extend(parsed.into_iter().zip(lines.iter().map(|&(_, _, remaining)| remaining)));
+        self.ready = parsed.into();
     }
 }
 
@@ -1956,16 +1931,10 @@ impl Index {
     }
 
     fn fitted_with_jobs(&self, jobs: usize) -> Cow<'_, Self> {
-        // The trailer and diagnostic both imply the typed flag on read.
         let fits = ordered_map(self.functions.len(), jobs, |i| fits_record(&self.functions[i]));
         if fits.into_iter().all(|ok| ok) { return Cow::Borrowed(self); }
         let required = self.required_slots();
-        let mut functions: Vec<_> = self.functions.iter().map(|f| {
-            let (row, trailer) = fit_record(f, &required);
-            let mut row = row.into_owned();
-            if trailer { row.set_truncated(true); }
-            row
-        }).collect();
+        let mut functions: Vec<_> = self.functions.iter().map(|f| fit_record(f, &required).into_owned()).collect();
         if let Some((_,abi)) = query::register_model(&self.header) {
             numeric::refit(&mut functions,abi);
         }
@@ -2022,9 +1991,7 @@ impl Index {
         }
         self.validate(jobs)?;
         let published = self.fitted_with_jobs(jobs);
-        let was_fitted = matches!(published, Cow::Owned(_));
-        if was_fitted { published.validate(jobs)?; }
-        let mut trailer = Vec::new();
+        if matches!(published, Cow::Owned(_)) { published.validate(jobs)?; }
         let mut functions: Vec<_> = published.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
@@ -2041,12 +2008,7 @@ impl Index {
             record(&mut out, &mut buffer, &mut remaining, Record::FunctionAlias { name, entry: *entry })?;
         }
         for &data in &functions {
-            let mut row = Cow::Borrowed(data);
-            if was_fitted && data.delegation_truncated() && !fits_record(data) {
-                trailer.push(data.entry);
-                row.to_mut().set_truncated(false);
-            }
-            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &row })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data })?;
         }
         if !self.linked_dispatch.is_empty() {
             record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch {
@@ -2110,10 +2072,8 @@ impl Index {
                 }
             }
         }
-        // Markers moved off oversize rows never compete with the rows for bytes.
-        remaining += TRAILER_ALLOWANCE;
         record(&mut out, &mut buffer, &mut remaining, Record::End {
-            objects: self.objects.len(), functions: self.functions.len(), delegation_truncated: trailer,
+            objects: self.objects.len(), functions: self.functions.len(),
         })?;
         out.flush().map_err(|e| e.to_string())
     }
@@ -2133,22 +2093,22 @@ impl Index {
         }
     }
 
-    /// Project source markers for the reverse dependency check without
+    /// Project source authority for the reverse dependency check without
     /// deserializing unrelated code, numeric evidence or replay records.
     fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, SourceRows), String> {
         use serde::de::IgnoredAny;
         #[derive(Deserialize)]
-        struct SourceRow {
-            entry: Pc,
-            name: String,
-            failure: Option<IgnoredAny>,
-            #[serde(default)]
-            effects: EffectFlags,
-            #[serde(default)]
-            out_writes: Vec<IgnoredAny>,
-            #[serde(default, rename = "diagnostics")]
-            access: summary::SourceAuthority,
-        }
+        struct SourceRow { entry: Pc, name: String, component: SourceComponent }
+        #[derive(Deserialize)]
+        struct SourceComponent { read_authority: ReadAuthority, result: SourceResult }
+        // A projection rather than an internally tagged enum: skip unrelated
+        // large payloads in place instead of buffering each function's facts.
+        #[derive(Deserialize)]
+        struct SourceResult { kind: String, body: Option<SourceBody>, out_writes: Option<IgnoredAny> }
+        #[derive(Deserialize)]
+        struct SourceBody { machine: SourceMachine }
+        #[derive(Deserialize)]
+        struct SourceMachine { #[serde(default)] effects: EffectFlags }
         type Metadata = Record<Header, Annotations, ObjectName, Option<SourceRow>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
         fn metadata(bytes: &[u8]) -> serde_json::Result<Metadata> {
             // Avoid buffering the large function and replay payloads. Never
@@ -2170,7 +2130,7 @@ impl Index {
         fn first(input: impl BufRead) -> Result<(Index, String, SourceRows), String> {
             let mut rows = Records::<_,Metadata>::new(input);
             rows.parse = metadata;
-            let Some((Record::Header { version, header, annotations, query_digest: proof }, _)) = rows.next()? else {
+            let Some(Record::Header { version, header, annotations, query_digest: proof }) = rows.next()? else {
                 return Err("missing index header".into());
             };
             check_schema_version(version)?;
@@ -2178,9 +2138,13 @@ impl Index {
             let mut index = Index { version, header, annotations, ..Default::default() };
             let mut count = 0;
             loop {
-                let (r,_) = rows.next()?.ok_or("missing index trailer")?;
-                match r {
-                    Record::End { .. } => break,
+                match rows.next()?.ok_or("missing index trailer")? {
+                    Record::End { functions, objects } => {
+                        if functions != marked.bodies.len() || objects != index.objects.len() {
+                            return Err("index trailer counts do not match records".into());
+                        }
+                        break;
+                    }
                     Record::LinkedDispatch { tables, entries } => {
                         if tables.is_empty() || !index.linked_dispatch.is_empty() { return Err("empty or duplicate linked dispatch record".into()); }
                         index.linked_dispatch = tables;
@@ -2199,14 +2163,25 @@ impl Index {
                     }
                     Record::Header { .. } => return Err("repeated index header".into()),
                     Record::Function { data: Some(row) } => {
-                        marked.bodies.push((row.entry, row.name));
-                        let authority = row.access.authority;
+                        let SourceComponent { read_authority: authority, result } = row.component;
                         validate_authority(authority, &index.header.semantic_contract)?;
-                        if authority != ReadAuthority::Numeric {
-                            if !row.out_writes.is_empty() { return Err("out-write from restricted executable reads".into()); }
-                            if authority.is_opaque() { validate_boundary(row.entry, row.failure.is_some(), &row.effects)?; }
-                            marked.restricted.insert(row.entry, authority);
+                        match (result.kind.as_str(), authority) {
+                            ("complete", ReadAuthority::Numeric) | ("failed", _) |
+                            ("bound_dispatch", ReadAuthority::BoundDispatchOnly) |
+                            ("unbound_static", ReadAuthority::UnboundStaticOnly) => {}
+                            ("opaque", ReadAuthority::OpaqueStaticCalls) => {
+                                let body = result.body.ok_or("missing opaque source body")?;
+                                validate_boundary(row.entry, false, &body.machine.effects)?;
+                            }
+                            _ => return Err(format!("read_authority disagrees with component result at {}", row.entry)),
                         }
+                        if authority != ReadAuthority::Numeric && result.out_writes.is_some() {
+                            return Err("out-write from restricted executable reads".into());
+                        }
+                        if marked.authority.by_entry.insert(row.entry, authority).is_some() {
+                            return Err(format!("duplicate index function entry {}", row.entry));
+                        }
+                        marked.bodies.push((row.entry, row.name));
                     }
                     Record::Object { data } => index.objects.push(data),
                     Record::Function { data: None } | Record::Reuse { .. } | Record::Component { .. }
@@ -2229,29 +2204,22 @@ impl Index {
         let mut records = Records::<_>::new(input);
         records.jobs = jobs;
         records.parse = decode_record;
-        let within_rows = |remaining: usize| {
-            if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
-        };
-        let Some((Record::Header { version, header, annotations, query_digest }, remaining)) = records.next()? else {
+        let Some(Record::Header { version, header, annotations, query_digest }) = records.next()? else {
             return Err("missing index header".into());
         };
-        within_rows(remaining)?;
         check_schema_version(version)?;
         let mut index = Self { header, annotations, version, ..Self::default() };
         // How many export and component records the heads announce.
         let (mut exports, mut components) = (0, 0);
         let mut fragments = String::new();
-        // A shared pre-join row must see the published marker even when
-        // fitting moved it into the trailer. Keep both partitions encoded
-        // until all function rows have their canonical flags.
+        // Resolve references only after all published rows and exports are known.
         let mut pending = [Vec::new(), Vec::new()];
         let mut partition = 0;
         for line in 2.. {
-            let Some((record, remaining)) = records.next()? else {
+            let Some(record) = records.next()? else {
                 return Err("missing index trailer".into());
             };
             let record = if let Record::ComponentPart { json,last } = record {
-                within_rows(remaining)?;
                 if json.is_empty() || fragments.len() + json.len() > MAX_COMPONENT_BYTES {
                     return Err("invalid reusable component extent".into());
                 }
@@ -2268,19 +2236,15 @@ impl Index {
             match record {
                 Record::ComponentPart { .. } => unreachable!("reassembled above"),
                 Record::Object { data } => {
-                    within_rows(remaining)?;
                     index.objects.push(data);
                 }
                 Record::Function { data } => {
-                    within_rows(remaining)?;
                     index.functions.push(data);
                 }
                 Record::FunctionAlias { name, entry } => {
-                    within_rows(remaining)?;
                     index.function_aliases.push((name, entry));
                 }
                 Record::Exports { image, summaries_included, symbols, tables } => {
-                    within_rows(remaining)?;
                     if index.exports.is_some() {
                         return Err("index carries two export tables".into());
                     }
@@ -2288,7 +2252,6 @@ impl Index {
                     index.exports = Some(ExportTable { image, summaries_included, symbols: Vec::new(), tables });
                 }
                 Record::LinkedDispatch { tables, entries } => {
-                    within_rows(remaining)?;
                     if tables.is_empty() || !index.linked_dispatch.is_empty() {
                         return Err("empty or duplicate linked dispatch record".into());
                     }
@@ -2296,7 +2259,6 @@ impl Index {
                     index.linked_dispatch_entries = entries;
                 }
                 Record::Export { data } => {
-                    within_rows(remaining)?;
                     let table = index.exports.as_mut().ok_or("an export record precedes its table's head")?;
                     if table.symbols.len() == exports {
                         return Err("more export records than the table's head announces".into());
@@ -2304,7 +2266,6 @@ impl Index {
                     table.symbols.push(data);
                 }
                 Record::Reuse { leaf, fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
-                    within_rows(remaining)?;
                     let table = ReuseTable {
                         fingerprint, schedule, evicted, evaluations_refused, components: Vec::new(), leaf: None,
                     };
@@ -2321,31 +2282,18 @@ impl Index {
                     partition = usize::from(leaf);
                 }
                 Record::Component { data } => {
-                    within_rows(remaining)?;
                     if index.reuse.is_none() { return Err("a component record precedes its table's head".into()); }
                     if pending[partition].len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
                     pending[partition].push(data);
                 }
-                Record::End { objects, functions, delegation_truncated } => {
+                Record::End { objects, functions } => {
                     if objects != index.objects.len() || functions != index.functions.len()
                         || index.exports.as_ref().is_some_and(|table| table.symbols.len() != exports)
                         || pending[partition].len() != components
                     {
                         return Err("index trailer counts do not match records".into());
-                    }
-                    if !delegation_truncated.is_empty() {
-                        let rows: BTreeMap<Pc, usize> =
-                            index.functions.iter().enumerate().map(|(n, f)| (f.entry, n)).collect();
-                        for entry in delegation_truncated {
-                            let row = rows.get(&entry)
-                                .ok_or_else(|| format!("index trailer marks unindexed function {entry}"))?;
-                            if index.functions[*row].delegation_truncated() {
-                                return Err(format!("index marks function {entry} truncated twice"));
-                            }
-                            index.functions[*row].set_truncated(true);
-                        }
                     }
                     if records.trailing()? {
                         return Err("unexpected bytes after index trailer".into());

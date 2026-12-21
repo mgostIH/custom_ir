@@ -4,19 +4,38 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cert_round import b1_waves, left_jobs_for, soundness
+from cert_round import b1_waves, inventory, left_jobs_for, soundness
 
 
 class SiteSoundness(unittest.TestCase):
     @staticmethod
-    def archive(path, sites):
+    def archive(path, sites, version=29, *, entry=100, count=0, returns=(), kind='complete',
+                truncated=False, trailer_truncated=()):
+        data = {'entry': [0, entry]}
+        local = {'machine_returns': count, 'machine_return_sites': returns}
+        joined = {'indirect_sites': [
+            {'kind': 'computed_call', 'source': [0, 104], 'block': block,
+             'completeness': 'exhaustive' if targets else 'open', 'targets': targets}
+            for block, targets in sites]}
+        end = {'kind': 'end', 'functions': 1}
+        if version == 29:
+            data.update({'failure': 'limit'} if kind == 'failed' else {**local, **joined})
+            if truncated:
+                data['delegation_truncated'] = True
+            if trailer_truncated:
+                end['delegation_truncated'] = list(trailer_truncated)
+        else:
+            result = {'kind': kind}
+            if kind == 'failed':
+                result.update(failure='limit', retained={})
+                joined = {}
+            else:
+                result.update(body={'local': local, 'machine': {}})
+            data.update(component={'result': result, 'delegation_truncated': truncated}, joined=joined)
         rows = [
-            {'kind': 'header', 'version': 28, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
-            {'kind': 'function', 'data': {'entry': [0, 100], 'indirect_sites': [
-                {'kind': 'computed_call', 'source': [0, 104], 'block': block,
-                 'completeness': 'exhaustive' if targets else 'open', 'targets': targets}
-                for block, targets in sites]}},
-            {'kind': 'end', 'functions': 1},
+            {'kind': 'header', 'version': version, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
+            {'kind': 'function', 'data': data},
+            end,
         ]
         with gzip.open(path, 'wt') as stream:
             for row in rows:
@@ -25,7 +44,49 @@ class SiteSoundness(unittest.TestCase):
 
     def compare(self, before, after):
         with tempfile.TemporaryDirectory() as folder:
-            return soundness(self.archive(Path(folder) / 'before', before), self.archive(Path(folder) / 'after', after))
+            return soundness(self.archive(Path(folder) / 'before', before), self.archive(Path(folder) / 'after', after, 30))
+
+    def test_v29_and_v30_have_identical_canonical_inventories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for kind in ('complete', 'opaque', 'bound_dispatch', 'unbound_static', 'failed'):
+                with self.subTest(kind=kind):
+                    kwargs = dict(count=3, returns=[[1, 120], [1, 120]], kind=kind)
+                    sites = [(4, [[1, 200]]), (7, [])]
+                    old = self.archive(Path(folder) / 'old', sites, 29, **kwargs)
+                    new = self.archive(Path(folder) / 'new', sites, 30, **kwargs)
+                    self.assertEqual(inventory(old)[1:], inventory(new)[1:])
+                    result = soundness(old, new)
+                    self.assertEqual(result['candidate']['machine_returns'], 0 if kind == 'failed' else 3)
+
+    def test_inventory_additions_are_not_silent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = self.archive(Path(folder) / 'old', [], 29)
+            for label, kwargs in [('function entries', dict(entry=101)), ('machine_returns', dict(count=1)),
+                                  ('machine_return_sites', dict(returns=[[1, 120]])), ('indirect_sites', dict(sites=[(3, [])]))]:
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, label):
+                    soundness(old, self.archive(Path(folder) / 'new', kwargs.pop('sites', []), 30, **kwargs))
+
+    def test_v29_trailer_truncation_matches_v30_component_flag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = self.archive(Path(folder) / 'old', [], 29, trailer_truncated=[[0, 100]])
+            new = self.archive(Path(folder) / 'new', [], 30, truncated=True)
+            self.assertEqual(inventory(old)[1:], inventory(new)[1:])
+            soundness(old, new)
+            with self.assertRaisesRegex(ValueError, 'changed delegation_truncated'):
+                soundness(old, self.archive(Path(folder) / 'untrunc', [], 30, truncated=False))
+
+    def test_failure_flip_on_empty_function_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = self.archive(Path(folder) / 'old', [], 29, kind='complete')
+            new = self.archive(Path(folder) / 'new', [], 30, kind='failed')
+            with self.assertRaisesRegex(ValueError, 'changed failed entries'):
+                soundness(old, new)
+
+    def test_rejects_unknown_schemas(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for version in (28, 31):
+                with self.assertRaisesRegex(ValueError, 'invalid header'):
+                    inventory(self.archive(Path(folder) / 'bad', [], version))
 
     def test_same_pc_siblings_cannot_exchange_closed_and_open(self):
         with self.assertRaisesRegex(ValueError, 'lost Exhaustive.*open_to_exhaustive.*1'):

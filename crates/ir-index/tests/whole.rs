@@ -360,7 +360,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
         let mut forged = serde_json::to_value(&*row).expect("row");
-        forged["effects"]["unknown_read"] = false.into();
+        forged["component"]["result"]["body"]["machine"]["effects"]["unknown_read"] = false.into();
         *row = serde_json::from_value(forged).expect("wire shape");
         let refused = |index: &Index| {
             let mut tampered = Vec::new();
@@ -373,7 +373,7 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
             let mut forged = serde_json::to_value(&*row).expect("row");
             let mut access = row.local().delegated_accesses[0].access.clone();
             access.places = 2;
-            forged["delegated_accesses"][0][4][0][0] = serde_json::json!({"A": access});
+            forged["component"]["result"]["body"]["local"]["delegated_accesses"][0][4][0][0] = serde_json::json!({"A": access});
             *row = serde_json::from_value(forged).expect("wire shape");
             assert!(refused(&cold).contains("placed-access count"));
         }
@@ -1443,7 +1443,7 @@ fn borrowed(programs: &[(u64, String)]) -> Vec<(u64, &str)> {
 fn without_caller_observations(row: &PublishedSummary) -> serde_json::Value {
     let mut value = serde_json::to_value(row).expect("row");
     for key in ["caller_ranges", "caller_arguments", "caller_arguments_incomplete", "caller_dead"] {
-        value.as_object_mut().expect("row").remove(key);
+        value["joined"].as_object_mut().expect("joined").remove(key);
     }
     value
 }
@@ -1499,7 +1499,10 @@ fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() ->
             assert!(cut.local().delegated_accesses.iter().all(|w| full.local().delegated_accesses.contains(w)));
             let primary = |f: &PublishedSummary| {
                 let mut row = serde_json::to_value(f).expect("row");
-                for field in ["delegated_accesses", "delegation_truncated", "diagnostics"] { row.as_object_mut().unwrap().remove(field); }
+                row.as_object_mut().unwrap().remove("publication_diagnostics");
+                let component = &mut row["component"];
+                component["result"]["body"]["local"].as_object_mut().unwrap().remove("delegated_accesses");
+                for field in ["delegation_truncated", "diagnostics"] { component.as_object_mut().unwrap().remove(field); }
                 row
             };
             assert!(cut.delegation_truncated() && !full.delegation_truncated(), "{limits:?}");

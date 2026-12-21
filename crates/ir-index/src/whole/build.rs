@@ -212,12 +212,6 @@ pub(super) fn build_once(
     let known_entry = |a: Address| directory.function_index(a).is_some() && !rejected_seeds.contains(&a);
     let depends_on_declarations = |entry| directory.component_of_addr(entry)
         .is_some_and(|id| directory.is_declared_dependency(id));
-    let digests = worklist::replay::digests(worklist::replay::DigestContext {
-        fingerprint, options, abi, limits, catalog: &catalog, addresses: &addresses,
-        graph: &graph, through: &through, demands: &demands, bounded_returns: &bounded_returns,
-        rejected_seeds: &rejected_seeds, trampolines: &trampolines, linked_tables, image, initial_data,
-        numeric: numeric.as_ref(), catalog_coverage, track_sizes,
-    })?;
     // Failure removes unsourced canonical calls. Only retained machine
     // edges can witness a boundary in a failed row, including on replay.
     let failed_boundary = |item: &CatalogEntry| item.edges.iter().any(|e| e.wire.kind.is_direct()
@@ -237,6 +231,12 @@ pub(super) fn build_once(
             }
         }
     }
+    let digests = worklist::replay::digests(worklist::replay::DigestContext {
+        fingerprint, options, abi, limits, catalog: &catalog, addresses: &addresses,
+        graph: &graph, through: &through, demands: &demands, bounded_returns: &bounded_returns,
+        rejected_seeds: &rejected_seeds, trampolines: &trampolines, linked_tables, image, initial_data,
+        numeric: numeric.as_ref(), catalog_coverage, track_sizes,
+    })?;
     let worklist::replay::PreparedReplay { schedule, call_sites, plan, replayed_lookups, replaying,
         same_build, declined } = worklist::replay::prepare(worklist::replay::ReplayContext {
             options, abi, catalog: &catalog, graph: &graph, addresses: &addresses,

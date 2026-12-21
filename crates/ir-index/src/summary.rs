@@ -14,6 +14,10 @@
 //! fn fake() -> ComponentSummary { Default::default() }
 //! ```
 //! ```compile_fail
+//! use ir_index::summary::ComponentSummary;
+//! fn decode(bytes: &[u8]) -> ComponentSummary { serde_json::from_slice(bytes).unwrap() }
+//! ```
+//! ```compile_fail
 //! use ir_index::summary::*;
 //! fn grant(row: &mut PublishedSummary) {
 //!     row.component = panic!("replace checked component");
@@ -32,10 +36,10 @@ use std::{ops::Deref, sync::{Arc, LazyLock}};
 use ir_core::provenance::Address;
 
 mod wire;
-pub(crate) use wire::{SourceAuthority, Notes as ArchiveNotes, WireComponent, WireComponentRef,
-    serialize_component, deserialize_component, is_reserved_token};
+pub(crate) use wire::{WireComponent, WireComponentRef, serialize_component, deserialize_component};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadAuthority {
     Numeric,
     OpaqueStaticCalls,
@@ -56,7 +60,7 @@ impl ReadAuthority {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FunctionIdentity {
     pub entry: Pc,
     pub name: String,
@@ -64,7 +68,7 @@ pub struct FunctionIdentity {
     pub ops: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RetainedMachineEvidence {
     pub local_unresolved: bool,
     /// Source PCs where discovery stopped at an indirect-analysis limit.
@@ -248,7 +252,7 @@ pub struct JoinedEvidence {
     pub proved_receipt_callers: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct ComponentNotes(pub(crate) Vec<String>);
 
 /// The sorted public projection, including the component's own notes.
@@ -463,7 +467,7 @@ pub(crate) fn fail_component(identity: FunctionIdentity, authority: ReadAuthorit
     failed_member(identity, authority, retained, notes, error)
 }
 
-// Machine evidence in a V29 row is already finalized. Do not repair or
+// Archived machine evidence is already finalized. Do not repair or
 // overwrite it at decode: malformed evidence must reach the validator.
 fn failed_member(identity: FunctionIdentity, authority: ReadAuthority, retained: RetainedMachineEvidence,
     notes: ComponentNotes, error: String) -> ComponentSummary {
@@ -508,14 +512,14 @@ pub(crate) fn analyze_component(members: Box<[ComponentSummary]>, uses: CallerUs
     Ok(AnalyzedComponent { members, uses, passed, resources })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct JoinedFacts {
     evidence: JoinedEvidence,
     // Absent when every machine site survived the join.
     projected: Option<trace::CallFacts>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedSummary {
     component: Arc<ComponentSummary>,
     joined: JoinedFacts,
@@ -606,7 +610,17 @@ impl PublishedSummary {
     pub fn joined(&self) -> &JoinedEvidence { &self.joined.evidence }
     pub(crate) fn joined_mut(&mut self) -> &mut JoinedEvidence { &mut self.joined.evidence }
     pub(crate) fn publication_notes(&mut self) -> &mut Vec<String> { &mut self.notes.0 }
-    pub(crate) fn set_truncated(&mut self, value: bool) { Arc::make_mut(&mut self.component).delegation_truncated = value; }
+    pub(crate) fn clear_diagnostics(&mut self) {
+        self.notes.0.clear();
+        if !self.component.notes.0.is_empty() { Arc::make_mut(&mut self.component).notes.0.clear(); }
+    }
+    pub(crate) fn truncate_delegations(&mut self) { Arc::make_mut(&mut self.component).delegation_truncated = true; }
+    pub(crate) fn has_unprojected_calls(&self) -> bool { self.joined.projected.is_none() }
+    pub(crate) fn retain_component_notes(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        if self.component.notes.0.iter().all(|d| keep(d)) { return false; }
+        Arc::make_mut(&mut self.component).notes.0.retain(|d| keep(d));
+        true
+    }
     pub(crate) fn fit_local(&mut self) -> &mut LocalFacts {
         &mut Arc::make_mut(&mut self.component).body_mut().expect("only successful rows have optional facts").local
     }
@@ -622,18 +636,6 @@ pub(crate) fn publish(mut row: PublishedSummary) -> Result<PublishedSummary, Str
     Ok(row)
 }
 
-// Equality of publications compares the visible projection, not the extra
-// local sites and notes retained for replay by a live build.
-impl PartialEq for PublishedSummary {
-    fn eq(&self, other: &Self) -> bool {
-        self.component.identity == other.component.identity && self.authority() == other.authority()
-            && self.failure() == other.failure() && self.machine() == other.machine() && self.local() == other.local()
-            && self.transfers() == other.transfers() && self.out_writes() == other.out_writes()
-            && self.call_observations() == other.call_observations() && self.call_facts() == other.call_facts()
-            && self.delegation_truncated() == other.delegation_truncated() && self.notes == other.notes && self.joined() == other.joined()
-    }
-}
-impl Eq for PublishedSummary {}
 
 // Consumer test suites assemble deliberately inconsistent facts to exercise
 // admission. Production callers have no mutable access to these projections.
@@ -709,6 +711,10 @@ impl ComponentSummary {
 
 #[cfg(test)]
 impl PublishedSummary {
+    pub(crate) fn edit_component_diagnostics(&mut self) -> &mut Vec<String> {
+        Arc::make_mut(&mut self.component).edit_diagnostics()
+    }
+
     pub(crate) fn fixture_authority(&mut self, authority: ReadAuthority) {
         let row = self.component();
         let draft = Analysis { identity: row.identity.clone(), machine: row.machine().clone(), local: row.local().clone(),
@@ -763,6 +769,60 @@ mod tests {
     }
 
     #[test]
+    fn wire_requires_matching_authority_and_never_interprets_prose() -> Result<(), String> {
+        for authority in AUTHORITIES {
+            let component = ComponentSummary::success(draft(1), authority)?;
+            let row = publish(PublishedSummary::begin_join(Arc::new(component)))?;
+            let encoded = serde_json::to_value(row).unwrap();
+            for key in ["read_authority", "delegation_truncated"] {
+                let mut missing = encoded.clone();
+                missing["component"].as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_value::<PublishedSummary>(missing).unwrap_err().to_string().contains(key));
+            }
+            for other in AUTHORITIES {
+                let mut wrong = encoded.clone();
+                wrong["component"]["read_authority"] = serde_json::json!(other);
+                assert_eq!(serde_json::from_value::<PublishedSummary>(wrong).is_ok(), authority == other);
+            }
+            for truncated in [false, true] {
+                let mut swapped = encoded.clone();
+                swapped["component"]["delegation_truncated"] = truncated.into();
+                swapped["component"]["diagnostics"] = serde_json::json!([
+                    "load-bound callees analyzed as opaque ABI calls",
+                    "static-only executable reads: register transfers and semantic exports withheld"
+                ]);
+                swapped["publication_diagnostics"] = serde_json::json!([
+                    "load-bound dispatch only: register transfers and semantic exports withheld",
+                    "via_call evidence truncated"
+                ]);
+                let decoded: PublishedSummary = serde_json::from_value(swapped.clone()).unwrap();
+                assert_eq!((decoded.authority(), decoded.delegation_truncated()), (authority, truncated));
+                assert_eq!(serde_json::to_value(decoded).unwrap(), swapped);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_wire_requires_every_conservative_flag_and_no_success_fields() {
+        let mut row = PublishedSummary::fixture();
+        row.fixture_failure("limit".into());
+        let encoded = serde_json::to_value(row).unwrap();
+        for field in ["local_unresolved", "unknown_call", "unknown_read", "unknown_write", "host_observer", "arch_host_observer"] {
+            let mut bad = encoded.clone();
+            let retained = &mut bad["component"]["result"]["retained"];
+            if field == "local_unresolved" { retained[field] = false.into(); }
+            else { retained["effects"][field] = (field == "arch_host_observer").into(); }
+            assert!(serde_json::from_value::<PublishedSummary>(bad).unwrap_err().to_string().contains("conservative"), "{field}");
+        }
+        for field in ["body", "sites", "transfers", "out_writes"] {
+            let mut bad = encoded.clone();
+            bad["component"]["result"][field] = serde_json::json!({});
+            assert!(serde_json::from_value::<PublishedSummary>(bad).unwrap_err().to_string().contains("unknown field"), "{field}");
+        }
+    }
+
+    #[test]
     fn restricted_members_and_recursive_groups_cannot_restore_values() -> Result<(), String> {
         for authority in [ReadAuthority::UnboundStaticOnly, ReadAuthority::BoundDispatchOnly] {
             let mut input = draft(1);
@@ -797,11 +857,16 @@ mod tests {
     #[test]
     fn publication_does_not_prune_component_call_sites() -> Result<(), String> {
         let mut input = draft(1);
+        input.identity.blocks = 1;
         input.sites.calls.computed.push((0, vec![(1, 42)]));
         let local = Arc::new(ComponentSummary::success(input, ReadAuthority::Numeric)?);
         let row = publish(PublishedSummary::begin_join(Arc::clone(&local)))?;
         assert!(row.call_facts().computed.is_empty());
         assert_eq!(local.call_facts().computed, [(0, vec![(1, 42)])]);
+        let wire = serde_json::to_vec(&row).unwrap();
+        let decoded: PublishedSummary = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded.component(), local.as_ref());
+        assert_eq!(decoded.call_facts(), row.call_facts());
         Ok(())
     }
 }

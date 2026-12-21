@@ -351,8 +351,8 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     assert_eq!(serde_json::from_slice::<Value>(&explain()?)?,explanation);
     let index = dir.0.join("assisted.index");
     let error = run(&["--elf",elf_path,"--project",dir.path(),"--index-all","--index-out",index.to_str().ok_or("index")?])
-        .expect_err("receipt overlay cannot be persisted in V29");
-    assert!(error.contains("Schema V29"), "{error}");
+        .expect_err("receipt overlay cannot be persisted in V30");
+    assert!(error.contains("Schema V30"), "{error}");
     assert!(!index.exists());
     fs::write(&proof_file,b"0\n0\n")?;
     assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");

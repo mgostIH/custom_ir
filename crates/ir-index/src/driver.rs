@@ -212,7 +212,7 @@ pub fn declaration_identities(
 /// annotations could not be written.
 pub fn header_preflight(header: &super::Header, project: Option<&Project>) -> Result<(), String> {
     if project.is_some_and(|p| p.receipt_package.is_some()) {
-        return Err("Schema V29 cannot persist receipt-assisted analysis; use an original-body project for indexing".into());
+        return Err("Schema V30 cannot persist receipt-assisted analysis; use an original-body project for indexing".into());
     }
     Index::header_fits(header, &annotations(project), 0)
 }
@@ -429,13 +429,7 @@ impl IndexOptions {
         let mut digest = arch_common::sha256::Sha256::new();
         use std::io::Write as _;
         writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
-        let host_bus = match semantic.assumptions.memory_bus {
-            crate::semantic::MemoryBusPolicy::PlainRam => ir_core::observation::HostBus::PlainRam,
-            crate::semantic::MemoryBusPolicy::GenericBus => ir_core::observation::HostBus::GenericBus,
-        };
-        let obs_descriptor = ir_core::observation::ObservationContract::canonical(
-            semantic.assumptions.memory, host_bus,
-        ).descriptor();
+        let obs_descriptor = semantic.assumptions.observation_descriptor();
         serde_json::to_writer(&mut digest, &(
             &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
             semantic.admission.code_sha256, semantic.admission.split_views_sha256, &obs_descriptor,

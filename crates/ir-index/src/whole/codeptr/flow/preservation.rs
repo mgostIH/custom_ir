@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameDestination {
     Transient,
-    PersistV29,
+    Persist,
 }
 #[derive(Debug, Default)]
 pub struct FrameMetrics {
@@ -61,9 +61,9 @@ pub fn resolve_frames(
     retiring: &BTreeSet<Address>,
     destination: FrameDestination,
 ) -> Result<Vec<FrameResolution>, String> {
-    if destination == FrameDestination::PersistV29 {
+    if destination == FrameDestination::Persist {
         return Err(
-            "V29 cannot represent checked crossing evidence; request transient resolutions".into(),
+            "V30 cannot represent checked crossing evidence; request transient resolutions".into(),
         );
     }
     let programs = basis.frames().programs();

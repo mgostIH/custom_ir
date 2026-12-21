@@ -393,8 +393,8 @@ pub(super) mod diagnostics {
         })
     }
 
-    pub(crate) fn encode<'a, S: Serializer>(notes: impl Iterator<Item = &'a str>, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(notes.map(|n| {
+    pub(crate) fn serialize<S: Serializer>(notes: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(notes.iter().map(String::as_str).map(|n| {
             if let Some(i) = NOTES.iter().position(|&text| text == n) { Note::Known(i as u8) }
             else { rejection(n).map_or(Note::Text(n), Note::Rejected) }
         }))

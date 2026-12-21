@@ -1,4 +1,4 @@
-//! QIDX v12: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v13: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -18,9 +18,9 @@ use arch_common::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, PublishedSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x0c\0";
-pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
-const ROW_ENTRY_LEN: usize = 8 + 32;
+const MAGIC: [u8; 8] = *b"IRQIDX\x0d\0";
+pub(super) const PREFIX_LEN: u64 = 84;
+const ROW_ENTRY_LEN: usize = 40;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
 
 #[derive(Deserialize, Serialize)]
@@ -46,7 +46,7 @@ pub(super) struct Snapshot {
     pub(super) stats: String,
     pub(super) selectors: Selectors,
     dependencies: Graph,
-    restricted: BTreeMap<crate::Pc, crate::ReadAuthority>,
+    authority: crate::SourceAuthority,
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
     windows: crate::LinkedWindows,
@@ -94,7 +94,7 @@ impl Snapshot {
             header
         };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
-        let (index,query_digest,crate::SourceRows { restricted, mut bodies }) = source_metadata.map_err(invalid)?;
+        let (index,query_digest,crate::SourceRows { authority, mut bodies }) = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -119,24 +119,31 @@ impl Snapshot {
             return Err(invalid("query cache directory header disagrees with source archive"));
         }
         selectors.validate().map_err(invalid)?;
+        if index.linked_dispatch != linked_dispatch { return Err(invalid("linked tables disagree with source archive")); }
+        let windows = index.validate_linked_layout().map_err(invalid)?;
+        if !windows.0.is_empty() {
+            for i in 0..selectors.body_count() { windows.validate_entry(selectors.body(i).1).map_err(invalid)?; }
+        }
+        selectors.validate_sources(&index, &mut bodies).map_err(invalid)?;
+        let by_entry = &authority.by_entry;
         // Check the reverse closure even for a directory-only query. No
         // transitive decode is needed for an opaque caller's global footprint.
         let mut witnessed = std::collections::BTreeSet::new();
-        for (&entry, authority) in &restricted {
+        for (&entry, authority) in by_entry {
             if !authority.is_restricted() { continue; }
             let slot = selectors.body_slot(entry).ok_or_else(|| invalid("missing static-only executable row"))?;
             for i in dependencies.callers(slot) {
                 let caller = selectors.body(dependencies.caller_slot(i)).1;
-                if restricted.get(&caller).is_some_and(|a| a.is_restricted()) { continue; }
-                if !restricted.get(&caller).is_some_and(|a| a.is_opaque()) { return Err(invalid("missing static-only executable dependency")); }
+                if by_entry[&caller].is_restricted() { continue; }
+                if !by_entry[&caller].is_opaque() { return Err(invalid("missing static-only executable dependency")); }
                 witnessed.insert(caller);
             }
         }
-        if witnessed.len() != restricted.values().filter(|a| a.is_opaque()).count() { return Err(invalid("unwitnessed opaque call boundary")); }
-        if !restricted.is_empty() {
+        if witnessed.len() != by_entry.values().filter(|a| a.is_opaque()).count() { return Err(invalid("unwitnessed opaque call boundary")); }
+        if by_entry.values().any(|a| a.is_restricted()) {
             crate::validate_static_components(selectors.body_count(),
                 |slot| dependencies.callers(slot).map(|edge| dependencies.caller_slot(edge)),
-                |slot| restricted.get(&selectors.body(slot).1).copied().unwrap_or(crate::ReadAuthority::Numeric)).map_err(invalid)?;
+                |slot| by_entry[&selectors.body(slot).1]).map_err(invalid)?;
         }
         let (rows, extra) = rows.as_chunks::<ROW_ENTRY_LEN>();
         if !extra.is_empty() || rows.len() != selectors.body_count() { return Err(invalid("query directory row count mismatch")); }
@@ -151,15 +158,9 @@ impl Snapshot {
             Ok(Row { end, digest: digest.try_into().expect("fixed record digest size") })
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
-        if index.linked_dispatch != linked_dispatch { return Err(invalid("linked tables disagree with source archive")); }
-        let windows = index.validate_linked_layout().map_err(invalid)?;
-        if !windows.0.is_empty() {
-            for i in 0..rows.len() { windows.validate_entry(selectors.body(i).1).map_err(invalid)?; }
-        }
-        selectors.validate_sources(&index, &mut bodies).map_err(invalid)?;
         index.validate_aliases(&windows, |pc| selectors.body_slot(pc).is_some()).map_err(invalid)?;
         let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
-        let mut snapshot = Self { index, stats, selectors, dependencies, restricted, rows, slots, windows, imports, cache, archive, archive_digest, certified,
+        let mut snapshot = Self { index, stats, selectors, dependencies, authority, rows, slots, windows, imports, cache, archive, archive_digest, certified,
             decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };
         snapshot.validate_exports().map_err(invalid)?;
         Ok(snapshot)
@@ -278,13 +279,12 @@ impl Snapshot {
             if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
                 return Err(invalid("query body identity does not match directory"));
             }
-            body.validate_row(&self.index.header).map_err(invalid)?;
-            if self.index.header.semantic_contract.admission.split_views_sha256.is_some() {
-                if body.authority() != self.restricted.get(&body.entry).copied().unwrap_or(crate::ReadAuthority::Numeric) {
-                    return Err(invalid("query body disagrees with source read authority"));
-                }
-                body.validate_static_closure(|pc| self.restricted.get(&pc).is_some_and(|a| a.is_restricted())).map_err(invalid)?;
+            let by_entry = &self.authority.by_entry;
+            if by_entry.get(&body.entry) != Some(&body.authority()) {
+                return Err(invalid("query body disagrees with source read authority"));
             }
+            body.validate_row(&self.index.header).map_err(invalid)?;
+            body.validate_static_closure(|pc| by_entry.get(&pc).is_some_and(|a| a.is_restricted())).map_err(invalid)?;
             self.dependencies.check(slot, &body).map_err(invalid)?;
             self.dependencies.numeric.check(&body,&self.index.header,|pc| self.selectors.body_slot(pc).is_some()).map_err(invalid)?;
             body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;

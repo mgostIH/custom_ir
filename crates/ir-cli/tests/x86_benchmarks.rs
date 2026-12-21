@@ -73,7 +73,7 @@ fn rust_hard_v0_inherent_and_trait_impl_methods_resolve_at_the_scoped_tier() {
         let value: serde_json::Value = serde_json::from_str(&text).expect("function row");
         let name = value["function"]["name"].as_str().expect("raw symbol");
         assert!(name.starts_with(prefix) && name.ends_with(suffix), "{name}");
-        assert!(value["function"].get("failure").is_none(), "{value}");
+        assert!(value["function"]["component"]["result"]["body"].is_object(), "{value}");
     }
 }
 
@@ -91,5 +91,5 @@ fn rust_eh_personality_indexes_after_local_table_discovery() {
     let row = custom_ir(&["query", snapshot, "--function", symbol, "--format", "json"]);
     let value: serde_json::Value = serde_json::from_str(&row).expect("function row");
     assert_eq!(value["function"]["name"], symbol);
-    assert!(value["function"]["failure"].is_null(), "{row}");
+    assert!(value["function"]["component"]["result"]["body"].is_object(), "{row}");
 }

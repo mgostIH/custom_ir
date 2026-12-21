@@ -943,13 +943,11 @@ impl PublishedSummary {
             }
         }
         if scopes.next().is_some() { return Err(format!("unbound receiver scope in {}",self.entry)); }
+        function.component().call_facts().validate(function.component(), query::register_model(header), &function.joined().calls, None)?;
         function.call_facts().validate(function.component(), query::register_model(header), &function.joined().calls,
             Some(function.joined().indirect_sites.as_deref().unwrap_or_default()))?;
         function.component().validate_fields(function.joined(), query::register_model(header))?;
         function.component().validate_accesses(query::register_model(header))?;
-        if function.diagnostics().iter().any(|note| summary::is_reserved_token(note)) {
-            return Err(format!("reserved read authority text in diagnostic of {}", self.entry));
-        }
         validate_authority(self.authority(), &header.semantic_contract)?;
         if header.semantic_contract.admission.split_views_sha256.is_some() {
             if self.joined().entry_coverage.is_some() || self.joined().entry_witness.is_some()

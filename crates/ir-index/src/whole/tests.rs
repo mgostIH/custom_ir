@@ -261,6 +261,7 @@ fn planner_faults_land_on_the_same_reads_with_workers() -> Result<(), String> {
 fn without(diagnostic: &str, mut functions: Vec<PublishedSummary>) -> Vec<PublishedSummary> {
     for f in &mut functions {
         f.edit_diagnostics().retain(|d| !d.starts_with(diagnostic));
+        f.edit_component_diagnostics().retain(|d| !d.starts_with(diagnostic));
     }
     functions
 }
@@ -363,13 +364,47 @@ fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
     let record = &mut products.components[0];
     record.validate(&arch_common::abi::WIN64)?;
     let mut encoded = serde_json::to_value(&*record).map_err(|e| e.to_string())?;
-    encoded["members"][0]["row"]["out_writes"] = serde_json::json!(concrete[0].out_writes());
-    assert!(serde_json::from_value::<SccRecord>(encoded).expect_err("replayed write").to_string().contains("static-only"));
+    encoded["members"][0]["row"]["component"]["result"]["out_writes"] = serde_json::json!(concrete[0].out_writes());
+    assert!(serde_json::from_value::<SccRecord>(encoded).expect_err("replayed write").to_string().contains("unknown field"));
     let semantic = ordinary.components[0].members[0].export.take().expect("ordinary store export");
     assert!(record.members[0].export.is_none());
     record.members[0].export = Some(semantic);
     record.summary_digest = record.summary_digest();
     assert!(record.validate(&arch_common::abi::WIN64).unwrap_err().contains("semantic results"));
+    Ok(())
+}
+
+#[test]
+fn replay_requires_exact_fresh_authority_even_with_valid_keys_and_digest() -> Result<(), String> {
+    let owner = Address::from(Pc(0, 0x2000));
+    let entries = BTreeMap::from([(owner, "reader".into())]);
+    let build = |reuse| {
+        let options = BuildOptions { reusable: Some("test"), reuse, numeric_readonly: Some(&[]),
+            pe_loader: Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
+        build_exporting(&entries, &arch_common::abi::WIN64, &[(0x4000, &[1; 8])], Limits::default(), options, |entry| {
+            let mut found = Discovery::default();
+            found.static_only_reads = true;
+            found.functions.insert(entry, parse("fn @reader() -> () { entry: ret }")?);
+            found.provenance.insert(entry, Provenance::new());
+            Ok(found)
+        })
+    };
+    let (cold, _, products) = build(None)?;
+    assert_eq!(cold[0].authority(), ReadAuthority::BoundDispatchOnly);
+    let mut table = crate::ReuseTable { fingerprint: "test".into(), schedule: products.schedule,
+        components: products.components, ..Default::default() };
+    let record = &mut table.components[0];
+    let mut encoded = serde_json::to_value(&*record).unwrap();
+    let component = &mut encoded["members"][0]["row"]["component"];
+    component["read_authority"] = "unbound_static_only".into();
+    component["result"]["kind"] = "unbound_static".into();
+    *record = serde_json::from_value(encoded).unwrap();
+    assert_ne!(record.summary_digest, record.summary_digest());
+    record.summary_digest = record.summary_digest();
+    record.validate(&arch_common::abi::WIN64)?;
+    let (warm, profile, _) = build(Some(&table))?;
+    assert_eq!(warm, cold);
+    assert_eq!((profile.reused_sccs, profile.reuse_misses.global_evidence_changed), (0, 1));
     Ok(())
 }
 
@@ -551,10 +586,10 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     let target = index.functions[1].entry;
     let table = index.reuse.as_mut().expect("table");
     let mut forged = serde_json::to_value(&table.components[0]).map_err(|e| e.to_string())?;
-    forged["members"][0]["row"]["call_facts"] = serde_json::json!(crate::trace::CallFacts {
+    forged["members"][0]["row"]["component"]["result"]["sites"]["calls"] = serde_json::json!(crate::trace::CallFacts {
         direct: vec![(0, target, None)], ..Default::default()
     });
-    assert!(serde_json::from_value::<SccRecord>(forged).unwrap_err().to_string().contains("failed function"));
+    assert!(serde_json::from_value::<SccRecord>(forged).unwrap_err().to_string().contains("unknown field `sites`"));
     Ok(())
 }
 
@@ -562,7 +597,7 @@ fn reject_joined(record: &SccRecord, field: &str, value: serde_json::Value) {
     let mut forged = serde_json::to_value(record).expect("encode component");
     forged["members"][0]["row"][field] = value;
     let error = serde_json::from_value::<SccRecord>(forged).expect_err("joined evidence in replay");
-    assert!(error.to_string().contains("post-join"), "{field}: {error}");
+    assert!(error.to_string().contains(&format!("unknown field `{field}`")), "{field}: {error}");
 }
 
 #[test]
@@ -713,7 +748,7 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
     assert!(bad.validate(&AAPCS).is_err());
     let caller = table.components.iter().find(|r| !r.passed.is_empty()).expect("caller");
     let mut injected = serde_json::to_value(&rows[1]).map_err(|e| e.to_string())?;
-    reject_joined(caller, "calls", injected["calls"].take());
+    reject_joined(caller, "calls", injected["joined"]["calls"].take());
     let mut stale = table.clone();
     let component = stale.components.iter_mut().find(|c| !c.passed.is_empty()).expect("caller");
     let mut edge = component.members[0].edges[0].clone();

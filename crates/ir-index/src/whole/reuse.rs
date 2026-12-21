@@ -213,8 +213,8 @@ impl SccRecord {
     pub(super) fn summary_digest(&self) -> [u8;32] {
         #[derive(Serialize)]
         struct Uses<'a>(#[serde(with="pairs")] &'a BTreeMap<Address,CallerUse>);
-        // Bind replay to the schema's join semantics. The published indirect
-        // sites (including their budgets) are recomputed, never replayed.
+        // MemberRecord serializes the immutable component, including the
+        // exact authority, never the projected call sites or joined facts.
         crate::session::sha256::serialized((crate::CURRENT_SCHEMA_VERSION,&self.digest,&self.members,Uses(&self.uses),&self.passed,
             self.variant_nodes,self.trampoline_lookups))
     }

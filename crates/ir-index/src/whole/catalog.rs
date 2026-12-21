@@ -47,6 +47,7 @@ pub(super) struct LocatedEdge {
 
 /// Facts available before an analysis attempt. Authority is a property of
 /// the freshly discovered graph, not a mutable property of an analyzed row.
+#[derive(serde::Serialize)]
 pub(super) struct Discovered {
     pub(super) identity: summary::FunctionIdentity,
     pub(super) machine: summary::RetainedMachineEvidence,
@@ -54,6 +55,7 @@ pub(super) struct Discovered {
     pub(super) redirects: Vec<(Pc, Pc, Pc)>,
     pub(super) failure: Option<String>,
     pub(super) authority: ReadAuthority,
+    #[serde(skip)]
     pub(super) ready: Option<Arc<ComponentSummary>>,
 }
 

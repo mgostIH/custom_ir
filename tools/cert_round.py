@@ -145,25 +145,49 @@ def inventory(path):
     functions = 0
     with gzip.open(path, 'rb') as stream:
         header = json.loads(stream.readline())
-        require(header['kind'] == 'header' and header['version'] > 0, f'{path}: invalid header')
+        version = header['version']
+        require(header['kind'] == 'header' and type(version) is int and version in (29, 30), f'{path}: invalid header')
         image = header['header']['semantic_contract']['sha1']
         require(len(bytes.fromhex(image)) == 20, f'{path}: invalid image identity')
         end = None
+        trailer_truncated = set()
+        failed_entries = set()
+        truncated_entries = set()
         for line in stream:
             record = json.loads(line)
             if record['kind'] == 'end':
                 end = record['functions']
+                if version == 29:
+                    for entry in record.get('delegation_truncated', ()):
+                        trailer_truncated.add(tuple(entry))
+                else:
+                    require('delegation_truncated' not in record, f'{path}: unexpected V30 end delegation_truncated')
                 break
             if record['kind'] != 'function':
                 continue
             functions += 1
             row = record['data']
             owner = tuple(row['entry'])
-            counts[owner] = row.get('machine_returns', 0)
-            returns.update((owner, tuple(pc)) for pc in row.get('machine_return_sites', ()))
-            if not row.get('failure'):
-                require(isinstance(row.get('indirect_sites'), list), f'{path}: missing indirect inventory for {owner}')
-            for site in row.get('indirect_sites') or ():
+            require(owner not in counts, f'{path}: duplicate function entry {owner}')
+            if version == 29:
+                local, joined, failed = row, row, row.get('failure') is not None
+                trunc = bool(row.get('delegation_truncated', False))
+            else:
+                result = row['component']['result']
+                failed = result['kind'] == 'failed'
+                local = {} if failed else result['body']['local']
+                joined = row['joined']
+                trunc = row['component'].get('delegation_truncated')
+                require(type(trunc) is bool, f'{path}: missing V30 bool delegation_truncated for {owner}')
+            if failed:
+                failed_entries.add(owner)
+            if trunc:
+                truncated_entries.add(owner)
+            counts[owner] = local.get('machine_returns', 0)
+            returns.update((owner, tuple(pc)) for pc in local.get('machine_return_sites', ()))
+            if not failed:
+                require(isinstance(joined.get('indirect_sites'), list), f'{path}: missing indirect inventory for {owner}')
+            for site in joined.get('indirect_sites') or ():
                 # Canonical siblings can share a machine PC. Never net out
                 # one sibling's loss against another sibling's promotion.
                 source = site['source']
@@ -172,20 +196,26 @@ def inventory(path):
                     raise ValueError(f'{path}: ambiguous transfer identity {key}')
                 state = site['completeness']
                 states[state] += 1
-                targets = frozenset(map(tuple, site.get('targets', ()))) if state == 'exhaustive' else None
-                transfers[key] = state, targets
+                targets = frozenset(map(tuple, site.get('targets', ())))
+                require(len(targets) == len(site.get('targets', ())), f'{path}: duplicate target at {key}')
+                details = {k: v for k, v in site.items()
+                           if k not in ('block', 'kind', 'source', 'targets', 'completeness')}
+                transfers[key] = state, targets, json.dumps(details, sort_keys=True, separators=(',', ':'))
         require(end == functions and functions > 0 and not stream.read(1), f'{path}: invalid end record')
-    states.update(machine_returns=counts.total(), functions=functions, version=header['version'], image_sha1=image)
-    return states, transfers, returns, counts
+    if version == 29:
+        truncated_entries |= trailer_truncated
+    states.update(machine_returns=counts.total(), functions=functions, failures=len(failed_entries),
+                  delegation_truncated=len(truncated_entries), version=header['version'], image_sha1=image)
+    return states, transfers, returns, counts, frozenset(failed_entries), frozenset(truncated_entries)
 
 
 def soundness(baseline, candidate):
-    old, before, old_returns, old_counts = inventory(baseline)
-    new, after, new_returns, new_counts = inventory(candidate)
+    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline)
+    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate)
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
     lost, promoted = [], []
-    for key, (state, targets) in before.items():
-        now, current = after.get(key, (None, None))
+    for key, (state, targets, _) in before.items():
+        now, current, _ = after.get(key, (None, None, None))
         if state == 'exhaustive':
             if now != 'exhaustive':
                 lost.append(key)
@@ -203,6 +233,14 @@ def soundness(baseline, candidate):
                        ('lost MachineReturn PC', missing), ('lost MachineReturn count', fewer)]:
         if bad:
             raise ValueError(f'{candidate}: {label}: {next(iter(bad))}; {result}')
+    # Counter equality treats absent entries as zero. Check the function set
+    # independently, including functions with no machine returns or sites.
+    require(old_counts.keys() == new_counts.keys(), f'{candidate}: changed function entries')
+    require(old_failed == new_failed, f'{candidate}: changed failed entries')
+    require(old_trunc == new_trunc, f'{candidate}: changed delegation_truncated entries')
+    require(old_counts == new_counts, f'{candidate}: changed machine_returns')
+    require(old_returns == new_returns, f'{candidate}: changed machine_return_sites')
+    require(before == after, f'{candidate}: changed indirect_sites')
     return {'baseline': old, 'candidate': new, **result}
 
 

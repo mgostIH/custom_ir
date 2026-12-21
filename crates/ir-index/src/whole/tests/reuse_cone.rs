@@ -100,17 +100,17 @@ fn shared_prejoin_rows_are_bound_to_their_member() -> Result<(), String> {
     let wire = bytes(&index)?;
     assert_eq!(Index::read(wire.as_slice())?.reuse, index.reuse);
     let missing = forge_member(&wire, |m| {
-        let Some(fields) = m["row"]["shared"].as_array_mut() else { return false };
-        fields[0] = serde_json::json!([0, 0xdead]);
+        if !m["row"]["shared"].is_array() { return false; }
+        m["row"]["shared"] = serde_json::json!([0, 0xdead]);
         true
     })?;
     assert!(missing.contains("missing shared replay row"), "{missing}");
-    let renamed = forge_member(&wire, |m| {
-        let Some(fields) = m["row"]["shared"].as_array_mut() else { return false };
-        fields[1] = serde_json::json!("unsealed name");
+    let duplicate = forge_member(&wire, |m| {
+        if !m["row"]["shared"].is_array() || m["row"]["shared"] == serde_json::json!(Pc::from(address(9))) { return false; }
+        m["row"]["shared"] = serde_json::json!(Pc::from(address(9)));
         true
     })?;
-    assert!(renamed.contains("invalid component summary digest"), "{renamed}");
+    assert!(duplicate.contains("two component records list member"), "{duplicate}");
     let redirected = forge_member(&wire, |m| {
         if m["export"]["shared"] != 0 { return false; }
         m["export"]["shared"] = serde_json::json!(1);
@@ -121,31 +121,29 @@ fn shared_prejoin_rows_are_bound_to_their_member() -> Result<(), String> {
 }
 
 #[test]
-fn reusable_trailer_only_delegation_marker_round_trips() -> Result<(), String> {
-    let mut functions = bodies(&graph(0), 0, None)?;
-    // No optional payload other than the marker may be dropped to make room.
-    functions[9] = parse("fn @n9() -> () {\nentry:\nret\n}")?;
-    let (mut index, _) = run(&functions, 1, None)?;
-    let row = index.functions.iter_mut().find(|f| f.entry == address(9).into()).expect("leaf");
-    assert!(row.local().delegated_accesses.is_empty());
-    row.edit_identity().name.clear();
-    let bare = crate::record_bytes(row).expect("leaf row");
-    row.edit_identity().name = "x".repeat(crate::MAX_RECORD_BYTES - 1 - bare);
-    *row.edit_delegation_truncated() = true;
-    let entry = row.entry;
-    let components = &mut index.reuse.as_mut().expect("reusable").components;
-    let record = components.iter_mut().find(|c| c.members[0].row.entry == entry).expect("leaf record");
-    *record.members[0].row.edit_delegation_truncated() = true;
-    record.summary_digest = record.summary_digest();
-    let wire = bytes(&index)?;
-    let text = std::str::from_utf8(&wire).expect("JSONL");
-    let key = serde_json::to_string(&entry).expect("entry");
-    let end = text.lines().last().expect("trailer");
-    assert!(end.contains(&format!("\"delegation_truncated\":[{key}]")), "{end}");
-    assert!(text.contains(&format!("\"row\":{{\"shared\":[{key},")));
-    let decoded = Index::read(wire.as_slice())?;
-    assert!(decoded.functions.iter().any(|f| f.entry == entry && f.delegation_truncated()));
-    assert_eq!(decoded.reuse, index.reuse);
+fn shared_requires_exact_name_notes_and_payload() -> Result<(), String> {
+    let (original, _) = run(&bodies(&graph(0), 0, None)?, 1, None)?;
+    let entry = Pc::from(address(9));
+    for field in ["name", "notes", "payload"] {
+        let mut index = original.clone();
+        let components = &mut index.reuse.as_mut().expect("reusable").components;
+        let record = components.iter_mut().find(|c| c.members[0].row.entry == entry).expect("leaf record");
+        let row = &mut record.members[0].row;
+        match field {
+            "name" => row.edit_identity().name.push_str("_local"),
+            "notes" => row.edit_diagnostics().push("local note".into()),
+            _ => *row.edit_delegation_truncated() = !row.delegation_truncated(),
+        }
+        record.summary_digest = record.summary_digest();
+        let wire = bytes(&index)?;
+        assert_eq!(Index::read(wire.as_slice())?.reuse, index.reuse);
+        let err = forge_member(&wire, |member| {
+            if member["row"]["inline"]["entry"] != serde_json::json!(entry) { return false; }
+            member["row"] = serde_json::json!({"shared":entry});
+            true
+        })?;
+        assert!(err.contains("invalid component summary digest"), "{field}: {err}");
+    }
     Ok(())
 }
 

@@ -34,7 +34,7 @@ Subcommands:
            via ir_sat::theorem::prove_lemma (preserves Conditional trust and
            exact premise_ids; surfaces AbstractCountermodel on failure).
   frame    Run a transient ByteFrame crossing check against an immutable PE32+
-           image and an admitted v3 receipt package (never mutates V29 indexes).
+           image and an admitted v3 receipt package (never mutates persisted indexes).
   propose  Convert untrusted learn output or trace observations into editable
            candidate spec / contract / Conditional dispatch axiom JSON
            (always stamped UntrustedProposal; never promotes to Closed).
@@ -528,7 +528,7 @@ pub(crate) struct FrameRequest {
 
 /// Transient, single-image static resolution for x86-64 SysV ELF64 frames.
 /// Rebinds every program against the immutable ELF64 bytes via `elf_basis`
-/// and never mutates any persisted V29 index.
+/// and never mutates any persisted index.
 pub fn resolve_elf_frames(
     file: &[u8],
     base: Option<u64>,

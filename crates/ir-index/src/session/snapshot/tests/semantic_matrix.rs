@@ -31,7 +31,7 @@ fn archive(index: &Index) -> std::result::Result<Vec<u8>, String> {
             symbols: exports.symbols.len(), tables: exports.tables.as_slice() })?;
         for data in &exports.symbols { emit(Record::Export { data })?; }
     }
-    emit(Record::End { objects: index.objects.len(), functions: index.functions.len(), delegation_truncated: vec![] })?;
+    emit(Record::End { objects: index.objects.len(), functions: index.functions.len() })?;
     Ok(bytes)
 }
 
@@ -247,6 +247,32 @@ fn check_split(index: &Index) -> Result {
 }
 
 #[test]
+fn resealed_cache_cannot_exchange_restricted_authorities() -> Result {
+    let mut index = fixture(&["reader"]);
+    split_elf(&mut index);
+    index.header.semantic_contract.placement = crate::ImagePlacement::Pe32Plus {
+        load_base: 0, loader: crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+    };
+    index.functions[0].fixture_authority(ReadAuthority::BoundDispatchOnly);
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("archive");
+    let cache = temp.path().join("cache");
+    let raw = archive(&index)?;
+    std::fs::write(&source, &raw)?;
+    let mut forged = index.clone();
+    forged.functions[0].fixture_authority(ReadAuthority::UnboundStaticOnly);
+    write_snapshot(forged, digest(&raw), &mut File::create(&cache)?)?;
+    let mut snapshot = Snapshot::open(&source, &cache)?;
+    let err = snapshot.decode(0).expect_err("same restriction, wrong authority");
+    assert!(err.to_string().contains("source read authority"), "{err}");
+    let missing = String::from_utf8(raw)?.replace("\"read_authority\":\"bound_dispatch_only\",", "");
+    std::fs::write(&source, &missing)?;
+    write_snapshot(index, digest(missing.as_bytes()), &mut File::create(&cache)?)?;
+    assert!(Snapshot::open(&source, &cache).is_err_and(|e| e.contains("read_authority")));
+    Ok(())
+}
+
+#[test]
 fn static_only_rows_cannot_certify_registers_or_semantic_exports() -> Result {
     use ir_analysis::effects::ExportSummary;
     let mut index = fixture(&["reader", "leaf"]);
@@ -325,8 +351,9 @@ fn static_only_mutations(index: &Index) -> Result {
         }])?),
     ] {
         let mut forged = serde_json::to_value(&index.functions[0])?;
-        forged[field] = value;
-        assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("static-only"));
+        let result = &mut forged["component"]["result"];
+        if field == "out_writes" { result[field] = value; } else { result["transfers"][field] = value; }
+        assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("unknown field"));
     }
     matrix(index, &[
         ("synthetic argument", |i| i.functions[0].edit_joined().calls[0].args.push(crate::CallSiteArg {
@@ -447,7 +474,7 @@ fn compact_spans_retain_distinct_witnesses_and_reject_bad_lengths() -> Result {
         serde_json::json!([1, 32, 4, 2]),
         serde_json::json!(vec![3; GlobalFootprint::LIMIT + 1]),
     ] {
-        encoded["direct_globals"][1] = words;
+        encoded["joined"]["direct_globals"][1] = words;
         assert!(serde_json::from_value::<PublishedSummary>(encoded.clone()).is_err());
     }
     Ok(())

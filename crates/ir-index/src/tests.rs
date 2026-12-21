@@ -75,8 +75,9 @@ fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), 
     }
     index.functions[0].edit_local().direct_inputs.clear();
     let mut invalid = serde_json::to_value(&index.functions[0]).expect("row");
-    invalid["failure"] = "unavailable".into();
-    assert!(serde_json::from_value::<PublishedSummary>(invalid).unwrap_err().to_string().contains("a failed function certifies none"));
+    invalid["component"]["result"]["kind"] = "failed".into();
+    invalid["component"]["result"]["failure"] = "unavailable".into();
+    assert!(serde_json::from_value::<PublishedSummary>(invalid).unwrap_err().to_string().contains("unknown field"));
     Ok(())
 }
 
@@ -998,6 +999,21 @@ fn boot_inventory_is_required_and_full_payload_cannot_be_a_subset() -> Result<()
 }
 
 #[test]
+fn semantic_header_requires_the_normalized_observation_descriptor() {
+    let mut contract = make_index().header.semantic_contract;
+    for bus in [MemoryBusPolicy::PlainRam, MemoryBusPolicy::GenericBus] {
+        contract.assumptions.memory_bus = bus;
+        let mut wire = serde_json::to_value(&contract).unwrap();
+        assert_eq!(wire["observation_descriptor"], serde_json::json!(contract.assumptions.observation_descriptor()));
+        assert_eq!(serde_json::from_value::<SemanticContract>(wire.clone()).unwrap(), contract);
+        wire["observation_descriptor"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<SemanticContract>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("observation_descriptor");
+        assert!(serde_json::from_value::<SemanticContract>(wire).is_err());
+    }
+}
+
+#[test]
 fn only_the_current_schema_reads() -> Result<(), String> {
     let v19 = r#"{"kind":"header","version":19,"header":{"sha1":"0123456789abcdef0123456789abcdef01234567","isa":"gba","abi":"aapcs","view":"canonical","contracts":[]},"annotations":{}}"#;
     assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"),
@@ -1146,12 +1162,12 @@ fn current_wire_preserves_provenance_fields_and_rejects_malformed_evidence() -> 
     };
     for bad in [serde_json::json!([[2],[0]]), serde_json::json!([[2,null,1]]),
         serde_json::json!((0..=MAX_DATA_REFS).map(|_| [1]).collect::<Vec<_>>())] {
-        assert!(reject(3, &|row| row["data_refs"] = bad.clone()).contains("invalid exact data references"));
+        assert!(reject(3, &|row| row["component"]["result"]["body"]["local"]["data_refs"] = bad.clone())
+            .contains("invalid exact data references"));
     }
     assert!(reject(3, &|row| {
-        row["failure"] = serde_json::json!("unavailable");
-        row.as_object_mut().expect("function row").remove("data_refs");
-    }).contains("cannot have partial types"));
+        row["component"]["result"] = serde_json::json!({"kind":"failed", "failure":"unavailable", "retained":{"partial_types":true}});
+    }).contains("unknown field `partial_types`"));
     for (field, invalid) in [
         (2, serde_json::json!("static_local")),
         (2, serde_json::json!(2)), // unknown compact edge kind
@@ -1160,7 +1176,7 @@ fn current_wire_preserves_provenance_fields_and_rejects_malformed_evidence() -> 
         (5, serde_json::json!([[0,4294967296u64]])), // constant too wide for r0
         (5, serde_json::json!([[0,1,2]])), // extra operand on a constant
     ] {
-        assert!(reject(3, &|row| row["calls"][0][field] = invalid.clone()).contains("call-site"));
+        assert!(reject(3, &|row| row["joined"]["calls"][0][field] = invalid.clone()).contains("call-site"));
     }
     reject(2, &|row| row["provenance"] = serde_json::json!("typo"));
     reject(2, &|row| row["size"] = serde_json::json!(8));
@@ -1932,10 +1948,9 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
         fixture.edit_local().delegated_accesses = witnesses.clone();
         fixture
     };
-    let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&{
+    let bytes = |delegated_accesses: &[DelegatedAccess]| record_bytes(&{
         let mut fixture = base.clone();
         fixture.edit_local().delegated_accesses = delegated_accesses.to_vec();
-        *fixture.edit_diagnostics() = diagnostics.iter().map(|d| (*d).to_owned()).collect();
         *fixture.edit_delegation_truncated() = true;
         fixture
     }).expect("serializable");
@@ -1954,31 +1969,17 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
         assert_eq!(read.functions, index.fitted().functions);
         read.functions.last().cloned().ok_or_else(|| "missing function row".into())
     };
-    // Padded so that all witnesses overflow the row but two per field fit with a note.
-    let note = format!("{VIA_CALL_TRUNCATED}: omitted 2 more delegated witnesses so the record fits the index record limit");
-    let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4], &[&note]);
+    // Two per field fit at the exact record limit. No note competes for space.
+    let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4]);
     let row = published({
         let mut fixture = base.clone();
         fixture.edit_identity().name = "n".repeat(padding);
         fixture
     })?;
-    assert_eq!((row.local().delegated_accesses.as_slice(), row.diagnostics()), (&witnesses[..4], &[note][..]));
-    assert!(row.delegation_truncated());
-    // Padded so that not even the note fits once every witness is gone: the bare marker remains.
-    let padding = MAX_RECORD_BYTES - 1 - bytes(&[], &[VIA_CALL_TRUNCATED]);
-    let row = published({
-        let mut fixture = base.clone();
-        fixture.edit_identity().name = "n".repeat(padding);
-        fixture
-    })?;
-    assert!(row.local().delegated_accesses.is_empty() && row.delegation_truncated());
-    assert_eq!(row.diagnostics(), [VIA_CALL_TRUNCATED]);
-    // Padded so that only the bare primary row fits: the trailer carries the marker.
-    let bare = record_bytes(&{
-        let mut fixture = base.clone();
-        fixture.edit_local().delegated_accesses = Vec::new();
-        fixture
-    }).expect("serializable");
+    assert_eq!(row.local().delegated_accesses, witnesses[..4]);
+    assert!(row.delegation_truncated() && row.diagnostics().is_empty());
+    // The marker is required even if no witnesses fit.
+    let bare = bytes(&[]);
     let summary = {
         let mut fixture = base.clone();
         fixture.edit_identity().name = "n".repeat(MAX_RECORD_BYTES - 1 - bare);
@@ -1994,7 +1995,9 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let index = Index { functions: vec![callee, summary.clone()], ..make_index() };
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let end = text.lines().last().expect("trailer");
-    assert!(end.contains("\"delegation_truncated\":[[0,8192]]"), "{end}");
+    assert!(!end.contains("delegation_truncated"), "{end}");
+    let forged = text.replace("\"functions\":2}", "\"functions\":2,\"delegation_truncated\":[]}");
+    assert!(Index::read(forged.as_bytes()).unwrap_err().contains("unknown field"));
     let row = published(summary)?;
     assert!(row.local().delegated_accesses.is_empty() && row.diagnostics().is_empty());
     assert!(row.delegation_truncated());
@@ -2016,12 +2019,12 @@ fn optional_flow_diagnostics_never_evict_parameter_fields() {
     f.edit_identity().name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
     f.edit_diagnostics().push("factory-reject bb0 fresh escape".into());
     let required = RequiredSlots::default();
-    let (fitted, _) = fit_record(&f, &required);
+    let fitted = fit_record(&f, &required);
     assert_eq!(fitted.joined().flow_losses, [loss]);
     assert_eq!(fitted.local().param_fields, f.local().param_fields);
     drop(fitted);
     f.edit_identity().name.push('x');
-    let (fitted, _) = fit_record(&f, &required);
+    let fitted = fit_record(&f, &required);
     assert!(fitted.diagnostics().is_empty() && fitted.joined().flow_losses.is_empty());
     assert!(!fitted.local().param_fields_truncated);
     assert_eq!(fitted.local().param_fields, f.local().param_fields);
@@ -2046,8 +2049,8 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
     for prefix in ["return-site-encoding", "return-reject", "stack-reject", "factory-reject"] {
         with_notes.edit_diagnostics().push(format!("{prefix} {}", "x".repeat(1024)));
     }
-    let (fitted, trailer) = fit_record(&with_notes, &RequiredSlots::default());
-    assert!(!trailer && !fitted.local().call_args_truncated);
+    let fitted = fit_record(&with_notes, &RequiredSlots::default());
+    assert!(!fitted.local().call_args_truncated);
     assert_eq!(fitted.joined().calls, caller.joined().calls);
     assert_eq!(fitted.diagnostics(), &with_notes.diagnostics()[..1]);
     index.functions = vec![caller, function(target, "destination", vec![])];
@@ -2067,7 +2070,7 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
         fixture
     });
     let text = String::from_utf8(wire(&invalid)).expect("UTF-8");
-    let bad = text.replacen("\"name\":\"no-call\"", "\"name\":\"no-call\",\"call_args_truncated\":true", 1);
+    let bad = text.replacen("\"local\":{}", "\"local\":{\"call_args_truncated\":true}", 1);
     assert!(Index::read(bad.as_bytes()).expect_err("no direct calls").contains("argument truncation"));
     Ok(())
 }
@@ -3089,8 +3092,8 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
         bad.functions[0].edit_machine().effects.host_observer = true;
     }, "an unmodeled instruction leaves no proved return");
     let mut forged = serde_json::to_value(&index.functions[0]).expect("row");
-    forged["failure"] = "budget".into();
-    assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("a failed function certifies none"));
+    forged["component"]["result"]["failure"] = "budget".into();
+    assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("unknown field `failure`"));
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places.reverse(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places[2].through = None, "inconsistent return origin");
@@ -3174,8 +3177,9 @@ fn regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Resul
     let mut json = Vec::new();
     round_trip.query_with_options("--function", Some("Walker"), &mut json, None, None, QueryOptions { json: true, ..Default::default() })?;
     let row: serde_json::Value = serde_json::from_slice(&json).expect("function JSON");
-    assert_eq!(row["function"]["regular_accesses"][0]["place"]["through"]["repeated"], true);
-    assert_eq!(row["function"]["return_origins"][0]["places"][0]["through"]["repeated"], true);
+    let result = &row["function"]["component"]["result"];
+    assert_eq!(result["body"]["local"]["regular_accesses"][0]["place"]["through"]["repeated"], true);
+    assert_eq!(result["transfers"]["return_origins"][0]["places"][0]["through"]["repeated"], true);
 
     index.functions[0].edit_local().regular_accesses.clear();
     let returns_only = String::from_utf8(wire(&index)).expect("UTF-8");

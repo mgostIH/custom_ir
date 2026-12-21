@@ -20,6 +20,7 @@ pub struct SemanticContract {
     pub execution_mode: ExecutionMode,
     pub abi: String,
     pub view: SnapshotView,
+    #[serde(flatten, with = "observation")]
     pub assumptions: AnalysisAssumptions,
     pub declared: Vec<EntryIdentity>,
     /// Typed allocation declarations, a sorted subset of `declared`.
@@ -545,7 +546,40 @@ pub struct AnalysisAssumptions {
     pub rtti_catalog_truncated: bool,
 }
 
+// Derive the descriptor from the live policy instead of keeping a second,
+// independently mutable copy of the observation contract in the header.
+mod observation {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Bound {
+        assumptions: AnalysisAssumptions,
+        observation_descriptor: Vec<u8>,
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(a: &AnalysisAssumptions, s: S) -> Result<S::Ok, S::Error> {
+        Bound { assumptions: *a, observation_descriptor: a.observation_descriptor() }.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AnalysisAssumptions, D::Error> {
+        let Bound { assumptions, observation_descriptor } = Bound::deserialize(d)?;
+        if observation_descriptor != assumptions.observation_descriptor() {
+            return Err(serde::de::Error::custom("observation descriptor disagrees with analysis assumptions"));
+        }
+        Ok(assumptions)
+    }
+}
+
 impl AnalysisAssumptions {
+    pub(crate) fn observation_descriptor(self) -> Vec<u8> {
+        use ir_core::observation::{HostBus, ObservationContract};
+        let bus = match self.memory_bus {
+            MemoryBusPolicy::PlainRam => HostBus::PlainRam,
+            MemoryBusPolicy::GenericBus => HostBus::GenericBus,
+        };
+        ObservationContract::canonical(self.memory, bus).descriptor()
+    }
+
     pub(crate) fn conservative_host_observations(self) -> bool {
         self.frame == FrameContract::StrictFlatMemory || self.memory == MemoryContract::PreciseFaults
     }

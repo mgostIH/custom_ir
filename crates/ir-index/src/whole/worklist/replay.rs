@@ -82,16 +82,11 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                     let declared = declared_body(&a);
                     if declared {
                         let op = declared_allocators.and_then(|m| m.get(&a));
-                        // V29 declaration digests retain the original absent-receipt marker.
-                        let _ = writeln!(declaration, "{a:?} true false {:?} {op:?}", item.content);
+                        let _ = writeln!(declaration, "{a:?} {:?} {op:?}", item.content);
                     } else {
                         let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
-                    let discovered = &item.analysis;
-                    let wire = serde_json::to_string(&(discovered.identity.entry, &discovered.identity.name,
-                        discovered.identity.blocks, discovered.identity.ops, &discovered.redirects,
-                        &discovered.notes.0, &discovered.failure, discovered.machine.local_unresolved,
-                        &discovered.machine.indirect_analysis_limits, discovered.machine.linkage_stub)).map_err(|e| e.to_string())?;
+                    let wire = serde_json::to_string(&item.analysis).map_err(|e| e.to_string())?;
                     let _ = writeln!(evidence, "machine-calls-v2 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
                         item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
                         item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
@@ -245,6 +240,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                         return Err(Miss::Unavailable);
                     }
                     if member.row.failure().is_none() {
+                        if member.row.call_facts().redirects != catalog[i].analysis.redirects { return Err(Miss::GlobalEvidence); }
                         if !member.row.call_facts().direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
                             let target = Pc::from(target);
                             (b.0, target, call_sites.get(&(member.row.entry, b.0, target)).copied().flatten())

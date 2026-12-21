@@ -10,7 +10,7 @@ from make_project import INDEX_VERSION, bind
 
 
 class LocalElfSymbols(unittest.TestCase):
-    def fixture(self, hidden_alias=False, conflicting_contract=False, bias=0, row_delta=0, ifunc=False):
+    def fixture(self, hidden_alias=False, conflicting_contract=False, bias=0, row_delta=0, ifunc=False, result=None):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         folder = Path(scratch.name)
@@ -34,13 +34,20 @@ class LocalElfSymbols(unittest.TestCase):
         entry += bias
         sha1 = hashlib.sha1(elf.read_bytes()).hexdigest()
         identity = {"isa": "x86", "abi": "sysv"}
+        complete = {"kind": "complete", "body": {"machine": {}, "local": {}}, "sites": {}, "transfers": {}}
+
+        def function(name, address, product):
+            return {"kind": "function", "data": {"name": name, "entry": [0, address],
+                    "component": {"read_authority": "numeric", "result": product,
+                                  "diagnostics": [], "delegation_truncated": False}}}
+
         with gzip.open(index, "wt", encoding="utf-8") as out:
             for row in [
                 {"kind": "header", "version": INDEX_VERSION, "header": {"semantic_contract": {
                     "sha1": sha1, **identity, "placement": {"kind": "elf64", "load_base": bias,
                         "mode": "position_independent" if bias else "fixed"}}}},
-                {"kind": "function", "data": {"name": "runtime", "entry": [0, entry + row_delta]}},
-                {"kind": "function", "data": {"name": "other", "entry": [0, entry + 1]}},
+                function("runtime", entry + row_delta, result or complete),
+                function("other", entry + 1, complete),
                 {"kind": "end"},
             ]:
                 out.write(json.dumps(row) + "\n")
@@ -62,6 +69,13 @@ class LocalElfSymbols(unittest.TestCase):
                     out.write(json.dumps({"kind": "header", "version": version}) + "\n")
                 with self.assertRaisesRegex(ValueError, rf"unsupported index version {version} \(expected {INDEX_VERSION}\)"):
                     bind(index, pack)
+
+    def test_skip_declared_local_bodies_including_failed_rows(self):
+        for result in ({"kind": "complete", "body": {"machine": {"declared": True}}},
+                       {"kind": "failed", "failure": "limit", "retained": {"declared": True}}):
+            with self.subTest(kind=result["kind"]):
+                index, pack, elf, _ = self.fixture(result=result)
+                self.assertEqual(bind(index, pack, True, elf=elf)[1], {})
 
     def test_rejects_duplicate_index_keys(self):
         index, pack, _, _ = self.fixture()

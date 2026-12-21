@@ -13,7 +13,7 @@ from itertools import chain
 from os import environ
 from pathlib import Path
 
-INDEX_VERSION = 29
+INDEX_VERSION = 30
 
 
 def unique_object(pairs):
@@ -202,7 +202,9 @@ def bind_local(rows, bound, imported, by_symbol, elf_names):
             raise ValueError(f"unexpected index record {kind!r}")
         data = row["data"]
         context, address = data["entry"]
-        if context == 0 and not data.get("declared") and address not in imported:
+        result = data["component"]["result"]
+        machine = result["retained"] if result["kind"] == "failed" else result["body"]["machine"]
+        if context == 0 and not machine.get("declared") and address not in imported:
             name = data["name"]
             if elf_names is not None:
                 if name not in elf_names:
