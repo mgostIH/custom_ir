@@ -9,6 +9,7 @@ use physical::{add, represented};
 pub(crate) struct Bounds {
     pub reads: Vec<ByteSpan>,
     pub writes: Vec<ByteSpan>,
+    pub permitted_union: bool,
 }
 
 /// Track simple entry pointers while proposing footprints. No derived span is
@@ -74,6 +75,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
     }
     for (write, spans) in [(false, &mut bounds.reads), (true, &mut bounds.writes)] {
         if dynamic[usize::from(write)] {
+            bounds.permitted_union = true;
             spans.clear();
             for r in &c.regions {
                 if matches!((write, r.kind), (true, RegionKind::ReadOnly) | (false, RegionKind::MmioWrite)) { continue; }
@@ -106,7 +108,7 @@ pub(super) struct Frame {
     pub(super) after_cut: bool,
 }
 
-fn contains(s: &mut Terms, spans: &[(Term, u64)], x: Term) -> Term {
+pub(super) fn contains(s: &mut Terms, spans: &[(Term, u64)], x: Term) -> Term {
     let mut in_set = s.ff();
     for &(base, len) in spans {
         let d = s.bvsub(x, base);

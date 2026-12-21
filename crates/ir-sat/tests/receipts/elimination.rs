@@ -1,0 +1,297 @@
+//! Real publisher, rechecker, invocation binder and independent guest replay.
+use super::*;
+use ir_core::ast::{Bits, Endian};
+use ir_sat::equiv::{RamContract, RamLimits, verify_ram_equivalence};
+use spec::{Byte, Contract, EliminationTelemetry, ExactLimits, Output, Source, Verdict, WordInit};
+use std::sync::Arc;
+
+const ROOT: &str = "fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: ret }";
+const ONE: &str = "fn @one() -> bv8 { entry: ret 1:bv8 }";
+const ZERO: &str = "fn @zero() -> bv8 { entry: ret 0:bv8 }";
+const SCRATCH: &str = "fn @leaf() -> () { entry:
+    write_mem[bv8,le,align=1] 16:bv64,7:bv8
+    write_reg[0,bv8] 1:bv8
+    ret }";
+fn scalar() -> Contract {
+    Contract { registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))], ..Default::default() }
+}
+fn fixed(v: u64) -> WordInit { WordInit::Fixed(Bits::from_u64(Width::B8, v)) }
+fn memory() -> Result<Contract, String> {
+    Ok(Contract { regions: vec![spec::Region::absolute(16, vec![Byte::ANY], spec::RegionKind::Ram)?], ..scalar() })
+}
+fn program(pc: u64, body: &str) -> Program { request(pc, body, ExactSmtUnsat).program }
+fn child(body: &str, rhs: &str, c: Contract) -> Result<Request, Refusal> {
+    Request::verification(program(4, body), parse(rhs)?, c, ExactSmtUnsat)
+}
+fn checked(rs: &[Request]) -> Result<Plan, Refusal> {
+    let package = Package::new(rs);
+    admit(&package.0, rs)
+}
+fn run(plan: &Plan, root: &str, rhs: &str, mut c: Contract, limits: ExactLimits) -> Result<(Verdict, EliminationTelemetry), Refusal> {
+    let root = program(0, root);
+    c.calls = Some(Arc::new(plan.calls(&root, &c)?));
+    let mut t = EliminationTelemetry::default();
+    let v = spec::exact_with_telemetry(root.original().function(), &parse(rhs)?, &c, limits, &mut Vec::new(), Some(&mut t))?;
+    Ok((v, t))
+}
+
+#[test]
+fn multi_block_elimination_reduces_the_original_proof_not_just_activation_counts() -> Result<(), Refusal> {
+    let leaf = "fn @leaf() -> () { entry:
+        %x:bv8 = read_reg[0,bv8]
+        %a:bv8 = xor %x,85:bv8
+        %b:bv8 = and %x,85:bv8
+        %carry:bv8 = add %b,%b
+        %sum:bv8 = add %a,%carry
+        write_reg[0,bv8] %sum
+        ret }";
+    let rhs = "fn @pure(%x:bv8) -> bv8 { entry:
+        %zero:bv1 = eq %x,0:bv8
+        br_if %zero, literal, compute
+        literal: ret 85:bv8
+        compute: %sum:bv8 = add %x,85:bv8
+        ret %sum }";
+    let c = Contract { spec_args: vec![Source::Register(RegId(0))], ..scalar() };
+    let r = child(leaf, rhs, c.clone())?;
+    let package = Package::new(std::slice::from_ref(&r));
+    let plan = session(&package.0, |_| Ok(r.program.clone()))?;
+    let original = plan.original(at(4)).expect("original");
+    assert!(std::ptr::eq(original, plan.receipt(at(4)).expect("receipt").statement().claim().model.as_ref()));
+    for drat in [false, true] {
+        let measure = |force_original| -> Result<_, Refusal> {
+            let (v, t) = run(&plan, ROOT, rhs, c.clone(), ExactLimits { drat, force_original, exhaustive_limit: 0, ..Default::default() })?;
+            assert!(matches!(v, Verdict::ProvedEquivalent { .. }));
+            Ok(t)
+        };
+        let a = measure(true)?;
+        let b = measure(false)?;
+        assert_eq!(a.eliminated_callee_activations, 0);
+        assert_eq!(b.eliminated_callee_activations, 1, "{b:?}");
+        assert!(b.original_callee_activations < a.original_callee_activations);
+        assert!(b.terms_created < a.terms_created && b.reachable_terms < a.reachable_terms, "{a:?} {b:?}");
+        assert!(if drat { b.clauses < a.clauses } else { b.gates < a.gates }, "{a:?} {b:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_r3_and_branch_flag_clobbers_replay_original_differences() -> Result<(), Refusal> {
+    for (write, continuation, reg, width) in [
+        ("write_reg[3,bv8] 7:bv8", "%x:bv8 = read_reg[3,bv8]\n write_reg[0,bv8] %x\n ret", 3, Width::B8),
+        ("write_reg[17,bv1] 1:bv1", "%carry:bv1 = read_reg[17,bv1]\n br_if %carry, yes, no\n yes: ret\n no: write_reg[0,bv8] 0:bv8\n ret", 17, Width::B1),
+    ] {
+        let leaf = format!("fn @leaf() -> () {{ entry: {write}\n write_reg[0,bv8] 1:bv8\n ret }}");
+        let root = format!("fn @root() -> () {{ entry: call 0:bv32,4:bv64,done\n done: {continuation} }}");
+        let plan = checked(&[child(&leaf, ONE, scalar())?])?;
+        let mut c = scalar();
+        c.registers.insert(RegId(reg), WordInit::Fixed(Bits::from_u64(width, 0)));
+        let (v, t) = run(&plan, &root, ZERO, c, Default::default())?;
+        let Verdict::Counterexample(w) = v else { panic!("lost live clobber") };
+        assert_ne!(w.binary_outputs.outputs, w.spec_outputs.outputs);
+        assert_eq!(t.elimination_refusals.get("live_clobber"), Some(&1));
+        assert_eq!(t.eliminated_callee_activations, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn fault_edge_precedes_normal_register_kill_and_scratch_store() -> Result<(), Refusal> {
+    let leaf = SCRATCH.replace("ret }", "write_reg[3,bv8] 9:bv8\n ret }");
+    let plan = checked(&[child(&leaf, ONE, memory()?)?])?;
+    let mut c = memory()?;
+    c.registers.insert(RegId(3), fixed(0));
+    c.preserved.push(RegId(3));
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done
+        done: write_mem[bv8,le,align=1] 16:bv64,0:bv8
+        write_reg[3,bv8] 0:bv8
+        ret }";
+    let (v, t) = run(&plan, root, ONE, c.clone(), Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }));
+    assert_eq!(t.elimination_refusals.get("live_clobber"), Some(&1));
+    let fault = root.replace("16:bv64", "17:bv64");
+    assert!(run(&plan, &fault, ONE, c, Default::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn pending_scratch_requires_committed_overwrite_on_every_path() -> Result<(), Refusal> {
+    let plan = checked(&[child(SCRATCH, ONE, memory()?)?])?;
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done
+        done: write_mem[bv8,le,align=1] 16:bv64,0:bv8
+        %b:bv8 = read_mem[bv8,le,align=1] 16:bv64
+        write_reg[0,bv8] %b
+        ret }";
+    let (v, t) = run(&plan, root, ZERO, memory()?, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }));
+    assert_eq!(t.eliminated_callee_activations, 1);
+    assert_eq!(t.original_callee_activations, 0);
+    let conditional = root.replace("done:", "done: %cond:bv1 = read_reg[2,bv1]\n br_if %cond, store, read\n store:")
+        .replace("%b:bv8", "jump read\n read: %b:bv8");
+    let mut c = memory()?;
+    c.registers.insert(RegId(2), WordInit::Full(Width::B1));
+    c.regions[0].bytes[0] = Byte::fixed(0);
+    let (v, t) = run(&plan, &conditional, ZERO, c, Default::default())?;
+    let Verdict::Counterexample(w) = v else { panic!("conditional kill lost the non-store edge") };
+    assert_eq!(w.binary_outputs.outputs[0].low_u64(), 7);
+    assert_eq!(t.guarded_original_activations, 1);
+    Ok(())
+}
+
+#[test]
+fn simultaneous_relative_outputs_use_frozen_child_entry_even_after_base_changes() -> Result<(), Refusal> {
+    let span = ByteSpan { base: Base::EntryReg(RegId(1)), displacement: 0, len: std::num::NonZeroU64::MIN };
+    let word = spec::MemoryWord { span, endian: Endian::Little };
+    let mut c = scalar();
+    c.registers.insert(RegId(1), WordInit::Full(Width::B64));
+    c.regions.push(spec::Region { span, bytes: vec![Byte::ANY], kind: spec::RegionKind::Ram });
+    c.spec_args = vec![Source::Register(RegId(0)), Source::Memory(word)];
+    c.outputs = vec![(Output::Register(RegId(1)), Output::Return(0)),
+        (Output::Register(RegId(0)), Output::Return(1)), (Output::Memory(word), Output::Return(2))];
+    let leaf = "fn @swap() -> () { entry:
+        %p:bv64 = read_reg[1,bv64]
+        %v:bv8 = read_reg[0,bv8]
+        %b:bv8 = read_mem[bv8,le,align=1] %p
+        write_reg[1,bv64] 0:bv64
+        write_reg[0,bv8] %b
+        write_mem[bv8,le,align=1] %p,%v
+        ret }";
+    let rhs = "fn @swap_spec(%v:bv8,%b:bv8) -> (bv64,bv8,bv8) { entry: ret 0:bv64,%b,%v }";
+    let plan = checked(&[child(leaf, rhs, c.clone())?])?;
+    let (v, t) = run(&plan, ROOT, rhs, c, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }));
+    assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+    assert_eq!(t.original_callee_activations, 0);
+    Ok(())
+}
+
+#[test]
+fn stale_scratch_cannot_satisfy_the_next_receipt_guard() -> Result<(), Refusal> {
+    let mut guarded = memory()?;
+    guarded.regions[0].bytes[0] = Byte::fixed(0);
+    let read = "fn @read() -> () { entry: %b:bv8 = read_mem[bv8,le,align=1] 16:bv64\n write_reg[0,bv8] %b\n ret }";
+    let plan = checked(&[child(SCRATCH, ONE, memory()?)?,
+        Request::verification(program(8, read), parse(ZERO)?, guarded.clone(), ExactSmtUnsat)?])?;
+    let root = ROOT.replace("done: ret", "done: call 0:bv32,8:bv64,end\n end: ret");
+    let (v, t) = run(&plan, &root, ZERO, guarded, Default::default())?;
+    let Verdict::Counterexample(w) = v else { panic!("stale guard") };
+    assert_eq!(w.binary_outputs.outputs[0].low_u64(), 7);
+    assert!(t.guarded_original_activations > 0);
+    Ok(())
+}
+
+#[test]
+fn host_input_observes_scratch_before_overwrite_and_fault() -> Result<(), Refusal> {
+    let plan = checked(&[child(SCRATCH, ONE, memory()?)?])?;
+    for prefix in ["%v:bv8 = read_input[1,bv8]", "write_mem[bv16,le,align=2] 17:bv64,0:bv16"] {
+        let src = format!("fn @root() -> () {{ entry: call 0:bv32,4:bv64,done\n done: {prefix}\n write_mem[bv8,le,align=1] 16:bv64,0:bv8\n ret }}");
+        let root = program(0, &src);
+        let ram = plan.ram_calls(&root, RamHost::Direct(None))?;
+        let right = parse(&src.replace("call 0:bv32,4:bv64,done", "write_reg[0,bv8] 1:bv8\n jump done"))?;
+        let w = verify_ram_equivalence(ram.original(), &right, &RamContract { calls: [Some(&ram), None], private_stack: None },
+            Default::default())?.expect("visible prefix difference");
+        if prefix.starts_with('%') {
+            assert_eq!(w.left.host_state[&0].memory[&16], 7);
+            assert_ne!(w.left.host_state, w.right.host_state);
+            assert_eq!(w.left.memory, w.right.memory);
+        } else {
+            assert_eq!(w.left.memory[&16], 7);
+            assert_ne!(w.left.memory, w.right.memory);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_missing_in_only_second_inductive_case_replans() -> Result<(), Refusal> {
+    let mut narrow = scalar();
+    narrow.registers.insert(RegId(0), fixed(0));
+    let leaf = "fn @inc() -> () { entry: %x:bv8 = read_reg[0,bv8]\n %v:bv8 = add %x,1:bv8\n write_reg[0,bv8] %v\n ret }";
+    let plan = checked(&[child(leaf, ONE, narrow)?])?;
+    let root = "fn @root() -> () { entry: jump head(1:bv8)
+        head(%n:bv8): write_reg[0,bv8] %n
+        call 0:bv32,4:bv64,check
+        check: %end:bv1 = eq %n,0:bv8
+        br_if %end, done, more
+        more: %prev:bv8 = sub %n,1:bv8
+        jump head(%prev)
+        done: ret }";
+    let c = Contract { loops: induction().loops, ..scalar() };
+    for drat in [true, false] {
+        let (v, t) = run(&plan, root, ONE, c.clone(), ExactLimits { drat, ..Default::default() })?;
+        assert!(matches!(v, Verdict::ProvedEquivalent { .. }));
+        assert_eq!(t.elimination_refusals.get("uncovered_projection"), Some(&1), "{t:?}");
+        assert_eq!(t.eliminated_callee_activations, 0);
+        assert_eq!(t.guarded_original_activations, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn hidden_undefined_choices_never_shift_following_caller_witness() -> Result<(), Refusal> {
+    let leaf = "fn @leaf() -> () { entry: %u:bv16 = read_input[0,bv16]\n write_reg[0,bv8] 1:bv8\n ret }";
+    let root = ROOT.replace("done: ret", "done: %u:bv16 = read_input[0,bv16]\n %b:bv8 = trunc[bv8] %u\n write_reg[0,bv8] %b\n ret");
+    let c = Contract { symbolic_undefined_flags: true, ..scalar() };
+    let plan = checked(&[child(leaf, ONE, c.clone())?])?;
+    for force_original in [true, false] {
+        let (v, t) = run(&plan, &root, ZERO, c.clone(), ExactLimits { force_original, ..Default::default() })?;
+        let Verdict::Counterexample(w) = v else { panic!("missing original caller choice") };
+        assert_ne!(w.binary_outputs.outputs[0].low_u64(), 0);
+        assert_eq!(t.eliminated_callee_activations, u64::from(!force_original));
+    }
+    Ok(())
+}
+
+#[test]
+fn independently_replaced_frame_closure_dependency_and_host_fail_readmission() -> Result<(), Refusal> {
+    let leaf = child(SCRATCH, ONE, memory()?)?;
+    let rs = [leaf, Request::verification(program(0, ROOT), parse(ONE)?, memory()?, ExactSmtUnsat)?];
+    for kind in [ObligationKind::Control, ObligationKind::Frame, ObligationKind::Exit] {
+        let p = Package::new(&rs);
+        p.change(|proof| proof.obligations.retain(|o| o.kind != kind));
+        p.rejects(&rs);
+    }
+    let p = Package::new(&rs);
+    p.change(|proof| proof.dependencies[0].proof[0] ^= 1);
+    p.rejects(&rs);
+    let p = Package::new(&rs);
+    let path = file(&p.0, "subjects", &p.manifest().nodes[0].subject, "json");
+    let mut subject: wire::SubjectRecord = wire::decode(&fs::read(&path)?)?;
+    subject.host[0] ^= 1;
+    fs::write(path, wire::encode(&subject)?)?;
+    p.rejects(&rs);
+    Ok(())
+}
+
+#[test]
+fn ram_eliminates_only_complete_flat_outputs_not_gba_or_visible_input() -> Result<(), Refusal> {
+    let root = program(0, ROOT);
+    let limits = RamLimits { max_blocks: 2, ..Default::default() };
+    for (gba, input) in [(false, false), (true, false), (false, true)] {
+        let mut c = scalar();
+        let mut leaf = "fn @leaf() -> () { entry: write_reg[0,bv8] 1:bv8\n ret }".to_owned();
+        let mut rhs = ONE;
+        if gba { c.binary_bus = spec::Bus::Gba; }
+        else if input {
+            c.symbolic_undefined_flags = true;
+            leaf = leaf.replace("entry:", "entry: %u:bv16 = read_input[0,bv16]\n");
+        } else {
+            c = memory()?;
+            let word = spec::MemoryWord { span: c.regions[0].span, endian: Endian::Little };
+            c.outputs.push((Output::Memory(word), Output::Return(1)));
+            leaf = SCRATCH.into();
+            rhs = "fn @pair() -> (bv8,bv8) { entry: ret 1:bv8,7:bv8 }";
+        }
+        let plan = checked(&[child(&leaf, rhs, c)?])?;
+        let ram = plan.ram_calls(&root, RamHost::Direct(None))?;
+        let compare = |limits| verify_ram_equivalence(ram.original(), &parse(&leaf)?,
+            &RamContract { calls: [Some(&ram), None], private_stack: None }, limits);
+        if gba || input {
+            assert!(compare(limits).expect_err("must enter original").contains("budget"));
+            assert!(compare(RamLimits::default())?.is_none());
+        } else {
+            assert!(compare(limits)?.is_none());
+        }
+    }
+    Ok(())
+}

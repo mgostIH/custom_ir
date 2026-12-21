@@ -15,7 +15,8 @@ pub struct Plan {
     pub(super) receipts: BTreeMap<Address, Admission>,
     pub(super) programs: BTreeMap<Address, Program>,
     pub(super) contracts: BTreeMap<Address, (Observation, wire::Domain)>,
-    pub(super) interfaces: BTreeMap<Address, interface::Interface>,
+    pub(super) interfaces: BTreeMap<Address, Arc<interface::Interface>>,
+    pub(super) producers: BTreeMap<Address, Arc<bind::Producer>>,
     declarations: BTreeMap<PremiseId, Declared>,
     roots: Vec<Key<ProofTag>>,
 }
@@ -661,6 +662,7 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         programs: BTreeMap::new(),
         contracts: BTreeMap::new(),
         interfaces: BTreeMap::new(),
+        producers: BTreeMap::new(),
         receipts: BTreeMap::new(),
         declarations: BTreeMap::new(),
         roots: Vec::new(),
@@ -763,10 +765,18 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         }
         nodes.push(node);
         let receipt = evidence::issue(task.statement, &proof, r.method, dependencies, premises)?;
-        plan.receipts.insert(at, receipt);
         if let Some(i) = &r.interface {
-            plan.interfaces.insert(at, i.clone());
+            let interface = Arc::new(i.clone());
+            // Only here, after the exact check (including on reopen), are
+            // precise bounds, closure, return and projection one theorem.
+            if task.precise && let Admission::Closed(source) = &receipt
+                && let Some(producer) = bind::Producer::checked(source, &interface, &task.contract, &task.observation)
+            {
+                plan.producers.insert(at, Arc::new(producer));
+            }
+            plan.interfaces.insert(at, interface);
         }
+        plan.receipts.insert(at, receipt);
         plan.programs.insert(at, r.program.clone());
         plan.contracts.insert(at, (task.observation, claim.domain));
     }

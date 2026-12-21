@@ -1,5 +1,6 @@
 mod cases;
 mod host;
+pub(super) use host::{ChoiceCursor, ChoiceKey};
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -50,7 +51,7 @@ pub(super) fn step(
     cuts: &[bool],
     uncut: &std::collections::BTreeSet<(usize, usize)>,
     block_budget: u64,
-    undef_flags: &[u16],
+    undef_flags: &[(ChoiceKey, u16)],
 ) -> Result<StepEnd, String> {
     let executable = Executable::new(binary)?;
     let block_id = BlockId(u32::try_from(block).map_err(|_| "block index out of range")?);
@@ -77,17 +78,23 @@ pub(super) fn step(
         let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, undef_flags);
         host.protected.extend(active_slot(c, entry));
         host.bind_return(entry)?;
+        let mut stack = c.calls.as_ref().map(|p| crate::receipt::InvocationStack::new(&p.bodies, crate::receipt::wire::MAX_DEPTH));
         'blocks: for _ in 0..block_budget {
             loop {
-                let at = match machine.site() {
-                    Some(Site::Term(block)) => Some(block.0 as usize),
-                    Some(Site::Inst(..)) | None => None,
-                };
+                let site = machine.site().ok_or("missing replay site")?;
+                host.set_site(site);
+                let mut at = match site { Site::Term(b) => Some(b.0 as usize), Site::Inst(..) => None };
                 if let Step::Exit(exit) = machine.step(&mut host)? {
-                    host.check_return(at.map(|n| Site::Term(BlockId(n as u32))), &machine, &exit)?;
-                    end = Some(Ok(exit));
-                    break 'blocks;
+                    if let Some(stack) = &mut stack
+                        && let Some(Site::Term(caller)) = host.advance(stack, &mut machine, site, &exit)? {
+                        at = Some(caller.0 as usize);
+                    } else {
+                        host.check_return(Some(site), &machine, &exit)?;
+                        end = Some(Ok(exit));
+                        break 'blocks;
+                    }
                 }
+                if at.is_some() && stack.as_ref().is_some_and(|s| s.nested()) { break; }
                 if let Some(from) = at {
                     if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site() {
                         let to = next.0 as usize;
@@ -627,14 +634,14 @@ pub fn replay(
 }
 
 /// Replay a concrete case, feeding the SMT model's chosen `arch_x86::UNDEFINED_FLAGS`
-/// (`input 0, bv16`) sequence to the binary host.
+/// (`input 0, bv16`) values by original dynamic site to the binary host.
 pub(super) fn replay_with_undef_flags(
     binary: &Function,
     spec: &Function,
     c: &Contract,
     case: &Case,
     block_budget: u64,
-    undef_flags: &[u16],
+    undef_flags: &[(ChoiceKey, u16)],
 ) -> Result<(Observations, Observations), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
@@ -648,56 +655,25 @@ pub(super) fn replay_with_undef_flags(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     if let Some(plan) = &c.calls {
-        if c.symbolic_undefined_flags {
-            let mut evidence = super::SiteAxiomPlan::default();
-            let root = plan.root();
-            for (&addr, prog) in plan.bodies.programs() {
-                let owner = (addr != root).then_some(addr);
-                if addr != root {
-                    evidence.callee_bodies.insert(addr, std::sync::Arc::new(prog.original().function().clone()));
+        // Replay with the complete bank and RAM, not the receipt observation:
+        // SP and postcondition inputs may be absent from that projection.
+        state.run_with_undef_flags(case, Side::Binary, 0, undef_flags, &mut actual, |args, host| {
+            let mut stack = crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH);
+            let mut machine = Executable::new(binary)?.start(args)?;
+            let mut remaining = block_budget;
+            loop {
+                let site = machine.site().ok_or("missing replay site")?;
+                if matches!(site, Site::Term(_)) {
+                    remaining = remaining.checked_sub(1).ok_or(OUT_OF_FUEL)?;
                 }
-                if let Some(m) = prog.machine_body() {
-                    for (&block, call) in &m.calls {
-                        let boundary = prog.boundary().ok_or("missing machine return boundary")?;
-                        evidence.call_resumes.insert((owner, block), (call.resume(), boundary));
-                    }
+                host.set_site(site);
+                if let Step::Exit(exit) = machine.step(host)? {
+                    if host.advance(&mut stack, &mut machine, site, &exit)?.is_some() { continue; }
+                    host.check_return(Some(site), &machine, &exit)?;
+                    return Ok(exit);
                 }
             }
-            let mut remaining = block_budget.saturating_mul(16).max(block_budget);
-            state
-                .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, undef_flags, false, &mut actual, |args, host| {
-                    run_callee_frame(None, binary, Some(&evidence), true, args, host, &mut remaining, 0)?
-                        .ok_or_else(|| OUT_OF_FUEL.into())
-                })
-                .map_err(|error| format!("original-body replay: {error}"))?;
-        } else {
-            let mut memory = PhysicalMemory::all(c);
-            memory.reset_all(c, case);
-            let run = plan.bodies.replay_blocks(original_witness(plan, c, case), None, block_budget)
-                .map_err(|e| format!("original-body replay: {e}"))?;
-            let observed = run.observation();
-            for (&a, &b) in observed.memory.iter() {
-                memory.write_physical_byte(c, a, b);
-            }
-            actual.stores = observed.stores.to_vec();
-            let exit = match &observed.exit {
-                Some(crate::receipt::Exit::Returned) => observed
-                    .target
-                    .map_or_else(|| Exit::Return(observed.returned.to_vec()), Exit::IndirectJump),
-                Some(crate::receipt::Exit::Indirect(a)) => Exit::IndirectJump(*a),
-                _ => return Err("original invocation did not complete".into()),
-            };
-            observe(
-                c,
-                Side::Binary,
-                c.binary_exit,
-                exit,
-                &observed.registers,
-                &memory,
-                case,
-                &mut actual,
-            )?;
-        }
+        }).map_err(|error| format!("original-body replay: {error}"))?;
     } else {
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
@@ -726,8 +702,8 @@ pub(super) fn replay_with_callees(
     c: &Contract,
     case: &Case,
     block_budget: u64,
-    left_undef_flags: &[u16],
-    right_undef_flags: &[u16],
+    left_undef_flags: &[(ChoiceKey, u16)],
+    right_undef_flags: &[(ChoiceKey, u16)],
     right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
 ) -> Result<(Observations, Observations), String> {
@@ -837,7 +813,7 @@ fn run_callee_frame(
                         Some(Site::Term(b)) => b,
                         _ => return Err(format!("missing call-site block for {target:#x?}")),
                     };
-                    host.enter_call(call_block, target, allow_callee_undef_default);
+                    host.enter_call(call_block, allow_callee_undef_default);
                     if let Some((_, sp, _)) = &sp_before { host.protected.push(sp.low_u64()); }
                     let callee_res = run_callee_frame(
                         Some(target),
@@ -967,7 +943,7 @@ fn run_native(
     }
 }
 
-const OUT_OF_FUEL: &str = "interpreter block budget exhausted";
+pub(super) const OUT_OF_FUEL: &str = "interpreter block budget exhausted";
 
 /// The exit of a run, or `None` if it executes `block_budget` blocks without exiting.
 fn interpret(
@@ -980,6 +956,7 @@ fn interpret(
     for _ in 0..block_budget {
         loop {
             let site = machine.site();
+            if let Some(site) = site { host.set_site(site); }
             let terminator = matches!(site, Some(Site::Term(_)));
             if let Step::Exit(exit) = machine.step(host)? {
                 host.check_return(site, &machine, &exit)?;
@@ -1020,7 +997,7 @@ fn window_count(function: &Function, bus: Bus, c: &Contract) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum Side {
+pub(crate) enum Side {
     Binary,
     Spec,
 }
@@ -1095,7 +1072,7 @@ impl<'a> State<'a> {
         case: &Case,
         side: Side,
         fast_count: usize,
-        undef_flags: &[u16],
+        undef_flags: &[(ChoiceKey, u16)],
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
@@ -1112,7 +1089,7 @@ impl<'a> State<'a> {
         bus: Bus,
         expected_exit: BinaryExit,
         fast_count: usize,
-        undef_flags: &[u16],
+        undef_flags: &[(ChoiceKey, u16)],
         default_undef_flags: bool,
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
@@ -1420,11 +1397,11 @@ mod tests {
         let mem = PhysicalMemory::all(&c);
         let mut regs = BTreeMap::new();
         let mut stores = Vec::new();
-        let target = ir_core::provenance::Address {
-            context: ir_core::ast::ContextId(0),
-            pc: 0x4000,
-        };
-        // Modeled callee (`isolate_choices = false`) shares the caller's SMT tape.
+        let mut cursor = ChoiceCursor::default();
+        let inst = Site::Inst(BlockId(0), 0);
+        let nested = cursor.child(BlockId(5)).key(&c, true, inst);
+        let caller = cursor.key(&c, true, inst);
+        // Model assignments need not be in execution order.
         {
             let mut modeled_host = Host::with_undef_flags_mode(
                 &c,
@@ -1434,10 +1411,10 @@ mod tests {
                 &mut regs,
                 &mut stores,
                 0,
-                &[0xaaaa, 0xbbbb],
+                &[(caller, 0xbbbb), (nested, 0xaaaa)],
                 false,
             );
-            modeled_host.enter_call(BlockId(5), target, false);
+            modeled_host.enter_call(BlockId(5), false);
             assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m0")?.low_u64(), 0xaaaa);
             modeled_host.leave_call();
             assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m1")?.low_u64(), 0xbbbb);
@@ -1450,18 +1427,19 @@ mod tests {
             &mut regs,
             &mut stores,
             0,
-            &[0x1111, 0x2222],
+            &[(cursor.key(&c, false, Site::Inst(BlockId(0), 1)), 0x1111),
+                (cursor.key(&c, false, Site::Inst(BlockId(0), 2)), 0x2222)],
             false,
         );
         host.set_site(Site::Inst(BlockId(0), 1));
         let first = host.event(Event::ReadInput(0, Width::B16))?.ok_or("first")?;
         assert_eq!(first.low_u64(), 0x1111);
-        // Unmodeled callee (`isolate_choices = true`) isolates its reads from the caller's tape.
-        host.enter_call(BlockId(3), target, true);
+        // Hidden callee choices do not consume either caller assignment.
+        host.enter_call(BlockId(3), true);
         let nested0 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested0")?;
         assert_eq!(nested0.low_u64(), 0);
         host.leave_call();
-        host.enter_call(BlockId(3), target, true);
+        host.enter_call(BlockId(3), true);
         let nested1 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested1")?;
         assert_eq!(nested1.low_u64(), 0);
         host.leave_call();

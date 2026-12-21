@@ -14,7 +14,7 @@ use crate::spec::{
     Case, Certificate, Contract, CutState, CutValue, ExactLimits, InductiveProof, InvariantFailure, LoopAnnotation,
     MAX_SPLIT_CASES, MemoryWord, Obligation, ObligationProof, ObligationTrace, RegionKind, StepReplay, Verdict,
     native::{StepEnd, spec_observations, step},
-    proof::{Certified, query},
+    proof::{Certified, DratStats, query_with_stats},
 };
 use crate::word::{self, bits_of, bv_of, is_set};
 
@@ -275,7 +275,7 @@ fn cut_value_width(binary: &Function, contract: &Contract, header: usize, value:
 }
 
 /// Only pure operations and no cycles: the function is a formula of its parameters.
-fn pure_acyclic(function: &Function) -> Result<(), String> {
+pub(crate) fn pure_acyclic(function: &Function) -> Result<(), String> {
     let rank = rpo_ranks(function);
     for (index, block) in function.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -303,7 +303,7 @@ fn pure_acyclic(function: &Function) -> Result<(), String> {
 /// The return values of a pure acyclic function applied to `args`, as terms: blocks in
 /// reverse postorder, each reached under a condition, parameters merged over incoming
 /// edges, returns merged over the returning blocks.
-pub(super) fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result<Vec<Term>, String> {
+pub(crate) fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result<Vec<Term>, String> {
     let rank = rpo_ranks(function);
     let mut order: Vec<usize> = (0..function.blocks.len()).filter(|&b| rank[b] < function.blocks.len()).collect();
     order.sort_by_key(|&b| rank[b]);
@@ -373,6 +373,7 @@ enum Start {
 }
 
 struct Prover<'a> {
+    measure_cost: bool,
     engine: Engine<'a>,
     entry: Entry,
     domain: Term,
@@ -410,7 +411,27 @@ pub(super) fn prove_traced_with_telemetry(
     trace: &mut Vec<ObligationTrace>,
     telemetry: Option<&mut crate::spec::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
-    let start_trace = trace.len();
+    let mut telemetry = telemetry;
+    let mut planner = super::eliminate::Planner::default();
+    let start = trace.len();
+    loop {
+        let result = attempt(binary, spec, contract, limits, trace, telemetry.as_deref_mut(), &mut planner);
+        let Some(next) = planner.next() else { return result };
+        // The rejected attempt does not contribute queries to the proof DAG.
+        trace.truncate(start);
+        planner = next;
+    }
+}
+
+fn attempt(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<ObligationTrace>,
+    telemetry: Option<&mut crate::spec::EliminationTelemetry>,
+    planner: &mut super::eliminate::Planner,
+) -> Result<Verdict, String> {
     let plan = Plan::new(binary, contract)?;
     let config = sat_smt::Config {
         tick_limit: Some(limits.max_ticks),
@@ -423,6 +444,7 @@ pub(super) fn prove_traced_with_telemetry(
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let (entry, domain) = engine.entry()?;
     engine.prepare_frame(binary, &entry)?;
+    engine.planning = Some(std::mem::take(planner));
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
     let start = engine.start(binary, &entry, Side::Binary)?;
     let (cuts, uncut) = (plan.cuts.clone(), plan.uncut.clone());
@@ -434,6 +456,7 @@ pub(super) fn prove_traced_with_telemetry(
     };
     let mut prover = Prover {
         engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(), trace,
+        measure_cost: telemetry.is_some(),
     };
     let result = (|| -> Result<Verdict, String> {
         if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
@@ -461,16 +484,17 @@ pub(super) fn prove_traced_with_telemetry(
             Verdict::ProvedPartial { certificate }
         })
     })();
+    *planner = prover.engine.planning.take().expect("owning induction");
+    if planner.retry || result.is_err() {
+        prover.engine.telemetry.eliminated_callee_activations = 0;
+    }
+    if planner.retry {
+        prover.engine.telemetry.record_refusal("uncovered_projection");
+    }
     if let Some(out) = telemetry {
         out.merge(&prover.engine.telemetry);
         let stats = prover.engine.s.stats().clone();
         out.record_solver_stats(&prover.engine.s, &stats);
-        for entry in &prover.trace[start_trace..] {
-            if entry.counted {
-                out.gates = out.gates.saturating_add(entry.gates);
-                out.solver_ticks = out.solver_ticks.saturating_add(entry.ticks);
-            }
-        }
     }
     result
 }
@@ -546,7 +570,8 @@ impl Prover<'_> {
             base.memory
         };
         let path = s.tt();
-        Ok(State { path, values, registers, memory, stores: Vec::new(), undef_flags: Vec::new(), entropy_ordinals: BTreeMap::new(), dispatched: Vec::new() })
+        Ok(State { path, values, registers, memory, stores: Vec::new(), pending: s.ff(), cursor: Default::default(),
+            undef_flags: Vec::new(), entropy_ordinals: BTreeMap::new(), dispatched: Vec::new() })
     }
 
     /// A cut value in `state` (at cut point `header`).
@@ -694,6 +719,9 @@ impl Prover<'_> {
             (Obligation::Fault, fault),
         ];
         for (obligation, violation) in checks {
+            // Exploration precedes case selection. The very same missing-arm
+            // condition must be discharged under EACH final split context.
+            let violation = self.s().or2(violation, exits.bad_plan);
             // No answer stands past the term limit, not even one rewriting folded.
             if self.engine.s.terms().over_limit() {
                 return Err(inconclusive_at(Reason::TermLimit, from));
@@ -702,6 +730,10 @@ impl Prover<'_> {
                 continue;
             }
             if let Some(model) = self.query(context, violation, obligation, from, case)? {
+                if !is_false(&self.engine.s, exits.bad_plan) && model.eval_bool(&self.engine.s, exits.bad_plan) != Some(false) {
+                    self.engine.planning.as_mut().expect("owning induction").reject();
+                    return Err("uncovered call projection".into());
+                }
                 // A witness inside a resource cutoff is not a failure of the annotations.
                 if self.holds(&model, exits.clipped) {
                     return Err("inductive verification incomplete: block or path-state budget exhausted".into());
@@ -727,6 +759,10 @@ impl Prover<'_> {
         case: Option<u64>,
     ) -> Result<Option<Model>, String> {
         let s = &mut self.engine.s;
+        if self.measure_cost {
+            self.engine.telemetry.reachable_terms += super::reachable_terms(s, context, violation);
+        }
+        let mut drat_stats = DratStats::default();
         let started = std::time::Instant::now();
         let before = s.stats().clone();
         s.push();
@@ -736,7 +772,7 @@ impl Prover<'_> {
         let outcome = if self.limits.drat {
             s.assert(violation);
             s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive).and_then(|cnf| {
-                match query(cnf.cnf(), self.limits.max_ticks)? {
+                match query_with_stats(cnf.cnf(), self.limits.max_ticks, Some(&mut drat_stats))? {
                     Certified::Unsat(proof) => Ok(Err(Certificate::Drat(proof))),
                     Certified::Sat(bits) => s.certified_model(&cnf, &bits).map(Ok).map_err(inconclusive),
                 }
@@ -751,6 +787,8 @@ impl Prover<'_> {
         };
         s.pop(1);
         let after = s.stats();
+        self.engine.telemetry.clauses += drat_stats.clauses;
+        self.engine.telemetry.solver_ticks += drat_stats.ticks;
         self.trace.push(ObligationTrace {
             obligation,
             from,
@@ -813,31 +851,16 @@ impl Prover<'_> {
             let invariant = self.concrete_invariant(0, &inputs, &arrived)?;
             StepReplay::Arrived { header: 0, state: arrived, invariant, measure_before: None, measure_after: None }
         } else {
-            let undef_flags: Vec<u16> = {
-                let s = &self.engine.s;
-                let from_exit = exits.and_then(|sum| {
-                    sum.undef_paths
-                        .iter()
-                        .find(|(path, _)| model.eval_bool(s, *path) == Some(true))
-                        .map(|(_, vals)| vals.as_slice())
-                });
-                let from_arrival = arrivals.and_then(|list| {
-                    list.iter()
-                        .find(|(_, st)| model.eval_bool(s, st.path) == Some(true) && !st.undef_flags.is_empty())
-                        .map(|(_, st)| st.undef_flags.as_slice())
-                });
-                from_exit
-                    .or(from_arrival)
-                    .map(|vals| {
-                        vals.iter()
-                            .filter_map(|&v| model.eval_bv(s, v).map(|b| b.low_u64() as u16))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+            let s = &self.engine.s;
+            let undef_flags = arrivals.and_then(|list| list.iter().find(|(_, st)| self.holds(model, st.path)))
+                .map(|(_, st)| super::decode_choices(s, model, &st.undef_flags))
+                .or_else(|| exits.map(|sum| sum.choices(s, model))).unwrap_or_default();
             match step(self.binary, contract, block, values, &state, &inputs, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
                 Err(error) if error.contains("unconfigured input 0") => {
                     return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
+                }
+                Err(error) if error == crate::spec::native::OUT_OF_FUEL => {
+                    return Err("inductive verification inconclusive: replay ran out of blocks".into());
                 }
                 Err(error) => StepReplay::Failed(error),
                 Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },

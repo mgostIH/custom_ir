@@ -17,7 +17,7 @@ use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
     RegionKind, Source, Verdict,
     axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
-    native::{replay_binary, replay_with_callees, replay_with_undef_flags},
+    native::{ChoiceCursor, ChoiceKey, replay_binary, replay_with_callees, replay_with_undef_flags},
     proof::{Certified, DratStats, query, query_with_stats},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -25,6 +25,31 @@ use crate::word::{self, bits_of, is_set};
 
 /// Mirrors `arch_x86::UNDEFINED_FLAGS` (`arch-x86` is not a dependency of `ir-sat`).
 const X86_UNDEFINED_FLAGS: u32 = 0;
+
+/// True when `root` or any bound callee reachable from it can read undefined-flag choices.
+fn subtree_reads_undef(plan: &crate::receipt::CallPlan, root: Address) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(at) = stack.pop() {
+        if !visited.insert(at) {
+            continue;
+        }
+        let Some(program) = plan.bodies.programs().get(&at) else {
+            continue;
+        };
+        for (idx, block) in program.original().function().blocks.iter().enumerate() {
+            if block.insts.iter().any(|inst| matches!(inst.op, Op::ReadInput(X86_UNDEFINED_FLAGS, ast::Width::B16))) {
+                return true;
+            }
+            if matches!(block.term, ast::Term::Call { .. })
+                && let Some(site) = plan.site(at, BlockId(idx as u32))
+            {
+                stack.push(site.program.entry());
+            }
+        }
+    }
+    false
+}
 // Term construction work: bounds scans and constant-folded, wide bitvector operations.
 const MAX_SYMBOLIC_WORK: usize = 32_000_000;
 /// Most addresses per ROM read (its domain, or those touching its table) that the DRAT
@@ -32,6 +57,8 @@ const MAX_SYMBOLIC_WORK: usize = 32_000_000;
 const DRAT_ROM_LIMIT: u64 = 1 << 16;
 type Registers = BTreeMap<RegId, Term>;
 type Memory = Term;
+mod eliminate;
+mod live;
 mod physical;
 mod producer;
 pub(crate) use producer::producer_bounds;
@@ -104,17 +131,20 @@ pub fn exact_with_telemetry(
     }
     contract.validate(binary, spec)?;
     if !contract.loops.is_empty() {
-        let start = trace.len();
-        let result = inductive::prove_traced_with_telemetry(binary, spec, contract, limits, trace, telemetry);
-        let _ = start;
-        return result;
+        return inductive::prove_traced_with_telemetry(binary, spec, contract, limits, trace, telemetry);
     }
     // A shared, unconstrained immutable table is a stronger obligation than
     // equality for a particular ROM. Avoid bit-blasting every table byte when
     // both sides read identical indices. Only UNSAT proves the stronger claim;
     // a candidate model requires the concrete, image-bound miter below.
     let universal_tables = limits.drat && contract.regions.iter().any(large_table);
-    miter(binary, spec, contract, limits, universal_tables, telemetry)
+    let mut telemetry = telemetry;
+    let mut planner = eliminate::Planner::default();
+    loop {
+        let result = miter(binary, spec, contract, limits, universal_tables, telemetry.as_deref_mut(), &mut planner);
+        let Some(next) = planner.next() else { return result };
+        planner = next;
+    }
 }
 
 fn large_table(region: &Region) -> bool {
@@ -131,6 +161,18 @@ pub(crate) fn solver_config(limits: ExactLimits) -> Config {
     }
 }
 
+/// Count the DAG reachable from the actual query, not intermediate terms
+/// discarded during normalization. Shared subterms count once per query.
+fn reachable_terms(s: &Terms, context: &[Term], bad: Term) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut work = context.to_vec();
+    work.push(bad);
+    while let Some(t) = work.pop() {
+        if seen.insert(t) { work.extend_from_slice(s.args(t)); }
+    }
+    seen.len() as u64
+}
+
 fn miter(
     binary: &Function,
     spec: &Function,
@@ -138,10 +180,12 @@ fn miter(
     limits: ExactLimits,
     universal_tables: bool,
     mut telemetry: Option<&mut super::EliminationTelemetry>,
+    planner: &mut eliminate::Planner,
 ) -> Result<Verdict, String> {
     let config = solver_config(limits);
     check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
+    engine.planning = Some(std::mem::take(planner));
     let mut retry_concrete = false;
     let mut drat_stats = DratStats::default();
     let result = (|| -> Result<Verdict, String> {
@@ -155,6 +199,10 @@ fn miter(
         let different = binary_summary.different(s, &spec_summary);
         let failed = s.not(both_succeeded);
         let violation = s.or2(failed, different);
+        let violation = s.or2(violation, binary_summary.bad_plan);
+        if telemetry.is_some() {
+            engine.telemetry.reachable_terms = reachable_terms(s, &[domain], violation);
+        }
         s.assert(domain);
         s.assert(violation);
         let proved = |certificate| {
@@ -188,21 +236,16 @@ fn miter(
         };
         let terms: &Terms = s;
         let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
+        if !is_false(terms, binary_summary.bad_plan) && model.eval_bool(terms, binary_summary.bad_plan) != Some(false) {
+            engine.planning.as_mut().expect("owning miter").reject();
+            return Err("uncovered call projection".into());
+        }
         // A witness for a resource cutoff is not necessarily a behavior difference.
         if holds(binary_summary.clipped) || holds(spec_summary.clipped) {
             return Err("exact verification incomplete: block or path-state budget exhausted".into());
         }
         let inputs = entry.decode(terms, &model, contract)?;
-        let undef_flags: Vec<u16> = binary_summary
-            .undef_paths
-            .iter()
-            .find(|(path, _)| holds(*path))
-            .map(|(_, vals)| {
-                vals.iter()
-                    .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let undef_flags = binary_summary.choices(terms, &model);
         let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
         let (binary_outputs, spec_outputs) = replay_with_undef_flags(binary, spec, contract, &inputs, budget, &undef_flags)
             .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
@@ -219,6 +262,13 @@ fn miter(
             case: None,
         })))
     })();
+    *planner = engine.planning.take().expect("owning miter");
+    if planner.retry || retry_concrete || result.is_err() {
+        // Keep the work and attempted projections, but only completed
+        // verdicts can earn elimination credit.
+        engine.telemetry.eliminated_callee_activations = 0;
+    }
+    if planner.retry { engine.telemetry.record_refusal("uncovered_projection"); }
     if let Some(out) = telemetry.as_deref_mut() {
         out.merge(&engine.telemetry);
         let stats = engine.s.stats().clone();
@@ -227,7 +277,7 @@ fn miter(
         out.solver_ticks = out.solver_ticks.saturating_add(drat_stats.ticks);
     }
     if retry_concrete {
-        return miter(binary, spec, contract, limits, false, telemetry);
+        return miter(binary, spec, contract, limits, false, telemetry, planner);
     }
     result
 }
@@ -425,26 +475,8 @@ pub(super) fn miter_with_axioms(
         return Err("exact SAT input reaches an unsupported symbolic path under axioms".into());
     }
     let inputs = entry.decode(terms, &model, contract)?;
-    let left_undef: Vec<u16> = left_summary
-        .undef_paths
-        .iter()
-        .find(|(path, _)| holds(*path))
-        .map(|(_, vals)| {
-            vals.iter()
-                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
-                .collect()
-        })
-        .unwrap_or_default();
-    let right_undef: Vec<u16> = right_summary
-        .undef_paths
-        .iter()
-        .find(|(path, _)| holds(*path))
-        .map(|(_, vals)| {
-            vals.iter()
-                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
-                .collect()
-        })
-        .unwrap_or_default();
+    let left_undef = left_summary.choices(terms, &model);
+    let right_undef = right_summary.choices(terms, &model);
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
     // Concrete replay against the real original bodies (and authenticated callee
     // bodies): only emit ReplayedCounterexample when the concrete witness
@@ -677,8 +709,10 @@ struct State {
     registers: Registers,
     memory: Memory,
     stores: Vec<Event>,
-    /// Dynamic sequence of unconstrained `arch_x86::UNDEFINED_FLAGS` (`input 0, bv16`) reads.
-    undef_flags: Vec<Term>,
+    /// A physical byte omitted by an earlier call, not yet overwritten.
+    pending: Term,
+    cursor: ChoiceCursor,
+    undef_flags: Choices,
     /// Per-stream draw ordinal along this execution path (`Axiom::Entropy`).
     entropy_ordinals: BTreeMap<Stream, usize>,
     /// Dispatched targets chosen by `SiteAxiom::ConditionalDispatch` along this path.
@@ -698,7 +732,8 @@ impl State {
     fn joinable(&self, other: &State) -> bool {
         self.registers.keys().eq(other.registers.keys())
             && self.stores.iter().zip(&other.stores).all(|(a, b)| a.access == b.access)
-            && self.undef_flags.len() == other.undef_flags.len()
+            && self.cursor == other.cursor
+            && self.undef_flags.iter().map(|(k, _)| k).eq(other.undef_flags.iter().map(|(k, _)| k))
             && self.entropy_ordinals == other.entropy_ordinals
             && self.dispatched == other.dispatched
     }
@@ -730,9 +765,10 @@ impl State {
             merge(s, path, &mut ours.address, theirs.address);
             merge(s, path, &mut ours.value, theirs.value);
         }
-        for (ours, theirs) in self.undef_flags.iter_mut().zip(other.undef_flags) {
+        for ((_, ours), (_, theirs)) in self.undef_flags.iter_mut().zip(other.undef_flags) {
             merge(s, path, ours, theirs);
         }
+        self.pending = s.ite(path, other.pending, self.pending);
         self.path = s.or2(self.path, path);
     }
 }
@@ -887,6 +923,7 @@ struct Event {
 }
 
 struct Transfer {
+    pending_hit: Term,
     valid: Term,
     observed: Term,
     read: Option<Term>,
@@ -975,6 +1012,8 @@ struct Engine<'a> {
     incompatible: Vec<Term>,
     protected: Vec<Term>,
     frame: Option<producer::Frame>,
+    pending_byte: Option<Term>,
+    planning: Option<eliminate::Planner>,
     watch: Option<Watch>,
     /// A binary-only query: record the paths an unmodeled operation cuts, which it treats
     /// as open. A proof never succeeds on them and reads nothing more about them.
@@ -1006,6 +1045,8 @@ impl<'a> Engine<'a> {
             incompatible: Vec::new(),
             protected: Vec::new(),
             frame: None,
+            pending_byte: None,
+            planning: None,
             watch,
             open,
             undef_counter: 0,
@@ -1145,6 +1186,8 @@ impl<'a> Engine<'a> {
             registers: entry.registers.clone(),
             memory: entry.memory,
             stores: Vec::new(),
+            pending: self.s.ff(),
+            cursor: ChoiceCursor::default(),
             undef_flags: Vec::new(),
             entropy_ordinals: BTreeMap::new(),
             dispatched: Vec::new(),
@@ -1233,6 +1276,9 @@ impl<'a> Engine<'a> {
             looped: self.s.ff(),
         };
         let owner = owner_override.or_else(|| invocation.as_ref().map(|inv| inv.binding.program.entry()));
+        let live = c.calls.as_deref().filter(|_| matches!(side, Side::Binary) && !limits.force_original
+            && self.planning.is_some() && function.blocks.iter().any(|b| matches!(b.term, ast::Term::Call { .. })))
+            .map(|p| live::continuation(c, p, owner.unwrap_or_else(|| p.root()), invocation.as_ref().map(|i| i.live)));
         paths.push(
             &mut self.s,
             Cursor {
@@ -1269,28 +1315,15 @@ impl<'a> Engine<'a> {
                     }
                     Op::WriteReg(id, _) => {
                         let value = state.operand(&mut self.s, &inst.args[0]);
-                        if let Some(inv) = &invocation
-                            && inv.projected != 0
-                            && matches!(body.term, ast::Term::IndirectJump { .. })
-                            && index >= body.insts.len() - inv.projected
-                        {
-                            let old = state.registers.get(id).ok_or("projection has no original result")?;
-                            let agrees = self.s.eq(*old, value);
-                            state.path = self.s.and2(state.path, agrees);
-                        }
                         state.registers.insert(*id, value);
                     }
                     Op::ReadMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let watched = self.watched(owner, (block, index));
-                        // Only the projected arm executes the synthetic scalar
-                        // prologue. Its reads must be mapped but are not reads
-                        // of the original producer (including the complement).
-                        let proof_read = block == 0 && invocation.as_ref().is_some_and(|inv|
-                            inv.projected != 0 && index < inv.binding.prologue_len);
-                        let producer = matches!(side, Side::Binary) && !proof_read;
+                        let producer = matches!(side, Side::Binary);
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched, producer)?;
                         state.path = self.s.and2(state.path, transfer.valid);
+                        result.observe_pending(&mut self.s, &state, Some(transfer.pending_hit));
                         self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         let value = transfer
                             .read
@@ -1304,6 +1337,11 @@ impl<'a> Engine<'a> {
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched, matches!(side, Side::Binary))?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, owner, (block, index), state.path, &transfer);
+                        if !is_false(&self.s, state.pending) {
+                            result.observe_pending(&mut self.s, &state, Some(transfer.observed));
+                            let untouched = self.s.not(transfer.pending_hit);
+                            state.pending = self.s.and2(state.pending, untouched);
+                        }
                         let taken = self.s.and2(state.path, transfer.observed);
                         if !is_false(&self.s, taken) {
                             let hidden = self.s.not(transfer.observed);
@@ -1371,7 +1409,8 @@ impl<'a> Engine<'a> {
                         let id = self.undef_counter;
                         self.undef_counter += 1;
                         let value = self.s.declare_bv(&format!("undef_flags_{id}"), 16);
-                        state.undef_flags.push(value);
+                        let key = state.cursor.key(c, matches!(side, Side::Binary), Site::Inst(BlockId(block as u32), index));
+                        state.undef_flags.push((key, value));
                         state.values.insert(inst.results[0].id, value);
                     }
                     Op::ReadInput(..)
@@ -1421,6 +1460,11 @@ impl<'a> Engine<'a> {
                 if is_false(&self.s, state.path) {
                     continue 'path;
                 }
+            }
+            if !matches!(body.term, ast::Term::Jump(_) | ast::Term::BranchIf { .. }) {
+                // In particular, do this before any later call boundary probe,
+                // entry predicate, token check or proof-only input read.
+                result.observe_pending(&mut self.s, &state, None);
             }
             match (&body.term, exit) {
                 (ast::Term::Jump(edge), _) => {
@@ -1711,6 +1755,8 @@ impl<'a> Engine<'a> {
                                     let mut child = self.fork(&state)?;
                                     child.path = path;
                                     child.dispatched.push(*target_addr);
+                                    let cursor = child.cursor.child(BlockId(block as u32));
+                                    let caller = std::mem::replace(&mut child.cursor, cursor);
                                     let mut child_depths = depths.clone();
                                     child_depths.step();
                                     let (nested, _) = self.explore_invocation_inner(
@@ -1733,6 +1779,7 @@ impl<'a> Engine<'a> {
                                     result.calls.extend(nested.calls);
                                     result.touched.extend(nested.touched);
                                     for (mut returned, depth) in nested.resumed {
+                                        returned.cursor.clone_from(&caller);
                                         returned.values.clone_from(&saved);
                                         let work = paths.edge(&mut self.s, function, from, depth, returned, continuation);
                                         self.spend(work)?;
@@ -1769,14 +1816,21 @@ impl<'a> Engine<'a> {
                                 let pc = convention.target().pc(resume.context, resume.pc).map_err(|e| e.to_string())?;
                                 let token = convention.encode_resume(pc).map_err(|e| e.to_string())?.raw();
                                 let value = *state.registers.get(&reg).ok_or("missing link register")?;
-                                equals_u64(&mut self.s, value, token)
+                                let valid = equals_u64(&mut self.s, value, token);
+                                if binding.program.machine() == crate::receipt::MachineKind::MipsO32N64 {
+                                    let sp_ok = physical::represented(&mut self.s, before, super::AddressRule::MipsSignExtended32);
+                                    let aligned = self.s.aligned(value, 4);
+                                    self.s.and(&[valid, sp_ok, aligned])
+                                } else { valid }
                             }
                             ReturnStorage::Stack { adjust:8, .. } if c.binary_bus == Bus::Flat => {
                                 let home = u32::from(machine.home);
                                 let room = crate::receipt::stack_range_valid(&mut self.s,before,home);
                                 let mapped = self.stack_mapped(before,8 + home)?;
                                 let slot = self.stack_token(&mut state.memory,before,resume.pc)?;
-                                self.s.and(&[room,mapped,slot])
+                                let raw = self.s.bv_u64(resume.pc, 64);
+                                let canonical = physical::represented(&mut self.s, raw, super::AddressRule::X86Canonical48);
+                                self.s.and(&[room,mapped,slot,canonical])
                             }
                             ReturnStorage::Stack { .. } =>
                                 return Err("unsupported call boundary".into()),
@@ -1791,88 +1845,78 @@ impl<'a> Engine<'a> {
                     } else {
                         None
                     };
-                    let saved = std::mem::take(&mut state.values);
-                    let mut guard = self.s.tt();
-                    for (r, _, lo, hi) in &binding.guards {
-                        let Some(&v) = state.registers.get(r) else {
-                            guard = self.s.ff();
-                            break;
-                        };
-                        let low = crate::word::constant(&mut self.s, lo);
-                        let high = crate::word::constant(&mut self.s, hi);
-                        let a = self.s.bvule(low, v);
-                        let b = self.s.bvule(v, high);
-                        guard = self.s.and(&[guard, a, b]);
-                    }
-                    // A watch names original instructions, never synthetic residual sites.
+                    if is_false(&self.s, state.path) { continue; }
+                    let id = (at, BlockId(block as u32));
+                    let reads_choices = c.symbolic_undefined_flags
+                        && subtree_reads_undef(plan, binding.program.entry());
+                    let child_cursor = reads_choices.then(|| state.cursor.child(id.1));
+                    let empty = Default::default();
+                    let demand = live.as_ref().map_or(&empty, |l| &l[continuation.block.0 as usize]);
+                    let mut guarded = false;
                     if self.open {
                         self.telemetry.record_refusal("open_watch");
-                        guard = self.s.ff();
                     } else if limits.force_original {
                         self.telemetry.record_refusal("force_original");
-                        guard = self.s.ff();
-                    }
-                    let complement = self.s.not(guard);
-                    for (is_complement, g, f, projected) in [
-                        (false, guard, binding.model.function(), binding.projected),
-                        (true, complement, binding.program.original().function(), 0),
-                    ] {
-                        let path = self.s.and2(state.path, g);
-                        if is_false(&self.s, path) {
-                            continue;
-                        }
-                        if *remaining > 0 {
-                            if is_complement {
-                                self.telemetry.original_callee_activations += 1;
-                                if binding.projected > 0 && !self.open && !limits.force_original {
-                                    self.telemetry.guarded_original_activations += 1;
+                    } else if let Some(planning) = &self.planning {
+                        if planning.rejected.contains(&id) {
+                            guarded = true;
+                        } else {
+                            let snapshot = crate::receipt::Snapshot { regs: &state.registers, ram: state.memory, path: state.path };
+                            match plan.authorize(at, id.1, snapshot, demand, c) {
+                                Err(reason) => self.telemetry.record_refusal(reason),
+                                Ok(e) => {
+                                    if let Some(projection) = self.project_call(e, id, &mut result)? {
+                                        projection.commit(&mut self.s, &mut state);
+                                        self.telemetry.projected_callee_activations += 1;
+                                        self.telemetry.eliminated_callee_activations += 1;
+                                        let work = paths.edge(&mut self.s, function, from, depths, state, continuation);
+                                        self.spend(work)?;
+                                        continue;
+                                    }
+                                    self.telemetry.record_refusal("false_guard");
+                                    guarded = true;
                                 }
-                            } else if projected > 0 {
-                                // Residual-body projection still runs the cloned original
-                                // body until Phase 56.5 replaces it with true elimination.
-                                self.telemetry.projected_callee_activations += 1;
-                                self.telemetry.original_callee_activations += 1;
-                            } else {
-                                self.telemetry.original_callee_activations += 1;
                             }
                         }
-                        let mut child = self.fork(&state)?;
-                        child.path = path;
-                        let inv = Invocation { binding, sp, projected };
-                        let protect = matches!(boundary.return_boundary.map(|b| b.storage()),
-                            Some(arch_common::call::ReturnStorage::Stack { .. }));
-                        if protect { self.protected.push(sp.ok_or("missing call stack")?.1); }
-                        let mut child_depths = depths.clone();
-                        child_depths.step();
-                        let (nested, _) = self.explore_invocation(
-                            f,
-                            0,
-                            child,
-                            entry,
-                            side,
-                            limits,
-                            &[],
-                            &Default::default(),
-                            Some(inv),
-                            child_depths,
-                            remaining,
-                        )?;
-                        if protect { self.protected.pop(); }
-                        paths.clipped = self.s.or2(paths.clipped, nested.clipped);
-                        result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
-                        result.calls.extend(nested.calls);
-                        result.touched.extend(nested.touched);
-                        for (mut returned, depth) in nested.resumed {
-                            returned.values.clone_from(&saved);
-                            let work = paths.edge(&mut self.s, function, from, depth, returned, continuation);
-                            self.spend(work)?;
-                        }
+                    }
+                    // Execute the unmodified callee from the identical post-setup state.
+                    let saved = std::mem::take(&mut state.values);
+                    let caller = child_cursor.map(|cursor| std::mem::replace(&mut state.cursor, cursor));
+                    let inv = Invocation { binding, sp, live: demand };
+                    let protect = matches!(boundary.return_boundary.map(|b| b.storage()),
+                        Some(arch_common::call::ReturnStorage::Stack { .. }));
+                    if protect { self.protected.push(sp.ok_or("missing call stack")?.1); }
+                    let mut child_depths = depths;
+                    child_depths.step();
+                    let initial_budget = *remaining;
+                    let (nested, _) = self.explore_invocation(
+                        binding.program.original().function(), 0, state, entry, side, limits, &[],
+                        &Default::default(), Some(inv), child_depths, remaining,
+                    )?;
+                    if protect { self.protected.pop(); }
+                    if *remaining < initial_budget {
+                        self.telemetry.original_callee_activations += 1;
+                        self.telemetry.guarded_original_activations += u64::from(guarded);
+                    }
+                    paths.clipped = self.s.or2(paths.clipped, nested.clipped);
+                    result.bad_plan = self.s.or2(result.bad_plan, nested.bad_plan);
+                    result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
+                    result.calls.extend(nested.calls);
+                    result.touched.extend(nested.touched);
+                    for (mut returned, depth) in nested.resumed {
+                        if let Some(cursor) = &caller { returned.cursor.clone_from(cursor); }
+                        returned.values.clone_from(&saved);
+                        let work = paths.edge(&mut self.s, function, from, depth, returned, continuation);
+                        self.spend(work)?;
                     }
                 }
             }
         }
         result.clipped = paths.clipped;
         result.looped = paths.looped;
+        for (_, arrival) in &paths.arrivals {
+            result.observe_pending(&mut self.s, arrival, None);
+        }
         Ok((result, paths.arrivals))
     }
 
@@ -2077,10 +2121,17 @@ struct Slot {
 struct Invocation<'a> {
     binding: &'a crate::receipt::SiteBinding,
     sp: Option<(RegId, Term)>,
-    projected: usize,
+    live: &'a std::collections::BTreeSet<RegId>,
+}
+
+type Choices = Vec<(ChoiceKey, Term)>;
+
+fn decode_choices(s: &Terms, model: &Model, choices: &Choices) -> Vec<(ChoiceKey, u16)> {
+    choices.iter().map(|(k, t)| (k.clone(), model.eval_bv(s, *t).map_or(0, |v| v.low_u64() as u16))).collect()
 }
 
 struct Summary {
+    bad_plan: Term,
     resumed: Vec<(State, Depths)>,
     success: Term,
     clipped: Term,
@@ -2093,15 +2144,21 @@ struct Summary {
     unsupported: Term,
     values: Vec<Term>,
     stores: Vec<Slot>,
-    undef_paths: Vec<(Term, Vec<Term>)>,
+    undef_paths: Vec<(Term, Choices)>,
     dispatched: Vec<(Term, Address)>,
 }
 
 impl Summary {
+    fn choices(&self, s: &Terms, model: &Model) -> Vec<(ChoiceKey, u16)> {
+        self.undef_paths.iter().find(|(path, _)| model.eval_bool(s, *path) == Some(true))
+            .map(|(_, v)| decode_choices(s, model, v)).unwrap_or_default()
+    }
+
     fn new(s: &mut Terms) -> Self {
         let none = s.ff();
         Self {
             resumed: Vec::new(),
+            bad_plan: none,
             success: none,
             clipped: none,
             looped: none,

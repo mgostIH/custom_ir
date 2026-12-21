@@ -19,6 +19,8 @@ use std::{
 use wire::{Domain, ExactRecord, Manifest, ProofRecord, Region, RegionKind};
 #[path = "receipts/guard.rs"]
 mod guard;
+#[path = "receipts/elimination.rs"]
+mod elimination;
 
 struct Package(PathBuf);
 impl Drop for Package {

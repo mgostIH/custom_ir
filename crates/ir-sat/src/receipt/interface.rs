@@ -1,6 +1,5 @@
 //! Conversion of explicit verify observations to canonical, replayable proposals.
-//! The scalar specification is not a machine state transformer. Its result writes
-//! are compiled into a residual transition retaining all unobserved machine effects.
+//! The executable remains the original; only checked invocations may use the scalar relation.
 use super::*;
 use crate::spec::{self, BinaryExit, Bus, Contract, Output, Source, WordInit};
 use ir_core::ast::{Op, Width};
@@ -291,7 +290,11 @@ impl Request {
             *init = init.clone().canonical().map_err(Refusal::Invalid)?;
         }
         let loops = std::mem::take(&mut contract.loops);
-        let model = transition::residual(&program, spec.function(), &contract)?;
+        if program.original().function().blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::Havoc(_) | Op::Observe(_))) {
+            return Err(Refusal::UnsupportedOperation);
+        }
+        let model = program.shared_original();
         Ok(Self {
             program,
             domain,

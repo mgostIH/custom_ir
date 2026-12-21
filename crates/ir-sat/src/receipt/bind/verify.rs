@@ -1,7 +1,5 @@
-//! Immutable site bindings for the spec backend. The checked projection has a
-//! residual: every original instruction executes, including nested calls and
-//! memory events. A transported output must equal its original at the actual
-//! site. This is a new miter obligation, never an assumption about SP or LR.
+//! Immutable original site bindings. A producer is a candidate, not an
+//! authorization to skip a particular activation.
 use super::*;
 use crate::spec::Contract;
 use ir_core::ast::{ContextId, Operand, Term as Exit};
@@ -16,10 +14,7 @@ pub struct CallPlan {
 pub(crate) struct SiteBinding {
     pub invocation: Invocation,
     pub program: Program,
-    pub model: Arc<OwnedVerifiedFunction>,
-    pub guards: Vec<(RegId, Width, Bits, Bits)>,
-    pub projected: usize,
-    pub prologue_len: usize,
+    pub(super) producer: Option<Arc<Producer>>,
     pub decision: BindingDecision,
     pub partial: bool,
 }
@@ -107,7 +102,7 @@ impl Plan {
             }
         }
         // A register is one cell throughout the activation stack, including
-        // residuals and guards that may mention cells absent from the caller.
+        // original bodies and guards that may mention cells absent from the caller.
         let mut widths: BTreeMap<_, _> = d.registers.iter().map(|r| (r.reg, r.width)).collect();
         let mut cell = |r, w| {
             if widths.insert(r,w).is_some_and(|prior| prior != w) {
@@ -116,14 +111,11 @@ impl Plan {
             Ok(())
         };
         for (&at, p) in &selected {
-            let model = if at != root.entry() {
+            if at != root.entry() {
                 for r in &self.contracts[&at].1.registers { cell(r.reg, r.width)?; }
-                Some(self.receipts[&at].statement().claim().model.function())
-            } else { None };
-            for f in std::iter::once(p.original().function()).chain(model) {
-                for i in f.blocks.iter().flat_map(|b| &b.insts) {
-                    if let Op::ReadReg(r,w) | Op::WriteReg(r,w) = i.op { cell(r,w)?; }
-                }
+            }
+            for i in p.original().function().blocks.iter().flat_map(|b| &b.insts) {
+                if let Op::ReadReg(r,w) | Op::WriteReg(r,w) = i.op { cell(r,w)?; }
             }
         }
         Ok((selected, sites))
@@ -137,73 +129,32 @@ impl Plan {
             let child = &self.programs[&target];
             let receipt = &self.receipts[&target];
             premises.extend(receipt.premises());
-            let (o, dom) = &self.contracts[&target];
+            let (o, domain) = &self.contracts[&target];
             if o.host.address != bodies.observation.host.address || o.host.events != bodies.observation.host.events {
                 return Err(Refusal::HostMismatch);
             }
+            // An absolute immutable mapping is part of the linked host, not a
+            // mutable entry guard. A package cannot supply a missing ROM table
+            // or override the caller's bytes, even on an original-body site.
+            if child.machine_body().is_some() && self.interfaces.contains_key(&target) {
+                for segment in domain.regions.iter().filter(|r| r.kind == wire::RegionKind::ReadOnly
+                    && matches!(r.span.base, Base::Absolute(_))) {
+                    let start = segment.absolute_base()?;
+                    let mut matched = 0;
+                    while matched < segment.bytes.len() {
+                        let at = start.checked_add(matched as u64).ok_or(Refusal::MappingMismatch)?;
+                        let bytes = bodies.domain.regions.iter().find_map(|parent| {
+                            if parent.kind != wire::RegionKind::ReadOnly { return None; }
+                            let offset = usize::try_from(at.checked_sub(parent.absolute_base().ok()?)?).ok()?;
+                            parent.bytes.get(offset..).filter(|bytes| !bytes.is_empty())
+                        }).ok_or(Refusal::MappingMismatch)?;
+                        let n = bytes.len().min(segment.bytes.len() - matched);
+                        if segment.bytes[matched..matched + n] != bytes[..n] { return Err(Refusal::MappingMismatch); }
+                        matched += n;
+                    }
+                }
+            }
             let claim = receipt.statement().claim();
-            let checked = self.interfaces.get(&target);
-            // A relative ROM cannot be compared at plan construction. Execute
-            // the original against the caller's live map, without importing
-            // any child initialization or readonly assumptions.
-            let relative_rom = dom.regions.iter().any(|r| r.kind == wire::RegionKind::ReadOnly
-                && !matches!(r.span.base, Base::Absolute(_)));
-            let projected = if relative_rom || dom.requires.is_some() || Arc::ptr_eq(&claim.model, &child.shared_original()) {
-                0
-            } else {
-                checked.map_or(0, |iface| iface.contract.outputs.len())
-            };
-            for segment in dom.regions.iter().filter(|r| projected != 0 && r.kind == wire::RegionKind::ReadOnly) {
-                let seg_base = segment.absolute_base()?;
-                for (i, &byte) in segment.bytes.iter().enumerate() {
-                    let a = seg_base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
-                    let n = bodies.domain.regions.partition_point(|r| r.absolute_base().is_ok_and(|b| b <= a));
-                    if n == 0 {
-                        return Err(Refusal::MappingMismatch);
-                    }
-                    let parent = &bodies.domain.regions[n - 1];
-                    let parent_base = parent.absolute_base()?;
-                    if parent.kind != wire::RegionKind::ReadOnly
-                        || parent.bytes.get((a - parent_base) as usize) != Some(&byte)
-                    {
-                        return Err(Refusal::MappingMismatch);
-                    }
-                }
-            }
-            let model = if projected == 0 {
-                child.shared_original()
-            } else {
-                Arc::clone(&claim.model)
-            };
-            let mut guards = Vec::new();
-            for r in &dom.registers {
-                // The scalar argument guard splits the application. Non-input
-                // facts (including fixed proof-point controls) are NOT assumed:
-                // the residual checks the projection again at this invocation.
-                let keep = !matches!(r.init, wire::RegisterInit::Full)
-                    && (projected == 0
-                        || checked.is_some_and(|i| {
-                            i.contract
-                                .spec_args
-                                .iter()
-                                .any(|arg| matches!(arg, crate::spec::Source::Register(id) if *id == r.reg))
-                        }));
-                if !keep {
-                    continue;
-                }
-                let (lo, hi) = match &r.init {
-                    wire::RegisterInit::Full => unreachable!(),
-                    wire::RegisterInit::Fixed { bytes } => {
-                        let b = wire::decode_bits_le(r.width, bytes)?;
-                        (b.clone(), b)
-                    }
-                    wire::RegisterInit::Range { lo, hi } => (
-                        wire::decode_bits_le(r.width, lo)?,
-                        wire::decode_bits_le(r.width, hi)?,
-                    ),
-                };
-                guards.push((r.reg, r.width, lo, hi));
-            }
             let decision = BindingDecision {
                 invocation: invocation.id(),
                 target,
@@ -216,10 +167,7 @@ impl Plan {
                 SiteBinding {
                     invocation,
                     program: child.clone(),
-                    model,
-                    guards,
-                    projected,
-                    prologue_len: checked.map_or(0, |iface| iface.contract.spec_args.len() + iface.spec.function().blocks[0].insts.len()),
+                    producer: self.producers.get(&target).cloned(),
                     decision,
                     partial: claim.exits.termination == Termination::Partial,
                 },
@@ -237,6 +185,7 @@ impl CallPlan {
     pub fn decisions(&self) -> impl Iterator<Item = &BindingDecision> {
         self.sites.values().map(|b| &b.decision)
     }
+    pub(crate) fn observed_registers(&self) -> &[RegId] { &self.bodies.observation.registers }
     pub(crate) fn root(&self) -> Address {
         self.bodies.entry
     }

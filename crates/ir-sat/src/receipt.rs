@@ -64,6 +64,31 @@
 //! fn mutate(c:&mut Checked<Executable,Closed>) { c.statement().claim().model.function().blocks.clear(); }
 //! fn change(p:&mut Plan, a:ir_core::provenance::Address) { p.original(a).unwrap().function().blocks.clear(); }
 //! ```
+//! Elimination is a private, borrowed invocation capability. Even a checked
+//! theorem or an application decision cannot be promoted by a consumer.
+//! ```compile_fail
+//! use ir_sat::receipt::{BindingDecision, Elimination};
+//! fn forge(d: BindingDecision) -> Elimination<'static> { d.into() }
+//! ```
+//! ```compile_fail
+//! use ir_sat::receipt::{CallPlan, Elimination};
+//! fn escape(p: CallPlan, issue: for<'a> fn(&'a CallPlan) -> Elimination<'a>)
+//!     -> Elimination<'static> { issue(&p) }
+//! ```
+//! ```compile_fail
+//! use ir_sat::receipt::*;
+//! fn conditional(c: &Checked<Executable, Conditional>) { c.eliminate(); }
+//! ```
+//! ```compile_fail
+//! use ir_sat::receipt::*;
+//! fn partial(c: &Checked<Executable, Closed>) {
+//!     if c.statement().claim().exits.termination == Termination::Partial { c.eliminate(); }
+//! }
+//! ```
+//! ```compile_fail
+//! use ir_sat::receipt::*;
+//! fn structural(c: &ControlClosure) { c.eliminate(); }
+//! ```
 //! The positive interfaces retain the borrow, judgment and trust distinctions:
 //! ```
 //! use ir_sat::receipt::*;
@@ -104,7 +129,7 @@ mod stack;
 pub use stack::bind_machine;
 pub mod frame;
 mod transition;
-pub(crate) use bind::{SiteBinding, return_operand, stack_range_valid};
+pub(crate) use bind::{Elimination, Snapshot, SiteBinding, return_operand, stack_range_valid};
 pub use bind::{BindingDecision, CallPlan, ControlClosure, PathPlan, PathSite, RamHost, RamPlan, Transition};
 pub(crate) use bind::RamActivation;
 pub(crate) use bind::PathState;

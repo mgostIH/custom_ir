@@ -284,7 +284,35 @@ fn win64_original_child_must_preserve_callers_full_xmm6() -> Result<(), Refusal>
 }
 
 #[test]
-fn link_return_root_runs_relative_rom_child_and_ignores_only_proof_reads() -> Result<(), Refusal> {
+fn machine_return_projection_resumes_the_original_arm_continuation() -> Result<(), Refusal> {
+    use arch_common::registers::gba::ARM;
+    use ir_sat::spec::{BinaryExit, Bus, Contract, EliminationTelemetry, Output, Verdict, exact_with_telemetry};
+    // Save LR, BL, restore LR, BX; child MOV r0,#42; BX LR.
+    let code = arm(&[0xe1a0300e,0xeb000001,0xe1a0e003,0xe12fff1e,0xe3a0002a,0xe12fff1e]);
+    let ps = programs(MachineKind::GbaAapcs, &arch_common::abi::AAPCS, &arch_gba::Gba, at(ARM,GBA),
+        &code, &[&[0,4,8,12], &[16,20]])?;
+    let value = "fn @result() -> bv32 { entry: ret 42:bv32 }";
+    let mut c = Contract { binary_exit: BinaryExit::MachineReturn, binary_bus: Bus::Gba,
+        registers: [(RegId(0), ir_sat::spec::WordInit::Full(Width::B32))].into(),
+        outputs: vec![(Output::Register(RegId(0)),Output::Return(0))], ..Default::default() };
+    let plan = admitted_leaf("eliminate-arm", &ps[1], value, c.clone())?;
+    bind_machine(&ps[0], &mut c, 128)?;
+    c.calls = Some(std::sync::Arc::new(plan.calls(&ps[0], &c)?));
+    for wrong in [false, true] {
+        let rhs = ir_core::text::parse(&value.replace("42", if wrong { "41" } else { "42" }))?;
+        let mut t = EliminationTelemetry::default();
+        let result = exact_with_telemetry(ps[0].original().function(), &rhs, &c,
+            Default::default(), &mut Vec::new(), Some(&mut t))?;
+        assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+        assert_eq!(t.original_callee_activations, 0);
+        if wrong { assert!(matches!(result, Verdict::Counterexample(_))); }
+        else { assert!(matches!(result, Verdict::ProvedEquivalent { .. })); }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_target_is_not_a_machine_return_theorem_even_with_matching_link() -> Result<(), Refusal> {
     use arch_common::registers::gba::{ARM, LR};
     use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, EliminationTelemetry, ExactLimits, Output,
         Region, RegionKind, Verdict, WordInit, exact_with_telemetry};
@@ -315,7 +343,8 @@ fn link_return_root_runs_relative_rom_child_and_ignores_only_proof_reads() -> Re
             let result = exact_with_telemetry(ps[0].original().function(), &ir_core::text::parse(value)?, &c,
                 ExactLimits { force_original, ..Default::default() }, &mut Vec::new(), Some(&mut telemetry))?;
             assert!(matches!(result, Verdict::ProvedEquivalent { .. }));
-            assert_eq!(telemetry.projected_callee_activations != 0, !relative && !force_original);
+            assert_eq!(telemetry.eliminated_callee_activations, 0);
+            assert_eq!(telemetry.original_callee_activations, 1);
         }
     }
     Ok(())

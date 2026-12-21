@@ -44,7 +44,7 @@ pub(super) fn add(s: &mut Terms, a: Term, n: u64) -> Term {
     s.bvadd(a, delta)
 }
 
-fn inside(s: &mut Terms, p: Term, start: Term, n: u64) -> Term {
+pub(super) fn inside(s: &mut Terms, p: Term, start: Term, n: u64) -> Term {
     let off = s.bvsub(p, start);
     let len = s.bv_u64(n, 64);
     s.bvult(off, len)
@@ -69,7 +69,7 @@ pub(super) fn represented(s: &mut Terms, p: Term, rule: AddressRule) -> Term {
     s.eq(full, p)
 }
 
-fn gba_window(s: &mut Terms, start: Term, last: Term, kind: RegionKind) -> Term {
+pub(super) fn gba_window(s: &mut Terms, start: Term, last: Term, kind: RegionKind) -> Term {
     let mut ok = s.ff();
     let mut allow = |lo, hi| {
         let lo = s.bv_u64(lo, 64);
@@ -99,12 +99,12 @@ fn gba_window(s: &mut Terms, start: Term, last: Term, kind: RegionKind) -> Term 
 impl Engine<'_> {
     /// A concrete coordinate goes through the same resolver used by replay. For
     /// symbolic bases prove the corresponding checked arithmetic at entry only.
-    fn resolve_span(&mut self, regs: &Registers, span: ByteSpan) -> Result<(Term, Term), String> {
-        let span = self.contract.bound_span(span)?;
-        let rule = self.contract.address_rule();
+    pub(super) fn resolve_span(&mut self, contract: &Contract, regs: &Registers, span: ByteSpan) -> Result<(Term, Term), String> {
+        let span = contract.bound_span(span)?;
+        let rule = contract.address_rule();
         let s = &mut self.s;
         let Base::EntryReg(reg) = span.base else {
-            let base = self.contract.resolve(&BTreeMap::new(), span)?;
+            let base = contract.resolve(&BTreeMap::new(), span)?;
             return Ok((s.bv_u64(base, 64), s.tt()));
         };
         let raw = *regs.get(&reg).ok_or("missing entry base register")?;
@@ -147,7 +147,7 @@ impl Engine<'_> {
         let tables = self.coordinates.origin.is_none() && !c.has_overlaps() && c.address_rule() != AddressRule::MipsSignExtended32;
         for (i, region) in c.regions.iter().enumerate() {
             self.spend(region.bytes.len())?;
-            let (base, valid) = self.resolve_span(registers, region.span)?;
+            let (base, valid) = self.resolve_span(c, registers, region.span)?;
             let index = self.coordinates.index(&mut self.s, base);
             let s = &mut self.s;
             *domain = s.and2(*domain, valid);
@@ -199,7 +199,7 @@ impl Engine<'_> {
         if let Some(&v) = self.frozen.get(&span) { return Ok(v); }
         // Validation proved this subspan is contained in an entry region in
         // the same coordinate, so its arithmetic is valid whenever that is.
-        let (p, _) = self.resolve_span(regs, span)?;
+        let (p, _) = self.resolve_span(self.contract, regs, span)?;
         self.frozen.insert(span, p);
         Ok(p)
     }
@@ -247,7 +247,7 @@ impl Engine<'_> {
         self.spend((self.windows.len() + 8).saturating_mul(len))?;
         let s = &mut self.s;
         let none = s.ff();
-        let mut result = Transfer { valid: none, observed: none, read: None, touched: none };
+        let mut result = Transfer { valid: none, observed: none, read: None, touched: none, pending_hit: none };
         if bus.physical(0, access).is_err() { return Ok(result); }
         let rule = self.contract.address_rule();
         let w = s.width(address);
@@ -268,6 +268,9 @@ impl Engine<'_> {
         result.valid = s.and(&[fits, aligned, represented, room]);
         let mut mmio = none;
         let index = self.coordinates.index(s, p);
+        if producer && let Some(x) = self.pending_byte {
+            result.pending_hit = inside(s, x, index, len as u64);
+        }
         // Each adjacent pair must share a window. This is equivalent to
         // containment in one connected component of overlapping intervals;
         // merely adjacent windows never authorize a straddling transfer.

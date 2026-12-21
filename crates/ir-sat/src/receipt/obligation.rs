@@ -14,7 +14,8 @@ pub(super) struct Task<'a> {
     request: &'a Request,
     binary: &'a Function,
     model: Cow<'a, Function>,
-    contract: spec::Contract,
+    pub contract: spec::Contract,
+    pub precise: bool,
     range_guards: usize,
     pub statement: Statement<Executable>,
     pub observation: Observation,
@@ -129,8 +130,7 @@ impl<'a> Task<'a> {
         let model = match &r.interface {
             Some(i) => {
                 if interface::domain(&i.contract)? != r.domain
-                    || ir_key(r.model.function())
-                        != ir_key(transition::residual(&r.program, i.spec.function(), &i.contract)?.function())
+                    || !Arc::ptr_eq(&r.model, &r.program.shared_original())
                 {
                     return Err(Refusal::BodyMismatch);
                 }
@@ -268,8 +268,10 @@ impl<'a> Task<'a> {
         // every original access, cut and return against them. Fixed targets
         // alone are not authentic machine-return theorems.
         let mut control = ControlEffect::Open;
+        let mut precise = false;
         if r.interface.is_some() && r.method != ExactMethod::ExactExhaustive {
             let bounds = spec::producer_bounds(binary, &c)?;
+            precise = !bounds.permitted_union;
             reads = bounds.reads;
             writes = bounds.writes;
             for &reg in &c.preserved { entries.insert(reg, RegisterEffect::Preserve); }
@@ -337,6 +339,7 @@ impl<'a> Task<'a> {
             binary,
             model,
             contract: c,
+            precise,
             range_guards,
             statement,
             observation,
@@ -465,6 +468,20 @@ impl<'a> Task<'a> {
             || self.contract.address_rule() == spec::AddressRule::MipsSignExtended32
         {
             spec::check_entry(&self.contract, &spec::solver_config(ExactLimits::default()))?;
+        }
+        // Exhaustive replay does not enumerate dynamic input/undefined-flag choices.
+        let calls = self
+            .contract
+            .calls
+            .iter()
+            .flat_map(|plan| plan.bodies.programs().values().map(|p| p.original().function()));
+        if std::iter::once(self.binary)
+            .chain(calls)
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| &b.insts)
+            .any(|inst| matches!(inst.op, Op::ReadInput(..)))
+        {
+            return Err(Refusal::UnsupportedOperation);
         }
         let mut case = spec::Case {
             registers: BTreeMap::new(),

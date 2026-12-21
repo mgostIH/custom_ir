@@ -14,6 +14,7 @@ pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_tra
 pub use native::{differential, differential_with_register_cases, replay};
 pub(crate) use native::entry_requires_hold;
 pub(crate) use exact::{check_entry, producer_bounds, solver_config};
+pub(crate) use exact::inductive::{apply as apply_pure, pure_acyclic};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WordInit {
@@ -464,8 +465,7 @@ pub enum Verdict {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EliminationTelemetry {
     pub original_callee_activations: u64,
-    /// Callee invocations that entered a residual-body projection (still executes
-    /// the cloned original body until Phase 56.5 elimination).
+    /// Activations that evaluated the verified projection (including replanned attempts).
     pub projected_callee_activations: u64,
     /// Callee invocations that genuinely skipped entering the original body.
     pub eliminated_callee_activations: u64,

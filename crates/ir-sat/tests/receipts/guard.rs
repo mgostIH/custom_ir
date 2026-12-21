@@ -268,10 +268,10 @@ fn elimination_telemetry_distinguishes_false_guard_mixed_arms_nested_and_force_o
         &mut Vec::new(),
         Some(&mut t_twice),
     );
-    // Entry range is asserted in the solver domain rather than `state.path`,
-    // so both arms remain syntactically reachable at each of the two call sites (2 + 2 = 4).
+    // A raw executable has no checked scalar projection. Do not fork two
+    // identical copies of the original for its narrower domain.
     assert_eq!(t_twice.eliminated_callee_activations, 0);
-    assert_eq!(t_twice.original_callee_activations, 4);
+    assert_eq!(t_twice.original_callee_activations, 2);
 
     // Budget abort at max_states=1 must not count a phantom callee activation.
     let mut t_clip = EliminationTelemetry::default();

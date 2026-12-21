@@ -21,13 +21,31 @@ pub(crate) struct ChoiceKey {
     pub width: Width,
 }
 
-pub(super) struct ChoiceFrame {
-    isolated: bool,
-    queue: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
-    default_undef_flags: bool,
-    root: Address,
-    visit: u32,
-    call_counts: BTreeMap<BlockId, u32>,
+/// The same dynamic numbering in symbolic exploration and original replay.
+/// A skipped frame still advances its caller's call-site occurrence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChoiceCursor {
+    path: Vec<(BlockId, u32)>,
+    calls: BTreeMap<BlockId, u32>,
+    visits: BTreeMap<Site, u32>,
+}
+impl ChoiceCursor {
+    pub(crate) fn child(&mut self, site: BlockId) -> Self {
+        let n = self.calls.entry(site).or_default();
+        let mut path = self.path.clone();
+        path.push((site, *n));
+        *n += 1;
+        Self { path, ..Default::default() }
+    }
+    pub(crate) fn key(&mut self, contract: &Contract, binary: bool, inst: Site) -> ChoiceKey {
+        let root = contract.calls.as_ref().map(|p| p.root()).or_else(|| contract.machine.as_ref().map(|p| p.entry()))
+            .unwrap_or(Address { context: ir_core::ast::ContextId(0), pc: 0 });
+        let visit = self.visits.entry(inst).or_default();
+        let key = ChoiceKey { side: if binary { super::Side::Binary } else { super::Side::Spec },
+            root, call_path: self.path.clone(), inst, visit: *visit, width: Width::B16 };
+        *visit += 1;
+        key
+    }
 }
 
 struct SharedMap {
@@ -114,24 +132,6 @@ impl PhysicalMemory {
             .collect()
     }
 
-    pub(super) fn write_physical_byte(&mut self, contract: &Contract, addr: u64, byte: u8) {
-        if let Some(shared) = &mut self.shared {
-            if let Some((cell, kind)) = shared.bytes.get_mut(&addr)
-                && matches!(*kind, RegionKind::Ram | RegionKind::ObservedRam)
-            {
-                *cell.get_mut() = byte;
-            }
-            return;
-        }
-        for (r, backing) in contract.regions.iter().zip(&mut self.regions) {
-            if let Backing::Ram(bytes) = backing
-                && addr >= r.absolute_base().expect("frozen region")
-                && (addr - r.absolute_base().expect("frozen region")) < r.bytes.len() as u64
-            {
-                bytes[(addr - r.absolute_base().expect("frozen region")) as usize].set(byte);
-            }
-        }
-    }
 
     pub(super) fn read_word(
         &self,
@@ -357,17 +357,12 @@ pub(super) struct Host<'a> {
     stores: &'a mut Vec<Store>,
     windows: [FastRegion<'a>; MAX_FAST_REGIONS],
     window_count: usize,
-    undef_flags: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
-    /// Only enabled when replaying an axiom-abstracted real callee body whose
-    /// internal `UNDEFINED_FLAGS` (`input 0, bv16`) reads were not in the SMT model.
+    undef_flags: BTreeMap<ChoiceKey, u16>,
     default_undef_flags: bool,
-    /// Active nested call-path stack so dynamic choices are scoped per call site.
-    call_stack: Vec<ChoiceFrame>,
+    call_stack: Vec<(ChoiceCursor, bool)>,
     side: super::Side,
-    root: Address,
-    call_path: Vec<(BlockId, u32)>,
-    visit: u32,
-    call_counts: BTreeMap<BlockId, u32>,
+    cursor: ChoiceCursor,
+    path: Vec<crate::receipt::CallOccurrence>,
     active_site: Site,
     choices: Vec<(ChoiceKey, u16)>,
     pub(super) protected: Vec<u64>,
@@ -393,7 +388,7 @@ impl<'a> Host<'a> {
         registers: &'a mut BTreeMap<RegId, Bits>,
         stores: &'a mut Vec<Store>,
         fast_count: usize,
-        undef_flags: &[u16],
+        undef_flags: &[(ChoiceKey, u16)],
     ) -> Self {
         Self::with_undef_flags_mode(contract, super::Side::Binary, bus, memory, registers, stores, fast_count, undef_flags, false)
     }
@@ -407,7 +402,7 @@ impl<'a> Host<'a> {
         registers: &'a mut BTreeMap<RegId, Bits>,
         stores: &'a mut Vec<Store>,
         fast_count: usize,
-        undef_flags: &[u16],
+        undef_flags: &[(ChoiceKey, u16)],
         default_undef_flags: bool,
     ) -> Self {
         let alignment = match bus {
@@ -436,8 +431,7 @@ impl<'a> Host<'a> {
                 window_count += 1;
             }
         }
-        let undef_flags = (!undef_flags.is_empty())
-            .then(|| std::cell::RefCell::new(undef_flags.iter().copied().collect()));
+        let undef_flags = undef_flags.iter().cloned().collect();
         Self {
             contract,
             bus,
@@ -450,13 +444,8 @@ impl<'a> Host<'a> {
             default_undef_flags,
             call_stack: Vec::new(),
             side,
-            root: Address {
-                context: ir_core::ast::ContextId(0),
-                pc: 0,
-            },
-            call_path: Vec::new(),
-            visit: 0,
-            call_counts: BTreeMap::new(),
+            cursor: ChoiceCursor::default(),
+            path: Vec::new(),
             active_site: Site::Inst(BlockId(0), 0),
             choices: Vec::new(),
             protected: Vec::new(),
@@ -470,48 +459,40 @@ impl<'a> Host<'a> {
         self.active_site = site;
     }
 
-    /// Push a call frame for `ChoiceKey` tracking. When `isolate_choices` is true
-    /// (unmodeled/axiom-abstracted callee), isolate its undefined-flag queue from
-    /// the caller so hidden reads never shift caller ordinals; when false (modeled
-    /// callee), keep the shared SMT choice tape active while tracking `call_path`.
-    pub(super) fn enter_call(&mut self, site: BlockId, target: Address, isolate_choices: bool) {
-        let occ = {
-            let count = self.call_counts.entry(site).or_insert(0);
-            let current = *count;
-            *count = count.saturating_add(1);
-            current
-        };
-        let (queue, default_undef_flags) = if isolate_choices {
-            (
-                self.undef_flags.take(),
-                std::mem::replace(&mut self.default_undef_flags, true),
-            )
-        } else {
-            (None, self.default_undef_flags)
-        };
-        let saved = ChoiceFrame {
-            isolated: isolate_choices,
-            queue,
-            default_undef_flags,
-            root: std::mem::replace(&mut self.root, target),
-            visit: std::mem::replace(&mut self.visit, 0),
-            call_counts: std::mem::take(&mut self.call_counts),
-        };
-        self.call_path.push((site, occ));
-        self.call_stack.push(saved);
+    pub(super) fn enter_call(&mut self, site: BlockId, allow_default: bool) {
+        let child = self.cursor.child(site);
+        let saved = std::mem::replace(&mut self.cursor, child);
+        self.call_stack.push((saved, std::mem::replace(&mut self.default_undef_flags, allow_default)));
     }
 
-    /// Restore the caller's exact dynamic choice stream after returning from a callee.
     pub(super) fn leave_call(&mut self) {
-        self.call_path.pop();
-        if let Some(saved) = self.call_stack.pop() {
-            if saved.isolated {
-                self.undef_flags = saved.queue;
-                self.default_undef_flags = saved.default_undef_flags;
-            }
-            self.root = saved.root;
-            self.visit = saved.visit;
-            self.call_counts = saved.call_counts;
+        (self.cursor, self.default_undef_flags) = self.call_stack.pop().expect("active choice scope");
+    }
+
+    /// Drive the same authenticated invocation stack as receipt replay, even
+    /// during a step from a fresh cut. Return the original caller site on RET.
+    pub(super) fn advance<'f>(&mut self, stack: &mut crate::receipt::InvocationStack<'f>,
+        machine: &mut ir_eval::Machine<'f>, site: Site, exit: &ir_eval::Exit) -> Result<Option<Site>, String> {
+        let caller = self.path.last().map(|frame| frame.site.site);
+        let before = stack.owner;
+        if !stack.advance(machine, site, exit, self).map_err(|why| why.to_string())? {
+            if stack.nested() { return Err("invalid nested return".into()); }
+            return Ok(None);
+        }
+        let plan = self.contract.calls.as_ref().expect("original calls");
+        let entering = matches!(exit, ir_eval::Exit::Call(_));
+        let target = if entering { stack.owner } else { before };
+        if let Some(arch_common::call::ReturnStorage::Stack { sp, .. }) =
+            plan.bodies.programs()[&target].boundary().map(|b| b.storage()) {
+            if entering { self.protected.push(self.registers[&sp].low_u64()); } else { self.protected.pop(); }
+        }
+        if entering {
+            let Site::Term(block) = site else { return Err("not a call site".into()) };
+            self.enter_call(block, self.contract.symbolic_undefined_flags);
+            Ok(Some(site))
+        } else {
+            self.leave_call();
+            Ok(caller)
         }
     }
 
@@ -581,6 +562,39 @@ impl<'a> Host<'a> {
     }
 }
 
+impl crate::receipt::BoundaryHost for Host<'_> {
+    fn register_value(&mut self, r: RegId, width: Width) -> Result<u64, crate::receipt::Refusal> {
+        self.registers.get(&r).filter(|b| b.width() == width).map(Bits::low_u64).ok_or(crate::receipt::Refusal::AbiMismatch)
+    }
+    fn check_pointer(&self, a: u64) -> Result<(), crate::receipt::Refusal> {
+        use crate::spec::AddressRule;
+        let ok = match self.contract.address_rule() {
+            AddressRule::Flat64 => true,
+            AddressRule::GbaPhysical => u32::try_from(a).is_ok(),
+            AddressRule::X86Canonical48 => (((a << 16) as i64 >> 16) as u64) == a,
+            AddressRule::MipsSignExtended32 => a as i32 as i64 as u64 == a,
+        };
+        ok.then_some(()).ok_or(crate::receipt::Refusal::AbiMismatch)
+    }
+    fn stack_range(&self, sp: u64, len: u64) -> Result<(), crate::receipt::Refusal> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.check_pointer(sp.checked_add(len - 1).ok_or(crate::receipt::Refusal::AbiMismatch)?)?;
+        for i in 0..len {
+            if !self.contract.regions.iter().any(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ObservedRam)
+                && r.absolute_base().is_ok_and(|base| (sp + i).wrapping_sub(base) < r.span.len.get())) {
+                return Err(crate::receipt::Refusal::MappingMismatch);
+            }
+        }
+        Ok(())
+    }
+    fn slot(&mut self, sp: u64) -> Result<u64, crate::receipt::Refusal> {
+        Ok(self.memory.read_word(self.contract, sp, Width::B64, Endian::Little)?.low_u64())
+    }
+    fn path(&mut self) -> &mut Vec<crate::receipt::CallOccurrence> { &mut self.path }
+}
+
 impl MachineEnv for Host<'_> {
     fn memory_address(&self, operand: &Bits) -> u64 {
         crate::spec::cpu_address(self.contract.address_rule(), operand)
@@ -602,24 +616,11 @@ impl MachineEnv for Host<'_> {
                 Ok(None)
             }
             Event::ReadInput(0, Width::B16) => {
-                let val = if let Some(queue) = &self.undef_flags
-                    && let Some(val) = queue.borrow_mut().pop_front()
-                {
-                    val
-                } else if self.default_undef_flags {
-                    0
-                } else {
-                    return Err("unconfigured input 0".into());
-                };
-                let key = ChoiceKey {
-                    side: self.side,
-                    root: self.root,
-                    call_path: self.call_path.clone(),
-                    inst: self.active_site,
-                    visit: self.visit,
-                    width: Width::B16,
-                };
-                self.visit = self.visit.saturating_add(1);
+                let key = self.cursor.key(self.contract, self.side == super::Side::Binary, self.active_site);
+                // Only an unmodeled, hidden internal choice may use a legal
+                // default. Record that choice under its actual dynamic key.
+                let val = self.undef_flags.remove(&key).or_else(|| self.default_undef_flags.then_some(0))
+                    .ok_or("unconfigured input 0")?;
                 self.choices.push((key, val));
                 Ok(Some(Bits::from_u64(Width::B16, u64::from(val))))
             }

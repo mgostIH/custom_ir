@@ -84,6 +84,9 @@ pub struct Checked<K, T> {
     evidence: Arc<Evidence<T>>,
 }
 impl<K, T> Checked<K, T> {
+    pub(super) fn retain(&self) -> Self {
+        Self { statement: Arc::clone(&self.statement), evidence: Arc::clone(&self.evidence) }
+    }
     pub fn statement(&self) -> &Statement<K> {
         &self.statement
     }

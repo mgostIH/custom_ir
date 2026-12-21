@@ -1,7 +1,6 @@
 //! A RAM projection must preserve *all* accesses, including fault prefixes and
-//! writes unobserved by the producing specification. Structural identity is a
-//! transport proof under either host: the guarded and residual arms coincide.
-//! A narrower scalar model never authorizes erasing the original effects.
+//! writes unobserved by the producing specification. Only unconditional, flat,
+//! event-free theorems with complete outputs can bypass the original body.
 use super::*;
 use crate::{compare::{Contract, Observe, Side}, equiv::PrivateStack};
 use std::num::NonZeroU64;
@@ -14,7 +13,7 @@ struct SitePlan {
     admitted: bool,
     invocation: Invocation,
     decision: BindingDecision,
-    body: Arc<OwnedVerifiedFunction>,
+    producer: Option<Arc<Producer>>,
 }
 
 #[derive(Debug)]
@@ -148,28 +147,18 @@ impl RamPlan {
                 proof: None,
                 discharged: false,
             };
-            let body = if let Some(plan) = plan {
-                let Some(Admission::Closed(c)) = plan.receipt(target) else {
-                    return Err(Refusal::UnavailableProof);
-                };
-                let model = &c.statement().claim().model;
-                if model.function() == f {
-                    decision.applied = Some(c.statement().id());
-                    decision.proof = Some(c.evidence().root());
-                    Arc::clone(model)
-                } else {
-                    child.shared_original()
-                }
-            } else {
-                child.shared_original()
-            };
+            if let Some(Admission::Closed(c)) = plan.and_then(|p| p.receipt(target))
+                && c.statement().claim().model.function() == f {
+                decision.applied = Some(c.statement().id());
+                decision.proof = Some(c.evidence().root());
+            }
             sites.insert(
                 (caller, block),
                 SitePlan {
                     admitted: plan.is_some(),
                     invocation,
                     decision,
-                    body,
+                    producer: plan.and_then(|p| p.producers.get(&target)).cloned(),
                 },
             );
         }
@@ -318,7 +307,66 @@ impl RamPlan {
         })
     }
     pub(crate) fn function(&self, call: &RamActivation) -> &Function {
-        self.sites[&(call.owner, call.block)].body.function()
+        self.bodies.programs[&call.target].original().function()
+    }
+    pub(crate) fn project(&self, call: &RamActivation, s: &mut Terms, path: Term,
+        regs: &mut transition::Bank, ram: &mut Term) -> Result<bool, String> {
+        use crate::spec::{Bus, Output, RegionKind, Source, WordInit};
+        let site = &self.sites[&(call.owner, call.block)];
+        let Some(producer) = &site.producer else { return Ok(false) };
+        let snapshot = Snapshot { regs, ram: *ram, path };
+        let Ok(e) = producer.authorize(&self.bodies, &site.invocation, snapshot, regs.keys().copied(), false)
+            else { return Ok(false) };
+        let c = e.contract();
+        // Direct RAM has no private window, overlays or device mapping here.
+        // On this subdomain, completion excludes all alignment/wrap faults.
+        if call.machine() || c.binary_bus != Bus::Flat || c.address_rule() != AddressRule::Flat64
+            || c.requires.is_some() || c.dynamic_layout()
+            || c.registers.iter().any(|(r, v)| !matches!(v, WordInit::Full(_)) || s.width(regs[r]) != u32::from(v.width().bits()))
+            || c.regions.iter().any(|r| r.kind != RegionKind::Ram || r.bytes.iter().any(|b| b.free != 255))
+            || e.footprint(true).iter().any(|span| !c.outputs.iter().any(|(o, _)|
+                matches!(o, Output::Memory(m) if m.span == *span))) {
+            return Ok(false);
+        }
+        let mut args = Vec::with_capacity(c.spec_args.len());
+        for arg in &c.spec_args {
+            args.push(match arg {
+                Source::Constant(bits) => crate::word::constant(s, bits),
+                Source::Register(r) => e.entry.regs[r],
+                Source::Memory(w) => {
+                    let p = s.bv_u64(w.absolute_address()?, 64);
+                    transition::memory::read(s, e.entry.ram, p, w.span.len.get(), w.endian)
+                }
+            });
+        }
+        let mut written: Vec<(u64, u64)> = Vec::new();
+        for (out, _) in &e.contract().outputs {
+            if let Output::Memory(m) = out {
+                let base = m.absolute_address()?;
+                let end = base.checked_add(m.span.len.get()).ok_or("wrapping output span")?;
+                if written.iter().any(|&(lo, hi)| base < hi && lo < end) {
+                    return Ok(false);
+                }
+                written.push((base, end));
+            }
+        }
+        for (out, v) in e.evaluate(s, &args)? {
+            match out {
+                Output::Register(r) => { regs.insert(r, v); }
+                Output::Memory(m) => {
+                    let base = m.absolute_address()?;
+                    let n = m.span.len.get();
+                    for i in 0..n {
+                        let shift = (if m.endian == ir_core::ast::Endian::Little { i } else { n - 1 - i }) as u32 * 8;
+                        let byte = s.extract(v, shift + 7, shift);
+                        let p = s.bv_u64(base + i, 64);
+                        *ram = s.store(*ram, p, byte);
+                    }
+                }
+                Output::Return(_) => unreachable!("call has no SSA results"),
+            }
+        }
+        Ok(true)
     }
     pub(crate) fn boundary_registers(&self) -> impl Iterator<Item = (RegId, Width)> + '_ {
         self.sites.values().flat_map(|site| {

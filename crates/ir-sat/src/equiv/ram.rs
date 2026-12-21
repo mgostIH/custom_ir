@@ -1107,6 +1107,11 @@ impl<'a> Engine<'a> {
                             let bad = s.and2(state.path,invalid);
                             if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
                             let s = &mut self.s;
+                            if comparison.is_none() && self.window.is_none() && !self.canonical_48
+                                && plan.project(&call, s, state.path, &mut state.registers, &mut state.memory)? {
+                                paths.enter(s, f, (block, epoch, depths), state, continuation);
+                                continue;
+                            }
                             let depth = state.frame.as_ref().map_or(1,|f|f.depth+1);
                             if depth > receipt::wire::MAX_DEPTH { return Err("RAM equivalence incomplete: call depth".into()); }
                             state.frame = Some(Rc::new(Suspended { call, values: std::mem::take(&mut state.values), parent:state.frame, depth }));
