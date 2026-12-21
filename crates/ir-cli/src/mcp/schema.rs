@@ -545,9 +545,13 @@ pub(super) fn proof_frame(name: &str) -> Value {
 }
 
 pub(super) fn proof_propose(name: &str) -> Value {
-    tool(name, "Convert untrusted learn output or dynamic trace observations into editable candidate spec / Conditional dispatch axiom JSON (always UntrustedProposal, never Closed).",
-        json!({"candidate_spec_ir":string(),"observed_targets":{"type":"array"},"entry_snapshot":{"type":"object"},"label":string()}),
-        &[])
+    tool(name, "Validate untrusted v2 runtime evidence or candidate IR syntax. Dispatches bind only as Conditional binary premises.",
+        json!({"format":{"const":"custom-ir-proof-propose-v2"},"epistemic_status":{"const":"untrusted_proposal"},
+            "candidate_spec_ir":{"type":["string","null"]},"label":{"type":["string","null"]},
+            "image":{"type":["object","null"]},"session":{"type":["integer","null"]},"branch":{"type":["integer","null"]},
+            "ancestry":{"type":"array"},"interval":{"type":["object","null"]},"dispatches":{"type":"array"},
+            "excluded":{"type":"array"},"completeness":{"type":["object","null"]},"seed":{"type":["object","null"]}}),
+        &["format"])
 }
 
 pub(super) fn proof_compare(name: &str) -> Value {
@@ -574,21 +578,6 @@ pub(super) fn runtime_session_control(name: &str) -> Value {
         &["session_id", "action"])
 }
 
-pub(super) fn runtime_session_diff_exec(name: &str) -> Value {
-    tool(name, "Run differential native-vs-IR execution check anchored to an active runtime session.",
-        json!({"session_id":{"type":"integer","minimum":1},"symbol":string(),"entry":string(),"mem_span":strings(MAX_SPANS),"mem_abs":strings(MAX_SPANS),"stack_bytes":count(MAX_STACK_BYTES),"max_steps":count(MAX_STEPS),"timeout_ms":count(MAX_TIMEOUT_MS),"chase_depth":count(MAX_CHASE_DEPTH),"args":runtime_args()}),
-        &["session_id"])
-}
-
-pub(super) fn runtime_session_diverge(name: &str) -> Value {
-    let mut observe = observation_properties();
-    observe["session_id"] = json!({"type":"integer","minimum":1});
-    let args = runtime_args();
-    observe["run_a"] = args.clone();
-    observe["run_b"] = args;
-    tool(name, "Run input-divergence observation anchored to an active runtime session.", observe, &["session_id", "run_a", "run_b"])
-}
-
 pub(super) fn runtime_session_close(name: &str) -> Value {
     tool(name, "Close a persistent runtime session and immediately reap its child adapter process.",
         json!({"session_id":{"type":"integer","minimum":1}}),
@@ -596,7 +585,9 @@ pub(super) fn runtime_session_close(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_extract_observations(name: &str) -> Value {
-    tool(name, "Extract witnessed indirect targets and snapshots from a runtime session into an UntrustedProposal JSON for Track 1 (never Closed).",
-        json!({"session_id":{"type":"integer","minimum":1},"label":string()}),
+    tool(name, "Select a branch and (after, through] interval as untrusted v2 evidence. For an entry seed, supply both snapshot_id and entry.",
+        json!({"session_id":count(u64::MAX),"label":string(),"branch":count(u64::MAX),"after":count(u64::MAX),
+            "through":count(u64::MAX),"snapshot_id":count(u64::MAX),"entry":{"type":"object","additionalProperties":false,
+                "properties":{"context":{"type":"integer","minimum":0,"maximum":u32::MAX},"addr":string()},"required":["context","addr"]}}),
         &["session_id"])
 }

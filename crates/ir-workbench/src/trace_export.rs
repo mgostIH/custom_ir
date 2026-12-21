@@ -80,7 +80,7 @@ fn named<V, R>(arch: MachineTarget, regs: &BTreeMap<RegId, V>, encode: impl Fn(&
     }).collect()
 }
 
-fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
+fn serialize<'a>(contract: &ImageContract, events: impl Iterator<Item = (u64, &'a RuntimeEvent)> + Clone, completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
     contract.placement.validate()?;
     let rva = |addr| contract.placement.module_rva(addr).ok_or(RuntimeError::InvalidAddress(addr));
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
@@ -89,20 +89,22 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
     let mut occurrences = BTreeSet::new();
     let mut edges = BTreeMap::<Edge, u64>::new();
     let mut hits = BTreeSet::new();
-    let samples: BTreeSet<_> = events.iter().filter_map(|event| {
+    let samples: BTreeSet<_> = events.clone().filter_map(|(occurrence, event)| {
         if let EventPayload::VptrSample { site, vptr: ObservedVptr::External(raw), vptr_offset, owner, .. } = event.payload {
-            Some((event.epoch, site, raw, vptr_offset, owner))
+            Some((occurrence, site, raw, vptr_offset, owner))
         } else { None }
     }).collect();
-    for event in events {
+    let mut input_events = 0;
+    for (occurrence, event) in events {
+        input_events += 1;
         let record = match &event.payload {
             EventPayload::Hit { coord, .. } => {
-                if !hits.insert((event.epoch, *coord)) { continue; }
+                if !hits.insert((occurrence, *coord)) { continue; }
                 Record::Hit { rva: rva(coord.addr)?, count: 1, context: coord.context }
             }
             EventPayload::Transfer { src, dst, kind, vptr, vptr_offset, owner } => {
                 if let Some(ObservedVptr::External(raw)) = *vptr
-                    && !samples.contains(&(event.epoch, *src, raw, *vptr_offset, *owner))
+                    && !samples.contains(&(occurrence, *src, raw, *vptr_offset, *owner))
                 {
                     return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::ExternalVptrWithoutSample });
                 }
@@ -114,7 +116,7 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
                     TransferKind::IndirectCall => EdgeKind::IndirectCall,
                     TransferKind::IndirectJump => EdgeKind::IndirectJump,
                 }, src_context: src.context, dst_context: dst.context, vptr_rva, vptr_offset: vptr_offset.filter(|_| vptr_rva.is_some()), owner_rva, owner_context };
-                if occurrences.insert((event.epoch, edge)) {
+                if occurrences.insert((occurrence, edge)) {
                     let count = edges.entry(edge).or_default();
                     *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
                     represented_events += 1;
@@ -161,9 +163,9 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
     }
     records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
     let report = TraceProjectionReport {
-        input_events: events.len(),
+        input_events,
         projected_records: records.len(),
-        dropped_events: events.len() - represented_events,
+        dropped_events: input_events - represented_events,
     };
     let text = serde_json::to_string(&Document { trace_version: 2, truncated: completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.target.profile().isa().as_str(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))?;
     Ok((text, report))
@@ -176,21 +178,25 @@ fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
 
 /// Preserve journal truncation and report projection omissions separately.
 pub fn to_ir_trace_v2_with_report(journal: &ir_runtime::EventJournal) -> Result<(String, TraceProjectionReport), RuntimeError> {
-    json_with_report(journal.contract(), journal.events(), journal.completeness())
-}
-
-fn json_with_report(contract: &ImageContract, events: &[RuntimeEvent], completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
-    let result = serialize(contract, events, completeness)?;
-    parse(contract, &result.0)?;
+    let events = journal.occurrences().iter().flat_map(|o| o.projections.iter().map(|e| (o.cursor.sequence.get(), e)));
+    let result = serialize(journal.contract(), events, journal.completeness())?;
+    parse(journal.contract(), &result.0)?;
     Ok(result)
 }
 
+fn recording_text(recording: &Recording) -> Result<String, RuntimeError> {
+    let events = recording.events.iter().map(|e| (e.epoch.0, e));
+    serialize(&recording.contract, events, recording.completeness).map(|(text, _)| text)
+}
+
 pub fn to_ir_trace_v2_json(recording: &Recording) -> Result<String, RuntimeError> {
-    json_with_report(&recording.contract, &recording.events, recording.completeness).map(|(text, _)| text)
+    let text = recording_text(recording)?;
+    parse(&recording.contract, &text)?;
+    Ok(text)
 }
 
 pub fn to_ir_trace_v2(recording: &Recording) -> Result<Trace, RuntimeError> {
-    let (text, _) = serialize(&recording.contract, &recording.events, recording.completeness)?;
+    let text = recording_text(recording)?;
     parse(&recording.contract, &text)
 }
 
@@ -378,7 +384,7 @@ mod journal_tests {
         assert_eq!(records.len(), report.projected_records);
         assert_eq!(records.last().expect("aggregated edge")["count"], 2);
         assert_eq!(journal.contract(), &contract);
-        assert_eq!(journal.events(), events);
+        assert!(journal.events().eq(&events));
         let recording = Recording::new(contract, events, StopReport {
             location: SITE.into(), epoch: Epoch(6), reason: StopReason::Exited(0), steps: 6,
         }, TruncationReason::EventLimit);

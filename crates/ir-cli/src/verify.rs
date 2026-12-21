@@ -378,7 +378,7 @@ fn execute(
         let (plan, descriptors) = match &axiom_lift_ctx {
             Some((raw, image)) => {
                 let lift = |at| export::x86_program(image, raw, at, options.lift_budget);
-                crate::proof::load_site_axioms(axioms_path, &prepared.program, lift)?
+                crate::proof::load_site_axioms(axioms_path, &prepared.program, image, lift)?
             }
             None => {
                 return Err("--axioms currently requires an x86-64 ELF64 target (--elf FILE --symbol/--entry)".into());

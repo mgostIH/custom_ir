@@ -1,109 +1,372 @@
-//! Lossless runtime evidence, separate from trace-format projection.
+//! Lossless occurrence history. The observer clock and sequence numbers never rewind.
+use std::{collections::BTreeMap, mem::size_of_val, num::NonZeroU64, sync::Arc};
 
-use ir_protocol::{Completeness, EventPayload, ImageContract, Recording, RuntimeError, RuntimeEvent, StopReason, check_epoch};
+use ir_protocol::{
+    CheckpointId, Completeness, Coord, Epoch, EventPayload, ImageContract, LoadedObject,
+    PartialState, Recording, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason,
+    StopReport, TargetAddr, TruncationReason, check_epoch, insert_loaded_object, validate_loaded_objects,
+    validate_position, validate_regs,
+};
 
-/// Original image contract and events in causal order, including events or
-/// fields that IR trace v2 cannot represent.
+macro_rules! id {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub struct $name(NonZeroU64);
+        impl $name {
+            pub const FIRST: Self = Self(NonZeroU64::MIN);
+            pub fn new(value: u64) -> Result<Self, RuntimeError> {
+                NonZeroU64::new(value).map(Self).ok_or(RuntimeError::IdExhausted)
+            }
+            pub fn get(self) -> u64 { self.0.get() }
+            pub fn next(self) -> Result<Self, RuntimeError> {
+                self.0.checked_add(1).map(Self).ok_or(RuntimeError::IdExhausted)
+            }
+        }
+    };
+}
+id!(SessionId);
+id!(BranchId);
+id!(Sequence);
+id!(SnapshotId);
+id!(MappingGeneration);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Cursor {
+    pub session: SessionId,
+    pub branch: BranchId,
+    pub sequence: Sequence,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedOccurrence {
+    pub cursor: Cursor,
+    pub epoch: Epoch,
+    pub mapping: MappingGeneration,
+    pub projections: Box<[RuntimeEvent]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedSnapshot {
+    pub id: SnapshotId,
+    pub at: Cursor,
+    pub image: Arc<ImageContract>,
+    pub mapping: MappingGeneration,
+    pub query: StateQuery,
+    pub state: PartialState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Branch {
+    pub id: BranchId,
+    pub parent: Option<Cursor>,
+    pub cause: BranchCause,
+    pub start: Cursor,
+    pub head: Cursor,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BranchCause {
+    Root,
+    Restore(CheckpointId),
+    Mutation(StateDelta),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointBinding {
+    pub at: Cursor,
+    pub image: Arc<ImageContract>,
+    pub mapping: MappingGeneration,
+    pub objects: Arc<[LoadedObject]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gap { RetentionLimit, Transport, InvalidDrain }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordingSegment {
+    pub after: Cursor,
+    pub through: Cursor,
+    pub mapping: MappingGeneration,
+    pub stop: Option<StopReport>,
+    pub objects: Arc<[LoadedObject]>,
+    pub completeness: Completeness,
+    pub gap: Option<Gap>,
+    pub omitted_projections: usize,
+}
+
+#[derive(Debug)]
 pub struct EventJournal {
-    contract: ImageContract,
-    events: Vec<RuntimeEvent>,
-    completeness: Completeness,
+    image: Arc<ImageContract>,
+    cursor: Cursor,
+    mapping: MappingGeneration,
+    last_mapping: MappingGeneration,
+    last_epoch: Epoch,
+    branches: BTreeMap<BranchId, Branch>,
+    checkpoints: BTreeMap<u64, CheckpointBinding>,
+    snapshots: BTreeMap<SnapshotId, CapturedSnapshot>,
+    occurrences: Vec<ObservedOccurrence>,
+    segments: Vec<RecordingSegment>,
+    objects: Arc<[LoadedObject]>,
+}
+
+/// Payload retained when cloning a table into a new shared inventory.
+pub fn inventory_bytes(objects: &[LoadedObject]) -> usize {
+    size_of_val(objects) + objects.iter().map(|o| {
+        size_of_val(o.spans.as_slice()) + o.name.as_ref().map_or(0, String::len)
+    }).sum::<usize>()
 }
 
 impl EventJournal {
-    /// Start an empty, untruncated journal.
-    pub fn new(contract: ImageContract) -> Result<Self, RuntimeError> {
-        Self::from_events(contract, Vec::new(), Completeness::Complete)
+    pub fn new(session: SessionId, contract: ImageContract, objects: Vec<LoadedObject>) -> Result<Self, RuntimeError> {
+        contract.placement.validate()?;
+        validate_loaded_objects(&objects)?;
+        let cursor = Cursor { session, branch: BranchId::FIRST, sequence: Sequence::FIRST };
+        let root = Branch { id: cursor.branch, parent: None, cause: BranchCause::Root, start: cursor, head: cursor };
+        Ok(Self {
+            image: Arc::new(contract), cursor, mapping: MappingGeneration::FIRST, last_mapping: MappingGeneration::FIRST, last_epoch: Epoch(0),
+            branches: [(root.id, root)].into(), checkpoints: BTreeMap::new(), snapshots: BTreeMap::new(),
+            occurrences: Vec::new(), segments: Vec::new(), objects: objects.into(),
+        })
     }
 
     pub fn from_recording(recording: Recording) -> Result<Self, RuntimeError> {
-        if recording.stop.reason == StopReason::StepLimit && recording.completeness == Completeness::Complete {
-            return Err(RuntimeError::Trace("step-limited recording cannot be complete".into()));
-        }
-        Self::from_events(recording.contract, recording.events, recording.completeness)
-    }
-
-    pub fn push(&mut self, event: RuntimeEvent) -> Result<(), RuntimeError> {
-        check_event_completeness(&event, self.completeness)?;
-        if let Some(last) = self.events.last() {
-            check_epoch(last.epoch, event.epoch)?;
-        }
-        self.events.push(event);
-        Ok(())
+        let mut journal = Self::new(SessionId::FIRST, recording.contract, recording.objects)?;
+        journal.append(recording.events, Some(recording.stop), recording.completeness, None)?;
+        Ok(journal)
     }
 
     pub fn from_events(contract: ImageContract, events: Vec<RuntimeEvent>, completeness: Completeness) -> Result<Self, RuntimeError> {
-        contract.placement.validate()?;
-        for event in &events {
-            check_event_completeness(event, completeness)?;
-        }
-        for pair in events.windows(2) {
-            check_epoch(pair[0].epoch, pair[1].epoch)?;
-        }
-        Ok(Self { contract, events, completeness })
+        let mut journal = Self::new(SessionId::FIRST, contract, vec![])?;
+        journal.append(events, None, completeness, None)?;
+        Ok(journal)
     }
 
-    pub fn contract(&self) -> &ImageContract { &self.contract }
-    pub fn events(&self) -> &[RuntimeEvent] { &self.events }
-    pub fn completeness(&self) -> Completeness { self.completeness }
+    pub fn contract(&self) -> &ImageContract { &self.image }
+    pub fn cursor(&self) -> Cursor { self.cursor }
+    pub fn mapping(&self) -> MappingGeneration { self.mapping }
+    pub fn inventory_charge(&self, objects: &[LoadedObject]) -> usize {
+        if objects == &*self.objects { 0 } else { inventory_bytes(objects) }
+    }
+    pub fn branches(&self) -> &BTreeMap<BranchId, Branch> { &self.branches }
+    pub fn snapshot(&self, id: SnapshotId) -> Option<&CapturedSnapshot> { self.snapshots.get(&id) }
+    pub fn occurrences(&self) -> &[ObservedOccurrence] { &self.occurrences }
+    pub fn segments(&self) -> &[RecordingSegment] { &self.segments }
+    pub fn events(&self) -> impl Iterator<Item = &RuntimeEvent> {
+        self.occurrences.iter().flat_map(|o| o.projections.iter())
+    }
+    pub fn completeness(&self) -> Completeness {
+        self.segments.iter().map(|s| s.completeness).find(|c| *c != Completeness::Complete).unwrap_or(Completeness::Complete)
+    }
+
+    fn usable(&self) -> Result<(), RuntimeError> {
+        if self.segments.last().is_some_and(|s| s.gap.is_some()) {
+            return Err(RuntimeError::Trace("unusable journal after observation gap".into()));
+        }
+        Ok(())
+    }
+
+    /// Publish one complete drain, never a partial page. Even an eventless run
+    /// advances the cursor, so a later inspection cannot seed that run.
+    pub fn append(&mut self, events: Vec<RuntimeEvent>, stop: Option<StopReport>, completeness: Completeness,
+        inventory: Option<&[LoadedObject]>) -> Result<(), RuntimeError> {
+        self.usable()?;
+        let mut epoch = self.last_epoch;
+        let mut omitted = 0;
+        let mut next_mapping = self.last_mapping;
+        let mut staged = None;
+        let mut through = self.cursor;
+        let mut prior = None;
+        for event in &events {
+            check_epoch(epoch, event.epoch)?;
+            if prior != Some(event.epoch) { through.sequence = through.sequence.next()?; }
+            prior = Some(event.epoch);
+            epoch = event.epoch;
+            match &event.payload {
+                EventPayload::ObjectMapped { object } => {
+                    let table = staged.get_or_insert_with(|| self.objects.to_vec());
+                    insert_loaded_object(table, object.clone())?;
+                    next_mapping = next_mapping.next()?;
+                }
+                EventPayload::ProjectionOmitted { .. } => omitted += 1,
+                EventPayload::Stop { reason, .. } => check_stop(*reason, completeness)?,
+                EventPayload::Snapshot { state, .. } if state.epoch != epoch =>
+                    return Err(RuntimeError::Trace("snapshot epoch differs from occurrence".into())),
+                _ => {}
+            }
+        }
+        if let Some(report) = stop {
+            check_epoch(epoch, report.epoch)?;
+            check_stop(report.reason, completeness)?;
+            epoch = report.epoch;
+        }
+        // A complete backend inventory may add descriptors, but must not
+        // contradict or drop a mapping just observed in this drain.
+        if let (Some(table), Some(objects)) = (&staged, inventory)
+            && table.as_slice() != objects
+            && table.iter().any(|o| !objects.contains(o))
+        {
+            return Err(RuntimeError::Trace("inconsistent mapped object inventory".into()));
+        }
+        let changed = inventory.or(staged.as_deref()).filter(|objects| *objects != &*self.objects);
+        if events.is_empty() {
+            if stop.is_none() && completeness == Completeness::Complete && changed.is_none() { return Ok(()); }
+            through.sequence = through.sequence.next()?;
+        }
+        if let Some(objects) = changed {
+            if staged.as_deref() != Some(objects) { validate_loaded_objects(objects)?; }
+            if next_mapping == self.last_mapping {
+                self.last_mapping = self.last_mapping.next()?;
+                self.mapping = self.last_mapping;
+            }
+            self.objects = match staged {
+                Some(table) if inventory.is_none_or(|objects| objects == table) => table.into(),
+                _ => inventory.expect("changed inventory").into(),
+            };
+        }
+        let after = self.cursor;
+        let mut rows = events.into_iter().peekable();
+        while let Some(first) = rows.next() {
+            let epoch = first.epoch;
+            let mut projections = vec![first];
+            while let Some(row) = rows.next_if(|e| e.epoch == epoch) { projections.push(row); }
+            self.cursor.sequence = self.cursor.sequence.next()?;
+            for row in &projections {
+                if matches!(row.payload, EventPayload::ObjectMapped { .. }) {
+                    self.last_mapping = self.last_mapping.next()?;
+                    self.mapping = self.last_mapping;
+                }
+            }
+            self.occurrences.push(ObservedOccurrence {
+                cursor: self.cursor, epoch, mapping: self.mapping, projections: projections.into_boxed_slice(),
+            });
+        }
+        self.last_epoch = epoch;
+        self.finish_segment(after, through, stop, completeness, None, omitted);
+        Ok(())
+    }
+
+    fn finish_segment(&mut self, after: Cursor, through: Cursor, stop: Option<StopReport>, completeness: Completeness,
+        gap: Option<Gap>, omitted_projections: usize) {
+        self.cursor = through;
+        self.branches.get_mut(&through.branch).expect("active branch").head = through;
+        self.segments.push(RecordingSegment { after, through, mapping: self.mapping, stop, objects: self.objects.clone(), completeness, gap, omitted_projections });
+    }
+
+    /// An uncertain drain or retention overrun permanently closes this history.
+    pub fn close_gap(&mut self, gap: Gap, stop: Option<StopReport>) {
+        if self.usable().is_err() { return; }
+        let mut through = self.cursor;
+        through.sequence = through.sequence.next().unwrap_or(through.sequence);
+        self.finish_segment(self.cursor, through, stop, Completeness::Truncated(TruncationReason::EventLimit), Some(gap), 0);
+        self.checkpoints.clear();
+    }
+
+    /// Record only successful backend acknowledgements, after draining the old branch.
+    pub fn checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.usable()?;
+        if self.checkpoints.contains_key(&id.0) { return Err(RuntimeError::Trace("duplicate checkpoint".into())); }
+        self.checkpoints.insert(id.0, CheckpointBinding {
+            at: self.cursor, image: self.image.clone(), mapping: self.mapping, objects: self.objects.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn binding(&self, id: CheckpointId) -> Result<&CheckpointBinding, RuntimeError> {
+        self.checkpoints.get(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))
+    }
+
+    pub fn release(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.checkpoints.remove(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))?;
+        Ok(())
+    }
+
+    pub fn restore(&mut self, id: CheckpointId) -> Result<Cursor, RuntimeError> {
+        let saved = self.binding(id)?;
+        let objects = saved.objects.clone();
+        let cursor = self.fork(saved.at, saved.mapping, BranchCause::Restore(id))?;
+        self.objects = objects;
+        Ok(cursor)
+    }
+
+    pub fn apply(&mut self, delta: StateDelta) -> Result<Cursor, RuntimeError> {
+        self.fork(self.cursor, self.mapping, BranchCause::Mutation(delta))
+    }
+
+    fn fork(&mut self, parent: Cursor, mapping: MappingGeneration, cause: BranchCause) -> Result<Cursor, RuntimeError> {
+        self.usable()?;
+        let id = self.cursor.branch.next()?;
+        let start = Cursor { session: self.cursor.session, branch: id, sequence: self.cursor.sequence.next()? };
+        self.branches.insert(id, Branch { id, parent: Some(parent), cause, start, head: start });
+        self.cursor = start;
+        self.mapping = mapping;
+        Ok(start)
+    }
+
+    pub fn capture(&mut self, query: StateQuery, state: PartialState) -> Result<SnapshotId, RuntimeError> {
+        self.usable()?;
+        query.validate()?;
+        check_epoch(self.last_epoch, state.epoch)?;
+        validate_regs(self.image.target, &state.regs)?;
+        if let TargetAddr::Module(at) = state.location {
+            validate_position(self.image.target, at, &state.regs, Some(&self.image.placement))?;
+        }
+        for reg in &query.regs {
+            if !state.regs.contains_key(reg) { return Err(RuntimeError::MissingRegister(*reg)); }
+        }
+        let id = self.snapshots.last_key_value().map_or(Ok(SnapshotId::FIRST), |(id, _)| id.next())?;
+        self.last_epoch = state.epoch;
+        self.snapshots.insert(id, CapturedSnapshot {
+            id, at: self.cursor, image: self.image.clone(), mapping: self.mapping, query, state,
+        });
+        Ok(id)
+    }
+
+    /// Root-to-tip inclusive limits. A restore clips each ancestor at the
+    /// checkpoint, not at the last observation on that ancestor.
+    pub fn ancestry(&self, branch: BranchId) -> Result<Vec<Cursor>, RuntimeError> {
+        let mut at = self.branches.get(&branch).ok_or_else(|| RuntimeError::Trace("unknown branch".into()))?.head;
+        let mut path = vec![at];
+        while let Some(parent) = self.branches[&at.branch].parent {
+            path.push(parent);
+            at = parent;
+        }
+        path.reverse();
+        Ok(path)
+    }
+
+    /// Interval is (after, through]. Nothing unobserved may stand between the
+    /// captured entry and its first run; no intervening intervention is replayed.
+    pub fn entry_seed(&self, id: SnapshotId, entry: Coord, after: Cursor, through: Cursor) -> Option<&CapturedSnapshot> {
+        let seed = self.snapshot(id)?;
+        let path = self.ancestry(through.branch).ok()?;
+        let on_path = |at: Cursor| path.iter().any(|limit| at.session == limit.session && at.branch == limit.branch
+            && self.branches[&at.branch].start.sequence <= at.sequence && at.sequence <= limit.sequence);
+        let boundary = |at: Cursor| on_path(at) && (self.branches[&at.branch].start == at
+            || self.segments.binary_search_by_key(&at.sequence, |s| s.through.sequence).is_ok_and(|i| self.segments[i].through == at));
+        if !on_path(seed.at) || !boundary(after) || !boundary(through) || seed.at.sequence > after.sequence
+            || after.sequence >= through.sequence || seed.image != self.image || seed.state.location != TargetAddr::Module(entry)
+            || self.image.placement.module_rva(entry.addr).is_none() { return None; }
+        let intervenes = |at: Cursor| seed.at.sequence < at.sequence && at.sequence <= through.sequence && on_path(at);
+        if path.iter().any(|at| {
+            let b = &self.branches[&at.branch];
+            intervenes(b.start) && matches!(b.cause, BranchCause::Mutation(_))
+        }) { return None; }
+        let mut execution = false;
+        for s in self.segments.iter().filter(|s| intervenes(s.through)) {
+            if s.through.sequence <= after.sequence || s.mapping != seed.mapping || s.gap.is_some() || s.omitted_projections != 0
+                || matches!(s.completeness, Completeness::Truncated(TruncationReason::EventLimit)) { return None; }
+            execution = true;
+        }
+        execution.then_some(seed)
+    }
 }
 
-fn check_event_completeness(event: &RuntimeEvent, completeness: Completeness) -> Result<(), RuntimeError> {
-    if completeness == Completeness::Complete && matches!(event.payload, EventPayload::Stop { reason: StopReason::StepLimit, .. }) {
+fn check_stop(reason: StopReason, completeness: Completeness) -> Result<(), RuntimeError> {
+    if reason == StopReason::StepLimit && completeness == Completeness::Complete {
         return Err(RuntimeError::Trace("step-limited recording cannot be complete".into()));
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use arch_common::MachineTarget;
-    use ir_protocol::{AddrSpan, Coord, Epoch, ImageDigest, Placement, StopReport};
-
-    const SITE: Coord = Coord { context: 0, addr: 0x1010 };
-
-    fn contract() -> ImageContract {
-        ImageContract { target: MachineTarget::X86_SYSV, sha1: ImageDigest([0x42; 20]), placement: Placement {
-            static_base: 0x1000, runtime_base: 0x2000, mapping_spans: vec![AddrSpan { start: 0x2010, len: 0x20 }],
-        } }
-    }
-
-    fn event(epoch: u64, probe: u64, payload: EventPayload) -> RuntimeEvent {
-        RuntimeEvent { epoch: Epoch(epoch), probe_id: ir_protocol::ProbeId(probe), payload }
-    }
-
-    fn stop(epoch: u64) -> RuntimeEvent {
-        event(epoch, 0, EventPayload::Stop { location: SITE.into(), reason: StopReason::Exited(0) })
-    }
-
-    #[test]
-    fn journal_rejects_invalid_placement_and_decreasing_epochs() {
-        let mut bad_contract = contract();
-        bad_contract.placement.mapping_spans[0].len = 0;
-        assert!(matches!(EventJournal::new(bad_contract), Err(RuntimeError::InvalidSpan(_))));
-        let mut journal = EventJournal::new(contract()).expect("journal");
-        journal.push(stop(2)).expect("first event");
-        assert!(matches!(journal.push(stop(1)), Err(RuntimeError::NonMonotonicEventEpoch { previous: Epoch(2), current: Epoch(1) })));
-        journal.push(stop(2)).expect("same occurrence");
-        assert_eq!(journal.events(), [stop(2), stop(2)]);
-        assert!(matches!(EventJournal::from_events(contract(), vec![stop(2), stop(1)], Completeness::Complete),
-            Err(RuntimeError::NonMonotonicEventEpoch { previous: Epoch(2), current: Epoch(1) })));
-        let step_limited = event(3, 0, EventPayload::Stop { location: SITE.into(), reason: StopReason::StepLimit });
-        assert!(matches!(EventJournal::from_events(contract(), vec![step_limited.clone()], Completeness::Complete),
-            Err(RuntimeError::Trace(_))));
-        assert!(matches!(journal.push(step_limited), Err(RuntimeError::Trace(_))));
-    }
-
-    #[test]
-    fn journal_rejects_complete_step_limited_recordings() {
-        let recording = Recording {
-            contract: contract(), objects: vec![], events: vec![], completeness: Completeness::Complete,
-            stop: StopReport { location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6 },
-        };
-        assert!(matches!(EventJournal::from_recording(recording), Err(RuntimeError::Trace(message))
-            if message == "step-limited recording cannot be complete"));
-    }
-
-}
+mod tests;

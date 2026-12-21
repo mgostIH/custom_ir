@@ -170,8 +170,6 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(runtime_session_start, runtime::runtime_session_start).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_inspect, runtime::runtime_session_inspect).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_control, runtime::runtime_session_control).requires(&[RequiresLiveRuntime]).startup_only(),
-        tool!(runtime_session_diff_exec, runtime::runtime_session_diff_exec).requires(&[RequiresLiveRuntime]).startup_only(),
-        tool!(runtime_session_diverge, runtime::runtime_session_diverge).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_close, runtime::runtime_session_close).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_extract_observations, runtime::runtime_session_extract_observations).requires(&[RequiresLiveRuntime]).startup_only(),
     ];

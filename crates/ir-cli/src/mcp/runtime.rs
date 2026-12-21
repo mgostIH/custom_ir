@@ -75,41 +75,6 @@ pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContex
     emit_json(res, context)
 }
 
-pub(super) fn runtime_session_diff_exec(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let image = live(&arguments, context)?;
-    let Value::Object(mut obj) = arguments else {
-        return Err(invalid("expected an object"));
-    };
-    let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
-        return Err(invalid("runtime_session_diff_exec requires session_id"));
-    };
-    if let Err(err) = context.sessions.ensure_live(session_id) {
-        return Ok(Err(err));
-    }
-    let args: DiffArgs = parse(Value::Object(obj))?;
-    Ok(runtime::diff(image, args, None).and_then(|r| {
-        runtime::write_diff(&r, image.elf, Format::Json, &mut context.out)
-    }))
-}
-
-pub(super) fn runtime_session_diverge(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let image = live(&arguments, context)?;
-    let Value::Object(mut obj) = arguments else {
-        return Err(invalid("expected an object"));
-    };
-    let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
-        return Err(invalid("runtime_session_diverge requires session_id"));
-    };
-    if let Err(err) = context.sessions.ensure_live(session_id) {
-        return Ok(Err(err));
-    }
-    let index = context.active.as_mut().map(|active| &mut active.session);
-    let (options, a, b) = parse::<DivergeArgs>(Value::Object(obj))?.split();
-    Ok(runtime::diverge(image, index, options, &a, &b, None).and_then(|r| {
-        runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out)
-    }))
-}
-
 pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _ = live(&arguments, context)?;
     let req: runtime::session::CloseRequest = parse(arguments)?;
@@ -120,6 +85,6 @@ pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<
 pub(super) fn runtime_session_extract_observations(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _ = live(&arguments, context)?;
     let req: runtime::session::ExtractRequest = parse(arguments)?;
-    let res = context.sessions.extract_observations(req.session_id, req.label);
+    let res = context.sessions.extract_observations(req);
     emit_json(res, context)
 }

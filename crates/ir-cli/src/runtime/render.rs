@@ -121,7 +121,7 @@ fn function(elf: &Executable, at: Coord) -> Option<(&str, u64)> {
     (entry.context == key.context && (offset == 0 || offset < elf.extent(entry)?)).then_some((name, offset))
 }
 
-fn payload(arch: MachineTarget, e: &EventPayload) -> Value {
+pub(super) fn payload(arch: MachineTarget, e: &EventPayload) -> Value {
     match e {
         EventPayload::Hit { coord: at, regs } => json!({"kind":"Hit","coord":coord(*at),"regs":reg_bits(arch,regs)}),
         EventPayload::RegCapture { location, regs } => json!({"kind":"RegCapture","location":target(*location),"regs":reg_bits(arch,regs)}),

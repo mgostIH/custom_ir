@@ -22,7 +22,7 @@ use ir_sat::{
     receipt::{self, PremiseId, environment, frame::PreservationRefusal, wire},
     theorem::{Lemma, ProvedLemma, TheoremExpr, TheoremFailure, TheoremSubject, prove_lemma},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(super) const USAGE: &str = "\
@@ -42,7 +42,8 @@ Subcommands:
 
 const LEMMA_FORMAT: &str = "custom-ir-proof-lemma-v1";
 const FRAME_FORMAT: &str = "custom-ir-proof-frame-v1";
-const PROPOSE_FORMAT: &str = "custom-ir-proof-propose-v1";
+mod proposal;
+pub(crate) use proposal::{Coordinate, ProposeRequest, render_proposal, run_propose};
 
 fn parse_u64(text: &str, what: &str) -> Result<u64, String> {
     let (radix, digits) = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -160,8 +161,8 @@ pub(crate) enum AxiomSpec {
         label: String,
         domain: u64,
         id: u64,
-        site: NumberOrHex,
-        targets: Vec<NumberOrHex>,
+        site: Coordinate,
+        targets: Vec<Coordinate>,
     },
 }
 
@@ -180,10 +181,6 @@ impl AxiomSpec {
     }
 
     fn build(&self) -> Result<(Axiom, Value), String> {
-        self.build_in_context(ir_core::ast::ContextId(0))
-    }
-
-    fn build_in_context(&self, context: ir_core::ast::ContextId) -> Result<(Axiom, Value), String> {
         match self {
             Self::Pure { label, domain, id, args, results } => {
                 let args: Box<[Width]> = args.iter().map(|&w| parse_width(w)).collect::<Result<_, _>>()?;
@@ -231,34 +228,21 @@ impl AxiomSpec {
                 Ok((ax, desc))
             }
             Self::ConditionalDispatch { label, domain, id, site, targets } => {
-                let site_pc = site.get("conditional_dispatch.site")?;
-                let mut target_pcs: Vec<u64> = targets
-                    .iter()
-                    .map(|t| t.get("conditional_dispatch.target"))
-                    .collect::<Result<_, _>>()?;
-                if target_pcs.is_empty() {
+                if targets.is_empty() {
                     return Err(format!("conditional_dispatch {label:?} must declare at least one witnessed target"));
                 }
-                target_pcs.sort_unstable();
-                target_pcs.dedup();
-                let site_addr = Address { context, pc: site_pc };
-                let target_addrs: Box<[Address]> = target_pcs
-                    .iter()
-                    .map(|&pc| Address { context, pc })
-                    .collect();
-                let ax = Axiom::ConditionalDispatch(DispatchRestriction {
-                    id: SymbolId::new(*domain, *id),
-                    site: site_addr,
-                    targets: target_addrs,
-                });
+                let targets: BTreeSet<Address> = targets.iter().copied().map(Into::into).collect();
                 let desc = json!({
                     "label": label,
                     "kind": "conditional_dispatch",
                     "domain": domain,
                     "id": id,
-                    "site": format!("{site_pc:#x}"),
-                    "targets": target_pcs.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                    "site": site,
+                    "targets": targets.iter().copied().map(Coordinate::from).collect::<Vec<_>>(),
                     "epistemic_note": "Restricts indirect dispatch to the listed dynamically witnessed targets; proof is strictly Conditional."
+                });
+                let ax = Axiom::ConditionalDispatch(DispatchRestriction {
+                    id: SymbolId::new(*domain, *id), site: (*site).into(), targets: targets.into_iter().collect(),
                 });
                 Ok((ax, desc))
             }
@@ -353,6 +337,9 @@ pub(crate) fn run_lemma(request: LemmaRequest) -> Result<Value, String> {
     }
     let mut axioms = BTreeMap::<String, (Axiom, receipt::PremiseId, Value)>::new();
     for spec in &request.axioms {
+        if matches!(spec, AxiomSpec::ConditionalDispatch { .. }) {
+            return Err("conditional dispatch requires binary site binding, not an equation lemma".into());
+        }
         let (ax, desc) = spec.build()?;
         let pid = receipt::PremiseId::declaration(&ax);
         if axioms.insert(spec.label().to_owned(), (ax, pid, desc)).is_some() {
@@ -759,98 +746,7 @@ fn rejection_name(r: PreservationRefusal) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Untrusted Proposer Bridge (`learn` / dynamic traces -> candidate JSON)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ObservedSite {
-    pub site: String,
-    pub targets: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ProposeRequest {
-    /// Optional synthesized IR candidate (e.g. from `custom-ir learn`).
-    #[serde(default)]
-    pub candidate_spec_ir: Option<String>,
-    /// Optional witnessed indirect dispatch targets from dynamic execution.
-    #[serde(default)]
-    pub observed_targets: Vec<ObservedSite>,
-    /// Optional concrete entry snapshot from dynamic execution (for replay/seeding).
-    #[serde(default)]
-    pub entry_snapshot: Option<Value>,
-    /// Optional label for the proposal.
-    #[serde(default)]
-    pub label: Option<String>,
-    /// Explicitly rejected if a caller attempts to claim Closed trust.
-    #[serde(default)]
-    pub trust: Option<String>,
-    /// Explicitly rejected if true.
-    #[serde(default)]
-    pub claim_closed: Option<bool>,
-}
-
-pub(crate) fn run_propose(request: ProposeRequest) -> Result<Value, String> {
-    if request.claim_closed == Some(true)
-        || request
-            .trust
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("closed"))
-    {
-        return Err("refused: learned models and dynamic observations cannot be promoted to Closed trust".into());
-    }
-    let mut validated_spec = false;
-    if let Some(ir) = &request.candidate_spec_ir {
-        // Parse/verify syntax only — never issues a proof or receipt.
-        let parsed = ir_core::text::parse(ir).map_err(|e| format!("candidate_spec_ir: {e}"))?;
-        ir_core::verified::OwnedVerifiedFunction::verify(parsed)
-            .map_err(|e| format!("candidate_spec_ir: {e}"))?;
-        validated_spec = true;
-    }
-    let mut grouped = BTreeMap::<u64, BTreeSet<u64>>::new();
-    for (idx, obs) in request.observed_targets.iter().enumerate() {
-        let site = parse_u64(&obs.site, "observed_targets.site")?;
-        if obs.targets.is_empty() {
-            return Err(format!("observed_targets[{idx}] for {site:#x} has no targets"));
-        }
-        let set = grouped.entry(site).or_default();
-        for t in &obs.targets {
-            set.insert(parse_u64(t, "observed_targets.target")?);
-        }
-    }
-    let axioms: Vec<Value> = grouped
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (site, target_set))| {
-            let targets: Vec<String> = target_set.into_iter().map(|t| format!("{t:#x}")).collect();
-            json!({
-                "kind": "conditional_dispatch",
-                "label": format!("observed_dispatch_{site:x}"),
-                "domain": 1000,
-                "id": (idx as u64) + 1,
-                "site": format!("{site:#x}"),
-                "targets": targets,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "format": PROPOSE_FORMAT,
-        "untrusted_proposal": true,
-        "epistemic_status": "UntrustedProposal",
-        "can_claim_closed": false,
-        "label": request.label,
-        "candidate_spec_ir_verified_syntax": validated_spec,
-        "candidate_spec_ir": request.candidate_spec_ir,
-        "conditional_dispatch_axioms": axioms,
-        "replay_seed": request.entry_snapshot,
-        "next_step": "Feed candidate_spec_ir into `custom-ir verify` or conditional_dispatch_axioms into `custom-ir proof lemma`; only the Track Y kernel issues Closed/Conditional receipts.",
-    }))
-}
-
-// ---------------------------------------------------------------------------
-// 4. CLI Dispatch
+// 3. CLI Dispatch
 // ---------------------------------------------------------------------------
 
 pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<u8, String> {
@@ -897,7 +793,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
     };
     let code = match value["verdict"].as_str() {
         Some("proved" | "checked") => 0,
-        None if value["untrusted_proposal"] == true => 0,
+        None if value["epistemic_status"] == "untrusted_proposal" => 0,
         _ => 1,
     };
     if json_mode {
@@ -936,11 +832,8 @@ fn write_text(sub: &str, v: &Value, out: &mut impl Write) -> Result<(), String> 
             }
         }
         "propose" => {
-            line(out, &format!("proof propose: epistemic_status={} can_claim_closed={}", v["epistemic_status"], v["can_claim_closed"]))?;
-            if let Some(axioms) = v["conditional_dispatch_axioms"].as_array() && !axioms.is_empty() {
-                line(out, &format!("  conditional_dispatch_axioms: {}", axioms.len()))?;
-            }
-            line(out, &format!("  next_step: {}", v["next_step"]))?;
+            line(out, &format!("proof propose: {} dispatches={} excluded={}", v["epistemic_status"],
+                v["dispatches"].as_array().map_or(0, Vec::len), v["excluded"].as_array().map_or(0, Vec::len)))?;
         }
         _ => {
             let _ = wire::PACKAGE;
@@ -953,12 +846,9 @@ fn write_text(sub: &str, v: &Value, out: &mut impl Write) -> Result<(), String> 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SiteBindingSpec {
-    /// Machine PC of the call instruction (`call` or `target`, not both).
-    #[serde(default)]
-    pub call: Option<NumberOrHex>,
-    /// Direct callee entry PC (binds every direct call targeting this PC).
-    #[serde(default)]
-    pub target: Option<NumberOrHex>,
+    /// Exact call instruction or unique direct callee, never an inferred context.
+    pub call: Option<Coordinate>,
+    pub target: Option<Coordinate>,
     /// Label of an entry declared in `axioms`.
     pub axiom: String,
     /// Optional explicit argument register IDs (defaults to ABI args).
@@ -978,20 +868,39 @@ pub(crate) struct AxiomFile {
     pub sites: Vec<SiteBindingSpec>,
 }
 
+fn call_source(provenance: &ir_core::provenance::Provenance, id: BlockId) -> Result<Address, String> {
+    let source = provenance.get(&ir_core::provenance::Site::Term(id))
+        .ok_or_else(|| format!("missing call source for {id:?}"))?;
+    if source.len() != 1 { return Err(format!("missing or ambiguous call source for {id:?}")); }
+    Ok(source[0].address)
+}
+
+fn unique_site<T>(matches: impl Iterator<Item = T>, label: &str) -> Result<T, String> {
+    let mut matches = matches;
+    let found = matches.next().ok_or_else(|| format!("axiom binding {label:?} matched no call site"))?;
+    if matches.next().is_some() { return Err(format!("ambiguous call site for {label:?}")); }
+    Ok(found)
+}
+
 /// Parse an `AxiomFile` (reusing `AxiomSpec`) and bind its declarations to the
 /// call sites of `program`. Returns `(plan, descriptors)`.
 pub(crate) fn load_site_axioms(
     path: &Path,
     program: &receipt::Program,
+    image: &ir_image::elf::Executable,
     lift_target: impl Fn(Address) -> Result<receipt::Program, receipt::Refusal>,
 ) -> Result<(Arc<ir_sat::spec::SiteAxiomPlan>, Vec<Value>), String> {
     use ir_sat::spec::{SiteAxiom, SiteAxiomPlan};
     let raw_text = ir_core::io::read_file(path, 4 * 1024 * 1024)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = String::from_utf8(raw_text)
-        .map_err(|e| format!("{}: invalid UTF-8: {e}", path.display()))?;
-    let file: AxiomFile = serde_json::from_str(&text)
-        .map_err(|e| format!("{}: invalid axiom binding file: {e}", path.display()))?;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input { Proposal(ProposeRequest), Explicit(AxiomFile) }
+    let file = match serde_json::from_slice(&raw_text)
+        .map_err(|e| format!("{}: invalid axiom binding file: {e}", path.display()))? {
+        Input::Proposal(p) => p.bindings(program, image)?,
+        Input::Explicit(file) => file,
+    };
     if file.sites.is_empty() {
         return Err(format!("{}: axiom binding file must declare at least one site binding", path.display()));
     }
@@ -1003,10 +912,9 @@ pub(crate) fn load_site_axioms(
         .ok_or("binary call-site axiom binding requires a known ABI")?;
     let (sp, adjust) = (Some(machine.sp), i64::from(abi.call_return_stack_adjust));
     let mut by_label = BTreeMap::<String, (Axiom, Value)>::new();
-    let entry_context = program.entry().context;
     for spec in &file.axioms {
         let label = spec.label().to_owned();
-        let (ax, desc) = spec.build_in_context(entry_context)?;
+        let (ax, desc) = spec.build()?;
         if let Axiom::Entropy(e) = &ax
             && e.status != EntropyStatus::AlwaysValue
         {
@@ -1016,89 +924,52 @@ pub(crate) fn load_site_axioms(
             return Err(format!("duplicate axiom label {label:?}"));
         }
     }
-    // Index every `Term::Call` block in `program` by its instruction PC and direct target PC.
-    let f = program.original().function();
-    let mut call_blocks = Vec::<(BlockId, Address, Option<u64>)>::new();
-    for (n, block) in f.blocks.iter().enumerate() {
-        let ir_core::ast::Term::Call { target, .. } = &block.term else {
-            continue;
-        };
+    let mut call_blocks = Vec::new();
+    for (n, block) in program.original().function().blocks.iter().enumerate() {
+        use ir_core::ast::{Term, Operand};
+        let Term::Call { context, target, .. } = &block.term else { continue };
         let id = BlockId(n as u32);
-        let site_addr = machine
-            .provenance
-            .get(&ir_core::provenance::Site::Term(id))
-            .and_then(|s| s.first())
-            .map(|s| s.address)
-            .unwrap_or_else(|| program.entry());
-        let direct_pc = match target {
-            ir_core::ast::Operand::Imm(bits) => Some(bits.low_u64()),
-            ir_core::ast::Operand::Value(_) => None,
+        let source = call_source(&machine.provenance, id)?;
+        if machine.calls.get(&id).is_none_or(|meta| meta.source() != source) {
+            return Err(format!("unauthenticated call source at {source:?}"));
+        }
+        let direct = match (context, target) {
+            (Operand::Imm(c), Operand::Imm(pc)) => Some(Address {
+                context: ir_core::ast::ContextId(u32::try_from(c.low_u64()).map_err(|_| "invalid direct call context")?),
+                pc: pc.low_u64(),
+            }),
+            (_, Operand::Value(_)) => None,
+            (Operand::Value(_), Operand::Imm(_)) => return Err("ambiguous direct call context".into()),
         };
-        call_blocks.push((id, site_addr, direct_pc));
+        call_blocks.push((id, source, direct));
     }
     let mut plan = SiteAxiomPlan::default();
     let mut descriptors = Vec::new();
-    let mut lifted_cache = BTreeMap::<u64, Arc<ir_core::ast::Function>>::new();
     for binding in &file.sites {
         let (ax, desc) = by_label
             .get(&binding.axiom)
             .ok_or_else(|| format!("site binding references unknown axiom {:?}", binding.axiom))?;
         let premise = PremiseId::declaration(ax);
-        let matched: Vec<(BlockId, Address)> = match (&binding.call, &binding.target) {
-            (Some(call_spec), None) => {
-                let pc = call_spec.get("site.call")?;
-                call_blocks
-                    .iter()
-                    .filter(|(_, addr, _)| addr.pc == pc)
-                    .map(|&(id, addr, _)| (id, addr))
-                    .collect()
-            }
-            (None, Some(target_spec)) => {
-                let pc = target_spec.get("site.target")?;
-                call_blocks
-                    .iter()
-                    .filter(|(_, _, direct)| *direct == Some(pc))
-                    .map(|&(id, addr, _)| (id, addr))
-                    .collect()
-            }
-            (Some(_), Some(_)) => return Err("site binding accepts either `call` or `target`, not both".into()),
-            (None, None) => return Err("site binding requires `call` or `target`".into()),
+        let (block_id, site_addr, direct) = match (binding.call, binding.target) {
+            (Some(call), None) => unique_site(call_blocks.iter().copied().filter(|(_, at, _)| *at == call.into()), &binding.axiom)?,
+            (None, Some(target)) => unique_site(call_blocks.iter().copied().filter(|(_, _, at)| *at == Some(target.into())), &binding.axiom)?,
+            _ => return Err("site binding requires exactly one of `call` or `target`".into()),
         };
-        if matched.is_empty() {
-            return Err(format!(
-                "axiom binding {:?} matched no call site in {:#x}",
-                binding.axiom,
-                program.entry().pc
-            ));
-        }
+        if plan.sites.contains_key(&(None, block_id)) { return Err(format!("ambiguous binding at {site_addr:?}")); }
         plan.premises.entry(premise).or_insert_with(|| ax.clone());
         let mut enriched = desc.clone();
         enriched["premise_id"] = json!(hex(premise.key().bytes()));
         descriptors.push(enriched);
-        for (block_id, site_addr) in matched {
-            if let Some(call_meta) = machine.calls.get(&block_id) {
-                plan.call_resumes.insert((None, block_id), call_meta.resume());
-            }
-            let site_axiom = match ax {
+        let resume = machine.calls[&block_id].resume();
+        plan.call_resumes.insert((None, block_id), resume);
+        let site_axiom = match ax {
                 Axiom::Pure(symbol) => {
-                    if let Some((_, _, Some(direct_pc))) = call_blocks.iter().find(|(id, _, _)| *id == block_id) {
-                        let target_addr = Address { context: entry_context, pc: *direct_pc };
-                        if let std::collections::btree_map::Entry::Vacant(slot) = plan.callee_bodies.entry(target_addr) {
-                            let maybe_body = if let Some(cached) = lifted_cache.get(direct_pc) {
-                                Some(Arc::clone(cached))
-                            } else if let Ok(lifted) = lift_target(target_addr) {
-                                let body = Arc::new(lifted.original().function().clone());
-                                lifted_cache.insert(*direct_pc, Arc::clone(&body));
-                                Some(body)
-                            } else {
-                                // External or unliftable target: leave absent so
-                                // concrete replay honestly stays AbstractCountermodel.
-                                None
-                            };
-                            if let Some(body) = maybe_body {
-                                slot.insert(body);
-                            }
-                        }
+                    if let Some(addr) = direct
+                        && let std::collections::btree_map::Entry::Vacant(slot) = plan.callee_bodies.entry(addr)
+                        && let Ok(lifted) = lift_target(addr)
+                    {
+                        if lifted.entry() != addr { return Err("lifted callee address mismatch".into()); }
+                        slot.insert(Arc::new(lifted.original().function().clone()));
                     }
                     let arg_regs: Box<[RegId]> = if binding.arg_regs.is_empty() {
                         abi.args.iter().copied().take(symbol.arguments.len()).collect()
@@ -1139,29 +1010,21 @@ pub(crate) fn load_site_axioms(
                     }
                 }
                 Axiom::ConditionalDispatch(decl) => {
-                    if site_addr != decl.site {
-                        return Err(format!(
-                            "conditional_dispatch {:?} declares site {:#x}, cannot bind to call site {:#x}",
-                            binding.axiom, decl.site.pc, site_addr.pc
-                        ));
+                    if direct.is_some() || site_addr != decl.site {
+                        return Err(format!("conditional_dispatch {:?} requires the exact indirect call at {:?}", binding.axiom, decl.site));
                     }
-                    let resume = machine
-                        .calls
-                        .get(&block_id)
-                        .map(|c| c.resume())
-                        .ok_or_else(|| format!("missing call continuation metadata at {:#x}", site_addr.pc))?;
                     let mut targets = Vec::with_capacity(decl.targets.len());
-                    for &addr in decl.targets.iter() {
-                        let body = if let Some(cached) = lifted_cache.get(&addr.pc) {
-                            Arc::clone(cached)
-                        } else {
-                            let lifted = lift_target(addr).map_err(|e| e.to_string())?;
-                            let body = Arc::new(lifted.original().function().clone());
-                            lifted_cache.insert(addr.pc, Arc::clone(&body));
-                            body
+                    for &addr in &decl.targets {
+                        use std::collections::btree_map::Entry;
+                        let body = match plan.callee_bodies.entry(addr) {
+                            Entry::Occupied(slot) => slot.into_mut(),
+                            Entry::Vacant(slot) => {
+                                let lifted = lift_target(addr).map_err(|e| e.to_string())?;
+                                if lifted.entry() != addr { return Err("lifted dispatch target address mismatch".into()); }
+                                slot.insert(Arc::new(lifted.original().function().clone()))
+                            }
                         };
-                        targets.push((addr, Arc::clone(&body)));
-                        plan.callee_bodies.entry(addr).or_insert(body);
+                        targets.push((addr, Arc::clone(body)));
                     }
                     SiteAxiom::ConditionalDispatch {
                         premise,
@@ -1193,9 +1056,8 @@ pub(crate) fn load_site_axioms(
                 Axiom::External(_) => {
                     return Err("ExternalTransition site binding is not yet supported on binary call sites".into());
                 }
-            };
-            plan.sites.insert((None, block_id), site_axiom);
-        }
+        };
+        plan.sites.insert((None, block_id), site_axiom);
     }
     Ok((Arc::new(plan), descriptors))
 }
@@ -1241,42 +1103,25 @@ mod tests {
     }
 
     #[test]
-    fn propose_refuses_closed_promotion_and_stamps_untrusted() -> Result<(), String> {
-        let refused: ProposeRequest = serde_json::from_value(json!({
-            "observed_targets": [{"site": "0x401020", "targets": ["0x401100"]}],
-            "trust": "Closed"
-        }))
-        .map_err(|e| e.to_string())?;
-        assert!(run_propose(refused).is_err());
-
-        let refused2: ProposeRequest = serde_json::from_value(json!({
-            "claim_closed": true
-        }))
-        .map_err(|e| e.to_string())?;
-        assert!(run_propose(refused2).is_err());
-
-        let ok: ProposeRequest = serde_json::from_value(json!({
-            "observed_targets": [
-                {"site": "0x401020", "targets": ["0x4011a0", "0x401100", "0x401100"]},
-                {"site": "0x401020", "targets": ["0x401200"]}
-            ],
-            "candidate_spec_ir": "fn @id(%x: bv32) -> bv32 { entry:\n ret %x }"
-        }))
-        .map_err(|e| e.to_string())?;
-        let out = run_propose(ok)?;
-        assert_eq!(out["untrusted_proposal"], true);
-        assert_eq!(out["epistemic_status"], "UntrustedProposal");
-        assert_eq!(out["can_claim_closed"], false);
-        assert_eq!(out["candidate_spec_ir_verified_syntax"], true);
-        assert_eq!(out["conditional_dispatch_axioms"].as_array().expect("axioms array").len(), 1);
-        assert_eq!(out["conditional_dispatch_axioms"][0]["targets"], json!(["0x401100", "0x4011a0", "0x401200"]));
+    fn proposal_rejects_all_authority_keys_and_missing_or_ambiguous_sources() -> Result<(), String> {
+        let valid = json!({"format": "custom-ir-proof-propose-v2", "candidate_spec_ir": "fn @id(%x: bv32) -> bv32 { entry:\n ret %x }"});
+        let out = run_propose(serde_json::from_value(valid.clone()).map_err(|e| e.to_string())?)?;
+        assert_eq!(out["epistemic_status"], "untrusted_proposal");
+        for (k, v) in [("trust", json!("Conditional")), ("trust", Value::Null), ("claim_closed", json!(false)), ("claim_closed", json!(true))] {
+            let mut input = valid.clone();
+            input[k] = v;
+            assert!(serde_json::from_value::<ProposeRequest>(input).is_err());
+        }
+        assert!(call_source(&Default::default(), BlockId(0)).is_err());
+        assert!(unique_site([BlockId(0), BlockId(1)].into_iter(), "ambiguous").is_err());
         Ok(())
     }
 
     #[test]
     fn conditional_dispatch_has_distinct_premise_ids_and_is_rejected_by_lemma() -> Result<(), String> {
         let req: LemmaRequest = serde_json::from_value(json!({
-            "axioms": [{"kind": "conditional_dispatch", "label": "disp", "domain": 42, "id": 1, "site": "0x401020", "targets": ["0x401100", "0x401120"]}],
+            "axioms": [{"kind": "conditional_dispatch", "label": "disp", "domain": 42, "id": 1,
+                "site": {"context":0,"addr":"0x401020"}, "targets": [{"context":0,"addr":"0x401100"},{"context":1,"addr":"0x401100"}]}],
             "lemmas": [{
                 "name": "refl",
                 "lhs": {"var": {"name": "x", "width": 32}},
@@ -1285,10 +1130,10 @@ mod tests {
             }]
         }))
         .map_err(|e| e.to_string())?;
-        // Typed Axiom::ConditionalDispatch is no longer disguised as Axiom::Pure,
-        // so the pure equation checker rejects it cleanly.
-        let out = run_lemma(req)?;
-        assert_eq!(out["verdict"], "not_proved");
+        let (Axiom::ConditionalDispatch(decl), _) = req.axioms[0].build()? else { panic!("dispatch premise") };
+        assert_eq!(decl.targets.len(), 2);
+        assert_ne!(decl.targets[0].context, decl.targets[1].context);
+        assert!(run_lemma(req).expect_err("not an equation").contains("binary site binding"));
         // Two conditional_dispatch declarations sharing (domain, id) with different
         // sites or targets MUST get distinct PremiseIds and serialize canonically.
         let ctx = ir_core::ast::ContextId(0);

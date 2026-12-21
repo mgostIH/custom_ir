@@ -584,7 +584,7 @@ fn compare_with_axioms_cli(
         let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, 4096);
         let (plan, descs) = if let Some(p) = ax_path {
             let root_prog = lift(at).map_err(|e| e.to_string())?;
-            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &root_prog, lift)?;
+            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &root_prog, elf_img, lift)?;
             (Some(plan), descs)
         } else {
             (None, Vec::new())

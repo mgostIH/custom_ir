@@ -54,6 +54,72 @@ fn assert_runtime_plans(elf: &str, archive: &str) {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn session_step_rollback_at_event_cap_is_loss_not_seedable_execution() {
+    use object::{Object, ObjectSymbol};
+    let dir = TempDir::new();
+    let elf = dir.join("step.elf");
+    runtime_elf::build(&elf, false);
+    let bytes = fs::read(&elf).expect("fixture");
+    let file = object::File::parse(&*bytes).expect("ELF");
+    let site = file.symbols().find(|s| s.name() == Ok("dispatch")).expect("dispatch").address();
+    let mut mcp = Client::start(&["--elf", path_text(&elf), "--allow-live-runtime"]);
+    let mut call = |tool, args| -> Value {
+        serde_json::from_str(output(&mcp.tool(tool, args, false))).expect("session response")
+    };
+    let start = call("runtime_session_start", json!({"max_events":1}));
+    let id = &start["session_id"];
+    call("runtime_session_control", json!({"session_id":id,"action":"continue_to_pc","addr":format!("{site:#x}")}));
+    let snapshot = call("runtime_session_inspect", json!({"session_id":id}));
+    for _ in 0..2 {
+        call("runtime_session_control", json!({"session_id":id,"action":"install_transfer_probe","addr":format!("{site:#x}")}));
+    }
+    let run = call("runtime_session_control", json!({"session_id":id,"action":"step","steps":1}));
+    assert_eq!(run["steps"], 1);
+    assert_eq!(run["events_drained"], 0);
+    let mut request = json!({"session_id":id,"after":snapshot["sequence"]});
+    let proposal = call("runtime_session_extract_observations", request.clone());
+    assert_eq!(proposal["completeness"]["losses"][0]["reason"], "event_limit");
+    request["snapshot_id"] = snapshot["snapshot_id"].clone();
+    request["entry"] = json!({"context":0,"addr":format!("{site:#x}")});
+    let refused = mcp.tool("runtime_session_extract_observations", request, true);
+    assert!(output(&refused).contains("IneligibleSeed"));
+    mcp.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn persistent_session_extracts_untrusted_evidence_after_exit() {
+    use object::{Object, ObjectSymbol};
+    let dir = TempDir::new();
+    let elf = dir.join("session.elf");
+    runtime_elf::build(&elf, true);
+    let bytes = fs::read(&elf).expect("fixture");
+    let file = object::File::parse(&*bytes).expect("ELF");
+    let site = file.symbols().find(|s| s.name() == Ok("dispatch")).expect("dispatch").address();
+    let mut mcp = Client::start(&["--elf", path_text(&elf), "--allow-live-runtime"]);
+    let mut call = |tool, args| -> Value {
+        serde_json::from_str(output(&mcp.tool(tool, args, false))).expect("session response")
+    };
+    let start = call("runtime_session_start", json!({"args":["b"]}));
+    let id = &start["session_id"];
+    call("runtime_session_control", json!({"session_id":id,"action":"install_transfer_probe","addr":format!("{site:#x}")}));
+    let run = call("runtime_session_control", json!({"session_id":id,"action":"continue_to_exit"}));
+    assert_eq!(run["terminated"], true);
+    let proposal = call("runtime_session_extract_observations", json!({"session_id":id}));
+    assert_eq!(proposal["format"], "custom-ir-proof-propose-v2");
+    assert_eq!(proposal["epistemic_status"], "untrusted_proposal");
+    assert_eq!(proposal["session"], *id);
+    assert_eq!(proposal["dispatches"], json!([]));
+    assert_eq!(proposal["excluded"][0]["reason"], "missing_owner");
+    assert_eq!(proposal["excluded"][0]["site"], json!({"context":0,"addr":format!("{site:#x}")}));
+    assert_eq!(proposal["interval"]["through"], run["sequence"]);
+    assert_eq!(call("proof_propose", proposal.clone()), proposal);
+    assert_eq!(call("runtime_session_close", json!({"session_id":id}))["closed"], true);
+    mcp.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn runtime_startup_opt_in_and_cli_parity() {
     let dir = TempDir::new();
     let (elf, archive) = (dir.join("runtime.elf"), dir.join("runtime.index"));

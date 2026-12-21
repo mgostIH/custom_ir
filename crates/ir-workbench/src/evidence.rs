@@ -1,0 +1,246 @@
+//! Selection is over a clipped path, not over the append order of a session.
+//! A proposal carries observations, never a proof or authority to close a claim.
+use std::{collections::{BTreeMap, BTreeSet}, fmt};
+
+use arch_common::{Rva, Transfer};
+use ir_image::AdmittedImage;
+use ir_protocol::{
+    Completeness, ContextId, Coord, EventPayload, ImageContract, ProbeId, TargetAddr, TransferKind,
+};
+use ir_runtime::journal::{
+    Branch, BranchId, CapturedSnapshot, Cursor, EventJournal, RecordingSegment, Sequence, SnapshotId,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EvidenceError { UnknownBranch, InvalidInterval, IneligibleSeed, ImageMismatch }
+impl fmt::Display for EvidenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "runtime evidence: {self:?}") }
+}
+impl std::error::Error for EvidenceError {}
+
+#[derive(Default)]
+pub struct SelectionRequest {
+    pub branch: Option<BranchId>,
+    /// Both bounds must be segment boundaries on the selected path.
+    pub after: Option<Sequence>,
+    pub through: Option<Sequence>,
+    pub seed: Option<(SnapshotId, Coord)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutionInterval { pub after: Cursor, pub through: Cursor }
+
+pub struct SelectedLineage<'j> {
+    pub interval: ExecutionInterval,
+    /// Branch metadata paired with the last included cursor, root first.
+    pub ancestry: Box<[(&'j Branch, Cursor)]>,
+    pub segments: Box<[&'j RecordingSegment]>,
+}
+
+pub struct EvidenceSelection<'j> {
+    journal: &'j EventJournal,
+    lineage: SelectedLineage<'j>,
+    seed: Option<&'j CapturedSnapshot>,
+}
+
+#[derive(Debug)]
+pub struct ObservedDispatch {
+    pub branch: BranchId,
+    pub owner: Coord,
+    pub site: Coord,
+    pub targets: Box<[Coord]>,
+    pub occurrences: Box<[Cursor]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exclusion {
+    DirectCall, IndirectJump, CallSample, MissingOwner, AmbiguousOwner, UnauthenticatedSource,
+    ExternalDestination, InvalidDestination, MixedDomain, ConflictingProjection,
+}
+
+#[derive(Debug)]
+pub struct ExcludedOccurrence {
+    pub cursor: Cursor,
+    pub probe: ProbeId,
+    pub owner: Option<Coord>,
+    pub site: Coord,
+    pub destination: TargetAddr,
+    pub kind: Option<TransferKind>,
+    pub reason: Exclusion,
+}
+
+pub struct UntrustedProposal<'j> {
+    image: &'j ImageContract,
+    lineage: SelectedLineage<'j>,
+    dispatches: Box<[ObservedDispatch]>,
+    excluded: Box<[ExcludedOccurrence]>,
+    seed: Option<&'j CapturedSnapshot>,
+}
+
+impl UntrustedProposal<'_> {
+    pub fn image(&self) -> &ImageContract { self.image }
+    pub fn lineage(&self) -> &SelectedLineage<'_> { &self.lineage }
+    pub fn dispatches(&self) -> &[ObservedDispatch] { &self.dispatches }
+    pub fn excluded(&self) -> &[ExcludedOccurrence] { &self.excluded }
+    pub fn seed(&self) -> Option<&CapturedSnapshot> { self.seed }
+    pub fn complete(&self) -> bool {
+        self.lineage.segments.iter().all(|s| s.completeness == Completeness::Complete && s.gap.is_none() && s.omitted_projections == 0)
+    }
+}
+
+pub fn select(journal: &EventJournal, request: SelectionRequest) -> Result<EvidenceSelection<'_>, EvidenceError> {
+    let branch = request.branch.unwrap_or(journal.cursor().branch);
+    let mut path = journal.ancestry(branch).map_err(|_| EvidenceError::UnknownBranch)?;
+    let head = path.last_mut().expect("nonempty ancestry");
+    if let Some(end) = request.through {
+        if end > head.sequence || end < journal.branches()[&branch].start.sequence { return Err(EvidenceError::InvalidInterval); }
+        head.sequence = end;
+    }
+    let through = *head;
+    let after_seq = request.after.unwrap_or(Sequence::FIRST);
+    let mut after = path.iter().map(|limit| journal.branches()[&limit.branch].start).find(|at| at.sequence == after_seq);
+    let mut valid_end = through == journal.branches()[&branch].start;
+    let mut segments = Vec::new();
+    for segment in journal.segments() {
+        let at = segment.through;
+        let Ok(i) = path.binary_search_by_key(&at.branch, |c| c.branch) else { continue };
+        if at.sequence > path[i].sequence { continue; }
+        if at.sequence == after_seq { after = Some(at); }
+        if at == through { valid_end = true; }
+        if at.sequence > after_seq { segments.push(segment); }
+    }
+    let after = after.ok_or(EvidenceError::InvalidInterval)?;
+    if !valid_end || after.sequence > through.sequence { return Err(EvidenceError::InvalidInterval); }
+    let seed = request.seed.map(|(id, entry)| journal.entry_seed(id, entry, after, through)
+        .ok_or(EvidenceError::IneligibleSeed)).transpose()?;
+    let ancestry = path.into_iter().map(|at| (&journal.branches()[&at.branch], at)).collect();
+    let lineage = SelectedLineage { interval: ExecutionInterval { after, through }, ancestry, segments: segments.into() };
+    Ok(EvidenceSelection { journal, lineage, seed })
+}
+
+fn matches_image(contract: &ImageContract, image: &AdmittedImage) -> bool {
+    let p = &contract.placement;
+    let checked = image.mapping().coordinates();
+    if image.target() != contract.target || image.digest() != contract.sha1.to_string()
+        || checked.rva_to_static(Rva(0)).is_none_or(|a| a.get() != p.static_base) { return false; }
+    matches_mapping(p, checked)
+}
+
+/// Compare the full mapping geometry by RVA, independently of ASLR or the
+/// analysis load base. The original placement remains part of the evidence.
+pub fn matches_mapping(p: &ir_protocol::Placement, checked: &arch_common::ImagePlacement) -> bool {
+    let Some(base) = checked.rva_to_static(Rva(0)) else { return false };
+    let mut normalized = p.clone();
+    normalized.static_base = base.get();
+    normalized.runtime_base = base.get();
+    for span in &mut normalized.mapping_spans {
+        let Some(start) = p.runtime_to_rva(span.start).and_then(|rva| base.get().checked_add(rva)) else { return false };
+        span.start = start;
+    }
+    normalized.to_image_placement().is_ok_and(|value| &value == checked)
+}
+
+fn executable(image: &AdmittedImage, coord: Coord) -> bool {
+    image.target().pc(ContextId(coord.context), coord.addr).is_ok_and(|at| at.address() == coord.into())
+        && image.executable().ranges().iter().any(|r| r.context == coord.context && (r.start..r.end).contains(&coord.addr))
+}
+
+fn authenticate(image: &AdmittedImage, owner: Coord, site: Coord) -> Result<(), Exclusion> {
+    if !executable(image, owner) || !executable(image, site) { return Err(Exclusion::UnauthenticatedSource); }
+    let mut scope = None;
+    for &(ir_analysis::Pc(context, addr), start, end) in image.executable().scopes() {
+        if context == site.context && (start..end).contains(&site.addr) {
+            let root = Coord { context, addr };
+            if scope.replace(root).is_some_and(|prior| prior != root) { return Err(Exclusion::AmbiguousOwner); }
+        }
+    }
+    // A symbol-less cartridge still has an independently admitted boot entry,
+    // but that authenticates only the entry instruction, not a guessed extent.
+    if let ir_image::ImageBytes::N64(boot) = image.bytes()
+        && boot.entry == site.into() { scope = Some(boot.entry.into()); }
+    let at = image.target().pc(ContextId(site.context), site.addr).map_err(|_| Exclusion::UnauthenticatedSource)?;
+    let Some(lifted) = image.decode(at).ok().flatten() else { return Err(Exclusion::UnauthenticatedSource); };
+    if !matches!(lifted.exits.transfer, Transfer::ComputedCall(_)) { return Err(Exclusion::UnauthenticatedSource); }
+    if scope.ok_or(Exclusion::MissingOwner)? != owner { return Err(Exclusion::UnauthenticatedSource); }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SiteFacts {
+    owners: BTreeSet<Option<Coord>>,
+    external: bool,
+    invalid: bool,
+    conflict: bool,
+    last: Option<(Cursor, TargetAddr)>,
+}
+
+pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> Result<UntrustedProposal<'j>, EvidenceError> {
+    let EvidenceSelection { journal, lineage, seed } = selection;
+    if !matches_image(journal.contract(), image) { return Err(EvidenceError::ImageMismatch); }
+    if let Some(s) = seed && !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
+        return Err(EvidenceError::IneligibleSeed);
+    }
+    let rows = journal.occurrences().iter().filter(|o| {
+        let c = o.cursor;
+        c.sequence > lineage.interval.after.sequence && lineage.ancestry.binary_search_by_key(&c.branch, |(_, tip)| tip.branch)
+            .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence)
+    }).flat_map(|o| o.projections.iter().filter_map(move |e| {
+        let (site, dst, owner, kind) = match e.payload {
+            EventPayload::Transfer { src, dst, owner, kind, .. } => (src, dst, owner, Some(kind)),
+            EventPayload::CallSample { site, callee, owner, .. } => (site, callee, owner, None),
+            _ => return None,
+        };
+        Some((o.cursor, e.probe_id, site, dst, owner, kind))
+    }));
+    // Check negative evidence before admitting any subset, including an
+    // external sample with no owner at an otherwise authenticated call site.
+    let mut sites = BTreeMap::<Coord, SiteFacts>::new();
+    for (cursor, _, site, dst, owner, kind) in rows.clone() {
+        let facts = sites.entry(site).or_default();
+        if let TargetAddr::External { .. } = dst { facts.external = true; }
+        if kind != Some(TransferKind::IndirectCall) { continue; }
+        facts.owners.insert(owner);
+        if let TargetAddr::Module(target) = dst {
+            // Membership does not imply a liftable binary body. In particular
+            // MIPS FR=0 and FR=1 share a mapping but are different destinations.
+            facts.invalid |= journal.contract().placement.module_rva(target.addr).is_none()
+                || image.target().pc(ContextId(target.context), target.addr).is_err();
+        }
+        facts.conflict |= facts.last.replace((cursor, dst)).is_some_and(|(c, d)| c == cursor && d != dst);
+    }
+    let mut checked = BTreeMap::new();
+    let mut groups = BTreeMap::<(BranchId, Coord, Coord), (BTreeSet<Coord>, BTreeSet<Cursor>)>::new();
+    let mut excluded = Vec::new();
+    for (cursor, probe, site, destination, owner, kind) in rows {
+        let facts = &sites[&site];
+        let reason = match (kind, destination, owner) {
+            (None, ..) => Exclusion::CallSample,
+            (Some(TransferKind::DirectCall), ..) => Exclusion::DirectCall,
+            (Some(TransferKind::IndirectJump), ..) => Exclusion::IndirectJump,
+            (_, TargetAddr::External { .. }, _) => Exclusion::ExternalDestination,
+            (_, _, None) => Exclusion::MissingOwner,
+            (_, TargetAddr::Module(target), Some(owner)) => {
+                if facts.external { Exclusion::MixedDomain }
+                else if facts.owners.len() > 1 { Exclusion::AmbiguousOwner }
+                else if facts.invalid { Exclusion::InvalidDestination }
+                else if facts.conflict { Exclusion::ConflictingProjection }
+                else if let Err(reason) = *checked.entry((owner, site)).or_insert_with(|| authenticate(image, owner, site)) { reason }
+                else {
+                    let (targets, occurrences) = groups.entry((cursor.branch, owner, site)).or_default();
+                    targets.insert(target);
+                    occurrences.insert(cursor);
+                    continue;
+                }
+            }
+        };
+        excluded.push(ExcludedOccurrence { cursor, probe, owner, site, destination, kind, reason });
+    }
+    let dispatches = groups.into_iter().map(|((branch, owner, site), (targets, occurrences))| ObservedDispatch {
+        branch, owner, site, targets: targets.into_iter().collect(), occurrences: occurrences.into_iter().collect(),
+    }).collect();
+    Ok(UntrustedProposal { image: journal.contract(), lineage, dispatches, excluded: excluded.into(), seed })
+}
+
+#[cfg(test)]
+mod tests;

@@ -4,11 +4,8 @@
 //! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
 //! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
 //! child process is immediately shut down, killed if needed, and reaped.
-//! Historical observations (`witnessed_targets`, `last_snapshot`) are retained
-//! until explicit `close` so `extract_observations` stays available.
-//!
-//! Extracted dynamic facts are routed exclusively through `crate::proof::run_propose`
-//! and are always stamped `UntrustedProposal` (`can_claim_closed: false`).
+//! The session journal survives termination until explicit close. Extraction
+//! selects a clipped execution lineage and yields only untrusted v2 evidence.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -18,11 +15,14 @@ use std::{
 
 use ir_core::ast::RegId;
 use arch_common::MachineTarget;
+use ir_image::{AdmissionPolicy, AdmittedImage, ImageSource, PlacementRequest};
+use ir_runtime::journal::{BranchId, EventJournal, Gap, Sequence, SessionId, SnapshotId, inventory_bytes};
+use ir_workbench::evidence::{SelectionRequest, propose, select};
 use ir_protocol::{
-    AccessKind, AddrSpan, CheckpointId, Coord, EventPayload, ImageContract, MemSpanQuery,
+    AccessKind, AddrSpan, CheckpointId, Coord, ImageContract, MemSpanQuery,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, Placement, ProbeId, ProbeMode,
     ProbeSpec, Projection, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
-    StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
+    StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, Completeness, TruncationReason,
 };
 use object::{Object, ObjectSegment};
 use serde::Deserialize;
@@ -65,7 +65,8 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// Distinguish fatal transport/protocol errors (must reap process) from
 /// recoverable remote errors (leave the framed session usable).
 fn is_fatal_transport_error(err: &RuntimeError) -> bool {
-    matches!(err, RuntimeError::Io(_) | RuntimeError::Protocol(_))
+    matches!(err, RuntimeError::Io(_) | RuntimeError::Protocol(_) | RuntimeError::RemoteIo
+        | RuntimeError::EventQueueFull | RuntimeError::DrainPageLimit)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,21 +84,17 @@ impl Backend {
     }
 }
 
-type WitnessedSite = (u32, u64);
-type WitnessedTarget = (bool, u32, u64);
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 struct LiveSession {
     backend: Backend,
     process: Option<AdapterProcess>,
     op_timeout: Duration,
     terminal_reason: Option<String>,
-    last_location: Option<Value>,
-    last_epoch: u64,
-    last_snapshot: Option<Value>,
-    /// Keyed by `(source_context, source_pc)` -> set of `(target_is_module, target_context, target_pc)`.
-    witnessed_targets: BTreeMap<WitnessedSite, BTreeSet<WitnessedTarget>>,
+    image: AdmittedImage,
+    journal: EventJournal,
+    retained: usize,
     probes: BTreeSet<u64>,
-    checkpoints: BTreeSet<u64>,
 }
 
 fn target_addr_json(loc: TargetAddr) -> Value {
@@ -112,13 +109,6 @@ fn target_addr_json(loc: TargetAddr) -> Value {
             "pc": format!("{:#x}", addr),
             "context": context,
         }),
-    }
-}
-
-fn target_key(loc: TargetAddr) -> (bool, u32, u64) {
-    match loc {
-        TargetAddr::Module(c) => (true, c.context, c.addr),
-        TargetAddr::External { context, addr } => (false, context, addr),
     }
 }
 
@@ -137,102 +127,72 @@ impl LiveSession {
         // Drop process immediately so child is reaped without waiting for close.
         self.process.take();
         self.probes.clear();
-        self.checkpoints.clear();
     }
 
-    fn record_events(&mut self, events: &[ir_protocol::RuntimeEvent]) -> Vec<Value> {
-        let mut out = Vec::with_capacity(events.len());
-        for ev in events {
-            match &ev.payload {
-                EventPayload::Transfer { src, dst, kind, .. } => {
-                    self.witnessed_targets
-                        .entry((src.context, src.addr))
-                        .or_default()
-                        .insert(target_key(*dst));
-                    out.push(json!({
-                        "epoch": ev.epoch.0,
-                        "probe_id": ev.probe_id.0,
-                        "kind": "transfer",
-                        "transfer_kind": format!("{kind:?}"),
-                        "from": format!("{:#x}", src.addr),
-                        "from_context": src.context,
-                        "to": target_addr_json(*dst),
-                    }));
-                }
-                EventPayload::CallSample { site, callee, .. } => {
-                    self.witnessed_targets
-                        .entry((site.context, site.addr))
-                        .or_default()
-                        .insert(target_key(*callee));
-                    out.push(json!({
-                        "epoch": ev.epoch.0,
-                        "probe_id": ev.probe_id.0,
-                        "kind": "call_sample",
-                        "site": format!("{:#x}", site.addr),
-                        "site_context": site.context,
-                        "callee": target_addr_json(*callee),
-                    }));
-                }
-                EventPayload::Hit { coord, regs } => {
-                    let r: BTreeMap<String, String> = regs
-                        .iter()
-                        .map(|(id, v)| (format!("r{}", id.0), v.to_string()))
-                        .collect();
-                    out.push(json!({
-                        "epoch": ev.epoch.0,
-                        "probe_id": ev.probe_id.0,
-                        "kind": "hit",
-                        "pc": format!("{:#x}", coord.addr),
-                        "context": coord.context,
-                        "regs": r,
-                    }));
-                }
-                EventPayload::WatchHit { stop_location, watched, trigger, .. } => {
-                    out.push(json!({
-                        "epoch": ev.epoch.0,
-                        "probe_id": ev.probe_id.0,
-                        "kind": "watch_hit",
-                        "access": format!("{trigger:?}"),
-                        "addr": format!("{:#x}", watched.start),
-                        "len": watched.len,
-                        "stop_location": target_addr_json(*stop_location),
-                    }));
-                }
-                other @ (EventPayload::RegCapture { .. }
-                | EventPayload::MemAccess { .. }
-                | EventPayload::VptrSample { .. }
-                | EventPayload::Snapshot { .. }
-                | EventPayload::Stop { .. }
-                | EventPayload::ProjectionOmitted { .. }
-                | EventPayload::ObjectMapped { .. }) => {
-                    out.push(json!({
-                        "epoch": ev.epoch.0,
-                        "probe_id": ev.probe_id.0,
-                        "kind": "event",
-                        "detail": format!("{other:?}"),
-                    }));
-                }
-            }
+    fn poison(&mut self, reason: String) {
+        self.journal.close_gap(Gap::Transport, None);
+        self.terminate(reason);
+    }
+
+    fn retain(&mut self, bytes: usize, stop: Option<StopReport>) -> Result<(), String> {
+        if bytes > MAX_HISTORY_BYTES - self.retained {
+            self.journal.close_gap(Gap::RetentionLimit, stop);
+            self.terminate("journal retention limit".into());
+            return Err("session terminated: journal retention limit".into());
         }
-        out
+        self.retained += bytes;
+        Ok(())
     }
 
-    fn witnessed_json(&self) -> Vec<Value> {
-        self.witnessed_targets
-            .iter()
-            .map(|((ctx, site), targets)| {
-                json!({
-                    "site": format!("{site:#x}"),
-                    "context": ctx,
-                    "targets": targets.iter().map(|(is_mod, tctx, t)| json!({
-                        "kind": if *is_mod { "module" } else { "external" },
-                        "context": tctx,
-                        "pc": format!("{t:#x}"),
-                    })).collect::<Vec<_>>(),
-                    "provenance": "Observed",
-                })
-            })
-            .collect()
+    fn publish<T>(&mut self, transition: impl FnOnce(&mut EventJournal) -> Result<T, RuntimeError>) -> Result<T, String> {
+        transition(&mut self.journal).map_err(|e| {
+            self.poison(format!("invalid acknowledged transition: {e}"));
+            e.to_string()
+        })
+    }
+
+    /// TransportMachine stages every page and the object table before return.
+    fn drain(&mut self, id: u64, run: Option<(RunUntil, StopReport)>) -> Result<usize, String> {
+        let first = self.journal.occurrences().len();
+        let stop = run.map(|(_, report)| report);
+        let events = self.machine(id)?.machine().drain_events().map_err(|e| {
+            self.journal.close_gap(Gap::InvalidDrain, stop);
+            self.terminate(format!("drain failed: {e}"));
+            format!("session {id} drain failed (terminated): {e}")
+        })?;
+        let completeness = match run {
+            Some((until, report)) if report.reason == StopReason::StepLimit => {
+                // IRPB v5 reports a rolled-back projection batch as StepLimit,
+                // even if the last requested step executed and no rows survived.
+                let reason = if self.backend == Backend::Linux
+                    && (!self.probes.is_empty() || !matches!(until, RunUntil::Steps(n) if n == report.steps)) {
+                    TruncationReason::EventLimit
+                } else { TruncationReason::StepLimit };
+                Completeness::Truncated(reason)
+            }
+            _ => Completeness::Complete,
+        };
+        let charge = self.journal.inventory_charge(self.process.as_mut().expect("drained process").machine().loaded_objects());
+        if !events.is_empty() || stop.is_some() || charge != 0 {
+            self.retain(256 + charge + events.iter().map(ir_protocol::RuntimeEvent::retained_bytes).sum::<usize>(), stop)?;
+        }
+        let inventory = self.process.as_mut().expect("drained process").machine().loaded_objects();
+        self.journal.append(events, stop, completeness, Some(inventory)).map_err(|e| {
+            self.journal.close_gap(Gap::InvalidDrain, stop);
+            self.terminate(format!("invalid event batch: {e}"));
+            e.to_string()
+        })?;
+        Ok(first)
+    }
+
+    fn events_json(&self, first: usize) -> Vec<Value> {
+        let arch = self.journal.contract().target;
+        self.journal.occurrences()[first..].iter().flat_map(|o| {
+            o.projections.iter().map(move |ev| json!({
+                "branch": o.cursor.branch.get(), "sequence": o.cursor.sequence.get(), "epoch": ev.epoch.0,
+                "probe_id": ev.probe_id.0, "payload": super::render::payload(arch, &ev.payload),
+            }))
+        }).collect()
     }
 }
 
@@ -247,15 +207,6 @@ pub(crate) struct SessionManager {
 impl SessionManager {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn ensure_live(&self, id: u64) -> Result<(), String> {
-        let session = self.sessions.get(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
-        if session.process.is_none() {
-            let reason = session.terminal_reason.as_deref().unwrap_or("exited or poisoned");
-            return Err(format!("runtime session {id} is no longer live ({reason})"));
-        }
-        Ok(())
     }
 
     pub(crate) fn start(
@@ -275,7 +226,7 @@ impl SessionManager {
             None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
             Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux or gba")),
         };
-        let (process, op_timeout) = match backend {
+        let (process, op_timeout, image) = match backend {
             Backend::Linux => {
                 if request.max_steps.is_some() {
                     return Err("max_steps does not apply to Linux runtime sessions; use step/continue limits".into());
@@ -309,9 +260,11 @@ impl SessionManager {
                     sha1,
                     placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: spans },
                 };
+                let placement = if image.elf.pie { PlacementRequest::at(0) } else { PlacementRequest::default() };
+                let admitted = ir_image::admit(ImageSource::Elf(bytes), placement, AdmissionPolicy::default()).map_err(|e| e.to_string())?;
                 let proc = AdapterProcess::start(&adapter, image.path, &request.args, deadline, max_events, &expected)
                     .map_err(|e| e.to_string())?;
-                (proc, op_timeout)
+                (proc, op_timeout, admitted)
             }
             Backend::Gba => {
                 if !request.args.is_empty() {
@@ -353,8 +306,10 @@ impl SessionManager {
                     cmd.arg("--boot-frames").arg(boot_frames.to_string());
                 }
                 cmd.arg("--max-steps").arg(max_steps.to_string());
+                let admitted = ir_image::admit_cartridge(rom_bytes, None, PlacementRequest::default(), AdmissionPolicy::AllowRawCartridge)
+                    .map_err(|e| e.to_string())?;
                 let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
-                (proc, op_timeout)
+                (proc, op_timeout, admitted)
             }
         };
         let mut process = process;
@@ -371,8 +326,13 @@ impl SessionManager {
                 })
             })
             .collect();
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = self.next_id.checked_add(1).ok_or("session ID exhausted")?;
+        let inventory = process.machine().loaded_objects();
+        let retained = inventory_bytes(inventory);
+        if retained > MAX_HISTORY_BYTES { return Err("initial object inventory exceeds journal retention limit".into()); }
+        let journal = EventJournal::new(SessionId::new(id).map_err(|e| e.to_string())?, contract.clone(), inventory.to_vec())
+            .map_err(|e| e.to_string())?;
+        self.next_id = id;
         self.sessions.insert(
             id,
             LiveSession {
@@ -380,12 +340,10 @@ impl SessionManager {
                 process: Some(process),
                 op_timeout,
                 terminal_reason: None,
-                last_location: None,
-                last_epoch: 0,
-                last_snapshot: None,
-                witnessed_targets: BTreeMap::new(),
+                image,
+                journal,
+                retained,
                 probes: BTreeSet::new(),
-                checkpoints: BTreeSet::new(),
             },
         );
         Ok(json!({
@@ -423,11 +381,13 @@ impl SessionManager {
             ));
         }
         let query = StateQuery { regs, mem_spans };
-        let snap = match proc.machine().snapshot(&query) {
+        query.validate().map_err(|e| e.to_string())?;
+        let first = session.drain(id, None)?;
+        let snap = match session.machine(id)?.machine().snapshot(&query) {
             Ok(s) => s,
             Err(e) => {
                 if is_fatal_transport_error(&e) {
-                    session.terminate(format!("transport error during snapshot: {e}"));
+                    session.poison(format!("transport error during snapshot: {e}"));
                 }
                 return Err(format!("session {id} snapshot failed: {e}"));
             }
@@ -450,23 +410,20 @@ impl SessionManager {
             })
             .collect();
         let loc_json = target_addr_json(snap.location);
-        session.last_location = Some(loc_json.clone());
-        session.last_epoch = snap.epoch.0;
-        session.last_snapshot = Some(json!({
-            "location": loc_json,
-            "epoch": snap.epoch.0,
-            "registers": regs_json,
-            "memory": mem_json,
-            "provenance": "Observed",
-        }));
+        session.retain(256 + snap.regs.len() * 256 + snap.mem.segments().map(|(_, m)| m.bytes.len() + 128).sum::<usize>()
+            + query.mem_spans.len() * size_of::<MemSpanQuery>(), None)?;
+        let epoch = snap.epoch.0;
+        let snapshot_id = session.publish(|j| j.capture(query, snap))?;
         let mut out = json!({
             "session_id": id,
             "backend": session.backend.as_str(),
             "location": loc_json,
-            "epoch": snap.epoch.0,
+            "epoch": epoch,
             "registers": regs_json,
             "memory": mem_json,
-            "witnessed_targets": session.witnessed_json(),
+            "snapshot_id": snapshot_id.get(),
+            "branch": session.journal.cursor().branch.get(),
+            "sequence": session.journal.cursor().sequence.get(),
             "provenance": "Observed",
         });
         if request.include_objects {
@@ -486,16 +443,7 @@ impl SessionManager {
                 .into();
         }
         if request.include_events {
-            let drained = match session.machine(id)?.machine().drain_events() {
-                Ok(ev) => ev,
-                Err(e) => {
-                    if is_fatal_transport_error(&e) {
-                        session.terminate(format!("transport error during drain_events: {e}"));
-                    }
-                    return Err(format!("session {id} drain_events failed: {e}"));
-                }
-            };
-            out["events"] = session.record_events(&drained).into();
+            out["events"] = session.events_json(first).into();
         }
         Ok(out)
     }
@@ -548,7 +496,7 @@ impl SessionManager {
                     Ok(p) => p,
                     Err(e) => {
                         if is_fatal_transport_error(&e) {
-                            session.terminate(format!("transport error installing probe: {e}"));
+                            session.poison(format!("transport error installing probe: {e}"));
                         }
                         return Err(format!("session {id} install probe failed: {e}"));
                     }
@@ -573,7 +521,7 @@ impl SessionManager {
                     Ok(p) => p,
                     Err(e) => {
                         if is_fatal_transport_error(&e) {
-                            session.terminate(format!("transport error installing transfer probe: {e}"));
+                            session.poison(format!("transport error installing transfer probe: {e}"));
                         }
                         return Err(format!("session {id} install transfer probe failed: {e}"));
                     }
@@ -606,7 +554,7 @@ impl SessionManager {
                     Ok(p) => p,
                     Err(e) => {
                         if is_fatal_transport_error(&e) {
-                            session.terminate(format!("transport error installing watch: {e}"));
+                            session.poison(format!("transport error installing watch: {e}"));
                         }
                         return Err(format!("session {id} install watch failed: {e}"));
                     }
@@ -617,7 +565,7 @@ impl SessionManager {
             ControlAction::RemoveProbe { probe_id } => {
                 if let Err(e) = session.machine(id)?.machine().remove(ProbeId(probe_id)) {
                     if is_fatal_transport_error(&e) {
-                        session.terminate(format!("transport error removing probe: {e}"));
+                        session.poison(format!("transport error removing probe: {e}"));
                     }
                     return Err(format!("remove probe {probe_id}: {e}"));
                 }
@@ -643,7 +591,7 @@ impl SessionManager {
                     Ok(p) => p,
                     Err(e) => {
                         if is_fatal_transport_error(&e) {
-                            session.terminate(format!("transport error installing temp breakpoint: {e}"));
+                            session.poison(format!("transport error installing temp breakpoint: {e}"));
                         }
                         return Err(format!("session {id} install temp breakpoint failed: {e}"));
                     }
@@ -672,35 +620,44 @@ impl SessionManager {
             }
             ControlAction::ContinueToExit => run_and_report(id, session, RunUntil::Exit),
             ControlAction::Checkpoint => {
+                session.drain(id, None)?;
                 let ck = match session.machine(id)?.machine().checkpoint() {
                     Ok(c) => c,
                     Err(e) => {
                         if is_fatal_transport_error(&e) {
-                            session.terminate(format!("transport error checkpointing: {e}"));
+                            session.poison(format!("transport error checkpointing: {e}"));
                         }
                         return Err(format!("checkpoint failed: {e}"));
                     }
                 };
-                session.checkpoints.insert(ck.0);
-                Ok(json!({"session_id": id, "action": "checkpoint", "checkpoint_id": ck.0}))
+                session.publish(|j| j.checkpoint(ck))?;
+                Ok(json!({"session_id": id, "action": "checkpoint", "checkpoint_id": ck.0,
+                    "branch": session.journal.cursor().branch.get(), "sequence": session.journal.cursor().sequence.get()}))
             }
             ControlAction::Restore { checkpoint_id } => {
+                session.journal.binding(CheckpointId(checkpoint_id)).map_err(|e| e.to_string())?;
+                session.drain(id, None)?;
                 if let Err(e) = session.machine(id)?.machine().restore(CheckpointId(checkpoint_id)) {
                     if is_fatal_transport_error(&e) {
-                        session.terminate(format!("transport error restoring: {e}"));
+                        session.poison(format!("transport error restoring: {e}"));
                     }
                     return Err(format!("restore failed: {e}"));
                 }
-                Ok(json!({"session_id": id, "action": "restore", "checkpoint_id": checkpoint_id, "restored": true}))
+                session.retain(256, None)?;
+                let cursor = session.publish(|j| j.restore(CheckpointId(checkpoint_id)))?;
+                Ok(json!({"session_id": id, "action": "restore", "checkpoint_id": checkpoint_id, "restored": true,
+                    "branch": cursor.branch.get(), "sequence": cursor.sequence.get()}))
             }
             ControlAction::ReleaseCheckpoint { checkpoint_id } => {
+                session.journal.binding(CheckpointId(checkpoint_id)).map_err(|e| e.to_string())?;
+                session.drain(id, None)?;
                 if let Err(e) = session.machine(id)?.machine().release_checkpoint(CheckpointId(checkpoint_id)) {
                     if is_fatal_transport_error(&e) {
-                        session.terminate(format!("transport error releasing checkpoint: {e}"));
+                        session.poison(format!("transport error releasing checkpoint: {e}"));
                     }
                     return Err(format!("release failed: {e}"));
                 }
-                session.checkpoints.remove(&checkpoint_id);
+                session.publish(|j| j.release(CheckpointId(checkpoint_id)))?;
                 Ok(json!({"session_id": id, "action": "release_checkpoint", "checkpoint_id": checkpoint_id, "released": true}))
             }
             ControlAction::SetKeys { mask } => {
@@ -713,13 +670,17 @@ impl SessionManager {
                 }
                 let mut delta = StateDelta::default();
                 delta.inputs.insert(PRIMARY_INPUT_PORT, val);
+                session.drain(id, None)?;
                 if let Err(e) = session.machine(id)?.machine().apply(&delta) {
                     if is_fatal_transport_error(&e) {
-                        session.terminate(format!("transport error setting keys: {e}"));
+                        session.poison(format!("transport error setting keys: {e}"));
                     }
                     return Err(format!("set_keys failed: {e}"));
                 }
-                Ok(json!({"session_id": id, "action": "set_keys", "mask": format!("{val:#x}")}))
+                session.retain(512, None)?;
+                let cursor = session.publish(|j| j.apply(delta))?;
+                Ok(json!({"session_id": id, "action": "set_keys", "mask": format!("{val:#x}"),
+                    "branch": cursor.branch.get(), "sequence": cursor.sequence.get()}))
             }
         }
     }
@@ -732,57 +693,41 @@ impl SessionManager {
         Ok(json!({"session_id": session_id, "closed": true, "reaped": reaped}))
     }
 
-    /// Bridge witnessed dynamic facts directly into an *untrusted* Track 1 proposal.
-    /// Never promotes `Observed` facts to `Closed`.
-    pub(crate) fn extract_observations(&self, session_id: u64, label: Option<String>) -> Result<Value, String> {
-        let session = self.sessions.get(&session_id).ok_or_else(|| format!("unknown runtime session {session_id}"))?;
-        let mut grouped = BTreeMap::<u64, BTreeSet<u64>>::new();
-        for (&(_, site), targets) in &session.witnessed_targets {
-            let entry = grouped.entry(site).or_default();
-            for &(_, _, t) in targets {
-                entry.insert(t);
-            }
-        }
-        let observed_targets: Vec<crate::proof::ObservedSite> = grouped
-            .into_iter()
-            .filter(|(_, ts)| !ts.is_empty())
-            .map(|(site, ts)| crate::proof::ObservedSite {
-                site: format!("{site:#x}"),
-                targets: ts.into_iter().map(|t| format!("{t:#x}")).collect(),
-            })
-            .collect();
-        crate::proof::run_propose(crate::proof::ProposeRequest {
-            candidate_spec_ir: None,
-            observed_targets,
-            entry_snapshot: session.last_snapshot.clone(),
-            label: label.or_else(|| Some(format!("runtime_session_{session_id}"))),
-            trust: None,
-            claim_closed: None,
-        })
+    pub(crate) fn extract_observations(&mut self, req: ExtractRequest) -> Result<Value, String> {
+        let id = req.session_id;
+        let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
+        let seed = match (req.snapshot_id, req.entry) {
+            (Some(snapshot), Some(entry)) => Some((SnapshotId::new(snapshot).map_err(|e| e.to_string())?, entry.into())),
+            (None, None) => None,
+            _ => return Err("entry seed requires both snapshot_id and entry".into()),
+        };
+        let request = SelectionRequest {
+            branch: req.branch.map(BranchId::new).transpose().map_err(|e| e.to_string())?,
+            after: req.after.map(Sequence::new).transpose().map_err(|e| e.to_string())?,
+            through: req.through.map(Sequence::new).transpose().map_err(|e| e.to_string())?,
+            seed,
+        };
+        if session.process.is_some() { session.drain(id, None)?; }
+        let selection = select(&session.journal, request).map_err(|e| e.to_string())?;
+        let proposal = propose(selection, &session.image).map_err(|e| e.to_string())?;
+        crate::proof::render_proposal(&proposal, req.label)
     }
 }
 
 fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result<Value, String> {
+    session.drain(id, None)?;
     let report = match session.machine(id)?.machine().run(until) {
         Ok(r) => r,
         Err(e) => {
             if is_fatal_transport_error(&e) {
-                session.terminate(format!("transport error during run: {e}"));
+                session.poison(format!("transport error during run: {e}"));
             }
             return Err(format!("session {id} run failed: {e}"));
         }
     };
-    let drained = match session.machine(id)?.machine().drain_events() {
-        Ok(ev) => ev,
-        Err(e) => {
-            session.terminate(format!("drain_events failed after run: {e}"));
-            return Err(format!("session {id} drain_events failed (terminated): {e}"));
-        }
-    };
-    let events = session.record_events(&drained);
+    let first = session.drain(id, Some((until, report)))?;
+    let events = session.events_json(first);
     let loc = target_addr_json(report.location);
-    session.last_location = Some(loc.clone());
-    session.last_epoch = report.epoch.0;
     let terminal = matches!(report.reason, StopReason::Exited(_) | StopReason::Fault(_));
     if terminal {
         session.terminate(format!("{:?}", report.reason));
@@ -796,7 +741,8 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
         "terminated": terminal,
         "events_drained": events.len(),
         "events": events,
-        "witnessed_targets": session.witnessed_json(),
+        "branch": session.journal.cursor().branch.get(),
+        "sequence": session.journal.cursor().sequence.get(),
         "provenance": "Observed",
     }))
 }
@@ -904,8 +850,12 @@ pub(crate) struct CloseRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExtractRequest {
     pub session_id: u64,
-    #[serde(default)]
     pub label: Option<String>,
+    pub branch: Option<u64>,
+    pub after: Option<u64>,
+    pub through: Option<u64>,
+    pub snapshot_id: Option<u64>,
+    pub entry: Option<crate::proof::Coordinate>,
 }
 
 #[cfg(test)]
@@ -936,7 +886,6 @@ mod tests {
     #[test]
     fn unknown_and_closed_sessions_fail_cleanly() {
         let mut mgr = SessionManager::new();
-        assert!(mgr.ensure_live(99).is_err());
         assert!(mgr.inspect(InspectRequest {
             session_id: 99,
             registers: vec![],
@@ -945,7 +894,7 @@ mod tests {
             include_events: false,
         }).is_err());
         assert!(mgr.close(99).is_err());
-        assert!(mgr.extract_observations(99, None).is_err());
+        assert!(mgr.extract_observations(serde_json::from_value(json!({"session_id":99})).expect("extract")).is_err());
     }
 
     #[test]
