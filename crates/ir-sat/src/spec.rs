@@ -10,7 +10,7 @@ pub use axioms::{SiteAxiom, SiteAxiomPlan};
 mod exact;
 mod native;
 mod proof;
-pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, reachable_access, reachable_call, synthesize};
+pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
 
 #[derive(Clone, Debug)]
@@ -321,6 +321,58 @@ pub enum Verdict {
     InvariantFailed(Box<InvariantFailure>),
     DifferentialPassed { cases: usize, elapsed_ms: u128 },
 }
+/// Nonsemantic proof-cost and call-elimination telemetry. Excluded from all
+/// proof, receipt, and index digests; safe to emit after execution for paired
+/// force-original (A) vs. checked-elimination (B) comparisons.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EliminationTelemetry {
+    pub original_callee_activations: u64,
+    pub eliminated_callee_activations: u64,
+    pub guarded_original_activations: u64,
+    pub elimination_refusals: BTreeMap<String, u64>,
+    pub terms_created: u64,
+    pub reachable_terms: u64,
+    pub gates: u64,
+    pub clauses: u64,
+    pub solver_ticks: u64,
+    pub physical_store_bytes: u64,
+    pub array_stores: u64,
+    pub recheck_calls: u64,
+    pub recheck_ticks: u64,
+    pub recheck_micros: u128,
+}
+
+impl EliminationTelemetry {
+    pub fn record_refusal(&mut self, reason: &str) {
+        *self.elimination_refusals.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn record_solver_stats(&mut self, terms: &sat_smt::Terms, stats: &sat_smt::Stats) {
+        self.terms_created = self.terms_created.saturating_add(terms.len() as u64);
+        self.gates = self.gates.saturating_add(stats.gates);
+        self.solver_ticks = self.solver_ticks.saturating_add(stats.cdcl_ticks);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.original_callee_activations = self.original_callee_activations.saturating_add(other.original_callee_activations);
+        self.eliminated_callee_activations = self.eliminated_callee_activations.saturating_add(other.eliminated_callee_activations);
+        self.guarded_original_activations = self.guarded_original_activations.saturating_add(other.guarded_original_activations);
+        for (k, v) in &other.elimination_refusals {
+            *self.elimination_refusals.entry(k.clone()).or_insert(0) += *v;
+        }
+        self.terms_created = self.terms_created.saturating_add(other.terms_created);
+        self.reachable_terms = self.reachable_terms.saturating_add(other.reachable_terms);
+        self.gates = self.gates.saturating_add(other.gates);
+        self.clauses = self.clauses.saturating_add(other.clauses);
+        self.solver_ticks = self.solver_ticks.saturating_add(other.solver_ticks);
+        self.physical_store_bytes = self.physical_store_bytes.saturating_add(other.physical_store_bytes);
+        self.array_stores = self.array_stores.saturating_add(other.array_stores);
+        self.recheck_calls = self.recheck_calls.saturating_add(other.recheck_calls);
+        self.recheck_ticks = self.recheck_ticks.saturating_add(other.recheck_ticks);
+        self.recheck_micros = self.recheck_micros.saturating_add(other.recheck_micros);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ExactLimits {
     pub max_blocks: usize,
@@ -337,12 +389,15 @@ pub struct ExactLimits {
     /// The solver's term store (`sat_smt::Config::term_limit`); past it no obligation
     /// stands, not even one rewriting folded without a query.
     pub max_terms: u64,
+    /// Force every callee invocation to execute its original body (measurement baseline A).
+    pub force_original: bool,
 }
 impl Default for ExactLimits {
     fn default() -> Self {
         Self {
             max_blocks: 512, max_states: 4096, max_gates: 1_000_000, max_ticks: 1_000_000_000, max_bytes: 64 * 1024,
             exhaustive_limit: 1 << 20, drat: false, max_terms: sat_smt::Config::default().term_limit,
+            force_original: false,
         }
     }
 }

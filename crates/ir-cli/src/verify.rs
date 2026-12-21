@@ -3,8 +3,8 @@
 use ir_sat::{
     receipt::{self, Refusal, wire},
     spec::{
-        Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, exact,
-        exact_traced, replay, synthesize,
+        Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, replay,
+        synthesize,
     },
 };
 use std::{error::Error, fs, io::Write, path::Path, sync::Arc};
@@ -508,16 +508,28 @@ fn execute(
         }
         Check::Exact { limits, proof_dir } if trace_obligations => {
             let mut trace = Vec::new();
-            let result = exact_traced(&binary, &spec, &contract, limits, &mut trace);
+            let mut telemetry = ir_sat::spec::EliminationTelemetry::default();
+            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry));
             if let Some(record) = record {
                 record["obligation_trace"] = serde_json::json!(trace.iter().map(|t| serde_json::json!({
                     "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"micros":t.micros,"counted":t.counted,
                     "ticks":t.ticks,"gates":t.gates,"div_refinements":t.div_refinements,"mul_refinements":t.mul_refinements})).collect::<Vec<_>>());
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
             }
             print_trace(&trace, out)?;
+            print_telemetry(&telemetry, limits.force_original, out)?;
             (result, proof_dir, None)
         }
-        Check::Exact { limits, proof_dir } => (exact(&binary, &spec, &contract, limits), proof_dir, None),
+        Check::Exact { limits, proof_dir } => {
+            let mut trace = Vec::new();
+            let mut telemetry = ir_sat::spec::EliminationTelemetry::default();
+            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry));
+            if let Some(record) = record {
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
+            }
+            print_telemetry(&telemetry, limits.force_original, out)?;
+            (result, proof_dir, None)
+        }
         Check::Differential(test) => {
             writeln!(
                 out,
@@ -658,6 +670,45 @@ fn execute(
             Ok(Outcome::Counterexample)
         }
     }
+}
+
+fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) -> serde_json::Value {
+    serde_json::json!({
+        "force_original": force_original,
+        "original_callee_activations": t.original_callee_activations,
+        "eliminated_callee_activations": t.eliminated_callee_activations,
+        "guarded_original_activations": t.guarded_original_activations,
+        "elimination_refusals": t.elimination_refusals,
+        "terms_created": t.terms_created,
+        "reachable_terms": t.reachable_terms,
+        "gates": t.gates,
+        "clauses": t.clauses,
+        "solver_ticks": t.solver_ticks,
+        "physical_store_bytes": t.physical_store_bytes,
+        "array_stores": t.array_stores,
+        "recheck_calls": t.recheck_calls,
+        "recheck_ticks": t.recheck_ticks,
+        "recheck_micros": t.recheck_micros,
+    })
+}
+
+fn print_telemetry(t: &ir_sat::spec::EliminationTelemetry, force_original: bool, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        "Telemetry (nonsemantic, force_original={force_original}): original_callee_activations={} eliminated_callee_activations={} guarded_original_activations={} terms_created={} gates={} solver_ticks={} array_stores={} physical_store_bytes={}",
+        t.original_callee_activations,
+        t.eliminated_callee_activations,
+        t.guarded_original_activations,
+        t.terms_created,
+        t.gates,
+        t.solver_ticks,
+        t.array_stores,
+        t.physical_store_bytes,
+    )?;
+    if !t.elimination_refusals.is_empty() {
+        writeln!(out, "  elimination_refusals={:?}", t.elimination_refusals)?;
+    }
+    Ok(())
 }
 
 fn print_trace(trace: &[ObligationTrace], out: &mut impl Write) -> Result<()> {

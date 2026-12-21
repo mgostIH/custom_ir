@@ -79,6 +79,20 @@ pub fn exact_traced(
     limits: ExactLimits,
     trace: &mut Vec<super::ObligationTrace>,
 ) -> Result<Verdict, String> {
+    exact_with_telemetry(binary, spec, contract, limits, trace, None)
+}
+
+/// [`exact_traced`], optionally accumulating nonsemantic call-elimination and
+/// solver-cost counters in `telemetry` even when verification returns an error
+/// or counterexample.
+pub fn exact_with_telemetry(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<super::ObligationTrace>,
+    telemetry: Option<&mut super::EliminationTelemetry>,
+) -> Result<Verdict, String> {
     if contract
         .regions
         .iter()
@@ -89,14 +103,24 @@ pub fn exact_traced(
     }
     contract.validate(binary, spec)?;
     if !contract.loops.is_empty() {
-        return inductive::prove_traced(binary, spec, contract, limits, trace);
+        let start = trace.len();
+        let result = inductive::prove_traced(binary, spec, contract, limits, trace);
+        if let Some(out) = telemetry {
+            for entry in &trace[start..] {
+                if entry.counted {
+                    out.gates = out.gates.saturating_add(entry.gates);
+                    out.solver_ticks = out.solver_ticks.saturating_add(entry.ticks);
+                }
+            }
+        }
+        return result;
     }
     // A shared, unconstrained immutable table is a stronger obligation than
     // equality for a particular ROM. Avoid bit-blasting every table byte when
     // both sides read identical indices. Only UNSAT proves the stronger claim;
     // a candidate model requires the concrete, image-bound miter below.
     let universal_tables = limits.drat && contract.regions.iter().any(large_table);
-    miter(binary, spec, contract, limits, universal_tables)
+    miter(binary, spec, contract, limits, universal_tables, telemetry)
 }
 
 fn large_table(region: &Region) -> bool {
@@ -109,6 +133,7 @@ fn miter(
     contract: &Contract,
     limits: ExactLimits,
     universal_tables: bool,
+    mut telemetry: Option<&mut super::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
     let config = Config {
         tick_limit: Some(limits.max_ticks),
@@ -118,75 +143,90 @@ fn miter(
         ..Config::default()
     };
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
-    let (entry, domain) = engine.entry_with_tables(universal_tables)?;
-    let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
-    let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
-    let s = &mut engine.s;
-    // The complement of successful coverage includes all bad and incomplete paths.
-    let both_succeeded = s.and2(binary_summary.success, spec_summary.success);
-    let different = binary_summary.different(s, &spec_summary);
-    let failed = s.not(both_succeeded);
-    let violation = s.or2(failed, different);
-    s.assert(domain);
-    s.assert(violation);
-    let proved = |certificate| {
-        if contract.calls.as_ref().is_some_and(|p| p.partial()) {
-            Verdict::ProvedPartial { certificate }
+    let mut retry_concrete = false;
+    let result = (|| -> Result<Verdict, String> {
+        let (entry, domain) = engine.entry_with_tables(universal_tables)?;
+        let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
+        let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
+        let s = &mut engine.s;
+        // The complement of successful coverage includes all bad and incomplete paths.
+        let both_succeeded = s.and2(binary_summary.success, spec_summary.success);
+        let different = binary_summary.different(s, &spec_summary);
+        let failed = s.not(both_succeeded);
+        let violation = s.or2(failed, different);
+        s.assert(domain);
+        s.assert(violation);
+        let proved = |certificate| {
+            if contract.calls.as_ref().is_some_and(|p| p.partial()) {
+                Verdict::ProvedPartial { certificate }
+            } else {
+                Verdict::ProvedEquivalent { certificate }
+            }
+        };
+        let model = if limits.drat {
+            let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
+            match query(cnf.cnf(), limits.max_ticks)? {
+                Certified::Unsat(proof) => return Ok(proved(Certificate::Drat(proof))),
+                Certified::Sat(_) if universal_tables => {
+                    retry_concrete = true;
+                    return Err("retry concrete table miter".into());
+                }
+                Certified::Sat(bits) => s.certified_model(&cnf, &bits).map_err(inconclusive)?,
+            }
         } else {
-            Verdict::ProvedEquivalent { certificate }
-        }
-    };
-    let model = if limits.drat {
-        let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
-        match query(cnf.cnf(), limits.max_ticks)? {
-            Certified::Unsat(proof) => return Ok(proved(Certificate::Drat(proof))),
-            Certified::Sat(_) if universal_tables => return miter(binary, spec, contract, limits, false),
-            Certified::Sat(bits) => s.certified_model(&cnf, &bits).map_err(inconclusive)?,
-        }
-    } else {
-        match s.check_sat() {
-            SolveResult::Unsat(UnsatCert::SmtUnsat) => {
-                return Ok(proved(Certificate::SmtUnsat));
+            match s.check_sat() {
+                SolveResult::Unsat(UnsatCert::SmtUnsat) => {
+                    return Ok(proved(Certificate::SmtUnsat));
+                }
+                SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => {
+                    return Ok(proved(Certificate::Exhaustive { domain_size }));
+                }
+                SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+                SolveResult::Sat(model) => model,
             }
-            SolveResult::Unsat(UnsatCert::Exhaustive { domain_size }) => {
-                return Ok(proved(Certificate::Exhaustive { domain_size }));
-            }
-            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
-            SolveResult::Sat(model) => model,
+        };
+        let terms: &Terms = s;
+        let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
+        // A witness for a resource cutoff is not necessarily a behavior difference.
+        if holds(binary_summary.clipped) || holds(spec_summary.clipped) {
+            return Err("exact verification incomplete: block or path-state budget exhausted".into());
         }
-    };
-    let terms: &Terms = s;
-    let holds = |t: Term| model.eval_bool(terms, t) == Some(true);
-    // A witness for a resource cutoff is not necessarily a behavior difference.
-    if holds(binary_summary.clipped) || holds(spec_summary.clipped) {
-        return Err("exact verification incomplete: block or path-state budget exhausted".into());
+        let inputs = entry.decode(terms, &model, contract)?;
+        let undef_flags: Vec<u16> = binary_summary
+            .undef_paths
+            .iter()
+            .find(|(path, _)| holds(*path))
+            .map(|(_, vals)| {
+                vals.iter()
+                    .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
+        let (binary_outputs, spec_outputs) = replay_with_undef_flags(binary, spec, contract, &inputs, budget, &undef_flags)
+            .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
+        if !holds(both_succeeded) {
+            return Err("exact SAT input reaches an unsupported symbolic path".into());
+        }
+        if binary_outputs == spec_outputs {
+            return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
+        }
+        Ok(Verdict::Counterexample(Box::new(Counterexample {
+            inputs,
+            binary_outputs,
+            spec_outputs,
+            case: None,
+        })))
+    })();
+    if let Some(out) = telemetry.as_deref_mut() {
+        out.merge(&engine.telemetry);
+        let stats = engine.s.stats().clone();
+        out.record_solver_stats(&engine.s, &stats);
     }
-    let inputs = entry.decode(terms, &model, contract)?;
-    let undef_flags: Vec<u16> = binary_summary
-        .undef_paths
-        .iter()
-        .find(|(path, _)| holds(*path))
-        .map(|(_, vals)| {
-            vals.iter()
-                .map(|&v| model.eval_bv(terms, v).map(|b| b.low_u64() as u16).unwrap_or(0))
-                .collect()
-        })
-        .unwrap_or_default();
-    let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    let (binary_outputs, spec_outputs) = replay_with_undef_flags(binary, spec, contract, &inputs, budget, &undef_flags)
-        .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
-    if !holds(both_succeeded) {
-        return Err("exact SAT input reaches an unsupported symbolic path".into());
+    if retry_concrete {
+        return miter(binary, spec, contract, limits, false, telemetry);
     }
-    if binary_outputs == spec_outputs {
-        return Err("exact SAT input did not reproduce a contract difference in concrete replay".into());
-    }
-    Ok(Verdict::Counterexample(Box::new(Counterexample {
-        inputs,
-        binary_outputs,
-        spec_outputs,
-        case: None,
-    })))
+    result
 }
 
 pub(super) fn miter_with_axioms(
@@ -912,6 +952,7 @@ struct Engine<'a> {
     entropy_draws: BTreeMap<(Stream, usize), Term>,
     dispatch_guards: Vec<Term>,
     aux_counter: usize,
+    telemetry: super::EliminationTelemetry,
 }
 
 type DispatchReturn = (Option<(RegId, Term, i64)>, Address);
@@ -934,6 +975,7 @@ impl<'a> Engine<'a> {
             entropy_draws: BTreeMap::new(),
             dispatch_guards: Vec::new(),
             aux_counter: 0,
+            telemetry: super::EliminationTelemetry::default(),
         }
     }
 
@@ -1635,6 +1677,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                     let Some(plan) = c.calls.as_deref().filter(|_| matches!(side, Side::Binary)) else {
+                        self.telemetry.record_refusal("no_plan");
                         result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
                     };
@@ -1642,6 +1685,7 @@ impl<'a> Engine<'a> {
                         .as_ref()
                         .map_or_else(|| plan.root(), |inv| inv.binding.program.entry());
                     let Some(binding) = plan.site(at, BlockId(block as u32)) else {
+                        self.telemetry.record_refusal("unbound_site");
                         result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
                     };
@@ -1693,15 +1737,31 @@ impl<'a> Engine<'a> {
                         guard = self.s.and(&[guard, a, b]);
                     }
                     // A watch names original instructions, never synthetic residual sites.
-                    if self.open { guard = self.s.ff(); }
+                    if self.open {
+                        self.telemetry.record_refusal("open_watch");
+                        guard = self.s.ff();
+                    } else if limits.force_original {
+                        self.telemetry.record_refusal("force_original");
+                        guard = self.s.ff();
+                    }
                     let complement = self.s.not(guard);
-                    for (g, f, projected) in [
-                        (guard, binding.model.function(), binding.projected),
-                        (complement, binding.program.original().function(), 0),
+                    for (is_complement, g, f, projected) in [
+                        (false, guard, binding.model.function(), binding.projected),
+                        (true, complement, binding.program.original().function(), 0),
                     ] {
                         let path = self.s.and2(state.path, g);
                         if is_false(&self.s, path) {
                             continue;
+                        }
+                        if is_complement {
+                            self.telemetry.original_callee_activations += 1;
+                            if binding.projected > 0 && !self.open && !limits.force_original {
+                                self.telemetry.guarded_original_activations += 1;
+                            }
+                        } else if projected > 0 {
+                            self.telemetry.eliminated_callee_activations += 1;
+                        } else {
+                            self.telemetry.original_callee_activations += 1;
                         }
                         let mut child = self.fork(&state)?;
                         child.path = path;
@@ -1968,6 +2028,8 @@ impl<'a> Engine<'a> {
             let offset = s.bv_u64(i as u64, 64);
             let at = s.bvadd(physical, offset);
             array = s.store(array, at, byte);
+            self.telemetry.array_stores += 1;
+            self.telemetry.physical_store_bytes += 1;
         }
         memory[region] = match guard {
             Some(hit) => s.ite(hit, array, memory[region]),

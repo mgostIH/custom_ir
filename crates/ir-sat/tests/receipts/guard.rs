@@ -181,6 +181,91 @@ fn incompatible_child_interfaces_are_rejected_before_lowering() {
 }
 
 #[test]
+fn elimination_telemetry_distinguishes_false_guard_mixed_arms_nested_and_force_original() -> Result<(), String> {
+    use ir_core::ast::Bits;
+    use spec::{Contract, EliminationTelemetry, ExactLimits, Output, WordInit, exact_with_telemetry};
+
+    let caller_ir = "fn @caller() -> () { entry: call 0:bv32, 4:bv64, done\n done: ret }";
+    let root = req(0, caller_ir, 0, 3);
+    let leaf = req(4, CHILD, 0, 3);
+    let checked = plan(&[leaf]);
+
+    // False guard: r0=10 is outside [0, 3].
+    let mut c_false = Contract {
+        registers: [(RegId(0), WordInit::Fixed(Bits::from_u64(Width::B8, 10)))].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
+        ..Default::default()
+    };
+    c_false.calls = Some(Arc::new(checked.calls(&root.program, &c_false).map_err(|e| e.to_string())?));
+    let mut t_false = EliminationTelemetry::default();
+    let _ = exact_with_telemetry(
+        root.program.original().function(),
+        &parse(CHILD)?,
+        &c_false,
+        ExactLimits::default(),
+        &mut Vec::new(),
+        Some(&mut t_false),
+    )?;
+    assert_eq!(t_false.eliminated_callee_activations, 0);
+    assert_eq!(t_false.original_callee_activations, 1);
+    assert_eq!(t_false.guarded_original_activations, 0);
+
+    // Mixed arms: r0 in [0, 5] spans both guarded [0, 3] and complement [4, 5].
+    let mut c_mixed = Contract {
+        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 5 })].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
+        ..Default::default()
+    };
+    c_mixed.calls = Some(Arc::new(checked.calls(&root.program, &c_mixed).map_err(|e| e.to_string())?));
+    let mut t_mixed = EliminationTelemetry::default();
+    let _ = exact_with_telemetry(
+        root.program.original().function(),
+        &parse(CHILD)?,
+        &c_mixed,
+        ExactLimits::default(),
+        &mut Vec::new(),
+        Some(&mut t_mixed),
+    )?;
+    assert!(t_mixed.original_callee_activations >= 1);
+    assert!(t_mixed.terms_created > 0);
+
+    // force_original always forces 0 eliminated activations and records refusal.
+    let mut t_forced = EliminationTelemetry::default();
+    let _ = exact_with_telemetry(
+        root.program.original().function(),
+        &parse(CHILD)?,
+        &c_mixed,
+        ExactLimits { force_original: true, ..ExactLimits::default() },
+        &mut Vec::new(),
+        Some(&mut t_forced),
+    )?;
+    assert_eq!(t_forced.eliminated_callee_activations, 0);
+    assert!(t_forced.original_callee_activations >= 1);
+    assert!(t_forced.elimination_refusals.get("force_original").copied().unwrap_or(0) >= 1);
+
+    // Sequential double-call accumulates callee activations across both sites.
+    let twice_ir = "fn @twice() -> () { entry: call 0:bv32, 4:bv64, mid\n mid: call 0:bv32, 4:bv64, done\n done: ret }";
+    let twice_root = req(0, twice_ir, 0, 3);
+    let mut c_twice = Contract {
+        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 3 })].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
+        ..Default::default()
+    };
+    c_twice.calls = Some(Arc::new(checked.calls(&twice_root.program, &c_twice).map_err(|e| e.to_string())?));
+    let mut t_twice = EliminationTelemetry::default();
+    let _ = exact_with_telemetry(
+        twice_root.program.original().function(),
+        &parse(CHILD)?,
+        &c_twice,
+        ExactLimits::default(),
+        &mut Vec::new(),
+        Some(&mut t_twice),
+    );
+    assert!(t_twice.original_callee_activations + t_twice.eliminated_callee_activations >= 2);
+    Ok(())
+}
+
+#[test]
 fn nonreturning_bound_transfer_is_not_an_independence_proof() -> Result<(), Refusal> {
     use ir_analysis::view::PreparedFunction;
     use ir_core::ast::{Bits, Operand};

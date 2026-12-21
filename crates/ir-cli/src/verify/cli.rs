@@ -29,6 +29,7 @@ Options:\n\
   --scaffold-contract                      print editable AAPCS starter JSON (no proof)\n\
                                            --real [DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
+  --force-original                         force original callee bodies (disable elimination; baseline A)\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
                                            for every check, default 65536)\n\
@@ -167,7 +168,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             }),
             "--real" => real_dir = crate::image_bytes::optional_path(&mut args)?.map(Path::new),
             "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations"
-            | "--extra-results" => (),
+            | "--extra-results" | "--force-original" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
@@ -246,7 +247,9 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         Input::Files { guest, spec, contract }
     };
     // `--max-bytes` also bounds the contract's regions, which every check decodes.
-    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-") && *flag != "--max-bytes") || proof_dir.is_some();
+    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-") && *flag != "--max-bytes")
+        || proof_dir.is_some()
+        || seen.contains("--force-original");
     let fuzz_only = seen.contains("--seed") || seen.contains("--cases");
     let check = if let Some(file) = replay {
         // A composed replay checks the composition's obligations with the proof's limits.
@@ -265,6 +268,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 // SAT-SMT's internal enumeration can cover only active variables;
                 // ExactExhaustive receipts enumerate the entire declared domain.
                 if export_summary.is_some() { exact.exhaustive_limit = 0; }
+                exact.force_original = seen.contains("--force-original");
                 Check::Exact { limits: ExactLimits { drat: proof_dir.is_some(), ..exact }, proof_dir }
             }
             Engine::Fuzz => {
