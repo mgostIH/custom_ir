@@ -64,10 +64,10 @@ graph LR
 | `ir-eval` | Reference interpreter, `MachineEnv` host trait, softfloat |
 | `ir-passes` | L0→L1 canonicalization, CSE/DCE, egglog saturation with per-ISA rule packs |
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
-| `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
+| `ir-index` | Whole-program streaming analysis (`whole`), Schema V31 gzipped NDJSON index, QIDX v14 typed `StatsSummary` cache (`IRQIDX\x0e\0`), closed typed `QueryRequest`/`ValidatedQuery` API, optional default-off `checked-frames` SAT frame-preservation feature (enabled only by `ir-cli`) |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
 | `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x05` binary framing/codec (depends only on `arch-common` and `ir-core`) |
-| `ir-image` | Verified ELF, PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
+| `ir-image` | Verified ELF (including bounded `ir-image::dwarf` notes), PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
 | `ir-workbench` | Sealed machine claims (`ir-workbench::claim`), `evidence` selection/proposals (`custom-ir-proof-propose-v2`), index/trace bridges, and evaluation status |
 | `ir-runtime` | Pure safe Rust dynamic execution & observation engine: branch-aware `EventJournal`, `IrEvalMachine`, `diff_exec`/`find_divergence`, and rollback orchestration over `ir-protocol` (`IRPB\x05`) |
 | `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |

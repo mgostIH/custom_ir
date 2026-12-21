@@ -9,6 +9,46 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 55 freeze and live certification
+
+Frozen Rust commit on `master`: `19ab514aa01a5171d54ccd7f547c612b7d38a10e`
+(`"fix(r55): narrow module observation guard to replay layouts; fresh discovery in win64 test"`),
+completing **Structural Integrity, Provenance Identity, & Typed Vertical Cutovers**
+across Tracks `55.1`–`55.5` (`56a3595d` `55.1`, `505a8523` `55.2`, `270d8561` `55.3`,
+`1e3a5880` `55.4`, `2be50c11` `55.5`, `f5dd2e01` blind dual final review fixes, `19ab514a`
+module replay-layout guard refinement & `win64` fixture fix), plus `59eaf5e1` bumping
+`contracts/runtime/make_project.py` `INDEX_VERSION` to `31`.
+Release binaries built from `19ab514a`:
+- `custom-ir`: `0511daa3eba96402edeeda4f8ccb2e0ab28e1faff03a8fd622542c3bb9e3cd2a`
+- `ir-linux-adapter`: `6a01701b8610483ca9f68d0b0f8b67bea70d34f6d92f47793b035dbe9fa5b9c5`
+- `ir-mgba-adapter`: `6d53f956feddd2c6a3e988f6c20ffad431869a0f7b79af2fb2e8bfe0562f1c16`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). Workspace crate count: **24**. External `Cargo.lock` tuple set
+`(name, version, source, checksum)`: **`184/184` identical** to R54. Audited
+`unsafe_code`: `forbid` in all **21** ordinary crates; only the **3** existing audited
+exceptions remain (`ir-cranelift/src/lib.rs`, `ir-linux-adapter/src/sys.rs`,
+`ir-mgba-adapter/src/ffi.rs`). Clean format cutovers with zero legacy shims:
+**Schema V30 → V31** and **QIDX v13 → v14** (`IRQIDX\x0e\0`, typed `StatsSummary`);
+**IRPB v5**, **Receipt v3**, **Trace v2**, and **`custom-ir-proof-propose-v2`** stay frozen.
+
+Verified non-PE/non-ROM/non-ELF/non-index/non-qidx evidence archive:
+`/home/dennis/.cache/custom_ir-round55-19ab514-evidence.tar.gz`
+(106K; SHA-256 `d44bc967e146d4728a561370f554d5e30f9f3bdbca5ec676492471ac12123b0f`).
+Fresh extraction passed `sha256sum -c SHA256SUMS` 100%, `0` PE/ROM/ELF/index/qidx files.
+
+Summary of Round 55 outcomes (`50abc826..19ab514a`):
+- **`55.1` (`56a3595d`) — Explicit machine origins, owned `CanonicalBody`, verified transforms, & bound `ValueAnalysis`:** replaced semantic `Bundle::as_ptr()` across discovery/spool/reports/MIPS delay slots/Thumb fused calls; bound `ValueAnalysis` to CFG/dominators; verified via Sol Max blind review (`r55-1-sol-rev`, 2 P1 + 5 P2 fixed).
+- **`55.2` (`505a8523`) — SHA-256 `BodyId`/`SccRecord`, fail-closed `BodyStore`, sticky `IntegrityError`, & Schema V31:** exact SHA-256 semantic `BodyId` (excluding `function.name`) and `SccRecord`, closed reload bypasses with sticky integrity errors, Schema V30→V31 cutover; verified via Sol Max blind review (`r55-2-sol-rev`, 2 P1 + 4 P2 fixed).
+- **`55.3` (`270d8561`) — Typed guards/tactics/comparisons & prose-free V31 index classification:** typed `GuardDischarge`, `TacticStep`/`TacticGoal`/`TacticCost`, `CompareVerdict`/`Comparison`, and V31 `discovery_unsupported`/`local_blockers`/`return_encodings`; deleted `blocked(&str)`, `"UnsupportedInstruction at "` checks, and prose return-encoding parsing; verified via Sol Max blind review (`r55-3-sol-rev`, 1 P1 + 4 P2 + 1 P3 fixed).
+- **`55.4` (`1e3a5880`) — `ir-image::dwarf`, QIDX v14 typed `StatsSummary`, & closed `QueryRequest`:** extracted neutral bounded ELF64 DWARF reader into `ir-image::dwarf` (`StructFieldNote.offset: i64`), bumped QIDX v13→v14 (`IRQIDX\x0e\0`, typed `StatsSummary` with `header` bound into `query_digest`), replaced `QueryFormat`/`QueryRequest::Filtered` with closed 26-variant `QueryRequest` and private-field `ValidatedQuery` (`E0451` compile-fail doctest), routed MCP queries through `WorkspaceSession::execute_bound`; verified via Sol Max blind review (`r55-4-sol-rev`, all P2/P3 fixed).
+- **`55.5` (`2be50c11`) — Unified `Caller` stack, `ReadPolicy::Total` admission, branch-aware `trace_export`, & `checked-frames` isolation:** unified `Caller::Ir(Box<Frame<'a>>)` / `Caller::Native` stack (clearing on `apply()` PC/mode redirect), rejected `ReadPolicy::Total` on `IrEvalMachine`, added `to_ir_trace_v2_branch_with_report` and `branches_flattened` disclosure, isolated `ir-index`'s transient `ir-sat` crossing check behind default-off `checked-frames` feature (enabled only by `ir-cli`), enforced via isolated `cargo tree` checks in `tools/check_workspace_policy.py`; verified via Sol Max blind review (`r55-5-sol-rev`, 0 P1, 2 P2 + 4 P3 fixed).
+- **Blind dual final review (`f5dd2e01`, `19ab514a`):** independent Astra `high` (`r55-final-astra`) + Sol Max (`r55-final-sol`) audits across `50abc826..2be50c11`; resolved replay-layout observation guard in `module.rs` (`require_no_replay_layout` on prepared/report views, exact canonical check on `analyze_body_region`), duplicate overwrite rejection in `Discovery::insert_standalone`, `static_only_reads` preservation in `prepare_module` + `whole/catalog.rs`, `ExitRole`-on-`Site::Inst` rejection in `CanonicalBody::assemble`, typed `DiagnosticKind::ValueBudgetExceeded`, distinct `(owner, source)` `legacy_sites`, emission-site `contributing_branches` in `trace_export.rs`, nonempty `is_query_value`, and default `ir-index` graph check in `check_workspace_policy.py`.
+- **Quiet-host certification (all PASS on `19ab514a`, RAM builds in `/tmp/r55-{target,build,tmp}`):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS; `clippy --locked --workspace --all-targets -- -D warnings` `0` workspace warnings; all `55.1`–`55.5` + R54 deletion gates PASS; `cargo tree` isolation CLEAN for `ir-index --no-default-features`, default `ir-index`, and `ir-report`; unfiltered `cargo test --locked --workspace --no-fail-fast` + `--doc`: **`3,545` passed, `0` failed, `35` ignored**; Python suites **`95/95`** (`tools/trace` `17/17`, `contracts/runtime` `11/11`, `tools` `67/67`); `ir-lean -- --ignored` PASS; `arch-x86 native_differential` **`1/1`**; `ir-mgba-adapter mgba_conformance` **`4/4`** (real `libmgba.so.0.11`); `ir-linux-adapter attestation` **`1/1`**; `o32_fixture` PASS; `x86_benchmarks` **`3/3`**; `real_emerald_regions` **`1/1`**; `emerald_receipt` debug **`3/3`** & release **`3/3`**; release `ir-fuzz --test oracles` **`44/44`** (`2` `z3`-dependent tests ignored — `z3` is not installed on this host); release `ir-cli --test mcp` **`115/115`**.
+- **Full-serial corpus parity & determinism (`cert_round.py --full-serial --jobs 12`, `31m45s`, B.1 wall `1319.484 s`):** **`21/21` `j1 == j12` bit-identical V31 archives**, **`21/21` R54 V30 ↔ R55 V31 exact canonical inventory equality** (`0` lost/changed Exhaustive, `0` open→exhaustive, `0` lost MachineReturn PCs/counts), **`21/21` `cold == warm` bit-identical (`0` warm misses)**, **`4/4` live `trace-audit` v2** (`c_sys_easy` 10 closed, `c_sys_medium` 18 corr, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corr + 2 newly witnessed open; `0` ambiguous, `0` discrepancies). Emerald exact anchors: `15,889` fns, `0` failed, `0` unmodeled, `721` open, `319` corr, `754` exh, `15,306` MR, `Task_MysteryGift` `37` targets (`5` at second site; exact match to R54). Repeated QIDX v14 builds on `emerald` bit-identical (`b18fa95c60d6314ad71abc04ef9e340a0b18a234a88986d010ea1787fc257159`, magic `IRQIDX\x0e\0`, schema `31`), `archive == qidx` exact match on `--stats`, `--stats --format json`, `--list-functions --format json`, and `--function Task_MysteryGift --format json`; both Schema V30 and QIDX v13 rejected outright. See [PROFILE §57](PROFILE.md#57--round-55) for full tables.
+- **Residual environment note:** `z3` is not installed in `PATH` on this host, so the 2 `z3`-backed `ir-fuzz --test oracles -- --ignored` tests (`deep_five_oracle_differential`, `deep_solver_controls_are_killed`) remain unrun here.
+
 ## Round 54 freeze and live certification
 
 Frozen Rust commit on `master`: `ed6e94c0305818305df8c1e34f1134aa40f114a5`
