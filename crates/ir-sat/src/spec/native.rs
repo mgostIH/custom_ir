@@ -354,7 +354,11 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
                 let value = match arg {
                     ValueSource::Register { when: Moment::Entry, reg } => register(&case.registers, *reg)?,
                     ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                        let base = Contract::resolve_frozen_span(&case.registers, *range)?;
+                        let rule = match c.binary_bus {
+                            Bus::Gba => ir_analysis::receipt::AddressRule::GbaPhysical,
+                            Bus::Flat => ir_analysis::receipt::AddressRule::Flat64,
+                        };
+                        let base = Contract::resolve_frozen_span(&case.registers, *range, rule)?;
                         let width = range
                             .len
                             .get()
@@ -362,18 +366,9 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
                             .and_then(|n| u16::try_from(n).ok())
                             .and_then(ir_core::ast::Width::new)
                             .ok_or("invalid precondition byte span width")?;
-                        let len = usize::try_from(range.len.get()).map_err(|_| "precondition span too large")?;
-                        let (region, offset) = c
-                            .locate(base, len)
-                            .ok_or("unavailable precondition byte span")?;
-                        if c.regions[region].kind == RegionKind::MmioWrite {
-                            return Err("precondition reads write-only MMIO region".into());
-                        }
-                        let bytes = &case.memory[region][offset..offset + len];
-                        match endian {
-                            ir_core::ast::Endian::Little => Bits::from_le_bytes(width, bytes),
-                            ir_core::ast::Endian::Big => Bits::from_be_bytes(width, bytes),
-                        }
+                        let mut memory = PhysicalMemory::all(c);
+                        memory.reset_all(c, case);
+                        memory.read_word(c, base, width, *endian)?
                     }
                     ValueSource::Constant(bits) => bits.clone(),
                     ValueSource::Register { when: Moment::Exit, .. }
@@ -716,6 +711,9 @@ fn run_callee_frame(
         *remaining -= 1;
         loop {
             let site = machine.site();
+            if let Some(s) = site {
+                host.set_site(s);
+            }
             let terminator = matches!(site, Some(Site::Term(_)));
             match machine.step(host)? {
                 Step::Exit(Exit::Call(target)) => {
@@ -1040,6 +1038,7 @@ impl<'a> State<'a> {
         observations.stores.clear();
         let mut host = Host::with_undef_flags_mode(
             c,
+            side,
             bus,
             &self.memory,
             &mut self.registers,
@@ -1159,6 +1158,24 @@ mod tests {
 
         // Symbolic exact backend fails closed until Phase 56.4 unified symbolic RAM.
         assert!(exact(&bin, &spec_fn, &c, ExactLimits::default()).is_err());
+
+        // Overlapping windows still forbid straddling into an unrelated adjacent ReadOnly region.
+        let mut adj = c.clone();
+        adj.regions.push(Region {
+            base: 0x1003,
+            bytes: vec![Byte::fixed(0x99)],
+            kind: RegionKind::ReadOnly,
+        });
+        let straddle_write = parse(
+            "fn @straddle() -> () {
+                entry:
+                    write_mem[bv16, le, align=1] 0x1002:bv64, 0x3344:bv16
+                    ret
+            }",
+        )?;
+        let mut adj_case = Cases::new(&adj, 42);
+        adj_case.fill(0);
+        assert!(replay(&straddle_write, &spec_fn, &adj, &adj_case.input, 16).is_err());
         Ok(())
     }
 
@@ -1175,10 +1192,20 @@ mod tests {
             len: std::num::NonZeroU64::new(4).ok_or("len")?,
         };
         let regs = [(RegId(0), Bits::from_u64(Width::B64, 0x2004))].into();
-        assert_eq!(Contract::resolve_frozen_span(&regs, span)?, 0x2000);
+        let rule = ir_analysis::receipt::AddressRule::Flat64;
+        assert_eq!(Contract::resolve_frozen_span(&regs, span, rule)?, 0x2000);
         // Underflow displacement rejects cleanly without wrapping.
         let zero_regs = [(RegId(0), Bits::from_u64(Width::B64, 2))].into();
-        assert!(Contract::resolve_frozen_span(&zero_regs, span).is_err());
+        assert!(Contract::resolve_frozen_span(&zero_regs, span, rule).is_err());
+        // O32 sign-extension resolves 0x8000_0004 - 4 to 0xffff_ffff_8000_0000.
+        let o32_regs = [(RegId(0), Bits::from_u64(Width::B64, 0x8000_0004))].into();
+        assert_eq!(
+            Contract::resolve_frozen_span(&o32_regs, span, ir_analysis::receipt::AddressRule::MipsSignExtended32)?,
+            0xffff_ffff_8000_0000
+        );
+        // GBA rejects > u32::MAX base.
+        let gba_bad = [(RegId(0), Bits::from_u64(Width::B64, 0x1_0000_0004))].into();
+        assert!(Contract::resolve_frozen_span(&gba_bad, span, ir_analysis::receipt::AddressRule::GbaPhysical).is_err());
 
         // Mutating r0 inside body must NOT shift entry precondition check.
         let bin = parse(
@@ -1188,9 +1215,13 @@ mod tests {
                     ret
             }",
         )?;
+        let abs_span = ByteSpan::absolute(0x2000, 4).map_err(|e| e.to_string())?;
         let pred_fn = parse("fn @eq7(%w: bv32) -> bv1 { entry: %ok: bv1 = eq %w, 7:bv32\n ret %ok }")?;
-        let pred = Predicate::check_mapped(
-            Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(pred_fn).map_err(|e| e.to_string())?),
+        let pred_body = Arc::new(
+            ir_core::verified::OwnedVerifiedFunction::verify(pred_fn).map_err(|e| e.to_string())?,
+        );
+        let pred_rel = Predicate::check_mapped(
+            Arc::clone(&pred_body),
             Box::new([ValueSource::Bytes {
                 when: Moment::Entry,
                 range: span,
@@ -1201,7 +1232,7 @@ mod tests {
             &[],
             &[span],
         )?;
-        let c = Contract {
+        let c_rel = Contract {
             registers: [(RegId(0), crate::spec::WordInit::Fixed(Bits::from_u64(Width::B64, 0x2004)))].into(),
             regions: vec![Region {
                 base: 0x2000,
@@ -1209,7 +1240,7 @@ mod tests {
                 kind: RegionKind::Ram,
             }],
             requires: Some(Precondition {
-                conjuncts: Box::new([Requirement::Predicate(pred)]),
+                conjuncts: Box::new([Requirement::Predicate(pred_rel)]),
             }),
             outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
             ..Default::default()
@@ -1218,11 +1249,32 @@ mod tests {
             registers: regs,
             memory: vec![vec![7, 0, 0, 0]],
         };
-        assert!(entry_requires_hold(&c, &case)?);
-        let mut bad_case = case;
-        bad_case.memory[0][0] = 8;
-        assert!(!entry_requires_hold(&c, &bad_case)?);
-        let _ = bin;
+        assert!(entry_requires_hold(&c_rel, &case)?);
+        let mut bad_rel = case.clone();
+        bad_rel.memory[0][0] = 8;
+        assert!(!entry_requires_hold(&c_rel, &bad_rel)?);
+
+        // End-to-end replay check with absolute entry span & mutating r0.
+        let pred_abs = Predicate::check_mapped(
+            pred_body,
+            Box::new([ValueSource::Bytes {
+                when: Moment::Entry,
+                range: abs_span,
+                endian: Endian::Little,
+            }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B64)].into(),
+            &[],
+            &[abs_span],
+        )?;
+        let mut c_abs = c_rel;
+        c_abs.requires = Some(Precondition {
+            conjuncts: Box::new([Requirement::Predicate(pred_abs)]),
+        });
+        let spec_fn = parse("fn @noop() -> bv64 { entry: ret 0x9999:bv64 }")?;
+        let (actual, expected) = replay(&bin, &spec_fn, &c_abs, &case, 16)?;
+        assert_eq!(actual.outputs, expected.outputs);
+        assert!(replay(&bin, &spec_fn, &c_abs, &bad_rel, 16).is_err());
         Ok(())
     }
 
@@ -1235,26 +1287,45 @@ mod tests {
         let mem = PhysicalMemory::all(&c);
         let mut regs = BTreeMap::new();
         let mut stores = Vec::new();
-        let mut host = Host::with_undef_flags(&c, Bus::Flat, &mem, &mut regs, &mut stores, 0, &[0x1111, 0x2222]);
+        let mut host = Host::with_undef_flags_mode(
+            &c,
+            Side::Spec,
+            Bus::Flat,
+            &mem,
+            &mut regs,
+            &mut stores,
+            0,
+            &[0x1111, 0x2222],
+            false,
+        );
+        host.set_site(Site::Inst(BlockId(0), 1));
         let first = host.event(Event::ReadInput(0, Width::B16))?.ok_or("first")?;
         assert_eq!(first.low_u64(), 0x1111);
         let target = ir_core::provenance::Address {
             context: ir_core::ast::ContextId(0),
             pc: 0x4000,
         };
+        // Two calls from the SAME call_block must get distinct occurrence counts (0 vs 1).
         host.enter_call(BlockId(3), target, true);
-        let nested = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested")?;
-        assert_eq!(nested.low_u64(), 0);
+        let nested0 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested0")?;
+        assert_eq!(nested0.low_u64(), 0);
         host.leave_call();
+        host.enter_call(BlockId(3), target, true);
+        let nested1 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested1")?;
+        assert_eq!(nested1.low_u64(), 0);
+        host.leave_call();
+        host.set_site(Site::Inst(BlockId(0), 2));
         let second = host.event(Event::ReadInput(0, Width::B16))?.ok_or("second")?;
-        assert_eq!(second.low_u64(), 0x2222, "caller choice stream must not shift across nested call");
+        assert_eq!(second.low_u64(), 0x2222, "caller choice stream must not shift across nested calls");
         let recorded = host.recorded_choices();
-        assert_eq!(recorded.len(), 3);
-        assert!(recorded[0].0.call_path.is_empty());
-        assert_eq!(recorded[1].0.call_path, vec![(BlockId(3), 1)]);
-        assert_eq!(recorded[1].0.root, target);
-        assert!(recorded[2].0.call_path.is_empty());
-        assert_ne!(recorded[0].0, recorded[2].0);
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0.side, Side::Spec);
+        assert_eq!(recorded[0].0.inst, Site::Inst(BlockId(0), 1));
+        assert_eq!(recorded[1].0.call_path, vec![(BlockId(3), 0)]);
+        assert_eq!(recorded[2].0.call_path, vec![(BlockId(3), 1)]);
+        assert_ne!(recorded[1].0, recorded[2].0, "repeated calls to same block must not collide");
+        assert_eq!(recorded[3].0.inst, Site::Inst(BlockId(0), 2));
+        assert!(recorded[3].0.call_path.is_empty());
         Ok(())
     }
 }

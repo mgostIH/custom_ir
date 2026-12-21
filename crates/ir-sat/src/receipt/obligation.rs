@@ -212,7 +212,7 @@ impl<'a> Task<'a> {
                 requirements.extend(req.conjuncts.iter().cloned());
             }
             requirements.extend(interface::argument_guards(binary, &c)?);
-            let mut observation = interface::observation(&c, domain, binary)?;
+            let mut observation = interface::observation_for(&c, domain, binary, r.program.machine())?;
             if i.stack_return {
                 let bytes = c.regions[0].bytes.len() as u64;
                 let below = bytes
@@ -262,6 +262,8 @@ impl<'a> Task<'a> {
                 host: HostContract {
                     address: if domain.gba {
                         AddressRule::GbaPhysical
+                    } else if r.program.machine() == MachineKind::MipsO32N64 {
+                        AddressRule::MipsSignExtended32
                     } else {
                         AddressRule::Flat64
                     },

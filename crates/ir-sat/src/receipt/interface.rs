@@ -207,7 +207,19 @@ pub(super) fn domain(c: &Contract) -> Result<wire::Domain, Refusal> {
     })
 }
 
-pub(super) fn observation(c: &Contract, d: &wire::Domain, binary: &Function) -> Result<Observation, Refusal> {
+pub(super) fn observation_for(
+    c: &Contract,
+    d: &wire::Domain,
+    binary: &Function,
+    machine: MachineKind,
+) -> Result<Observation, Refusal> {
+    let address = if d.gba {
+        AddressRule::GbaPhysical
+    } else if machine == MachineKind::MipsO32N64 {
+        AddressRule::MipsSignExtended32
+    } else {
+        AddressRule::Flat64
+    };
     let mut regs: BTreeSet<_> = c.preserved.iter().copied().collect();
     let mut words = BTreeSet::new();
     for (out, _) in &c.outputs {
@@ -238,11 +250,7 @@ pub(super) fn observation(c: &Contract, d: &wire::Domain, binary: &Function) -> 
         returned: binary.returns.clone().into(),
         exits: ExitObservation::ReturnAndTarget,
         host: HostContract {
-            address: if d.gba {
-                AddressRule::GbaPhysical
-            } else {
-                AddressRule::Flat64
-            },
+            address,
             immutable_write: ImmutableWrite::RejectContractViolation,
             fault: FaultPolicy::RequireCompletion,
             stack: StackPolicy::Flat,

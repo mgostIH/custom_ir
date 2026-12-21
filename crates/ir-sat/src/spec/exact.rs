@@ -128,9 +128,6 @@ fn miter(
     universal_tables: bool,
     mut telemetry: Option<&mut super::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
-    if contract.has_overlaps() {
-        return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
-    }
     let config = Config {
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
@@ -334,9 +331,6 @@ pub(super) fn miter_with_axioms(
     let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
     if declarations.values().any(|a| matches!(a, Axiom::External(_))) {
         return Err("ExternalTransition call-site binding is not supported in miter_with_axioms".into());
-    }
-    if contract.has_overlaps() {
-        return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
     }
     let config = Config {
         tick_limit: Some(limits.max_ticks),
@@ -1026,6 +1020,9 @@ impl<'a> Engine<'a> {
     }
 
     fn entry_with_tables(&mut self, universal: bool) -> Result<(Entry, Term), String> {
+        if self.contract.has_overlaps() {
+            return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
+        }
         let mut registers = Registers::new();
         let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
@@ -1087,12 +1084,22 @@ impl<'a> Engine<'a> {
                                 *registers.get(reg).ok_or_else(|| format!("missing entry register r{} for precondition", reg.0))?
                             }
                             ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                                let base = Contract::resolve_frozen_span(&self.contract.registers.iter().filter_map(|(&r, init)| {
+                                if let ir_analysis::receipt::Base::EntryReg(r) = range.base
+                                    && !matches!(self.contract.registers.get(&r), Some(super::WordInit::Fixed(_)))
+                                {
+                                    return Err(format!("non-fixed/symbolic entry base register r{} in exact precondition", r.0));
+                                }
+                                let fixed: BTreeMap<_, _> = self.contract.registers.iter().filter_map(|(&r, init)| {
                                     match init {
                                         super::WordInit::Fixed(b) => Some((r, b.clone())),
                                         super::WordInit::Full(_) | super::WordInit::Range { .. } => None,
                                     }
-                                }).collect(), *range)?;
+                                }).collect();
+                                let rule = match self.contract.binary_bus {
+                                    super::Bus::Gba => ir_analysis::receipt::AddressRule::GbaPhysical,
+                                    super::Bus::Flat => ir_analysis::receipt::AddressRule::Flat64,
+                                };
+                                let base = Contract::resolve_frozen_span(&fixed, *range, rule)?;
                                 let width = range
                                     .len
                                     .get()

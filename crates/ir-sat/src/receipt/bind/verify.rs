@@ -57,7 +57,7 @@ type Sites = BTreeMap<(Address, BlockId), Address>;
 impl Plan {
     pub fn calls(&self, root: &Program, c: &Contract) -> Result<CallPlan, Refusal> {
         let d = interface::domain(c)?;
-        let obs = interface::observation(c, &d, root.original().function())?;
+        let obs = interface::observation_for(c, &d, root.original().function(), root.machine())?;
         let (mut bodies, sites) = self.resolve_sites(root, obs, d)?;
         bodies.premises.conjuncts = interface::argument_guards(root.original().function(), c)?.into();
         bodies.bind_args(&c.binary_args);
@@ -246,8 +246,9 @@ impl CallPlan {
             return Err(Refusal::BodyMismatch);
         }
         let d = interface::domain(c)?;
+        let machine = self.bodies.programs[&self.root()].machine();
         if d != self.bodies.domain || self.bodies.binary_args.as_ref() != c.binary_args
-            || interface::observation(c, &d, f)?.id() != self.bodies.observation.id() {
+            || interface::observation_for(c, &d, f, machine)?.id() != self.bodies.observation.id() {
             return Err(Refusal::HostMismatch);
         }
         Ok(())

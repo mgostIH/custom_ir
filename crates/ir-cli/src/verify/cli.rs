@@ -247,10 +247,18 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) },
             (None, None, Some(pe), None, None, None, Some(symbol), None, false) =>
                 Guest::Pe { pe, entry: StackEntry::Symbol(symbol) },
-            (None, None, Some(pe), None, None, Some(sel), None, None, false) =>
-                Guest::Pe { pe, entry: StackEntry::Pc(sel.pc) },
-            (None, None, None, Some(n64), None, Some(sel), None, None, false) =>
-                Guest::N64 { n64, entry: sel.pc },
+            (None, None, Some(pe), None, None, Some(sel), None, None, false) => {
+                if sel.context.is_some_and(|c| c != arch_common::registers::x86::LONG.0) {
+                    return Err("--pe entry context must be omitted or match x86-64 long mode".into());
+                }
+                Guest::Pe { pe, entry: StackEntry::Pc(sel.pc) }
+            }
+            (None, None, None, Some(n64), None, Some(sel), None, None, false) => {
+                if sel.context.is_some_and(|c| c != arch_common::registers::mips::MIPS.0) {
+                    return Err("--n64 entry context must be omitted or match MIPS context".into());
+                }
+                Guest::N64 { n64, entry: sel.pc }
+            }
             (None, None, None, None, Some(rom), Some(sel), None, Some(_), false) =>
                 Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?.code() },
             (None, None, None, None, None, None, None, None, true) => Guest::Fixture,

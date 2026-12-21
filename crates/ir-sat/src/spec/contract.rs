@@ -92,32 +92,110 @@ impl Bus {
     }
 }
 
+/// Connected physical interval of compatible overlapping regions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PhysicalComponent {
+    pub start: u64,
+    pub end: u64,
+    pub kind: RegionKind,
+}
+
+pub(crate) type PhysicalLayout = (Vec<PhysicalComponent>, BTreeMap<u64, (Byte, RegionKind)>);
+
 impl Contract {
-    /// True if any two declared regions share at least one physical byte.
+    /// True if any two declared regions share at least one physical byte,
+    /// or if a region wraps past `u64::MAX` (fail closed).
     pub(crate) fn has_overlaps(&self) -> bool {
-        let mut spans: Vec<_> = self
-            .regions
-            .iter()
-            .filter_map(|r| {
-                let last = r.bytes.len().checked_sub(1)? as u64;
-                Some((r.base, r.base.checked_add(last)?))
-            })
-            .collect();
+        let mut spans = Vec::with_capacity(self.regions.len());
+        for r in &self.regions {
+            let Some(last) = r.bytes.len().checked_sub(1) else {
+                continue;
+            };
+            let Some(end) = r.base.checked_add(last as u64) else {
+                return true;
+            };
+            spans.push((r.base, end));
+        }
         spans.sort_unstable();
         spans.windows(2).any(|p| p[0].1 >= p[1].0)
     }
 
+    /// Merge compatible overlapping regions into connected physical components
+    /// and conjunctive per-byte initializer constraints. Single source of truth
+    /// shared by domain validation, sampling, and `PhysicalMemory`.
+    pub(crate) fn physical_layout(&self) -> Result<PhysicalLayout, String> {
+        let mut bytes: BTreeMap<u64, (Byte, RegionKind)> = BTreeMap::new();
+        let mut raw_spans: Vec<PhysicalComponent> = Vec::with_capacity(self.regions.len());
+        for r in &self.regions {
+            let len = r.bytes.len();
+            if len == 0 {
+                continue;
+            }
+            let end = r
+                .base
+                .checked_add((len - 1) as u64)
+                .ok_or("wrapping interface region")?;
+            raw_spans.push(PhysicalComponent {
+                start: r.base,
+                end,
+                kind: r.kind,
+            });
+            for (i, &byte) in r.bytes.iter().enumerate() {
+                let addr = r
+                    .base
+                    .checked_add(i as u64)
+                    .ok_or("wrapping interface region")?;
+                if let Some((prev_byte, prev_kind)) = bytes.get_mut(&addr) {
+                    let compatible = matches!(
+                        (*prev_kind, r.kind),
+                        (RegionKind::Ram | RegionKind::ObservedRam, RegionKind::Ram | RegionKind::ObservedRam)
+                            | (RegionKind::ReadOnly, RegionKind::ReadOnly)
+                    );
+                    if !compatible {
+                        return Err(format!("incompatible overlapping regions at {addr:#x}"));
+                    }
+                    if (prev_byte.value ^ byte.value) & !(prev_byte.free | byte.free) != 0 {
+                        return Err(format!("contradictory overlapping region initializers at {addr:#x}"));
+                    }
+                    if r.kind == RegionKind::ObservedRam {
+                        *prev_kind = RegionKind::ObservedRam;
+                    }
+                    prev_byte.value |= byte.value;
+                    prev_byte.free &= byte.free;
+                } else {
+                    bytes.insert(addr, (byte, r.kind));
+                }
+            }
+        }
+        // Only merge windows that strictly overlap (not merely adjacent), so
+        // unrelated adjacent Ram/ReadOnly/MmioWrite windows remain distinct.
+        raw_spans.sort_by_key(|c| (c.start, c.end));
+        let mut components: Vec<PhysicalComponent> = Vec::new();
+        for span in raw_spans {
+            if let Some(prev) = components.last_mut()
+                && span.start <= prev.end
+            {
+                prev.end = prev.end.max(span.end);
+                if span.kind == RegionKind::ObservedRam {
+                    prev.kind = RegionKind::ObservedRam;
+                }
+            } else {
+                components.push(span);
+            }
+        }
+        Ok((components, bytes))
+    }
+
     /// Resolve an entry-relative byte span against frozen invocation-entry registers
-    /// without machine-width wrapping.
+    /// under `rule` without machine-width wrapping.
     pub(crate) fn resolve_frozen_span(
         regs: &BTreeMap<RegId, Bits>,
         span: ir_analysis::receipt::ByteSpan,
+        rule: ir_analysis::receipt::AddressRule,
     ) -> Result<u64, String> {
-        use ir_analysis::receipt::Base;
-        let base = match span.base {
-            Base::Absolute(a) => a
-                .checked_add_signed(span.displacement)
-                .ok_or("wrapping precondition byte span")?,
+        use ir_analysis::receipt::{AddressRule, Base};
+        let raw_base = match span.base {
+            Base::Absolute(a) => a,
             Base::EntryReg(r) => {
                 let raw = regs
                     .get(&r)
@@ -126,16 +204,46 @@ impl Contract {
                     return Err("precondition base register wider than 64 bits".into());
                 }
                 raw.low_u64()
-                    .checked_add_signed(span.displacement)
-                    .ok_or("wrapping relative precondition byte span")?
             }
             Base::EntrySp => {
                 return Err("symbolic EntrySp byte span requires an explicit machine SP binding".into());
             }
         };
-        base.checked_add(span.len.get() - 1)
-            .ok_or("wrapping resolved byte span end")?;
-        Ok(base)
+        let normalize = |a: u64| -> Result<u64, String> {
+            match rule {
+                AddressRule::GbaPhysical if a > u64::from(u32::MAX) => Err("GBA address exceeds 32 bits".into()),
+                AddressRule::X86Canonical48 if ((a << 16) as i64 >> 16) as u64 != a => {
+                    Err("non-canonical x86-64 address".into())
+                }
+                AddressRule::MipsSignExtended32 => {
+                    let full = i64::from(a as u32 as i32) as u64;
+                    if a != full && a > u64::from(u32::MAX) {
+                        return Err("non-sign-extended MIPS O32 address".into());
+                    }
+                    Ok(full)
+                }
+                AddressRule::Flat64 | AddressRule::GbaPhysical | AddressRule::X86Canonical48 => Ok(a),
+            }
+        };
+        let base = normalize(raw_base)?;
+        let word = matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::GbaPhysical);
+        let x = if word { u64::from(base as u32) } else { base };
+        let start = x
+            .checked_add_signed(span.displacement)
+            .ok_or("wrapping byte span displacement")?;
+        let n = span.len.get() - 1;
+        let end = start.checked_add(n).ok_or("wrapping resolved byte span end")?;
+        if word && end > u64::from(u32::MAX) {
+            return Err("resolved 32-bit byte span exceeds u32::MAX".into());
+        }
+        let (start, end) = (normalize(start)?, normalize(end)?);
+        if end.checked_sub(start) != Some(n)
+            || (matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::X86Canonical48)
+                && ((base ^ start) | (base ^ end)) >> 63 != 0)
+        {
+            return Err("resolved byte span crosses address-space half".into());
+        }
+        Ok(start)
     }
 
     /// Look up a nonempty raw byte range, requiring it to fit entirely in one
@@ -289,33 +397,7 @@ impl Contract {
         }
         spans.sort_unstable();
         if spans.windows(2).any(|p| p[0].1 >= p[1].0) {
-            // Check compatibility and conjunctive initializer consistency for overlapping windows.
-            let mut seen: BTreeMap<u64, (RegionKind, Byte)> = BTreeMap::new();
-            for r in &self.regions {
-                for (i, &byte) in r.bytes.iter().enumerate() {
-                    let addr = r.base.checked_add(i as u64).ok_or("wrapping interface region")?;
-                    if let Some((prev_kind, prev_byte)) = seen.get_mut(&addr) {
-                        let compatible = matches!(
-                            (*prev_kind, r.kind),
-                            (RegionKind::Ram | RegionKind::ObservedRam, RegionKind::Ram | RegionKind::ObservedRam)
-                                | (RegionKind::ReadOnly, RegionKind::ReadOnly)
-                        );
-                        if !compatible {
-                            return Err(format!("incompatible overlapping regions at {addr:#x}"));
-                        }
-                        if (prev_byte.value ^ byte.value) & !(prev_byte.free | byte.free) != 0 {
-                            return Err(format!("contradictory overlapping region initializers at {addr:#x}"));
-                        }
-                        if r.kind == RegionKind::ObservedRam {
-                            *prev_kind = RegionKind::ObservedRam;
-                        }
-                        prev_byte.value |= byte.value;
-                        prev_byte.free &= byte.free;
-                    } else {
-                        seen.insert(addr, (r.kind, byte));
-                    }
-                }
-            }
+            self.physical_layout()?;
         }
         let mut saved = BTreeSet::new();
         for &r in &self.preserved {
@@ -345,7 +427,10 @@ impl Contract {
             let mut physical: BTreeMap<u64, u8> = BTreeMap::new();
             for (region, input) in self.regions.iter().zip(&case.memory) {
                 for (i, &value) in input.iter().enumerate() {
-                    let addr = region.base + i as u64;
+                    let addr = region
+                        .base
+                        .checked_add(i as u64)
+                        .ok_or("wrapping interface region")?;
                     if let Some(&prev) = physical.get(&addr)
                         && prev != value
                     {

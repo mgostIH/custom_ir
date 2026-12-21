@@ -26,33 +26,45 @@ pub(super) struct ChoiceFrame {
     default_undef_flags: bool,
     root: Address,
     visit: u32,
+    call_counts: BTreeMap<BlockId, u32>,
+}
+
+struct SharedMap {
+    components: Vec<crate::spec::contract::PhysicalComponent>,
+    bytes: BTreeMap<u64, (Cell<u8>, RegionKind)>,
+}
+
+impl SharedMap {
+    fn contains(&self, address: u64, len: usize) -> Option<RegionKind> {
+        if len == 0 {
+            return None;
+        }
+        let end = address.checked_add((len - 1) as u64)?;
+        self.components
+            .iter()
+            .find(|c| address >= c.start && end <= c.end)
+            .map(|c| c.kind)
+    }
 }
 
 pub(super) struct PhysicalMemory {
     regions: Vec<Backing>,
     /// Single coherent physical byte map populated when `contract.has_overlaps()`.
-    /// Disables independent `FastRegion` windows and unifies all compatible aliases.
-    shared: Option<BTreeMap<u64, (Cell<u8>, RegionKind)>>,
+    /// Disables independent `FastRegion` windows and unifies compatible overlapping
+    /// components while forbidding straddles across unrelated adjacent regions.
+    shared: Option<SharedMap>,
 }
 
 impl PhysicalMemory {
     pub(super) fn all(contract: &Contract) -> Self {
         let shared = if contract.has_overlaps() {
-            let mut map = BTreeMap::new();
-            for r in &contract.regions {
-                for (i, b) in r.bytes.iter().enumerate() {
-                    let addr = r.base + i as u64;
-                    map.entry(addr)
-                        .and_modify(|(cell, kind): &mut (Cell<u8>, RegionKind)| {
-                            *cell.get_mut() |= b.value;
-                            if r.kind == RegionKind::ObservedRam {
-                                *kind = RegionKind::ObservedRam;
-                            }
-                        })
-                        .or_insert_with(|| (Cell::new(b.value), r.kind));
-                }
-            }
-            Some(map)
+            contract.physical_layout().ok().map(|(components, layout)| {
+                let bytes = layout
+                    .into_iter()
+                    .map(|(addr, (b, kind))| (addr, (Cell::new(b.value), kind)))
+                    .collect();
+                SharedMap { components, bytes }
+            })
         } else {
             None
         };
@@ -64,10 +76,12 @@ impl PhysicalMemory {
 
     pub(super) fn reset_all(&mut self, contract: &Contract, case: &Case) {
         Backing::reset_all(&mut self.regions, case);
-        if let Some(map) = &mut self.shared {
+        if let Some(shared) = &mut self.shared {
             for (region, input) in contract.regions.iter().zip(&case.memory) {
                 for (i, &byte) in input.iter().enumerate() {
-                    if let Some((cell, _)) = map.get_mut(&(region.base + i as u64)) {
+                    if let Some(addr) = region.base.checked_add(i as u64)
+                        && let Some((cell, _)) = shared.bytes.get_mut(&addr)
+                    {
                         *cell.get_mut() = byte;
                     }
                 }
@@ -76,13 +90,18 @@ impl PhysicalMemory {
     }
 
     pub(super) fn bytes_for(&self, contract: &Contract, index: usize) -> Vec<u8> {
-        if let Some(map) = &self.shared {
+        if let Some(shared) = &self.shared {
             let r = &contract.regions[index];
             if r.kind == RegionKind::MmioWrite {
                 return Vec::new();
             }
             return (0..r.bytes.len())
-                .map(|i| map.get(&(r.base + i as u64)).map_or(0, |(c, _)| c.get()))
+                .map(|i| {
+                    r.base
+                        .checked_add(i as u64)
+                        .and_then(|a| shared.bytes.get(&a))
+                        .map_or(0, |(c, _)| c.get())
+                })
                 .collect();
         }
         self.regions[index].bytes()
@@ -95,8 +114,10 @@ impl PhysicalMemory {
     }
 
     pub(super) fn write_physical_byte(&mut self, contract: &Contract, addr: u64, byte: u8) {
-        if let Some(map) = &mut self.shared {
-            if let Some((cell, _)) = map.get_mut(&addr) {
+        if let Some(shared) = &mut self.shared {
+            if let Some((cell, kind)) = shared.bytes.get_mut(&addr)
+                && matches!(*kind, RegionKind::Ram | RegionKind::ObservedRam)
+            {
                 *cell.get_mut() = byte;
             }
             return;
@@ -119,16 +140,23 @@ impl PhysicalMemory {
         endian: Endian,
     ) -> Result<Bits, String> {
         let len = usize::from(width.bits() / 8);
-        if let Some(map) = &self.shared {
+        if let Some(shared) = &self.shared {
+            let kind = shared
+                .contains(address, len)
+                .ok_or_else(|| format!("unmapped access at {address:#x}"))?;
+            if kind == RegionKind::MmioWrite {
+                return Err("read from write-only MMIO".into());
+            }
             let mut bytes = Vec::with_capacity(len);
             for i in 0..len {
                 let addr = address
                     .checked_add(i as u64)
                     .ok_or_else(|| format!("wrapping read at {address:#x}"))?;
-                let (cell, kind) = map
+                let (cell, bkind) = shared
+                    .bytes
                     .get(&addr)
-                    .ok_or_else(|| format!("unmapped read at {addr:#x}"))?;
-                if *kind == RegionKind::MmioWrite {
+                    .ok_or_else(|| format!("unmapped access at {addr:#x}"))?;
+                if *bkind == RegionKind::MmioWrite {
                     return Err("read from write-only MMIO".into());
                 }
                 bytes.push(cell.get());
@@ -151,41 +179,47 @@ impl PhysicalMemory {
         access: Access,
         value: &Bits,
     ) -> Result<bool, String> {
+        if value.width() != access.width {
+            return Err(format!(
+                "write width mismatch: value {} != access {}",
+                value.width(),
+                access.width
+            ));
+        }
         let len = usize::from(access.width.bits() / 8);
-        if let Some(map) = &self.shared {
+        if let Some(shared) = &self.shared {
+            // Pre-validate the entire access fits one component and every byte is
+            // mapped and writable BEFORE mutating any cell (atomic on error).
+            shared
+                .contains(address, len)
+                .ok_or_else(|| format!("unmapped access at {address:#x}"))?;
             let mut observed = false;
-            let raw = value.to_le_bytes();
-            let mut buf = vec![0u8; len];
-            buf[..raw.len().min(len)].copy_from_slice(&raw[..raw.len().min(len)]);
+            let mut targets = Vec::with_capacity(len);
             for i in 0..len {
                 let addr = address
                     .checked_add(i as u64)
                     .ok_or_else(|| format!("wrapping write at {address:#x}"))?;
-                let (cell, kind) = map
+                let (cell, kind) = shared
+                    .bytes
                     .get(&addr)
-                    .ok_or_else(|| format!("unmapped write at {addr:#x}"))?;
+                    .ok_or_else(|| format!("unmapped access at {addr:#x}"))?;
                 match kind {
                     RegionKind::ReadOnly => {
                         return Err(format!("write to read-only memory at {addr:#x}"));
                     }
-                    RegionKind::Ram => {
-                        let byte = match access.endian {
-                            Endian::Little => buf[i],
-                            Endian::Big => buf[len - 1 - i],
-                        };
-                        cell.set(byte);
-                    }
-                    RegionKind::ObservedRam => {
-                        observed = true;
-                        let byte = match access.endian {
-                            Endian::Little => buf[i],
-                            Endian::Big => buf[len - 1 - i],
-                        };
-                        cell.set(byte);
-                    }
-                    RegionKind::MmioWrite => {
-                        observed = true;
-                    }
+                    RegionKind::Ram => {}
+                    RegionKind::ObservedRam | RegionKind::MmioWrite => observed = true,
+                }
+                targets.push((cell, *kind));
+            }
+            let raw = value.to_le_bytes();
+            for (i, (cell, kind)) in targets.into_iter().enumerate() {
+                if matches!(kind, RegionKind::Ram | RegionKind::ObservedRam) {
+                    let byte = match access.endian {
+                        Endian::Little => raw[i],
+                        Endian::Big => raw[len - 1 - i],
+                    };
+                    cell.set(byte);
                 }
             }
             return Ok(observed);
@@ -331,6 +365,8 @@ pub(super) struct Host<'a> {
     root: Address,
     call_path: Vec<(BlockId, u32)>,
     visit: u32,
+    call_counts: BTreeMap<BlockId, u32>,
+    active_site: Site,
     choices: Vec<(ChoiceKey, u16)>,
 }
 
@@ -355,12 +391,13 @@ impl<'a> Host<'a> {
         fast_count: usize,
         undef_flags: &[u16],
     ) -> Self {
-        Self::with_undef_flags_mode(contract, bus, memory, registers, stores, fast_count, undef_flags, false)
+        Self::with_undef_flags_mode(contract, super::Side::Binary, bus, memory, registers, stores, fast_count, undef_flags, false)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn with_undef_flags_mode(
         contract: &'a Contract,
+        side: super::Side,
         bus: Bus,
         memory: &'a PhysicalMemory,
         registers: &'a mut BTreeMap<RegId, Bits>,
@@ -408,27 +445,41 @@ impl<'a> Host<'a> {
             undef_flags,
             default_undef_flags,
             call_stack: Vec::new(),
-            side: super::Side::Binary,
+            side,
             root: Address {
                 context: ir_core::ast::ContextId(0),
                 pc: 0,
             },
             call_path: Vec::new(),
             visit: 0,
+            call_counts: BTreeMap::new(),
+            active_site: Site::Inst(BlockId(0), 0),
             choices: Vec::new(),
         }
     }
 
+    /// Record the active instruction site so `ChoiceKey` distinguishes distinct
+    /// undefined-flag read sites inside the same frame.
+    pub(super) fn set_site(&mut self, site: Site) {
+        self.active_site = site;
+    }
+
     /// Isolate a nested callee's dynamic choices from its caller's choice stream,
-    /// recording the active call-site path for stable choice identities.
+    /// recording a true per-call-site occurrence count in `call_path`.
     pub(super) fn enter_call(&mut self, site: BlockId, target: Address, default_undef_flags: bool) {
+        let occ = {
+            let count = self.call_counts.entry(site).or_insert(0);
+            let current = *count;
+            *count = count.saturating_add(1);
+            current
+        };
         let saved = ChoiceFrame {
             queue: self.undef_flags.take(),
             default_undef_flags: std::mem::replace(&mut self.default_undef_flags, default_undef_flags),
             root: std::mem::replace(&mut self.root, target),
             visit: std::mem::replace(&mut self.visit, 0),
+            call_counts: std::mem::take(&mut self.call_counts),
         };
-        let occ = saved.visit;
         self.call_path.push((site, occ));
         self.call_stack.push(saved);
     }
@@ -441,6 +492,7 @@ impl<'a> Host<'a> {
             self.default_undef_flags = saved.default_undef_flags;
             self.root = saved.root;
             self.visit = saved.visit;
+            self.call_counts = saved.call_counts;
         }
     }
 
@@ -508,7 +560,7 @@ impl MachineEnv for Host<'_> {
                     side: self.side,
                     root: self.root,
                     call_path: self.call_path.clone(),
-                    inst: Site::Inst(BlockId(0), 0),
+                    inst: self.active_site,
                     visit: self.visit,
                     width: Width::B16,
                 };

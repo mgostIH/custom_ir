@@ -99,7 +99,7 @@ impl<'a> Cases<'a> {
             .enumerate()
             .filter_map(|(i, region)| region.bytes.iter().any(|b| b.free != 0).then_some(i))
             .collect();
-        let input = Case {
+        let mut input = Case {
             registers: contract
                 .registers
                 .iter()
@@ -115,6 +115,19 @@ impl<'a> Cases<'a> {
                 .map(|region| region.bytes.iter().map(|byte| byte.value).collect())
                 .collect(),
         };
+        if contract.has_overlaps()
+            && let Ok((_, layout)) = contract.physical_layout()
+        {
+            for (i, r) in contract.regions.iter().enumerate() {
+                for (off, dst) in input.memory[i].iter_mut().enumerate() {
+                    if let Some(addr) = r.base.checked_add(off as u64)
+                        && let Some((b, _)) = layout.get(&addr)
+                    {
+                        *dst = b.value;
+                    }
+                }
+            }
+        }
         Self {
             contract,
             words,
@@ -154,34 +167,23 @@ impl<'a> Cases<'a> {
         const BYTE_EDGES: [u8; 8] = [0, 0xff, 1, 2, 0x7f, 0x80, 0x55, 0xaa];
         let byte_edge = edge.and_then(|i| BYTE_EDGES.get(i).copied());
         if self.contract.has_overlaps() {
-            // Conjunctive sampling: realize each physical byte once so overlapping
-            // aliases always receive identical concrete bytes.
-            let mut constraints: std::collections::BTreeMap<u64, (u8, u8)> = std::collections::BTreeMap::new();
-            for r in &self.contract.regions {
-                for (off, b) in r.bytes.iter().enumerate() {
-                    let addr = r.base + off as u64;
-                    constraints
-                        .entry(addr)
-                        .and_modify(|(v, f)| {
-                            *v |= b.value;
-                            *f &= b.free;
-                        })
-                        .or_insert((b.value, b.free));
+            if let Ok((_, layout)) = self.contract.physical_layout() {
+                let mut realized = std::collections::BTreeMap::new();
+                for (addr, (b, _)) in layout {
+                    let val = if b.free != 0 {
+                        let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
+                        b.value | (fresh & b.free)
+                    } else {
+                        b.value
+                    };
+                    realized.insert(addr, val);
                 }
-            }
-            let mut realized = std::collections::BTreeMap::new();
-            for (addr, (val, free)) in constraints {
-                let b = if free != 0 {
-                    let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
-                    val | (fresh & free)
-                } else {
-                    val
-                };
-                realized.insert(addr, b);
-            }
-            for (i, r) in self.contract.regions.iter().enumerate() {
-                for (off, dst) in self.input.memory[i].iter_mut().enumerate() {
-                    *dst = realized[&(r.base + off as u64)];
+                for (i, r) in self.contract.regions.iter().enumerate() {
+                    for (off, dst) in self.input.memory[i].iter_mut().enumerate() {
+                        if let Some(addr) = r.base.checked_add(off as u64) {
+                            *dst = realized[&addr];
+                        }
+                    }
                 }
             }
         } else {

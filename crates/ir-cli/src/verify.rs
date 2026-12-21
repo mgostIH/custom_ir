@@ -216,6 +216,9 @@ fn execute(
                     let raw = load::read_elf(pe)?;
                     let image = ir_image::pe::Executable::load(&raw, None)?;
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::WIN64))?;
+                    if contract.binary_exit == ir_sat::spec::BinaryExit::Return {
+                        return Err("PE32+ normal stack return requires BinaryExit::MachineReturn (Phase 56.4); use an explicit indirect exit target for now".into());
+                    }
                     let at = match entry {
                         cli::StackEntry::Symbol(name) => crate::inspect::executable::pe_symbol(&image, name)?,
                         cli::StackEntry::Pc(pc) => {
