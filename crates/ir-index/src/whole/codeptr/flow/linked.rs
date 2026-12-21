@@ -22,11 +22,13 @@ pub(in crate::whole) struct Transport<'a> {
     pub products: Option<&'a mut Products>,
     pub facts: fresh::Facts,
     pub links: Bindings<'a>,
+    #[cfg(feature = "checked-frames")]
     pub attempts: Option<&'a mut preservation::Ledger>,
 }
 
 #[derive(Default)]
 pub(in crate::whole) struct Bindings<'a> {
+    #[cfg(feature = "checked-frames")]
     pub frames: Option<&'a ir_sat::receipt::frame::SeparationBasis<'a>>,
     pub stamps: BTreeMap<Address, Vec<LinkedStamp>>,
     pub local: BTreeMap<Address, crate::InstalledProducer>,

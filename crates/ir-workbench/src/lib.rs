@@ -11,7 +11,10 @@ pub mod plan;
 pub mod trace_export;
 
 pub use plan::{ProbePlanOptions, plan_probes};
-pub use trace_export::{TraceProjectionReport, to_ir_trace_v2, to_ir_trace_v2_json, to_ir_trace_v2_with_report};
+pub use trace_export::{
+    TraceProjectionReport, to_ir_trace_v2, to_ir_trace_v2_branch_with_report, to_ir_trace_v2_json,
+    to_ir_trace_v2_with_report,
+};
 
 pub fn coord_from_pc(Pc(context, addr): Pc) -> Coord { Coord { context, addr } }
 pub fn pc_from_coord(coord: Coord) -> Pc { Pc(coord.context, coord.addr) }

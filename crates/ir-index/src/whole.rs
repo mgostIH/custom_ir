@@ -8,6 +8,7 @@ mod cache;
 mod catalog;
 mod codeptr;
 pub use codeptr::IndirectProfile;
+#[cfg(feature = "checked-frames")]
 pub use codeptr::flow::preservation::{resolve_frames, FrameResolution, FrameDestination, FrameMetrics};
 pub(crate) use codeptr::{MAX_DISPATCH_WORDS, MAX_FIELD_COMPARISONS, MAX_FUNCTION_EDGES, MAX_WRITERS_PER_SITE};
 mod planning;
@@ -752,7 +753,7 @@ fn build_cached(
     loop {
         let cache = first_cache.take().unwrap_or_else(|| cache::Cache::new(options.cache));
         match build_once(entries, abi, readonly, limits, options, cache, seed_code, allow_replay,
-            audit.as_deref_mut(), products.as_deref_mut(), None, &mut load)
+            audit.as_deref_mut(), products.as_deref_mut(), #[cfg(feature = "checked-frames")] None, &mut load)
         {
             Err(error) if error == REUSE_FALLBACK && allow_replay => allow_replay = false,
             Err(error) if error == SERIAL_RERUN && options.jobs > 1 => {

@@ -31,6 +31,10 @@ DIRECT_NORMAL_ALLOWLIST = {
     "ir-linux-adapter": frozenset({"ir-protocol"}),
     "ir-mgba-adapter": frozenset({"ir-protocol"}),
 }
+# Query/report consumers must stay free of SAT solvers and Cranelift JIT code.
+# `ir-index` keeps its transient SAT frame-preservation crossing check behind the
+# opt-in `checked-frames` feature (default off; enabled explicitly by `ir-cli`).
+QUERY_ONLY_FORBIDDEN = frozenset({"ir-sat", "sat-smt", "sat-cdcl", "ir-cranelift"})
 FORBIDDEN_NORMAL_TRANSITIVE = {
     "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
     "ir-workbench": frozenset({"ir-cli", "ir-report"}),
@@ -674,6 +678,48 @@ def check_dependency_allowlist(metadata: dict) -> None:
                     f"crates/{crate}/Cargo.toml: forbidden declared dependency on {dep['name']}"
                 )
 
+    # Check query-only `ir-index` (default features off) and `ir-report` keep SAT/JIT crates optional.
+    if "ir-index" in name_to_id:
+        idx_pkg = pkg_by_id[name_to_id["ir-index"]]
+        default_feats = set((idx_pkg.get("features") or {}).get("default") or ())
+        if "checked-frames" in default_feats:
+            raise ValueError("crates/ir-index/Cargo.toml: checked-frames must remain default-off")
+        for dep in idx_pkg.get("dependencies", ()):
+            if dep.get("kind") in (None, "build") and dep.get("name") in QUERY_ONLY_FORBIDDEN:
+                if not dep.get("optional"):
+                    raise ValueError(
+                        f"crates/ir-index/Cargo.toml: {dep['name']} must be optional so query-only builds exclude it"
+                    )
+
+
+def check_query_only_graphs(root: Path, present: set[str]) -> None:
+    """Resolve the exact isolated normal/build Cargo graph for each query-only root."""
+    checks = (
+        ("ir-index", ["--no-default-features"]),
+        ("ir-report", []),
+    )
+    for crate, extra in checks:
+        if crate not in present:
+            continue
+        cmd = [
+            "cargo", "tree", "--locked", "--offline", "--prefix", "none",
+            "--edges", "normal,build", "-p", crate, *extra,
+        ]
+        result = subprocess.run(cmd, cwd=root, check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise ValueError(f"Cargo.toml: cargo tree failed for {crate}: {result.stderr.strip()}")
+        deps = set()
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if parts:
+                deps.add(parts[0])
+        forbidden = sorted(deps & QUERY_ONLY_FORBIDDEN)
+        if forbidden:
+            raise ValueError(
+                f"crates/{crate}/Cargo.toml: forbidden active normal/build dependency {forbidden} "
+                f"(checked via `{' '.join(cmd)}`)"
+            )
+
 
 def check_determinism_policy(root: Path, extra_paths: set[Path] | None = None) -> None:
     whole = root / WHOLE_DIR
@@ -787,7 +833,14 @@ def check_workspace(root: Path) -> None:
                         scan(source, entries_are_roots or filename == "build.rs" and folder == member)
 
     check_determinism_policy(root, {source for source, _ in scanned})
-    check_dependency_allowlist(cargo_metadata_resolve(root))
+    metadata = cargo_metadata_resolve(root)
+    check_dependency_allowlist(metadata)
+    present = {
+        pkg["name"]
+        for pkg in metadata.get("packages", ())
+        if pkg["id"] in set(metadata.get("workspace_members") or ())
+    }
+    check_query_only_graphs(root, present)
 
 
 if __name__ == "__main__":

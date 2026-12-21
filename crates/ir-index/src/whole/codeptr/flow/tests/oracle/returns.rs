@@ -10,10 +10,12 @@ const INIT: u64 = 0x500;
 const IMPORT: u64 = 0x600;
 const CELL: u64 = 0x800;
 
+#[cfg(feature = "checked-frames")]
 #[path = "../../../../../../tests/support/frame_crossing.rs"]
 mod machine;
 
 // Two page-aligned sections, independently file aligned. No directory slots.
+#[cfg(feature = "checked-frames")]
 fn frame_image(f: &machine::Fixture, flags: u32, extent: u32) -> Vec<u8> {
     let mut file = vec![0; 0x600];
     file[..2].copy_from_slice(b"MZ");
@@ -35,6 +37,7 @@ fn frame_image(f: &machine::Fixture, flags: u32, extent: u32) -> Vec<u8> {
     file
 }
 
+#[cfg(feature = "checked-frames")]
 #[test]
 fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
     use machine::{Variant, Fixture, HELPER, METHOD, OWNER, TABLE, at};

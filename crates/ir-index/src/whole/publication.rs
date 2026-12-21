@@ -121,7 +121,9 @@ pub(super) fn reload_function(item: &JoinedEntry, entry: Address, load: &mut imp
 }
 
 pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &mut [JoinedEntry],
-    mut products: Option<&mut Products>, overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
+    mut products: Option<&mut Products>,
+    #[cfg(feature = "checked-frames")]
+    overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<codeptr::Joined, String> {
     let EvidenceContext { options, abi, image, initial_data, addresses, directory, edges,
@@ -189,6 +191,7 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
+        #[cfg(feature = "checked-frames")]
         if let Some(pass) = overlay {
             // Different scratch join and transport; never publish its edges,
             // producers, slots or cache products through the ordinary build.

@@ -13,6 +13,7 @@ pub(super) fn build_once(
     allow_replay: bool,
     audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
+    #[cfg(feature = "checked-frames")]
     overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
@@ -249,7 +250,7 @@ pub(super) fn build_once(
     let mut joined = publication::evidence(publication::EvidenceContext { options, abi, image, initial_data,
         addresses: &addresses, directory, edges,
         linked_tables, catalog_coverage, known_entry: &known_entry, known_entry_pc: &known_entry_pc,
-        evaluations: &evaluations }, &mut catalog, products.as_deref_mut(), overlay, &mut load)?;
+        evaluations: &evaluations }, &mut catalog, products.as_deref_mut(), #[cfg(feature = "checked-frames")] overlay, &mut load)?;
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.

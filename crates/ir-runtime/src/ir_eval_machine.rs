@@ -146,14 +146,14 @@ impl Frame<'_> {
         Ok(StepOutcome { step: result, hit: env.observation.hit })
     }
 
-    fn transfer(&self, block: BlockId) -> (Option<TransferKind>, Option<Caller>) {
+    fn transfer(&self, block: BlockId) -> (Option<TransferKind>, Option<CallerRef>) {
         match &self.unit.function.blocks[block.0 as usize].term {
             Term::Call { target, .. } => {
                 let kind = match target {
                     Operand::Imm(_) => TransferKind::DirectCall,
                     Operand::Value(_) => TransferKind::IndirectCall,
                 };
-                (Some(kind), Some(Caller::Ir))
+                (Some(kind), Some(CallerRef::Ir))
             }
             Term::IndirectJump { target, .. } => {
                 let UnitControl::Lifted { exits, .. } = self.unit.control else {
@@ -162,7 +162,7 @@ impl Frame<'_> {
                 if exits.is_fallthrough(block) {
                     return (None, None);
                 }
-                let native = |resume| Some(Caller::Native { resume, owner: self.owner });
+                let native = |resume| Some(CallerRef::Native { resume, owner: self.owner });
                 match exits.transfer {
                     Transfer::DirectCall(call) if call.block == block =>
                         (Some(TransferKind::DirectCall), native(call.resume)),
@@ -215,9 +215,15 @@ fn track_slot_results(slots: &mut BTreeSet<ValueId>, inst: &ir_core::ast::Inst, 
 }
 
 #[derive(Clone, Copy)]
-enum Caller {
+enum CallerRef {
     Native { resume: Address, owner: Coord },
     Ir,
+}
+
+#[derive(Clone)]
+enum Caller<'a> {
+    Native { resume: Address, owner: Coord },
+    Ir(Box<Frame<'a>>),
 }
 
 #[derive(Clone, Copy)]
@@ -234,8 +240,7 @@ struct Execution<'a> {
     status: Status<'a>,
     frame: Option<Frame<'a>>,
     pending: Option<(IrUnit<'a>, Coord)>,
-    callers: Vec<Caller>,
-    continuations: Vec<Frame<'a>>,
+    callers: Vec<Caller<'a>>,
     terminal: Option<StopReason>,
     pending_probe: Option<ProbeId>,
     pending_return: Option<(ReturnGoal, TargetAddr)>,
@@ -254,10 +259,12 @@ impl Execution<'_> {
             .saturating_add(regs_retained_bytes(&self.state.regs))
             .saturating_add(tree_retained_bytes(self.status.values.invalid_slots().len()))
             .saturating_add(self.state.chase_ends.len().saturating_mul(size_of::<ir_protocol::ChaseEnd>()))
-            .saturating_add(self.callers.len().saturating_mul(size_of::<Caller>()))
+            .saturating_add(self.callers.len().saturating_mul(size_of::<Caller<'_>>()))
             .saturating_add(self.frame.as_ref().map_or(0, Frame::heap_bytes));
-        for frame in &self.continuations {
-            bytes = bytes.saturating_add(size_of::<Frame<'_>>()).saturating_add(frame.heap_bytes());
+        for caller in &self.callers {
+            if let Caller::Ir(frame) = caller {
+                bytes = bytes.saturating_add(size_of::<Frame<'_>>()).saturating_add(frame.heap_bytes());
+            }
         }
         for value in &self.returns {
             bytes = bytes.saturating_add(size_of::<Bits>() + wide_retained_bytes(value.width()));
@@ -356,7 +363,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if arch.profile().isa() == arch_common::Isa::Gba {
             initial.regs.entry(arch_common::registers::gba::T).or_insert_with(|| Bits::from_u64(Width::B1, entry.context.into()));
         }
-        Ok(Self { contract, program, state: Execution { state: initial, status: Status::default(), frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
+        Ok(Self { contract, program, state: Execution { state: initial, status: Status::default(), frame: None, pending: None, callers: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
     }
 
     /// Set admission limits for new checkpoints without invalidating existing IDs.
@@ -408,6 +415,9 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if !unit.outputs.is_empty() && (unit.outputs.len() != unit.function.returns.len()
             || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| !physical(reg, width))) {
             return Err(invalid("invalid architectural return bindings".into()));
+        }
+        if unit.observation.reads() == ir_core::observation::ReadPolicy::Total {
+            return Err(invalid("total-read observation contract cannot execute on a partial/fallible host".into()));
         }
         let layout = unit.observation.layout();
         if self.state.status.layout.is_some_and(|prior| Some(prior) != layout) {
@@ -499,8 +509,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         }
         self.state.returns = values;
         match self.state.callers.pop() {
-            Some(Caller::Ir) => {
-                let caller = self.state.continuations.pop().expect("suspended IR caller");
+            Some(Caller::Ir(caller)) => {
                 let at = caller.machine.site().map_or(caller.entry, |site| self.source(&caller, site));
                 let mut resume = Address::from(at);
                 resume.pc = self.contract.placement.static_to_runtime(at.addr).expect("loaded continuation");
@@ -508,7 +517,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     return Some(StopReason::Fault(FaultKind::InvalidAddress));
                 }
                 self.set_destination(resume, at.into());
-                self.state.frame = Some(caller);
+                self.state.frame = Some(*caller);
             }
             Some(Caller::Native { resume, owner }) => {
                 let Ok((target, unit)) = self.destination(resume) else {
@@ -614,10 +623,11 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             if self.goal_matches(address, target, &frame, explicit));
         let mut owner = frame.owner;
         if let Some(caller) = caller {
-            self.state.callers.push(caller);
-            if matches!(caller, Caller::Ir) {
-                self.state.continuations.push(frame);
-            }
+            let entry = match caller {
+                CallerRef::Ir => Caller::Ir(Box::new(frame)),
+                CallerRef::Native { resume, owner } => Caller::Native { resume, owner },
+            };
+            self.state.callers.push(entry);
             if let TargetAddr::Module(at) = dst {
                 owner = at;
             }
@@ -861,6 +871,7 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         if let Some((address, (target, unit))) = redirect {
             self.set_destination(address, target);
             self.state.frame = None;
+            self.state.callers.clear();
             self.state.pending = if let TargetAddr::Module(at) = target { unit.map(|unit| (unit, at)) } else { None };
             self.state.goal = None;
             self.state.pending_probe = None;

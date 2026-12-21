@@ -13,8 +13,12 @@ use ir_protocol::{
     transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, TransportMachine, serve_with_limits},
 };
 
-static FLAT: ir_core::observation::ObservationContract = ir_core::observation::ObservationContract::canonical(
-    ir_core::MemoryContract::PreciseFaults, ir_core::observation::HostBus::GenericBus);
+static FLAT: std::sync::LazyLock<ir_core::observation::ObservationContract> = std::sync::LazyLock::new(|| {
+    use ir_core::observation::{Addressing, ExecutionPolicy, HostBus, IoPolicy, ObservationContract, ReadPolicy};
+    ObservationContract::instruction(ExecutionPolicy::new(
+        ir_core::MemoryContract::PreciseFaults, ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus,
+    )).expect("fallible instruction policy")
+});
 
 fn contract() -> ImageContract {
     ImageContract {
@@ -59,7 +63,7 @@ fn eval_machine(prog: &BTreeMap<Coord, Function>, budget: CheckpointBudget) -> I
         epoch: ir_protocol::Epoch(0),
         chase_ends: Vec::new(),
     };
-    IrEvalMachine::new(contract(), (prog, &FLAT), state)
+    IrEvalMachine::new(contract(), (prog, &*FLAT), state)
         .expect("eval machine")
         .with_checkpoint_budget(budget)
 }

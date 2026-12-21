@@ -998,3 +998,299 @@ fn checkpoint_restores_logical_validity_without_exposing_or_aliasing_the_carrier
         machine.restore(before).expect("restore");
     }
 }
+
+#[test]
+fn total_read_contract_is_rejected_on_partial_host() {
+    let total = ObservationContract::canonical(MemoryContract::PreciseFaults, HostBus::GenericBus);
+    let body = program(vec![], Term::Return(vec![]));
+    let mut machine = IrEvalMachine::new(contract(), (&body, &total), sparse(ENTRY, [])).expect("machine");
+    assert!(matches!(
+        machine.run(RunUntil::Exit),
+        Err(RuntimeError::InvalidProgram(_, ref msg)) if msg.contains("total-read")
+    ));
+}
+
+#[test]
+fn apply_redirect_clears_suspended_ir_and_native_callers() {
+    let callee_pc = Coord { context: 0, addr: ENTRY.addr + 0x20 };
+    let redirect_pc = Coord { context: 0, addr: ENTRY.addr + 0x40 };
+    let caller = Function {
+        name: "caller".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![
+            Block {
+                params: vec![],
+                insts: vec![],
+                term: Term::Call {
+                    context: n(Width::B32, 0),
+                    target: n(Width::B64, callee_pc.addr),
+                    continuation: Edge { block: BlockId(1), args: vec![] },
+                },
+            },
+            Block {
+                params: vec![],
+                insts: vec![write_inst(DATA, n(Width::B64, 0xdead))],
+                term: Term::Return(vec![]),
+            },
+        ],
+    };
+    let callee = Function {
+        name: "callee".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA, n(Width::B64, 1))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let redirected = Function {
+        name: "redirected".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA, n(Width::B64, 0x42))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let map = BTreeMap::from([(ENTRY, caller), (callee_pc, callee), (redirect_pc, redirected)]);
+    let mut m = IrEvalMachine::new(contract(), (&map, &*FLAT), initial(ENTRY)).expect("machine");
+    // Step into callee, suspending caller on the unified Caller stack.
+    assert_eq!(m.run(RunUntil::Steps(1)).expect("call").reason, StopReason::StepLimit);
+    assert_eq!(m.state.callers.len(), 1);
+    let delta = StateDelta {
+        regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, redirect_pc.addr))].into(),
+        ..StateDelta::default()
+    };
+    m.apply(&delta).expect("redirect mid-call");
+    assert!(m.state.callers.is_empty(), "redirect must discard suspended callers");
+    assert_eq!(m.run(RunUntil::Exit).expect("run redirected").reason, StopReason::Exited(0));
+    let snap = m.snapshot(&StateQuery { mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })], ..Default::default() }).expect("snap");
+    assert_eq!(snap.mem.read_exact(DATA, 8), Ok(0x42u64.to_le_bytes().to_vec()));
+}
+
+#[test]
+fn observation_boundary_metamorphic_equivalence() {
+    // Compare architectural state & memory across repeated single-stepping vs full run,
+    // call suspension, checkpoint restoration, fault-before-commit, missing registers,
+    // and GBA delayed/mode transfers (never comparing raw fuel counts).
+    let callee_pc = Coord { context: 0, addr: ENTRY.addr + 0x20 };
+    let caller = Function {
+        name: "caller".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![
+            Block {
+                params: vec![],
+                insts: vec![],
+                term: Term::Call {
+                    context: n(Width::B32, 0),
+                    target: n(Width::B64, callee_pc.addr),
+                    continuation: Edge { block: BlockId(1), args: vec![] },
+                },
+            },
+            Block {
+                params: vec![],
+                insts: vec![write_inst(DATA, n(Width::B64, 0x99))],
+                term: Term::Return(vec![]),
+            },
+        ],
+    };
+    let callee = Function {
+        name: "callee".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA + 8, n(Width::B64, 0x11))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let map = BTreeMap::from([(ENTRY, caller), (callee_pc, callee)]);
+    let mut seed = initial(ENTRY);
+    seed.mem.insert(DATA + 8, vec![0x55; 8], true).expect("callee cell");
+    let query = StateQuery {
+        regs: vec![RAX, SP],
+        mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 16 })],
+    };
+    let mut whole = IrEvalMachine::new(contract(), (&map, &*FLAT), seed.clone()).expect("whole");
+    let whole_stop = whole.run(RunUntil::Exit).expect("whole run");
+    let whole_snap = whole.snapshot(&query).expect("whole snap");
+    assert_eq!(whole_snap.mem.read_exact(DATA, 8), Ok(0x99u64.to_le_bytes().to_vec()));
+    assert_eq!(whole_snap.mem.read_exact(DATA + 8, 8), Ok(0x11u64.to_le_bytes().to_vec()));
+
+    let mut stepped = IrEvalMachine::new(contract(), (&map, &*FLAT), seed).expect("stepped");
+    let mut saved = None;
+    let stepped_stop = loop {
+        let stop = stepped.run(RunUntil::Steps(1)).expect("step");
+        if saved.is_none() && stepped.state.callers.len() == 1 {
+            saved = Some(stepped.checkpoint().expect("mid-call checkpoint"));
+        }
+        if stop.reason != StopReason::StepLimit {
+            break stop;
+        }
+    };
+    let stepped_snap = stepped.snapshot(&query).expect("stepped snap");
+    assert_eq!(whole_stop.reason, stepped_stop.reason);
+    assert_eq!(whole_snap.regs, stepped_snap.regs);
+    assert_eq!(stepped_snap.mem.read_exact(DATA, 16), whole_snap.mem.read_exact(DATA, 16));
+
+    // Restore mid-call checkpoint and finish — architectural result must match.
+    stepped.restore(saved.expect("checkpoint")).expect("restore");
+    assert_eq!(stepped.run(RunUntil::Exit).expect("replay from checkpoint").reason, whole_stop.reason);
+    let restored_snap = stepped.snapshot(&query).expect("restored snap");
+    assert_eq!(whole_snap.regs, restored_snap.regs);
+    assert_eq!(restored_snap.mem.read_exact(DATA, 16), whole_snap.mem.read_exact(DATA, 16));
+
+    // Fault-before-commit & missing register: write after missing-reg read must never commit.
+    let bad = Binding { id: ValueId(0), width: Width::B64 };
+    let fault_prog = program(
+        vec![
+            Inst { op: Op::ReadReg(RegId(1), Width::B64), results: vec![bad], args: vec![] },
+            write_inst(DATA, Operand::Value(bad.id)),
+        ],
+        Term::Return(vec![]),
+    );
+    let mut fm_full = IrEvalMachine::new(contract(), (&fault_prog, &*FLAT), initial(ENTRY)).expect("fault full");
+    let mut fm_step = IrEvalMachine::new(contract(), (&fault_prog, &*FLAT), initial(ENTRY)).expect("fault step");
+    assert_eq!(fm_full.run(RunUntil::Exit).expect("full fault").reason, StopReason::Fault(FaultKind::MissingRegister(RegId(1))));
+    assert_eq!(fm_step.run(RunUntil::Steps(1)).expect("step fault").reason, StopReason::Fault(FaultKind::MissingRegister(RegId(1))));
+    assert_eq!(fm_full.snapshot(&StateQuery { mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })], ..Default::default() }).expect("full mem").mem.read_exact(DATA, 8), Ok(vec![0x44; 8]));
+    assert_eq!(fm_step.snapshot(&StateQuery { mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })], ..Default::default() }).expect("step mem").mem.read_exact(DATA, 8), Ok(vec![0x44; 8]));
+
+    // Delayed transfer (MIPS delay slot): single-stepped vs full run agree on final architectural state.
+    let mips = ImageContract { target: MachineTarget::MIPS_O32, ..contract() };
+    let base = Coord { context: 0, addr: 0x100 };
+    let lift_mips = |addr, words: &[u32]| {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words { bytes.extend_from_slice(&w.to_be_bytes()); }
+        lifter(mips.target).lift(Window { address: Coord { context: 0, addr }.into(), bytes: &bytes }).expect("mips lift")
+    };
+    // b +8 (offset 1 from delay slot), addiu $v0, $zero, 7 in delay slot
+    let branch = lift_mips(base.addr, &[0x1000_0001, 0x2402_0007]);
+    let dest = Coord { context: 0, addr: base.addr + 8 };
+    let ret_word = lift_mips(dest.addr, &[0x03e0_0008, 0x0000_0000]); // jr $ra; nop
+    let combined = BTreeMap::from([(base, branch), (dest, ret_word)]);
+    let r2 = RegId(2);
+    let ra = RegId(31);
+    let mips_seed = sparse(base, [(r2, Bits::from_u64(Width::B64, 0)), (ra, Bits::from_u64(Width::B64, 0x400))]);
+    let mips_query = StateQuery { regs: vec![r2, arch_common::registers::mips::PC], mem_spans: vec![] };
+    let mut mw = IrEvalMachine::new(mips.clone(), (&combined, &*FLAT), mips_seed.clone()).expect("mips whole");
+    let mut ms = IrEvalMachine::new(mips, (&combined, &*FLAT), mips_seed).expect("mips step");
+    let mw_stop = mw.run(RunUntil::Exit).expect("mips full");
+    let ms_stop = loop {
+        let stop = ms.run(RunUntil::Steps(1)).expect("mips tick");
+        if stop.reason != StopReason::StepLimit { break stop; }
+    };
+    let mw_snap = mw.snapshot(&mips_query).expect("mw");
+    let ms_snap = ms.snapshot(&mips_query).expect("ms");
+    assert_eq!(mw_stop.reason, ms_stop.reason);
+    assert_eq!(mw_snap.regs[&r2].low_u64(), 7, "delay slot addiu $v0, $zero, 7 must execute");
+    assert_eq!(mw_snap.regs[&arch_common::registers::mips::PC].low_u64(), 0x400);
+    assert_eq!(mw_snap.regs, ms_snap.regs);
+}
+
+#[test]
+fn apply_redirect_clears_mixed_native_and_ir_stack_and_checkpoint_restores_both() {
+    // Lifted x86 `call +0x10` (Caller::Native) -> standalone IR callee (Caller::Ir) -> leaf -> redirect!
+    let native_entry = ENTRY;
+    let ir_callee = Coord { context: 0, addr: ENTRY.addr + 0x15 };
+    let leaf = Coord { context: 0, addr: ENTRY.addr + 0x40 };
+    let redirect = Coord { context: 0, addr: ENTRY.addr + 0x60 };
+    let call_bytes = [0xe8, 0x10, 0x00, 0x00, 0x00]; // call rel32 -> ENTRY + 0x15
+    let native_lift = lifter(MachineTarget::X86_SYSV)
+        .lift(Window { address: native_entry.into(), bytes: &call_bytes })
+        .expect("lifted x86 call");
+    let native_resume = Coord { context: 0, addr: ENTRY.addr + 5 };
+    let ir_body = Function {
+        name: "ir_callee".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![
+            Block {
+                params: vec![],
+                insts: vec![],
+                term: Term::Call {
+                    context: n(Width::B32, 0),
+                    target: n(Width::B64, leaf.addr),
+                    continuation: Edge { block: BlockId(1), args: vec![] },
+                },
+            },
+            Block {
+                params: vec![],
+                insts: vec![write_inst(DATA, n(Width::B64, 0xbeef))],
+                term: Term::Return(vec![]),
+            },
+        ],
+    };
+    let leaf_body = Function {
+        name: "leaf".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA + 8, n(Width::B64, 0x22))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let resume_body = Function {
+        name: "resume".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA, n(Width::B64, 0xface))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let redirect_body = Function {
+        name: "redirect".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            insts: vec![write_inst(DATA, n(Width::B64, 0x77))],
+            term: Term::Return(vec![]),
+        }],
+    };
+    let loader = |at: Coord| -> Option<IrUnit<'_>> {
+        if at == native_entry { return Some(IrUnit::lifted(&native_lift, &FLAT)); }
+        if at == ir_callee { return Some(IrUnit::standalone(&ir_body, &FLAT)); }
+        if at == leaf { return Some(IrUnit::standalone(&leaf_body, &FLAT)); }
+        if at == native_resume { return Some(IrUnit::standalone(&resume_body, &FLAT)); }
+        if at == redirect { return Some(IrUnit::standalone(&redirect_body, &FLAT)); }
+        None
+    };
+    let mut seed = initial(native_entry);
+    seed.mem.insert(DATA + 8, vec![0; 8], true).expect("leaf cell");
+    let mut m = IrEvalMachine::new(contract(), loader, seed).expect("machine");
+    // Advance until both Caller::Native and Caller::Ir are suspended on the unified stack.
+    for _ in 0..64 {
+        if m.state.callers.len() == 2 { break; }
+        let stop = m.run(RunUntil::Steps(1)).expect("step");
+        assert_eq!(stop.reason, StopReason::StepLimit, "unexpected stop at callers={}: {stop:?}", m.state.callers.len());
+    }
+    assert_eq!(m.state.callers.len(), 2);
+    assert!(matches!(m.state.callers[0], Caller::Native { .. }));
+    assert!(matches!(m.state.callers[1], Caller::Ir(_)));
+    let cp = m.checkpoint().expect("mixed-stack checkpoint");
+    m.apply(&StateDelta {
+        regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, redirect.addr))].into(),
+        ..StateDelta::default()
+    }).expect("redirect mixed stack");
+    assert!(m.state.callers.is_empty());
+    assert_eq!(m.run(RunUntil::Exit).expect("run redirect").reason, StopReason::Exited(0));
+    let mem_q = StateQuery { mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 16 })], ..Default::default() };
+    assert_eq!(m.snapshot(&mem_q).expect("redirected mem").mem.read_exact(DATA, 8), Ok(0x77u64.to_le_bytes().to_vec()));
+
+    // Restoring the checkpoint reinstates both suspended callers and executes leaf -> ir_callee -> native_resume.
+    m.restore(cp).expect("restore mixed stack");
+    assert_eq!(m.state.callers.len(), 2);
+    let stop = m.run(RunUntil::Exit).expect("run restored mixed stack");
+    assert_eq!(stop.reason, StopReason::Exited(0));
+    let restored_mem = m.snapshot(&mem_q).expect("restored mem");
+    assert_eq!(restored_mem.mem.read_exact(DATA + 8, 8), Ok(0x22u64.to_le_bytes().to_vec()));
+    assert_eq!(restored_mem.mem.read_exact(DATA, 8), Ok(0xfaceu64.to_le_bytes().to_vec()));
+}
