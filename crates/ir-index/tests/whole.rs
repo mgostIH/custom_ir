@@ -460,7 +460,7 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
 
     let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
     let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
-    let table = ir_index::ReuseTable { fingerprint: "observations".into(), schedule: products.schedule.clone(),
+    let table = ir_index::ReuseTable { fingerprint: "observations".into(), schedule: products.schedule,
         components, evicted: products.evicted, evaluations_refused: products.evaluations_refused, leaf: None };
     let (again, replay, replayed) = build(Some(&table))?;
     assert_eq!(replay.reused_sccs, 2);
@@ -516,7 +516,7 @@ fn unmodeled_host_union_survives_replay_export_and_link_without_an_architectural
     assert!(local.local().unmodeled_here && local.machine().effects.host_observer && !local.machine().effects.arch_host_observer, "{local:?}");
     let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
     let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
-    let table = ir_index::ReuseTable { fingerprint: "unmodeled".into(), schedule: products.schedule.clone(),
+    let table = ir_index::ReuseTable { fingerprint: "unmodeled".into(), schedule: products.schedule,
         components, evicted: products.evicted, evaluations_refused: products.evaluations_refused, leaf: None };
     let (again, replay, replayed) = build(compact, Some(&table))?;
     assert_eq!(replay.reused_sccs, 1);
@@ -3689,7 +3689,7 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     // An older analysis can have the same reuse fingerprint but different
     // component digests. Never replay its collected facts under the new key.
     let mut stale = table(&records);
-    for component in &mut stale.components { component.digest = "0".repeat(40); }
+    for component in &mut stale.components { component.digest = [0; 32]; }
     let (fresh, profile, rebuilt) = reuse_build(&host, &v1, None, Some(&stale))?;
     assert_eq!((fresh, rebuilt), (rows.clone(), records.clone()));
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, false));
@@ -3883,7 +3883,7 @@ fn synthetic_diamond_recursive_scc_and_failure_match_across_jobs_and_reuse() -> 
         let mut index = cause_index(rows);
         index.reuse = Some(ir_index::ReuseTable {
             fingerprint: "r49-det".into(),
-            schedule: products.schedule.clone(),
+            schedule: products.schedule,
             components: products.components.clone(),
             evicted: products.evicted,
             evaluations_refused: products.evaluations_refused,

@@ -40,13 +40,13 @@ pub fn summarize_region(
 /// parameter-access witnesses are those of the callee's reachable part.
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_region_with_variants(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
     imports: &ImportedEffects,
     variants: Option<&Variants>,
     transfers: &Transfers,
-    sources: &BTreeMap<Address, Provenance>,
+    sources: &dyn crate::body::BodyTable<Provenance>,
     limits: DelegationLimits,
 ) -> Result<RegionEffects, String> {
     region(functions, analysis, abi, Imports { generic: imports, variants }, transfers, sources, limits, true)
@@ -76,12 +76,12 @@ pub fn summarize_variant(
 
 #[allow(clippy::too_many_arguments)]
 fn region(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
     imports: Imports<'_>,
     transfers: &Transfers,
-    sources: &BTreeMap<Address, Provenance>,
+    sources: &dyn crate::body::BodyTable<Provenance>,
     limits: DelegationLimits,
     grounded: bool,
 ) -> Result<RegionEffects, String> {

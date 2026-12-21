@@ -212,7 +212,7 @@ pub fn declaration_identities(
 /// annotations could not be written.
 pub fn header_preflight(header: &super::Header, project: Option<&Project>) -> Result<(), String> {
     if project.is_some_and(|p| p.receipt_package.is_some()) {
-        return Err("Schema V30 cannot persist receipt-assisted analysis; use an original-body project for indexing".into());
+        return Err(format!("Schema V{} cannot persist receipt-assisted analysis; use an original-body project for indexing", crate::CURRENT_SCHEMA_VERSION));
     }
     Index::header_fits(header, &annotations(project), 0)
 }
@@ -426,15 +426,21 @@ impl IndexOptions {
         #[cfg(not(unix))]
         let file = ();
         let semantic = &header.semantic_contract;
-        let mut digest = arch_common::sha256::Sha256::new();
-        use std::io::Write as _;
-        writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
-        let obs_descriptor = semantic.assumptions.observation_descriptor();
-        serde_json::to_writer(&mut digest, &(
-            &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
-            semantic.admission.code_sha256, semantic.admission.split_views_sha256, &obs_descriptor,
-        )).map_err(|error| error.to_string())?;
-        let fingerprint = arch_common::image_sha1(&digest.finish()).iter().map(|byte| format!("{byte:02x}")).collect();
+        // Keep native path bytes distinct even when both paths would render
+        // with the same replacement characters. Hex is only the archive key.
+        let digest = crate::session::sha256::serialized((
+            "custom-ir-reuse-contract-v1",
+            (exe.as_os_str().as_encoded_bytes(), meta.len(), modified, file),
+            (&semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement,
+                semantic.assumptions, semantic.admission.code_sha256, semantic.admission.split_views_sha256,
+                semantic.assumptions.observation_descriptor()),
+        ));
+        let mut fingerprint = String::with_capacity(2 * digest.len());
+        for byte in digest {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            fingerprint.push(char::from(HEX[usize::from(byte >> 4)]));
+            fingerprint.push(char::from(HEX[usize::from(byte & 15)]));
+        }
         // Bind the file before starting discovery, not on the reader thread.
         let old = self.reuse_index.as_ref().map(|path| {
             let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1068,6 +1074,7 @@ mod tests {
             contracts: vec!["display description".into()],
         };
         let plain = options.reuse(&header)?.fingerprint;
+        assert!(plain.as_ref().is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())));
         header.contracts = vec!["reworded".into()];
         header.semantic_contract.proved.push(EntryIdentity { entry: Pc(0, 0x100), sha1: "1".repeat(40) });
         assert_eq!(options.reuse(&header)?.fingerprint, plain);

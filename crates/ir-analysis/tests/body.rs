@@ -151,6 +151,23 @@ fn facts_refuse_a_different_body_at_the_same_address() -> TestResult {
 }
 
 #[test]
+fn identity_ignores_symbols_and_independent_source_allocations() -> TestResult {
+    let make = |name| {
+        let mut f = parse(IR)?;
+        f.name = name;
+        CanonicalBody::new(A, f, Provenance::from([(Site::Term(ENTRY), bundle(A.pc))]))
+            .map_err(Box::<dyn std::error::Error>::from)
+    };
+    let original = make("one".into())?;
+    let renamed = make("two".into())?;
+    assert_eq!(original.id(), renamed.id());
+    assert_eq!(renamed.function().name, "two");
+    let module = analyze_module(vec![original], &AAPCS, 100_000, FrameContract::default(), &[])?;
+    module.analyzed_body(A).ok_or("missing analyzed body")?.verify_owner(&renamed)?;
+    Ok(())
+}
+
+#[test]
 fn identity_includes_the_canonical_map() -> TestResult {
     let function = parse(IR)?;
     let provenance = Provenance::from([(Site::Term(ENTRY), bundle(A.pc))]);

@@ -150,25 +150,17 @@ impl ReuseMisses {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InputDigests {
-    pub body: String,
-    pub contract: String,
-    pub declaration: String,
-    pub callee: String,
-    pub specialization: String,
-    pub evidence: String,
+    pub body: [u8; 32],
+    pub contract: [u8; 32],
+    pub declaration: [u8; 32],
+    pub callee: [u8; 32],
+    pub specialization: [u8; 32],
+    pub evidence: [u8; 32],
 }
 
 impl InputDigests {
-    pub fn digest(&self) -> String {
-        let mut bytes = [0; 6 * 40];
-        for (out, digest) in bytes.as_chunks_mut::<40>().0.iter_mut().zip(self.parts()) {
-            out.copy_from_slice(digest.as_bytes());
-        }
-        hex_sha1(&bytes)
-    }
-
-    fn parts(&self) -> [&str; 6] {
-        [&self.body, &self.contract, &self.declaration, &self.callee, &self.specialization, &self.evidence]
+    pub fn digest(&self) -> [u8; 32] {
+        crate::session::sha256::serialized(("custom-ir-scc-inputs-v1", self))
     }
 
     fn difference(&self, old: &Self) -> Miss {
@@ -191,8 +183,8 @@ pub(super) fn saved_mask(abi: &arch_common::Abi<'_>, preserves: impl Fn(ir_core:
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SccRecord {
-    /// SHA-1 (hex) of everything the component's analysis read.
-    pub digest: String,
+    /// Tagged SHA-256 of everything the component's analysis read.
+    pub digest: [u8; 32],
     pub(super) inputs: InputDigests,
     pub(super) members: Vec<MemberRecord>,
     /// What its members' call sites told each callee, merged.
@@ -229,11 +221,11 @@ impl SccRecord {
     pub(crate) fn validate_with_model(
         &self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>, conservative: bool,
     ) -> Result<(), String> {
-        if !self.inputs.parts().into_iter().all(crate::is_sha1) || self.digest != self.inputs.digest() {
+        if self.digest != self.inputs.digest() {
             return Err("a component record's input digests do not match its digest".into());
         }
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
-            return Err(format!("component record {} lists no members, or not in order", self.digest));
+            return Err("component record lists no members, or not in order".into());
         }
         if self.members.iter().any(|m| m.row.authority().is_restricted())
             && (!self.members[0].row.authority().is_restricted() || self.members.iter().any(|m| m.export.is_some() || m.row.authority() != self.members[0].row.authority())
@@ -259,13 +251,13 @@ impl SccRecord {
             }
         }
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
-            code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
+            code.validate().map_err(|error| format!("component record: {error}"))?;
         }
         let joined = JoinedEvidence { unknown_callers: true, ..JoinedEvidence::default() };
         for member in &self.members {
             if member.returning_saved != 0 && (member.row.failure().is_some() || member.row.authority().is_restricted() || model.is_some_and(|(_, abi)|
                 member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
-                return Err(format!("invalid saved register proof in component {}", self.digest));
+                return Err(format!("invalid saved register proof at {}", member.row.entry));
             }
             member.row.validate_types()?;
             member.row.validate_accesses(model)?;
@@ -281,18 +273,18 @@ impl SccRecord {
             if !member.row.call_facts().computed.is_empty() {
                 let blocks = member.code.as_ref().ok_or("computed arguments without call evidence")?.computed_blocks();
                 if member.row.call_facts().computed.iter().any(|(b,_)| !blocks.contains(b)) {
-                    return Err(format!("computed argument on a non-call block in component {}",self.digest));
+                    return Err(format!("computed argument on a non-call block at {}", member.row.entry));
                 }
             }
             if member.row.failure().is_some() {
                 if !member.row.call_facts().is_empty() || !member.row.local().delegated_accesses.is_empty() {
-                    return Err(format!("failed component {} carries call facts or delegations", self.digest));
+                    return Err(format!("failed component member {} carries call facts or delegations", member.row.entry));
                 }
             } else {
                 for (block, edge) in &member.edges {
                     if edge.kind.is_direct() && let Some(block) = block
                         && !member.row.has_call(block.0, edge.target, Some(edge.source)) {
-                        return Err(format!("disconnected direct edge in component {}", self.digest));
+                        return Err(format!("disconnected direct edge at {}", member.row.entry));
                     }
                 }
             }
@@ -301,14 +293,14 @@ impl SccRecord {
             if member.edges.iter().map(|(_, edge)| edge)
                 .any(|edge| !edge.validate_args(member.row.failure().is_some(), model))
             {
-                return Err(format!("invalid direct call-site arguments in component {}", self.digest));
+                return Err(format!("invalid direct call-site arguments at {}", member.row.entry));
             }
             if member.row.failure().is_some() && (member.export.is_some() || member.code.is_some()) {
                 return Err("failed component carries a successful analysis product".into());
             }
             if let Some(export) = &member.export {
                 if export.flow.is_some() {
-                    return Err(format!("post-join export flow in component {}", self.digest));
+                    return Err(format!("post-join export flow at {}", member.row.entry));
                 }
                 export.validate()?;
                 if conservative {
@@ -334,8 +326,8 @@ impl SccRecord {
         self.members.iter().map(|member| member.row.entry)
     }
 
-    pub(super) fn compare(&self, inputs: &InputDigests, digest: &str) -> Result<&Self, Miss> {
-        if self.digest == digest && self.inputs == *inputs {
+    pub(super) fn compare(&self, inputs: &InputDigests, digest: &[u8; 32]) -> Result<&Self, Miss> {
+        if self.digest == *digest && self.inputs == *inputs {
             Ok(self)
         } else {
             Err(inputs.difference(&self.inputs))
@@ -372,10 +364,5 @@ impl Passed {
         let value = self.value.filter(|v| *v != AbsVal::top(v.width())).and_then(|v| crate::RegisterFact::new(self.register,v));
         (self.block.0,self.callee.into(),self.register,value)
     }
-}
-
-/// The digest of a byte string, as lowercase hex.
-pub(super) fn hex_sha1(bytes: &[u8]) -> String {
-    arch_common::image_sha1(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

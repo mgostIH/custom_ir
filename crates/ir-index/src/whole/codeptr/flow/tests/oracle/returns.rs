@@ -95,7 +95,7 @@ fn checked_installed_return_matrix() -> Result<(),Box<dyn std::error::Error>> {
             assert_eq!(frames.pe_basis(&forged).err(),Some(Refusal::ImageMismatch));
         }
         let resolve = |mode| resolve_frames(&basis,&[(TABLE,&f.table)],Some(loader),&retired,mode);
-        assert!(resolve(FrameDestination::Persist).expect_err("unsupported persistence").contains("V30"));
+        assert!(resolve(FrameDestination::Persist).expect_err("unsupported persistence").contains("cannot represent checked crossing evidence"));
         let rows = resolve(FrameDestination::Transient)?;
         let row = rows.iter().find(|r| r.owner == at(OWNER) && r.site == Some(at(f.dispatch).into()))
             .unwrap_or_else(|| panic!("{name}: no paired dispatch: {rows:?}"));

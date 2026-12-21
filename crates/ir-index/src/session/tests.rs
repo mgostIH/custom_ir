@@ -321,9 +321,9 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache: format 12 (expected 13)");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&29u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&30u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
-    reject("unsupported index version 29 (expected 30)");
+    reject("unsupported index version 30 (expected 31)");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");
     reject("directory SHA-256 mismatch");
     let mut wrong_dir = valid.clone();
@@ -354,21 +354,21 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
 }
 
 #[test]
-fn v29_archive_is_rejected_by_index_and_workspace_readers() -> Result<(), Box<dyn std::error::Error>> {
+fn previous_archive_is_rejected_by_index_and_workspace_readers() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("old.ndjson.gz");
     let cache = dir.path().join("cache.qidx");
     let mut json = Vec::new();
     fixture().write(&mut json)?;
-    let v29 = std::str::from_utf8(&json)?.replacen("\"version\":30", "\"version\":29", 1);
+    let old = std::str::from_utf8(&json)?.replacen("\"version\":31", "\"version\":30", 1);
     let mut gzip = GzBuilder::new().write(fs::File::create(&source)?, Compression::fast());
-    std::io::Write::write_all(&mut gzip, v29.as_bytes())?;
+    std::io::Write::write_all(&mut gzip, old.as_bytes())?;
     gzip.finish()?;
-    let expected = "unsupported index version 29 (expected 30)";
-    assert_eq!(Index::read(v29.as_bytes()).expect_err("V29 JSON"), expected);
-    assert_eq!(Index::read(std::io::BufReader::new(fs::File::open(&source)?)).expect_err("V29 archive"), expected);
-    assert!(WorkspaceSession::open(&source).err().expect("V29 session").contains(expected));
-    assert!(WorkspaceSession::write_query_cache(&source, &cache).expect_err("V29 source").contains(expected));
+    let expected = "unsupported index version 30 (expected 31)";
+    assert_eq!(Index::read(old.as_bytes()).expect_err("V30 JSON"), expected);
+    assert_eq!(Index::read(std::io::BufReader::new(fs::File::open(&source)?)).expect_err("V30 archive"), expected);
+    assert!(WorkspaceSession::open(&source).err().expect("V30 session").contains(expected));
+    assert!(WorkspaceSession::write_query_cache(&source, &cache).expect_err("V30 source").contains(expected));
     Ok(())
 }
 

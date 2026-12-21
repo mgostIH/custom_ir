@@ -8,6 +8,7 @@ use ir_core::{provenance::SourceInst, text::parse};
 use std::sync::Arc;
 
 mod abstention;
+mod integrity;
 mod reuse_cone;
 
 #[test]
@@ -161,6 +162,17 @@ fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> R
     },None);
     let entries = BTreeMap::from([(owner,"owner".into()),(callee,"borrow".into())]);
     for jobs in [1,2] {
+        let mut reads = 0;
+        let options = BuildOptions { jobs, cache: CacheLimits::DISABLED, ..Default::default() };
+        let result = build_with_options(&entries, abi, &[], Limits::default(), options, |at| {
+            if at == owner {
+                reads += 1;
+                if reads == 2 { return Discovery::declared(at, caller.clone()); }
+            }
+            load(at)
+        });
+        assert!(result.is_err_and(|e| e.contains("body integrity error")));
+        assert_eq!(reads, 2, "loan classification must not retry a different input");
         for declared in [None, Some(&replacements)] {
             let options = BuildOptions { declared,jobs,discover:Some(Discoverer(&load)),..Default::default() };
             let (rows,_) = build_with_options(&entries,abi,&[],Limits::default(),options,load)?;
@@ -567,8 +579,8 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     let mut index = crate::tests::delegation_fixture();
     let mut components: Vec<_> = index.functions.iter().enumerate().map(|(i,row)| {
         let inputs = reuse::InputDigests {
-            body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
-            callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
+            body: [i as u8; 32], contract: [2; 32], declaration: [3; 32],
+            callee: [4; 32], specialization: [5; 32], evidence: [6; 32],
         };
         let edges: Vec<_> = row.joined().calls.iter().cloned().map(|edge| {
             let block = row.call_facts().direct.iter().find(|s| s.2 == Some(edge.source) && s.1 == edge.target).map(|s| BlockId(s.0));
@@ -581,7 +593,7 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     // The oversized dependency is reached through a forwarding relay.
     components[2].members[0].row.edit_identity().name = "x".repeat(crate::MAX_RECORD_BYTES);
     for c in &mut components { c.summary_digest = c.summary_digest(); }
-    index.reuse = Some(crate::ReuseTable { schedule: "a".repeat(40), components, ..Default::default() });
+    index.reuse = Some(crate::ReuseTable { schedule: [10; 32], components, ..Default::default() });
     let roundtrip = |index: &crate::Index| -> Result<Vec<Pc>,String> {
         let mut bytes = Vec::new();
         index.write(&mut bytes)?;
@@ -629,8 +641,8 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
             fixture
         };
         let inputs = reuse::InputDigests {
-            body: "1".repeat(40), contract: "2".repeat(40), declaration: "3".repeat(40),
-            callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
+            body: [1; 32], contract: [2; 32], declaration: [3; 32],
+            callee: [4; 32], specialization: [5; 32], evidence: [6; 32],
         };
         let mut record = SccRecord {
             digest: inputs.digest(), inputs,
@@ -645,9 +657,9 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
                 contracts: vec!["abi-v1".into()],
             },
             reuse: Some(crate::ReuseTable {
-                fingerprint: "f".into(), schedule: "1".repeat(40), evicted: false, evaluations_refused: false,
+                fingerprint: "f".into(), schedule: [1; 32], evicted: false, evaluations_refused: false,
                 leaf: Some(Box::new(crate::ReuseTable {
-                    fingerprint: "f".into(), schedule: "2".repeat(40), evaluations_refused: true,
+                    fingerprint: "f".into(), schedule: [2; 32], evaluations_refused: true,
                     components: vec![record.clone()], ..Default::default()
                 })),
                 components: vec![record],
@@ -668,7 +680,7 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
             let mut invalid = read.clone();
             let table = invalid.reuse.as_mut().expect("reuse table");
             match case {
-                0 => table.components[0].digest.clear(),
+                0 => table.components[0].digest[0] ^= 1,
                 1 => table.components[0].summary_digest[0] ^= 1,
                 2 => table.components.push(table.components[0].clone()),
                 _ => table.leaf.as_mut().expect("leaf").fingerprint.clear(),
@@ -687,7 +699,7 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
         assert_ne!(leaf.schedule, table.schedule);
         let shortened = text.replacen("\"components\":1", "\"components\":2", 1);
         assert_eq!(crate::Index::read(shortened.as_bytes()).expect_err("missing primary component"), "invalid leaf reuse table");
-        let bad_digest = text.replacen("\"body\":\"1111", "\"body\":\"0111", 1);
+        let bad_digest = text.replacen("\"body\":[1,1,1,", "\"body\":[0,1,1,", 1);
         assert_eq!(crate::Index::read(bad_digest.as_bytes()).expect_err("inconsistent component key"),
             "a component record's input digests do not match its digest");
         let current = crate::CURRENT_SCHEMA_VERSION;

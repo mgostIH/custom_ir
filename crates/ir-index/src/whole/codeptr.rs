@@ -356,7 +356,7 @@ pub(super) fn collect(
     entry: Address,
     f: &Function,
     analysis: &Analysis,
-    sources: &BTreeMap<Address, Provenance>,
+    sources: &dyn ir_analysis::body::BodyTable<Provenance>,
     shared: &Shared<'_, '_>,
     discovery: Discovered,
     dispatch_loads: &BTreeMap<ir_core::ast::ValueId, (u64, bool)>,

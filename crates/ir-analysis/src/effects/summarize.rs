@@ -355,7 +355,7 @@ pub(super) fn summarize_impl<'a>(
     abi: &Abi<'_>,
     imports: Option<Imports<'_>>,
     transfers: &Transfers,
-    sources: Option<&BTreeMap<Address, Provenance>>,
+    sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     memory: MemoryContract,
 ) -> Result<Run<'a>, String> {
     summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None))
@@ -367,7 +367,7 @@ fn summarize_bodies<'a>(
     abi: &Abi<'_>,
     imports: Option<Imports<'_>>,
     transfers: &Transfers,
-    sources: Option<&BTreeMap<Address, Provenance>>,
+    sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     (memory, detached): (MemoryContract, Option<Address>),
 ) -> Result<Run<'a>, String> {
     let keep_origins = imports.is_none();

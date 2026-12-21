@@ -22,6 +22,28 @@ pub(in crate::whole) struct DigestContext<'a, 'options, 'bytes> {
     pub(in crate::whole) track_sizes: bool,
 }
 
+/// Each field is a self-delimiting tagged tuple. As for summary_digest,
+/// stream only typed, ordered evidence, never rendered IR or Rust diagnostics.
+struct Inputs(arch_common::sha256::Sha256);
+
+impl Inputs {
+    fn new(domain: &str) -> Self {
+        let mut h = Self(arch_common::sha256::Sha256::new());
+        h.field("custom-ir-scc-v1", domain);
+        h
+    }
+
+    fn field(&mut self, tag: &str, value: impl Serialize) {
+        serde_json::to_writer(&mut self.0, &(tag, value)).expect("ordered index evidence serializes");
+    }
+
+    fn finish(self) -> [u8; 32] { self.0.finish() }
+}
+
+fn lane(key: Key) -> (u16, u16, (u64, u64)) {
+    (key.reg.0, key.width.bits(), key.bounds())
+}
+
 pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Digests, String> {
     let DigestContext { fingerprint, options, abi, limits, catalog, addresses, graph, through, demands,
         bounded_returns, rejected_seeds, trampolines, linked_tables, image, initial_data, numeric,
@@ -35,116 +57,90 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
     let declared_body = |entry: &Address| declared.is_some_and(|bodies| bodies.contains_key(entry));
-    Ok(match fingerprint {
-        Some(fingerprint) => {
-            use std::fmt::Write as _;
-            let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v4/param-fields-v3/canonical-calls-v2/numeric-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
-                 {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
-                abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
-                abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
-                abi.return_address, abi.args, abi.results, abi.callee_saved, abi.fp_args, abi.fp_results, abi.arg_banks,
-            ).as_bytes());
-            // These inputs are shared by all regions. Hash the normalized
-            // byte ranges that analysis actually sees, not the caller's ordering.
-            let mut evidence = format!("{addresses:?}\n{rejected_seeds:?}\n{trampolines:?}\n{}", leaf_vtables.is_some()).into_bytes();
-            evidence.push(u8::from(layout_loader.is_some()));
-            evidence.extend(format!("\nimage-bindings-v2 {elf_imports:?} {guard_dispatch:?}\n").bytes());
-            serde_json::to_writer(&mut evidence, &(data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables))
-                .map_err(|e| e.to_string())?;
-            for ranges in [image, initial_data, numeric] {
-                evidence.push(u8::from(ranges.is_some()));
-                let ranges = ranges.map_or(&[][..], ReadOnlyImage::ranges);
-                evidence.extend((ranges.len() as u64).to_le_bytes());
-                for &(base, bytes) in ranges {
-                    evidence.extend(base.to_le_bytes());
-                    evidence.extend((bytes.len() as u64).to_le_bytes());
-                    evidence.extend(arch_common::image_sha1(bytes));
+    let Some(fingerprint) = fingerprint else { return Ok(Vec::new()) };
+    let context = ir_analysis::AnalysisContext::from_image(abi, frame_contract, &ir_passes::CANONICAL,
+        None, ir_analysis::BodyView::Canonical);
+    let contract = crate::session::sha256::serialized(("custom-ir-scc-contract-v1", fingerprint,
+        context.digest(), private_stack_values, track_sizes, delegation.region_work, delegation.root_work,
+        max_region_nodes, limits.max_functions, limits.max_blocks_per_function, limits.max_indirect_targets, coverage));
+    let mut global = Inputs::new("global");
+    global.field("roots", (addresses, rejected_seeds));
+    for (entry, trampoline) in trampolines {
+        let i = directory.function_index(*entry).expect("catalog trampoline");
+        global.field("trampoline", (entry, trampoline.register, catalog[i].body.as_ref().map(BodyStore::binding)));
+    }
+    global.field("loader", (leaf_vtables.is_some(), layout_loader.is_some(), elf_imports, guard_dispatch,
+        data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables));
+    for (tag, ranges) in [("image", image), ("initial", initial_data), ("numeric", numeric)] {
+        global.field(tag, (ranges.is_some(), ranges.and_then(|r| arch_common::sha256::readonly_spans(r.ranges().iter().copied()))));
+    }
+    let global = global.finish();
+    let mut digests = Digests::with_capacity(components.len());
+    let mut sorted = Vec::new();
+    let mut imports = BTreeMap::new();
+    for (id, members) in components.iter().enumerate() {
+        let component_id = directory.component_id(id);
+        let mut body = Inputs::new("body");
+        let mut declaration = Inputs::new("declaration");
+        let mut callee = Inputs::new("callee");
+        let mut specialization = Inputs::new("specialization");
+        let mut evidence = Inputs::new("evidence");
+        evidence.field("global", (global, directory.static_only(component_id)));
+        sorted.clear();
+        sorted.extend(members.iter().copied());
+        sorted.sort_unstable();
+        for &i in &sorted {
+            let (a, item) = (addresses[i], &catalog[i]);
+            let binding = item.body.as_ref().map(BodyStore::binding);
+            if declared_body(&a) {
+                declaration.field("member", (a, binding, declared_allocators.and_then(|m| m.get(&a))));
+            } else {
+                body.field("member", (a, binding));
+            }
+            evidence.field("member", (a, &item.analysis, &item.direct, &item.dead, &through[i], &item.code_discovery,
+                item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a))));
+            for edge in &item.edges {
+                evidence.field("edge", (edge.site, edge.folded_call, &edge.wire));
+            }
+            for (block, verdict) in bounded_returns.get(&a).into_iter().flatten() {
+                evidence.field("link-loan", (block, verdict.as_ref().map(|ret| ret.scratch)));
+            }
+            specialization.field("demand", (a, demands[i].candidate()));
+            for key in demands[i].requests() {
+                specialization.field("request", lane(key));
+            }
+            for &(_, target) in &item.direct {
+                if directory.function_index(target).is_some() { continue; }
+                if let Some((summary, places)) = linked.and_then(|bound| bound.get(&target)) {
+                    // A shared library summary can be referenced by thousands of sites.
+                    let hash = imports.entry(target).or_insert_with(|| crate::session::sha256::serialized((
+                        "custom-ir-linked-v1", summary, places, linked_source(target),
+                        options.linked_entries.and_then(|entries| entries.get(&target)),
+                    )));
+                    callee.field("linked", (target, hash));
+                } else {
+                    callee.field("external", target);
                 }
             }
-            let global_evidence = reuse::hex_sha1(&evidence);
-            let mut digests: Vec<(reuse::InputDigests, String)> = Vec::with_capacity(components.len());
-            let (mut body, mut declaration, mut callee, mut specialization) =
-                (String::new(), String::new(), String::new(), String::new());
-            let mut evidence = String::new();
-            let mut sorted = Vec::new();
-            // The same library summary may be imported by thousands of sites.
-            // Hash its full canonical payload once, not once per reference.
-            let mut imports = BTreeMap::new();
-            for (id, members) in components.iter().enumerate() {
-                let component_id = directory.component_id(id);
-                let _ = writeln!(evidence, "{global_evidence} {:?}", directory.static_only(component_id));
-                sorted.clear();
-                sorted.extend(members.iter().copied());
-                sorted.sort_unstable();
-                for &i in &sorted {
-                    let (a, item) = (addresses[i], &catalog[i]);
-                    let declared = declared_body(&a);
-                    if declared {
-                        let op = declared_allocators.and_then(|m| m.get(&a));
-                        let _ = writeln!(declaration, "{a:?} {:?} {op:?}", item.content);
-                    } else {
-                        let _ = writeln!(body, "{a:?} {:?}", item.content);
-                    }
-                    let wire = serde_json::to_string(&item.analysis).map_err(|e| e.to_string())?;
-                    let _ = writeln!(evidence, "machine-calls-v2 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
-                        item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
-                        item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
-                    for edge in &item.edges {
-                        let _ = writeln!(evidence, "{:?} {:?}", edge.site, edge.wire);
-                    }
-                    if let Some(exits) = bounded_returns.get(&a) { let _ = writeln!(evidence, "link-loans {exits:?}"); }
-                    // Incoming requests affect the variants it publishes.
-                    let _ = write!(specialization, "{a:?} {}", demands[i].candidate());
-                    for key in demands[i].requests() {
-                        let _ = write!(specialization, " {key:?}");
-                    }
-                    specialization.push('\n');
-                    for &(_, target) in &item.direct {
-                        if directory.function_index(target).is_some() { continue; }
-                        let _ = match linked.and_then(|bound| bound.get(&target)) {
-                            Some((summary, places)) => {
-                                let hash = imports.entry(target).or_insert_with(|| {
-                                    crate::session::sha256::serialized((summary, places))
-                                });
-                                writeln!(callee, "linked {target:?} {hash:?} {:?}", linked_source(target))
-                            }
-                            None => writeln!(callee, "external {target:?}"),
-                        };
-                    }
-                }
-                for &dependency in &component_callees[id] {
-                    let _ = writeln!(callee, "callee {}", digests[dependency].1);
-                }
-                // The variants its callees built stay resident while it is analyzed.
-                let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied()
-                    .filter(|&j| directory.component_of(j).expect("callee has a component") != component_id).collect();
-                for j in callees {
-                    let resident: Vec<Key> = demands[j].keys().collect();
-                    if !resident.is_empty() {
-                        let _ = writeln!(specialization, "resident {:?} {resident:?}", addresses[j]);
-                    }
-                }
-                let inputs = reuse::InputDigests {
-                    body: reuse::hex_sha1(body.as_bytes()),
-                    contract: contract.clone(),
-                    declaration: reuse::hex_sha1(declaration.as_bytes()),
-                    callee: reuse::hex_sha1(callee.as_bytes()),
-                    specialization: reuse::hex_sha1(specialization.as_bytes()),
-                    evidence: reuse::hex_sha1(evidence.as_bytes()),
-                };
-                let digest = inputs.digest();
-                digests.push((inputs, digest));
-                body.clear();
-                declaration.clear();
-                callee.clear();
-                specialization.clear();
-                evidence.clear();
-            }
-            digests
         }
-        None => Vec::new(),
-    })
+        for &dependency in &component_callees[id] {
+            callee.field("component", digests[dependency].1);
+        }
+        let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied()
+            .filter(|&j| directory.component_of(j).expect("callee has a component") != component_id).collect();
+        for j in callees {
+            for key in demands[j].keys() {
+                specialization.field("resident", (addresses[j], lane(key)));
+            }
+        }
+        let inputs = reuse::InputDigests {
+            body: body.finish(), contract, declaration: declaration.finish(), callee: callee.finish(),
+            specialization: specialization.finish(), evidence: evidence.finish(),
+        };
+        let digest = inputs.digest();
+        digests.push((inputs, digest));
+    }
+    Ok(digests)
 }
 
 pub(in crate::whole) struct ReplayContext<'a> {
@@ -160,7 +156,7 @@ pub(in crate::whole) struct ReplayContext<'a> {
 }
 
 pub(in crate::whole) struct PreparedReplay<'a> {
-    pub(in crate::whole) schedule: Option<String>,
+    pub(in crate::whole) schedule: Option<[u8; 32]>,
     pub(in crate::whole) call_sites: CallSites,
     pub(in crate::whole) plan: Vec<Result<&'a SccRecord, reuse::Miss>>,
     pub(in crate::whole) replayed_lookups: usize,
@@ -177,8 +173,9 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
     // Every component's digest in analysis order, failed ones too: two
     // builds with the same schedule analyze the same inputs in the same order.
     let schedule = fingerprint.map(|_| {
-        let text: String = digests.iter().map(|(_, digest)| digest.as_str()).collect();
-        reuse::hex_sha1(text.as_bytes())
+        let mut schedule = Inputs::new("schedule");
+        for (_, digest) in digests { schedule.field("component", digest); }
+        schedule.finish()
     });
     use reuse::Miss;
     // All component workers can resolve imported call identities without

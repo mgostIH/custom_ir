@@ -37,13 +37,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
-    hash::{Hash, Hasher},
+    sync::Arc,
 };
 
-use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress, Sha1};
+use arch_common::Abi;
+use crate::encoding::Encoder;
 use ir_core::{
     ast::{BlockId, Function, ValueId},
-    provenance::{Address, Bundle, Provenance, Site},
+    provenance::{Address, Bundle, ExitRole, Provenance, Site, SiteOrigin},
     verified::{OwnedVerifiedFunction, VerifyError},
 };
 use ir_passes::{ObservationContract, ReadOnlyImage};
@@ -52,18 +53,6 @@ use crate::{
     Analysis, AnalysisError, CallInfo, ConstantAccess, ImmutableLiteral, Node, Signature, StridedAccess, frame,
     module, value,
 };
-
-struct Sha1Hasher(Sha1);
-
-impl Hasher for Sha1Hasher {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        unreachable!("use finish_digest instead")
-    }
-}
 
 /// Which IR representation an analysis consumed.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -91,7 +80,7 @@ impl BodyView {
 /// frame contract, memory contract, read-only image, or view is never conflated.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AnalysisContext {
-    digest: [u8; 20],
+    digest: [u8; 32],
 }
 
 impl AnalysisContext {
@@ -103,211 +92,110 @@ impl AnalysisContext {
         image: Option<&ReadOnlyImage<'_>>,
         view: BodyView,
     ) -> Self {
-        let mut h = Sha1::new();
-        hash_abi(&mut h, abi);
-        hash_contracts(&mut h, frame_contract, observation, view);
-        match image {
-            None => h.update_u8(0),
-            Some(img) => {
-                h.update_u8(1);
-                h.update_u64(img.ranges().len() as u64);
-                for &(base, bytes) in img.ranges() {
-                    h.update_u64(base);
-                    h.update_bytes(bytes);
-                }
-            }
-        }
-        Self { digest: h.finish() }
+        let mut e = Encoder::domain(b"custom-ir-analysis-context-v1");
+        e.bytes(abi.name.as_bytes());
+        e.bytes(crate::receipt::abi_key(abi, &[]).bytes());
+        e.tag(match frame_contract {
+            frame::FrameContract::AbiPrivateLocals => 0,
+            frame::FrameContract::StrictFlatMemory => 1,
+        });
+        e.bytes(&observation.descriptor());
+        e.tag(view.tag());
+        e.option(image, |e, img| e.seq(img.ranges(), |e, &(base, bytes)| {
+            e.u64(base);
+            e.bytes(bytes);
+        }));
+        Self { digest: e.digest() }
     }
 
-    pub fn digest(&self) -> &[u8; 20] {
-        &self.digest
-    }
+    pub fn digest(&self) -> &[u8; 32] { &self.digest }
 }
 
-fn hash_abi(h: &mut Sha1, abi: &Abi<'_>) {
-    h.update_bytes(abi.name.as_bytes());
-    h.update_u32(u32::from(abi.stack_pointer.0));
-    match abi.program_counter {
-        None => h.update_u8(0),
-        Some(pc) => {
-            h.update_u8(1);
-            h.update_u32(u32::from(pc.0));
-        }
-    }
-    h.update_u32(u32::from(abi.stack_alignment));
-    match abi.entry_stack {
-        None => h.update_u8(0),
-        Some(c) => {
-            h.update_u8(1);
-            h.update_u32(u32::from(c.modulus));
-            h.update_u32(u32::from(c.residue));
-        }
-    }
-    hash_regs(h, abi.open_call_flags);
-    h.update_u32(u32::from(abi.call_return_stack_adjust));
-    h.update_u32(u32::from(abi.call_stack_home));
-    h.update_u32(u32::from(abi.pointer_width.bits()));
-    match abi.pointer_displacement {
-        PointerDisplacement::Native => h.update_u8(0),
-        PointerDisplacement::SignExtended(width) => {
-            h.update_u8(1);
-            h.update_u32(u32::from(width.bits()));
-        }
-    }
-    match abi.return_address {
-        ReturnAddress::None => h.update_u8(0),
-        ReturnAddress::Stack { context, endian } => {
-            h.update_u8(1);
-            h.update_u32(context.0);
-            h.update_u8(match endian {
-                ir_core::ast::Endian::Little => 0,
-                ir_core::ast::Endian::Big => 1,
-            });
-        }
-        ReturnAddress::Link { reg, contexts } => {
-            h.update_u8(2);
-            h.update_u32(u32::from(reg.0));
-            h.update_u64(contexts.len() as u64);
-            for ctx in contexts {
-                h.update_u32(ctx.0);
-            }
-        }
-        ReturnAddress::Interwork { reg } => {
-            h.update_u8(3);
-            h.update_u32(u32::from(reg.0));
-        }
-    }
-    h.update_u8(match abi.code_pointer {
-        arch_common::CodePointerKind::None => 0,
-        arch_common::CodePointerKind::X86Long => 1,
-        arch_common::CodePointerKind::GbaInterwork => 2,
-        arch_common::CodePointerKind::MipsO32 => 3,
-    });
-    h.update_u8(match abi.literal_pool_address {
-        None => 0,
-        Some(arch_common::LiteralPoolKind::GbaPcRelativeWord) => 1,
-    });
-    hash_regs(h, abi.args);
-    hash_regs(h, abi.results);
-    hash_regs(h, abi.fp_args);
-    hash_regs(h, abi.fp_results);
-    h.update_u8(match abi.arg_banks {
-        ArgBankLayout::Independent => 0,
-        ArgBankLayout::PositionalPaired => 1,
-        ArgBankLayout::LeadingFpPrefix => 2,
-    });
-    hash_regs(h, abi.callee_saved);
-}
-
-fn hash_regs(h: &mut Sha1, regs: &[ir_core::ast::RegId]) {
-    h.update_u64(regs.len() as u64);
-    for reg in regs {
-        h.update_u32(u32::from(reg.0));
-    }
-}
-
-fn hash_contracts(
-    h: &mut Sha1,
-    frame_contract: frame::FrameContract,
-    observation: &ObservationContract,
-    view: BodyView,
-) {
-    h.update_u8(match frame_contract {
-        frame::FrameContract::AbiPrivateLocals => 0,
-        frame::FrameContract::StrictFlatMemory => 1,
-    });
-    h.update_bytes(&observation.descriptor());
-    h.update_u8(view.tag());
-}
-
-/// The address and content identity of a canonical IR body, provenance, and SSA map.
+/// Semantic identity, not an analysis key or a live proof owner. Like receipt
+/// IR, it deliberately excludes `function.name`: names belong to catalog
+/// metadata, and renaming a symbol must not change the body it identifies.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BodyId {
     address: Address,
-    digest: [u8; 20],
+    digest: [u8; 32],
 }
 
 impl BodyId {
+    pub fn digest(&self) -> &[u8; 32] { &self.digest }
+
     fn compute(
         address: Address,
         function: &Function,
         provenance: &Provenance,
         metadata: &BodyMetadata,
         explicit_map: Option<&BTreeMap<ValueId, ValueId>>,
-    ) -> ([u8; 20], Self) {
-        let mut h = Sha1::new();
-        h.update_u32(address.context.0);
-        h.update_u64(address.pc);
-        {
-            let mut hasher = Sha1Hasher(h);
-            function.hash(&mut hasher);
-            metadata.origin.hash(&mut hasher);
-            metadata.windows.hash(&mut hasher);
-            metadata.folded_writes.hash(&mut hasher);
-            metadata.static_only_reads.hash(&mut hasher);
-            metadata.observation.descriptor().hash(&mut hasher);
-            provenance.records().count().hash(&mut hasher);
-            for record in provenance.records() { record.hash(&mut hasher); }
-            h = hasher.0;
-        }
-        h.update_u64(provenance.len() as u64);
+    ) -> ([u8; 32], Self) {
+        let mut e = Encoder::domain(b"custom-ir-body-source-v1");
+        e.address(address);
+        e.ir(function);
+        e.tag(match metadata.origin {
+            BodyOrigin::Decoded => 0, BodyOrigin::Declared => 1, BodyOrigin::Standalone => 2,
+        });
+        e.len(provenance.len());
         for (&site, bundle) in provenance {
-            match site {
-                Site::Inst(block, idx) => {
-                    h.update_u8(1);
-                    h.update_u32(block.0);
-                    h.update_u64(idx as u64);
-                }
-                Site::Term(block) => {
-                    h.update_u8(0);
-                    h.update_u32(block.0);
-                }
-            }
-            h.update_u64(bundle.len() as u64);
-            for source in &**bundle {
-                h.update_u32(source.address.context.0);
-                h.update_u64(source.address.pc);
-                h.update_bytes(&source.bytes);
-            }
+            e.site(site);
+            e.seq(bundle, |e, source| {
+                e.address(source.address);
+                e.bytes(&source.bytes);
+            });
         }
-        let source_digest = h.clone().finish();
-        match explicit_map {
-            None => {
-                let mut ids: Vec<ValueId> = function
-                    .params
-                    .iter()
-                    .chain(function.blocks.iter().flat_map(|b| {
-                        b.params
-                            .iter()
-                            .chain(b.insts.iter().flat_map(|i| &i.results))
-                    }))
-                    .map(|b| b.id)
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                h.update_u64(ids.len() as u64);
-                for id in ids {
-                    h.update_u32(id.0);
-                    h.update_u32(id.0);
-                }
+        // Resolve local ordinals, including origins with no corresponding bytes.
+        e.len(provenance.records().count());
+        for (site, origin, role) in provenance.records() {
+            e.site(site);
+            e.tag(match origin {
+                SiteOrigin::Original(_) => 0, SiteOrigin::Derived(_) => 1, SiteOrigin::Synthetic => 2,
+            });
+            if let Some(machine) = origin.machine() {
+                e.address(machine.window_address);
+                e.site(machine.original_local_site);
+                e.u32(machine.phase);
             }
-            Some(entries) => {
-                h.update_u64(entries.len() as u64);
-                for (from, to) in entries {
-                    h.update_u32(from.0);
-                    h.update_u32(to.0);
-                }
-            }
+            e.option(role, |e, role| match role {
+                ExitRole::Taken => e.tag(0),
+                ExitRole::Fallthrough => e.tag(1),
+                ExitRole::Call => e.tag(2),
+                ExitRole::Resume => e.tag(3),
+                ExitRole::Internal => e.tag(4),
+                ExitRole::Dispatch(block) => { e.tag(5); e.u32(block.0); }
+            });
         }
-        (
-            source_digest,
-            Self {
-                address,
-                digest: h.finish(),
-            },
-        )
+        e.seq(&metadata.windows, |e, &(start, last)| { e.address(start); e.u64(last); });
+        e.len(metadata.folded_writes.len());
+        for (&site, value) in &metadata.folded_writes {
+            e.site(site);
+            e.u32(value.0);
+        }
+        e.tag(metadata.static_only_reads as u8);
+        // Includes the normalized replay layout bound during verification.
+        e.bytes(&metadata.observation.descriptor());
+        let source_digest = e.digest();
+        let mut e = Encoder::domain(b"custom-ir-canonical-body-v1");
+        e.bytes(&source_digest);
+        // The verified definition inventory already occurs in IR order. A
+        // complete explicit identity map has the same encoding as an implicit one.
+        e.option(explicit_map.filter(|map| !identity_map(function, map)), |e, entries| {
+            e.len(entries.len());
+            for (from, to) in entries {
+                e.u32(from.0);
+                e.u32(to.0);
+            }
+        });
+        (source_digest, Self { address, digest: e.digest() })
     }
+}
+
+fn identity_map(f: &Function, map: &BTreeMap<ValueId, ValueId>) -> bool {
+    let count = f.params.len() + f.blocks.iter().map(|b| {
+        b.params.len() + b.insts.iter().map(|i| i.results.len()).sum::<usize>()
+    }).sum::<usize>();
+    // CanonicalMap::new checked that all keys exist and are unique.
+    map.len() == count && map.iter().all(|(from, to)| from == to)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -365,8 +253,8 @@ impl std::error::Error for BodyError {
 #[derive(Clone, Debug)]
 pub struct CanonicalMap {
     owner: BodyId,
-    source_digest: [u8; 20],
-    entries: Option<BTreeMap<ValueId, ValueId>>,
+    source_digest: [u8; 32],
+    entries: Option<Arc<BTreeMap<ValueId, ValueId>>>,
 }
 
 impl CanonicalMap {
@@ -398,7 +286,7 @@ impl CanonicalMap {
         Ok(Self {
             owner: body.id(),
             source_digest: body.canonical_map.source_digest,
-            entries: Some(entries),
+            entries: Some(Arc::new(entries)),
         })
     }
 
@@ -496,6 +384,14 @@ macro_rules! projection {
         }
     };
 }
+/// An analysis region owns exactly one table of verified bodies. Raw IR and
+/// provenance views borrow the same entries, including during SCC splitting.
+#[derive(Default)]
+pub struct BodyRegion {
+    pub bodies: BodyMap,
+}
+projection!(BodyRegion, Function, function);
+projection!(BodyRegion, Provenance, provenance);
 projection!(crate::discover::Discovery, Function, function);
 projection!(crate::discover::Discovery, Provenance, provenance);
 projection!(crate::view::PreparedModule<'_>, Function, function);
@@ -523,10 +419,33 @@ impl<'a, T: 'a> IntoIterator for &'a (dyn BodyTable<T> + '_) {
 #[derive(Debug)]
 pub struct CanonicalBody {
     id: BodyId,
-    verified: OwnedVerifiedFunction,
-    provenance: std::sync::Arc<Provenance>,
-    metadata: BodyMetadata,
+    verified: Arc<OwnedVerifiedFunction>,
+    provenance: Arc<Provenance>,
+    metadata: Arc<BodyMetadata>,
     canonical_map: CanonicalMap,
+}
+
+/// Run-local admission witness. Retains neither IR nor source bytes. Only
+/// the exact verified content can recover the admitted body's authority.
+pub struct BodySeal {
+    metadata: Arc<BodyMetadata>,
+    map: CanonicalMap,
+}
+
+impl BodySeal {
+    pub fn id(&self) -> BodyId { self.map.owner }
+    pub fn admitted_windows(&self) -> &[(Address, u64)] { &self.metadata.windows }
+
+    pub fn restore(&self, function: Function, source: Provenance) -> Result<CanonicalBody, BodyError> {
+        let verified = OwnedVerifiedFunction::bind(function, self.metadata.observation.layout().cloned())
+            .map_err(BodyError::Verify)?;
+        let body = CanonicalBody::assemble(self.id().address, verified, source,
+            Arc::clone(&self.metadata), Some(self.map.clone()))?;
+        if body.id() != self.id() {
+            return Err(BodyError::BodyMismatch { expected: self.id(), actual: body.id() });
+        }
+        Ok(body)
+    }
 }
 
 impl AsRef<CanonicalBody> for CanonicalBody {
@@ -578,7 +497,8 @@ impl CanonicalBody {
     }
 
     fn assemble(address: Address, verified: OwnedVerifiedFunction, provenance: Provenance,
-        metadata: BodyMetadata, canonical_map: Option<CanonicalMap>) -> Result<Self, BodyError> {
+        metadata: impl Into<Arc<BodyMetadata>>, canonical_map: Option<CanonicalMap>) -> Result<Self, BodyError> {
+        let metadata = metadata.into();
         let function = verified.function();
         for site in provenance.keys().copied().chain(provenance.records().map(|(site, ..)| site)) {
             let valid = match site {
@@ -587,14 +507,20 @@ impl CanonicalBody {
             };
             if !valid { return Err(BodyError::InvalidProvenanceSite { address, site }); }
         }
-        let entries = canonical_map.as_ref().and_then(|map| map.entries.as_ref());
+        let entries = canonical_map.as_ref().and_then(|map| map.entries.as_deref());
         let (source_digest, id) = BodyId::compute(address, function, &provenance, &metadata, entries);
         if let Some(map) = &canonical_map && (map.owner.address != address || map.source_digest != source_digest) {
             return Err(BodyError::BodyMismatch { expected: id, actual: map.owner });
         }
-        Ok(Self { id, verified, provenance: std::sync::Arc::new(provenance), metadata,
+        Ok(Self { id, verified: Arc::new(verified), provenance: Arc::new(provenance), metadata,
             canonical_map: CanonicalMap { owner: id, source_digest, entries: canonical_map.and_then(|m| m.entries) } })
     }
+
+    pub fn seal(&self) -> BodySeal {
+        BodySeal { metadata: Arc::clone(&self.metadata), map: self.canonical_map.clone() }
+    }
+
+    pub(crate) fn shared_verified(&self) -> Arc<OwnedVerifiedFunction> { Arc::clone(&self.verified) }
 
     pub fn origin(&self) -> BodyOrigin { self.metadata.origin }
     pub fn observation(&self) -> &ObservationContract { &self.metadata.observation }
@@ -627,7 +553,9 @@ impl CanonicalBody {
     }
 
     pub fn into_parts(self) -> (Function, Provenance) {
-        (self.verified.into_function(), std::sync::Arc::unwrap_or_clone(self.provenance))
+        let function = Arc::try_unwrap(self.verified)
+            .map_or_else(|v| v.function().clone(), OwnedVerifiedFunction::into_function);
+        (function, Arc::unwrap_or_clone(self.provenance))
     }
 
     pub fn provenance(&self) -> &Provenance {
@@ -656,7 +584,7 @@ impl CanonicalBody {
 pub struct AnalysisKey {
     pub body: BodyId,
     pub context: AnalysisContext,
-    peers: [u8; 20],
+    peers: [u8; 32],
     max_nodes: usize,
 }
 
@@ -746,30 +674,10 @@ impl<'m> AnalyzedBody<'m> {
         let same_map = match (&expected.canonical_map.entries, &actual.canonical_map.entries) {
             (None, None) => true,
             (Some(a), Some(b)) => a == b,
-            (Some(explicit), None) | (None, Some(explicit)) => {
-                let mut count = 0usize;
-                let mut all_id = true;
-                for id in expected
-                    .function()
-                    .params
-                    .iter()
-                    .chain(expected.function().blocks.iter().flat_map(|b| {
-                        b.params
-                            .iter()
-                            .chain(b.insts.iter().flat_map(|i| &i.results))
-                    }))
-                    .map(|b| b.id)
-                {
-                    if explicit.get(&id) != Some(&id) {
-                        all_id = false;
-                        break;
-                    }
-                    count += 1;
-                }
-                all_id && explicit.len() == count
-            }
+            (Some(explicit), None) | (None, Some(explicit)) => identity_map(expected.function(), explicit),
         };
-        if expected.function() == actual.function()
+        let (a, b) = (expected.function(), actual.function());
+        if a.params == b.params && a.returns == b.returns && a.blocks == b.blocks
             && expected.metadata == actual.metadata
             && expected.provenance == actual.provenance
             && same_map
@@ -809,7 +717,7 @@ impl<'m> AnalyzedBody<'m> {
 /// Analyzed facts, their contract context, and the canonical bodies they were derived from.
 pub struct AnalyzedModule {
     bodies: BTreeMap<Address, CanonicalBody>,
-    peers: [u8; 20],
+    peers: [u8; 32],
     max_nodes: usize,
     context: AnalysisContext,
     analysis: Analysis,
@@ -877,10 +785,11 @@ impl AnalyzedModule {
         let analysis =
             module::analyze_canonical(&by_address, abi, max_nodes, frame_contract, image)
                 .map_err(BodyError::Analysis)?;
-        let mut peers = Sha1::new();
-        for body in by_address.values() { peers.update_bytes(&body.id().digest); }
+        let mut peers = Encoder::domain(b"custom-ir-analysis-peers-v1");
+        peers.len(by_address.len());
+        for body in by_address.values() { peers.bytes(body.id().digest()); }
         Ok(Self {
-            peers: peers.finish(), max_nodes,
+            peers: peers.digest(), max_nodes,
             bodies: by_address,
             context,
             analysis,
@@ -922,6 +831,20 @@ mod tests {
     use ir_core::{ast::ContextId, text::parse};
 
     #[test]
+    fn origin_alone_distinguishes_decoded_declared_and_standalone() -> Result<(), Box<dyn std::error::Error>> {
+        let at = Address { context: ContextId(0), pc: 0x1000 };
+        let f = parse("fn @empty() -> () { entry: ret }")?;
+        let verified = ir_passes::VerifiedBody::canonical(f.clone(), Provenance::new())?;
+        let decoded = LiftedBody::decoded(at, verified, Vec::new(), BTreeMap::new(), false).into_canonical();
+        let declared = CanonicalBody::declared(at, f.clone())?;
+        let standalone = CanonicalBody::new(at, f, Provenance::new())?;
+        assert_ne!(decoded.id().digest(), declared.id().digest());
+        assert_ne!(decoded.id().digest(), standalone.id().digest());
+        assert_ne!(declared.id().digest(), standalone.id().digest());
+        Ok(())
+    }
+
+    #[test]
     fn owner_check_rejects_colliding_ids_with_different_contents()
     -> Result<(), Box<dyn std::error::Error>> {
         let address = Address {
@@ -931,7 +854,7 @@ mod tests {
         let function = parse("fn @original(%0: bv32) -> bv32 {\n bb0:\n ret %0\n}")?;
         let original = CanonicalBody::new(address, function.clone(), Provenance::new())?;
         let mut other_function = function.clone();
-        other_function.name.push_str("_other");
+        other_function.blocks[0].term = ir_core::ast::Term::TrapExit(ir_core::ast::TrapReason::Unimplemented);
         let different_ir = CanonicalBody::new(address, other_function, Provenance::new())?;
         let different_provenance = CanonicalBody::new(
             address,

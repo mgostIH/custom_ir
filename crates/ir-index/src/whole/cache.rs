@@ -1,6 +1,7 @@
 //! Run-local canonical artifacts. Only encoded bodies survive cataloging; a
 //! region still materializes its IR and value environments just once.
 
+use ir_analysis::CanonicalBody;
 use ir_core::{
     ast::{BlockId, ContextId, Function},
     provenance::{Address, Bundle, ExitRole, MachineOrigin, Provenance, Site, SiteOrigin, SourceInst},
@@ -11,7 +12,6 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs::File,
-    hash::{DefaultHasher, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
@@ -60,9 +60,25 @@ pub struct CacheProfile {
     pub io_errors: usize,
 }
 
+/// No bytes is a miss. Once bytes were read, even an undecodable record
+/// is evidence of a changed artifact and must reach the admission witness.
+#[derive(Debug)]
+pub(super) struct Corrupt;
+pub(super) type Decoded = Result<Artifact, Corrupt>;
+
+impl CacheProfile {
+    fn planner_read(&mut self, stored: &Stored, hit: &Decoded) {
+        match (hit, stored) {
+            (Ok(_), Stored::Memory(_)) => self.planner_memory_hits += 1,
+            (Ok(_), Stored::Spool { .. }) => self.planner_spool_hits += 1,
+            (Err(_), _) => self.codec_rejections += 1,
+        }
+    }
+}
+
 pub(super) enum Stored {
     Memory(Box<[u8]>),
-    Spool { offset: u64, len: usize, checksum: u64 },
+    Spool { offset: u64, len: usize },
 }
 
 pub(super) struct Cache {
@@ -107,13 +123,13 @@ impl Cache {
         MAX_ARTIFACT_BYTES.min(self.limits.memory_bytes.max(self.limits.spool_bytes))
     }
 
-    pub fn store(&mut self, f: &Function, source: Option<&Provenance>) -> Option<Stored> {
+    pub fn store(&mut self, body: &CanonicalBody, binding: [u8; 32]) -> Option<Stored> {
         if !self.enabled() {
             return None;
         }
         let limit = self.limit();
         self.scratch.clear();
-        if let Err(err) = encode(&mut self.scratch, limit, f, source) {
+        if let Err(err) = encode(&mut self.scratch, limit, body, binding) {
             self.reject(&err);
             return None;
         }
@@ -180,87 +196,74 @@ impl Cache {
         let file = self.spool.as_mut().ok_or(io::ErrorKind::NotFound)?;
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&self.scratch)?;
-        Ok(Stored::Spool { offset, len: self.scratch.len(), checksum: checksum(&self.scratch) })
+        // A decodable substitution must reach BodyStore for identity checking,
+        // never turn into a recoverable miss via a separate spool checksum.
+        Ok(Stored::Spool { offset, len: self.scratch.len() })
     }
 
-    /// A planner read that leaves no trace when it fails: the planner's own
-    /// read of the same body (see [`Self::body`]) then decides and reports.
-    pub fn body_ahead(shared: &Mutex<Self>, stored: &Stored, scratch: &mut Vec<u8>) -> Option<Function> {
+    /// Only speculative I/O misses defer to the planner's own read.
+    pub fn body_ahead(shared: &Mutex<Self>, stored: &Stored, scratch: &mut Vec<u8>) -> Option<Decoded> {
         use super::schedule::lock;
         // Injected faults belong to the planner's own reads.
         #[cfg(test)]
         if lock(shared).planner_faults != 0 {
             return None;
         }
-        let mut bytes = Self::shared_bytes(shared, stored, scratch)?;
-        let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok())?;
-        let mut cache = lock(shared);
-        match stored {
-            Stored::Memory(_) => cache.profile.planner_memory_hits += 1,
-            Stored::Spool { .. } => cache.profile.planner_spool_hits += 1,
-        }
+        let body = decode(Self::shared_bytes(shared, stored, scratch)?).ok_or(Corrupt);
+        lock(shared).profile.planner_read(stored, &body);
         Some(body)
     }
 
     fn shared_bytes<'a>(shared: &Mutex<Self>, stored: &'a Stored, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         match stored {
             Stored::Memory(bytes) => Some(bytes),
-            Stored::Spool { offset, len, checksum: expected } => {
+            Stored::Spool { offset, len } => {
                 // Only seek/read need exclusive access to the spool cursor.
                 {
                     let mut cache = super::schedule::lock(shared);
                     let file = cache.spool.as_mut()?;
                     read_spool(file, scratch, *offset, *len).ok()?;
                 }
-                (checksum(scratch) == *expected).then_some(&scratch[..])
+                Some(scratch)
             }
         }
     }
 
-    pub fn body(&mut self, stored: &Stored) -> Option<Function> {
+    pub fn body(&mut self, stored: &Stored) -> Option<Decoded> {
         #[cfg(test)]
         if self.planner_faults != 0 {
             self.planner_faults -= 1;
             self.profile.planner_read_errors += 1;
             return None;
         }
-        let body = match self.bytes(stored) {
-            Some(mut bytes) => {
-                let body = body_text(&mut bytes).and_then(|text| text::parse(text).ok());
-                self.profile.codec_rejections += usize::from(body.is_none());
-                body
-            }
-            None => None,
+        let Some(bytes) = self.bytes(stored) else {
+            self.profile.planner_read_errors += 1;
+            return None;
         };
-        match (&body, stored) {
-            (Some(_), Stored::Memory(_)) => self.profile.planner_memory_hits += 1,
-            (Some(_), Stored::Spool { .. }) => self.profile.planner_spool_hits += 1,
-            (None, _) => self.profile.planner_read_errors += 1,
-        }
-        body
+        let body = decode(bytes).ok_or(Corrupt);
+        self.profile.planner_read(stored, &body);
+        Some(body)
     }
 
-    pub fn artifact(&mut self, stored: &Stored) -> Option<(Function, Option<Provenance>)> {
-        decode(self.bytes(stored)?)
-    }
-
-    pub fn take(shared: &Mutex<Self>, stored: Stored) -> Option<(Function, Option<Provenance>)> {
-        let artifact = RELOAD_BYTES.with_borrow_mut(|scratch| Self::shared_bytes(shared, &stored, scratch).map(decode));
+    pub fn take(shared: &Mutex<Self>, stored: Stored) -> Option<Decoded> {
+        let artifact = RELOAD_BYTES.with_borrow_mut(|scratch| {
+            Self::shared_bytes(shared, &stored, scratch).map(|bytes| decode(bytes).ok_or(Corrupt))
+        });
         let profile = &mut super::schedule::lock(shared).profile;
         match (&artifact, stored) {
-            (Some(Some(_)), Stored::Memory(_)) => profile.memory_hits += 1,
-            (Some(Some(_)), Stored::Spool { .. }) => profile.spool_hits += 1,
-            (Some(None), _) => profile.codec_rejections += 1,
+            (Some(Ok(_)), Stored::Memory(_)) => profile.memory_hits += 1,
+            (Some(Ok(_)), Stored::Spool { .. }) => profile.spool_hits += 1,
+            (Some(Err(_)), _) => profile.codec_rejections += 1,
             (None, _) => profile.io_errors += 1,
         }
-        artifact.flatten()
+        artifact
     }
 
     fn bytes<'a>(&'a mut self, stored: &'a Stored) -> Option<&'a [u8]> {
         match stored {
             Stored::Memory(bytes) => Some(bytes),
-            Stored::Spool { offset, len, checksum: expected } => {
-                if self.read(*offset, *len).is_err() || checksum(&self.scratch) != *expected {
+            Stored::Spool { offset, len } => {
+                if self.read(*offset, *len).is_err() {
                     self.profile.io_errors += 1;
                     return None;
                 }
@@ -284,20 +287,14 @@ fn read_spool(file: &mut File, scratch: &mut Vec<u8>, offset: u64, len: usize) -
     file.read_exact(scratch)
 }
 
-fn checksum(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
-}
-
 /// An artifact encoded before its in-order store (see [`Cache::store_encoded`]),
 /// against [`Cache::ahead_limit`].
 pub(super) struct Encoded(io::Result<Vec<u8>>);
 
 impl Encoded {
-    pub fn new(f: &Function, source: Option<&Provenance>, limit: usize) -> Self {
+    pub fn new(body: &CanonicalBody, binding: [u8; 32], limit: usize) -> Self {
         let mut bytes = Vec::new();
-        Self(encode(&mut bytes, limit, f, source).map(|()| bytes))
+        Self(encode(&mut bytes, limit, body, binding).map(|()| bytes))
     }
 
     /// Bytes it holds until stored.
@@ -336,13 +333,15 @@ fn count(len: usize) -> io::Result<u32> {
 
 // The function is mnemonic text with explicit SSA IDs. The source stream is
 // length-prefixed binary; a bundle ID introduces its contents only at first use.
-fn encode(bytes: &mut Vec<u8>, limit: usize, f: &Function, source: Option<&Provenance>) -> io::Result<()> {
+fn encode(bytes: &mut Vec<u8>, limit: usize, body: &CanonicalBody, binding: [u8; 32]) -> io::Result<()> {
+    let (f, source) = (body.function(), body.provenance());
     let mut out = Capped { bytes, limit };
     out.write_all(&[0; 4])?;
     write!(out, "{f}")?;
     let text_end = out.bytes.len();
     out.bytes[..4].copy_from_slice(&count(text_end - 4)?.to_le_bytes());
-    if let Some(source) = source {
+    out.write_all(&binding)?;
+    {
         out.write_all(&count(source.len())?.to_le_bytes())?;
         if source.len() > (limit - out.bytes.len()) / 9 {
             return Err(io::ErrorKind::FileTooLarge.into());
@@ -395,8 +394,6 @@ fn encode(bytes: &mut Vec<u8>, limit: usize, f: &Function, source: Option<&Prove
             out.write_all(&[u8::from(matches!(origin, SiteOrigin::Derived(_))), tag])?;
             if let Some(ExitRole::Dispatch(id)) = role { out.write_all(&id.0.to_le_bytes())?; }
         }
-    } else {
-        out.write_all(&u32::MAX.to_le_bytes())?;
     }
     // Never turn a display-only or lossy representation into analysis input.
     let encoded = str::from_utf8(&out.bytes[4..text_end]).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -446,12 +443,18 @@ fn body_text<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
     str::from_utf8(take_bytes(input, len)?).ok()
 }
 
-fn decode(mut input: &[u8]) -> Option<(Function, Option<Provenance>)> {
+/// Untrusted until BodyStore rebinds and verifies it against the admission seal.
+pub(super) struct Artifact {
+    pub function: Function,
+    pub source: Provenance,
+    pub binding: [u8; 32],
+}
+
+fn decode(mut input: &[u8]) -> Option<Artifact> {
     let text = body_text(&mut input)?;
+    let binding = take_array(&mut input)?;
     let sites = take_u32(&mut input)?;
-    let source = if sites == u32::MAX {
-        None
-    } else {
+    let source = {
         if sites as usize > input.len() / 9 {
             return None;
         }
@@ -495,20 +498,81 @@ fn decode(mut input: &[u8]) -> Option<(Function, Option<Provenance>)> {
                 6 => Some(ExitRole::Dispatch(BlockId(take_u32(&mut input)?))),
                 _ => return None,
             };
-            if role.is_some() != matches!(at, Site::Term(_)) || source.origin(at) != SiteOrigin::Synthetic { return None; }
+            if (role.is_some() && !matches!(at, Site::Term(_))) || source.origin(at) != SiteOrigin::Synthetic { return None; }
             source.set_origin(at, origin, role);
         }
-        Some(source)
+        source
     };
     if !input.is_empty() {
         return None;
     }
-    Some((text::parse(text).ok()?, source))
+    Some(Artifact { function: text::parse(text).ok()?, source, binding })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit(f: Function, source: Provenance) -> Result<CanonicalBody, String> {
+        CanonicalBody::new(Address { context: ContextId(0), pc: 0 }, f, source).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn corrupt_spool_role_is_not_a_rediscovery_opportunity() -> Result<(), String> {
+        use super::super::{BodyStore, Discovery, ReloadError};
+        let entry = Address { context: ContextId(0), pc: 0 };
+        let mut source = Provenance::new();
+        let site = Site::Term(BlockId(0));
+        source.set_origin(site, SiteOrigin::Original(MachineOrigin {
+            window_address: entry, original_local_site: site, phase: 0,
+        }), Some(ExitRole::Taken));
+        let body = unit(text::parse("fn @f() -> () { entry: ret }")?, source)?;
+        let found = Discovery::single(Arc::new(body));
+        let mut store = BodyStore::admit(entry, &found)?;
+        let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
+        store.keep(&mut cache, &found.bodies[&entry], None)?;
+        let file = cache.spool.as_mut().expect("spooled body");
+        file.seek(SeekFrom::End(-1)).map_err(|e| e.to_string())?;
+        file.write_all(&[0xff]).map_err(|e| e.to_string())?;
+        let mut reload = |_| panic!("corrupt cache was treated as a miss");
+        let Err(ReloadError::Integrity(error)) = store.plan(entry, &mut cache, &mut reload) else {
+            panic!("planner accepted a corrupt role")
+        };
+        let cache = Mutex::new(cache);
+        assert_eq!(store.ahead(entry, &cache, &mut Vec::new()).err(), Some(error));
+        assert!(matches!(store.take(entry, &cache, &mut reload), Err(ReloadError::Integrity(e)) if e == error));
+        Ok(())
+    }
+
+    #[test]
+    fn terminator_origin_without_exit_role_round_trips() -> Result<(), String> {
+        let entry = Address { context: ContextId(0), pc: 0x100 };
+        let term = Site::Term(BlockId(0));
+        let mut source = Provenance::new();
+        let origin = SiteOrigin::Original(MachineOrigin {
+            window_address: entry, original_local_site: term, phase: 0,
+        });
+        source.set_origin(term, origin, None);
+        let body = unit(text::parse("fn @f() -> () { entry: ret }")?, source)?;
+        let mut buf = Vec::new();
+        encode(&mut buf, MAX_ARTIFACT_BYTES, &body, [0u8; 32]).map_err(|e| e.to_string())?;
+        let decoded = decode(&buf).expect("terminator origin without role must decode");
+        assert_eq!(decoded.source.origin(term), origin);
+        assert_eq!(decoded.source.transfer(BlockId(0)), None);
+        // Instruction origins still reject any non-None role on decode.
+        let mut inst_source = Provenance::new();
+        let inst_site = Site::Inst(BlockId(0), 0);
+        inst_source.set_origin(inst_site, SiteOrigin::Original(MachineOrigin {
+            window_address: entry, original_local_site: inst_site, phase: 0,
+        }), None);
+        let inst_body = unit(text::parse("fn @g() -> bv32 { entry: %0: bv32 = read_reg[0, bv32]\n  ret %0 }")?, inst_source)?;
+        let mut inst_buf = Vec::new();
+        encode(&mut inst_buf, MAX_ARTIFACT_BYTES, &inst_body, [0u8; 32]).map_err(|e| e.to_string())?;
+        let last = inst_buf.len() - 1;
+        inst_buf[last] = 1;
+        assert!(decode(&inst_buf).is_none());
+        Ok(())
+    }
 
     #[test]
     fn spooled_artifact_preserves_quoted_names_numeric_ids_and_shared_bundles() -> Result<(), String> {
@@ -527,13 +591,14 @@ mod tests {
         let machine = MachineOrigin { window_address: source[&term][0].address, original_local_site: term, phase: 0 };
         source.set_origin(term, SiteOrigin::Derived(machine), Some(ExitRole::Dispatch(BlockId(7))));
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
-        let stored = cache.store(&f, Some(&source)).ok_or("expected spool record")?;
-        assert_eq!(cache.body(&stored).as_ref(), Some(&f));
+        let admitted = unit(f.clone(), source.clone())?;
+        let stored = cache.store(&admitted, [1; 32]).ok_or("expected spool record")?;
+        assert_eq!(cache.body(&stored).map(|hit| hit.expect("valid artifact").function), Some(f.clone()));
         assert_eq!(cache.profile.planner_spool_hits, 1);
         assert_eq!(cache.profile.spool_hits, 0);
         let cache = Mutex::new(cache);
-        let (body, restored) = Cache::take(&cache, stored).ok_or("expected cached artifact")?;
-        let restored = restored.ok_or("expected source map")?;
+        let Artifact { function: body, source: restored, binding } = Cache::take(&cache, stored).ok_or("expected cached artifact")?.expect("valid artifact");
+        assert_eq!(binding, [1; 32]);
         assert_eq!(body, f);
         assert_eq!(restored, source);
         assert_eq!(restored[&inst], restored[&term]);
@@ -553,9 +618,12 @@ mod tests {
         }
         assert_eq!(source, detached);
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
-        let stored = cache.store(&f, Some(&detached)).ok_or("expected spool record")?;
-        let (_, restored) = Cache::take(&Mutex::new(cache), stored).ok_or("expected cached artifact")?;
-        let restored = restored.ok_or("lost transfer origins")?;
+        let admitted = CanonicalBody::new(window, f, detached).map_err(|e| e.to_string())?;
+        let stored = cache.store(&admitted, [2; 32]).ok_or("expected spool record")?;
+        let hit = Cache::take(&Mutex::new(cache), stored).ok_or("expected cached artifact")?.expect("valid artifact");
+        let restored = admitted.seal().restore(hit.function, hit.source).map_err(|e| e.to_string())?;
+        assert_eq!(admitted.id(), restored.id());
+        let (_, restored) = restored.into_parts();
         assert_eq!(restored, source);
         Ok(restored)
     }
@@ -606,14 +674,17 @@ mod tests {
         let b = text::parse("fn @b() -> () { entry: ret }")?;
         let c = text::parse("fn @c() -> () { entry: ret }")?;
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
-        let stored_a = cache.store(&a, None).ok_or("expected spool record A")?;
-        let stored_b = cache.store(&b, None).ok_or("expected spool record B")?;
-        assert_eq!(cache.body(&stored_a).as_ref(), Some(&a));
-        let stored_c = cache.store(&c, None).ok_or("expected spool record C")?;
+        let [a, b, c] = [unit(a, Provenance::new())?, unit(b, Provenance::new())?, unit(c, Provenance::new())?];
+        let stored_a = cache.store(&a, [1; 32]).ok_or("expected spool record A")?;
+        let stored_b = cache.store(&b, [2; 32]).ok_or("expected spool record B")?;
+        assert_eq!(cache.body(&stored_a).as_ref().map(|hit| &hit.as_ref().expect("valid artifact").function), Some(a.function()));
+        let stored_c = cache.store(&c, [3; 32]).ok_or("expected spool record C")?;
         let cache = Mutex::new(cache);
-        assert_eq!(Cache::take(&cache, stored_a), Some((a, None)), "corrupted spool record A");
-        assert_eq!(Cache::take(&cache, stored_b), Some((b, None)), "corrupted spool record B");
-        assert_eq!(Cache::take(&cache, stored_c), Some((c, None)), "corrupted spool record C");
+        for (stored, original) in [(stored_a, a), (stored_b, b), (stored_c, c)] {
+            let hit = Cache::take(&cache, stored).ok_or("missing spool record")?.expect("valid artifact");
+            assert_eq!(hit.function, *original.function());
+            assert_eq!(hit.source, *original.provenance());
+        }
         Ok(())
     }
 
@@ -621,10 +692,11 @@ mod tests {
     fn full_or_unreadable_spool_is_not_an_analysis_artifact() -> Result<(), String> {
         let f = text::parse("fn @empty() -> () { entry: ret }")?;
         let mut bytes = Vec::new();
-        encode(&mut bytes, MAX_ARTIFACT_BYTES, &f, None).map_err(|e| e.to_string())?;
+        let body = unit(f, Provenance::new())?;
+        encode(&mut bytes, MAX_ARTIFACT_BYTES, &body, [0; 32]).map_err(|e| e.to_string())?;
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: bytes.len() });
-        let stored = cache.store(&f, None).ok_or("expected spool record")?;
-        assert!(cache.store(&f, None).is_none());
+        let stored = cache.store(&body, [0; 32]).ok_or("expected spool record")?;
+        assert!(cache.store(&body, [0; 32]).is_none());
         assert_eq!(cache.profile.capacity_rejections, 1);
         cache.spool.as_ref().ok_or("missing spool")?.set_len(0).map_err(|e| e.to_string())?;
         assert!(cache.body(&stored).is_none());

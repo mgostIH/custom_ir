@@ -146,7 +146,7 @@ def inventory(path):
     with gzip.open(path, 'rb') as stream:
         header = json.loads(stream.readline())
         version = header['version']
-        require(header['kind'] == 'header' and type(version) is int and version in (29, 30), f'{path}: invalid header')
+        require(header['kind'] == 'header' and type(version) is int and version in (29, 30, 31), f'{path}: invalid header')
         image = header['header']['semantic_contract']['sha1']
         require(len(bytes.fromhex(image)) == 20, f'{path}: invalid image identity')
         end = None
@@ -161,7 +161,7 @@ def inventory(path):
                     for entry in record.get('delegation_truncated', ()):
                         trailer_truncated.add(tuple(entry))
                 else:
-                    require('delegation_truncated' not in record, f'{path}: unexpected V30 end delegation_truncated')
+                    require('delegation_truncated' not in record, f'{path}: unexpected V{version} end delegation_truncated')
                 break
             if record['kind'] != 'function':
                 continue
@@ -178,7 +178,7 @@ def inventory(path):
                 local = {} if failed else result['body']['local']
                 joined = row['joined']
                 trunc = row['component'].get('delegation_truncated')
-                require(type(trunc) is bool, f'{path}: missing V30 bool delegation_truncated for {owner}')
+                require(type(trunc) is bool, f'{path}: missing V{version} bool delegation_truncated for {owner}')
             if failed:
                 failed_entries.add(owner)
             if trunc:

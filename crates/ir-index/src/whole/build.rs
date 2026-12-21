@@ -41,11 +41,7 @@ pub(super) fn build_once(
     // must use the same declaration set as dependency tracking and publication.
     let admit = |entry: Address, fetch: &mut dyn FnMut(Address) -> Result<Discovery, String>| {
         if let Some(body) = declared_body(&entry) { return Discovery::declared(entry, body.clone()); }
-        let found = fetch(entry)?;
-        if found.is_declared(entry) {
-            return Err(format!("unregistered declaration at {}", address(entry)));
-        }
-        Ok(found)
+        fetch(entry)
     };
     let mut load = |entry| admit(entry, &mut load);
     let replaced = discover.map(|Discoverer(discover)| move |entry| admit(entry, &mut |at| discover(at)));
@@ -89,7 +85,7 @@ pub(super) fn build_once(
     }
     let replacement = |a: &Address| declared_body(a).is_some();
     let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, &replacement, replay_input,
-        &mut peaks, &mut cache, guarded, frame_contract, guard_dispatch, &mut planning, seed_code, fingerprint.is_some());
+        &mut peaks, &mut cache, guarded, frame_contract, guard_dispatch, &mut planning, seed_code, fingerprint.is_some())?;
     let reuse = replay_input.map(|input| input.load(jobs)).transpose()?.or(reuse);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let bounded_returns: BTreeMap<_,_> = addresses.iter().zip(&mut catalog)
@@ -116,18 +112,12 @@ pub(super) fn build_once(
         let start = Instant::now();
         // As in planning: a body the cache cannot give is rediscovered, so
         // the rows do not depend on the cache.
-        let body = match item.canonical.as_ref().and_then(|stored| cache.body(stored)) {
-            Some(f) => Some(f),
-            None => {
-                cache.profile.reloads += 1;
-                reload_uncached(a, item, &mut load).ok().map(|(f, _)| f)
-            }
-        };
+        let body = item.store().plan(a, &mut cache, &mut load).optional()?;
         item.times.lift += start.elapsed();
         let Some(body) = body else { continue };
         let start = Instant::now();
         let known = |target: Address| target != a && indices.contains_key(&target) && !rejected_seeds.contains(&target);
-        if let Ok(sites) = ir_analysis::codeptr::catalog_trampoline_targets(&body, a, abi, numeric_image, frame_contract, &evaluations, &known) {
+        if let Ok(sites) = ir_analysis::codeptr::catalog_trampoline_targets(body.function(), a, abi, numeric_image, frame_contract, &evaluations, &known) {
             through[i] = sites;
         }
         item.times.abstract_analysis += start.elapsed();
@@ -175,17 +165,9 @@ pub(super) fn build_once(
     }
     for (&entry, item) in addresses.iter().zip(&mut catalog) {
         if !item.flow.as_ref().is_some_and(|body| body.requests.iter().any(|k| extents.contains_key(k))) { continue; }
-        let (body, sources) = match item.canonical.as_ref().and_then(|stored| cache.artifact(stored)) {
-            Some(artifact) => artifact,
-            None => {
-                cache.profile.reloads += 1;
-                reload_uncached(entry, item, &mut load)?
-            }
-        };
-        if let Some(sources) = sources {
-            item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(&body, abi, frame_contract, &sources,
-                &|callee, reg| extents.get(&(callee, reg)).copied(), guard_dispatch));
-        }
+        let body = item.store().plan(entry, &mut cache, &mut load)?;
+        item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(body.function(), abi, frame_contract, body.provenance(),
+            &|callee, reg| extents.get(&(callee, reg)).copied(), guard_dispatch));
     }
     let linked_declares = |target| linked.and_then(|bound| bound.get(target))
         .is_some_and(|(summary, _)| summary.uses_declared_contract());
@@ -295,13 +277,13 @@ pub(super) fn build_once(
     publication::record_indirect(joined, abi, &mut catalog, indices, &mut caller_use, &mut profile, seeded);
     // Static-only words cannot witness an exhaustive inventory of pointers.
     let complete = numeric.is_none() && all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
-        && catalog.iter().all(|f| !f.admitted_windows.is_empty());
+        && catalog.iter().all(|f| f.body.as_ref().is_some_and(|store| !store.windows().is_empty()));
     let mut exposed = BTreeSet::new();
     if complete && catalog.len() > entries.len() {
         for (&owner, item) in addresses.iter().zip(&catalog) {
             // A foreign body can enter a helper without a call or an
             // address literal. Recompute this evidence even on SCC replay.
-            for &(start, last) in &item.admitted_windows {
+            for &(start, last) in item.store().windows() {
                 for (&entry, _) in indices.range(start..=Address { pc:last, ..start }) {
                     if entry != owner { exposed.insert(entry.into()); }
                 }

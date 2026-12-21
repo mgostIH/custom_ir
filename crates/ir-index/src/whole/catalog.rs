@@ -71,7 +71,7 @@ pub(super) type JoinedEntry = CatalogEntry<PublishedSummary>;
 pub(super) struct CatalogEntry<P = Discovered> {
     pub(super) analysis: P,
     pub(super) size: Footprint,
-    pub(super) canonical: Option<cache::Stored>,
+    pub(super) body: Option<BodyStore>,
     pub(super) direct: Vec<(BlockId, Address)>,
     /// Canonical call blocks eligible for computed arguments on SCC replay.
     pub(super) computed: Vec<u32>,
@@ -100,13 +100,8 @@ pub(super) struct CatalogEntry<P = Discovered> {
     pub(super) data_literals: Vec<u64>,
     /// Canonical discovery read a static-only word, possibly now folded away.
     pub(super) static_only_reads: bool,
-    pub(super) folded_writes: BTreeMap<Site,ir_core::ast::ValueId>,
     /// Recomputed from the canonical view, never serialized into SCC records.
     pub(super) forwarded_tails: Vec<BlockId>,
-    /// Inclusive ranges from local discovery, before any CFG simplification.
-    pub(super) admitted_windows: Vec<(Address, u64)>,
-    /// SHA-1 of the canonical body and its provenance, where reuse needs it.
-    pub(super) content: Option<String>,
 }
 
 impl CatalogEntry {
@@ -118,7 +113,7 @@ impl CatalogEntry {
                 redirects: Vec::new(), failure: None, authority: ReadAuthority::Numeric, ready: None,
             },
             size: Footprint::default(),
-            canonical: None,
+            body: None,
             direct: Vec::new(),
             computed: Vec::new(),
             guarded: specialization::Catalog::default(),
@@ -138,29 +133,24 @@ impl CatalogEntry {
             missing_register_paths: false,
             data_literals: Vec::new(),
             static_only_reads: false,
-            folded_writes: BTreeMap::new(),
             forwarded_tails: Vec::new(),
-            admitted_windows: Vec::new(),
-            content: None,
         }
     }
 
     pub(super) fn into_join(self) -> JoinedEntry {
         let Self { mut analysis,
-            size, canonical, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
+            size, body, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
             trampoline, code, flow, flow_rejection, returning_saved, code_discovery, bounded_returns, dead,
-            missing_register_paths, data_literals, static_only_reads, folded_writes, forwarded_tails,
-            admitted_windows, content,
+            missing_register_paths, data_literals, static_only_reads, forwarded_tails,
         } = self;
         let component = analysis.ready.take().unwrap_or_else(|| {
             let error = analysis.failure.take().expect("discovery failed or component analyzed");
             Arc::new(analysis.fail(error, true))
         });
         CatalogEntry { analysis: PublishedSummary::begin_join(component),
-            size, canonical, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
+            size, body, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
             trampoline, code, flow, flow_rejection, returning_saved, code_discovery, bounded_returns, dead,
-            missing_register_paths, data_literals, static_only_reads, folded_writes, forwarded_tails,
-            admitted_windows, content,
+            missing_register_paths, data_literals, static_only_reads, forwarded_tails,
         }
     }
 
@@ -270,8 +260,43 @@ impl JoinedEntry {
 }
 
 pub(super) fn diagnostic_message(d: Diagnostic) -> String {
-    let target = d.target.map(|a| format!(" -> {}", address(a))).unwrap_or_default();
-    format!("{:?} at {}{target}", d.kind, address(d.source))
+    use ir_analysis::discover::{DiagnosticKind::*, ResolverStop};
+    // These labels persist in component notes and therefore in replay evidence.
+    let (label, detail) = match d.kind {
+        Unavailable => ("Unavailable", None),
+        DecodeFailed(s) => ("DecodeFailed", Some(s)),
+        InvalidLift(s) => ("InvalidLift", Some(s)),
+        UnsupportedInstruction => ("UnsupportedInstruction", None),
+        MxcsrControlGuard => ("MxcsrControlGuard", None),
+        InvalidTarget => ("InvalidTarget", None),
+        FunctionLimit => ("FunctionLimit", None),
+        BlockLimit => ("BlockLimit", None),
+        IndirectLimit => ("IndirectLimit", None),
+        IndirectAnalysisLimit => ("IndirectAnalysisLimit", None),
+        ReadOnlyBytesUnavailable => ("ReadOnlyBytesUnavailable", None),
+        ValueAnalysisFailed(s) => ("ValueAnalysisFailed", Some(s)),
+        ResolverFailed(s) => ("ResolverFailed", Some(s)),
+        ResolverStopped(ResolverStop::Unsupported) => ("ResolverStopped(Unsupported)", None),
+        ResolverStopped(ResolverStop::BudgetExhausted) => ("ResolverStopped(BudgetExhausted)", None),
+        ResolverStopped(ResolverStop::TargetLimit) => ("ResolverStopped(TargetLimit)", None),
+        MachineReturn => ("MachineReturn", None),
+        ResidualIndirect => ("ResidualIndirect", None),
+        ObservedGuard => ("ObservedGuard", None),
+        ObservedExternalEntry => ("ObservedExternalEntry", None),
+    };
+    let mut message = String::from(label);
+    if let Some(detail) = detail {
+        message.push('(');
+        message.push_str(&serde_json::to_string(&detail).expect("diagnostic text serializes"));
+        message.push(')');
+    }
+    message.push_str(" at ");
+    message.push_str(&address(d.source));
+    if let Some(target) = d.target {
+        message.push_str(" -> ");
+        message.push_str(&address(target));
+    }
+    message
 }
 
 fn informative(kind: &DiagnosticKind) -> bool {
@@ -287,7 +312,7 @@ const DISCOVERY_AHEAD_BYTES: usize = 256 << 20;
 /// in-order steps (cache, admission) take it.
 struct Prefetched {
     found: Result<Discovery, String>,
-    item: CatalogEntry,
+    item: Result<CatalogEntry, IntegrityError>,
     /// The body's cache artifact, encoded off the in-order loop.
     encoded: Option<cache::Encoded>,
     elapsed: Duration,
@@ -306,9 +331,7 @@ fn catalog_entry(
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         item.static_only_reads = found.graph.static_only_reads;
-        if let Some(body) = found.bodies.get(&entry) { item.folded_writes.clone_from(body.folded_writes()); }
         if item.analysis.failure.is_none() {
-            item.admitted_windows = found.admitted_windows(entry).to_vec();
             let redirects = &mut item.analysis.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
                 (call.source.into(), call.linked_target.into(), call.original_target.into())));
@@ -340,16 +363,19 @@ fn catalog_entry(
                     (matches!(b.term,Term::Call { .. }) &&
                         (destination(&b.term).is_none() || item.code_discovery.folded_call(block))).then_some(block.0)
                 }).collect();
-                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}\n{:?}", found.source(&entry),item.folded_writes).as_bytes()));
-            }
-            if let Some(limit) = encode {
-                encoded = Some(cache::Encoded::new(f, found.source(&entry), limit));
             }
             let start = Instant::now();
-            item.guarded = specialization::Catalog::inspect_shared(&body.verified().shared_function(), guarded.abi);
+            item.guarded = specialization::Catalog::inspect(f, guarded.abi);
             item.times.abstract_analysis += start.elapsed();
         }
     }
+    let item = if let Ok(found) = &found && item.analysis.failure.is_none() {
+        BodyStore::admit(entry, found).and_then(|store| {
+            encoded = encode.map(|limit| store.encode(&found.bodies[&entry], limit)).transpose()?;
+            item.body = Some(store);
+            Ok(item)
+        })
+    } else { Ok(item) };
     Prefetched { found, item, encoded, elapsed: start.elapsed() }
 }
 
@@ -470,6 +496,8 @@ impl<'a> Prefetcher<'a> {
     }
 }
 
+type Catalog = (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_catalog(
     entries: &BTreeMap<Address, String>,
@@ -486,7 +514,7 @@ pub(super) fn collect_catalog(
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
-) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+) -> Result<Catalog, IntegrityError> {
     let cancelled = AtomicBool::new(false);
     let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
         return catalog_loop(entries, limits, load, None, replacement, &cancelled, peaks, cache, guarded, contract, guard_dispatch, planning, seed_code, digests);
@@ -522,7 +550,7 @@ pub(super) fn collect_catalog(
             if std::thread::Builder::new().spawn_scoped(scope, read).is_ok() {
                 available -= readers;
             } else if input.load(available).is_err() {
-                return Default::default();
+                return Ok(Default::default());
             }
         }
         let pool = (spawn(available) != 0).then_some(closing.0);
@@ -551,7 +579,7 @@ fn catalog_loop(
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
-) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+) -> Result<Catalog, IntegrityError> {
     let submit = |queued: &mut dyn Iterator<Item = Address>| {
         if let Some(pool) = pool {
             pool.submit(queued);
@@ -575,7 +603,7 @@ fn catalog_loop(
     loop {
         // Even when spawning a discovery worker failed, stop promptly and
         // let the caller propagate the reader's original archive error.
-        if cancelled.load(Ordering::Relaxed) { return Default::default(); }
+        if cancelled.load(Ordering::Relaxed) { return Ok(Default::default()); }
         let Some(entry) = pending.pop_front() else {
             let Some((frame, in_code)) = seed_code.take() else { break };
             let free = limits.max_functions.saturating_sub(admitted.len() - external);
@@ -587,15 +615,14 @@ fn catalog_loop(
                 let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
                 let mut facts = codeptr::ParameterSeeds::default();
                 for (&a, item) in &mut catalog {
-                    if cancelled.load(Ordering::Relaxed) { return Default::default(); }
+                    if cancelled.load(Ordering::Relaxed) { return Ok(Default::default()); }
                     if item.analysis.failure.is_some() || (item.direct.is_empty() && !item.analysis.machine.local_unresolved) { continue; }
                     let start = Instant::now();
-                    let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
-                        .or_else(|| load(a).ok()?.bodies.remove(&a).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0));
+                    let body = item.store().plan(a, cache, load).optional()?;
                     item.times.lift += start.elapsed();
                     let Some(body) = body else { continue };
                     let start = Instant::now();
-                    if let Ok(local) = ir_analysis::codeptr::catalog_parameter_facts(&body, a, guarded.abi, image, frame, &evaluations) {
+                    if let Ok(local) = ir_analysis::codeptr::catalog_parameter_facts(body.function(), a, guarded.abi, image, frame, &evaluations) {
                         facts.record(a, local);
                     }
                     item.times.abstract_analysis += start.elapsed();
@@ -610,11 +637,12 @@ fn catalog_loop(
         let prefetched = match pool {
             Some(pool) => match pool.take(entry) {
                 Some(found) => found,
-                None => return Default::default(),
+                None => return Ok(Default::default()),
             },
             None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, guard_dispatch, digests, None),
         };
-        let Prefetched { found, mut item, encoded, elapsed } = prefetched;
+        let Prefetched { found, item, encoded, elapsed } = prefetched;
+        let mut item = item?;
         let start = Instant::now();
         match found {
             // A callee the image holds no bytes for (an import bound outside it, a
@@ -633,18 +661,21 @@ fn catalog_loop(
                 continue;
             }
             Ok(found) => {
-                if item.analysis.failure.is_none() && let Some(f) = found.function(&entry) {
+                if found.is_declared(entry) && !replacement(&entry) {
+                    item = CatalogEntry::new(entry, entry_name(entries, entry));
+                    item.failed(format!("discovery: unregistered declaration at {}", address(entry)));
+                }
+                if let Some(store) = &mut item.body {
+                    let body = &found.bodies[&entry];
+                    let f = body.function();
                     if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
                         && !item.static_only_reads
                         && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn
                             || d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| item.direct.iter().any(|&(_, t)| t == a))) {
                         loans.record(entry,f,guarded.abi);
                     }
-                    item.canonical = match encoded {
-                        Some(encoded) => cache.store_encoded(encoded),
-                        None => cache.store(f, found.source(&entry)),
-                    };
-                    if item.canonical.is_none() {
+                    store.keep(cache, body, encoded)?;
+                    if !store.cached() {
                         let start = Instant::now();
                         let lanes = item.guarded.capture_uncached(f, guarded);
                         let elapsed = start.elapsed();
@@ -697,12 +728,11 @@ fn catalog_loop(
             if item.analysis.failure.is_some() || item.direct.is_empty() || item.static_only_reads
                 || !item.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect) { continue; }
             let start = Instant::now();
-            let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
-                .or_else(|| load(entry).ok()?.bodies.remove(&entry).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0));
+            let body = item.store().plan(entry, cache, load).optional()?;
             item.times.lift += start.elapsed();
-            let Some(f) = body else { continue };
+            let Some(body) = body else { continue };
             let start = Instant::now();
-            if let Ok(returns) = loans.classify(&f,guarded.abi,entry.context) {
+            if let Ok(returns) = loans.classify(body.function(),guarded.abi,entry.context) {
                 item.bounded_returns = returns.into_iter().filter(|&(block, verdict)| {
                     if verdict.is_err() { return true; }
                     item.code_discovery.take_return(block, |pc| {
@@ -741,5 +771,5 @@ fn catalog_loop(
         item.analysis.machine.indirect_analysis_limits.sort_unstable();
         item.analysis.machine.indirect_analysis_limits.dedup();
     }
-    (catalog, rejected_seeds, seeded)
+    Ok((catalog, rejected_seeds, seeded))
 }

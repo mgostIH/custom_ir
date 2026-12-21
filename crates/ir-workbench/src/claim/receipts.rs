@@ -415,7 +415,7 @@ impl<'a> Session<'a> {
         );
         subject.calls = Some(calls);
         subject.prepared = prepared;
-        subject.provenance = std::sync::Arc::new(body.provenance.clone());
+        subject.provenance = body.provenance.clone();
         subject.trampolines.clear();
         Ok(())
     }

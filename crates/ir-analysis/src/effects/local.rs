@@ -226,7 +226,7 @@ pub(super) fn local<'a, 'r>(
     indices: &BTreeMap<Address, usize>,
     imports: Option<Imports<'r>>,
     resident: &dyn Fn(Address) -> Option<&'r Effects>,
-    sources: Option<&BTreeMap<Address, Provenance>>,
+    sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     budget: &mut Budget,
     transfers: &Transfers,
     memory: MemoryContract,

@@ -523,7 +523,7 @@ fn demanded_export_distinguishes_no_seed_from_an_observing_callee() -> Result<()
         let joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(),0),
             &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
         let mut transport = Transport::default();
-        transport.certify(options, abi, &joined, &items, &catalog, &[vec![1],vec![0]], &indices, |a| (a == owner).then(|| body.clone()));
+        transport.certify(options, abi, &joined, &items, &catalog, &[vec![1],vec![0]], &indices, |a| Ok((a == owner).then(|| body.clone())))?;
         transport.facts.record_checks(&mut catalog, &indices);
         let notes = catalog[0].analysis.diagnostics();
         let line = notes.iter().find(|line| line.starts_with("factory-reject fresh ")).expect("rejected export");
@@ -561,7 +561,7 @@ fn earlier_escape_and_returned_generation_have_independent_rejections() -> Resul
     let joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(),0),
         &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
     let mut transport = Transport::default();
-    transport.certify(options, abi, &joined, &items, &catalog, &[vec![0]], &indices, |a| (a == owner).then(|| body.clone()));
+    transport.certify(options, abi, &joined, &items, &catalog, &[vec![0]], &indices, |a| Ok((a == owner).then(|| body.clone())))?;
     let reasons = &transport.facts.rejections;
     assert!(reasons[&(owner, BlockId(0))].contains("fresh escape"), "{reasons:?}");
     assert!(reasons[&(owner, BlockId(1))].contains("fresh no_stamp owner=0xa bb1"), "{reasons:?}");
@@ -755,8 +755,8 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
         transport.certify(options, &arch_common::abi::WIN64, &joined, &items, &catalog, &[vec![0], vec![1]],
             &BTreeMap::from([(owner, 0), (at(30), 1)]), |entry| {
                 assert_eq!(entry, owner, "undemanded result was re-lifted");
-                Some(body.clone())
-            });
+                Ok(Some(body.clone()))
+            })?;
         resolve(&catalog, &items, &mut joined, &arch_common::abi::WIN64, &image, None, None, &|_| Default::default(), transport);
         let row = &joined.records[&owner][0];
         assert_eq!(row.evidence.fresh.is_some(), expected, "{row:?}");

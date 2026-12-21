@@ -408,7 +408,7 @@ pub struct MachineBody {
     pub home: u16,
     pub registers: BTreeMap<RegId, Width>,
     pub calls: BTreeMap<BlockId, LiftedCall>,
-    pub provenance: Provenance,
+    pub provenance: Arc<Provenance>,
 }
 
 impl MachineBody {
@@ -433,7 +433,7 @@ pub struct Program {
     origin: Origin,
     machine: MachineKind,
     abi: Key<AbiTag>,
-    original: Arc<OwnedVerifiedFunction>,
+    original: Arc<crate::CanonicalBody>,
     provenance: Key<IrTag>,
     boundary: Option<ReturnBoundary>,
     body: Option<Arc<MachineBody>>,
@@ -445,7 +445,7 @@ impl Program {
         abi: &Abi<'_>,
         body: Function,
     ) -> Result<Self, String> {
-        let original = Arc::new(OwnedVerifiedFunction::verify(body).map_err(|e| e.to_string())?);
+        let original = Arc::new(crate::CanonicalBody::new(entry, body, Provenance::new()).map_err(|e| e.to_string())?);
         let source = ir_key(original.function());
         Ok(Self {
             origin: Origin::SuppliedIr { entry, source },
@@ -518,6 +518,7 @@ impl Program {
             if unit.len == 0 || unit.len > bytes.len() {
                 return Err("empty or truncated lift".into());
             }
+            unit.bind_origins(address);
             if let Some((block, _)) = unit.exits.call_site() {
                 let call = LiftedCall::capture(target, &unit)?;
                 if call.source() != address {
@@ -569,6 +570,7 @@ impl Program {
             b.address(start);
             b.bytes(&image[offset..offset + unit.len]);
         }
+        let windows = extents.iter().map(|e| (e.start, e.start.pc + (e.bytes.get() - 1))).collect();
         let origin = Origin::Machine(MappedBody {
             image: image_id,
             mapping: m.finish(),
@@ -577,8 +579,9 @@ impl Program {
             bytes: b.finish(),
         });
         let bank: Vec<_> = target.bank().physical().collect();
-        let original =
-            Arc::new(OwnedVerifiedFunction::verify(function).map_err(|e| e.to_string())?);
+        let verified = ir_passes::VerifiedBody::canonical(function, provenance)?;
+        let original = Arc::new(crate::LiftedBody::decoded(entry, verified, windows, BTreeMap::new(), false).into_canonical());
+        let provenance = original.shared_provenance();
         Ok(Self {
             origin,
             machine,
@@ -646,10 +649,14 @@ impl Program {
         self.boundary
     }
     pub fn shared_original(&self) -> Arc<OwnedVerifiedFunction> {
-        Arc::clone(&self.original)
+        self.original.shared_verified()
     }
     pub fn original(&self) -> &OwnedVerifiedFunction {
-        &self.original
+        self.original.verified()
+    }
+    /// The original verified machine IR, never the projected receipt model.
+    pub fn machine_original(&self) -> Option<Arc<crate::CanonicalBody>> {
+        self.body.as_ref().map(|_| Arc::clone(&self.original))
     }
     pub fn origin(&self) -> &Origin {
         &self.origin

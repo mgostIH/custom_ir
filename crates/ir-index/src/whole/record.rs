@@ -174,7 +174,7 @@ fn origin(place: Place) -> Option<(ArgumentOrigin, Option<(u64, u64)>)> {
     }, bounds))
 }
 
-fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -> Option<Pc> {
+fn source(sources: &dyn ir_analysis::body::BodyTable<Provenance>, owner: Address, site: Site) -> Option<Pc> {
     // As with immutable-read evidence, an ambiguous bundle is not a single witness.
     match sources.get(&owner)?.get(&site)?.as_ref() {
         [inst] => Some(inst.address.into()),
@@ -184,7 +184,7 @@ fn source(sources: &BTreeMap<Address, Provenance>, owner: Address, site: Site) -
 
 /// The row form of a body's cause sites: an operation's witness as the
 /// access witnesses are, a terminator's by its last instruction (a call).
-fn cause_sites(sources: &BTreeMap<Address, Provenance>, owner: Address, sites: &CauseSites) -> crate::UnknownSites {
+fn cause_sites(sources: &dyn ir_analysis::body::BodyTable<Provenance>, owner: Address, sites: &CauseSites) -> crate::UnknownSites {
     let row = |list: &[(Site, UnknownCause)]| list.iter().map(|&(site, cause)| match site {
         Site::Inst(block, op) => crate::CauseSite {
             block: block.0, op: u32::try_from(op).ok(), cause, source: source(sources, owner, site),
@@ -200,7 +200,7 @@ fn cause_sites(sources: &BTreeMap<Address, Provenance>, owner: Address, sites: &
     }
 }
 
-fn width_at(functions: &BTreeMap<Address, Function>, analysis: &Analysis, (owner, site): (Address, Site)) -> u16 {
+fn width_at(functions: &dyn ir_analysis::body::BodyTable<Function>, analysis: &Analysis, (owner, site): (Address, Site)) -> u16 {
     let Site::Inst(block, i) = site else { unreachable!("memory operation at terminator") };
     let addr = &functions[&owner].blocks[block.0 as usize].insts[i].args[0];
     analysis.ranges[&owner].operand(block, addr).expect("witness from reachable operation").width().bits()
@@ -296,8 +296,8 @@ fn delegated_geometry(witness: &GroundedAccess) -> Option<Access> {
 }
 
 fn record_globals(
-    fs: &BTreeMap<Address, Function>,
-    sources: &BTreeMap<Address, Provenance>,
+    fs: &dyn ir_analysis::body::BodyTable<Function>,
+    sources: &dyn ir_analysis::body::BodyTable<Provenance>,
     analysis: &Analysis,
     layout: &Layout<'_>,
     region: &RegionEffects,
@@ -406,7 +406,7 @@ fn record_globals(
 }
 
 fn payload_hint(
-    fs: &BTreeMap<Address, Function>, analysis: &Analysis, layout: &Layout<'_>, owner: Address, site: Site,
+    fs: &dyn ir_analysis::body::BodyTable<Function>, analysis: &Analysis, layout: &Layout<'_>, owner: Address, site: Site,
 ) -> Option<crate::FieldType> {
     use crate::FieldType;
     let Site::Inst(block, i) = site else { return None };
@@ -645,8 +645,8 @@ impl crate::OutWrite {
 }
 
 pub(super) fn summarize(
-    fs: &BTreeMap<Address, Function>,
-    sources: &BTreeMap<Address, Provenance>,
+    fs: &dyn ir_analysis::body::BodyTable<Function>,
+    sources: &dyn ir_analysis::body::BodyTable<Provenance>,
     analysis: &Analysis,
     region: &RegionEffects,
     abi: &Abi<'_>,

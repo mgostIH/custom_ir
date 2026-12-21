@@ -21,10 +21,11 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
     // reported) by planning itself, only if planning asks for it.
     let mut prescans: Vec<Option<(specialization::Prescan, Duration)>> = (0..catalog.len()).map(|_| None).collect();
     if jobs > 1 {
-        let wanted: Vec<usize> = (0..catalog.len()).filter(|&i| catalog[i].canonical.is_some() && hints[i].may_resolve()).collect();
+        let wanted: Vec<usize> = (0..catalog.len()).filter(|&i| catalog[i].body.as_ref().is_some_and(BodyStore::cached)
+            && hints[i].may_resolve()).collect();
         let shared = Mutex::new(cache);
         let next = AtomicUsize::new(0);
-        type Scanned = (Option<(specialization::Prescan, Duration)>, Duration);
+        type Scanned = (Result<Option<(specialization::Prescan, Duration)>, IntegrityError>, Duration);
         let done: Vec<Mutex<Option<Scanned>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
         let work = || {
             let mut scratch = Vec::new();
@@ -32,13 +33,13 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = wanted.get(k) else { break };
                 let start = Instant::now();
-                let body = catalog[i].canonical.as_ref().and_then(|stored| cache::Cache::body_ahead(&shared, stored, &mut scratch));
+                let body = catalog[i].store().ahead(addresses[i], &shared, &mut scratch);
                 let read = start.elapsed();
-                let scanned = body.and_then(|f| {
+                let scanned = body.map(|hit| hit.and_then(|body| {
                     let start = Instant::now();
-                    let prescan = hints[i].prescan(&f, guarded).ok()?;
+                    let prescan = hints[i].prescan(body.function(), guarded).ok()?;
                     Some((prescan, start.elapsed()))
-                });
+                }));
                 *schedule::lock(&done[k]) = Some((scanned, read));
             }
         };
@@ -53,6 +54,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
         cache = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (&i, slot) in wanted.iter().zip(done) {
             let Some((scanned, read)) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else { continue };
+            let scanned = scanned?;
             plan_reads += read;
             catalog[i].times.lift += read;
             if let Some((_, elapsed)) = &scanned {
@@ -61,36 +63,35 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
             prescans[i] = scanned;
         }
     }
+    // The plan callback has no error channel. Latch mismatches and reject
+    // the entire plan before it can feed a single analysis or replay decision.
+    let mut integrity = None;
     let demands = specialization::plan(&mut hints, directory.indices(), directory.components(), &directory.component_indices(), abi,
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
-            let Some(stored) = item.canonical.as_ref() else { return; };
+            if integrity.is_some() || !item.body.as_ref().is_some_and(BodyStore::cached) { return; }
             if let Some((prescan, elapsed)) = prescans[i].take() && hints.resolve_prescanned(&prescan, masks).is_ok() {
                 planning.scan(lanes, elapsed);
                 return;
             }
             let start = Instant::now();
-            let read = cache.body(stored);
-            let reloaded = read.is_none();
-            let body = read.or_else(|| {
-                // A transient cache failure should not erase demands. Leave the
-                // cached record alone so the region pass can retry its own read.
-                cache.profile.reloads += 1;
-                match reload_uncached(addresses[i], item, load) {
-                    Ok((f, _)) => Some(f),
-                    Err(err) => {
-                        item.analysis.notes.0.push(format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
-                            call sites keep generic callee summaries"));
-                        None
-                    }
+            let before = cache.profile.reloads;
+            let body = match item.store().plan(addresses[i], &mut cache, load) {
+                Ok(body) => Some(body),
+                Err(ReloadError::Integrity(error)) => { integrity = Some(error); return; }
+                Err(ReloadError::Unavailable(err)) => {
+                    item.analysis.notes.0.push(format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
+                        call sites keep generic callee summaries"));
+                    None
                 }
-            });
+            };
+            let reloaded = cache.profile.reloads != before;
             let elapsed = start.elapsed();
             plan_reads += elapsed;
             item.times.lift += elapsed;
             let Some(f) = body else { return; };
             let start = Instant::now();
-            let resolved = hints.resolve(&f, guarded, masks);
+            let resolved = hints.resolve(f.function(), guarded, masks);
             drop(f);
             let elapsed = start.elapsed();
             item.times.abstract_analysis += elapsed;
@@ -101,10 +102,18 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
                     }
                     planning.scan(lanes, elapsed);
                 }
-                Err(error) => item.analysis.notes.0.push(format!(
-                    "specialization planning: body or ABI no longer matches the call catalog ({error:?}); call sites keep generic callee summaries")),
+                Err(error) => {
+                    let reason = match error {
+                        specialization::PrescanError::CatalogMismatch => "CatalogMismatch",
+                        specialization::PrescanError::UncoveredLane => "UncoveredLane",
+                    };
+                    item.analysis.notes.0.push(format!(
+                        "specialization planning: body or ABI no longer matches the call catalog ({reason}); call sites keep generic callee summaries"));
+                }
             }
-        }).map_err(|error| format!("specialization planning: ABI mismatch at {}", address(addresses[error.catalog])))?;
+        });
+    if let Some(error) = integrity { return Err(error.into()); }
+    let demands = demands.map_err(|error| format!("specialization planning: ABI mismatch at {}", address(addresses[error.catalog])))?;
     drop(hints);
 
     Ok((demands, cache, plan_reads))

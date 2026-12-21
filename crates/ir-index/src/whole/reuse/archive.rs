@@ -29,8 +29,8 @@ impl<'de> Deserialize<'de> for Passed {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Component<D, I, M, U, P> {
-    digest: D,
+struct Component<I, M, U, P> {
+    digest: [u8; 32],
     inputs: I,
     members: Vec<M>,
     uses: U,
@@ -65,9 +65,9 @@ type BorrowedMember<'a> = Member<Evidence<crate::summary::WireComponentRef<'a>, 
 type OwnedMember = Member<Evidence<Box<crate::summary::WireComponent>, Pc>, Edges,
     Option<Collected>, Evidence<Option<ExportSummary>, usize>>;
 #[derive(Debug, Serialize)]
-pub(crate) struct Borrowed<'a>(Component<&'a str, &'a InputDigests, BorrowedMember<'a>, Uses<'a>, &'a [Passed]>);
+pub(crate) struct Borrowed<'a>(Component<&'a InputDigests, BorrowedMember<'a>, Uses<'a>, &'a [Passed]>);
 #[derive(Debug, Deserialize)]
-pub(crate) struct Owned(Component<String, InputDigests, OwnedMember, OwnedUses, Vec<Passed>>);
+pub(crate) struct Owned(Component<InputDigests, OwnedMember, OwnedUses, Vec<Passed>>);
 
 impl SccRecord {
     pub(crate) fn archive<'a>(&'a self, rows: &[&PublishedSummary], exports: &BTreeMap<Pc, (usize, &ExportSummary)>) -> Borrowed<'a> {
@@ -82,7 +82,7 @@ impl SccRecord {
             };
             Member { row, returning_saved: m.returning_saved, edges: &m.edges, code: &m.code, export }
         }).collect();
-        Borrowed(Component { digest: &self.digest, inputs: &self.inputs, members, uses: Uses(&self.uses), passed: &self.passed,
+        Borrowed(Component { digest: self.digest, inputs: &self.inputs, members, uses: Uses(&self.uses), passed: &self.passed,
             summary_digest: self.summary_digest, variant_nodes: self.variant_nodes, trampoline_lookups: self.trampoline_lookups })
     }
 }

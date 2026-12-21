@@ -787,7 +787,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
         let catalog = [reader,caller,local_function(at(0x500),&f,abi),local(at(0x200),"ret",&image)?];
         let mut transport = Transport { all_image_roots:true,..Default::default() };
         let indices = BTreeMap::from([(at(0x500),2)]);
-        transport.filter_copies(abi,&image,&catalog,&indices,|_| Some(f.clone()));
+        transport.filter_copies(abi,&image,&catalog,&indices,|_| Ok(Some(f.clone())))?;
         let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
         let reader = items.get_mut(&at(0x100)).expect("reader");
         reader.sources.insert(BlockId(0),at(0x100).into());
@@ -815,7 +815,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
                 leaf_end:&|a| Some(a.pc + 1),
             });
             let mut filtered = Transport::default();
-            filtered.filter_copies(abi,&image,&catalog,&indices,|_| Some(f.clone()));
+            filtered.filter_copies(abi,&image,&catalog,&indices,|_| Ok(Some(f.clone())))?;
             let observed = writers::Observed::build(&world,abi,&|_| false,&filtered.excluded_copies);
             let (cell,..) = observed.lookup(&world,at(0x100),&items[&at(0x100)].facts.sites[0],&mut RefusalState::default()).expect("second lane");
             let mut leaves = BTreeMap::new();
@@ -887,7 +887,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
         let catalog = [caller,setter,local(at(0x100),"%f: bv64 = read_mem[bv64, le, align=8] 0x4000:bv64
             call 0:bv32, %f, end\nend: ret",&image)?];
         let mut transport = Transport::default();
-        transport.filter_copies(abi,&image,&catalog,&BTreeMap::from([(at(0x500),1)]),|_| available.then(|| f.clone()));
+        transport.filter_copies(abi,&image,&catalog,&BTreeMap::from([(at(0x500),1)]),|_| Ok(available.then(|| f.clone())))?;
         let runs = BTreeMap::new();
         let world = test_world(&catalog,&image,&runs);
         let observed = writers::Observed::build(&world,abi,&|a| a == at(0x200),&transport.excluded_copies);
@@ -906,7 +906,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
             let [caller,setter,reader] = catalog;
             let calls = [partial,caller,setter,reader];
             let mut transport = Transport::default();
-            transport.filter_copies(abi,&image,&calls,&BTreeMap::from([(at(0x500),2)]),|_| Some(f.clone()));
+            transport.filter_copies(abi,&image,&calls,&BTreeMap::from([(at(0x500),2)]),|_| Ok(Some(f.clone())))?;
             let world = test_world(&calls,&image,&runs);
             let observed = writers::Observed::build(&world,abi,&|a| a == at(0x200),&transport.excluded_copies);
             assert!(observed.lookup(&world,at(0x100),&site,&mut RefusalState::default()).is_none());

@@ -6,7 +6,7 @@ pub(super) struct ExportContext<'a> {
     pub(super) abi: &'a Abi<'a>,
     pub(super) options: BuildOptions<'a>,
     pub(super) reuse: Option<&'a crate::ReuseTable>,
-    pub(super) schedule: Option<String>,
+    pub(super) schedule: Option<[u8; 32]>,
     pub(super) same_build: bool,
     pub(super) replaying: bool,
 }
@@ -109,6 +109,17 @@ pub(super) struct EvidenceContext<'a, 'options, 'image, 'data, 'evaluations> {
     pub(super) evaluations: &'a ir_analysis::codeptr::Evaluations<'evaluations>,
 }
 
+pub(super) fn reload_function(item: &JoinedEntry, entry: Address, load: &mut impl FnMut(Address) -> Result<Discovery, String>)
+    -> Result<Option<Function>, IntegrityError> {
+    let Some(store) = &item.body else { return Ok(None) };
+    let body = store.rediscover(entry, load).optional()?;
+    Ok(body.map(|body| {
+        let function = body.verified().shared_function();
+        drop(body);
+        Arc::unwrap_or_clone(function)
+    }))
+}
+
 pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &mut [JoinedEntry],
     mut products: Option<&mut Products>, overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
@@ -169,13 +180,9 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             data_ranges: options.data_ranges, object_bases: options.object_bases,
             observed_vptr_stability, initial_thunk: initial_thunk.map(|t| t.0), evaluations: Some(evaluations),
             products: products.filter(|_| exports.is_some()), ..Default::default() };
-        let mut reload = |entry| {
-            let f = load(entry).ok()?.bodies.remove(&entry).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0)?;
-            let item = &catalog[indices[&entry]];
-            (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
-        };
-        transport.filter_copies(abi, image, catalog, indices, &mut reload);
-        transport.certify(options, abi, &joined, &collected, catalog, components, indices, reload);
+        let mut reload = |entry| reload_function(&catalog[indices[&entry]], entry, load);
+        transport.filter_copies(abi, image, catalog, indices, &mut reload)?;
+        transport.certify(options, abi, &joined, &collected, catalog, components, indices, reload)?;
         transport.facts.record_checks(catalog, indices);
         let marked = |a| premises(catalog, a);
         // Prefix validation still needs leaf boundaries in a limited catalog;
@@ -192,9 +199,9 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             }
             let mut trial = codeptr::flow::Transport { evaluations:Some(evaluations), all_image_roots:catalog_coverage,
                 data_ranges:options.data_ranges, object_bases:options.object_bases, tables:Some(linked_tables), ..Default::default() };
-            let mut reload = |a| Some(pass.basis.frames().programs().get(&a)?.original().function().clone());
-            trial.filter_copies(abi,image,catalog,indices,&mut reload);
-            trial.certify(options,abi,&transient,&collected,catalog,components,indices,reload);
+            let mut reload = |entry| reload_function(&catalog[indices[&entry]], entry, load);
+            trial.filter_copies(abi,image,catalog,indices,&mut reload)?;
+            trial.certify(options,abi,&transient,&collected,catalog,components,indices,reload)?;
             trial.links.frames = Some(pass.basis);
             trial.links.retiring.extend(pass.retiring.iter().copied());
             trial.attempts = Some(&mut pass.attempts);

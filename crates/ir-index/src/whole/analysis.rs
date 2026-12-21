@@ -1,7 +1,6 @@
 //! Materialize one component and analyze its resident bodies.
 use super::*;
-use catalog::diagnostic_message;
-use ir_analysis::{AnalysisBudget, AnalysisError, discover::DiagnosticKind, module};
+use ir_analysis::{AnalysisBudget, AnalysisError, body::{BodyRegion, BodyTable}, module};
 use std::ops::{Index, IndexMut};
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
@@ -92,8 +91,6 @@ impl IndexMut<usize> for Members {
         &mut self.0.iter_mut().find(|(id, _)| *id == i).expect("a member of the component").1
     }
 }
-pub(super) type Resident = (BTreeMap<Address, Function>, BTreeMap<Address, Provenance>);
-
 pub(super) fn reload(
     members: &[usize],
     addresses: &[Address],
@@ -101,61 +98,27 @@ pub(super) fn reload(
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     peaks: &Mutex<memory::Tracker>,
     cache: &Mutex<cache::Cache>,
-) -> Result<Resident, String> {
+) -> Result<BodyRegion, ReloadError> {
     let size = members.iter().fold(0usize, |n, &i| n.saturating_add(catalog[i].size.items));
     if size > MAX_REGION_ITEMS {
-        return Err("SCC exceeds resident IR budget".into());
+        return Err(ReloadError::Unavailable("SCC exceeds resident IR budget".into()));
     }
-    let mut fs = BTreeMap::new();
-    let mut sources = BTreeMap::new();
+    let mut region = BodyRegion::default();
     for &i in members {
         let entry = addresses[i];
         let start = Instant::now();
-        let cached = catalog[i].canonical.take().and_then(|record| cache::Cache::take(cache, record));
-        let (phase, artifact) = if let Some(artifact) = cached {
-            ("cache_read", Ok(artifact))
-        } else {
-            schedule::lock(cache).profile.reloads += 1;
-            ("reload", reload_uncached(entry, &mut catalog[i], load))
-        };
+        let store = catalog[i].body.as_mut().expect("admitted SCC member");
+        let mut phase = "cache_read";
+        let result = store.take(entry, cache, &mut |at| {
+            phase = "reload";
+            load(at)
+        });
         catalog[i].times.lift += start.elapsed();
         schedule::lock(peaks).sample(phase, Some(entry), members.len());
-        let (f, source) = artifact?;
-        fs.insert(entry, f);
-        if let Some(source) = source {
-            sources.insert(entry, source);
-        }
+        region.bodies.insert(entry, result?);
     }
-    Ok((fs, sources))
+    Ok(region)
 }
-
-pub(super) fn reload_uncached(
-    entry: Address,
-    item: &mut CatalogEntry,
-    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Function, Option<Provenance>), String> {
-    let mut found = load(entry).map_err(|e| format!("reloading {}: {e}", address(entry)))?;
-    let Some(body) = found.bodies.remove(&entry) else {
-        for d in found.graph.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
-            if d.kind == DiagnosticKind::IndirectAnalysisLimit {
-                item.analysis.machine.indirect_analysis_limits.push(d.source.into());
-                item.analysis.machine.indirect_analysis_limits.sort_unstable();
-                item.analysis.machine.indirect_analysis_limits.dedup();
-            }
-            item.analysis.notes.0.push(diagnostic_message(d));
-        }
-        return Err(format!("missing reloaded body at {}", address(entry)));
-    };
-    let f = body.function();
-    if found.graph.static_only_reads != item.static_only_reads
-        || body.folded_writes() != &item.folded_writes
-        || Footprint::of(f) != item.size || !direct_calls(f).eq(item.direct.iter().copied()) {
-        return Err(format!("canonical discovery changed at {} between passes", address(entry)));
-    }
-    let (function, source) = ir_analysis::CanonicalBody::unwrap_parts(body);
-    Ok((function, Some(source)))
-}
-
 
 pub(super) struct Context<'a, 'options, 'image, 'numeric> {
     pub(super) options: BuildOptions<'options>,
@@ -182,9 +145,7 @@ pub(super) struct Context<'a, 'options, 'image, 'numeric> {
 pub(super) struct AttemptContext<'a> {
     pub(super) schemes: &'a BTreeMap<Address, Scheme>,
     pub(super) footprint_variants: &'a effects::Variants,
-    pub(super) reloader: &'a schedule::Reloader,
     pub(super) peaks: &'a Mutex<memory::Tracker>,
-    pub(super) cache: &'a Mutex<cache::Cache>,
     pub(super) needed: &'a [AtomicUsize],
     pub(super) numeric_safe: bool,
 }
@@ -192,13 +153,13 @@ pub(super) struct AttemptContext<'a> {
 impl Context<'_, '_, '_, '_> {
     /// A joint attempt, or a retry from one member's own body and the same imports.
     pub(super) fn attempt(&self, context: &AttemptContext<'_>, st: &mut Attempt<'_>, members: &[usize],
-        resident: Result<Option<&Resident>, String>, fallback: bool,
+        resident: Result<&BodyRegion, String>, fallback: bool,
     ) -> Result<(), String> {
         let Self { options, guarded, image, initial_data, addresses, indices, through, demands, call_sites,
             arg_registers, bounded_returns, known_entry, known_entry_pc, data_address, dead, depends_on_declarations,
             collect_data_refs, track_sizes, auditing,
         } = *self;
-        let AttemptContext { schemes, footprint_variants, reloader, peaks, cache, needed, numeric_safe } = *context;
+        let AttemptContext { schemes, footprint_variants, peaks, needed, numeric_safe } = *context;
         let abi = guarded.abi;
         let numeric_image = guarded.image;
         let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared,
@@ -215,15 +176,6 @@ impl Context<'_, '_, '_, '_> {
             value: &code_value, dead, declared_body: &is_declared, depends_on_declarations,
             bounded_returns: Some(bounded_returns),
         };
-        let reloaded;
-        let resident = match resident {
-            Ok(Some(resident)) => Ok(resident),
-            Ok(None) => {
-                reloaded = reload(members, addresses, &mut *catalog, &mut |entry| reloader.load(entry), peaks, cache);
-                reloaded.as_ref().map_err(String::clone)
-            }
-            Err(error) => Err(error),
-        };
         let wanted = members.iter().filter(|&&i| needed[i].load(Ordering::Relaxed) != 0).map(|&i| addresses[i]).collect();
         let mut attempt_exports = BTreeMap::new();
         let mut analysis_times = AnalysisTimes::default();
@@ -232,9 +184,11 @@ impl Context<'_, '_, '_, '_> {
         let mut type_budget = None;
         let selection_counts = (specialization.used, specialization.fallback, specialization.witnesses.len());
         let result: Result<(), String> = (|| {
-            let (fs, sources) = resident?;
+            let resident = resident?;
+            let fs: &dyn BodyTable<Function> = resident;
+            let sources: &dyn BodyTable<Provenance> = resident;
             let analyze_types = |footprint_only, times: &mut AnalysisTimes, counts: &mut specialization::Counts, exports: &mut BTreeMap<Address, Scheme>| {
-                module::analyze_region(fs, abi, max_region_nodes, sources, numeric_image,
+                module::analyze_body_region(resident, abi, max_region_nodes, numeric_image,
                     module::Region {
                         imports: schemes, wanted: &wanted, exports, times,
                         frame_contract, guard: None, counts, code: Some(&code_facts), footprint_only,
@@ -428,7 +382,7 @@ impl Context<'_, '_, '_, '_> {
                     };
                     let shared = codeptr::Shared { abi, image, initial_data, entry: known_entry, entry_pc: known_entry_pc,
                         bindings: ir_analysis::codeptr::ImageBindings { elf_imports: elf_imports.filter(|_| !numeric_safe),
-                            folded_writes: Some(&item.folded_writes), guard_dispatch },
+                            folded_writes: Some(resident.bodies[&a].folded_writes()), guard_dispatch },
                         trampolines: &*evaluations, dispatch: leaf_vtables.is_some() || layout_loader.is_some(),
                         preserves_entry_vptr: &preserves_entry_vptr };
                     evaluations.watch();
@@ -460,13 +414,12 @@ impl Context<'_, '_, '_, '_> {
             let visible = scratch.as_ref().unwrap_or(&*imports);
             let frames = std::mem::take(&mut analysis.frames);
             drop(analysis);
-            let empty_sources = Provenance::new();
             for &i in members {
                 let addr = addresses[i];
                 if let Some(export) = attempt_exports.get_mut(&addr) {
                     // `build` keeps one function's variants within `MAX_HELD_NODES`.
                     let installed = specialization::build(specialization::Build {
-                        addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                        addr, function: &fs[&addr], source: &sources[&addr],
                         context: guarded, frame: &frames[&addr], private_stack_values,
                         demand: &demands[i], imports: schemes, code: Some(&code_facts),
                     }, export, &mut analysis_times, &mut *specialization);
@@ -478,7 +431,7 @@ impl Context<'_, '_, '_, '_> {
                 if let Some(export) = attempt_exports.get(&addr) && visible.contains_key(&addr) {
                     let against = specialization::Footprints { imports: visible, variants: footprint_variants, limits: delegation };
                     let built = specialization::footprints(specialization::Build {
-                        addr, function: &fs[&addr], source: sources.get(&addr).unwrap_or(&empty_sources),
+                        addr, function: &fs[&addr], source: &sources[&addr],
                         context: guarded, frame: &frames[&addr], private_stack_values,
                         demand: &demands[i], imports: schemes, code: Some(&code_facts),
                     }, export, against, &mut analysis_times);

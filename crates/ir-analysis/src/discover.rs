@@ -284,9 +284,16 @@ pub struct DiscoveryGraph {
 }
 
 impl Discovery {
+    /// A previously verified artifact, without claiming discovery of any
+    /// additional edges, transfers or peers.
+    pub fn single(body: Arc<CanonicalBody>) -> Self {
+        let graph = DiscoveryGraph { static_only_reads: body.static_only_reads(), ..Default::default() };
+        Self { bodies: BTreeMap::from([(body.address(), body)]), graph }
+    }
+
     pub fn declared(entry: Address, function: Function) -> Result<Self, String> {
         let body = CanonicalBody::declared(entry, function).map_err(|e| e.to_string())?;
-        Ok(Self { bodies: BTreeMap::from([(entry, Arc::new(body))]), graph: DiscoveryGraph::default() })
+        Ok(Self::single(Arc::new(body)))
     }
 
     /// Admit standalone IR without granting authority over machine bytes.

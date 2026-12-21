@@ -23,7 +23,9 @@ impl Transport<'_> {
     /// different records in different arms. Specialize on constant
     /// selectors to discard unreachable writes, never to close a cell.
     pub(in crate::whole) fn filter_copies(&mut self, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, catalog: &[JoinedEntry],
-        indices: &BTreeMap<Address,usize>, mut load: impl FnMut(Address) -> Option<ir_core::ast::Function>) {
+        indices: &BTreeMap<Address,usize>,
+        mut load: impl FnMut(Address) -> Result<Option<ir_core::ast::Function>, crate::whole::IntegrityError>,
+    ) -> Result<(), crate::whole::IntegrityError> {
         use ir_analysis::specialization::{Key, RegisterContext};
         let cx = RegisterContext { abi, image: Some(image) };
         let mut queries = BTreeMap::<Address,BTreeMap<Vec<Key>,Vec<(Address,BlockId)>>>::new();
@@ -34,7 +36,7 @@ impl Transport<'_> {
                 let Some(setter) = indices.get(&callee).and_then(|&i| catalog[i].flow.as_ref()) else { continue };
                 if setter.blocks.len() < 2 || setter.copies.is_empty() { continue; }
                 let call = &body.blocks[id.0 as usize];
-                let Some(left) = fuel.checked_sub(setter.copies.len() + call.arguments.len()) else { return };
+                let Some(left) = fuel.checked_sub(setter.copies.len() + call.arguments.len()) else { return Ok(()) };
                 fuel = left;
                 if !setter.copies.iter().any(|(at,s)| at.block != BlockId(0)
                     && matches!(s,CopySource::Parameter { path:Path { base:Base::Entry(r),.. },.. }
@@ -51,7 +53,7 @@ impl Transport<'_> {
             let Some(work) = keys.len().checked_mul(item.size.items) else { continue };
             let Some(left) = fuel.checked_sub(work) else { continue };
             fuel = left;
-            let Some(f) = load(callee) else { continue };
+            let Some(f) = load(callee)? else { continue };
             let Some(body) = &item.flow else { continue };
             let blocks: BTreeSet<_> = body.copies.iter().filter_map(|(at,s)|
                 matches!(s,CopySource::Parameter { .. }).then_some(at.block)).collect();
@@ -110,6 +112,7 @@ impl Transport<'_> {
                 }
             }
         }
+        Ok(())
     }
 }
 

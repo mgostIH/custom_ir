@@ -55,6 +55,9 @@ class SiteSoundness(unittest.TestCase):
                     old = self.archive(Path(folder) / 'old', sites, 29, **kwargs)
                     new = self.archive(Path(folder) / 'new', sites, 30, **kwargs)
                     self.assertEqual(inventory(old)[1:], inventory(new)[1:])
+                    current = self.archive(Path(folder) / 'current', sites, 31, **kwargs)
+                    self.assertEqual(inventory(new)[1:], inventory(current)[1:])
+                    self.assertEqual(soundness(new, current)['candidate']['version'], 31)
                     result = soundness(old, new)
                     self.assertEqual(result['candidate']['machine_returns'], 0 if kind == 'failed' else 3)
 
@@ -84,7 +87,7 @@ class SiteSoundness(unittest.TestCase):
 
     def test_rejects_unknown_schemas(self):
         with tempfile.TemporaryDirectory() as folder:
-            for version in (28, 31):
+            for version in (28, 32):
                 with self.assertRaisesRegex(ValueError, 'invalid header'):
                     inventory(self.archive(Path(folder) / 'bad', [], version))
 

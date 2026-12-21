@@ -1,6 +1,7 @@
 //! Callee-first worklist, residency, and deterministic component merges.
 use super::*;
-use analysis::{Attempt, Members, Resident, reload};
+use analysis::{Attempt, Members, reload};
+use ir_analysis::body::BodyRegion;
 use authority::ComponentDirectory;
 use ir_analysis::module::components::callee_first;
 
@@ -39,13 +40,13 @@ struct ComponentOutput {
 }
 
 /// A failed joint attempt's error and each member, with its own body when held.
-type Fallback = (String, Vec<(usize, Option<Resident>)>);
+type Fallback = (String, Vec<(usize, Option<BodyRegion>)>);
 /// One member retried alone: its body when held, and its attempt.
-type Alone<'e> = (usize, Option<Resident>, Attempt<'e>);
+type Alone<'e> = (usize, Option<BodyRegion>, Attempt<'e>);
 
 pub(super) type TrampolineSites = Vec<(BlockId, Vec<Address>)>;
 pub(super) type CallSites = BTreeMap<(Pc, u32, Pc), Option<Pc>>;
-pub(super) type Digests = Vec<(reuse::InputDigests, String)>;
+pub(super) type Digests = Vec<(reuse::InputDigests, [u8; 32])>;
 
 pub(super) struct Graph {
     pub(super) edges: Vec<Vec<usize>>,
@@ -271,27 +272,35 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             let resident = reload(&members, addresses, &mut st.catalog, &mut |entry| reloader.load(entry), &peaks, &cache);
 
             let context = analysis::AttemptContext { schemes: &schemes, footprint_variants: &footprint_variants,
-                reloader, peaks: &peaks, cache: &cache, needed: &needed, numeric_safe };
-            let analyze = |st: &mut Attempt<'_>, members: &[usize], resident: Result<Option<&Resident>, String>, fallback: bool| {
+                peaks: &peaks, needed: &needed, numeric_safe };
+            let analyze = |st: &mut Attempt<'_>, members: &[usize], resident: Result<&BodyRegion, String>, fallback: bool| {
                 analysis.attempt(&context, st, members, resident, fallback)
             };
             // Members retried alone: no attempt reads another's results (each
             // starts from the same immutable callees' summaries), so idle capacity may help.
-            let alone = |imports: &effects::ImportedEffects, attempts: &mut [Alone<'_>]| -> Vec<Option<String>> {
+            let alone = |imports: &effects::ImportedEffects, attempts: &mut [Alone<'_>]| -> Result<Vec<Option<String>>, IntegrityError> {
                 let run = |(i, resident, attempt): &mut Alone<'_>| {
+                    let one = std::slice::from_ref(i);
+                    let body = match resident.take() {
+                        Some(body) => Ok(body),
+                        None => reload(one, addresses, &mut attempt.catalog, &mut |entry| reloader.load(entry), &peaks, &cache),
+                    };
+                    let input = match &body {
+                        Ok(body) => Ok(body),
+                        Err(ReloadError::Unavailable(error)) => Err(error.clone()),
+                        Err(ReloadError::Integrity(error)) => return Err(*error),
+                    };
                     attempt.imports = imports.clone();
-                    let resident = resident.take();
-                    let error = analyze(attempt, std::slice::from_ref(i), Ok(resident.as_ref()), true).err();
+                    let error = analyze(attempt, one, input, true).err();
                     attempt.imports = BTreeMap::new();
-                    error
+                    Ok(error)
                 };
                 let helpers = if jobs > 1 { permits.enlist(attempts.len().saturating_sub(1)) } else { Vec::new() };
                 if helpers.is_empty() {
                     return attempts.iter_mut().map(run).collect();
                 }
                 let next = AtomicUsize::new(0);
-                let slots: Vec<Mutex<(&mut Alone<'_>, Option<String>)>> =
-                    attempts.iter_mut().map(|attempt| Mutex::new((attempt, None))).collect();
+                let slots: Vec<_> = attempts.iter_mut().map(|attempt| Mutex::new((attempt, Ok(None)))).collect();
                 // Each helper holds a scheduler permit until its attempts run out, so
                 // total active analysis threads never exceed `jobs`.
                 let work = || loop {
@@ -318,19 +327,19 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             // `Ok(Some(..))`: the joint attempt failed; each member goes alone,
             // from its own body (reloaded when `None`).
             let outcome: Result<Option<Fallback>, String> = match resident {
-                // Too large to hold together.
-                Err(error) if members.len() > 1 => Ok(Some((error, members.iter().map(|&i| (i, None)).collect()))),
-                Err(error) => analyze(&mut st, &members, Err(error), false).map(|()| None),
-                Ok(mut resident) => match analyze(&mut st, &members, Ok(Some(&resident)), false) {
+                // Never send an identity mismatch through the recoverable
+                // analysis-error channel, even for an oversized component.
+                Err(ReloadError::Integrity(error)) => return Err(error.into()),
+                Err(ReloadError::Unavailable(error)) if members.len() > 1 =>
+                    Ok(Some((error, members.iter().map(|&i| (i, None)).collect()))),
+                Err(ReloadError::Unavailable(error)) => analyze(&mut st, &members, Err(error), false).map(|()| None),
+                Ok(mut resident) => match analyze(&mut st, &members, Ok(&resident), false) {
                     Ok(()) => Ok(None),
                     Err(error) if members.len() == 1 => Err(error),
                     Err(error) => Ok(Some((error, members.iter().map(|&i| {
                         let addr = addresses[i];
-                        let mut own = Resident::default();
-                        own.0.insert(addr, resident.0.remove(&addr).expect("reloaded body"));
-                        if let Some(source) = resident.1.remove(&addr) {
-                            own.1.insert(addr, source);
-                        }
+                        let mut own = BodyRegion::default();
+                        own.bodies.insert(addr, resident.bodies.remove(&addr).expect("reloaded body"));
                         (i, Some(own))
                     }).collect()))),
                 },
@@ -340,7 +349,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 Ok(Some((error, residents))) => {
                     let mut attempts: Vec<_> = residents.into_iter()
                         .map(|(i, resident)| (i, resident, st.split(i, evaluations.view()))).collect();
-                    let errors = alone(&st.imports, &mut attempts);
+                    let errors = alone(&st.imports, &mut attempts)?;
                     // Merged in member order, as one attempt after another would have.
                     for ((i, _, attempt), alone_error) in attempts.into_iter().zip(errors) {
                         st.absorb(attempt);
@@ -400,7 +409,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             Some(record) => record.clone(),
             None => {
                 SccRecord {
-                digest: digests[id].1.clone(),
+                digest: digests[id].1,
                 inputs: digests[id].0.clone(),
                 members: members.iter().map(|&i| {
                     let item = &catalog[i];
@@ -423,7 +432,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
         }));
         for &i in &members {
             // Failed or oversized SCCs may leave artifacts that were never materialized.
-            catalog[i].canonical = None;
+            catalog[i].body.as_mut().expect("admitted SCC member").evict();
         }
         catalog.restore(&slots);
         {

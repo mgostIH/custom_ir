@@ -21,7 +21,8 @@ impl Transport<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>, joined: &Joined,
         collected: &BTreeMap<Address, Collected>, catalog: &[JoinedEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
-        mut load: impl FnMut(Address) -> Option<Function>) {
+        mut load: impl FnMut(Address) -> Result<Option<Function>, crate::whole::IntegrityError>,
+    ) -> Result<(), crate::whole::IntegrityError> {
         use ir_analysis::project::contracts::Allocation;
         let mut sources = BTreeMap::new();
         self.links = self.bind(abi);
@@ -34,7 +35,7 @@ impl Transport<'_> {
             if indices.contains_key(&entry) { continue; }
             sources.insert(entry, Source::Factory(link));
         }
-        if sources.is_empty() && options.exports.is_none() { return; }
+        if sources.is_empty() && options.exports.is_none() { return Ok(()); }
         self.facts.sources.extend(sources.keys().copied());
         // Demand flows from open transfers and exported results to possible
         // result producers, in caller-first order. Neither seed requires a
@@ -104,7 +105,7 @@ impl Transport<'_> {
             let seed = At::end(BlockId(seed as u32));
             let Some(left) = budget.checked_sub(item.size.items) else { reject(&mut self.facts, FactoryRejection::Budget(BudgetKind::Work), seed); continue };
             budget = left;
-            let Some(f) = load(owner) else { reject(&mut self.facts, FactoryRejection::Body(FlowRejection::NoBody), seed); continue };
+            let Some(f) = load(owner)? else { reject(&mut self.facts, FactoryRejection::Body(FlowRejection::NoBody), seed); continue };
             let env = fresh::Environment {
                 regions: options.memory_regions,
                 method: &|table, offset| {
@@ -118,12 +119,21 @@ impl Transport<'_> {
                     catalog[*indices.get(&callee)?].analysis.preservation(publications, options.memory_regions, options.frame_contract)
                 },
             };
+            // The helper walk reports only factory rejections. An integrity
+            // error invalidates the entire walk, including any earlier successes.
+            let mut integrity = None;
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee).ok_or(FactoryRejection::NoExportSummary)?];
                 let body = rejection::helper_body(item)?;
                 budget = budget.checked_sub(item.size.items).ok_or(FactoryRejection::HelperLoadWork)?;
-                Ok((body, load(callee).ok_or(FactoryRejection::LoadFailed)?))
+                if integrity.is_some() { return Err(FactoryRejection::LoadFailed); }
+                let f = load(callee).map_err(|error| {
+                    integrity = Some(error);
+                    FactoryRejection::LoadFailed
+                })?.ok_or(FactoryRejection::LoadFailed)?;
+                Ok((body, f))
             });
+            if let Some(error) = integrity { return Err(error); }
             if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             if verified.forwarded.is_none() && verified.rejected_births.is_empty() && let Some(failure) = verified.rejection {
@@ -145,6 +155,7 @@ impl Transport<'_> {
             }
             sources.insert(owner, Source::Factory(result));
         }
+        Ok(())
     }
 }
 

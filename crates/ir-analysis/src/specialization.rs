@@ -12,7 +12,7 @@ use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -557,7 +557,7 @@ impl ArgumentLayout {
 pub struct Catalog {
     id: CatalogId,
     abi: Option<ArgumentLayout>,
-    body: Option<Arc<Function>>,
+    body: Option<crate::receipt::Key<crate::receipt::IrTag>>,
     branches: Mask,
     calls: Vec<Call>,
     seeds: Vec<(usize, Key)>,
@@ -570,15 +570,7 @@ pub struct Catalog {
 impl Catalog {
     pub fn inspect(f: &Function, abi: &Abi<'_>) -> Self {
         let mut out = Self::inspect_hints(f, abi);
-        if out.may_resolve() { out.body = Some(Arc::new(f.clone())); }
-        out
-    }
-
-    /// Retain the inspected body without cloning its IR. Cache reloads can
-    /// supply an independently allocated but structurally equal body.
-    pub fn inspect_shared(f: &Arc<Function>, abi: &Abi<'_>) -> Self {
-        let mut out = Self::inspect_hints(f, abi);
-        if out.may_resolve() { out.body = Some(Arc::clone(f)); }
+        if out.may_resolve() { out.body = Some(crate::receipt::ir_key(f)); }
         out
     }
 
@@ -671,7 +663,7 @@ impl Catalog {
 
     fn matches_body(&self, f: &Function, abi: &Abi<'_>) -> bool {
         self.abi.as_ref().is_some_and(|layout| layout.matches(abi))
-            && self.body.as_deref() == Some(f)
+            && self.body.is_some_and(|key| key == crate::receipt::ir_key(f))
     }
 
     /// Whether the register analysis ran: only then are the sites' keys known.
@@ -1568,16 +1560,16 @@ mod prescan_tests {
             next:
                 ret
         }}"));
-        let body = Arc::new(caller(17, 7)?);
+        let body = caller(17, 7)?;
         let different = caller(17, 8)?;
         let different_other_lane = caller(18, 7)?;
         let sysv = RegisterContext { abi: &arch_common::abi::SYSV, image: None };
         let win64 = RegisterContext { abi: &arch_common::abi::WIN64, image: None };
-        let mut catalog = Catalog::inspect_shared(&body, sysv.abi);
+        let mut catalog = Catalog::inspect(&body, sysv.abi);
         let masks = CallMasks { owner: catalog.id, masks: vec![1 << 5] };
         let decoded = ir_core::text::parse(&body.to_string())?;
         let ticket = catalog.prescan(&decoded, sysv).expect("structurally identical decoded body");
-        for (caller, context) in [(body.as_ref(), win64), (&different, sysv), (&different_other_lane, sysv)] {
+        for (caller, context) in [(&body, win64), (&different, sysv), (&different_other_lane, sysv)] {
             assert!(matches!(catalog.prescan(caller, context), Err(PrescanError::CatalogMismatch)));
             assert_eq!(catalog.resolve(caller, context, &masks), Err(PrescanError::CatalogMismatch));
             assert_eq!(catalog.capture_uncached(caller, context), 0);

@@ -1484,7 +1484,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 30;
+pub const CURRENT_SCHEMA_VERSION: u32 = 31;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1514,7 +1514,7 @@ enum Record<H, A, O, F, E, C, D, P, N = String> {
     Export { data: E },
     /// Reuse table head: `components` records for either the primary catalog
     /// or the separately analyzed leaf entries.
-    Reuse { leaf: bool, fingerprint: String, schedule: String, evicted: bool, evaluations_refused: bool, components: usize },
+    Reuse { leaf: bool, fingerprint: String, schedule: [u8; 32], evicted: bool, evaluations_refused: bool, components: usize },
     /// One component's record, after its table's head.
     Component { data: C },
     /// Consecutive fragments of one oversized component record. No replay
@@ -1570,7 +1570,7 @@ pub struct Export {
 pub struct ReuseTable {
     pub fingerprint: String,
     /// The build's [`whole::Products::schedule`].
-    pub schedule: String,
+    pub schedule: [u8; 32],
     /// The build that wrote the records evicted type variants (see
     /// [`whole::Products::evicted`]).
     pub evicted: bool,
@@ -2055,7 +2055,7 @@ impl Index {
         let reuse = self.reuse.iter().flat_map(|table| std::iter::once(table).chain(table.leaf.as_deref()));
         for (partition, table) in reuse.enumerate() {
             record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
-                fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
+                fingerprint: table.fingerprint.clone(), schedule: table.schedule, evicted: table.evicted,
                 leaf: partition != 0,
                 evaluations_refused: table.evaluations_refused, components: table.components.len(),
             })?;

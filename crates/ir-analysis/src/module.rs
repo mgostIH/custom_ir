@@ -573,6 +573,31 @@ pub fn analyze_region(
     image: Option<&ReadOnlyImage<'_>>,
     region: Region<'_>,
 ) -> Result<Analysis, AnalysisError> {
+    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    run_region(Bodies(&bodies), abi, limit, image, region)
+}
+
+/// A whole-image worker already holds verified bodies. Require their exact
+/// canonical contract before projecting to raw IR: returning-path analysis
+/// cannot account for replay effects such as a status carrier write.
+pub fn analyze_body_region(
+    resident: &crate::body::BodyRegion, abi: &Abi<'_>, limit: usize,
+    image: Option<&ReadOnlyImage<'_>>, region: Region<'_>,
+) -> Result<Analysis, AnalysisError> {
+    let mut bodies = BTreeMap::new();
+    for (&at, body) in &resident.bodies {
+        if body.observation() != &ir_passes::CANONICAL {
+            return Err(AnalysisError::Internal("region requires canonical observation".into()));
+        }
+        bodies.insert(at, (body.function(), Some(body.provenance())));
+    }
+    run_region(Bodies(&bodies), abi, limit, image, region)
+}
+
+fn run_region(
+    bodies: Bodies<'_>, abi: &Abi<'_>, limit: usize,
+    image: Option<&ReadOnlyImage<'_>>, region: Region<'_>,
+) -> Result<Analysis, AnalysisError> {
     let context = Context {
         imports: Some(region.imports),
         exports: Some((region.wanted, region.exports)),
@@ -584,8 +609,7 @@ pub fn analyze_region(
         omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
-    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
-    analyze_impl(Bodies(&bodies), abi, limit, region.frame_contract, image, context)
+    analyze_impl(bodies, abi, limit, region.frame_contract, image, context)
 }
 
 fn supplement_return(frame: &mut frame::Frame, id: BlockId, ret: frame::MachineReturn) {
@@ -1300,6 +1324,39 @@ mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
     use ir_core::ast::RegId;
+
+    #[test]
+    fn region_rejects_replay_carrier_writes_before_exporting_any_member() -> Result<(), Box<dyn std::error::Error>> {
+        use ir_core::{MemoryContract, ast::ContextId, observation::*, text::parse};
+        let caller = Address { context: ContextId(0), pc: 1 };
+        let callee = Address { pc: 2, ..caller };
+        let layout = ReplayLayout::new([StatusBinding::new(StatusSlot::new(0)?, RegId(4))], [])?;
+        let policy = ExecutionPolicy::new(MemoryContract::Normal, ReadPolicy::Total, Addressing::Flat,
+            IoPolicy::Ordinary, HostBus::GenericBus);
+        let replay = ObservationContract::replay(policy, layout)?;
+        let write = parse("fn @callee() -> () { entry: write_status[0] 1:bv1, 1:bv1\n ret }")?;
+        let read = parse("fn @caller() -> () { entry: write_reg[4, bv1] 0:bv1
+            call 0:bv32, 2:bv32, out
+            out: %v: bv1 = read_reg[4, bv1]
+            write_reg[0, bv1] %v
+            ret }")?;
+        let body = ir_passes::VerifiedBody::new(write, Provenance::new(), &replay)?;
+        let resident = crate::body::BodyRegion { bodies: BTreeMap::from([
+            (caller, Arc::new(CanonicalBody::new(caller, read, Provenance::new())?)),
+            (callee, Arc::new(CanonicalBody::standalone(callee, body))),
+        ]) };
+        for footprint_only in [false, true] {
+            let mut exports = BTreeMap::new();
+            let result = analyze_body_region(&resident, &arch_common::abi::AAPCS, 100_000, None, Region {
+                imports: &BTreeMap::new(), wanted: &BTreeSet::from([caller, callee]), exports: &mut exports,
+                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
+                guard: None, counts: &mut Counts::default(), code: None, footprint_only,
+            });
+            assert!(matches!(result, Err(AnalysisError::Internal(reason)) if reason.contains("canonical observation")));
+            assert!(exports.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_new_loan_exit_invalidates_only_preexisting_preservation_proofs() {

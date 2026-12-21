@@ -18,16 +18,17 @@ pub(crate) use reuse::archive;
 pub mod rtti;
 pub use reuse::{ReuseMisses, SccRecord};
 mod schedule;
+mod store;
 mod worklist;
 #[cfg(test)]
 mod tests;
 
 use ir_analysis::{discover::{Discovery, Limits}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{AnalysisTimes, Scheme}, specialization::{self, Key}};
-use analysis::reload_uncached;
+use store::{BodyStore, IntegrityError, OptionalLoad, ReloadError};
 #[cfg(test)]
 use analysis::publish_type_diagnostics;
 use build::build_once;
-use catalog::{CatalogEntry, JoinedEntry, Footprint, collect_catalog, direct_calls};
+use catalog::{CatalogEntry, JoinedEntry, collect_catalog};
 use crate::{CallEdge, EdgeKind, PublishedSummary, summary::{self, ComponentSummary, ReadAuthority}};
 use ir_analysis::Pc;
 use crate::FlowRejection;
@@ -649,7 +650,7 @@ pub struct Products {
     pub evaluations_refused: bool,
     /// The digest of every component's digest in analysis order, failed
     /// components included.
-    pub schedule: String,
+    pub schedule: [u8; 32],
 }
 
 /// Replay could not prove that the shared trampoline budget was sufficient.

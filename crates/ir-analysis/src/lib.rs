@@ -15,6 +15,7 @@ use ir_passes::ReadOnlyImage;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 pub mod body;
+mod encoding;
 pub mod codeptr;
 pub mod discover;
 pub mod effects;

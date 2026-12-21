@@ -1248,9 +1248,6 @@ impl Index {
                 return Err("invalid leaf reuse table".into());
             }
             for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
-                if !is_sha1(&table.schedule) {
-                    return Err("a reuse table's schedule digest is no SHA-1".into());
-                }
                 let mut digests = BTreeSet::new();
                 let mut rows = BTreeMap::new();
                 let checked = ordered_map(table.components.len(), jobs, |i| {
@@ -1260,7 +1257,7 @@ impl Index {
                 for (data, result) in table.components.iter().zip(checked) {
                     result?;
                     if !digests.insert(&data.digest) {
-                        return Err(format!("two component records share the digest {}", data.digest));
+                        return Err("two component records share the same digest".into());
                     }
                     for row in data.rows() {
                         if rows.insert(row.entry,row).is_some() {

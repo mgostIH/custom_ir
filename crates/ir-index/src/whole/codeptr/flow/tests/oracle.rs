@@ -558,7 +558,7 @@ impl Program {
             let options = crate::whole::BuildOptions { declared: Some(&declared), declared_allocators: Some(&allocators),
                 frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
             let groups = TARGETS.into_iter().chain([OWNER]).map(|pc| vec![indices[&at(pc)]]).collect::<Vec<_>>();
-            transport.certify(options, abi, &joined, &items, &catalog, &groups, &indices, |a| self.bodies.get(&a).cloned());
+            transport.certify(options, abi, &joined, &items, &catalog, &groups, &indices, |a| Ok(self.bodies.get(&a).cloned()))?;
             transport.facts.record_checks(&mut catalog, &indices);
             if self.case == Constructor {
                 let item = &catalog[indices[&owner]];

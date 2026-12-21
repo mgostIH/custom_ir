@@ -63,7 +63,7 @@ pub fn resolve_frames(
 ) -> Result<Vec<FrameResolution>, String> {
     if destination == FrameDestination::Persist {
         return Err(
-            "V30 cannot represent checked crossing evidence; request transient resolutions".into(),
+            format!("V{} cannot represent checked crossing evidence; request transient resolutions", crate::CURRENT_SCHEMA_VERSION),
         );
     }
     let programs = basis.frames().programs();
@@ -99,10 +99,7 @@ pub fn resolve_frames(
         Some(&mut pass),
         |entry| {
             let p = programs.get(&entry).ok_or("not a checked original")?;
-            let mut d = Discovery::default();
-            let source = p.machine_body().ok_or("missing machine source")?;
-            d.insert_standalone(entry, p.original().function().clone(), source.provenance.clone())?;
-            Ok(d)
+            Ok(Discovery::single(p.machine_original().ok_or("missing machine source")?))
         },
     )?;
     Ok(pass.resolutions)
