@@ -352,16 +352,32 @@ impl MemoryWord {
 
 impl Region {
     pub fn absolute_base(&self) -> Result<u64, String> {
-        match self.span.base {
-            Base::Absolute(base) => base.checked_add_signed(self.span.displacement)
-                .ok_or_else(|| "wrapping absolute region displacement".into()),
-            Base::EntryReg(_) | Base::EntrySp => Err("expected absolute region span".into()),
-        }
+        let start = match self.span.base {
+            Base::Absolute(base) => base
+                .checked_add_signed(self.span.displacement)
+                .ok_or_else(|| String::from("wrapping absolute region displacement"))?,
+            Base::EntryReg(_) | Base::EntrySp => {
+                return Err("expected absolute region span".into());
+            }
+        };
+        start
+            .checked_add(self.span.len.get() - 1)
+            .ok_or_else(|| String::from("wrapping absolute region span"))?;
+        Ok(start)
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.span.len.get() != self.bytes.len() as u64 {
             return Err(format!("region span length {} != byte count {}", self.span.len, self.bytes.len()));
+        }
+        if matches!(self.span.base, Base::Absolute(_)) {
+            self.absolute_base()?;
+        }
+        if self.bytes.iter().any(|&(v, f)| v & f != 0) {
+            return Err("fixed and free bits overlap in region initializer".into());
+        }
+        if self.kind == RegionKind::MmioWrite && self.bytes.iter().any(|&b| b != (0, 0)) {
+            return Err("write-only MMIO region must use fixed zero initializer bytes".into());
         }
         Ok(())
     }

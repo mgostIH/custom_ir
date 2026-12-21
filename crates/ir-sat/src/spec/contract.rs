@@ -180,6 +180,8 @@ impl Contract {
             for req in &requires.conjuncts {
                 if let Requirement::Predicate(pred) = req {
                     pred.validate_against(Moment::Entry, &widths, &[], &mapped)?;
+                } else {
+                    return Err("only pure entry predicates are supported in Contract.requires".into());
                 }
             }
         }

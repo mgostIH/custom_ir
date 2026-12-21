@@ -198,7 +198,13 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
         .map(|v| match v {
             None => Value::Null,
             Some(bits) if bits.width().bits() <= 64 => json!(bits.low_u64()),
-            Some(bits) => json!(format!("{bits}")),
+            Some(bits) => {
+                let hex = bits.as_biguint().map_or_else(
+                    || format!("{:x}", bits.low_u64()),
+                    |u| u.to_str_radix(16),
+                );
+                json!(format!("0x{hex}"))
+            }
         })
         .collect::<Vec<_>>()
         .into();

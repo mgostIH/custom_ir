@@ -115,6 +115,7 @@ pub(super) fn residual(
     if p.machine_body().is_none()
         || c.binary_exit == spec::BinaryExit::Return
         || c.postcondition.is_some()
+        || c.requires.is_some()
         || c.outputs.is_empty()
         || c.spec_args.len() != scalar.params.len()
         || !c.spec_args.iter().all(|i| matches!(i, spec::Source::Register(_)))

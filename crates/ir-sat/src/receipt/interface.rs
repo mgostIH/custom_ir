@@ -20,6 +20,9 @@ pub(super) fn validate_registers(d: &wire::Domain) -> Result<(), Refusal> {
 }
 
 pub(super) fn precondition_record(p: &Precondition) -> Result<wire::PreconditionRecord, Refusal> {
+    if p.conjuncts.is_empty() {
+        return Err(Refusal::Invalid("empty entry precondition must be encoded as None".into()));
+    }
     let mut conjuncts = Vec::with_capacity(p.conjuncts.len());
     for req in &p.conjuncts {
         conjuncts.push(match req {
@@ -58,22 +61,15 @@ pub(super) fn precondition_record(p: &Precondition) -> Result<wire::Precondition
                     arguments,
                 })
             }
-            Requirement::Mapped { range, write } => wire::RequirementRecord::Mapped {
-                range: *range,
-                write: *write,
-            },
-            Requirement::Aligned { base, alignment } => wire::RequirementRecord::Aligned {
-                base: *base,
-                alignment: *alignment,
-            },
-            Requirement::NonWrapping(range) => wire::RequirementRecord::NonWrapping(*range),
-            Requirement::Disjoint(a, b) => wire::RequirementRecord::Disjoint(*a, *b),
-            Requirement::StackCongruent => wire::RequirementRecord::StackCongruent,
-            Requirement::ValidReturnToken => wire::RequirementRecord::ValidReturnToken,
-            Requirement::Immutable { range, content } => wire::RequirementRecord::Immutable {
-                range: *range,
-                content: *content.bytes(),
-            },
+            Requirement::Mapped { .. }
+            | Requirement::Aligned { .. }
+            | Requirement::NonWrapping(_)
+            | Requirement::Disjoint(_, _)
+            | Requirement::StackCongruent
+            | Requirement::ValidReturnToken
+            | Requirement::Immutable { .. } => {
+                return Err(Refusal::Invalid("only pure entry predicates are supported in domain.requires".into()));
+            }
         });
     }
     Ok(wire::PreconditionRecord { conjuncts })
@@ -84,6 +80,9 @@ pub(super) fn decode_precondition(
     d: &wire::Domain,
     read: &mut impl FnMut(&wire::Digest) -> Result<Function, Refusal>,
 ) -> Result<Precondition, Refusal> {
+    if r.conjuncts.is_empty() {
+        return Err(Refusal::Invalid("empty entry precondition must be encoded as None".into()));
+    }
     let widths: BTreeMap<RegId, Width> = d.registers.iter().map(|e| (e.reg, e.width)).collect();
     let mapped = d
         .regions
@@ -134,22 +133,15 @@ pub(super) fn decode_precondition(
                     &mapped,
                 )?)
             }
-            wire::RequirementRecord::Mapped { range, write } => Requirement::Mapped {
-                range: *range,
-                write: *write,
-            },
-            wire::RequirementRecord::Aligned { base, alignment } => Requirement::Aligned {
-                base: *base,
-                alignment: *alignment,
-            },
-            wire::RequirementRecord::NonWrapping(range) => Requirement::NonWrapping(*range),
-            wire::RequirementRecord::Disjoint(a, b) => Requirement::Disjoint(*a, *b),
-            wire::RequirementRecord::StackCongruent => Requirement::StackCongruent,
-            wire::RequirementRecord::ValidReturnToken => Requirement::ValidReturnToken,
-            wire::RequirementRecord::Immutable { range, content } => Requirement::Immutable {
-                range: *range,
-                content: Key::from_digest(*content),
-            },
+            wire::RequirementRecord::Mapped { .. }
+            | wire::RequirementRecord::Aligned { .. }
+            | wire::RequirementRecord::NonWrapping(_)
+            | wire::RequirementRecord::Disjoint(_, _)
+            | wire::RequirementRecord::StackCongruent
+            | wire::RequirementRecord::ValidReturnToken
+            | wire::RequirementRecord::Immutable { .. } => {
+                return Err(Refusal::Invalid("only pure entry predicates are supported in domain.requires".into()));
+            }
         });
     }
     Ok(Precondition {

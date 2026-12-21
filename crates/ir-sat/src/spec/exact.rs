@@ -135,6 +135,16 @@ fn miter(
         term_limit: limits.max_terms,
         ..Config::default()
     };
+    if contract.requires.is_some() {
+        let mut check = Engine::new(Solver::with_config(config.clone()), contract, None, false);
+        let (_, entry_domain) = check.entry_with_tables(false)?;
+        check.s.assert(entry_domain);
+        match check.s.check_sat() {
+            SolveResult::Unsat(_) => return Err("unsatisfiable entry precondition".into()),
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Sat(_) => {}
+        }
+    }
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let mut retry_concrete = false;
     let mut drat_stats = DratStats::default();
@@ -329,6 +339,16 @@ pub(super) fn miter_with_axioms(
         term_limit: limits.max_terms,
         ..Config::default()
     };
+    if contract.requires.is_some() {
+        let mut check = Engine::new(Solver::with_config(config.clone()), contract, None, false);
+        let (_, entry_domain) = check.entry_with_tables(false)?;
+        check.s.assert(entry_domain);
+        match check.s.check_sat() {
+            SolveResult::Unsat(_) => return Err("unsatisfiable entry precondition".into()),
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Sat(_) => {}
+        }
+    }
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     engine.compare_mode = compare_mode;
     for (index, (&id, ax)) in declarations.iter().enumerate() {
@@ -1092,6 +1112,8 @@ impl<'a> Engine<'a> {
                     let bit = inductive::apply(&mut self.s, pred.body().function(), &args)?[0];
                     let ok = self.s.eq(bit, one);
                     domain = self.s.and2(domain, ok);
+                } else {
+                    return Err("only pure entry predicates are supported in Contract.requires".into());
                 }
             }
         }

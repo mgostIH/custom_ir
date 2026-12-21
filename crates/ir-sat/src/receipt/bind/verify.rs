@@ -161,7 +161,7 @@ impl Plan {
             }
             let claim = receipt.statement().claim();
             let checked = self.interfaces.get(&target);
-            let projected = if Arc::ptr_eq(&claim.model, &child.shared_original()) {
+            let projected = if dom.requires.is_some() || Arc::ptr_eq(&claim.model, &child.shared_original()) {
                 0
             } else {
                 checked.map_or(0, |iface| iface.contract.outputs.len())

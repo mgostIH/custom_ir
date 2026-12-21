@@ -34,7 +34,7 @@ Subcommands:
            via ir_sat::theorem::prove_lemma (preserves Conditional trust and
            exact premise_ids; surfaces AbstractCountermodel on failure).
   frame    Run a transient ByteFrame crossing check against an immutable PE32+
-           image and an admitted v3 receipt package (never mutates persisted indexes).
+           image and an admitted v4 receipt package (never mutates persisted indexes).
   propose  Convert untrusted learn output or trace observations into editable
            candidate spec / contract / Conditional dispatch axiom JSON
            (always stamped UntrustedProposal; never promotes to Closed).
@@ -505,7 +505,7 @@ pub(crate) struct FrameRequest {
     /// Optional load bias for PIE ELF64 images.
     #[serde(default)]
     pub base: Option<NumberOrHex>,
-    /// Directory containing an admitted v3 receipt package.
+    /// Directory containing an admitted v4 receipt package.
     pub receipts_dir: String,
     /// Executable entry PCs to relift from the immutable image.
     pub entries: Vec<NumberOrHex>,

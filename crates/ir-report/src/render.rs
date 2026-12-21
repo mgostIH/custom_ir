@@ -91,7 +91,7 @@ pub(crate) fn write_brief(
         manifest.isa, manifest.abi, manifest.sha1, manifest.contracts, manifest.rule_packs)?;
     writeln!(out, "  {} code ranges, {} memory ranges", manifest.code.len(), manifest.memory.len())?;
     if project.receipt_package.is_some() {
-        writeln!(out, "  v3 receipt package referenced (not used by inspection)")?;
+        writeln!(out, "  v4 receipt package referenced (not used by inspection)")?;
     }
     let shown = |address: &Address| related.is_none_or(|related| related.contains(address));
     let mut elsewhere = [0usize; 3];

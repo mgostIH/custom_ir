@@ -406,6 +406,8 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
             if out.first().is_none_or(|b| b.low_u64() == 0) {
                 return Ok(false);
             }
+        } else {
+            return Err("only pure entry predicates are supported in Contract.requires".into());
         }
     }
     Ok(true)
@@ -477,8 +479,8 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
         for (reg, value) in overrides(sampled) {
             match c.registers.get(&reg) {
                 Some(init)
-                    if (init.width().bits() == 64 || value <= (u64::MAX >> (64 - init.width().bits())))
-                        && init.width().bits() <= 64
+                    if init.width().bits() <= 64
+                        && (init.width().bits() == 64 || value <= (u64::MAX >> (64 - init.width().bits())))
                         && init.contains(&Bits::from_u64(init.width(), value)) =>
                 {
                     cases.input.registers.insert(reg, Bits::from_u64(init.width(), value));

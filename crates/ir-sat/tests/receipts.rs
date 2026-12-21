@@ -303,7 +303,7 @@ fn noncanonical_and_malformed_wide_register_domains_are_refused() {
 #[test]
 fn pure_entry_precondition_constrains_exact_replay_and_receipt_roundtrip() -> Result<(), String> {
     use ir_core::ast::{Bits, RegId, Width};
-    use spec::{Contract, ExactLimits, Output, Source, Verdict, WordInit, exact, replay};
+    use spec::{Contract, ExactLimits, Output, Verdict, WordInit, exact, replay};
 
     let binary = parse("fn @id() -> () { entry: %x: bv8 = read_reg[0, bv8]\n write_reg[0, bv8] %x\n ret }")?;
     let spec_zero = parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?;
@@ -345,17 +345,88 @@ fn pure_entry_precondition_constrains_exact_replay_and_receipt_roundtrip() -> Re
     assert!(replay(&binary, &spec_zero, &guarded, &bad_case, 16).is_err());
 
     // Roundtrip through Receipt v4 publish -> admit -> reopen.
-    let prog = Program::supplied(at(4), MachineKind::GbaAapcs, &arch_common::abi::AAPCS, binary)
+    let prog = Program::supplied(at(4), MachineKind::GbaAapcs, &arch_common::abi::AAPCS, binary.clone())
         .map_err(|e| e.to_string())?;
-    let req = Request::verification(prog, spec_zero, guarded.clone(), ExactSmtUnsat)
+    let req = Request::verification(prog, spec_zero.clone(), guarded.clone(), ExactSmtUnsat)
         .map_err(|e| e.to_string())?;
     assert!(req.domain.requires.is_some(), "domain.requires must persist in Receipt v4");
     let pkg = Package::new(std::slice::from_ref(&req));
     let plan = admit(&pkg.0, &[req]).map_err(|e| e.to_string())?;
     assert!(plan.contract(at(4)).expect("admitted").1.requires.is_some());
 
-    // Unrelated empty-args source check to silence unused import warnings if any.
-    let _ = Source::Constant(Bits::from_u64(Width::B8, 0));
+    // Unsatisfiable entry precondition must NOT produce a vacuous ProvedEquivalent.
+    let false_fn = parse("fn @false(%x: bv8) -> bv1 { entry: ret 0:bv1 }")?;
+    let false_pred = Predicate::check(
+        std::sync::Arc::new(
+            ir_core::verified::OwnedVerifiedFunction::verify(false_fn).map_err(|e| e.to_string())?,
+        ),
+        Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+        Moment::Entry,
+        &[(RegId(0), Width::B8)].into(),
+        &[],
+    )?;
+    let mut unsat_c = guarded.clone();
+    unsat_c.requires = Some(Precondition {
+        conjuncts: Box::new([Requirement::Predicate(false_pred)]),
+    });
+    assert!(
+        exact(&binary, &spec_zero, &unsat_c, ExactLimits::default()).is_err(),
+        "unsatisfiable requires must fail instead of proving vacuously"
+    );
+
+    // Non-Predicate Requirement variants and empty PreconditionRecord must be rejected.
+    let mut non_pred = guarded.clone();
+    non_pred.requires = Some(Precondition {
+        conjuncts: Box::new([Requirement::StackCongruent]),
+    });
+    assert!(non_pred.validate(&binary, &spec_zero).is_err());
+    let mut empty_req = guarded.clone();
+    empty_req.requires = Some(Precondition {
+        conjuncts: Box::new([]),
+    });
+    let prog2 = Program::supplied(at(4), MachineKind::GbaAapcs, &arch_common::abi::AAPCS, binary.clone())
+        .map_err(|e| e.to_string())?;
+    assert!(Request::verification(prog2, spec_zero.clone(), empty_req, ExactSmtUnsat).is_err());
+
+    // Wrapping Region::absolute_base() and overlapping fixed/free bits must fail.
+    let wrap_region = wire::Region {
+        span: ByteSpan {
+            base: Base::Absolute(u64::MAX),
+            displacement: 0,
+            len: std::num::NonZeroU64::new(2).expect("len"),
+        },
+        kind: wire::RegionKind::Ram,
+        bytes: vec![(0, 0); 2],
+    };
+    assert!(wrap_region.absolute_base().is_err());
+    assert!(wrap_region.validate().is_err());
+    let overlap_region = wire::Region {
+        span: ByteSpan::absolute(16, 1).expect("span"),
+        kind: wire::RegionKind::Ram,
+        bytes: vec![(1, 1)],
+    };
+    assert!(overlap_region.validate().is_err());
+
+    // Wide >64-bit register override must return Err cleanly (never underflow panic).
+    let mut wide_c = Contract {
+        registers: [(RegId(0), WordInit::Full(Width::new(128).expect("bv128")))].into(),
+        outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
+        ..Default::default()
+    };
+    wide_c.calls = None;
+    let wide_bin = parse("fn @w() -> () { entry: ret }")?;
+    assert!(
+        spec::differential_with_register_cases(
+            &wide_bin,
+            &wide_bin,
+            &wide_c,
+            spec::DifferentialOptions { cases: 1, ..Default::default() },
+            |_| vec![(RegId(0), 1)],
+        )
+        .is_err(),
+        "override on >64-bit register must return Err without panic"
+    );
+
     Ok(())
 }
 fn plain(method: ExactMethod) -> Request {

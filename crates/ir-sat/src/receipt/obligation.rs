@@ -109,7 +109,12 @@ impl<'a> Task<'a> {
         if r.interface.is_none() && domain.requires.is_some() {
             return Err(Refusal::Invalid("domain preconditions require an interface verification request".into()));
         }
-        if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg) || !domain.regions.is_sorted_by(|l, r| l.span < r.span) {
+        if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg)
+            || !domain.regions.is_sorted_by(|l, r| match (l.absolute_base(), r.absolute_base()) {
+                (Ok(a), Ok(b)) => a < b,
+                _ => l.span < r.span,
+            })
+        {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }
         if domain
@@ -197,8 +202,9 @@ impl<'a> Task<'a> {
             if r.interface.is_none() && matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) {
                 words.push(span);
                 for i in 0..region.bytes.len() {
+                    let addr = base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
                     let out = Output::Memory(spec::MemoryWord {
-                        address: base + i as u64,
+                        address: addr,
                         width: Width::B8,
                         endian: Endian::Little,
                     });

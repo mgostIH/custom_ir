@@ -31,7 +31,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
   --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
-  --receipts DIR                Annotate --format pseudo with admitted v3 receipt provenance (incompatible with --pseudo-strict)
+  --receipts DIR                Annotate --format pseudo with admitted v4 receipt provenance (incompatible with --pseudo-strict)
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
   --verbose                     Full brief details or full pseudo modeled-callee lists
