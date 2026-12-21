@@ -17,7 +17,10 @@ use ir_core::{
     text::parse,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv};
-use ir_index::{Header, Index, Pc, PublishedSummary, SemanticContract};
+use ir_index::{
+    Header, Index, SemanticContract,
+    whole::{BuildOptions, build_products},
+};
 
 struct RegEnv {
     regs: BTreeMap<RegId, Bits>,
@@ -142,9 +145,27 @@ fn twelve_case_pipeline_preserves_eval_and_roundtrips_index() -> Result<(), Stri
             );
         }
 
-        let mut row = PublishedSummary::fixture();
-        row.edit_identity().entry = Pc(entry.context.0, entry.pc);
-        row.edit_identity().name = (*name).into();
+        let (rows, _, _) = build_products(
+            &BTreeMap::from([(entry, (*name).into())]),
+            &AAPCS,
+            &[],
+            Limits { max_functions: 1, ..Default::default() },
+            BuildOptions::default(),
+            None,
+            |at| {
+                discover_scoped(
+                    &[at],
+                    &AAPCS,
+                    &[],
+                    Limits { max_functions: 1, ..Default::default() },
+                    |_, addr| Ok((addr == entry).then(|| Lifted::new(raw.clone(), Provenance::new(), 4))),
+                    None,
+                    Tails::REFUSED,
+                )
+            },
+        )?;
+        assert_eq!(rows.len(), 1, "expected 1 published row for {name}");
+        assert_eq!(rows[0].name, *name);
         let index = Index {
             header: Header {
                 semantic_contract: SemanticContract {
@@ -155,12 +176,13 @@ fn twelve_case_pipeline_preserves_eval_and_roundtrips_index() -> Result<(), Stri
                 },
                 ..Default::default()
             },
-            functions: vec![row],
+            functions: rows,
             ..Default::default()
         };
         let mut buf1 = Vec::new();
         index.write(&mut buf1)?;
         let reopened = Index::read(buf1.as_slice())?;
+        assert_eq!(reopened.functions, index.functions, "row mismatch after reopen in {name}");
         let mut buf2 = Vec::new();
         reopened.write(&mut buf2)?;
         assert_eq!(buf1, buf2, "non-deterministic export/reopen in {name}");

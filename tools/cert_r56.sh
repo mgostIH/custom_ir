@@ -74,10 +74,10 @@ case "$STAGE" in
     run_step fuzz_deep cargo test --locked --offline --release -p ir-fuzz --test oracles -- --ignored --nocapture
     ;;
   all)
-    "$0" policy
-    "$0" test
-    "$0" python
-    "$0" oracles
+    "$ROOT/tools/cert_r56.sh" policy
+    "$ROOT/tools/cert_r56.sh" test
+    "$ROOT/tools/cert_r56.sh" python
+    "$ROOT/tools/cert_r56.sh" oracles
     ;;
   *)
     echo "usage: $0 [policy|test|python|oracles|all]" >&2

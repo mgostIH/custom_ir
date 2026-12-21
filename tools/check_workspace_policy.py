@@ -692,9 +692,11 @@ def check_dependency_allowlist(metadata: dict) -> None:
                     )
 
 
-def check_versions_manifest(root: Path) -> None:
+def check_versions_manifest(root: Path, present: set[str]) -> None:
     manifest_path = root / "versions.toml"
     if not manifest_path.is_file():
+        if {"ir-index", "ir-analysis", "ir-protocol"} & present:
+            raise ValueError(f"versions.toml: missing version manifest at {manifest_path}")
         return
     import tomllib
     versions = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
@@ -710,6 +712,18 @@ def check_versions_manifest(root: Path) -> None:
         expected = f'const MAGIC: [u8; 8] = *b"{prefix}\\x{qidx_ver:02x}\\0";'
         if expected not in snap.read_text(encoding="utf-8"):
             raise ValueError(f"versions.toml: qidx version/magic disagrees with {snap}")
+    trace = root / "crates/ir-index/src/trace.rs"
+    if trace.is_file():
+        expected = f"pub const VERSION: u32 = {versions['trace']['version']};"
+        if expected not in trace.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: trace.version disagrees with {trace}")
+    irpb = root / "crates/ir-protocol/src/transport/protocol.rs"
+    if irpb.is_file():
+        text = irpb.read_text(encoding="utf-8")
+        expected_magic = f'pub const MAGIC: [u8; 4] = *b"{versions["irpb"]["magic"]}";'
+        expected_ver = f"pub const VERSION: u8 = {versions['irpb']['version']};"
+        if expected_magic not in text or expected_ver not in text:
+            raise ValueError(f"versions.toml: irpb magic/version disagrees with {irpb}")
     wire = root / "crates/ir-analysis/src/receipt/wire.rs"
     if wire.is_file():
         text = wire.read_text(encoding="utf-8")
@@ -725,7 +739,7 @@ def check_versions_manifest(root: Path) -> None:
 
 def check_query_only_graphs(root: Path, present: set[str]) -> None:
     """Resolve the exact isolated normal/build Cargo graph for each query-only root."""
-    check_versions_manifest(root)
+    check_versions_manifest(root, present)
     checks = (
         ("ir-index", [], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-index", ["--no-default-features"], QUERY_ONLY_FORBIDDEN, frozenset()),

@@ -609,7 +609,7 @@ pub fn analyze_region(
 /// }
 /// ```
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0423
 /// use ir_analysis::{body::BodyRegion, module::CanonicalBodies};
 /// fn forge(region: &BodyRegion) -> CanonicalBodies<'_> {
 ///     CanonicalBodies(region)

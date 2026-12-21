@@ -6,35 +6,39 @@ use serde::{Deserialize, Serialize};
 /// Retain the first frontiers in deterministic inventory order.
 pub(crate) const MAX_PER_FUNCTION: usize = 1024;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// Structured frontier receiver kind preserving lossless V31 round-tripping
+/// for noncanonical or historical wire strings via [`Self::Raw`].
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LossReceiver {
     Entry(u16),
     Result { block: u32, reg: u16 },
     Load { block: u32, index: usize },
     Static(u64),
     Null,
+    Raw(String),
 }
 
+/// Ordered identically to the V31 wire labels (`"absent" < "entry" < "load" < "null" < "result" < "static"`).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiverKind {
-    Null,
-    Entry,
-    Result,
-    Load,
-    Static,
     Absent,
+    Entry,
+    Load,
+    Null,
+    Result,
+    Static,
 }
 
 impl ReceiverKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Null => "null",
-            Self::Entry => "entry",
-            Self::Result => "result",
-            Self::Load => "load",
-            Self::Static => "static",
             Self::Absent => "absent",
+            Self::Entry => "entry",
+            Self::Load => "load",
+            Self::Null => "null",
+            Self::Result => "result",
+            Self::Static => "static",
         }
     }
 }
@@ -46,14 +50,63 @@ impl std::fmt::Display for ReceiverKind {
 }
 
 impl LossReceiver {
-    pub const fn kind(self) -> ReceiverKind {
+    pub fn kind(&self) -> ReceiverKind {
         match self {
             Self::Static(0) | Self::Null => ReceiverKind::Null,
             Self::Entry(_) => ReceiverKind::Entry,
             Self::Result { .. } => ReceiverKind::Result,
             Self::Load { .. } => ReceiverKind::Load,
             Self::Static(_) => ReceiverKind::Static,
+            Self::Raw(s) => match s.as_str() {
+                "static:0x0" | "null" => ReceiverKind::Null,
+                s if s.starts_with("entry:") => ReceiverKind::Entry,
+                s if s.starts_with("result:") => ReceiverKind::Result,
+                s if s.starts_with("load:") => ReceiverKind::Load,
+                s if s.starts_with("static:") => ReceiverKind::Static,
+                _ => ReceiverKind::Absent,
+            },
         }
+    }
+
+    pub fn parse_lossless(s: &str) -> Self {
+        if s == "null" {
+            return Self::Null;
+        }
+        if let Some(rest) = s.strip_prefix("entry:r")
+            && let Ok(reg) = rest.parse::<u16>()
+        {
+            let parsed = Self::Entry(reg);
+            if parsed.to_string() == s {
+                return parsed;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("result:bb")
+            && let Some((block, reg)) = rest.split_once(":r")
+            && let (Ok(block), Ok(reg)) = (block.parse::<u32>(), reg.parse::<u16>())
+        {
+            let parsed = Self::Result { block, reg };
+            if parsed.to_string() == s {
+                return parsed;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("load:bb")
+            && let Some((block, index)) = rest.split_once(':')
+            && let (Ok(block), Ok(index)) = (block.parse::<u32>(), index.parse::<usize>())
+        {
+            let parsed = Self::Load { block, index };
+            if parsed.to_string() == s {
+                return parsed;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("static:0x")
+            && let Ok(cell) = u64::from_str_radix(rest, 16)
+        {
+            let parsed = Self::Static(cell);
+            if parsed.to_string() == s {
+                return parsed;
+            }
+        }
+        Self::Raw(s.to_owned())
     }
 }
 
@@ -65,38 +118,16 @@ impl std::fmt::Display for LossReceiver {
             Self::Load { block, index } => write!(f, "load:bb{block}:{index}"),
             Self::Static(cell) => write!(f, "static:{cell:#x}"),
             Self::Null => f.write_str("null"),
+            Self::Raw(s) => f.write_str(s),
         }
     }
 }
 
 impl std::str::FromStr for LossReceiver {
-    type Err = String;
+    type Err = std::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "null" {
-            return Ok(Self::Null);
-        }
-        if let Some(rest) = s.strip_prefix("entry:r") {
-            let reg = rest.parse::<u16>().map_err(|_| format!("invalid receiver {s:?}"))?;
-            return Ok(Self::Entry(reg));
-        }
-        if let Some(rest) = s.strip_prefix("result:bb") {
-            let (block, reg) = rest.split_once(":r").ok_or_else(|| format!("invalid receiver {s:?}"))?;
-            let block = block.parse::<u32>().map_err(|_| format!("invalid receiver {s:?}"))?;
-            let reg = reg.parse::<u16>().map_err(|_| format!("invalid receiver {s:?}"))?;
-            return Ok(Self::Result { block, reg });
-        }
-        if let Some(rest) = s.strip_prefix("load:bb") {
-            let (block, index) = rest.split_once(':').ok_or_else(|| format!("invalid receiver {s:?}"))?;
-            let block = block.parse::<u32>().map_err(|_| format!("invalid receiver {s:?}"))?;
-            let index = index.parse::<usize>().map_err(|_| format!("invalid receiver {s:?}"))?;
-            return Ok(Self::Load { block, index });
-        }
-        if let Some(rest) = s.strip_prefix("static:0x") {
-            let cell = u64::from_str_radix(rest, 16).map_err(|_| format!("invalid receiver {s:?}"))?;
-            return Ok(Self::Static(cell));
-        }
-        Err(format!("invalid receiver {s:?}"))
+        Ok(Self::parse_lossless(s))
     }
 }
 
@@ -109,7 +140,7 @@ impl Serialize for LossReceiver {
 impl<'de> Deserialize<'de> for LossReceiver {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
-        text.parse().map_err(serde::de::Error::custom)
+        Ok(Self::parse_lossless(&text))
     }
 }
 
@@ -235,7 +266,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn receiver_codec_preserves_static_zero_vs_null_and_rejects_junk() {
+    fn receiver_codec_preserves_static_zero_vs_null_order_and_raw_strings() {
         for (raw, expected, kind) in [
             ("entry:r3", LossReceiver::Entry(3), ReceiverKind::Entry),
             ("result:bb2:r7", LossReceiver::Result { block: 2, reg: 7 }, ReceiverKind::Result),
@@ -243,15 +274,25 @@ mod tests {
             ("static:0x0", LossReceiver::Static(0), ReceiverKind::Null),
             ("static:0x1040", LossReceiver::Static(0x1040), ReceiverKind::Static),
             ("null", LossReceiver::Null, ReceiverKind::Null),
+            ("entry:r01", LossReceiver::Raw("entry:r01".into()), ReceiverKind::Entry),
+            ("entry:r1\n    fake", LossReceiver::Raw("entry:r1\n    fake".into()), ReceiverKind::Entry),
+            ("other:r0", LossReceiver::Raw("other:r0".into()), ReceiverKind::Absent),
         ] {
-            let parsed: LossReceiver = serde_json::from_str(&format!("\"{raw}\"")).expect("valid receiver");
+            let json = serde_json::to_string(raw).expect("encode raw");
+            let parsed: LossReceiver = serde_json::from_str(&json).expect("lossless decode");
             assert_eq!(parsed, expected);
             assert_eq!(parsed.kind(), kind);
-            assert_eq!(serde_json::to_string(&parsed).expect("serialize"), format!("\"{raw}\""));
+            assert_eq!(serde_json::to_string(&parsed).expect("serialize"), json);
         }
         assert_ne!(LossReceiver::Static(0), LossReceiver::Null);
-        for bad in ["", "entry:1", "entry:rx", "result:bb0:1", "load:bb0", "static:123", "other:r0"] {
-            assert!(serde_json::from_str::<LossReceiver>(&format!("\"{bad}\"")).is_err(), "{bad:?}");
-        }
+        let ordered = [
+            ReceiverKind::Absent,
+            ReceiverKind::Entry,
+            ReceiverKind::Load,
+            ReceiverKind::Null,
+            ReceiverKind::Result,
+            ReceiverKind::Static,
+        ];
+        assert!(ordered.windows(2).all(|w| w[0] < w[1] && w[0].as_str() < w[1].as_str()));
     }
 }

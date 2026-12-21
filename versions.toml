@@ -18,3 +18,7 @@ propose_tag = "custom-ir-proof-propose-v2"
 
 [trace]
 version = 2
+
+[irpb]
+version = 5
+magic = "IRPB"

@@ -114,7 +114,7 @@ fn shape(diagnostics: &Diagnostics<'_>, s: &IndirectRecord, imports: &BTreeSet<u
     }
 }
 
-fn receiver_kind(receiver: Option<crate::LossReceiver>) -> crate::ReceiverKind {
+fn receiver_kind(receiver: Option<&crate::LossReceiver>) -> crate::ReceiverKind {
     receiver.map_or(crate::ReceiverKind::Absent, crate::LossReceiver::kind)
 }
 
@@ -183,7 +183,7 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
                     .and_then(|pc| diagnostics.encodings.get(&address(pc)))
                     .and_then(|rec| rec.rejection.as_deref()),
                 transfer_shape: shape(&diagnostics, s, &imports), blocker,
-                receiver_kind: receiver_kind(frontier.and_then(|l| l.receiver)),
+                receiver_kind: receiver_kind(frontier.and_then(|l| l.receiver.as_ref())),
                 owner_relation: frontier.map_or("absent", |l| if l.owner == f.entry { "consumer" } else { "frontier" }),
                 budget: frontier.filter(|l| l.blocker == Blocker::BudgetExhausted).and_then(|l| l.budget),
             };
@@ -212,7 +212,7 @@ pub(in crate::query) fn write_frontier(out: &mut impl Write, l: &FlowLoss,
     write!(out, "{}", crate::display::pc(contract, l.owner))?;
     if let Some(id) = l.at_block { write!(out, " bb{id}")?; }
     if let Some(i) = l.instruction { write!(out, ":{i}")?; }
-    if let Some(r) = l.receiver { write!(out, " receiver={r}")?; }
+    if let Some(r) = &l.receiver { write!(out, " receiver={}", crate::display::text_token(&r.to_string()))?; }
     if let Some(field) = l.field { write!(out, " field={field:+}")?; }
     // A numeric cell has no placement provenance, even inside a library window.
     if let Some(coordinate) = l.coordinate { write!(out, " coordinate={coordinate:#x}")?; }

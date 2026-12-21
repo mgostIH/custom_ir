@@ -323,9 +323,29 @@ fn scc_record_and_query_digest_perturb_on_every_field() -> Result<(), String> {
     let mut rec = base_rec.clone();
     rec.trampoline_lookups = 1;
     assert_ne!(rec.summary_digest(), base_summary, "SccRecord.trampoline_lookups");
-    let mut rec = base_rec;
+    let mut rec = base_rec.clone();
     rec.uses.insert(GETTER, Default::default());
     assert_ne!(rec.summary_digest(), base_summary, "SccRecord.uses");
+    let mut rec = base_rec.clone();
+    rec.passed.push(super::super::reuse::Passed {
+        caller: GETTER,
+        block: BlockId(0),
+        callee: CALLER,
+        register: 0,
+        value: None,
+        place: None,
+    });
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.passed");
+    let mut rec = base_rec;
+    let member_row = crate::PublishedSummary::fixture().component().clone();
+    rec.members.push(super::super::reuse::MemberRecord {
+        row: member_row,
+        returning_saved: 0,
+        edges: Vec::new(),
+        code: None,
+        export: None,
+    });
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.members");
 
     // Index::query_digest single-field perturbation matrix.
     let mut row = crate::PublishedSummary::fixture();
@@ -368,6 +388,17 @@ fn scc_record_and_query_digest_perturb_on_every_field() -> Result<(), String> {
     let mut changed = base_index.clone();
     changed.function_aliases.push(("alias".into(), crate::Pc(0, 0x1000)));
     assert_ne!(changed.query_digest(1)?, base_q, "function_aliases");
+    let mut changed = base_index.clone();
+    changed.functions[0].edit_identity().blocks += 1;
+    assert_ne!(changed.query_digest(1)?, base_q, "row proof digest");
+    let mut changed = base_index.clone();
+    changed.linked_dispatch.push(crate::DispatchTable {
+        base: 0x5000,
+        bits: 32,
+        big_endian: false,
+        targets: vec![crate::Pc(0, 0x1000)],
+    });
+    assert_ne!(changed.query_digest(1)?, base_q, "slots / linked_dispatch");
     let mut changed = base_index;
     changed.exports = Some(crate::ExportTable {
         image: (0x1000, 0x2000),

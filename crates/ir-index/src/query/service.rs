@@ -327,9 +327,45 @@ mod tests {
         let mut caller = PublishedSummary::fixture();
         caller.edit_identity().entry = Pc(0, 0x1000);
         caller.edit_identity().name = "caller".into();
+        caller.edit_identity().blocks = 2;
+        caller.edit_identity().ops = 6;
+        caller.edit_joined().calls.push(crate::CallEdge {
+            target: Pc(0, 0x2000),
+            kind: crate::EdgeKind::Direct,
+            source: Pc(0, 0x1002),
+            reads: Some(vec![]),
+            location: None,
+            args: vec![],
+        });
+        let indirect = crate::IndirectRecord {
+            block: Some(0),
+            source: Some(Pc(0, 0x1004)),
+            kind: crate::SiteKind::ComputedCall,
+            origin: crate::SiteOrigin::Unclassified,
+            completeness: crate::Completeness::Open,
+            location: Some(0x4000),
+            reason: None,
+            targets: vec![],
+            evidence: Default::default(),
+        };
+        let mut loss = crate::FlowLoss::new(
+            &indirect,
+            Pc(0, 0x1000),
+            ir_analysis::codeptr::flow::Blocker::UnresolvedReceiver,
+        );
+        loss.receiver = Some(crate::LossReceiver::Entry(0));
+        caller.edit_joined().indirect_sites = Some(vec![indirect]);
+        caller.edit_joined().flow_losses.push(loss);
+        caller.edit_joined().direct_globals.reads.push(crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4004 });
+        caller.edit_joined().direct_globals.writes.push(crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4004 });
+        caller.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+        caller.edit_joined().transitive_globals.reads.insert(0, crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4004 });
+        caller.edit_joined().transitive_globals.writes.insert(0, crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4004 });
         let mut callee = PublishedSummary::fixture();
         callee.edit_identity().entry = Pc(0, 0x2000);
         callee.edit_identity().name = "callee".into();
+        callee.edit_identity().blocks = 1;
+        callee.edit_identity().ops = 2;
         let index = Index {
             header: Header {
                 semantic_contract: SemanticContract {
@@ -347,6 +383,14 @@ mod tests {
         WorkspaceSession::write_query_cache(&archive, &cache)?;
         let mut arch_session = WorkspaceSession::open(&archive)?;
         let mut qidx_session = WorkspaceSession::open_with_cache(&archive, &cache)?;
+
+        // Also check lazy cached JSON `--stats` (top_globals: None).
+        {
+            let lazy_stats = QueryRequest::Stats { top_globals: None }.validate()?;
+            let (mut a, mut q) = (Vec::new(), Vec::new());
+            assert_eq!(arch_session.execute(&lazy_stats, true, &mut a), qidx_session.execute(&lazy_stats, true, &mut q));
+            assert_eq!(a, q, "lazy stats JSON mismatch");
+        }
 
         // Every variant is enumerated with a non-wildcard match so adding a
         // 27th variant forces an update to this parity matrix.
