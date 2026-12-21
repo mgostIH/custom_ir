@@ -12,7 +12,14 @@ fn body(src: &str) -> OwnedVerifiedFunction {
 }
 fn req(pc: u64, src: &str, lo: u64, hi: u64) -> Request {
     let mut r = request(pc, src, ExactSmtUnsat);
-    r.domain.registers[0] = (RegId(0), Width::B8, lo, hi);
+    let init = if lo == hi {
+        wire::RegisterInit::Fixed { bytes: vec![lo as u8] }
+    } else if lo == 0 && hi == 255 {
+        wire::RegisterInit::Full
+    } else {
+        wire::RegisterInit::Range { lo: vec![lo as u8], hi: vec![hi as u8] }
+    };
+    r.domain.registers[0] = wire::RegisterDomain { reg: RegId(0), width: Width::B8, init };
     r.model = Arc::new(body(src));
     r
 }
@@ -23,7 +30,7 @@ fn plan(rs: &[Request]) -> Plan {
 fn resolver(root: &Request, children: &[&Request]) -> OriginalBodies {
     let d = root.domain.clone();
     let observation = Observation {
-        registers: d.registers.iter().map(|r| r.0).collect(),
+        registers: d.registers.iter().map(|r| r.reg).collect(),
         words: Box::new([ByteSpan::absolute(16, 2).expect("checked guard fixture")]),
         returned: Box::new([]),
         exits: ExitObservation::ReturnAndTarget,
@@ -212,7 +219,7 @@ fn elimination_telemetry_distinguishes_false_guard_mixed_arms_nested_and_force_o
 
     // Mixed arms: r0 in [0, 5] spans both guarded [0, 3] and complement [4, 5].
     let mut c_mixed = Contract {
-        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 5 })].into(),
+        registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B8, 5))?)].into(),
         outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
         ..Default::default()
     };
@@ -247,7 +254,7 @@ fn elimination_telemetry_distinguishes_false_guard_mixed_arms_nested_and_force_o
     let twice_ir = "fn @twice() -> () { entry: call 0:bv32, 4:bv64, mid\n mid: call 0:bv32, 4:bv64, done\n done: ret }";
     let twice_root = req(0, twice_ir, 0, 3);
     let mut c_twice = Contract {
-        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 3 })].into(),
+        registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B8, 3))?)].into(),
         outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
         ..Default::default()
     };
@@ -291,7 +298,7 @@ fn nonreturning_bound_transfer_is_not_an_independence_proof() -> Result<(), Refu
     use ir_sat::{check,dep};
     use std::borrow::Cow;
     let child = req(4, "fn @jump() -> () { entry: indirect_jump 0:bv32, 99:bv64 }",0,1);
-    let c = spec::Contract { registers: [(RegId(0),spec::WordInit::Range { width: Width::B8, lo: 0, hi: 1 })].into(),
+    let c = spec::Contract { registers: [(RegId(0),spec::WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B8, 1))?)].into(),
         preserved: vec![RegId(0)], binary_exit: spec::BinaryExit::Indirect(at(99)), ..Default::default() };
     let checked = Arc::new(plan(&[Request::verification(child.program,parse(RET)?,c,ExactSmtUnsat)?]));
     assert_eq!(checked.receipt(at(4)).expect("jump").statement().claim().exits.finite, [FiniteExit::Indirect].into());

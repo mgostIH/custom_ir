@@ -17,7 +17,7 @@ pub(crate) struct SiteBinding {
     pub invocation: Invocation,
     pub program: Program,
     pub model: Arc<OwnedVerifiedFunction>,
-    pub guards: Vec<(RegId, Width, u64, u64)>,
+    pub guards: Vec<(RegId, Width, Bits, Bits)>,
     pub projected: usize,
     pub decision: BindingDecision,
     pub partial: bool,
@@ -109,7 +109,7 @@ impl Plan {
         }
         // A register is one cell throughout the activation stack, including
         // residuals and guards that may mention cells absent from the caller.
-        let mut widths: BTreeMap<_, _> = d.registers.iter().map(|&(r,w,..)| (r,w)).collect();
+        let mut widths: BTreeMap<_, _> = d.registers.iter().map(|r| (r.reg, r.width)).collect();
         let mut cell = |r, w| {
             if widths.insert(r,w).is_some_and(|prior| prior != w) {
                 return Err(Refusal::AbiMismatch);
@@ -118,7 +118,7 @@ impl Plan {
         };
         for (&at, p) in &selected {
             let model = if at != root.entry() {
-                for &(r,w,..) in &self.contracts[&at].1.registers { cell(r,w)?; }
+                for r in &self.contracts[&at].1.registers { cell(r.reg, r.width)?; }
                 Some(self.receipts[&at].statement().claim().model.function())
             } else { None };
             for f in std::iter::once(p.original().function()).chain(model) {
@@ -143,15 +143,17 @@ impl Plan {
                 return Err(Refusal::HostMismatch);
             }
             for segment in dom.regions.iter().filter(|r| r.kind == wire::RegionKind::ReadOnly) {
+                let seg_base = segment.absolute_base()?;
                 for (i, &byte) in segment.bytes.iter().enumerate() {
-                    let a = segment.base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
-                    let n = bodies.domain.regions.partition_point(|r| r.base <= a);
+                    let a = seg_base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
+                    let n = bodies.domain.regions.partition_point(|r| r.absolute_base().is_ok_and(|b| b <= a));
                     if n == 0 {
                         return Err(Refusal::MappingMismatch);
                     }
                     let parent = &bodies.domain.regions[n - 1];
+                    let parent_base = parent.absolute_base()?;
                     if parent.kind != wire::RegionKind::ReadOnly
-                        || parent.bytes.get((a - parent.base) as usize) != Some(&byte)
+                        || parent.bytes.get((a - parent_base) as usize) != Some(&byte)
                     {
                         return Err(Refusal::MappingMismatch);
                     }
@@ -169,24 +171,35 @@ impl Plan {
             } else {
                 Arc::clone(&claim.model)
             };
-            let guards = dom
-                .registers
-                .iter()
-                .copied()
+            let mut guards = Vec::new();
+            for r in &dom.registers {
                 // The scalar argument guard splits the application. Non-input
                 // facts (including fixed proof-point controls) are NOT assumed:
                 // the residual checks the projection again at this invocation.
-                .filter(|&(r, w, lo, hi)| {
-                    (lo != 0 || hi != u64::MAX >> (64 - w.bits()))
-                        && (projected == 0
-                            || checked.is_some_and(|i| {
-                                i.contract
-                                    .spec_args
-                                    .iter()
-                                    .any(|arg| matches!(arg,crate::spec::Source::Register(id) if *id == r))
-                            }))
-                })
-                .collect();
+                let keep = !matches!(r.init, wire::RegisterInit::Full)
+                    && (projected == 0
+                        || checked.is_some_and(|i| {
+                            i.contract
+                                .spec_args
+                                .iter()
+                                .any(|arg| matches!(arg, crate::spec::Source::Register(id) if *id == r.reg))
+                        }));
+                if !keep {
+                    continue;
+                }
+                let (lo, hi) = match &r.init {
+                    wire::RegisterInit::Full => unreachable!(),
+                    wire::RegisterInit::Fixed { bytes } => {
+                        let b = wire::decode_bits_le(r.width, bytes)?;
+                        (b.clone(), b)
+                    }
+                    wire::RegisterInit::Range { lo, hi } => (
+                        wire::decode_bits_le(r.width, lo)?,
+                        wire::decode_bits_le(r.width, hi)?,
+                    ),
+                };
+                guards.push((r.reg, r.width, lo, hi));
+            }
             let decision = BindingDecision {
                 invocation: invocation.id(),
                 target,

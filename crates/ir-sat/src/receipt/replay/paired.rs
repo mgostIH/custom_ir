@@ -104,8 +104,9 @@ impl OriginalBodies {
     fn fixed_overlay(&self, a: u64) -> bool {
         self.domain.regions.iter().any(|r| {
             r.kind == wire::RegionKind::ReadOnly
-                && environment::physical(self.observation.host.address, r.base)
+                && r.absolute_base()
                     .ok()
+                    .and_then(|base| environment::physical(self.observation.host.address, base).ok())
                     .and_then(|base| a.checked_sub(base))
                     .and_then(|n| r.bytes.get(n as usize))
                     .is_some_and(|&(_, free)| free == 0)

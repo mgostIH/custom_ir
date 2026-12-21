@@ -79,8 +79,8 @@ pub const VERSION: SemanticsVersion = SemanticsVersion {
     linker: 1,
     canonicalizer: 1,
     interpreter: 1,
-    memory: 1,
-    receipt: 3,
+    memory: 2,
+    receipt: 4,
 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Extent {

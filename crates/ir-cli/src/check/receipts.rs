@@ -112,7 +112,20 @@ pub(crate) fn binding_rows(
         let guards = binding
             .guards()
             .iter()
-            .map(|(r, w, lo, hi)| json!({"register":r.0,"width":w.bits(),"unsigned":[lo,hi]}))
+            .map(|(r, w, lo, hi)| {
+                let fmt_bits = |b: &ir_core::ast::Bits| {
+                    if b.width().bits() <= 64 {
+                        json!(b.low_u64())
+                    } else {
+                        let hex = b.as_biguint().map_or_else(
+                            || format!("{:x}", b.low_u64()),
+                            |u| u.to_str_radix(16),
+                        );
+                        json!(format!("0x{hex}"))
+                    }
+                };
+                json!({"register":r.0,"width":w.bits(),"unsigned":[fmt_bits(lo),fmt_bits(hi)]})
+            })
             .collect::<Vec<_>>();
         let mut row = claim::receipts::guard_report(subject,limits,block)?;
         let dag = calls

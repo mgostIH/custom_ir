@@ -13,15 +13,121 @@ mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WordInit {
+    /// Entire unsigned domain `[0, 2^width - 1]`.
+    Full(Width),
     Fixed(Bits),
-    /// Inclusive independent unsigned domain for an entry register (up to 64 bits).
-    Range { width: Width, lo: u64, hi: u64 },
+    /// Inclusive unsigned domain over equal-width endpoints (`lo < hi`, strictly
+    /// narrower than the full width; singletons normalize to [`Self::Fixed`] and
+    /// full domains normalize to [`Self::Full`]).
+    Range { lo: Bits, hi: Bits },
 }
+
+fn bits_is_zero(b: &Bits) -> bool {
+    b.to_le_bytes().iter().all(|&byte| byte == 0)
+}
+
+fn cmp_bits_unsigned(a: &Bits, b: &Bits) -> std::cmp::Ordering {
+    debug_assert_eq!(a.width(), b.width());
+    let mut ab = a.to_le_bytes();
+    let mut bb = b.to_le_bytes();
+    let len = ab.len().max(bb.len());
+    ab.resize(len, 0);
+    bb.resize(len, 0);
+    ab.iter().rev().cmp(bb.iter().rev())
+}
+
 impl WordInit {
     pub fn width(&self) -> Width {
-        match self { Self::Fixed(value) => value.width(), Self::Range { width, .. } => *width }
+        match self {
+            Self::Full(width) => *width,
+            Self::Fixed(value) => value.width(),
+            Self::Range { lo, .. } => lo.width(),
+        }
+    }
+
+    pub fn full(width: Width) -> Self {
+        Self::Full(width)
+    }
+
+    /// Construct a canonical register domain from inclusive unsigned endpoints.
+    pub fn range(lo: Bits, hi: Bits) -> Result<Self, String> {
+        let width = lo.width();
+        if hi.width() != width {
+            return Err(format!("mismatched range widths {width} vs {}", hi.width()));
+        }
+        if cmp_bits_unsigned(&lo, &hi).is_gt() {
+            return Err(format!("reversed unsigned range {lo}..={hi}"));
+        }
+        if lo == hi {
+            return Ok(Self::Fixed(lo));
+        }
+        let max = Bits::low_ones(width, width.bits());
+        if bits_is_zero(&lo) && hi == max {
+            return Ok(Self::Full(width));
+        }
+        Ok(Self::Range { lo, hi })
+    }
+
+    /// Validate that `self` is well-formed (equal widths, unsigned `lo <= hi`).
+    /// Accepts non-canonical `Range` values at validation time so callers that
+    /// construct struct literals directly are checked cleanly.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Full(_) | Self::Fixed(_) => Ok(()),
+            Self::Range { lo, hi } => {
+                if lo.width() != hi.width() {
+                    return Err(format!("mismatched range widths {} vs {}", lo.width(), hi.width()));
+                }
+                if cmp_bits_unsigned(lo, hi).is_gt() {
+                    return Err(format!("reversed unsigned range {lo}..={hi}"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Canonicalize any `Range` that represents a singleton or full width.
+    pub fn canonical(self) -> Result<Self, String> {
+        match self {
+            Self::Full(w) => Ok(Self::Full(w)),
+            Self::Fixed(b) => Ok(Self::Fixed(b)),
+            Self::Range { lo, hi } => Self::range(lo, hi),
+        }
+    }
+
+    /// Exact inclusive `(lo, hi)` bounds as `Bits`.
+    pub fn bounds(&self) -> (Bits, Bits) {
+        match self {
+            Self::Full(w) => (Bits::from_u64(*w, 0), Bits::low_ones(*w, w.bits())),
+            Self::Fixed(b) => (b.clone(), b.clone()),
+            Self::Range { lo, hi } => (lo.clone(), hi.clone()),
+        }
+    }
+
+    /// Exact `u64` inclusive bounds when the register fits in 64 bits.
+    /// Returns `None` for wider registers (never truncates).
+    pub fn to_u64_bounds(&self) -> Option<(u64, u64)> {
+        if self.width().bits() > 64 {
+            return None;
+        }
+        let (lo, hi) = self.bounds();
+        Some((lo.low_u64(), hi.low_u64()))
+    }
+
+    /// Whether `value` has the right width and lies in this unsigned domain.
+    pub fn contains(&self, value: &Bits) -> bool {
+        if value.width() != self.width() {
+            return false;
+        }
+        match self {
+            Self::Full(_) => true,
+            Self::Fixed(b) => value == b,
+            Self::Range { lo, hi } => {
+                !cmp_bits_unsigned(value, lo).is_lt() && !cmp_bits_unsigned(value, hi).is_gt()
+            }
+        }
     }
 }
 
@@ -86,6 +192,8 @@ pub struct Contract {
     pub binary_bus: Bus,
     pub spec_bus: Bus,
     pub loops: Vec<LoopAnnotation>,
+    /// Optional pure entry precondition bound to this contract's domain.
+    pub requires: Option<crate::receipt::Precondition>,
     /// Optional pure observation of the original invocation's entry and normal exit.
     pub postcondition: Option<crate::receipt::Predicate>,
     /// Original bodies plus proof-bound site projections. Never serialized as authority.

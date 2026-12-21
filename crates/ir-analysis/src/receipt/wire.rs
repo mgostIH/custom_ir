@@ -1,15 +1,69 @@
-//! Untrusted v3 transport. Digests on this side are ordinary bytes. No map
+//! Untrusted v4 transport. Digests on this side are ordinary bytes. No map
 //! decoding: singleton fields are checked by serde; inventories are sequences
 //! checked for duplicate identities and references by admission.
 use super::*;
 use crate::Pc;
-use ir_core::ast::{BlockId, Endian};
+use ir_core::ast::{Bits, BlockId, Endian};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PACKAGE: &str = "custom-ir-receipts-v3";
-pub const DAG: &str = "custom-ir-proof-dag-v3";
-pub const REPORT: &str = "custom-ir-verify-v3";
+pub const PACKAGE: &str = "custom-ir-receipts-v4";
+pub const DAG: &str = "custom-ir-proof-dag-v4";
+pub const REPORT: &str = "custom-ir-verify-v4";
 pub const ENCODING: u32 = 1;
+
+/// Exact byte length of a canonical little-endian bitvector encoding.
+pub fn width_byte_len(width: Width) -> usize {
+    usize::from(width.bits()).div_ceil(8)
+}
+
+/// Mask of valid low bits in the final little-endian byte for `width`.
+pub fn width_top_mask(width: Width) -> u8 {
+    let rem = width.bits() % 8;
+    if rem == 0 { 0xff } else { (1u8 << rem) - 1 }
+}
+
+/// Encode `bits` as exact-width canonical little-endian bytes (zero unused high bits).
+pub fn encode_bits_le(bits: &Bits) -> Vec<u8> {
+    let width = bits.width();
+    let len = width_byte_len(width);
+    let mut out = bits.to_le_bytes();
+    out.resize(len, 0);
+    if let Some(last) = out.last_mut() {
+        *last &= width_top_mask(width);
+    }
+    out
+}
+
+/// Decode exact-width canonical little-endian bytes into `Bits`, rejecting
+/// wrong byte lengths or nonzero unused high bits before constructing `Bits`.
+pub fn decode_bits_le(width: Width, bytes: &[u8]) -> Result<Bits, String> {
+    let expected = width_byte_len(width);
+    if bytes.len() != expected {
+        return Err(format!("expected {expected} bytes for {width}, got {}", bytes.len()));
+    }
+    if let Some(&last) = bytes.last() {
+        let mask = width_top_mask(width);
+        if last & !mask != 0 {
+            return Err(format!("nonzero unused high bits in {width} value"));
+        }
+    }
+    Ok(Bits::from_le_bytes(width, bytes))
+}
+
+fn is_zero_le(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn is_max_le(width: Width, bytes: &[u8]) -> bool {
+    match bytes.split_last() {
+        None => true,
+        Some((&last, rest)) => rest.iter().all(|&b| b == 0xff) && last == width_top_mask(width),
+    }
+}
+
+fn cmp_le(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.iter().rev().cmp(b.iter().rev())
+}
 pub const MAX_RECORD: usize = 16 << 20;
 pub const MAX_NODES: usize = 4096;
 pub const MAX_EDGES: usize = 65536;
@@ -49,8 +103,9 @@ records! {
         pub exits:ExitRecord, pub effects:EffectRecord, pub declarations:Vec<Declaration>,
         pub interface:Option<Interface>
     }
-    enum Input {Register(RegId),Memory(u64,Width,Endian),Constant(Width,Vec<u8>)}
-    enum Output {Register(RegId),Memory(u64,Width,Endian),Return(u32)}
+    struct MemoryWord { pub span: ByteSpan, pub endian: Endian }
+    enum Input {Register(RegId),Memory(MemoryWord),Constant(Width,Vec<u8>)}
+    enum Output {Register(RegId),Memory(MemoryWord),Return(u32)}
     struct Interface {
         pub spec:Digest,pub spec_gba:bool,pub binary_args:Vec<Input>,pub spec_args:Vec<Input>,
         pub outputs:Vec<(Output,Output)>,pub preserved:Vec<RegId>,pub predicate:Option<Expression>,
@@ -75,10 +130,42 @@ records! {
         ConditionalDispatch{site:Pc,targets:Vec<Pc>}
     }
     enum RegionKind {Ram,ReadOnly,ObservedRam,MmioWrite}
-    struct Region {pub base:u64,pub kind:RegionKind,pub bytes:Vec<(u8,u8)>}
-    struct Domain {pub registers:Vec<(RegId,Width,u64,u64)>,pub regions:Vec<Region>,pub gba:bool,pub target:Option<Pc>}
+    struct Region {pub span:ByteSpan,pub kind:RegionKind,pub bytes:Vec<(u8,u8)>}
+    enum RegisterInit {
+        Full,
+        Fixed{bytes:Vec<u8>},
+        Range{lo:Vec<u8>,hi:Vec<u8>},
+    }
+    struct RegisterDomain {pub reg:RegId,pub width:Width,pub init:RegisterInit}
+    enum MomentRecord {Entry,Exit}
+    enum ValueSourceRecord {
+        Register{when:MomentRecord,reg:RegId},
+        Bytes{when:MomentRecord,range:ByteSpan,endian:Endian},
+        Parameter(u32),
+        Constant{width:Width,bytes:Vec<u8>},
+    }
+    struct PredicateRecord {pub body:Digest,pub arguments:Vec<ValueSourceRecord>}
+    enum RequirementRecord {
+        Predicate(PredicateRecord),
+        Mapped{range:ByteSpan,write:bool},
+        Aligned{base:Base,alignment:std::num::NonZeroU64},
+        NonWrapping(ByteSpan),
+        Disjoint(ByteSpan,ByteSpan),
+        StackCongruent,
+        ValidReturnToken,
+        Immutable{range:ByteSpan,content:Digest},
+    }
+    struct PreconditionRecord {pub conjuncts:Vec<RequirementRecord>}
+    struct Domain {
+        pub registers:Vec<RegisterDomain>,
+        pub regions:Vec<Region>,
+        pub gba:bool,
+        pub target:Option<Pc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub requires:Option<PreconditionRecord>,
+    }
     struct Dependency {pub block:BlockId,pub subject:Digest,pub claim:Digest,pub proof:Digest}
-    enum CutValue {Entry(RegId),Register(RegId),Param(u32),Memory(u64,Width,Endian),EntryMemory(u64,Width,Endian)}
+    enum CutValue {Entry(RegId),Register(RegId),Param(u32),Memory(MemoryWord),EntryMemory(MemoryWord)}
     struct Expression {pub body:Digest,pub args:Vec<CutValue>}
     struct Cut {pub header:BlockId,pub invariants:Vec<Expression>,pub ranking:Option<(Expression,bool)>,pub split:Option<(CutValue,Vec<u64>)>}
     enum ObligationKind {Coverage,Initiation,Consecution,Termination,Postcondition,Exit,Fault,Trace,Frame,Capture,Lifetime,Control,SplitRange,UncutCycle,Guard,Projection}
@@ -225,30 +312,188 @@ impl TryFrom<&Declaration> for Axiom {
         Ok(axiom)
     }
 }
+impl MemoryWord {
+    pub fn absolute(address: u64, width: Width, endian: Endian) -> Result<Self, String> {
+        let bits = width.bits();
+        if !bits.is_multiple_of(8) || bits == 0 {
+            return Err(format!("non-byte memory word width {width}"));
+        }
+        Ok(Self { span: ByteSpan::absolute(address, u64::from(bits / 8))?, endian })
+    }
+
+    pub fn width(&self) -> Result<Width, String> {
+        let bits = self.span.len.get().checked_mul(8)
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(Width::new)
+            .ok_or_else(|| format!("invalid memory word span length {}", self.span.len))?;
+        Ok(bits)
+    }
+
+    pub fn absolute_address(&self) -> Result<u64, String> {
+        match self.span.base {
+            Base::Absolute(base) => base.checked_add_signed(self.span.displacement)
+                .ok_or_else(|| "wrapping absolute memory word displacement".into()),
+            Base::EntryReg(_) | Base::EntrySp => Err("expected absolute memory word span".into()),
+        }
+    }
+
+    fn encode(&self, e: &mut Encoder) {
+        e.span(&self.span);
+        e.endian(self.endian);
+    }
+}
+
+impl Region {
+    pub fn absolute_base(&self) -> Result<u64, String> {
+        match self.span.base {
+            Base::Absolute(base) => base.checked_add_signed(self.span.displacement)
+                .ok_or_else(|| "wrapping absolute region displacement".into()),
+            Base::EntryReg(_) | Base::EntrySp => Err("expected absolute region span".into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.span.len.get() != self.bytes.len() as u64 {
+            return Err(format!("region span length {} != byte count {}", self.span.len, self.bytes.len()));
+        }
+        Ok(())
+    }
+}
+
+impl RegisterDomain {
+    pub fn validate(&self) -> Result<(), String> {
+        let Self { reg, width, init } = self;
+        match init {
+            RegisterInit::Full => Ok(()),
+            RegisterInit::Fixed { bytes } => {
+                decode_bits_le(*width, bytes)?;
+                Ok(())
+            }
+            RegisterInit::Range { lo, hi } => {
+                decode_bits_le(*width, lo)?;
+                decode_bits_le(*width, hi)?;
+                match cmp_le(lo, hi) {
+                    std::cmp::Ordering::Greater => {
+                        Err(format!("reversed range for register {}", reg.0))
+                    }
+                    std::cmp::Ordering::Equal => {
+                        Err(format!("singleton range for register {} must use Fixed", reg.0))
+                    }
+                    std::cmp::Ordering::Less => {
+                        if is_zero_le(lo) && is_max_le(*width, hi) {
+                            Err(format!("full-width range for register {} must use Full", reg.0))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PreconditionRecord {
+    fn encode(&self, e: &mut Encoder) {
+        e.seq(&self.conjuncts, |e, req| match req {
+            RequirementRecord::Predicate(pred) => {
+                e.tag(0);
+                let PredicateRecord { body, arguments } = pred;
+                e.bytes(body);
+                e.seq(arguments, |e, arg| match arg {
+                    ValueSourceRecord::Register { when, reg } => {
+                        e.tag(0);
+                        e.tag(matches!(when, MomentRecord::Exit) as u8);
+                        e.u16(reg.0);
+                    }
+                    ValueSourceRecord::Bytes { when, range, endian } => {
+                        e.tag(1);
+                        e.tag(matches!(when, MomentRecord::Exit) as u8);
+                        e.span(range);
+                        e.endian(*endian);
+                    }
+                    ValueSourceRecord::Parameter(i) => {
+                        e.tag(2);
+                        e.u32(*i);
+                    }
+                    ValueSourceRecord::Constant { width, bytes } => {
+                        e.tag(3);
+                        e.u16(width.bits());
+                        e.bytes(bytes);
+                    }
+                });
+            }
+            RequirementRecord::Mapped { range, write } => {
+                e.tag(1);
+                e.span(range);
+                e.tag(*write as u8);
+            }
+            RequirementRecord::Aligned { base, alignment } => {
+                e.tag(2);
+                match base {
+                    Base::Absolute(a) => { e.tag(0); e.u64(*a); }
+                    Base::EntryReg(r) => { e.tag(1); e.u16(r.0); }
+                    Base::EntrySp => e.tag(2),
+                }
+                e.u64(alignment.get());
+            }
+            RequirementRecord::NonWrapping(b) => {
+                e.tag(3);
+                e.span(b);
+            }
+            RequirementRecord::Disjoint(a, b) => {
+                e.tag(4);
+                e.span(a);
+                e.span(b);
+            }
+            RequirementRecord::StackCongruent => e.tag(5),
+            RequirementRecord::ValidReturnToken => e.tag(6),
+            RequirementRecord::Immutable { range, content } => {
+                e.tag(7);
+                e.span(range);
+                e.bytes(content);
+            }
+        });
+    }
+}
+
 impl Domain {
     pub fn key(&self) -> Key<MapTag> {
+        let Self { registers, regions, gba, target, requires } = self;
         let mut e = Encoder::new(b"verification-domain");
-        e.seq(&self.registers, |e, (r, w, lo, hi)| {
-            e.u16(r.0);
-            e.u16(w.bits());
-            e.u64(*lo);
-            e.u64(*hi)
+        e.seq(registers, |e, entry| {
+            let RegisterDomain { reg, width, init } = entry;
+            e.u16(reg.0);
+            e.u16(width.bits());
+            match init {
+                RegisterInit::Full => e.tag(0),
+                RegisterInit::Fixed { bytes } => {
+                    e.tag(1);
+                    e.bytes(bytes);
+                }
+                RegisterInit::Range { lo, hi } => {
+                    e.tag(2);
+                    e.bytes(lo);
+                    e.bytes(hi);
+                }
+            }
         });
-        e.seq(&self.regions, |e, r| {
-            e.u64(r.base);
-            e.tag(match r.kind {
+        e.seq(regions, |e, r| {
+            let Region { span, kind, bytes } = r;
+            e.span(span);
+            e.tag(match kind {
                 RegionKind::Ram => 0,
                 RegionKind::ReadOnly => 1,
                 RegionKind::ObservedRam => 2,
                 RegionKind::MmioWrite => 3,
             });
-            e.seq(&r.bytes, |e, (v, f)| {
+            e.seq(bytes, |e, (v, f)| {
                 e.tag(*v);
                 e.tag(*f)
             })
         });
-        e.tag(self.gba as u8);
-        e.option(self.target, |e, pc| e.address(pc.into()));
+        e.tag(*gba as u8);
+        e.option(*target, |e, pc| e.address(pc.into()));
+        e.option(requires.as_ref(), |e, req| req.encode(e));
         e.finish()
     }
 }
@@ -307,15 +552,13 @@ impl CutValue {
                 e.tag(2);
                 e.u32(*p)
             }
-            Self::Memory(a, w, endian) | Self::EntryMemory(a, w, endian) => {
+            Self::Memory(m) | Self::EntryMemory(m) => {
                 e.tag(if matches!(self, Self::Memory(..)) {
                     3
                 } else {
                     4
                 });
-                e.u64(*a);
-                e.u16(w.bits());
-                e.endian(*endian)
+                m.encode(e)
             }
         }
     }
@@ -349,7 +592,7 @@ impl Interface {
         for args in [&self.binary_args, &self.spec_args] {
             e.seq(args, |e, source| match source {
                 Input::Register(r) => { e.tag(0); e.u16(r.0) }
-                Input::Memory(a,w,endian) => { e.tag(1); e.u64(*a); e.u16(w.bits()); e.endian(*endian) }
+                Input::Memory(m) => { e.tag(1); m.encode(e) }
                 Input::Constant(w,b) => { e.tag(2); e.u16(w.bits()); e.bytes(b) }
             });
         }
@@ -357,7 +600,7 @@ impl Interface {
             for out in [a,b] {
                 match out {
                     Output::Register(r) => { e.tag(0); e.u16(r.0) }
-                    Output::Memory(a,w,endian) => { e.tag(1); e.u64(*a); e.u16(w.bits()); e.endian(*endian) }
+                    Output::Memory(m) => { e.tag(1); m.encode(e) }
                     Output::Return(n) => { e.tag(2); e.u32(*n) }
                 }
             }

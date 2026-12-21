@@ -344,7 +344,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         .map_err(|error| format!("{error:?}"))?.cnf;
     sat_testkit::rup::check_drat(&cnf, drat)?;
     let manifest = json!({"version":1,"sha1":rom_digest(&raw),"isa":"x86","abi":"sysv",
-        "receipt_package":{"format":"custom-ir-receipts-v3","path":"receipts"}});
+        "receipt_package":{"format":"custom-ir-receipts-v4","path":"receipts"}});
     fs::write(dir.0.join("manifest.json"),manifest.to_string())?;
     let explain = || custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
         "--project",dir.path(),"--guarded-return","--format","json"]);
@@ -684,7 +684,7 @@ fn n64_local_exact_result_cannot_authorize_a_legacy_receipt() -> Result<(), Stri
     let link = RegId(31);
     let ret = Address { context: MIPS, pc: image.entry.pc + 0x100 };
     let preserved = O32.callee_saved.to_vec();
-    let input = WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX };
+    let input = WordInit::Full(Width::B64);
     let c = Contract {
         registers: preserved.iter().map(|&reg| (reg, input.clone()))
             .chain([(link, WordInit::Fixed(Bits::from_u64(Width::B64, ret.pc)))]).collect(),
@@ -2181,7 +2181,7 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
     export_helper(&dir,spec,None,false)?;
     let mut manifest = json!({"version":1,"sha1":rom_digest(&rom),"isa":"gba","abi":"aapcs",
-        "receipt_package":{"format":"custom-ir-receipts-v3","path":"proof"}});
+        "receipt_package":{"format":"custom-ir-receipts-v4","path":"proof"}});
     let file = dir.0.join("manifest.json");
     fs::write(&file,manifest.to_string())?;
     let why = || custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",dir.path(),"--l3-projection","--format","json"]);

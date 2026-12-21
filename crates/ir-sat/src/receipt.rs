@@ -175,6 +175,9 @@ pub struct Request {
 impl Request {
     pub fn new(program: Program, model: Function, domain: wire::Domain, method: ExactMethod) -> Result<Self, Refusal> {
         interface::validate_registers(&domain)?;
+        if domain.requires.is_some() {
+            return Err(Refusal::Invalid("domain preconditions require an interface verification request".into()));
+        }
         let model = OwnedVerifiedFunction::verify(model).map_err(|e| Refusal::Invalid(e.to_string()))?;
         Ok(Self {
             program,
@@ -187,10 +190,10 @@ impl Request {
         })
     }
 }
-fn region(r: &wire::Region) -> crate::spec::Region {
+fn region(r: &wire::Region) -> Result<crate::spec::Region, Refusal> {
     use crate::spec;
-    spec::Region {
-        base: r.base,
+    Ok(spec::Region {
+        base: r.absolute_base()?,
         bytes: r
             .bytes
             .iter()
@@ -202,7 +205,7 @@ fn region(r: &wire::Region) -> crate::spec::Region {
             wire::RegionKind::ReadOnly => spec::RegionKind::ReadOnly,
             wire::RegionKind::MmioWrite => spec::RegionKind::MmioWrite,
         },
-    }
+    })
 }
 #[cfg(test)]
 mod tests;

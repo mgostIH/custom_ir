@@ -275,8 +275,8 @@ fn help_and_unknown_commands() {
 fn json_verdict_commands_envelope_argument_errors() {
     for (command, format, extra) in [
         ("check", "custom-ir-check-v3", &[][..]),
-        ("verify", "custom-ir-verify-v3", &[][..]),
-        ("verify", "custom-ir-verify-v3", &["--scaffold-contract"][..]),
+        ("verify", "custom-ir-verify-v4", &[][..]),
+        ("verify", "custom-ir-verify-v4", &["--scaffold-contract"][..]),
     ] {
         let args = [&[command][..], extra, &["--bogus", "--format", "json"]].concat();
         let output = custom_ir(&args);
@@ -299,7 +299,7 @@ fn json_verdict_commands_envelope_argument_errors() {
 #[test]
 fn json_verdict_commands_envelope_non_utf8_arguments() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    for (command, schema) in [("check", "custom-ir-check-v3"), ("verify", "custom-ir-verify-v3")] {
+    for (command, schema) in [("check", "custom-ir-check-v3"), ("verify", "custom-ir-verify-v4")] {
         let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
             .args([OsStr::new(command), OsStr::from_bytes(b"\xff"), OsStr::new("--format"), OsStr::new("json")])
             .output().expect("custom-ir runs");

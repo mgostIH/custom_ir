@@ -51,13 +51,11 @@ pub fn stack_obligation(
         })
         .unwrap_or_default();
     for (&reg, init) in &contract.registers {
-        let max_hi = |w: Width| u64::MAX >> (64 - w.bits());
         let ok = match init {
-            WordInit::Range { width, lo: 0, hi } => {
-                *width == width_of(reg)? && width.bits() <= 64 && *hi == max_hi(*width)
-            }
-            WordInit::Range { width, lo: _, hi } if guarded_regs.contains(&reg) => {
-                *width == width_of(reg)? && width.bits() <= 64 && *hi == max_hi(*width)
+            WordInit::Full(width) => *width == width_of(reg)?,
+            WordInit::Range { lo, hi } if guarded_regs.contains(&reg) => {
+                let w = lo.width();
+                w == width_of(reg)? && hi.width() == w && init.validate().is_ok()
             }
             WordInit::Fixed(_) | WordInit::Range { .. } => false,
         };
@@ -68,11 +66,7 @@ pub fn stack_obligation(
             ));
         }
     }
-    contract.registers.entry(abi.stack_pointer).or_insert(WordInit::Range {
-        width: Width::B64,
-        lo: 0,
-        hi: u64::MAX,
-    });
+    contract.registers.entry(abi.stack_pointer).or_insert(WordInit::Full(Width::B64));
     let binding = |reg: RegId, bits: Width| {
         if width_of(reg)? != bits {
             return Err(format!("receipt binding width differs from register {}", reg.0));

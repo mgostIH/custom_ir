@@ -345,7 +345,7 @@ impl Engine<'_> {
                 || d.gba != b.domain.gba
                 || d.regions.len() != b.domain.regions.len()
                 || d.regions.iter().zip(&b.domain.regions).any(|(x, y)| {
-                    (x.base, &x.kind, x.bytes.len()) != (y.base, &y.kind, y.bytes.len())
+                    (x.span, &x.kind, x.bytes.len()) != (y.span, &y.kind, y.bytes.len())
                 })
             {
                 return Err(Refusal::HostMismatch);

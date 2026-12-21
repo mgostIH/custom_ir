@@ -248,8 +248,14 @@ pub(super) fn contract(c: &Contract) -> Value {
         .iter()
         .map(|(r, v)| {
             json!({"id":r.0,"init":match v {
+                WordInit::Full(width)=>json!({"full":width.bits()}),
                 WordInit::Fixed(b)=>json!({"fixed":format!("{b}:{}",b.width())}),
-                WordInit::Range {width,lo,hi}=>json!({"range":{"width":width.bits(),"lo":lo,"hi":hi}}),
+                WordInit::Range {lo,hi}=>{
+                    let fmt = |b: &ir_core::ast::Bits| {
+                        if b.width().bits() <= 64 { json!(b.low_u64()) } else { json!(format!("{b}")) }
+                    };
+                    json!({"range":{"width":lo.width().bits(),"lo":fmt(lo),"hi":fmt(hi)}})
+                },
             }})
         })
         .collect::<Vec<_>>();

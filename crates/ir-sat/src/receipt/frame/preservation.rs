@@ -332,7 +332,7 @@ impl Plan {
             let guards = domain
                 .registers
                 .iter()
-                .filter(|&&(_, w, lo, hi)| lo != 0 || hi != u64::MAX >> (64 - w.bits()))
+                .filter(|r| !matches!(r.init, wire::RegisterInit::Full))
                 .count();
             if source.statement().domain().conjuncts.len() != guards {
                 return Err(Refusal::UnprovedGuard);
@@ -770,7 +770,7 @@ impl CheckedFrames {
         let object = d
             .regions
             .iter()
-            .find(|r| r.base == base && r.bytes.len() == data.len())
+            .find(|r| r.absolute_base().ok() == Some(base) && r.bytes.len() == data.len())
             .ok_or(Reject::Extent)?;
         let size = object.bytes.len() as u64;
         let extent = physical(base, 0, size)?;
@@ -782,7 +782,12 @@ impl CheckedFrames {
         let proof_sp = d
             .registers
             .iter()
-            .find_map(|&(r, _, lo, hi)| (r == sp && lo == hi).then_some(lo))
+            .find_map(|r| {
+                if r.reg != sp { return None; }
+                let wire::RegisterInit::Fixed { bytes } = &r.init else { return None; };
+                let bits = wire::decode_bits_le(r.width, bytes).ok()?;
+                (r.width.bits() <= 64).then_some(bits.low_u64())
+            })
             .ok_or(Reject::Guard)?;
         let token = inv.site().resume;
         let congruence = machine.machine_body().ok_or(Reject::Subject)?.stack;
@@ -803,7 +808,7 @@ impl CheckedFrames {
             || d.regions.len() != 2
             || !object.bytes.iter().all(|&b| b == (0, 255))
             || !d.regions.iter().any(|r| {
-                r.base == proof_sp
+                r.absolute_base().ok() == Some(proof_sp)
                     && r.bytes.len() >= stack.len.get() as usize
                     && r.bytes[..8]
                         .iter()
@@ -815,8 +820,9 @@ impl CheckedFrames {
             return Err(Reject::Guard);
         }
         let mut offsets = BTreeMap::new();
-        for &(reg, width, lo, hi) in &d.registers {
-            if reg == sp || (lo == 0 && hi == u64::MAX >> (64 - width.bits())) {
+        for entry in &d.registers {
+            let reg = entry.reg;
+            if reg == sp || matches!(entry.init, wire::RegisterInit::Full) {
                 continue;
             }
             let arg = actual.argument(reg).ok_or(Reject::UnknownActual)?;
@@ -827,6 +833,20 @@ impl CheckedFrames {
             {
                 return Err(Reject::UnknownActual);
             }
+            let (lo, hi) = match &entry.init {
+                wire::RegisterInit::Full => continue,
+                wire::RegisterInit::Fixed { bytes } => {
+                    let b = wire::decode_bits_le(entry.width, bytes).map_err(|_| Reject::Guard)?;
+                    if entry.width.bits() > 64 { return Err(Reject::Guard); }
+                    (b.low_u64(), b.low_u64())
+                }
+                wire::RegisterInit::Range { lo, hi } => {
+                    let lo_b = wire::decode_bits_le(entry.width, lo).map_err(|_| Reject::Guard)?;
+                    let hi_b = wire::decode_bits_le(entry.width, hi).map_err(|_| Reject::Guard)?;
+                    if entry.width.bits() > 64 { return Err(Reject::Guard); }
+                    (lo_b.low_u64(), hi_b.low_u64())
+                }
+            };
             let x = physical(base, i128::from(arg.offset), 1)?.start;
             if x < i128::from(lo) || x > i128::from(hi) || !extent.contains(&x) {
                 return Err(Reject::Guard);

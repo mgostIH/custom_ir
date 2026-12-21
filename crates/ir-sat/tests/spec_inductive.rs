@@ -2,7 +2,7 @@
 //! termination measure), weak or wrong ones fail with the obligation and a replayed
 //! one-step witness, and annotations that leave a cycle uncut are rejected.
 use ir_core::{
-    ast::{Function, RegId, Width},
+    ast::{Bits, Function, RegId, Width},
     text::parse,
 };
 use ir_sat::spec::{
@@ -44,7 +44,7 @@ const COUNT: &str = "fn @count(%n: bv32) -> bv32 { entry: ret %n }";
 
 fn contract(invariant: &str, variant: Option<&str>) -> Result<Contract, String> {
     let args = vec![Source::Register(RegId(0)), Source::Register(RegId(1))];
-    let full = WordInit::Range { width: Width::B32, lo: 0, hi: u64::from(u32::MAX) };
+    let full = WordInit::Full(Width::B32);
     Ok(Contract {
         registers: [(RegId(0), full.clone()), (RegId(1), full)].into(),
         binary_args: args.clone(),
@@ -228,7 +228,7 @@ fn split_cases_and_their_range_are_checked() -> Result<(), String> {
     assert!(matches!(witness.replay, StepReplay::Start { invariant: true }));
     // With b bounded by the contract, n stays in 0..=3 and every case proves.
     let mut bounded = split.clone();
-    bounded.registers.insert(RegId(1), WordInit::Range { width: Width::B32, lo: 0, hi: 3 });
+    bounded.registers.insert(RegId(1), WordInit::range(Bits::from_u64(Width::B32, 0), Bits::from_u64(Width::B32, 3))?);
     let n_bounded = "fn @inv(%a: bv32, %b: bv32, %n: bv32, %acc: bv32) -> bv1 {
       entry:
         %done: bv32 = sub %b, %n
@@ -311,7 +311,7 @@ fn each_cut_point_keeps_the_values_of_its_own_entry_paths() -> Result<(), String
         &[],
         &[(2, zero_input, vec![CutValue::Entry(RegId(0))], None), (5, TRUE, Vec::new(), Some(ZERO))],
     )?;
-    contract.registers.insert(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 255 });
+    contract.registers.insert(RegId(0), WordInit::Full(Width::B8));
     contract.binary_args = vec![Source::Register(RegId(0))];
     contract.spec_args = vec![Source::Register(RegId(0))];
     contract.loops[0].variant = Some(Measure { function: parse(count)?, args: vec![CutValue::Param(0)], signed: false });

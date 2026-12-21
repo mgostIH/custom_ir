@@ -58,6 +58,73 @@ impl Number {
     fn get(self, what: &str) -> Result<u64, String> {
         match self { Self::Decimal(n) => Ok(n), Self::Text(text) => integer(&text, what) }
     }
+    fn get_bits(self, width: Width, what: &str) -> Result<Bits, String> {
+        let max_bits = usize::from(width.bits());
+        let byte_len = max_bits.div_ceil(8);
+        let top_mask = {
+            let rem = max_bits % 8;
+            if rem == 0 { 0xffu8 } else { (1u8 << rem) - 1 }
+        };
+        let check_le = |mut bytes: Vec<u8>, text: &str| -> Result<Bits, String> {
+            while bytes.len() > byte_len {
+                if bytes.pop() != Some(0) {
+                    return Err(format!("{what} {text} does not fit in {width}"));
+                }
+            }
+            bytes.resize(byte_len, 0);
+            if let Some(&last) = bytes.last()
+                && last & !top_mask != 0
+            {
+                return Err(format!("{what} {text} does not fit in {width}"));
+            }
+            Ok(Bits::from_le_bytes(width, &bytes))
+        };
+        match self {
+            Self::Decimal(n) => {
+                if width.bits() < 64 && n > (u64::MAX >> (64 - width.bits())) {
+                    return Err(format!("{what} {n} does not fit in {width}"));
+                }
+                Ok(Bits::from_u64(width, n))
+            }
+            Self::Text(text) => {
+                let s = text.trim();
+                let mut bytes = Vec::with_capacity(byte_len);
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    let hex = hex.trim_start_matches('0');
+                    if hex.is_empty() && !s.ends_with('0') {
+                        return Err(format!("invalid {what}: {text:?}"));
+                    }
+                    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("invalid {what}: {text:?}"));
+                    }
+                    let mut i = hex.len();
+                    while i > 0 {
+                        let start = i.saturating_sub(2);
+                        let b = u8::from_str_radix(&hex[start..i], 16)
+                            .map_err(|_| format!("invalid {what}: {text:?}"))?;
+                        bytes.push(b);
+                        i = start;
+                    }
+                } else {
+                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("invalid {what}: {text:?}"));
+                    }
+                    for ch in s.bytes() {
+                        let mut carry = u16::from(ch - b'0');
+                        for slot in &mut bytes {
+                            let acc = u16::from(*slot) * 10 + carry;
+                            *slot = acc as u8;
+                            carry = acc >> 8;
+                        }
+                        if carry != 0 {
+                            bytes.push(carry as u8);
+                        }
+                    }
+                }
+                check_le(bytes, &text)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -111,7 +178,7 @@ struct Register { id: u16, init: Init }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Init { Fixed(String), Range(Range) }
+enum Init { Full(u16), Fixed(String), Range(Range) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,10 +270,14 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
     let mut registers = BTreeMap::new();
     for Register { id, init } in input.registers {
         let init = match init {
+            Init::Full(width) => WordInit::Full(word_width(width)?),
             Init::Fixed(value) => WordInit::Fixed(parse_bits(&value)?),
-            Init::Range(Range { width, lo, hi }) => WordInit::Range {
-                width: word_width(width)?, lo: lo.get("range lower bound")?, hi: hi.get("range upper bound")?,
-            },
+            Init::Range(Range { width, lo, hi }) => {
+                let w = word_width(width)?;
+                let lo = lo.get_bits(w, "range lower bound")?;
+                let hi = hi.get_bits(w, "range upper bound")?;
+                WordInit::range(lo, hi)?
+            }
         };
         if registers.insert(RegId(id), init).is_some() {
             return Err(format!("duplicate entry register {id}"));

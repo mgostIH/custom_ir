@@ -27,7 +27,7 @@ fn telemetry_records_stores_terms_and_counterexample_or_abort() -> Result<(), St
         }",
     )?;
     let contract = Contract {
-        registers: [(RegId(0), WordInit::Range { width: Width::B32, lo: 0, hi: 0xff })]
+        registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B32, 0), Bits::from_u64(Width::B32, 0xff))?)]
             .into_iter()
             .collect(),
         regions: vec![Region {

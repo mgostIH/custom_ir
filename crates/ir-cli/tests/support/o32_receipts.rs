@@ -182,15 +182,22 @@ fn o32_big_endian_delay_slots_and_replayed_swapped_model() -> Result<()> {
         let d = Domain {
             registers: regs
                 .iter()
-                .map(|&(r, v)| (RegId(r), Width::B64, v, v))
+                .map(|&(r, v)| receipt::wire::RegisterDomain {
+                    reg: RegId(r),
+                    width: Width::B64,
+                    init: receipt::wire::RegisterInit::Fixed {
+                        bytes: receipt::wire::encode_bits_le(&Bits::from_u64(Width::B64, v)),
+                    },
+                })
                 .collect(),
             regions: vec![receipt::wire::Region {
-                base: PTR + 4,
+                span: ByteSpan::absolute(PTR + 4, 4)?,
                 bytes: vec![(0, 255); 4],
                 kind: receipt::wire::RegionKind::Ram,
             }],
             target: Some(at(BASE + 12).into()),
             gba: false,
+            requires: None,
         };
         let obs = Observation {
             registers: Box::default(),

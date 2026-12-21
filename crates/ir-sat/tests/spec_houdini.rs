@@ -2,7 +2,7 @@
 //! accumulator loop (with a synthesized measure) and a loop that saves and restores
 //! registers around a counter; a wrong user clause stays the verdict.
 use ir_core::{
-    ast::{RegId, Width},
+    ast::{Bits, RegId, Width},
     text::parse,
 };
 use ir_sat::spec::{
@@ -32,7 +32,7 @@ const TWICE: &str = "fn @twice(%n: bv32) -> bv32 {
 }";
 
 fn range(hi: u64) -> WordInit {
-    WordInit::Range { width: Width::B32, lo: 0, hi }
+    WordInit::range(Bits::from_u64(Width::B32, 0), Bits::from_u64(Width::B32, hi)).expect("valid range")
 }
 
 fn proof(verdict: &Verdict) -> (bool, usize) {
@@ -83,7 +83,7 @@ fn failed_exit_recovers_a_modular_slope_from_consecutive_visits() -> Result<(), 
     }")?;
     let args = vec![Source::Register(RegId(0))];
     let contract = Contract {
-        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 60 })].into(),
+        registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B8, 60))?)].into(),
         binary_args: args.clone(), spec_args: args, outputs: vec![(Output::Return(0), Output::Return(0))],
         ..Contract::default()
     };
@@ -137,7 +137,7 @@ fn check_interleaved(carry: bool) -> Result<(), String> {
     }}"));
     let args = vec![Source::Register(RegId(0))];
     let contract = Contract {
-        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 60 })].into(),
+        registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B8, 60))?)].into(),
         binary_args: args.clone(), spec_args: args, outputs: vec![(Output::Return(0), Output::Return(0))],
         loops: [(1, rank(512)?), (2, rank(511)?)].map(|(header, function)| LoopAnnotation {
             header, invariant: Predicate { function: truth.clone(), args: vec![] },

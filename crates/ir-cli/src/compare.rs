@@ -646,7 +646,7 @@ fn compare_with_axioms_cli(
     for r in abi.args.iter().chain(abi.results).chain(abi.callee_saved) {
         if let Some(desc) = lifter.register(*r) {
             let w = desc.width;
-            registers.insert(*r, WordInit::Range { width: w, lo: 0, hi: u64::MAX >> (64 - w.bits()) });
+            registers.insert(*r, WordInit::Full(w));
         }
     }
     if !matches!(o.observe.as_deref(), None | Some("return")) {

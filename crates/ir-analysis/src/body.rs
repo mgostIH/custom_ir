@@ -83,6 +83,65 @@ pub struct AnalysisContext {
     digest: [u8; 32],
 }
 
+fn abi_context_digest(a: &Abi<'_>) -> [u8; 32] {
+    use arch_common::{ArgBankLayout, CodePointerKind, PointerDisplacement, ReturnAddress};
+    let mut e = Encoder::domain(b"custom-ir-analysis-abi-v1");
+    e.u16(a.stack_pointer.0);
+    e.option(a.program_counter, |e, r| e.u16(r.0));
+    e.u16(a.stack_alignment);
+    e.option(a.entry_stack, |e, c| {
+        e.u16(c.modulus);
+        e.u16(c.residue);
+    });
+    e.regs(a.open_call_flags);
+    e.u16(a.call_return_stack_adjust);
+    e.u16(a.call_stack_home);
+    e.u16(a.pointer_width.bits());
+    match a.pointer_displacement {
+        PointerDisplacement::Native => e.tag(0),
+        PointerDisplacement::SignExtended(w) => {
+            e.tag(1);
+            e.u16(w.bits());
+        }
+    }
+    match a.return_address {
+        ReturnAddress::None => e.tag(0),
+        ReturnAddress::Stack { context, endian } => {
+            e.tag(1);
+            e.u32(context.0);
+            e.endian(endian);
+        }
+        ReturnAddress::Link { reg, contexts } => {
+            e.tag(2);
+            e.u16(reg.0);
+            e.seq(contexts, |e, c| e.u32(c.0));
+        }
+        ReturnAddress::Interwork { reg } => {
+            e.tag(3);
+            e.u16(reg.0);
+        }
+    }
+    e.tag(match a.code_pointer {
+        CodePointerKind::None => 0,
+        CodePointerKind::X86Long => 1,
+        CodePointerKind::GbaInterwork => 2,
+        CodePointerKind::MipsO32 => 3,
+    });
+    e.tag(match a.literal_pool_address {
+        None => 0,
+        Some(arch_common::LiteralPoolKind::GbaPcRelativeWord) => 1,
+    });
+    for bank in [a.args, a.results, a.fp_args, a.fp_results, a.callee_saved] {
+        e.regs(bank);
+    }
+    e.tag(match a.arg_banks {
+        ArgBankLayout::Independent => 0,
+        ArgBankLayout::PositionalPaired => 1,
+        ArgBankLayout::LeadingFpPrefix => 2,
+    });
+    e.digest()
+}
+
 impl AnalysisContext {
     /// Compute a context digest hashing the full read-only image contents (when present).
     pub fn from_image(
@@ -94,7 +153,7 @@ impl AnalysisContext {
     ) -> Self {
         let mut e = Encoder::domain(b"custom-ir-analysis-context-v1");
         e.bytes(abi.name.as_bytes());
-        e.bytes(crate::receipt::abi_key(abi, &[]).bytes());
+        e.bytes(&abi_context_digest(abi));
         e.tag(match frame_contract {
             frame::FrameContract::AbiPrivateLocals => 0,
             frame::FrameContract::StrictFlatMemory => 1,

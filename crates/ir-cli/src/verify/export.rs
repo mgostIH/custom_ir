@@ -50,16 +50,17 @@ pub(super) fn prepare(
 /// requirement remains a typed register interval in the checked domain.
 pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn) -> Result<(), String> {
     let (result, input) = (RegId(bound.result), RegId(bound.divisor));
-    let Some(WordInit::Range { width, lo, hi }) = c.registers.get(&input) else {
+    let Some(WordInit::Range { lo, hi }) = c.registers.get(&input) else {
         return Err("missing entry range".into());
     };
-    if *lo != bound.min
-        || width.bits() > 64
-        || *hi != u64::MAX >> (64 - width.bits())
+    let width = lo.width();
+    if width.bits() > 64
+        || lo.low_u64() != bound.min
+        || hi.low_u64() != u64::MAX >> (64 - width.bits())
         || !matches!(c.outputs.as_slice(),[(Output::Register(r),Output::Return(0))] if *r == result)
         || spec.blocks.len() != 1
         || !spec.blocks[0].insts.is_empty()
-        || !matches!(&spec.blocks[0].term,Term::Return(v) if matches!(v.as_slice(),[Operand::Imm(k)] if k.low_u64()==1 && k.width()==*width))
+        || !matches!(&spec.blocks[0].term,Term::Return(v) if matches!(v.as_slice(),[Operand::Imm(k)] if k.low_u64()==1 && k.width()==width))
     {
         return Err("guarded return needs the declared unsigned range, result mapping and a constant true spec".into());
     }
@@ -81,7 +82,7 @@ pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn)
         body,
         args,
         Moment::Exit,
-        &[(result, *width), (input, *width)].into(),
+        &[(result, width), (input, width)].into(),
         &[],
     )?);
     c.outputs.clear();

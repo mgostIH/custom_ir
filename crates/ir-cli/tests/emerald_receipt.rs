@@ -79,9 +79,9 @@ fn item_hold_effect_exact_receipt_composes_into_real_caller() -> Result<()> {
     let caller = elf.symbol_by_name("Cmd_get_hold_effect").ok_or("missing caller ELF symbol")?;
     // Not all caller literals must fold for composition. Keep them mapped for replay.
     regions.push(json!({"kind":"read_only", "base":caller.address() & !1, "from_rom":caller.size()}));
-    let table = receipt.domain.regions.iter().find(|r| r.bytes.len()==376*44+1).ok_or("missing table")?.base;
+    let table = receipt.domain.regions.iter().find(|r| r.bytes.len()==376*44+1).ok_or("missing table")?.absolute_base()?;
     for r in &receipt.domain.regions {
-        if r.kind == wire::RegionKind::ReadOnly { regions.push(json!({"kind":"read_only", "base":r.base, "from_rom":r.bytes.len()})); }
+        if r.kind == wire::RegionKind::ReadOnly { regions.push(json!({"kind":"read_only", "base":r.absolute_base()?, "from_rom":r.bytes.len()})); }
     }
     let contract = json!({
         "registers": [

@@ -333,27 +333,31 @@ impl<'a> Engine<'a> {
     pub fn entry(&mut self) -> Result<State, Refusal> {
         let b = self.plan.bodies;
         let d = &b.domain;
-        if !d.registers.is_sorted_by(|l, r| l.0 < r.0) || !d.regions.is_sorted_by(|l, r| l.base < r.base) {
+        if !d.registers.is_sorted_by(|l, r| l.reg < r.reg)
+            || !d.regions.is_sorted_by(|l, r| l.span < r.span)
+        {
             return Err(Refusal::MappingMismatch);
         }
         let mut regs = Bank::new();
-        for &(r, w, lo, hi) in &d.registers {
-            let n = u32::from(w.bits());
-            if lo > hi
-                || n < 64 && hi >> n != 0
-                || n > 64 && (lo, hi) != (0, u64::MAX)
-                || b.programs[&b.entry]
-                    .machine_body()
-                    .is_some_and(|m| m.registers.get(&r) != Some(&w))
+        for reg in &d.registers {
+            reg.validate().map_err(Refusal::Invalid)?;
+            let n = u32::from(reg.width.bits());
+            if b.programs[&b.entry]
+                .machine_body()
+                .is_some_and(|m| m.registers.get(&reg.reg) != Some(&reg.width))
             {
                 return Err(Refusal::AbiMismatch);
             }
-            let x = if lo == hi {
-                self.s.bv_u64(lo, n)
-            } else {
-                self.s.declare_bv(&format!("entry_{}", r.0), n)
+            let x = match &reg.init {
+                wire::RegisterInit::Fixed { bytes } => {
+                    let bits = wire::decode_bits_le(reg.width, bytes).map_err(Refusal::Invalid)?;
+                    crate::word::constant(&mut self.s, &bits)
+                }
+                wire::RegisterInit::Full | wire::RegisterInit::Range { .. } => {
+                    self.s.declare_bv(&format!("entry_{}", reg.reg.0), n)
+                }
             };
-            regs.insert(r, x);
+            regs.insert(reg.reg, x);
         }
         let mut st = State {
             path: self.s.tt(),
@@ -382,16 +386,28 @@ impl<'a> Engine<'a> {
     /// Never reuse a region's initialization constraints after a write.
     pub fn domain(&mut self, st: &State, d: &wire::Domain) -> Result<Term, Refusal> {
         let mut g = self.s.tt();
-        for &(r, w, lo, hi) in &d.registers {
-            let x = *st.regs.get(&r).ok_or(Refusal::HostMismatch)?;
+        for reg in &d.registers {
+            let x = *st.regs.get(&reg.reg).ok_or(Refusal::HostMismatch)?;
             let n = self.s.width(x);
-            if n != u32::from(w.bits()) {
+            if n != u32::from(reg.width.bits()) {
                 return Err(Refusal::HostMismatch);
             }
-            if n <= 64 {
-                let (a, b) = (self.s.bv_u64(lo, n), self.s.bv_u64(hi, n));
-                let (l, h) = (self.s.bvule(a, x), self.s.bvule(x, b));
-                g = self.s.and(&[g, l, h]);
+            match &reg.init {
+                wire::RegisterInit::Full => {}
+                wire::RegisterInit::Fixed { bytes } => {
+                    let bits = wire::decode_bits_le(reg.width, bytes).map_err(Refusal::Invalid)?;
+                    let c = crate::word::constant(&mut self.s, &bits);
+                    let eq = self.s.eq(x, c);
+                    g = self.s.and2(g, eq);
+                }
+                wire::RegisterInit::Range { lo, hi } => {
+                    let lo = wire::decode_bits_le(reg.width, lo).map_err(Refusal::Invalid)?;
+                    let hi = wire::decode_bits_le(reg.width, hi).map_err(Refusal::Invalid)?;
+                    let a = crate::word::constant(&mut self.s, &lo);
+                    let b = crate::word::constant(&mut self.s, &hi);
+                    let (l, h) = (self.s.bvule(a, x), self.s.bvule(x, b));
+                    g = self.s.and(&[g, l, h]);
+                }
             }
         }
         for (i, r) in d.regions.iter().enumerate() {

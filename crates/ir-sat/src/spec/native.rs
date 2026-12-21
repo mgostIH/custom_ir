@@ -19,7 +19,7 @@ use self::{
 };
 use super::{
     BinaryExit, Bus, Case, Contract, Counterexample, CutState, DifferentialOptions, Observations, Output, RegionKind,
-    Source, Verdict, WordInit,
+    Source, Verdict,
 };
 
 /// Where one concrete step of the binary (see [`step`]) ended.
@@ -398,8 +398,8 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
         cases.fill(i);
         for (reg, value) in overrides(i) {
             match c.registers.get(&reg) {
-                Some(WordInit::Range { width, lo, hi }) if (*lo..=*hi).contains(&value) => {
-                    cases.input.registers.insert(reg, Bits::from_u64(*width, value));
+                Some(init) if init.width().bits() <= 64 && init.contains(&Bits::from_u64(init.width(), value)) => {
+                    cases.input.registers.insert(reg, Bits::from_u64(init.width(), value));
                 }
                 _ => {
                     return Err(format!(

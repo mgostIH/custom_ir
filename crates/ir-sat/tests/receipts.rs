@@ -105,27 +105,142 @@ fn request(pc: u64, src: &str, method: ExactMethod) -> Request {
     )
     .expect("verify original");
     let d = Domain {
-        registers: vec![(RegId(0), Width::B8, 0, 3)],
+        registers: vec![wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::B8,
+            init: wire::RegisterInit::Range { lo: vec![0], hi: vec![3] },
+        }],
         regions: vec![Region {
-            base: 16,
+            span: ByteSpan::absolute(16, 2).expect("span"),
             kind: RegionKind::Ram,
             bytes: vec![(0, 1), (3, 0)],
         }],
         gba: false,
         target: None,
+        requires: None,
     };
     Request::new(program, parse(RET).expect("parse return"), d, method).expect("valid request")
 }
 #[test]
-fn oversized_register_is_refused_before_guard_construction() {
+fn noncanonical_and_malformed_wide_register_domains_are_refused() {
     let mut r = request(4, RET, ExactSmtUnsat);
-    r.domain.registers[0].1 = Width::new(128).expect("valid IR width");
-    assert_eq!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).err(),
-        Some(Refusal::UnsupportedObservation));
-    let dir = std::env::temp_dir().join(format!("oversized-register-{}",std::process::id()));
+    // Wrong byte length for 128-bit register (15 instead of 16 bytes).
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::new(128).expect("valid IR width"),
+        init: wire::RegisterInit::Fixed { bytes: vec![0; 15] },
+    };
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+
+    // Nonzero unused high bit for 65-bit and 127-bit registers.
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::new(65).expect("valid IR width"),
+        init: wire::RegisterInit::Fixed { bytes: vec![0, 0, 0, 0, 0, 0, 0, 0, 0x02] },
+    };
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::new(127).expect("valid IR width"),
+        init: wire::RegisterInit::Fixed { bytes: [vec![0; 15], vec![0x80]].concat() },
+    };
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+
+    // Reversed range.
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::B8,
+        init: wire::RegisterInit::Range { lo: vec![5], hi: vec![3] },
+    };
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+
+    // Valid 128-bit fixed register is accepted in Receipt v4.
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::new(128).expect("valid IR width"),
+        init: wire::RegisterInit::Fixed { bytes: vec![0xaa; 16] },
+    };
+    let dir = std::env::temp_dir().join(format!("wide-register-v4-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).expect("fresh output");
-    let package = Package(dir);
-    assert_eq!(publish(&package.0,&[r]).err(),Some(Refusal::UnsupportedObservation));
+    let _package = Package(dir);
+    Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method)
+        .expect("128-bit register supported in Receipt v4");
+
+    // Noncanonical entry precondition cases: exit moment, missing byte map,
+    // wrong width, noncanonical constant high bits, and cyclic predicate.
+    let pred_ok = parse("fn @nonzero(%x: bv8) -> bv1 { entry: %ok: bv1 = ne %x, 0:bv8\n ret %ok }")
+        .expect("valid predicate");
+    let pred_body = std::sync::Arc::new(
+        ir_core::verified::OwnedVerifiedFunction::verify(pred_ok).expect("verified"),
+    );
+    let widths = [(RegId(0), Width::B8)].into();
+    let mapped = [ByteSpan::absolute(16, 2).expect("span")];
+    assert!(
+        Predicate::check_mapped(
+            std::sync::Arc::clone(&pred_body),
+            Box::new([ValueSource::Register { when: Moment::Exit, reg: RegId(0) }]),
+            Moment::Entry,
+            &widths,
+            &[],
+            &mapped,
+        )
+        .is_err(),
+        "exit-state register in entry predicate must be rejected"
+    );
+    assert!(
+        Predicate::check_mapped(
+            std::sync::Arc::clone(&pred_body),
+            Box::new([ValueSource::Bytes {
+                when: Moment::Entry,
+                range: ByteSpan::absolute(64, 1).expect("unmapped"),
+                endian: ir_core::ast::Endian::Little,
+            }]),
+            Moment::Entry,
+            &widths,
+            &[],
+            &mapped,
+        )
+        .is_err(),
+        "unmapped byte span in entry predicate must be rejected"
+    );
+    assert!(
+        Predicate::check_mapped(
+            std::sync::Arc::clone(&pred_body),
+            Box::new([ValueSource::Constant(ir_core::ast::Bits::from_u64(Width::B16, 1))]),
+            Moment::Entry,
+            &widths,
+            &[],
+            &mapped,
+        )
+        .is_err(),
+        "wrong-width predicate argument must be rejected"
+    );
+    assert!(
+        wire::decode_bits_le(Width::new(65).expect("65-bit"), &[0, 0, 0, 0, 0, 0, 0, 0, 2]).is_err(),
+        "noncanonical constant high bit must be rejected"
+    );
+    let pred_cycle = parse("fn @cyc(%x: bv8) -> bv1 { entry: jump loop\n loop: br_if 1:bv1, loop, done\n done: ret 1:bv1 }")
+        .expect("cyclic predicate IR");
+    assert!(
+        Predicate::check_mapped(
+            std::sync::Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(pred_cycle).expect("verified")),
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+            Moment::Entry,
+            &widths,
+            &[],
+            &mapped,
+        )
+        .is_err(),
+        "cyclic entry predicate must be rejected"
+    );
+    // Domain with requires rejected on non-interface Request::new.
+    let mut with_req = request(4, RET, ExactSmtUnsat);
+    with_req.domain.requires = Some(wire::PreconditionRecord { conjuncts: vec![] });
+    assert!(
+        Request::new(with_req.program, parse(RET).expect("model"), with_req.domain, with_req.method).is_err(),
+        "non-interface request must not silently drop domain.requires"
+    );
 }
 fn plain(method: ExactMethod) -> Request {
     request(4, RET, method)
@@ -278,13 +393,23 @@ fn machine(base: u64, word: u32) -> Request {
     )
     .expect("ARM window");
     let registers = (0..=20)
-        .map(|r| (RegId(r), if r < 16 { Width::B32 } else { Width::B1 }, 0, 0))
+        .map(|r| {
+            let width = if r < 16 { Width::B32 } else { Width::B1 };
+            wire::RegisterDomain {
+                reg: RegId(r),
+                width,
+                init: wire::RegisterInit::Fixed {
+                    bytes: vec![0; wire::width_byte_len(width)],
+                },
+            }
+        })
         .collect();
     let domain = Domain {
         registers,
         regions: vec![],
         gba: true,
         target: Some(Pc(0, pc + 4)),
+        requires: None,
     };
     let model=parse(&format!("fn @mov() -> () {{ entry: write_reg[0,bv32] 1:bv32\nwrite_reg[15,bv32] {}:bv32\nindirect_jump 0:bv32, {}:bv32 }}",pc+4,pc+4)).expect("ARM model");
     Request::new(program, model, domain, ExactSmtUnsat).expect("ARM request")
@@ -503,7 +628,11 @@ fn mutation_07_guard_strictness() {
 fn mutation_08_domain_widening() {
     let mut r = plain(ExactExhaustive);
     let p = Package::new(std::slice::from_ref(&r));
-    r.domain.registers[0].3 += 1;
+    if let wire::RegisterInit::Range { hi, .. } = &mut r.domain.registers[0].init {
+        hi[0] += 1;
+    } else {
+        panic!("expected ranged register");
+    }
     p.rejects(&[r]);
 }
 #[test]
@@ -672,7 +801,11 @@ fn mutation_17_exhaustion_and_overflow() {
     }
     let p = Package::new(&rs);
     let mut huge = plain(ExactExhaustive);
-    huge.domain.registers = vec![(RegId(0), Width::B64, 0, u64::MAX)];
+    huge.domain.registers = vec![wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::B64,
+        init: wire::RegisterInit::Full,
+    }];
     assert!(matches!(publish(&p.0, &[huge]), Err(Refusal::Budget(_))));
 }
 #[test]

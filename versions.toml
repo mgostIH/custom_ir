@@ -10,10 +10,10 @@ version = 14
 magic_prefix = "IRQIDX"
 
 [receipt]
-wire_version = 3
-receipts_tag = "custom-ir-receipts-v3"
-proof_dag_tag = "custom-ir-proof-dag-v3"
-verify_tag = "custom-ir-verify-v3"
+wire_version = 4
+receipts_tag = "custom-ir-receipts-v4"
+proof_dag_tag = "custom-ir-proof-dag-v4"
+verify_tag = "custom-ir-verify-v4"
 propose_tag = "custom-ir-proof-propose-v2"
 
 [trace]

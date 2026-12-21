@@ -18,7 +18,7 @@ pub struct PathPlan {
 pub struct PathSite {
     invocation: Invocation,
     relation: Option<Checked<NormalReturns, Closed>>,
-    ranges: Vec<(RegId, Width, u64, u64)>,
+    ranges: Vec<(RegId, Width, Bits, Bits)>,
     control: ControlEffect,
     refusal: Option<Refusal>,
 }
@@ -26,14 +26,14 @@ pub struct PathSite {
 impl PathSite {
     pub fn invocation(&self) -> &Invocation { &self.invocation }
     pub fn relation(&self) -> Option<&Checked<NormalReturns, Closed>> { self.relation.as_ref() }
-    pub fn guards(&self) -> &[(RegId, Width, u64, u64)] { &self.ranges }
+    pub fn guards(&self) -> &[(RegId, Width, Bits, Bits)] { &self.ranges }
     pub fn control(&self) -> &ControlEffect { &self.control }
     pub fn refusal(&self) -> Option<&Refusal> { self.refusal.as_ref() }
     pub(crate) fn guard(&self, s: &mut Terms, values: impl Iterator<Item=Term>) -> Term {
         let mut g = s.tt();
-        for (&(_, w, lo, hi), v) in self.ranges.iter().zip(values) {
-            let l = s.bv_u64(lo, w.bits().into());
-            let h = s.bv_u64(hi, w.bits().into());
+        for ((_, _, lo, hi), v) in self.ranges.iter().zip(values) {
+            let l = crate::word::constant(s, lo);
+            let h = crate::word::constant(s, hi);
             let lower = s.bvule(l, v);
             let upper = s.bvule(v, h);
             g = s.and(&[g, lower, upper]);
@@ -86,7 +86,7 @@ impl Plan {
     }
 
     fn bind_path(self: &Arc<Self>, root: &Program, prepared: &PreparedFunction<'_, '_>) -> Result<PathPlan, Refusal> {
-        let domain = wire::Domain { registers: vec![], regions: vec![], gba: false, target: None };
+        let domain = wire::Domain { registers: vec![], regions: vec![], gba: false, target: None, requires: None };
         let obs = Observation {
             registers: Box::default(), words: Box::default(), returned: prepared.function().returns.clone().into(),
             exits: ExitObservation::NormalOnly,
@@ -114,8 +114,15 @@ impl Plan {
                     refusal = Some(reason);
                     relation = None;
                 } else {
-                    ranges.extend(domain.registers.iter().copied().filter(|&(_, w, lo, hi)|
-                        lo != hi && (lo != 0 || hi != u64::MAX >> (64 - w.bits()))));
+                    for reg in &domain.registers {
+                        if let wire::RegisterInit::Range { lo, hi } = &reg.init {
+                            let lo = wire::decode_bits_le(reg.width, lo)?;
+                            let hi = wire::decode_bits_le(reg.width, hi)?;
+                            ranges.push((reg.reg, reg.width, lo, hi));
+                        } else if let wire::RegisterInit::Fixed { .. } = &reg.init {
+                            // Fixed registers are proof-point controls, not range guards.
+                        }
+                    }
                 }
             }
             let control = closed_control(&bodies, &invocation, &bindings).unwrap_or(ControlEffect::Open);
@@ -131,7 +138,9 @@ impl Plan {
 // is covered by the checked completion proof. This transports no other effect.
 fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(), Refusal> {
     let f = p.original().function();
-    let clean: BTreeSet<_> = d.registers.iter().filter(|v| v.2 != v.3).map(|v| v.0).collect();
+    let clean: BTreeSet<_> = d.registers.iter()
+        .filter(|v| !matches!(v.init, wire::RegisterInit::Fixed { .. }))
+        .map(|v| v.reg).collect();
     let mut dirty = BTreeSet::new();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::ReadReg(r, _) = i.op && !clean.contains(&r) { dirty.insert(r); }
@@ -349,7 +358,7 @@ impl Engine<'_> {
         let mut residual = entry.clone();
         let mut arms = Vec::new();
         if let Some(relation) = site.relation() {
-            let guard = site.guard(&mut self.s, site.guards().iter().map(|&(r, ..)| entry.regs[&r]));
+            let guard = site.guard(&mut self.s, site.guards().iter().map(|(r, ..)| entry.regs[r]));
             let yes = self.s.and2(entry.path, guard);
             let no = self.s.not(guard);
             residual.path = self.s.and2(entry.path, no);

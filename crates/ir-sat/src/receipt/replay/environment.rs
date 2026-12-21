@@ -56,14 +56,15 @@ pub(in crate::receipt) fn memory_contract(
         ..Default::default()
     };
     for r in &d.regions {
-        let mut region = super::super::region(r);
-        region.base = physical(h.address, r.base)?;
+        let base = r.absolute_base()?;
+        let mut region = super::super::region(r)?;
+        region.base = physical(h.address, base)?;
         let last = r
             .bytes
             .len()
             .checked_sub(1)
             .ok_or(Refusal::MappingMismatch)? as u64;
-        let end = r.base.checked_add(last).ok_or(Refusal::MappingMismatch)?;
+        let end = base.checked_add(last).ok_or(Refusal::MappingMismatch)?;
         if physical(h.address, end)?.checked_sub(region.base) != Some(last) {
             return Err(Refusal::MappingMismatch);
         }
@@ -103,28 +104,40 @@ impl<'a> Environment<'a> {
             );
             initial.params = args.into();
         }
-        if !d.registers.is_sorted_by(|l, r| l.0 < r.0)
-            || !d.regions.is_sorted_by(|l, r| l.base < r.base)
+        if !d.registers.is_sorted_by(|l, r| l.reg < r.reg)
+            || !d.regions.is_sorted_by(|l, r| l.span < r.span)
         {
             return Err(invalid("noncanonical domain"));
         }
-        // A wide cell's full range is represented by (0, u64::MAX); never
-        // truncate its actual value to 64 bits for a range comparison.
-        for &(r, w, lo, hi) in &d.registers {
-            if lo > hi
-                || (w.bits() <= 64 && hi > u64::MAX >> (64 - w.bits()))
-                || (w.bits() > 64 && (lo, hi) != (0, u64::MAX))
-                || root
-                    .machine_body()
-                    .is_some_and(|b| b.registers.get(&r) != Some(&w))
+        for reg in &d.registers {
+            reg.validate().map_err(Refusal::Invalid)?;
+            if root
+                .machine_body()
+                .is_some_and(|b| b.registers.get(&reg.reg) != Some(&reg.width))
             {
                 return Err(invalid("invalid register range or bank"));
             }
-            let value = initial
-                .registers
-                .entry(r)
-                .or_insert_with(|| Bits::from_u64(w, lo));
-            if value.width() != w || w.bits() <= 64 && !(lo..=hi).contains(&value.low_u64()) {
+            let default_val = match &reg.init {
+                wire::RegisterInit::Full => Bits::from_u64(reg.width, 0),
+                wire::RegisterInit::Fixed { bytes } => wire::decode_bits_le(reg.width, bytes)?,
+                wire::RegisterInit::Range { lo, .. } => wire::decode_bits_le(reg.width, lo)?,
+            };
+            let value = initial.registers.entry(reg.reg).or_insert(default_val);
+            if value.width() != reg.width {
+                return Err(invalid("entry register wrong width"));
+            }
+            let allowed = match &reg.init {
+                wire::RegisterInit::Full => true,
+                wire::RegisterInit::Fixed { bytes } => {
+                    *value == wire::decode_bits_le(reg.width, bytes)?
+                }
+                wire::RegisterInit::Range { lo, hi } => {
+                    let lo = wire::decode_bits_le(reg.width, lo)?;
+                    let hi = wire::decode_bits_le(reg.width, hi)?;
+                    spec::WordInit::Range { lo, hi }.contains(value)
+                }
+            };
+            if !allowed {
                 return Err(invalid("entry register outside domain"));
             }
         }

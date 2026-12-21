@@ -19,10 +19,15 @@ fn byte(v: u64) -> Bits {
 }
 fn domain() -> Domain {
     Domain {
-        registers: vec![(RegId(0), Width::B8, 0, 255)],
+        registers: vec![wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::B8,
+            init: wire::RegisterInit::Full,
+        }],
         regions: vec![],
         gba: false,
         target: None,
+        requires: None,
     }
 }
 fn observation(d: &Domain) -> Observation {
@@ -466,7 +471,7 @@ fn suffix_draws_are_per_channel_not_site_or_global_ordinal() {
 fn paired_completion_shares_unselected_cells_and_rejects_free_immutable_drift() {
     let d = Domain {
         regions: vec![Region {
-            base: 42,
+            span: ByteSpan::absolute(42, 1).expect("span"),
             kind: RegionKind::ReadOnly,
             bytes: vec![(0xa0, 15)],
         }],
@@ -515,7 +520,7 @@ fn relational_immutable_overlay_fault_identity_and_opaque_response() {
     let make = |value| {
         let d = Domain {
             regions: vec![Region {
-                base: 8,
+                span: ByteSpan::absolute(8, 1).expect("span"),
                 kind: RegionKind::ReadOnly,
                 bytes: vec![(value, 0)],
             }],
@@ -590,14 +595,19 @@ fn relational_immutable_overlay_fault_identity_and_opaque_response() {
 #[test]
 fn completion_range_immutable_bits_and_entry_guard() -> Result<(), Refusal> {
     let d = Domain {
-        registers: vec![(RegId(0), Width::B32, 0, u32::MAX.into())],
+        registers: vec![wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::B32,
+            init: wire::RegisterInit::Full,
+        }],
         regions: vec![Region {
-            base: 42,
+            span: ByteSpan::absolute(42, 1).expect("span"),
             kind: RegionKind::ReadOnly,
             bytes: vec![(0xa0, 15)],
         }],
         gba: false,
         target: None,
+        requires: None,
     };
     let f = parse("fn @guard(%d:bv32) -> bv1 { entry: %ok:bv1 = ule 4:bv32,%d\nret %ok }")?;
     let guard = Predicate::check(

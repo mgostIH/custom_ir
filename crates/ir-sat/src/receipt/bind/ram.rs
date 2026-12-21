@@ -30,7 +30,7 @@ pub enum RamHost<'a> {
 }
 
 fn domain() -> wire::Domain {
-    wire::Domain { registers: vec![], regions: vec![], gba: false, target: None }
+    wire::Domain { registers: vec![], regions: vec![], gba: false, target: None, requires: None }
 }
 
 impl RamHost<'_> {

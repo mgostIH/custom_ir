@@ -34,7 +34,7 @@ fn mismatch(binary: &Function, spec: &Function, contract: &Contract) -> Result<C
 }
 
 fn range(width: Width, lo: u64, hi: u64) -> WordInit {
-    WordInit::Range { width, lo, hi }
+    WordInit::range(Bits::from_u64(width, lo), Bits::from_u64(width, hi)).expect("valid range")
 }
 
 #[test]
@@ -769,8 +769,8 @@ fn below_entry() -> Result<ir_sat::receipt::Predicate,String> {
 
 #[test]
 fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(), String> {
-    let contract = |lo| Contract {
-        registers: [(RegId(1), WordInit::Range { width: Width::B8, lo, hi: 255 })].into(),
+    let contract = |lo: u64| Contract {
+        registers: [(RegId(1), WordInit::range(Bits::from_u64(Width::B8, lo), Bits::from_u64(Width::B8, 255)).expect("valid range"))].into(),
         postcondition: Some(below_entry().expect("typed snapshot predicate")),
         ..Contract::default()
     };
@@ -794,7 +794,7 @@ fn guarded_return_proof_observes_entry_divisor_and_rejects_mutants() -> Result<(
     assert!(sat_testkit::rup::check_drat(&cnf, drat.strip_suffix("0\n").ok_or("missing empty clause")?).is_err());
     assert!(matches!(run(4, contract(4))?, Verdict::Counterexample(_)));
     assert!(matches!(run(3, contract(1))?, Verdict::Counterexample(_)));
-    assert!(run(3,contract(256)).is_err());
+    assert!(WordInit::range(Bits::from_u64(Width::B8, 255), Bits::from_u64(Width::B8, 4)).is_err());
     Ok(())
 }
 
@@ -813,7 +813,7 @@ fn guarded_return_rejects_reentry_after_divisor_changes() -> Result<(), String> 
             ret
     }")?;
     let contract = Contract {
-        registers: [(RegId(1), WordInit::Range { width: Width::B8, lo: 4, hi: 255 })].into(),
+        registers: [(RegId(1), WordInit::range(Bits::from_u64(Width::B8, 4), Bits::from_u64(Width::B8, 255))?)].into(),
         postcondition: Some(below_entry().expect("typed snapshot predicate")),
         ..Contract::default()
     };
@@ -925,8 +925,8 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
     let plan = Arc::new(plan);
     let contract = Contract {
         registers: [
-            (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
-            (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            (RegId(0), WordInit::Full(Width::B64)),
+            (RegId(1), WordInit::Full(Width::B64)),
         ].into(),
         outputs: vec![(Output::Register(RegId(1)), Output::Register(RegId(1)))],
         site_axioms: Some(Arc::clone(&plan)),
@@ -965,7 +965,7 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
     );
     let ent_plan = Arc::new(ent_plan);
     let ent_contract = Contract {
-        registers: [(RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX })].into(),
+        registers: [(RegId(1), WordInit::Full(Width::B64))].into(),
         outputs: vec![(Output::Register(RegId(1)), Output::Register(RegId(1)))],
         site_axioms: Some(Arc::clone(&ent_plan)),
         ..Contract::default()
@@ -1098,8 +1098,8 @@ fn conditional_dispatch_restricts_symbolic_target_and_catches_faulty() -> Result
         );
         let contract = Contract {
             registers: [
-                (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
-                (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+                (RegId(0), WordInit::Full(Width::B64)),
+                (RegId(1), WordInit::Full(Width::B64)),
             ].into(),
             outputs: vec![(Output::Register(RegId(1)), Output::Return(0))],
             site_axioms: Some(Arc::new(plan)),
@@ -1182,8 +1182,8 @@ fn conditional_dispatch_rejects_mismatched_declaration_site_and_targets() -> Res
     );
     let contract = Contract {
         registers: [
-            (RegId(0), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
-            (RegId(1), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
+            (RegId(0), WordInit::Full(Width::B64)),
+            (RegId(1), WordInit::Full(Width::B64)),
         ].into(),
         outputs: vec![(Output::Register(RegId(1)), Output::Return(0))],
         site_axioms: Some(Arc::new(plan)),

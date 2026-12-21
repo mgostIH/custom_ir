@@ -237,7 +237,7 @@ pub(super) fn loop_annotations(
 fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[RegId]) {
     for r in 0..=12 { range(contract, RegId(r), u64::from(u32::MAX)); }
     for register in [N, Z, C, V] {
-        contract.registers.insert(register, WordInit::Range { width: Width::B1, lo: 0, hi: 1 });
+        contract.registers.insert(register, WordInit::Full(Width::B1));
     }
     fixed(contract, PC, entry);
     contract.registers.insert(T, WordInit::Fixed(Bits::from_u64(Width::B1, 1)));
@@ -265,7 +265,11 @@ fn fixed(contract: &mut Contract, register: RegId, value: u64) {
 }
 
 fn range(contract: &mut Contract, register: RegId, hi: u64) {
-    contract.registers.insert(register, WordInit::Range { width: Width::B32, lo: 0, hi });
+    contract.registers.insert(
+        register,
+        WordInit::range(Bits::from_u64(Width::B32, 0), Bits::from_u64(Width::B32, hi))
+            .expect("valid range"),
+    );
 }
 
 fn memory(address: u64, width: Width) -> MemoryWord {

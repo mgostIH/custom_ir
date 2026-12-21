@@ -23,15 +23,17 @@ impl<'a> Cases<'a> {
         let words = contract
             .registers
             .iter()
-            .filter_map(|(&reg, init)| match *init {
+            .filter_map(|(&reg, init)| match init {
                 WordInit::Fixed(_) => None,
-                WordInit::Range { width, lo, hi } => Some(WordRange {
-                    reg,
-                    width,
-                    lo,
-                    hi,
-                    edges: word_edges(width, lo, hi),
-                }),
+                WordInit::Full(width) if width.bits() <= 64 => {
+                    let (lo, hi) = (0, u64::MAX >> (64 - width.bits()));
+                    Some(WordRange { reg, width: *width, lo, hi, edges: word_edges(*width, lo, hi) })
+                }
+                WordInit::Range { lo, hi } if lo.width().bits() <= 64 => {
+                    let (width, lo, hi) = (lo.width(), lo.low_u64(), hi.low_u64());
+                    Some(WordRange { reg, width, lo, hi, edges: word_edges(width, lo, hi) })
+                }
+                WordInit::Full(_) | WordInit::Range { .. } => None,
             })
             .collect();
         let variable_regions = contract
@@ -46,7 +48,8 @@ impl<'a> Cases<'a> {
                 .iter()
                 .map(|(&reg, init)| match init {
                     WordInit::Fixed(bits) => (reg, bits.clone()),
-                    WordInit::Range { width, lo, .. } => (reg, Bits::from_u64(*width, *lo)),
+                    WordInit::Full(width) => (reg, Bits::from_u64(*width, 0)),
+                    WordInit::Range { lo, .. } => (reg, lo.clone()),
                 })
                 .collect(),
             memory: contract
@@ -163,8 +166,14 @@ mod tests {
         let lo = u64::MAX - 0xff;
         let hi = u64::MAX - 1;
         let mut contract = Contract::default();
-        contract.registers.insert(wide, WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX });
-        contract.registers.insert(pointer, WordInit::Range { width: Width::B64, lo, hi });
+        contract.registers.insert(
+            wide,
+            WordInit::range(Bits::from_u64(Width::B64, 0), Bits::from_u64(Width::B64, u64::MAX))?,
+        );
+        contract.registers.insert(
+            pointer,
+            WordInit::range(Bits::from_u64(Width::B64, lo), Bits::from_u64(Width::B64, hi))?,
+        );
         contract.regions.push(Region {
             base: 0,
             bytes: vec![Byte { value: 0xa0, free: 1 }, Byte { value: 0x42, free: 1 }],

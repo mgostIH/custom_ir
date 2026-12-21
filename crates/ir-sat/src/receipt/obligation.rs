@@ -21,12 +21,21 @@ pub(super) struct Task<'a> {
 }
 
 fn guard(domain: &wire::Domain) -> Result<Precondition, Refusal> {
-    let widths = domain.registers.iter().map(|&(r, w, _, _)| (r, w)).collect();
+    let widths = domain.registers.iter().map(|r| (r.reg, r.width)).collect();
     let mut conjuncts = Vec::new();
-    for &(reg, width, lo, hi) in &domain.registers {
-        if lo == 0 && hi == u64::MAX >> (64 - width.bits()) {
-            continue;
-        }
+    for entry in &domain.registers {
+        let width = entry.width;
+        let (lo, hi) = match &entry.init {
+            wire::RegisterInit::Full => continue,
+            wire::RegisterInit::Fixed { bytes } => {
+                let b = wire::decode_bits_le(width, bytes)?;
+                (b.clone(), b)
+            }
+            wire::RegisterInit::Range { lo, hi } => (
+                wire::decode_bits_le(width, lo)?,
+                wire::decode_bits_le(width, hi)?,
+            ),
+        };
         let predicate = ir_core::text::parse(&format!(
             "fn @range(%x:{width}) -> bv1 {{ entry:
             %a:bv1 = ule {lo}:{width}, %x
@@ -38,7 +47,7 @@ fn guard(domain: &wire::Domain) -> Result<Precondition, Refusal> {
         let body = OwnedVerifiedFunction::verify(predicate).map_err(|e| Refusal::Invalid(e.to_string()))?;
         let source = ValueSource::Register {
             when: Moment::Entry,
-            reg,
+            reg: entry.reg,
         };
         conjuncts.push(Requirement::Predicate(Predicate::check(
             Arc::new(body),
@@ -97,7 +106,7 @@ impl<'a> Task<'a> {
     ) -> Result<Self, Refusal> {
         let domain = &r.domain;
         interface::validate_registers(domain)?;
-        if !domain.registers.is_sorted_by(|l, r| l.0 < r.0) || !domain.regions.is_sorted_by(|l, r| l.base < r.base) {
+        if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg) || !domain.regions.is_sorted_by(|l, r| l.span < r.span) {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }
         if domain
@@ -141,10 +150,20 @@ impl<'a> Task<'a> {
             ..Default::default()
         };
         let mut entries = BTreeMap::new();
-        for &(reg, width, lo, hi) in &domain.registers {
-            c.registers.insert(reg, spec::WordInit::Range { width, lo, hi });
-            c.outputs.push((Output::Register(reg), Output::Register(reg)));
-            entries.insert(reg, RegisterEffect::Defined);
+        for entry in &domain.registers {
+            let init = match &entry.init {
+                wire::RegisterInit::Full => spec::WordInit::Full(entry.width),
+                wire::RegisterInit::Fixed { bytes } => {
+                    spec::WordInit::Fixed(wire::decode_bits_le(entry.width, bytes)?)
+                }
+                wire::RegisterInit::Range { lo, hi } => spec::WordInit::range(
+                    wire::decode_bits_le(entry.width, lo)?,
+                    wire::decode_bits_le(entry.width, hi)?,
+                )?,
+            };
+            c.registers.insert(entry.reg, init);
+            c.outputs.push((Output::Register(entry.reg), Output::Register(entry.reg)));
+            entries.insert(entry.reg, RegisterEffect::Defined);
         }
         for f in [binary, model.as_ref()] {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -163,7 +182,8 @@ impl<'a> Task<'a> {
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         for region in &domain.regions {
-            let span = ByteSpan::absolute(region.base, region.bytes.len() as u64)?;
+            let base = region.absolute_base()?;
+            let span = ByteSpan::absolute(base, region.bytes.len() as u64)?;
             if region.kind != RegionKind::MmioWrite {
                 reads.push(span);
             }
@@ -174,19 +194,22 @@ impl<'a> Task<'a> {
                 words.push(span);
                 for i in 0..region.bytes.len() {
                     let out = Output::Memory(spec::MemoryWord {
-                        address: region.base + i as u64,
+                        address: base + i as u64,
                         width: Width::B8,
                         endian: Endian::Little,
                     });
                     c.outputs.push((out, out));
                 }
             }
-            c.regions.push(super::region(region));
+            c.regions.push(super::region(region)?);
         }
         let mut requirements = guard(domain)?.conjuncts.into_vec();
         let range_guards = requirements.len();
         let observation = if let Some(i) = &r.interface {
             c = stack_contract.unwrap_or_else(|| i.contract.clone());
+            if let Some(req) = &c.requires {
+                requirements.extend(req.conjuncts.iter().cloned());
+            }
             requirements.extend(interface::argument_guards(binary, &c)?);
             let mut observation = interface::observation(&c, domain, binary)?;
             if i.stack_return {
@@ -356,6 +379,13 @@ impl<'a> Task<'a> {
         Ok(wire::ClaimRecord {
             interface: if let Some(i) = &self.request.interface {
                 store.ir(i.spec.function())?;
+                if let Some(req) = &i.contract.requires {
+                    for item in &req.conjuncts {
+                        if let Requirement::Predicate(p) = item {
+                            store.ir(p.body().function())?;
+                        }
+                    }
+                }
                 if let Some(p) = &i.contract.postcondition {
                     store.ir(p.body().function())?;
                 }
@@ -386,8 +416,43 @@ impl<'a> Task<'a> {
                 .ok_or_else(|| budget.clone())?;
             Ok(())
         };
-        for &(_, _, lo, hi) in &domain.registers {
-            multiply(u128::from(hi - lo) + 1)?;
+        let mut radices = Vec::with_capacity(domain.registers.len());
+        for entry in &domain.registers {
+            let (lo, hi) = match &entry.init {
+                wire::RegisterInit::Full => {
+                    if entry.width.bits() > 64 { return Err(budget); }
+                    (0u64, u64::MAX >> (64 - entry.width.bits()))
+                }
+                wire::RegisterInit::Fixed { bytes } => {
+                    let b = wire::decode_bits_le(entry.width, bytes)?;
+                    if entry.width.bits() > 64 {
+                        radices.push((entry.reg, entry.width, b.clone(), 1u64));
+                        continue;
+                    }
+                    (b.low_u64(), b.low_u64())
+                }
+                wire::RegisterInit::Range { lo, hi } => {
+                    let lo_b = wire::decode_bits_le(entry.width, lo)?;
+                    let hi_b = wire::decode_bits_le(entry.width, hi)?;
+                    if entry.width.bits() > 64 {
+                        let hi_u = hi_b.as_biguint().cloned().unwrap_or_else(|| num_bigint::BigUint::from(hi_b.low_u64()));
+                        let lo_u = lo_b.as_biguint().cloned().unwrap_or_else(|| num_bigint::BigUint::from(lo_b.low_u64()));
+                        let diff = hi_u - lo_u;
+                        let count = u64::try_from(diff).ok()
+                            .and_then(|d| d.checked_add(1))
+                            .filter(|&n| u128::from(n) <= u128::from(CASE_LIMIT))
+                            .ok_or_else(|| budget.clone())?;
+                        multiply(u128::from(count))?;
+                        radices.push((entry.reg, entry.width, lo_b, count));
+                        continue;
+                    }
+                    (lo_b.low_u64(), hi_b.low_u64())
+                }
+            };
+            let count_u128 = u128::from(hi - lo) + 1;
+            multiply(count_u128)?;
+            let count = u64::try_from(count_u128).map_err(|_| budget.clone())?;
+            radices.push((entry.reg, entry.width, Bits::from_u64(entry.width, lo), count));
         }
         for &(_, free) in domain.regions.iter().flat_map(|r| &r.bytes) {
             multiply(1u128 << free.count_ones())?;
@@ -400,10 +465,16 @@ impl<'a> Task<'a> {
         // Mixed radix, one digit per independent register and per free bit.
         for index in 0..cases {
             let mut digits = index;
-            for &(reg, width, lo, hi) in &domain.registers {
-                let radix = hi - lo + 1;
-                case.registers.insert(reg, Bits::from_u64(width, lo + digits % radix));
-                digits /= radix;
+            for (reg, width, lo, radix) in &radices {
+                let offset = digits % *radix;
+                let value = if *radix == 1 {
+                    lo.clone()
+                } else {
+                    let lo_u = lo.as_biguint().cloned().unwrap_or_else(|| num_bigint::BigUint::from(lo.low_u64()));
+                    Bits::from_biguint(*width, lo_u + num_bigint::BigUint::from(offset))
+                };
+                case.registers.insert(*reg, value);
+                digits /= *radix;
             }
             for (region, bytes) in domain.regions.iter().zip(&mut case.memory) {
                 for (&(value, mut free), byte) in region.bytes.iter().zip(bytes) {
@@ -625,8 +696,8 @@ fn cut_value(value: spec::CutValue) -> Result<wire::CutValue, Refusal> {
         Entry(r) => wire::CutValue::Entry(r),
         Register(r) => wire::CutValue::Register(r),
         Param(i) => wire::CutValue::Param(u32::try_from(i).map_err(|_| Refusal::UnsupportedOperation)?),
-        Memory(w) => wire::CutValue::Memory(w.address, w.width, w.endian),
-        EntryMemory(w) => wire::CutValue::EntryMemory(w.address, w.width, w.endian),
+        Memory(w) => wire::CutValue::Memory(wire::MemoryWord::absolute(w.address, w.width, w.endian)?),
+        EntryMemory(w) => wire::CutValue::EntryMemory(wire::MemoryWord::absolute(w.address, w.width, w.endian)?),
     })
 }
 fn annotations(loops: &[spec::LoopAnnotation], store: &mut Store<'_>) -> Result<Vec<wire::Cut>, Refusal> {

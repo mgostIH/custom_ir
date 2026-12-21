@@ -164,7 +164,7 @@ pub(super) fn check(
 ) -> Result<String, String> {
     let fixed = |register: RegId| match contract.registers.get(&register) {
         Some(WordInit::Fixed(bits)) => Ok(bits.low_u64()),
-        Some(WordInit::Range { .. }) | None => Err(format!("the proof does not fix r{}", register.0)),
+        Some(WordInit::Full(_) | WordInit::Range { .. }) | None => Err(format!("the proof does not fix r{}", register.0)),
     };
     let (sp, link) = (fixed(SP)?, fixed(LR)?);
     if link & 1 != u64::from(entry.context.0) {
@@ -559,7 +559,7 @@ mod tests {
         let mut contract = Contract { binary_exit: BinaryExit::Indirect(Address { context: THUMB, pc: 0x0800_ff00 }), ..Contract::default() };
         contract.registers.insert(SP, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0300_7f00)));
         contract.registers.insert(LR, WordInit::Fixed(Bits::from_u64(Width::B32, 0x0800_ff01)));
-        contract.registers.insert(RegId(4), WordInit::Range { width: Width::B32, lo: 0, hi: 0xffff_ffff });
+        contract.registers.insert(RegId(4), WordInit::Full(Width::B32));
         contract.preserved = vec![SP, LR, RegId(4)];
         contract.outputs.push((Output::Register(RegId(0)), Output::Return(0)));
         contract
@@ -718,7 +718,11 @@ mod tests {
         let f = guest("%via: bv32 = read_mem[bv32, le, align=1] %x\n jump tail", "indirect_jump %mode, %to")?;
         let with_r0 = |lo: u64, hi: u64| {
             let mut c = contract();
-            c.registers.insert(RegId(0), WordInit::Range { width: Width::B32, lo, hi });
+            c.registers.insert(
+                RegId(0),
+                WordInit::range(Bits::from_u64(Width::B32, lo), Bits::from_u64(Width::B32, hi))
+                    .expect("valid range"),
+            );
             c.regions.push(Region { base: 0x0300_7ec0, bytes: vec![Byte::ANY; 64], kind: RegionKind::Ram });
             c.regions.push(Region { base: 0x0200_0000, bytes: vec![Byte::ANY; 64], kind: RegionKind::ReadOnly });
             check(&f, &c, ENTRY, 0x40, 4, ExactLimits::default())

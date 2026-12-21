@@ -50,7 +50,7 @@ pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,Str
     let binding = scope.calls.and_then(|p| p.site(block)).ok_or("no checked call at site")?;
     let mut result = CallGuard { discharge: GuardDischarge::Original, constants: vec![], zero_possible: vec![] };
     if binding.relation().is_none() { return Ok(result); }
-    let regs = binding.guards().iter().map(|&(r,w,..)| (r,w)).collect::<Vec<_>>();
+    let regs = binding.guards().iter().map(|(r,w,..)| (*r,*w)).collect::<Vec<_>>();
     let Encode::Projected(p) = path::encode_observation(scope,Site::Term(block),&[],&regs,false,None)? else {
         result.discharge = GuardDischarge::Unknown;
         return Ok(result);

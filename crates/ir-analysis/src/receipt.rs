@@ -27,6 +27,12 @@ impl<K> Key<K> {
         &self.0
     }
 }
+impl Key<BodyTag> {
+    /// Reconstruct a raw content digest key from untrusted wire metadata.
+    pub fn from_digest(bytes: [u8; 32]) -> Self {
+        Self(bytes, PhantomData)
+    }
+}
 macro_rules! tags { ($($tag:ident),+) => { $(#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)] pub enum $tag {})+ }; }
 tags!(
     ImageTag,

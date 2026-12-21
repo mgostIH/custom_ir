@@ -94,6 +94,7 @@ fn normalized_byte_effects_and_host_combinations() {
         regions: vec![],
         gba: false,
         target: None,
+        requires: None,
     }
     .key();
     let mut host = HostContract {

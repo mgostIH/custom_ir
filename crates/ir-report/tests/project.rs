@@ -213,12 +213,12 @@ fn rejects_untyped_or_escaping_receipt_references() {
         manifest["receipt_package"] = json!({"format":format,"path":path});
         dir.write("manifest.json", manifest.to_string());
     };
-    reference("custom-ir-receipts-v2", "proof");
+    reference("custom-ir-receipts-v3", "proof");
     dir.load_error("unknown variant");
-    reference("custom-ir-receipts-v3", "../proof");
+    reference("custom-ir-receipts-v4", "../proof");
     dir.load_error("invalid project-relative path");
     #[cfg(unix)] {
-        reference("custom-ir-receipts-v3", "proof");
+        reference("custom-ir-receipts-v4", "proof");
         dir.write("outside/manifest.json", "{}");
         std::os::unix::fs::symlink(dir.0.join("outside"), dir.0.join("proof")).expect("test link");
         dir.load_error("symbolic link");

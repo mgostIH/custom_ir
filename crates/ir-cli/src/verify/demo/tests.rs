@@ -9,8 +9,9 @@ fn fixture_case(contract: &Contract) -> Case {
     Case {
         registers: contract.registers.iter().map(|(&reg, init)| {
             let bits = match init {
+                WordInit::Full(width) => Bits::from_u64(*width, 0),
                 WordInit::Fixed(bits) => bits.clone(),
-                WordInit::Range { width, lo, .. } => Bits::from_u64(*width, *lo),
+                WordInit::Range { lo, .. } => lo.clone(),
             };
             (reg, bits)
         }).collect(),

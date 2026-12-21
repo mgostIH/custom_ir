@@ -205,11 +205,7 @@ impl Fixture {
         let sp = if self.variant.stack_in_image { IMAGE + 0x1008 } else { SP };
         let mut stack: Vec<_> = self.resume.to_le_bytes().map(Byte::fixed).into();
         stack.resize(40, Byte::ANY);
-        let free = || WordInit::Range {
-            width: Width::B64,
-            lo: 0,
-            hi: u64::MAX,
-        };
+        let free = || WordInit::Full(Width::B64);
         let expected = if self.variant.publish { self.arg } else { 42 };
         let contract = Contract {
             registers: [

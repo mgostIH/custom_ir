@@ -167,6 +167,34 @@ impl Contract {
         if let Some(plan) = &self.calls {
             plan.validate(binary, self).map_err(|e| e.to_string())?;
         }
+        if let Some(requires) = &self.requires {
+            use crate::receipt::{Moment, Requirement, ValueSource};
+            for req in &requires.conjuncts {
+                if let Requirement::Predicate(pred) = req {
+                    for (arg, param) in pred.arguments().iter().zip(&pred.body().function().params) {
+                        let width = match arg {
+                            ValueSource::Register { when: Moment::Exit, .. }
+                            | ValueSource::Bytes { when: Moment::Exit, .. } => {
+                                return Err("exit value in entry precondition".into());
+                            }
+                            ValueSource::Register { when: Moment::Entry, reg } => {
+                                self.registers.get(reg).map(WordInit::width)
+                            }
+                            ValueSource::Bytes { when: Moment::Entry, range, .. } => {
+                                range.len.get().checked_mul(8)
+                                    .and_then(|n| u16::try_from(n).ok())
+                                    .and_then(Width::new)
+                            }
+                            ValueSource::Constant(value) => Some(value.width()),
+                            ValueSource::Parameter(_) => None,
+                        };
+                        if width != Some(param.width) {
+                            return Err("unavailable or wrong-width entry precondition argument".into());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(predicate) = &self.postcondition {
             use crate::receipt::{Moment, ValueSource};
             for (arg, param) in predicate.arguments().iter().zip(&predicate.body().function().params) {
@@ -204,10 +232,8 @@ impl Contract {
 
     pub(crate) fn validate_domain(&self) -> Result<(), String> {
         for (&r, init) in &self.registers {
-            if let WordInit::Range { width, lo, hi } = *init
-                && (width.bits() > 64 || lo > hi || hi > (u64::MAX >> (64 - width.bits()))) {
-                return Err(format!("invalid unsigned entry domain for register {}", r.0));
-            }
+            init.validate()
+                .map_err(|e| format!("invalid unsigned entry domain for register {}: {e}", r.0))?;
         }
         let mut spans = Vec::with_capacity(self.regions.len());
         for r in &self.regions {
@@ -244,10 +270,7 @@ impl Contract {
         }
         for (&reg, init) in &self.registers {
             let value = case.registers.get(&reg).ok_or_else(|| format!("missing register {}", reg.0))?;
-            let allowed = match init {
-                WordInit::Fixed(bits) => value == bits,
-                WordInit::Range { width, lo, hi } => value.width() == *width && width.bits() <= 64 && (*lo..=*hi).contains(&value.low_u64()),
-            };
+            let allowed = init.contains(value);
             if !allowed { return Err(format!("register {} outside its input domain", reg.0)) }
         }
         for (region, input) in self.regions.iter().zip(&case.memory) {
@@ -277,10 +300,15 @@ mod tests {
         assert_eq!(c.locate(u64::MAX, 1), Some((0, 0)));
         assert_eq!(c.locate(u64::MAX - 1, 1), None);
         assert_eq!(c.locate(u64::MAX, 2), None);
-        c.registers.insert(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 256 });
+        assert!(WordInit::range(Bits::from_u64(Width::B8, 2), Bits::from_u64(Width::B8, 1)).is_err());
+        assert!(WordInit::range(Bits::from_u64(Width::B8, 0), Bits::from_u64(Width::B16, 1)).is_err());
+        c.registers.insert(RegId(0), WordInit::Range {
+            lo: Bits::from_u64(Width::B8, 2),
+            hi: Bits::from_u64(Width::B8, 1),
+        });
         assert!(c.validate(&f, &f).is_err());
-        c.registers.insert(RegId(0), WordInit::Range { width: Width::B8, lo: 2, hi: 1 });
-        assert!(c.validate(&f, &f).is_err());
+        c.registers.insert(RegId(0), WordInit::Full(Width::new(128).expect("128-bit width")));
+        assert!(c.validate(&f, &f).is_ok());
         Ok(())
     }
 

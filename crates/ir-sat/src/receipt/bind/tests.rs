@@ -24,14 +24,19 @@ fn fixture() -> Request {
         p,
         original,
         wire::Domain {
-            registers: vec![(RegId(0), Width::B8, 0, 1)],
+            registers: vec![wire::RegisterDomain {
+                reg: RegId(0),
+                width: Width::B8,
+                init: wire::RegisterInit::Range { lo: vec![0], hi: vec![1] },
+            }],
             regions: vec![wire::Region {
-                base: 12,
+                span: ByteSpan::absolute(12, 4).expect("valid span"),
                 bytes: vec![(7, 0); 4],
                 kind: wire::RegionKind::Ram,
             }],
             gba: false,
             target: None,
+            requires: None,
         },
         ExactMethod::ExactExhaustive,
     )

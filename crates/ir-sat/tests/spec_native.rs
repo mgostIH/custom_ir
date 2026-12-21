@@ -91,9 +91,9 @@ fn @spec(%p: bv32, %size: bv16) -> bv16 {
 fn checksum_contract() -> Contract {
     Contract {
         registers: BTreeMap::from([
-            (RegId(0), WordInit::Range { width: Width::B32, lo: 0x0200_0000, hi: 0x0200_0001 }),
-            (RegId(1), WordInit::Range { width: Width::B16, lo: 0, hi: 8 }),
-            (RegId(4), WordInit::Range { width: Width::B32, lo: 0, hi: u64::from(u32::MAX) }),
+            (RegId(0), WordInit::range(Bits::from_u64(Width::B32, 0x0200_0000), Bits::from_u64(Width::B32, 0x0200_0001)).expect("valid range")),
+            (RegId(1), WordInit::range(Bits::from_u64(Width::B16, 0), Bits::from_u64(Width::B16, 8)).expect("valid range")),
+            (RegId(4), WordInit::Full(Width::B32)),
         ]),
         regions: vec![
             region(0x0200_0000, vec![Byte::ANY; 12], RegionKind::Ram),

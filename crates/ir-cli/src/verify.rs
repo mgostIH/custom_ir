@@ -277,13 +277,21 @@ fn execute(
                 if mutant { ", mutant spec" } else { "" }
             )?;
             if let Some(cli::EntryRange { register, lo, hi }) = entry_range {
-                let Some(ir_sat::spec::WordInit::Range {
-                    width,
-                    lo: was_lo,
-                    hi: was_hi,
-                }) = contract.registers.get(&register).cloned()
-                else {
-                    return Err(format!("{name} has no ranged entry register r{}", register.0).into());
+                let init = contract.registers.get(&register).cloned();
+                let (width, was_lo, was_hi) = match init {
+                    Some(ir_sat::spec::WordInit::Range { lo: l, hi: h }) => {
+                        if l.width().bits() > 64 {
+                            return Err(format!("{name} register r{} exceeds 64-bit --entry-range", register.0).into());
+                        }
+                        (l.width(), l.low_u64(), h.low_u64())
+                    }
+                    Some(ir_sat::spec::WordInit::Full(w)) => {
+                        if w.bits() > 64 {
+                            return Err(format!("{name} register r{} exceeds 64-bit --entry-range", register.0).into());
+                        }
+                        (w, 0, u64::MAX >> (64 - w.bits()))
+                    }
+                    _ => return Err(format!("{name} has no ranged entry register r{}", register.0).into()),
                 };
                 if lo < was_lo || hi > was_hi {
                     return Err(format!(
@@ -292,9 +300,13 @@ fn execute(
                     )
                     .into());
                 }
-                contract
-                    .registers
-                    .insert(register, ir_sat::spec::WordInit::Range { width, lo, hi });
+                contract.registers.insert(
+                    register,
+                    ir_sat::spec::WordInit::range(
+                        ir_core::ast::Bits::from_u64(width, lo),
+                        ir_core::ast::Bits::from_u64(width, hi),
+                    )?,
+                );
                 narrowed = Some((register, lo..=hi));
                 writeln!(
                     out,
@@ -358,7 +370,7 @@ fn execute(
                         .regions
                         .iter()
                         .find(|r| r.base.checked_add(r.bytes.len() as u64) == Some(x.low_u64())),
-                    _ => None,
+                    ir_sat::spec::WordInit::Full(_) | ir_sat::spec::WordInit::Range { .. } => None,
                 })
                 .map_or(0, |r| r.bytes.len() as u64);
             let frame = parametric::check(&binary, &contract, entry, size, below, exact_limits);

@@ -1004,13 +1004,14 @@ impl<'a> Engine<'a> {
         let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
             self.spend(usize::from(init.width().bits()))?;
-            use super::WordInit::{Fixed, Range};
+            use super::WordInit::{Fixed, Full, Range};
             let value = match init {
+                Full(width) => self.s.declare_bv(&format!("r{}", reg.0), u32::from(width.bits())),
                 Fixed(bits) => word::constant(&mut self.s, bits),
-                &Range { width, lo, hi } => {
-                    let width = u32::from(width.bits());
+                Range { lo, hi } => {
+                    let width = u32::from(lo.width().bits());
                     let x = self.s.declare_bv(&format!("r{}", reg.0), width);
-                    let (lo, hi) = (self.s.bv_u64(lo, width), self.s.bv_u64(hi, width));
+                    let (lo, hi) = (word::constant(&mut self.s, lo), word::constant(&mut self.s, hi));
                     let lower = self.s.bvule(lo, x);
                     let upper = self.s.bvule(x, hi);
                     domain = self.s.and(&[domain, lower, upper]);
@@ -1720,14 +1721,13 @@ impl<'a> Engine<'a> {
                     };
                     let saved = std::mem::take(&mut state.values);
                     let mut guard = self.s.tt();
-                    for &(r, _, lo, hi) in &binding.guards {
-                        let Some(&v) = state.registers.get(&r) else {
+                    for (r, _, lo, hi) in &binding.guards {
+                        let Some(&v) = state.registers.get(r) else {
                             guard = self.s.ff();
                             break;
                         };
-                        let width = self.s.width(v);
-                        let low = self.s.bv_u64(lo, width);
-                        let high = self.s.bv_u64(hi, width);
+                        let low = crate::word::constant(&mut self.s, lo);
+                        let high = crate::word::constant(&mut self.s, hi);
                         let a = self.s.bvule(low, v);
                         let b = self.s.bvule(v, high);
                         guard = self.s.and(&[guard, a, b]);

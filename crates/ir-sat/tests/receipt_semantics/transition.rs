@@ -79,7 +79,7 @@ fn mutant_06_disjoint_argument_registers() {
             "fn @pair() -> bv8 {{ entry: %p:bv64 = read_reg[0,bv64]\n %q:bv64 = read_reg[1,bv64]\n write_mem[bv8,{e},align=1] %p,3:bv8\n %v:bv8 = read_mem[bv8,{e},align=1] %q\n ret %v }}"
         );
         let mut d = domain();
-        d.registers = (0..2).map(|id| (RegId(id), Width::B64, 72, 72)).collect();
+        d.registers = (0..2).map(|id| fixed_reg(id, Width::B64, 72)).collect();
         let b = check(&src, d.clone(), host(&d));
         assert_eq!(
             Transition::new(&b).check_model(&body(&src.replace("ret %v", "ret 0:bv8"))),
@@ -124,9 +124,18 @@ fn at(pc: u64) -> Address {
 fn body(src: &str) -> OwnedVerifiedFunction {
     OwnedVerifiedFunction::verify(parse(src).expect(src)).expect("valid byte-map case")
 }
+fn fixed_reg(reg: u16, width: Width, value: u64) -> wire::RegisterDomain {
+    wire::RegisterDomain {
+        reg: RegId(reg),
+        width,
+        init: wire::RegisterInit::Fixed {
+            bytes: wire::encode_bits_le(&Bits::from_u64(width, value)),
+        },
+    }
+}
 fn region(base: u64, n: usize) -> Region {
     Region {
-        base,
+        span: ByteSpan::absolute(base, n as u64).expect("span"),
         kind: RegionKind::Ram,
         bytes: vec![(0, 0); n],
     }
@@ -137,6 +146,7 @@ fn domain() -> Domain {
         regions: vec![region(64, 32)],
         gba: false,
         target: None,
+        requires: None,
     }
 }
 fn host(d: &Domain) -> HostContract {
@@ -163,7 +173,7 @@ fn resolver(src: &str, child: Option<&str>, d: Domain, h: HostContract) -> Origi
     };
     let p = program(0, src);
     let observation = Observation {
-        registers: d.registers.iter().map(|r| r.0).collect(),
+        registers: d.registers.iter().map(|r| r.reg).collect(),
         words: Box::new([]),
         returned: p.original().function().returns.clone().into(),
         exits: ExitObservation::AllFinite,
@@ -204,14 +214,17 @@ fn check(src: &str, d: Domain, h: HostContract) -> OriginalBodies {
         },
         ..Default::default()
     };
-    for &(r, w, lo, hi) in &d.registers {
-        assert_eq!(lo, hi);
-        map.registers.insert(r, Bits::from_u64(w, lo));
+    for entry in &d.registers {
+        let wire::RegisterInit::Fixed { bytes } = &entry.init else {
+            panic!("expected fixed register");
+        };
+        map.registers.insert(entry.reg, wire::decode_bits_le(entry.width, bytes).expect("bits"));
     }
     for r in &d.regions {
+        let base = r.absolute_base().expect("base");
         for (i, &(v, free)) in r.bytes.iter().enumerate() {
             assert_eq!(free, 0);
-            let a = r.base + i as u64;
+            let a = base + i as u64;
             if r.kind == RegionKind::ReadOnly {
                 map.immutable.insert(a, v);
             } else {
@@ -329,7 +342,7 @@ fn alias(offset: i64, n: u16, other: u16, reversed: bool) {
         let q = 80u64
             .checked_add_signed(offset)
             .expect("valid byte-map case");
-        d.registers = vec![(RegId(0), Width::B64, 80, 80), (RegId(1), Width::B64, q, q)];
+        d.registers = vec![fixed_reg(0, Width::B64, 80), fixed_reg(1, Width::B64, q)];
         let first = format!(
             "write_mem[bv{n},{e},align=1] %p,{}:bv{n}",
             0x1122334455667788u64 >> (64 - n)
@@ -385,7 +398,7 @@ fn m06_live_pre_store_value() {
 fn m07_derived_updated_register() {
     for e in ORDERS {
         let mut d = domain();
-        d.registers.push((RegId(3), Width::B64, 64, 64));
+        d.registers.push(fixed_reg(3, Width::B64, 64));
         let h = host(&d);
         check(
             &format!(
@@ -464,7 +477,7 @@ fn m12_wrap() {
 fn m13_gba_cpu_event_and_physical_frame() {
     let mut d = domain();
     d.gba = true;
-    d.regions[0].base = 0x2000000;
+    d.regions[0].span = ByteSpan::absolute(0x2000000, d.regions[0].bytes.len() as u64).expect("span");
     d.regions[0].kind = RegionKind::ObservedRam;
     let h = HostContract {
         address: AddressRule::GbaPhysical,
@@ -528,7 +541,7 @@ fn overlay() -> Domain {
     let mut d = domain();
     d.regions = vec![Region {
         kind: RegionKind::ReadOnly,
-        base: 81,
+        span: ByteSpan::absolute(81, 4).expect("span"),
         bytes: vec![(203, 0)],
     }];
     d
@@ -622,8 +635,8 @@ fn m18_restoration_and_intervening_observation() {
 fn private(e: &str, at: u64) -> OriginalBodies {
     let mut d = domain();
     d.registers = vec![
-        (RegId(0), Width::B64, 80, 80),
-        (RegId(1), Width::B64, at, at),
+        fixed_reg(0, Width::B64, 80),
+        fixed_reg(1, Width::B64, at),
     ];
     let h = HostContract {
         stack: StackPolicy::HiddenWindow {
@@ -726,8 +739,22 @@ fn m24_return_slot_is_not_callee_scratch() {
 fn symbolic_alias_not_just_enumerated_constants() {
     let mut d = domain();
     d.registers = vec![
-        (RegId(0), Width::B64, 72, 76),
-        (RegId(1), Width::B64, 72, 76),
+        wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::B64,
+            init: wire::RegisterInit::Range {
+                lo: wire::encode_bits_le(&Bits::from_u64(Width::B64, 72)),
+                hi: wire::encode_bits_le(&Bits::from_u64(Width::B64, 76)),
+            },
+        },
+        wire::RegisterDomain {
+            reg: RegId(1),
+            width: Width::B64,
+            init: wire::RegisterInit::Range {
+                lo: wire::encode_bits_le(&Bits::from_u64(Width::B64, 72)),
+                hi: wire::encode_bits_le(&Bits::from_u64(Width::B64, 76)),
+            },
+        },
     ];
     let h = host(&d);
     let src = "fn @cross() -> bv8 {entry: %p:bv64 = read_reg[0,bv64]\n %q:bv64 = read_reg[1,bv64]\nwrite_mem[bv8,le,align=1] %p,1:bv8\n %v:bv8 = read_mem[bv8,le,align=1] %q\nret %v }";

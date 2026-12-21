@@ -14,26 +14,30 @@ fn at(context: ContextId, pc: u64) -> Address {
 fn word(v: u64) -> Bits {
     Bits::from_u64(Width::B64, v)
 }
-fn bank(lifter: &impl Lifter) -> Vec<(RegId, Width, u64, u64)> {
+fn bank(lifter: &impl Lifter) -> Vec<wire::RegisterDomain> {
     (0..70)
         .filter_map(|i| lifter.register(RegId(i)))
-        .map(|r| (r.id, r.width, 0, u64::MAX >> (64 - r.width.bits().min(64))))
+        .map(|r| wire::RegisterDomain {
+            reg: r.id,
+            width: r.width,
+            init: wire::RegisterInit::Full,
+        })
         .collect()
 }
 fn mapped(base: u64, n: usize) -> Region {
     Region {
-        base,
+        span: ByteSpan::absolute(base, n as u64).expect("span"),
         bytes: vec![(0, 255); n],
         kind: RegionKind::Ram,
     }
 }
 fn closure(programs: Vec<Program>, d: Domain) -> Result<OriginalBodies, Refusal> {
-    let regs = d.registers.iter().map(|r| r.0).collect();
+    let regs = d.registers.iter().map(|r| r.reg).collect();
     let words = d
         .regions
         .iter()
         .filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ObservedRam))
-        .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64).expect("span"))
+        .map(|r| r.span)
         .collect();
     let mips = programs[0].machine() == MachineKind::MipsO32N64;
     let o = Observation {
@@ -161,10 +165,11 @@ fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() ->
         let mut bank = bank(&arch_x86::X86);
         let sp = bank
             .iter_mut()
-            .find(|r| r.0 == arch_common::registers::x86::RSP)
+            .find(|r| r.reg == arch_common::registers::x86::RSP)
             .expect("x86 stack pointer");
-        sp.2 = TOP;
-        sp.3 = TOP;
+        sp.init = wire::RegisterInit::Fixed {
+            bytes: wire::encode_bits_le(&word(TOP)),
+        };
         let mut bytes = mapped(TOP - 8, 56);
         for (i, v) in RET.to_le_bytes().iter().enumerate() {
             bytes.bytes[i + 8] = (*v, 0);
@@ -176,6 +181,7 @@ fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() ->
                 regions: vec![bytes],
                 gba: false,
                 target: Some(Pc(0, RET)),
+                requires: None,
             },
         )?;
         let t = Transition::new(&b);
@@ -219,6 +225,7 @@ fn x86(
         regions: vec![mapped(TOP - 48, 56 + home)],
         gba: false,
         target: Some(Pc(0, RET)),
+        requires: None,
     };
     let b = closure(bodies, d)?;
     let xmm = Bits::from_le_bytes(Width::new(128).expect("XMM"), &[0x96; 16]);
@@ -326,6 +333,7 @@ fn gba(
             regions,
             gba: true,
             target: Some(target.into()),
+            requires: None,
         },
     )
 }
@@ -427,12 +435,12 @@ fn gba_physical_rom_read_and_ordered_ram_mmio_stores_exclude_gpio_and_eeprom() -
                     ..mapped(RAM, 4)
                 },
                 Region {
-                    base: 0x04000000,
+                    span: ByteSpan::absolute(0x04000000, 4).expect("span"),
                     kind: RegionKind::MmioWrite,
                     bytes: vec![(0, 0); 4],
                 },
                 Region {
-                    base: rom,
+                    span: ByteSpan::absolute(rom, 4).expect("span"),
                     kind: RegionKind::ReadOnly,
                     bytes: vec![(0x5a, 0); 4],
                 },
@@ -487,6 +495,7 @@ fn mips(
         regions: vec![mapped(SP, 16)],
         gba: false,
         target: Some(Pc(target.0, MIPS + 64)),
+        requires: None,
     };
     let mut s = InitialState {
         registers: [
@@ -506,7 +515,7 @@ fn o32_nonwrapping_keeps_the_base_half_for_both_spellings() -> Result<(), Refusa
     let p = Program::supplied(at(arch_common::registers::mips::MIPS,MIPS),MachineKind::MipsO32N64,&arch_common::abi::O32,
         ir_core::text::parse("fn @noop() -> () { entry: ret }")?)?;
     for (base,valid) in [(0x8000_0000,false),(0xffff_ffff_8000_0000,false),(0xffff_ffff_8000_0001,true),(0x8000_0001,true)] {
-        let d = Domain { registers: vec![], regions: vec![], gba: false, target: None };
+        let d = Domain { registers: vec![], regions: vec![], gba: false, target: None, requires: None };
         let observation = Observation { registers: Box::default(), words: Box::default(), returned: Box::default(), exits: ExitObservation::NormalOnly,
             host: HostContract { address: AddressRule::MipsSignExtended32, immutable_write: ImmutableWrite::IgnoreCoveredBytes,
                 fault: FaultPolicy::NormalExecutions, stack: StackPolicy::Flat, events: EventPolicy::Reject, memory: MemoryObservation::None,
