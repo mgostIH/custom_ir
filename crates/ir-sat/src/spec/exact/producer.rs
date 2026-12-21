@@ -27,50 +27,173 @@ fn relative_access(c: &Contract, reg: RegId, displacement: i64, len: u64) -> Opt
     None
 }
 
-/// Resolve direct accesses exactly. For computed addresses use the mapped
-/// windows of the relevant class. Absence of stores proves an empty write
-/// footprint even when the caller provides writable memory.
+/// Resolve direct, constant-propagated, and entry-pointer-relative accesses.
+/// No derived span is trusted: every actual transfer is checked against these
+/// proposed bounds in SMT by `covers`.
 pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds, String> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Track {
+        Entry(RegId, i64),
+        Const(u64),
+    }
     let mut bounds = Bounds::default();
     let mut dynamic = [false; 2];
     let children = c.calls.iter().flat_map(|plan| plan.bodies.programs().iter()
         .filter(|(at, _)| **at != plan.root()).map(|(_, p)| p.original().function()));
     for f in std::iter::once(binary).chain(children) {
-        let entry_once = std::ptr::eq(f, binary) && !f.blocks.iter()
-            .flat_map(|b| b.term.edges()).any(|edge| edge.block == BlockId(0));
-        let mut pointers = HashMap::new();
-        let mut changed = std::collections::BTreeSet::new();
-        for (index, inst) in f.blocks.iter().enumerate().flat_map(|(i,b)| b.insts.iter().map(move |inst| (i,inst))) {
-            if index == 0 && entry_once {
-                if let Op::WriteReg(r, _) = inst.op { changed.insert(r); }
-                if let [value] = inst.results.as_slice() {
-                    if let Op::ReadReg(r, _) = inst.op && !changed.contains(&r) {
-                        pointers.insert(value.id, (r, 0i64));
-                    } else if let Op::Binary(op @ (Binary::Add | Binary::Sub)) = inst.op
-                        && let [Operand::Value(base), Operand::Imm(offset)] = inst.args.as_slice()
-                        && let Some(&(r, old)) = pointers.get(base)
-                        && matches!(offset.width(), ast::Width::B32 | ast::Width::B64) {
-                        let delta = if offset.width() == ast::Width::B32 { i64::from(offset.low_u64() as i32) } else { offset.low_u64() as i64 };
-                        let next = if op == Binary::Add { old.checked_add(delta) } else { old.checked_sub(delta) };
-                        if let Some(displacement) = next { pointers.insert(value.id, (r, displacement)); }
-                    }
+        let is_root = std::ptr::eq(f, binary);
+        let n = f.blocks.len();
+        let mut backedge = vec![false; n];
+        for (i, b) in f.blocks.iter().enumerate() {
+            for edge in b.term.edges() {
+                let target = edge.block.0 as usize;
+                if target <= i {
+                    backedge[target] = true;
                 }
             }
-            let (Op::ReadMem(access) | Op::WriteMem(access)) = inst.op else { continue };
-            let write = matches!(inst.op, Op::WriteMem(_));
-            if let Operand::Value(id) = &inst.args[0] && let Some(&(reg, off)) = pointers.get(id)
-                && let Some(span) = relative_access(c, reg, off, u64::from(access.width.bits() / 8)) {
-                if write { bounds.writes.push(span); } else { bounds.reads.push(span); }
+        }
+        let mut reg_in: Vec<Option<BTreeMap<RegId, Track>>> = vec![None; n];
+        if is_root && !backedge[0] {
+            let mut init = BTreeMap::new();
+            for &r in c.registers.keys() {
+                init.insert(r, Track::Entry(r, 0));
+            }
+            reg_in[0] = Some(init);
+        }
+        // Single deterministic forward pass over blocks without backedges:
+        // blocks reachable only from higher-indexed backedges stay conservative.
+        for block_idx in 0..n {
+            let b = &f.blocks[block_idx];
+            let mut regs = if !backedge[block_idx] && let Some(incoming) = &reg_in[block_idx] {
+                incoming.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let mut vals: HashMap<ValueId, Track> = HashMap::new();
+            for inst in &b.insts {
+                match &inst.op {
+                    Op::WriteReg(r, _) => {
+                        let next = match inst.args.first() {
+                            Some(Operand::Imm(bits)) if bits.width().bits() <= 64 => {
+                                Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                            }
+                            Some(Operand::Value(id)) => vals.get(id).copied(),
+                            _ => None,
+                        };
+                        match next {
+                            Some(t) => { regs.insert(*r, t); }
+                            None => { regs.remove(r); }
+                        }
+                    }
+                    Op::ReadReg(r, _) => {
+                        if let [res] = inst.results.as_slice()
+                            && let Some(&t) = regs.get(r)
+                        {
+                            vals.insert(res.id, t);
+                        }
+                    }
+                    Op::Const(bits) if bits.width().bits() <= 64 => {
+                        if let [res] = inst.results.as_slice() {
+                            vals.insert(res.id, Track::Const(crate::spec::cpu_address(c.address_rule(), bits)));
+                        }
+                    }
+                    Op::Binary(op @ (Binary::Add | Binary::Sub)) => {
+                        if let [res] = inst.results.as_slice()
+                            && let [lhs, rhs] = inst.args.as_slice()
+                        {
+                            let rhs_const = match rhs {
+                                Operand::Imm(bits) if matches!(bits.width(), ast::Width::B32 | ast::Width::B64) => {
+                                    Some(if bits.width() == ast::Width::B32 {
+                                        i64::from(bits.low_u64() as i32)
+                                    } else {
+                                        bits.low_u64() as i64
+                                    })
+                                }
+                                Operand::Value(id) => match vals.get(id) {
+                                    Some(Track::Const(k)) => Some(*k as i64),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let lhs_track = match lhs {
+                                Operand::Value(id) => vals.get(id).copied(),
+                                Operand::Imm(bits) if bits.width().bits() <= 64 => {
+                                    Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                                }
+                                _ => None,
+                            };
+                            if let (Some(lt), Some(delta)) = (lhs_track, rhs_const) {
+                                let derived = match lt {
+                                    Track::Entry(r, old) => {
+                                        let next = if *op == Binary::Add { old.checked_add(delta) } else { old.checked_sub(delta) };
+                                        next.map(|d| Track::Entry(r, d))
+                                    }
+                                    Track::Const(base) => {
+                                        let next = if *op == Binary::Add {
+                                            base.wrapping_add(delta as u64)
+                                        } else {
+                                            base.wrapping_sub(delta as u64)
+                                        };
+                                        Some(Track::Const(next))
+                                    }
+                                };
+                                if let Some(t) = derived {
+                                    vals.insert(res.id, t);
+                                }
+                            }
+                        }
+                    }
+                    Op::ReadMem(access) | Op::WriteMem(access) => {
+                        let write = matches!(inst.op, Op::WriteMem(_));
+                        let len = u64::from(access.width.bits() / 8);
+                        let addr_track = match &inst.args[0] {
+                            Operand::Value(id) => vals.get(id).copied(),
+                            Operand::Imm(bits) if bits.width().bits() <= 64 => {
+                                Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                            }
+                            _ => None,
+                        };
+                        match addr_track {
+                            Some(Track::Entry(reg, off)) => {
+                                if let Some(span) = relative_access(c, reg, off, len) {
+                                    if write { bounds.writes.push(span); } else { bounds.reads.push(span); }
+                                } else {
+                                    dynamic[usize::from(write)] = true;
+                                }
+                            }
+                            Some(Track::Const(raw)) => {
+                                if let Ok(p) = c.binary_bus.physical(raw, *access)
+                                    && let Ok(span) = ByteSpan::absolute(p, len)
+                                {
+                                    if write { bounds.writes.push(span); } else { bounds.reads.push(span); }
+                                } else {
+                                    dynamic[usize::from(write)] = true;
+                                }
+                            }
+                            None => dynamic[usize::from(write)] = true,
+                        }
+                    }
+                    Op::Observe(_) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                    | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
+                    | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
+                    | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
+                    | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                }
+            }
+            if matches!(b.term, ast::Term::Call { .. }) {
                 continue;
             }
-            if let Operand::Imm(bits) = &inst.args[0]
-                && let Ok(p) = c.binary_bus.physical(crate::spec::cpu_address(c.address_rule(), bits), access)
-                && let Ok(span) = ByteSpan::absolute(p, u64::from(access.width.bits() / 8))
-            {
-                if write { bounds.writes.push(span); } else { bounds.reads.push(span); }
-                continue;
+            for edge in b.term.edges() {
+                let target = edge.block.0 as usize;
+                // Only propagate forward to higher-indexed blocks without backedges.
+                if target <= block_idx || backedge[target] {
+                    continue;
+                }
+                match &mut reg_in[target] {
+                    None => reg_in[target] = Some(regs.clone()),
+                    Some(existing) => existing.retain(|k, v| regs.get(k) == Some(v)),
+                }
             }
-            dynamic[usize::from(write)] = true;
         }
     }
     for (write, spans) in [(false, &mut bounds.reads), (true, &mut bounds.writes)] {
@@ -275,5 +398,63 @@ impl Engine<'_> {
             }
         };
         Ok(s.and(&[valid, restored, matching]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{Byte, Region, WordInit};
+
+    /// Phase 56.6 regression: forward Const + EntryReg propagation in `producer_bounds`
+    /// matches multi-block L0 patterns like MIPS `lui` in bb1 + `sb` in bb2 while
+    /// keeping loop-header blocks conservative.
+    #[test]
+    fn producer_bounds_propagates_constants_across_acyclic_blocks_only() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @lui_sb() -> () {
+                bb0: jump bb1
+                bb1: write_reg[1,bv64] 0xffffffff80340000:bv64
+                     jump bb2
+                bb2: %b:bv64 = read_reg[1,bv64]
+                     %a:bv64 = add %b, 0xffffffffffffc5a0:bv64
+                     write_mem[bv8,be,align=1] %a, 9:bv8
+                     ret
+            }",
+        )?;
+        let c = Contract {
+            regions: vec![Region::absolute(0xffffffff8033c5a0, vec![Byte::ANY], RegionKind::Ram)?],
+            ..Default::default()
+        };
+        let bounds = producer_bounds(&f, &c)?;
+        assert!(!bounds.permitted_union, "acyclic lui+sb must stay precise");
+        assert_eq!(bounds.writes, vec![ByteSpan::absolute(0xffffffff8033c5a0, 1)?]);
+
+        let looped = ir_core::text::parse(
+            "fn @loop_store() -> () {
+                bb0: jump bb1
+                bb1: %p:bv64 = read_reg[0,bv64]
+                     write_mem[bv8,le,align=1] %p, 1:bv8
+                     %n:bv64 = add %p, 1:bv64
+                     write_reg[0,bv64] %n
+                     jump bb1
+            }",
+        )?;
+        let lc = Contract {
+            registers: [(RegId(0), WordInit::Fixed(ir_core::ast::Bits::from_u64(ast::Width::B64, 16)))].into(),
+            regions: vec![Region {
+                span: ByteSpan {
+                    base: Base::EntryReg(RegId(0)),
+                    displacement: 0,
+                    len: std::num::NonZeroU64::new(2).expect("len"),
+                },
+                bytes: vec![Byte::ANY; 2],
+                kind: RegionKind::Ram,
+            }],
+            ..Default::default()
+        };
+        let lbounds = producer_bounds(&looped, &lc)?;
+        assert!(lbounds.permitted_union, "backedge-targeted block must stay conservative");
+        Ok(())
     }
 }

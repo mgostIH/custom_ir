@@ -1230,3 +1230,62 @@ fn conditional_dispatch_rejects_mismatched_declaration_site_and_targets() -> Res
     assert!(err2.contains("target"), "unexpected error: {err2}");
     Ok(())
 }
+
+/// Mutant #8: GBA unaligned word store at `0x0200_0003` aligns down to
+/// `0x0200_0000`, touching the preceding physical byte outside `[0x0200_0003, 0x0200_0007)`.
+#[test]
+fn mutant_08_gba_unaligned_word_store_touches_preceding_protected_byte() -> Result<(), String> {
+    let binary = parse(
+        "fn @unaligned() -> () {
+            entry:
+                write_mem[bv32, le, align=1] 0x02000003:bv32, 0x11223344:bv32
+                ret
+        }",
+    )?;
+    let spec = parse("fn @noop() -> () { entry: ret }")?;
+    let mut c = Contract {
+        binary_bus: Bus::Gba,
+        spec_bus: Bus::Flat,
+        regions: vec![
+            Region::absolute(0x0200_0003, vec![Byte::ANY; 4], RegionKind::Ram)?,
+        ],
+        outputs: vec![(
+            Output::Memory(MemoryWord {
+                span: ir_sat::spec::ByteSpan::absolute(0x0200_0003, 1)?,
+                endian: Endian::Little,
+            }),
+            Output::Memory(MemoryWord {
+                span: ir_sat::spec::ByteSpan::absolute(0x0200_0003, 1)?,
+                endian: Endian::Little,
+            }),
+        )],
+        ..Contract::default()
+    };
+    // Without the preceding bytes [0x0200_0000..0x0200_0003), the aligned-down
+    // store at 0x0200_0000 MUST fail (never prove vacuously green!).
+    let unmapped = exact(&binary, &spec, &c, Default::default());
+    assert!(
+        matches!(unmapped, Err(ref e) if e.contains("unmapped access at 0x2000000")),
+        "GBA unaligned store touching unmapped preceding byte must fail at 0x0200_0000, got {unmapped:?}"
+    );
+    // Even if the preceding byte IS mapped (e.g. a protected byte initialized to 0xaa),
+    // the store at 0x0200_0003 corrupts byte 0x0200_0000 with low byte 0x44!
+    c.regions = vec![Region::absolute(0x0200_0000, vec![Byte::fixed(0xaa), Byte::ANY, Byte::ANY, Byte::ANY], RegionKind::Ram)?];
+    c.outputs = vec![(
+        Output::Memory(MemoryWord {
+            span: ir_sat::spec::ByteSpan::absolute(0x0200_0000, 1)?,
+            endian: Endian::Little,
+        }),
+        Output::Memory(MemoryWord {
+            span: ir_sat::spec::ByteSpan::absolute(0x0200_0000, 1)?,
+            endian: Endian::Little,
+        }),
+    )];
+    let verdict = exact(&binary, &spec, &c, Default::default())?;
+    let Verdict::Counterexample(w) = verdict else {
+        panic!("GBA unaligned store must corrupt aligned-down byte 0x0200_0000, got {verdict:?}");
+    };
+    assert_eq!(w.binary_outputs.outputs[0].low_u64(), 0x44);
+    assert_eq!(w.spec_outputs.outputs[0].low_u64(), 0xaa);
+    Ok(())
+}

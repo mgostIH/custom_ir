@@ -295,3 +295,35 @@ fn ram_eliminates_only_complete_flat_outputs_not_gba_or_visible_input() -> Resul
     }
     Ok(())
 }
+
+/// Mutant #6: caller modifies a masked input byte before calling a receipted
+/// leaf; the rechecked child guard fails on the modified byte and falls back
+/// to the original body rather than projecting the producer's entry sample.
+#[test]
+fn mutant_06_caller_modifying_masked_byte_before_call_rechecks_guard() -> Result<(), Refusal> {
+    let mut c = Contract {
+        registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+        regions: vec![spec::Region::absolute(16, vec![Byte { value: 0x02, free: 0xfc }], spec::RegionKind::Ram)?],
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        ..Default::default()
+    };
+    let leaf = "fn @leaf() -> () { entry: %b:bv8 = read_mem[bv8,le,align=1] 16:bv64\n write_reg[0,bv8] %b\n ret }";
+    let leaf_spec = "fn @leaf_spec(%b:bv8) -> bv8 { entry: ret %b }";
+    c.spec_args = vec![Source::Memory(spec::MemoryWord { span: c.regions[0].span, endian: Endian::Little })];
+    let plan = checked(&[child(leaf, leaf_spec, c.clone())?])?;
+    // Caller clears bit 1 of byte 16 (violating masked byte 0x02/0xfc) before calling leaf.
+    let root = "fn @root() -> () { entry: write_mem[bv8,le,align=1] 16:bv64, 0x00:bv8\n call 0:bv32,4:bv64,done\n done: ret }";
+    let wrong_spec = "fn @spec() -> bv8 { entry: ret 0x02:bv8 }";
+    let root_c = Contract {
+        registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+        regions: vec![spec::Region::absolute(16, vec![Byte { value: 0x02, free: 0xfc }], spec::RegionKind::Ram)?],
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        ..Default::default()
+    };
+    let (v, t) = run(&plan, root, wrong_spec, root_c, ExactLimits::default())?;
+    let Verdict::Counterexample(w) = v else { panic!("expected replayed counterexample, got {v:?}") };
+    assert_eq!(w.binary_outputs.outputs[0].low_u64(), 0x00);
+    assert_eq!(t.eliminated_callee_activations, 0);
+    assert!(t.original_callee_activations > 0);
+    Ok(())
+}
