@@ -66,7 +66,10 @@ graph LR
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
-| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: typed contracts/recordings/probes/events, `IrEvalMachine`, `ir-trace v2` bridge, `diff_exec`/`find_divergence`/`plan_probes`, and `IRPB\x04` binary transport |
+| `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x05` binary framing/codec (depends only on `arch-common` and `ir-core`) |
+| `ir-image` | Verified ELF, PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
+| `ir-workbench` | Sealed machine claims (`ir-workbench::claim`), `evidence` selection/proposals (`custom-ir-proof-propose-v2`), index/trace bridges, and evaluation status |
+| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: branch-aware `EventJournal`, `IrEvalMachine`, `diff_exec`/`find_divergence`, and rollback orchestration over `ir-protocol` (`IRPB\x05`) |
 | `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |
 | `ir-mgba-adapter` | Reversible GBA (ARM7TDMI) live observation, watchpoints, key schedules, and savestate/savedata checkpoints over mGBA; the C FFI boundary is isolated in `ffi.rs` and `c/mgba_shim.{h,c}` |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
@@ -393,7 +396,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V29 archive or QIDX v12 session over stdio.
+- `mcp` serves a retained Schema V30 archive or QIDX v13 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -539,9 +542,10 @@ formats — `custom-ir-receipts-v3`, `custom-ir-proof-dag-v3`, and
 obligations, eager CNF/DRAT checks, SMT UNSAT re-verification, exhaustive
 enumeration, and inductive proof DAGs on every reopen). Legacy
 `facts/summaries.jsonl` receipts and hash-only seals are rejected rather than
-upgraded. **Schema V29**, **QIDX v12**, and **IRPB v4** remain frozen; static
+upgraded. **Schema V30**, **QIDX v13** (`IRQIDX\x0d\0`), **IRPB v5**, and
+**`custom-ir-proof-propose-v2`** are clean cutovers with zero legacy shims; static
 `codeptr` frame-assisted crossings are strictly transient and evidence-carrying
-(`observed_vptr_stability = false`) and are explicitly refused for V29
+(`observed_vptr_stability = false`) and are explicitly refused for V30
 persistence.
 
 ### Real Emerald ROM
@@ -882,12 +886,13 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V29. Each function includes direct and transitive global
+Indexes use Schema V30. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v12 sidecar bound to the archive's exact bytes, schema, and typed
-`SemanticContract`. It does not rewrite the archive. Use
+QIDX v13 sidecar (`IRQIDX\x0d\0`) bound to the archive's exact bytes, schema,
+source-derived `ReadAuthority`, and typed `SemanticContract`. It does not rewrite
+the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
 JSON-lines session. `WorkspaceSession` retains query state between requests;
@@ -1002,6 +1007,7 @@ their regeneration commands.
 
 ## Further reading
 
+- [Round 54 report](REPORT.md#round-54-freeze-and-live-certification) and [measurements](PROFILE.md#56--round-54): Architectural consolidation across 24 workspace crates (`ed6e94c0`, clean **Schema V30 + QIDX v13 + IRPB v5 + `custom-ir-proof-propose-v2`** cutover, zero legacy shims, `184/184` external `Cargo.lock` tuples unchanged, `21` ordinary crates `unsafe_code = "forbid"`, `25/25` deletion gates PASS, `54/54` doctests incl. `42` compile-fail, `21/21` full-serial `j1 == j12` + `4/4` `dyn_*` exact R53↔R54 parity, `0` warm misses, `4/4` `trace-audit` v2 clean, live Linux & GBA IRPB v5 runtime & proof exercises PASS) — `arch-common` `MachineTarget`/`ReturnBoundary`/`LiftFacts` + MIPS FR0/FR1 fix, extracted `ir-protocol`/`ir-image`/`ir-workbench` with isolated adapter closures, `ir-core::observation` + `Op::Observe`, sealed `ir-workbench::claim`, `ir-index::summary` `ComponentSummary`/`PublishedSummary` split, branch-aware `EventJournal`, and two blind reviews
 - [Round 53 report](REPORT.md#round-53-freeze-and-live-certification) and [measurements](PROFILE.md#55--round-53): R52 exam & code-quality cleanups + sound Emerald breakthroughs (`5b53b15`, strict **Schema V29 + QIDX v12 + IRPB v4** freeze, `0` `Cargo.lock` diff vs. R52, `20/20` non-GBA baseline + `4/4` non-reusable `dyn_*` byte-identical to R52 `de8bfcb`, `0` warm misses, `3,344` workspace tests / `0` failures, `16/16` + `1/1` doc tests, `17/17` Lean, `44`+`2 ignored` fuzz, `226×3` 3-seed `ir-index`, `113/113` MCP release, `4/4` `trace-audit` v2 clean) — typed `Axiom::ConditionalDispatch`, `.text.unlikely` cold-split `verify`, callee-body concrete replay, `--ram`/`--init-reg`/`--private-stack` residue, `mod_bucket --houdini` `undef_flags`, ARM/Thumb `SWI` → `Op::Barrier(BarrierReason::Arch(imm))` (**Emerald unmodeled `17` (`4,081` callers) → `0`**), verified intra-function Thumb `bl` long-branches + RAM-disjoint switch budget fast-miss (**`+46` `Exhaustive` switches `46/46` byte-audited, `+24` `MachineReturn`s `24/24` byte-audited, `0` regressions, `28` orphan `sub_1_*` entries removed**), conservative Track 4 `frame/token.rs` audit
 - [Round 52 report](REPORT.md#round-52-freeze-and-live-certification) and [measurements](PROFILE.md#54--round-52): Closing the 4 exam seams & passing all 4 black-box proof challenges end-to-end (`de8bfcb`, strict **Schema V29 + QIDX v12 + IRPB v4** freeze, `0` `Cargo.lock` diff vs. R51, `21/21` baseline + `4/4` non-reusable `dyn_*` byte-identical to R51 `9cc7045` / R50 `a65ab79`, `0` warm misses, `0` soundness deltas, `3,336` workspace tests / `0` failures, `16/16` doc tests, `17/17` Lean, `44`+`2 ignored` fuzz, `226×3` 3-seed `ir-index`, `113/113` MCP release, `4/4` `trace-audit` v2 clean) — symbolic x86-64 `UNDEFINED_FLAGS` (`Contract::symbolic_undefined_flags`), GBA `pop {r1}; bx r1` in `gba_return_encoding` + `root_interwork`, zero-dep ELF64 `elf_basis` for `proof frame`, binary call-site `Axiom` / `ConditionalDispatch` with `Engine::dispatch_guards` target-set enforcement + single-snapshot `inspect --receipts`, Sol Max review (`r52-rev-sol`: 9 P1 + 4 P2 fixed), symbolic `run_step`/`run_masked_hook` `ConditionalDispatch` proofs on `proof_hard.elf`, and cross-compiler Emerald `agbcc` vs. GCC 15 `GetItemHoldEffect` equivalence
 - [Round 51 report](REPORT.md#round-51-freeze-and-live-certification) and [measurements](PROFILE.md#53--round-51): Agentic Proof Workbench (Z3a), persistent interactive MCP runtime sessions (Z1), and strict black-box compositional proof challenges (`9cc7045`, strict **Schema V29 + QIDX v12 + IRPB v4** freeze, `0` `Cargo.lock` diff vs. R50, `21/21` baseline + `4/4` non-reusable `dyn_*` byte-identical to R50 `a65ab79`, `0` warm misses, `0` soundness deltas, `3,329` workspace tests / `0` failures, `16/16` compile-fail doctests, `17/17` Lean, `46/46` fuzz, `226×3` 3-seed `ir-index`, `113/113` MCP release, `4/4` `trace-audit` v2 clean) — bounded-retry `flock` + `LockGuard` drop unlock, `custom-ir proof <lemma|frame|propose|compare>` + MCP shims, x86-64 ELF64 `verify`/`--scaffold-contract`, GBA paired ELF/ROM `compare`, `inspect --receipts`, `runtime_session_*` persistent MCP loop with `install_transfer_probe` and observation-to-proposal bridge, two Sol Max reviews (`r51-rev1-sol`, `r51-rev2-sol`), and Emerald `agbcc` vs. GCC 15 `SanitizeItemId` equivalence proof

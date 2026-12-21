@@ -9,6 +9,56 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 54 freeze and live certification
+
+Frozen Rust commit on `master`: `ed6e94c0305818305df8c1e34f1134aa40f114a5`
+(`"chore(r54.10): clear workspace clippy lints and wire provenance into check_discovered"`),
+completing **Architectural Consolidation (Foundational Boundaries & Invariants)**
+across Phases `54.0`–`54.10` (`f1cdff0e` `54.0`, `bcf65684` `54.1`, `354fe61b` `54.2`,
+`0fea446d` `54.3`, `5b1426a0` `54.4`, `67808495` `54.5`, `50b8b36d` mid-round dual review fixes,
+`6ca83725` `54.6`, `0da9bcd4` `54.7`, `8c3ee3a2` `54.8`, `68230b60` `54.9`, `ed6e94c0` `54.10`).
+Release binaries built from `ed6e94c0`:
+- `custom-ir`: `8edb02d4886dfa3dc80dcf9c2ac4c76edd199a4d21ccf8969adaed5ee2d38116`
+- `ir-linux-adapter`: `7ed1622c6215f800e40c5aeedf4c62cb3691265b6c711c0f9a81b024b80193b1`
+- `ir-mgba-adapter`: `b70ea18d5efddf74893c184d6269c428067a13dd19a5c7224cb2055b5a05aabc`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). Workspace crate count: **24** (added exactly `ir-protocol`, `ir-image`,
+and `ir-workbench`). External `Cargo.lock` tuple set `(name, version, source, checksum)`:
+**`184/184` identical** (zero new external Cargo packages). Audited `unsafe_code`:
+`forbid` in all **21** ordinary crates; only the **3** existing audited exceptions remain
+(`ir-cranelift/src/lib.rs`, `ir-linux-adapter/src/sys.rs`, `ir-mgba-adapter/src/ffi.rs`).
+Clean format cutovers with zero legacy shims: **Schema V29 → V30**, **QIDX v12 → v13**
+(`IRQIDX\x0d\0`), **IRPB v4 → v5**, and **`custom-ir-proof-propose-v2`** (Receipt v3
+and Trace v2 unchanged). Net delta vs. R53 `5b53b15` (`5b53b15..ed6e94c0`):
+`554 files changed, 25094 insertions(+), 14952 deletions(-)`.
+
+Verified non-PE/non-ROM/non-ELF/non-index evidence archive:
+`/home/dennis/.cache/custom_ir-round54-ed6e94c-evidence.tar.gz`
+(187,629 bytes; SHA-256
+`33af5fd13ca8ec553206b0f1c51d484c31ce1708cff4d436d99b98a80a802b80`).
+Fresh extraction passed `sha256sum -c SHA256SUMS` `72/72` OK, `0` PE/ROM/ELF/index/qidx files.
+
+Summary of Round 54 outcomes (`5b53b15..ed6e94c0`):
+- **`54.0` (`f1cdff0e`) — Transitive dependency-allowlist policy:** added `cargo metadata`-backed `check_dependency_allowlist` to `tools/check_workspace_policy.py` (`test_workspace_policy.py` `48/48`).
+- **`54.1` (`bcf65684`) — `arch-common` single authority:** unified `MachineTarget`, `AbiId`, `ReturnBoundary`, `LiftFacts`, and register bank; fixed MIPS FR0/FR1 link-token handling (never sign-extending return tokens by magnitude); deleted `ArchitecturePolicy`, `ir_sat::machine::{ReturnAddress, StackReturn}`, and CLI `Target`.
+- **`54.2` (`354fe61b`) — `ir-protocol` extraction & IRPB v5:** extracted `ir-protocol` (depending only on `arch-common` and `ir-core`), isolated `ir-linux-adapter` and `ir-mgba-adapter` closures (`cargo tree` pure), moved index/trace bridges out of `ir-runtime`.
+- **`54.3` (`0fea446d`) — `ir-core::observation` & `Op::Observe`:** added validated `ObservationContract` and explicit `Op::Observe(ObservationOp)` with disjoint replay state; deleted magic `RegId`s, `Width::B1` barrier hacks, and `ir-analysis::view::Observation`.
+- **`54.4` (`5b1426a0`) — `ir-image` extraction (24th crate):** extracted ELF/PE/N64/GBA byte loaders and admission behind sealed `StaticDispatchView` vs. `NumericView`, `VerifiedBootRanges`, and sealed `pe.rs::import_table`.
+- **`54.5` (`67808495`, `50b8b36d`) — `ir-workbench::claim`:** sealed `MachineSubject`, `ProvedOnLiftedCfg`, `ProvedOnMachine`, `ConditionalClaim`, `Decision`, and sole verdict downgrade table; resolved all 12 blind mid-round dual-review findings (`r54-mid-astra` + `r54-mid-sol`).
+- **`54.6` (`6ca83725`) — `ir-index::summary` phase split:** deleted `FunctionSummary` everywhere; split immutable `ComponentSummary` (with `ReadAuthority` derived from `ComponentResult`) and `PublishedSummary`; eradicated diagnostic-string authority; fixed 5 invariants flagged by Sol Max review `r54-6-sol-rev` (joined authority check on `Deserialize`, conservative failure flags, crate-private `WireComponent`/`WireComponentRef`, `is_reserved_token` rejection in `validate.rs`, truncation notes yield to record cap).
+- **`54.7` (`0da9bcd4`) — Schema V30, QIDX v13, & exact SCC replay:** cut over to Schema V30 (`deny_unknown_fields` wire DTOs), QIDX v13 (`IRQIDX\x0d\0`, source-derived `SourceAuthority`, rejecting v12 outright), exact `ReadAuthority` replay verification; fixed 4 findings from Sol Max review `r54-7-sol-rev` (V29/V30 failure+truncation parity in `tools/cert_round.py`, raw `component.call_facts()` validation, `has_unprojected_calls()` on `Evidence::Shared`, stripping optional notes before dropping evidence).
+- **`54.8` (`8c3ee3a2`) — Lossless `EventJournal` & `custom-ir-proof-propose-v2`:** upgraded `ir-runtime::journal::EventJournal` with branch/cursor/snapshot lineage, added `ir-workbench::evidence` and `custom-ir-proof-propose-v2` (rejecting forged `trust`/`claim_closed`), deleted misleading fresh-run MCP wrappers `runtime_session_{diff_exec,diverge}`; resolved all 7 Sol Max findings (`r54-8-sol-rev`) plus `from_recording` initial-object inventory fix.
+- **`54.9` (`68230b60`) — Deletion gates, final blind review, & doctests:** passed all **`25/25` §7.1–§7.3 deletion gates** (`0` matches, `rg` exit `1`); resolved all 9 findings (5 P1 + 4 P2) from `r54-final-astra` (`r54-final-sol` tripped a false-positive OpenAI `cyber_policy` filter after 431 tool calls); neutral Sol Max re-review `r54-final-fix-sol` passed 7/9 and caught 2 regressions, fixed directly (`state.regs.clear()` on query-less probe `MemSlice` snapshots in `ir-runtime/src/ir_eval_machine.rs`, `sync_pending()` before `checkpoint()`/`restore()` in `ir-protocol/src/transport/mod.rs`); added remaining §5.3 compile-fail doctests.
+- **`54.10` (`ed6e94c0`) — Clippy & unfiltered test fixes:** cleared all workspace `clippy --workspace --all-targets -- -D warnings` lints; fixed `ValidateLinked` provenance wiring in `ir-analysis/src/discover.rs` / `ir-workbench/src/eval_status.rs`, V30 deserialization rejection test in `ir-cli/tests/eval.rs`, authenticated symbol scope union for GBA receipt `body.extents` in `ir-workbench/src/claim/receipts.rs`, and obsolete post-`fixture_failure` component resets in `ir-cli/tests/inspect.rs`.
+- **Quiet-host certification (all PASS on `ed6e94c0`):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS; `clippy --locked --workspace --all-targets -- -D warnings` `0` workspace warnings; `25/25` deletion gates PASS; `doctests.txt` **`54 passed, 0 failed`** (`12` positive + `42` compile-fail across 9 crates); `workspace_test.txt` on `68230b60` recorded `3,441 passed, 7 failed, 35 ignored` (all 7 resolved in `ed6e94c0` and re-verified across `ed6e94c0_reverified_cli.txt`: `challenge 11/11`, `eval 86/86`, `inspect 56/56`, `runtime 25/25`, `workbench 17/17`, plus `doctests.txt 54/54`); `ir-linux-adapter --test attestation` **`1/1`**; `ir-mgba-adapter --test mgba_conformance` **`4/4`** (real `libmgba.so.0.11`, 0 skips); `ir-lean -- --ignored` **`17/17`** (`6+8+1+1+1`); `arch-x86 native_differential` **`1/1`**; `ir-fuzz` release (`256`, `0xdee95eed`) **`2+44` passed, `2` ignored**; 3-seed release `ir-index` (`0x1`, `0x5eed2121`, `0xdee95eed`) **`581` lib / `75` whole / `4` spec / `1` immut / `1+5` doc each**; `emerald_receipt` debug **`3/3`** (`97.91s`) and release **`3/3`** (`16.78s`); `x86_benchmarks` **`3/3`** (`2.79s`); `o32_fixture` **`3/3`** (`2.10s`); `real_emerald_regions` **`1/1`** (`2.85s`); `ir-cli --test mcp` release **`115/115`** (`0.53s`); Python suites **`95/95`** (`tools/trace` `17/17`, `contracts/runtime` `11/11`, `test_cert_round.py` `12/12`, `test_pseudo_scorecard.py` `7/7`, `test_workspace_policy.py` `48/48`).
+- **Full-serial corpus parity & determinism (`cert_round.py --full-serial --jobs 12`, `23m31s`, B.1 wall `950.071 s`):** **`21/21` `j1 == j12` bit-identical V30 archives**, **`21/21` R53 V29 ↔ R54 V30 exact canonical inventory equality** (`0` lost/changed Exhaustive, `0` open→exhaustive, `0` lost MachineReturn PCs/counts, `0` changed failed/truncation), **`21/21` `cold == warm` bit-identical (`0` warm misses)**, **`4/4` `dyn_*` exact R53↔R54 parity + `j1 == j12` + `cold == warm` (`0` warm misses)**, **`4/4` live `trace-audit` v2 exact R53 match** (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open; `0` ambiguous, `0` discrepancies). Emerald exact anchors: `15,889` fns, `0` failed, `0` unmodeled, `721` open, `319` corr, `754` exh, `15,306` MR, `Task_MysteryGift` `37` targets (`5` at `bb133`). Repeated QIDX v13 builds on `emerald` bit-identical (`3bef95073b4db7e2...`, `99,329,670` B, magic `49 52 51 49 44 58 0d 00` / `IRQIDX\x0d\0`), `archive == qidx` JSON exact match on `--stats` and `--function Task_MysteryGift`, and both QIDX v12 and V29 archives rejected outright. See [PROFILE §56](PROFILE.md#56--round-54) for full tables.
+- **Live IRPB v5 runtime & proof exercises (release binaries, zero guest source reads):**
+  - Linux `ir-linux-adapter`: `dyn_medium` `probe` (`14` events, `complete: true`), `trace-audit` (`4` newly witnessed open, `0` ambiguous/discrepancies), `diverge` (`NoDivergence`, `14`/`14`), `dyn_{easy,medium,hard}` `diff-exec` clean boundary stops.
+  - GBA `ir-mgba-adapter` (`libmgba.so.0.11`): Emerald `probe` + `trace-audit` (`ProcessDma3Requests+0x264 -> VBlankIntr+0x58`, `0` ambiguous/discrepancies), `diverge` positive (`keys_a=0, keys_b=1` → `WriteDelta` at `ReadKeys+0x16`) and negative (`0` vs `0`, `Inconclusive` at `StepLimit`), `diff-exec --force-entry` **`ExactMatch`** on both `Random` (`306` IR / `13` native steps, `328` B) and `SeedRng` (`56` IR / `8` native steps, `325` B).
+  - Proof exercises: `proof_easy`, `proof_medium`, `proof_hard` `j1 == j12` bit-identical V30 archives; Challenge 3 (`proof_hard.elf`) live IRPB v5 `probe` + `trace-audit` (`normal`: `0x401606 -> [0x401310, 0x401330, 0x401350]`, `0x401695 -> [0x4014f0, 0x401500]`; `faulty`: detects `0x401606 -> 0x401370` & `0x4014c8 -> 0x401410`); `custom-ir-proof-propose-v2` rejects forged `trust`/`claim_closed` fields; Challenge 2 `proof lemma` reproduces `shared_channel_nonce_replay_matches` (`ExactSmtUnsat`, `Conditional`, exact `premise_id` `67ab3ed3cf5b11ef81d2a507c0a7cd5e9fd342dc8c887f44d7bfeb4ac27e8b81`) and `independent_draws_not_equal` (`AbstractCountermodel`, `Entropy`). Note: the original R53 `/tmp/r53-t1/` spec/contract JSONs were not retained on disk, so Challenges 1/2 binary `verify`/`compare` runs were not replayed verbatim beyond the `proof_easy`/`proof_medium` index/scaffold checks and `proof lemma` entropy exercises.
+
 ## Round 53 freeze and live certification
 
 Frozen Rust commit on `master`: `5b53b15` (full SHA verified in `rust_head.txt` inside the evidence archive;

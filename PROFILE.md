@@ -4819,3 +4819,42 @@ Frozen Rust commit: `5b53b15` (`run_cert_round.py --jobs 12` fast mode vs rebuil
 - **Exact parity & monotonicity:** All `20/20` non-GBA baseline + `4/4` non-reusable `dyn_*` indexes are **bit-for-bit identical to R52 `de8bfcb` (and R51/R50)**; `0` warm misses across `21/21`. On `emerald`, unmodeled dropped **`17` (`4,081` callers) → `0` (`0` callers)**, `lost_exhaustive = 0`, `changed_exhaustive = 0`, `lost_return_pcs = 0`, `lost_return_counts = 0`, **`24/24` gained `MachineReturn`s byte-audited `[OK]`**, and **`46/46` newly `Exhaustive` switches byte-audited `[OK]`** (`28` bogus interior `sub_1_*` orphans removed, `4` interior entries newly surfaced in newly opened arms).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Track 1 final release-binary verification:** `validate_and_apply` `proved_equivalent`, `validate_and_apply_buggy` `counterexample` (`ReplayedOriginalBodies`), `mod_bucket --houdini` `inconclusive` (`Postcondition from bb23` with full replay), `route_policy_v1 == route_policy_v2` `Equivalent`, `route_policy_v2_buggy` `Divergent` (`original_body_replay`), `check_session_access_buggy` `Divergent` (`ReplayedOriginalBodies`), `issue_challenge_pair` `SharedChannel` `Equivalent` (`premise_ids: ["67ab3ed3..."]`) and `Independent` `Unknown` (`reasons: ["Entropy"]`).
+
+## 56 — Round 54
+
+Frozen Rust commit: `ed6e94c0305818305df8c1e34f1134aa40f114a5` (full-serial `j1 == j12` on all 21 baseline targets + 4 `dyn_*` targets; clean **Schema V30 + QIDX v13 + IRPB v5** cutover vs. R53 V29 `5b53b15` in detached worktree; B.1 wall `950.071 s`, full `cert_round.py` wall `23m31s`, Ryzen 9 9950X, `MemoryMax=32G`).
+
+| Target | R53 → R54 s (B.2) | j1 s → j12 s (B.1) | Warm s (Reused / Misses) | V30 Bytes (`j1 == j12` SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ vs R53) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.009 | 0.051 → 0.010 | 0.007 (22 / 0) | 6,964 (`7c6c104c8946`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.014 → 0.014 | 0.048 → 0.014 | 0.010 (29 / 0) | 8,336 (`c541f34b87de`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.011 → 0.010 | 0.020 → 0.010 | 0.008 (18 / 0) | 7,378 (`fa45fa16e84a`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.074 → 0.071 | 0.178 → 0.069 | 0.036 (100 / 0) | 27,344 (`f8bc6fbd4892`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.012 | 0.024 → 0.012 | 0.007 (25 / 0) | 7,425 (`37f58566f0bb`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.018 | 0.025 → 0.018 | 0.008 (22 / 0) | 6,891 (`2f104dc18e55`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.024 → 0.024 | 0.042 → 0.023 | 0.009 (23 / 0) | 6,772 (`ff108f3edeaa`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 0.022 → 0.014 | 0.009 (21 / 0) | 7,110 (`49a67dd8a2b8`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.181 → 7.258 | 24.322 → 7.140 | 0.794 (577 / 0) | 360,038 (`e81a4337108c`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 10.572 → 10.530 | 77.592 → 10.630 | 4.458 (15,878 / 0) | 7,760,266 (`177a6cb0a452`) | 721 / 319 / 754 / 15,306 (0 Δ) |
+| `sm64-default` | 3.949 → 3.968 | 24.814 → 3.953 | 1.090 (2,300 / 0) | 1,127,478 (`561b9fbd35a4`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.768 → 1.713 | 5.899 → 1.699 | 0.256 (184 / 0) | 282,741 (`6408f43a877d`) | 60 / 2 / 95 / 251 (0 Δ) |
+| `sqlite3.alone` | 14.984 → 14.884 | 61.083 → 15.056 | 1.873 (1,470 / 0) | 2,744,774 (`04cd1cf4bd63`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.205 → 22.182 | 185.320 → 22.183 | 3.341 (3,838 / 0) | 5,499,223 (`d7cee4561b44`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.923 → 4.950 | 30.329 → 4.894 | 2.842 (5,303 / 0) | 11,599,650 (`4c988616db5c`) | 699 / 2,136 / 2,273 / 5,481 (0 Δ) |
+| `libExtensions.alone` | 0.363 → 0.359 | 1.830 → 0.383 | 0.344 (1,072 / 0) | 956,540 (`dab8cf71aaa6`) | 339 / 523 / 1,666 / 783 (0 Δ) |
+| `libcocos2d.linked` | 4.965 → 4.952 | 30.333 → 4.950 | 2.867 (5,303 / 0) | 11,554,943 (`9b4b1798fd32`) | 699 / 2,136 / 2,273 / 5,481 (0 Δ) |
+| `libExtensions.linked` | 1.650 → 1.643 | 4.113 → 1.650 | 1.622 (1,072 / 0) | 641,652 (`66f31be726a6`) | 339 / 523 / 1,666 / 783 (0 Δ) |
+| `GeometryDash.linked` | 28.376 → 28.628 | 184.136 → 28.510 | 11.611 (12,623 / 0) | 8,504,996 (`20dad990c4ab`) | 19,420 / 7,017 / 46,657 / 12,934 (0 Δ) |
+| `libExtensions.linked+optin` | 1.662 → 1.656 | 4.125 → 1.639 | 1.652 (1,072 / 0) | 641,757 (`9378ed570af8`) | 339 / 523 / 1,666 / 783 (0 Δ) |
+| `GeometryDash.linked+optin` | 28.393 → 28.685 | 184.251 → 28.421 | 11.532 (12,623 / 0) | 8,618,723 (`ea548028b6a3`) | 18,783 / 7,654 / 46,657 / 12,934 (0 Δ) |
+| `dyn_easy` | V29 ↔ V30 exact | `j1 == j12` | reusable (30 / 0) | 8,709 (`e608e7bba2de`) | 4 / 5 / 0 / 23 (0 Δ; reusable `cold == warm`: `b84cae7fc79e`) |
+| `dyn_medium` | V29 ↔ V30 exact | `j1 == j12` | reusable (51 / 0) | 11,366 (`8089dda6ce76`) | 4 / 12 / 0 / 40 (0 Δ; reusable `cold == warm`: `6fa6ba7abcb1`) |
+| `dyn_hard` | V29 ↔ V30 exact | `j1 == j12` | reusable (543 / 0) | 331,235 (`2c6efcb2dc9b`) | 108 / 1,601 / 134 / 516 (0 Δ; reusable `cold == warm`: `ab320a69c447`) |
+| `dyn_medium.stripped` | V29 ↔ V30 exact | `j1 == j12` | reusable (50 / 0) | 10,642 (`788438b510d6`) | 4 / 12 / 0 / 40 (0 Δ; reusable `cold == warm`: `0b2ee9352d4c`) |
+
+Note: the host `GeometryDash` binary set differs from the older §55 `PROFILE.md` snapshot (`24,877` open); the R53 baseline row above was built from clean detached `5b53b15` against the exact same host binaries, matching R54 `ed6e94c0` with `0` semantic deltas across all `21/21` baseline + `4/4` `dyn_*` targets.
+
+- **Exact parity & monotonicity:** `21/21` baseline + `4/4` `dyn_*` bit-identical `j1 == j12`, `cold == warm` with `0` warm misses, and `0` lost/changed `Exhaustive`, `0` open→exhaustive, `0` lost `MachineReturn` PCs/counts, `0` changed failure/truncation counts.
+- **Emerald QIDX v13 & anchors:** `15,889` functions (`0` failed, `0` unmodeled), `Task_MysteryGift` `37` targets (`5` at `bb133`). Repeated QIDX v13 builds bit-identical (`3bef95073b4db7e202d67b344791884ca05335bd4468c974eb1743414c31f6a6`, `99,329,670` B, magic `IRQIDX\x0d\0`); `archive == qidx` JSON exact match on `--stats` and `--function Task_MysteryGift`; QIDX v12 and V29 archives both rejected outright.
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open (`0` ambiguous, `0` discrepancies).
+- **Live IRPB v5 runtime:** Linux `dyn_medium` `probe` (`14` events), `trace-audit` (`4` newly witnessed open, `0` discrepancies), `diverge` (`NoDivergence`), `dyn_{easy,medium,hard}` `diff-exec` clean boundary stops. GBA Emerald `probe`/`trace-audit` (`ProcessDma3Requests+0x264 -> VBlankIntr+0x58`), `diverge` positive (`keys_a=0, keys_b=1` → `WriteDelta` at `ReadKeys+0x16`), `diff-exec --force-entry` `ExactMatch` on `Random` (`306`/`13` steps) and `SeedRng` (`56`/`8` steps).
