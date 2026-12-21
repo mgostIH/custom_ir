@@ -1,6 +1,6 @@
 //! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
 use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions, service, supports_json}};
-use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
+use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest};
 use crate::HardwareLookup;
 use ir_analysis::project::{Annotations, FunctionAnnotation, Project};
 use crate::whole::RunProfile;
@@ -246,7 +246,7 @@ pub struct HardwareNames<'a> {
     pub resolve_register: &'a dyn Fn(&str) -> Option<(u64, u64)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct IndexOptions {
     pub project: Option<PathBuf>,
     pub index_out: Option<PathBuf>,
@@ -255,9 +255,10 @@ pub struct IndexOptions {
     pub max_functions_explicit: bool,
     private_stack_values: bool,
     queries: Vec<(String, Option<String>)>,
-    include_local: bool,
-    witnesses: WitnessOptions,
-    max_depth: Option<usize>,
+    call_paths: Vec<(String, String)>,
+    pub(crate) include_local: bool,
+    pub(crate) witnesses: WitnessOptions,
+    pub(crate) max_depth: Option<usize>,
     hops: Option<usize>,
     dep_direction: Option<&'static str>,
     dep_effect: Option<&'static str>,
@@ -316,38 +317,40 @@ impl TryFrom<QueryRequest> for IndexOptions {
     fn try_from(request: QueryRequest) -> Result<Self, Self::Error> {
         let mut options = Self::default();
         let mut limit_flag = None;
-        let format = match request {
-            QueryRequest::Stats { top_globals, format } => {
+        let check_selector = |flag: &str, value: &str| {
+            service::query_value(flag, value)?;
+            Ok::<_, String>(value.to_owned())
+        };
+        match request {
+            QueryRequest::Stats { top_globals } => {
                 options.queries.push(("--stats".into(), None));
-                if format == QueryFormat::Json {
-                    options.stats_top_globals = top_globals;
-                } else if let Some(count) = top_globals {
-                    options.queries.push(("--top-globals".into(), Some(count.to_string())));
-                }
-                format
+                options.stats_top_globals = top_globals;
             }
-            QueryRequest::FieldDeps { selector, offset, direction, effect, hops, format } => {
-                service::query_value("--field-deps", &selector)?;
+            QueryRequest::Find { pattern } => {
+                // Typed/MCP substring search intentionally treats leading `--` as a literal pattern.
+                options.queries.push(("--find".into(), Some(pattern)));
+            }
+            QueryRequest::Function { selector } => {
+                options.queries.push(("--function".into(), Some(check_selector("--function", &selector)?)));
+            }
+            QueryRequest::FieldDeps { selector, offset, direction, effect, hops } => {
+                let selector = check_selector("--field-deps", &selector)?;
                 options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
                 options.dep_direction = direction.as_deref().map(service::dep_direction).transpose()?;
                 options.dep_effect = effect.as_deref().map(service::dep_effect).transpose()?;
                 options.hops = hops;
                 options.queries.push(("--field-deps".into(), Some(selector)));
-                format
             }
-            QueryRequest::FieldAccesses { selector, offset, reads_only, writes_only, format } => {
-                service::query_value("--field-accesses", &selector)?;
+            QueryRequest::FieldAccesses { selector, offset, reads_only, writes_only } => {
+                let selector = check_selector("--field-accesses", &selector)?;
                 options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
                 options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
                 options.queries.push(("--field-accesses".into(), Some(selector)));
-                format
             }
-            QueryRequest::Layout { selector, format } => {
-                service::query_value("--layout", &selector)?;
-                options.queries.push(("--layout".into(), Some(selector)));
-                format
+            QueryRequest::Layout { selector } => {
+                options.queries.push(("--layout".into(), Some(check_selector("--layout", &selector)?)));
             }
-            QueryRequest::Touches { landmarks, hops, format } => {
+            QueryRequest::Touches { landmarks, hops } => {
                 // A bound request has a tighter budget than the human CLI.
                 if !(1..=MAX_TOUCH_LANDMARKS).contains(&landmarks.len()) || hops.is_some_and(|h| h > MAX_QUERY_HOPS) {
                     return Err(format!("expected 1..={MAX_TOUCH_LANDMARKS} landmarks and at most {MAX_QUERY_HOPS} hops"));
@@ -357,26 +360,109 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.queries.push(("--touches".into(), landmarks.next()));
                 options.landmarks = landmarks.collect();
                 options.hops = hops;
-                format
             }
-            QueryRequest::Filtered { option, arg, include_local, open_only, include_possible, selector_breakdown,
-                reads_only, writes_only, max_depth, offset, witness_limit, by_loss, format } => {
-                service::validate_filtered_option(&option, arg.as_deref())?;
-                options.queries.push((option, arg));
-                options.include_local = include_local;
-                options.max_depth = max_depth;
+            QueryRequest::Callers { selector, include_possible, witness_limit } => {
+                options.queries.push(("--callers".into(), Some(check_selector("--callers", &selector)?)));
+                options.witnesses.include_possible = include_possible;
+                options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
-                options.witnesses = WitnessOptions {
-                    open_only, include_possible, selector_breakdown, by_loss, limit: witness_limit,
-                    direction: service::access_direction(reads_only, writes_only)?,
-                    offset: offset.as_deref().map(service::query_offset).transpose()?,
-                    ..Default::default()
-                };
-                format
             }
-        };
-        options.json = format == QueryFormat::Json;
-        options.validate_json()?;
+            QueryRequest::Callees { selector, include_local, include_possible, witness_limit } => {
+                options.queries.push(("--callees".into(), Some(check_selector("--callees", &selector)?)));
+                options.include_local = include_local;
+                options.witnesses.include_possible = include_possible;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::CallSites { selector } => {
+                options.queries.push(("--call-sites".into(), Some(check_selector("--call-sites", &selector)?)));
+            }
+            QueryRequest::CallPaths { from, to, max_depth, witness_limit } => {
+                let from = check_selector("--call-paths", &from)?;
+                let to = check_selector("--call-paths", &to)?;
+                options.call_paths.push((from, to));
+                options.queries.push(("--call-paths".into(), None));
+                options.max_depth = max_depth;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::IndirectSites { selector, open_only, witness_limit } => {
+                if let Some(s) = &selector { service::query_value("--indirect-sites", s)?; }
+                options.queries.push(("--indirect-sites".into(), selector));
+                options.witnesses.open_only = open_only;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::IndirectTables { selector, witness_limit } => {
+                if let Some(s) = &selector { service::query_value("--indirect-tables", s)?; }
+                options.queries.push(("--indirect-tables".into(), selector));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::OpenBreakdown { by_loss, witness_limit } => {
+                options.queries.push(("--open-breakdown".into(), None));
+                options.witnesses.by_loss = by_loss;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::WhoTouches { selector, reads_only, writes_only, offset, include_possible, selector_breakdown, witness_limit } => {
+                options.queries.push(("--who-touches".into(), Some(check_selector("--who-touches", &selector)?)));
+                options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
+                options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
+                options.witnesses.include_possible = include_possible;
+                options.witnesses.selector_breakdown = selector_breakdown;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::GlobalStruct { selector, reads_only, writes_only, offset, include_possible, selector_breakdown, witness_limit } => {
+                options.queries.push(("--global-struct".into(), Some(check_selector("--global-struct", &selector)?)));
+                options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
+                options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
+                options.witnesses.include_possible = include_possible;
+                options.witnesses.selector_breakdown = selector_breakdown;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::TopGlobals { count } => {
+                options.queries.push(("--top-globals".into(), count.map(|c| c.to_string())));
+            }
+            QueryRequest::Address { selector } => {
+                options.queries.push(("--address".into(), Some(check_selector("--address", &selector)?)));
+            }
+            QueryRequest::Symbol { selector } => {
+                options.queries.push(("--symbol".into(), Some(check_selector("--symbol", &selector)?)));
+            }
+            QueryRequest::UnknownCauses => {
+                options.queries.push(("--unknown-causes".into(), None));
+            }
+            QueryRequest::ExplainUnknown { selector, witness_limit } => {
+                options.queries.push(("--explain-unknown".into(), Some(check_selector("--explain-unknown", &selector)?)));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::TransitiveEffects { selector, max_depth, witness_limit } => {
+                options.queries.push(("--transitive-effects".into(), Some(check_selector("--transitive-effects", &selector)?)));
+                options.max_depth = max_depth;
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::Failures => {
+                options.queries.push(("--failures".into(), None));
+            }
+            QueryRequest::Xrefs { selector, witness_limit } => {
+                options.queries.push(("--xrefs".into(), Some(check_selector("--xrefs", &selector)?)));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::RefsFrom { selector, witness_limit } => {
+                options.queries.push(("--refs-from".into(), Some(check_selector("--refs-from", &selector)?)));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::ListFunctions => {
+                options.queries.push(("--list-functions".into(), None));
+            }
+        }
         options.validate_query_filters(limit_flag)?;
         Ok(options)
     }
@@ -525,7 +611,8 @@ impl IndexOptions {
                 "--call-paths" => {
                     let mut end = || value()?.into_string().map_err(|_| format!("{flag} requires UTF-8"));
                     let (from, to) = (end()?, end()?);
-                    result.queries.push((flag.into(), Some(format!("{from}\n{to}"))));
+                    result.call_paths.push((from, to));
+                    result.queries.push((flag.into(), None));
                 }
                 "--touches" => {
                     let landmark = value()?.into_string().map_err(|_| "--touches requires UTF-8")?;
@@ -719,14 +806,18 @@ impl IndexOptions {
         Ok((result, rest))
     }
 
+    pub(crate) fn supports_json(&self) -> bool {
+        !self.queries.is_empty() && self.queries.iter().all(|(flag, _)| supports_json(flag, self.witnesses))
+    }
+
     fn validate_json(&self) -> Result<(), String> {
-        if self.json && (self.queries.is_empty() || !self.queries.iter().all(|(flag, _)| supports_json(flag, self.witnesses))) {
+        if self.json && !self.supports_json() {
             return Err(crate::query::json_requirement());
         }
         Ok(())
     }
 
-    fn validate_query_filters(&self, limit_flag: Option<&str>) -> Result<(), String> {
+    pub(crate) fn validate_query_filters(&self, limit_flag: Option<&str>) -> Result<(), String> {
         let has = |option| self.queries.iter().any(|(flag, _)| flag == option);
         if self.include_local && !has("--callees") {
             return Err("--include-local requires --callees".into());
@@ -818,8 +909,12 @@ impl IndexOptions {
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
         }
-        let options = self.query_options();
+        let mut call_paths = self.call_paths.iter().map(|(from, to)| (from.as_str(), to.as_str()));
+        let base = self.query_options();
         for (flag, value) in &self.queries {
+            let options = if flag == "--call-paths" {
+                QueryOptions { call_paths: call_paths.next(), ..base }
+            } else { base };
             index.query_with_options(flag, value.as_deref(), &mut *out, project.as_ref(), hardware, options)?;
         }
         Ok(true)
@@ -873,17 +968,27 @@ impl IndexOptions {
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project, hardware, self.query_options());
         }
-        let options = QueryOptions { image, overlay, trace, ..self.query_options() };
+        let mut call_paths = self.call_paths.iter().map(|(from, to)| (from.as_str(), to.as_str()));
+        let base = QueryOptions { image, overlay, trace, ..self.query_options() };
         for (flag, value) in &self.queries {
+            let options = if flag == "--call-paths" {
+                QueryOptions { call_paths: call_paths.next(), ..base }
+            } else { base };
             session.query_with_options(flag, value.as_deref(), &mut *out, project, hardware, options)?;
         }
         Ok(())
     }
 
-    fn query_options(&self) -> QueryOptions<'_> {
+    pub(crate) fn primary_query(&self) -> Option<(&str, Option<&str>)> {
+        self.queries.first().map(|(flag, arg)| (flag.as_str(), arg.as_deref()))
+    }
+
+    pub(crate) fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
             hops: self.hops, dep_direction: self.dep_direction, dep_effect: self.dep_effect, landmarks: &self.landmarks,
-            json: self.json, stats_top_globals: self.stats_top_globals, ..Default::default() }
+            json: self.json, stats_top_globals: self.stats_top_globals,
+            call_paths: self.call_paths.first().map(|(from, to)| (from.as_str(), to.as_str())),
+            ..Default::default() }
     }
 
     pub fn publish(

@@ -124,7 +124,7 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     }
     WorkspaceSession::write_query_cache(source, cache)?;
     let mut qidx = fs::read(cache)?;
-    assert_eq!(&qidx[..8], b"IRQIDX\x0d\0");
+    assert_eq!(&qidx[..8], b"IRQIDX\x0e\0");
     assert_eq!(u32::from_le_bytes(qidx[8..12].try_into()?), index.version);
     assert!(WorkspaceSession::open_with_cache(other, cache).is_err());
     let mut seekable = WorkspaceSession::open_with_cache(source, cache)?;

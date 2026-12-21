@@ -28,7 +28,7 @@ mod field_deps;
 pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
 mod query;
-pub use query::{CalleeView, FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
+pub use query::{CalleeView, FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
 pub mod scorecard;
 mod semantic;
 mod ownership;
@@ -1978,10 +1978,9 @@ impl Index {
 
     fn query_digest(&self, jobs: usize) -> Result<String, String> {
         let (selectors,ordinals) = query::workspace::Selectors::build(self);
-        let mut stats = Vec::new();
-        self.query("--stats", None, &mut stats)?;
+        let stats = self.stats_summary().map_err(|e| e.to_string())?;
         Ok(query::dependencies::Graph::build_with_jobs(self,&ordinals,jobs).certificate(&selectors,self,
-            std::str::from_utf8(&stats).expect("stats are UTF-8"), &self.slot_inventory()))
+            &stats, &self.slot_inventory()))
     }
 
     pub fn write(&self, out: impl Write) -> Result<(), String> {

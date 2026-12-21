@@ -10,7 +10,7 @@ use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, Binary
 mod callee_view;
 pub use callee_view::CalleeView;
 pub(crate) mod service;
-pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
+pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
 mod lookup;
 pub(crate) mod dependencies;
 pub(crate) mod objects;
@@ -23,7 +23,7 @@ mod open_breakdown;
 mod tables;
 pub(super) mod workspace;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Direction {
     #[default]
     Any,
@@ -49,7 +49,7 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WitnessOptions {
     pub(super) all: bool,
     pub(super) include_possible: bool,
@@ -86,6 +86,7 @@ pub(super) struct QueryOptions<'a> {
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
     pub(super) stats_top_globals: Option<usize>,
+    pub(super) call_paths: Option<(&'a str, &'a str)>,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
     pub(super) overlay: Option<&'a Overlay>,
     pub(super) trace: Option<&'a crate::trace::Trace>,
@@ -285,7 +286,9 @@ impl Index {
                 self.transitive_effects(&names, required()?, options.max_depth, options.witnesses.cap(12), &mut out)
             }
             "--call-paths" => {
-                let ends = required()?.split_once('\n').ok_or("--call-paths requires FROM and TO")?;
+                let ends = options.call_paths
+                    .or_else(|| arg.filter(|s| !s.is_empty()).and_then(|s| s.split_once('\n')))
+                    .ok_or("--call-paths requires FROM and TO")?;
                 let depth = options.max_depth.unwrap_or(reach::CALL_PATH_DEPTH);
                 self.call_paths(&names, ends, depth, options.witnesses.cap(5), &mut out)
             }
@@ -704,269 +707,17 @@ impl Index {
         Ok(None)
     }
 
+    pub(crate) fn stats_summary(&self) -> Result<StatsSummary, String> {
+        Ok(StatsSummary::compute(self, &globals::census_layouts(self)?))
+    }
+
     fn stats(&self, layouts: &[Layout<'_>], json: Option<&mut serde_json::Value>, out: &mut impl Write) -> io::Result<()> {
-        let mut blocks = 0u64;
-        let mut ops = 0u64;
-        let mut returns = 0u64;
-        let mut failed = 0;
-        let mut unresolved = 0;
-        let mut unknown_callers = 0;
-        let mut unknown_calls = 0;
-        let mut direct = 0;
-        let mut external = 0;
-        let mut direct_sites = 0;
-        let mut pointer_sites = 0;
-        let mut strided_sites = 0;
-        let (mut placed_sites, mut may_sites) = (0, 0);
-        let mut delegated = Counts::default();
-        // Witnesses at pointer-cell pointees, direct global bytes, strided globals.
-        let mut delegated_kinds = [0usize; 3];
-        let mut dead = 0;
-        let mut dead_open = 0;
-        let mut unknown_reads = 0;
-        let mut unknown_writes = 0;
-        let mut truncated = 0;
-        let mut indirect = BTreeMap::<EdgeKind, usize>::new();
-        let mut legacy_sites = BTreeSet::new();
-        let mut inventoried = 0;
-        let (mut closed, mut partial, mut open) = (0, 0, 0);
-        let (mut computed, mut trampolines, mut jumps) = (0, 0, 0);
-        let mut without_pc = 0;
-        let mut initial_data_sites = 0;
-        let (mut initial_abi_sites, mut initial_abi_edges) = (0, 0);
-        let (mut returning, mut facts, mut fixed) = (0, 0, 0);
-        let (mut evidenced, mut registers, mut constant, mut incomplete) = (0, 0, 0, 0);
-        let (mut partial_types, mut unmodeled, mut guarded) = (0, 0, 0);
-        let (mut modes, mut closed_modes) = (0, 0);
-        let (mut origins, mut origin_registers, mut places) = (0, 0, 0);
-        let (mut scoped, mut legacy, mut uses) = (0, 0, 0);
-        let (mut declared, mut declared_here, mut declared_callers) = (0, 0, 0);
-        let (mut receipts, mut receipt_here, mut receipt_callers) = (0, 0, 0);
-        let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
-        for function in &self.functions {
-            mxcsr_functions += usize::from(function.local().mxcsr_guard_sites != 0);
-            partial_types += usize::from(function.local().partial_types);
-            unmodeled += usize::from(function.local().unmodeled);
-            guarded += usize::from(function.machine().effects.guarded);
-            if let Some(mode) = function.local().effects_mode {
-                modes += 1;
-                closed_modes += usize::from(!mode.unknown_read && !mode.unknown_write && !mode.unresolved_indirect);
-            }
-            returning += usize::from(!function.transfers().returns.is_empty());
-            facts += function.transfers().returns.len();
-            fixed += usize::from(function.transfers().returns_mode.is_some());
-            evidenced += usize::from(!function.joined().caller_arguments.is_empty());
-            registers += function.joined().caller_arguments.len();
-            constant += function.joined().caller_arguments.iter()
-                .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
-            incomplete += usize::from(function.joined().caller_arguments_incomplete);
-            origins += usize::from(!function.transfers().return_origins.is_empty());
-            origin_registers += function.transfers().return_origins.len();
-            places += function.transfers().return_origins.iter().map(|origin| origin.places.len()).sum::<usize>();
-            for claim in &function.transfers().return_remainders {
-                if claim.scoped.is_some() { scoped += 1; } else { legacy += 1; }
-            }
-            uses += function.transfers().remainder_uses.len();
-            declared += usize::from(function.machine().declared);
-            declared_here += usize::from(function.joined().declared_here);
-            declared_callers += usize::from(function.joined().declared_callers);
-            receipts += usize::from(function.local().proved_receipt);
-            receipt_here += usize::from(function.joined().proved_receipt_here);
-            receipt_callers += usize::from(function.joined().proved_receipt_callers);
-            mxcsr_sites += u64::from(function.local().mxcsr_guard_sites);
-            unmodeled_functions += usize::from(function.local().unmodeled_here);
-            truncated += usize::from(function.delegation_truncated());
-            blocks += u64::from(function.blocks);
-            ops += u64::from(function.ops);
-            returns += u64::from(function.local().machine_returns);
-            failed += usize::from(function.failure().is_some());
-            unresolved += usize::from(function.machine().local_unresolved || function.machine().effects.unknown_call || function.machine().effects.unresolved_indirect || function.failure().is_some());
-            unknown_callers += usize::from(function.joined().unknown_callers);
-            unknown_calls += usize::from(function.machine().effects.unknown_call);
-            unknown_reads += usize::from(function.machine().effects.unknown_read);
-            unknown_writes += usize::from(function.machine().effects.unknown_write);
-            if function.joined().unknown_callers {
-                dead_open += function.joined().caller_dead.len();
-            } else {
-                dead += function.joined().caller_dead.len();
-            }
-            if let Some(sites) = &function.joined().indirect_sites {
-                inventoried += 1;
-                for site in sites {
-                    without_pc += usize::from(site.source.is_none());
-                    initial_data_sites += usize::from(site.evidence.conditions.initial_data_section);
-                    initial_abi_sites += usize::from(site.evidence.conditions.initial_data_section && site.evidence.conditions.abi());
-                    match site.completeness {
-                        Completeness::Exhaustive => closed += 1,
-                        Completeness::Corroborated => partial += 1,
-                        Completeness::Open => open += 1,
-                    }
-                    match site.kind {
-                        SiteKind::ComputedCall => computed += 1,
-                        SiteKind::TrampolineCall => trampolines += 1,
-                        SiteKind::IndirectJump => jumps += 1,
-                    }
-                }
-            }
-            for edge in &function.joined().calls {
-                direct += usize::from(edge.kind == EdgeKind::Direct || edge.kind == EdgeKind::DirectExternal);
-                external += usize::from(edge.kind == EdgeKind::DirectExternal);
-                if is_indirect(edge) {
-                    *indirect.entry(edge.kind).or_default() += 1;
-                    initial_abi_edges += usize::from(edge.kind == EdgeKind::IndirectInitialData && edge_abi(function, edge).abi());
-                    if function.joined().indirect_sites.is_none() {
-                        legacy_sites.insert((function.entry, edge.source, edge.kind));
-                    }
-                }
-            }
-            for access in &function.local().accesses {
-                pointer_sites += usize::from(access.cell);
-                direct_sites += usize::from(!access.cell && access.stride == 0);
-                strided_sites += usize::from(access.stride != 0);
-                placed_sites += usize::from(access.places != 0);
-                may_sites += usize::from(access.places > 1);
-            }
-            for access in &function.local().delegated_accesses {
-                delegated.add(access.access.write);
-                let kind = if access.access.cell { 0 } else if access.access.stride == 0 { 1 } else { 2 };
-                delegated_kinds[kind] += 1;
-            }
-        }
-        let initial_data_edges = indirect.get(&EdgeKind::IndirectInitialData).copied().unwrap_or(0);
-        initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
-        let census = globals::counts(layouts);
+        let summary = StatsSummary::compute(self, layouts);
         if let Some(report) = json {
-            let mut legacy_counts = BTreeMap::<_, usize>::new();
-            for (_, _, kind) in &legacy_sites { *legacy_counts.entry(kind).or_default() += 1; }
-            *report = serde_json::json!({
-                "query":"stats", "image":crate::display::HeaderMetadata::from(&self.header),
-                "functions":self.functions.len(), "failed":failed, "unresolved":unresolved,
-                "blocks":blocks, "ops":ops, "partial_types":partial_types,
-                "unmodeled_here":unmodeled_functions, "unmodeled":unmodeled,
-                "mxcsr_guard_sites":mxcsr_sites, "mxcsr_functions":mxcsr_functions,
-                "direct_calls":direct, "external_calls":external, "machine_returns":returns,
-                "indirect_edges":indirect, "legacy_sites_by_kind":legacy_counts,
-                "indirect_sites":{"total":closed+partial+open,"closed":closed,"partial":partial,"open":open,
-                    "computed_calls":computed,"trampoline_calls":trampolines,"jumps":jumps,"without_pc":without_pc,
-                    "functions_without_inventory":self.functions.len()-inventoried,
-                    "initial_data_sites":initial_data_sites,"initial_abi_sites":initial_abi_sites,"initial_abi_edges":initial_abi_edges},
-                "unknown_callers":unknown_callers, "unknown_calls":unknown_calls,
-                "caller_dead":dead, "caller_dead_known_only":dead_open,
-                "delegation_truncated":truncated,
-                "unknown_reads":unknown_reads,"unknown_writes":unknown_writes
-            });
-            report["globals"] = serde_json::json!({
-                "observed_globals":census.observed_globals,"pointer_cells":census.pointer_cells,
-                "strided_tables":census.strided_tables,"object_labels":self.objects.len(),
-                "observations":{"direct":direct_sites,"pointer":pointer_sites,"strided":strided_sites,
-                    "placed":placed_sites,"multiple_places":may_sites},
-                "delegated":{"reads":delegated.reads,"writes":delegated.writes,"pointer_cells":census.delegated_pointer_cells,
-                    "pointee":delegated_kinds[0],"direct":delegated_kinds[1],"strided":delegated_kinds[2]}
-            });
-            report["evidence"] = serde_json::json!({
-                "return_values":{"functions":returning,"facts":facts,"mode_specific":fixed},
-                "caller_arguments":{"functions":evidenced,"registers":registers,"constant":constant,"incomplete":incomplete},
-                "mode_specific_effects":modes,"closed_mode_effects":closed_modes,"guarded_effects":guarded,
-                "return_origins":{"functions":origins,"registers":origin_registers,"places":places},
-                "remainders":{"scoped":scoped,"legacy":legacy,"uses":uses},
-                "declared":{"functions":declared,"here":declared_here,"callers":declared_callers},
-                "proved_receipts":{"functions":receipts,"here":receipt_here,"callers":receipt_callers}
-            });
+            *report = summary.render_json(&self.header);
             return Ok(());
         }
-        writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
-        writeln!(out, "unmodeled instructions: {unmodeled_functions} functions; MXCSR-control guards: {mxcsr_sites} sites in {mxcsr_functions} functions")?;
-        writeln!(out, "partial types: {partial_types} functions")?;
-        if mxcsr_sites != 0 {
-            writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
-        }
-        writeln!(out, "image: {} {} {} view={}", self.header.semantic_contract.sha1, self.header.semantic_contract.isa, self.header.semantic_contract.abi, self.header.semantic_contract.view.as_str())?;
-        // Each declared body's evidence is shown with its row (`--function`).
-        let (bodies, contracts): (Vec<_>, Vec<_>) = self.header.contracts.iter()
-            .partition(|contract| contract.starts_with(crate::whole::DECLARED_BODY_PREFIX));
-        if !contracts.is_empty() {
-            writeln!(out, "contracts: {}", contracts.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))?;
-        }
-        if !bodies.is_empty() {
-            let entries: Vec<_> = bodies.iter().filter_map(|body| body.strip_prefix(crate::whole::DECLARED_BODY_PREFIX)?.split(": ").next()).collect();
-            writeln!(out, "declared bodies ({}): {}", entries.len(), entries.join(" "))?;
-        }
-        writeln!(out, "proved direct calls: {direct} (external {external}); machine returns: {returns}")?;
-        let edges = |kind| indirect.get(&kind).copied().unwrap_or(0);
-        if inventoried == 0 {
-            let sites = |kind| legacy_sites.iter().filter(|(.., k)| *k == kind).count();
-            writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({}), ABI-conditional {} ({})",
-                edges(EdgeKind::IndirectConstant), sites(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), sites(EdgeKind::IndirectTable),
-                edges(EdgeKind::IndirectTableRun), sites(EdgeKind::IndirectTableRun), edges(EdgeKind::IndirectField), sites(EdgeKind::IndirectField),
-                edges(EdgeKind::IndirectParam), sites(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi), sites(EdgeKind::IndirectAbi))?;
-        } else {
-            writeln!(out, "indirect sites: {} (closed {closed}, partially evidenced {partial}, open {open}); \
-                computed calls {computed}, trampoline calls {trampolines}, jumps {jumps}; source PC unavailable {without_pc}",
-                closed + partial + open)?;
-            let missing = self.functions.len() - inventoried;
-            if missing != 0 {
-                let mut previous = None;
-                let sites = legacy_sites.iter().filter(|&&(owner, source, _)| {
-                    previous.replace((owner, source)) != Some((owner, source))
-                }).count();
-                writeln!(out, "site inventory unavailable for {missing} functions; {sites} additional sites have legacy edge evidence")?;
-            }
-            writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}, ABI-conditional {}",
-                edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
-                edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi))?;
-        }
-        if initial_data_edges != 0 || initial_data_sites != 0 {
-            writeln!(out, "indirect:initial_data: {initial_data_edges} initializer-only edges, {initial_data_sites} sites with writable initial bytes (corroborated, not exhaustive); ABI-conditional: {initial_abi_edges} edges, {initial_abi_sites} sites")?;
-        }
-        writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
-        writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
-        writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; image object/import labels: {}",
-            census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
-        writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees); \
-            of them placed by the effect analysis {placed_sites} ({may_sites} at one of several places)")?;
-        writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {truncated}",
-            delegated.reads, delegated.writes, census.delegated_pointer_cells)?;
-        if delegated_kinds[1] + delegated_kinds[2] != 0 {
-            writeln!(out, "delegated coordinates: pointer-cell pointees {}, direct global bytes {}, strided global elements {}",
-                delegated_kinds[0], delegated_kinds[1], delegated_kinds[2])?;
-        }
-        if unmodeled != 0 {
-            writeln!(out, "functions holding an instruction the lifter does not model: {unmodeled_functions} in their own body, {unmodeled} counting \
-                the bodies they call (presence in analyzed code; their rows describe modeled instructions only)")?;
-        }
-        if returning + evidenced != 0 {
-            writeln!(out, "proved return values: {returning} functions, {facts} register facts at modeled returns \
-                ({} functions for any caller, {fixed} only at calls that establish their link mode)", returning - fixed)?;
-            writeln!(out, "known-caller argument evidence: {evidenced} functions, {registers} registers ({constant} one constant at \
-                every included direct site); {incomplete} functions also have known call sites the evidence leaves out \
-                (a caller that failed analysis, or a computed call); not a proof about unknown callers")?;
-        }
-        writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")?;
-        if modes != 0 {
-            writeln!(out, "  of them returning in one link mode only: {modes} ({closed_modes} with no unresolved transfer or unknown memory \
-                at a call that establishes that mode; the flags count them for any caller)")?;
-        }
-        if guarded != 0 {
-            writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract \
-                (guarded-effects; their registers and return values do not): {guarded}")?;
-        }
-        if origins != 0 {
-            writeln!(out, "proved return origins: {origins} functions, {origin_registers} registers holding an address at one of \
-                {places} described places at every modeled return")?;
-        }
-        if scoped + legacy + uses != 0 {
-            writeln!(out, "scoped remainder claims: {scoped} returns, {uses} call-site discharges; {legacy} legacy returns without scope or basis")?;
-        }
-        if declared != 0 {
-            writeln!(out, "functions resting on a declared body (declared-contract; an assumption of the project, checked \
-                against nothing): {declared}, of them {declared_here} analyzed as their own declared body; {declared_callers} functions have \
-                known-caller evidence observed in such rows")?;
-        }
-        if receipts != 0 || receipt_callers != 0 {
-            writeln!(out, "functions using a receipt proved against the lifted code (proved-receipt): {receipts}, \
-                of them {receipt_here} using their own receipt; {receipt_callers} functions have known-caller evidence observed in such rows")?;
-        }
-        Ok(())
+        summary.render_text(&self.header, out)
     }
 
 }
@@ -2198,4 +1949,312 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
         }
     }
     Ok(())
+}
+
+/// Typed whole-index census stored directly in QIDX v14 so no pre-rendered
+/// presentation string is frozen inside certified cache metadata.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatsSummary {
+    pub functions: usize,
+    pub blocks: u64,
+    pub ops: u64,
+    pub machine_returns: u64,
+    pub failed: usize,
+    pub unresolved: usize,
+    pub unknown_callers: usize,
+    pub unknown_calls: usize,
+    pub direct_calls: usize,
+    pub external_calls: usize,
+    pub direct_sites: usize,
+    pub pointer_sites: usize,
+    pub strided_sites: usize,
+    pub placed_sites: usize,
+    pub may_sites: usize,
+    pub delegated_reads: usize,
+    pub delegated_writes: usize,
+    pub delegated_kinds: [usize; 3],
+    pub caller_dead: usize,
+    pub caller_dead_known_only: usize,
+    pub unknown_reads: usize,
+    pub unknown_writes: usize,
+    pub delegation_truncated: usize,
+    pub indirect_edges: BTreeMap<EdgeKind, usize>,
+    pub legacy_sites: usize,
+    pub legacy_sites_by_kind: BTreeMap<EdgeKind, usize>,
+    pub inventoried: usize,
+    pub closed_sites: usize,
+    pub partial_sites: usize,
+    pub open_sites: usize,
+    pub computed_calls: usize,
+    pub trampoline_calls: usize,
+    pub jumps: usize,
+    pub without_pc: usize,
+    pub initial_data_sites: usize,
+    pub initial_abi_sites: usize,
+    pub initial_abi_edges: usize,
+    pub returning: usize,
+    pub return_facts: usize,
+    pub return_fixed_mode: usize,
+    pub evidenced: usize,
+    pub evidenced_registers: usize,
+    pub evidenced_constant: usize,
+    pub evidenced_incomplete: usize,
+    pub partial_types: usize,
+    pub unmodeled: usize,
+    pub unmodeled_here: usize,
+    pub guarded: usize,
+    pub mode_specific_effects: usize,
+    pub closed_mode_effects: usize,
+    pub origins: usize,
+    pub origin_registers: usize,
+    pub origin_places: usize,
+    pub remainders_scoped: usize,
+    pub remainders_legacy: usize,
+    pub remainder_uses: usize,
+    pub declared: usize,
+    pub declared_here: usize,
+    pub declared_callers: usize,
+    pub receipts: usize,
+    pub receipt_here: usize,
+    pub receipt_callers: usize,
+    pub mxcsr_functions: usize,
+    pub mxcsr_sites: u64,
+    pub observed_globals: usize,
+    pub pointer_cells: usize,
+    pub strided_tables: usize,
+    pub object_labels: usize,
+    pub delegated_pointer_cells: usize,
+}
+
+impl StatsSummary {
+    pub(crate) fn compute(index: &Index, layouts: &[Layout<'_>]) -> Self {
+        let mut s = Self { functions: index.functions.len(), object_labels: index.objects.len(), ..Default::default() };
+        let mut delegated = Counts::default();
+        let mut legacy_sites = BTreeSet::new();
+        for function in &index.functions {
+            s.mxcsr_functions += usize::from(function.local().mxcsr_guard_sites != 0);
+            s.partial_types += usize::from(function.local().partial_types);
+            s.unmodeled += usize::from(function.local().unmodeled);
+            s.guarded += usize::from(function.machine().effects.guarded);
+            if let Some(mode) = function.local().effects_mode {
+                s.mode_specific_effects += 1;
+                s.closed_mode_effects += usize::from(!mode.unknown_read && !mode.unknown_write && !mode.unresolved_indirect);
+            }
+            s.returning += usize::from(!function.transfers().returns.is_empty());
+            s.return_facts += function.transfers().returns.len();
+            s.return_fixed_mode += usize::from(function.transfers().returns_mode.is_some());
+            s.evidenced += usize::from(!function.joined().caller_arguments.is_empty());
+            s.evidenced_registers += function.joined().caller_arguments.len();
+            s.evidenced_constant += function.joined().caller_arguments.iter()
+                .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
+            s.evidenced_incomplete += usize::from(function.joined().caller_arguments_incomplete);
+            s.origins += usize::from(!function.transfers().return_origins.is_empty());
+            s.origin_registers += function.transfers().return_origins.len();
+            s.origin_places += function.transfers().return_origins.iter().map(|origin| origin.places.len()).sum::<usize>();
+            for claim in &function.transfers().return_remainders {
+                if claim.scoped.is_some() { s.remainders_scoped += 1; } else { s.remainders_legacy += 1; }
+            }
+            s.remainder_uses += function.transfers().remainder_uses.len();
+            s.declared += usize::from(function.machine().declared);
+            s.declared_here += usize::from(function.joined().declared_here);
+            s.declared_callers += usize::from(function.joined().declared_callers);
+            s.receipts += usize::from(function.local().proved_receipt);
+            s.receipt_here += usize::from(function.joined().proved_receipt_here);
+            s.receipt_callers += usize::from(function.joined().proved_receipt_callers);
+            s.mxcsr_sites += u64::from(function.local().mxcsr_guard_sites);
+            s.unmodeled_here += usize::from(function.local().unmodeled_here);
+            s.delegation_truncated += usize::from(function.delegation_truncated());
+            s.blocks += u64::from(function.blocks);
+            s.ops += u64::from(function.ops);
+            s.machine_returns += u64::from(function.local().machine_returns);
+            s.failed += usize::from(function.failure().is_some());
+            s.unresolved += usize::from(function.machine().local_unresolved || function.machine().effects.unknown_call || function.machine().effects.unresolved_indirect || function.failure().is_some());
+            s.unknown_callers += usize::from(function.joined().unknown_callers);
+            s.unknown_calls += usize::from(function.machine().effects.unknown_call);
+            s.unknown_reads += usize::from(function.machine().effects.unknown_read);
+            s.unknown_writes += usize::from(function.machine().effects.unknown_write);
+            if function.joined().unknown_callers {
+                s.caller_dead_known_only += function.joined().caller_dead.len();
+            } else {
+                s.caller_dead += function.joined().caller_dead.len();
+            }
+            if let Some(sites) = &function.joined().indirect_sites {
+                s.inventoried += 1;
+                for site in sites {
+                    s.without_pc += usize::from(site.source.is_none());
+                    s.initial_data_sites += usize::from(site.evidence.conditions.initial_data_section);
+                    s.initial_abi_sites += usize::from(site.evidence.conditions.initial_data_section && site.evidence.conditions.abi());
+                    match site.completeness {
+                        Completeness::Exhaustive => s.closed_sites += 1,
+                        Completeness::Corroborated => s.partial_sites += 1,
+                        Completeness::Open => s.open_sites += 1,
+                    }
+                    match site.kind {
+                        SiteKind::ComputedCall => s.computed_calls += 1,
+                        SiteKind::TrampolineCall => s.trampoline_calls += 1,
+                        SiteKind::IndirectJump => s.jumps += 1,
+                    }
+                }
+            }
+            for edge in &function.joined().calls {
+                s.direct_calls += usize::from(edge.kind == EdgeKind::Direct || edge.kind == EdgeKind::DirectExternal);
+                s.external_calls += usize::from(edge.kind == EdgeKind::DirectExternal);
+                if is_indirect(edge) {
+                    *s.indirect_edges.entry(edge.kind).or_default() += 1;
+                    s.initial_abi_edges += usize::from(edge.kind == EdgeKind::IndirectInitialData && edge_abi(function, edge).abi());
+                    if function.joined().indirect_sites.is_none() {
+                        legacy_sites.insert((function.entry, edge.source, edge.kind));
+                    }
+                }
+            }
+            for access in &function.local().accesses {
+                s.pointer_sites += usize::from(access.cell);
+                s.direct_sites += usize::from(!access.cell && access.stride == 0);
+                s.strided_sites += usize::from(access.stride != 0);
+                s.placed_sites += usize::from(access.places != 0);
+                s.may_sites += usize::from(access.places > 1);
+            }
+            for access in &function.local().delegated_accesses {
+                delegated.add(access.access.write);
+                let kind = if access.access.cell { 0 } else if access.access.stride == 0 { 1 } else { 2 };
+                s.delegated_kinds[kind] += 1;
+            }
+        }
+        s.initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
+        s.legacy_sites = legacy_sites.len();
+        for (_, _, kind) in &legacy_sites { *s.legacy_sites_by_kind.entry(*kind).or_default() += 1; }
+        let census = globals::counts(layouts);
+        s.delegated_reads = delegated.reads;
+        s.delegated_writes = delegated.writes;
+        s.observed_globals = census.observed_globals;
+        s.pointer_cells = census.pointer_cells;
+        s.strided_tables = census.strided_tables;
+        s.delegated_pointer_cells = census.delegated_pointer_cells;
+        s
+    }
+
+    pub(crate) fn render_json(&self, header: &Header) -> serde_json::Value {
+        let mut report = serde_json::json!({
+            "query":"stats", "image":crate::display::HeaderMetadata::from(header),
+            "functions":self.functions, "failed":self.failed, "unresolved":self.unresolved,
+            "blocks":self.blocks, "ops":self.ops, "partial_types":self.partial_types,
+            "unmodeled_here":self.unmodeled_here, "unmodeled":self.unmodeled,
+            "mxcsr_guard_sites":self.mxcsr_sites, "mxcsr_functions":self.mxcsr_functions,
+            "direct_calls":self.direct_calls, "external_calls":self.external_calls, "machine_returns":self.machine_returns,
+            "indirect_edges":self.indirect_edges, "legacy_sites_by_kind":self.legacy_sites_by_kind,
+            "indirect_sites":{"total":self.closed_sites+self.partial_sites+self.open_sites,"closed":self.closed_sites,"partial":self.partial_sites,"open":self.open_sites,
+                "computed_calls":self.computed_calls,"trampoline_calls":self.trampoline_calls,"jumps":self.jumps,"without_pc":self.without_pc,
+                "functions_without_inventory":self.functions-self.inventoried,
+                "initial_data_sites":self.initial_data_sites,"initial_abi_sites":self.initial_abi_sites,"initial_abi_edges":self.initial_abi_edges},
+            "unknown_callers":self.unknown_callers, "unknown_calls":self.unknown_calls,
+            "caller_dead":self.caller_dead, "caller_dead_known_only":self.caller_dead_known_only,
+            "delegation_truncated":self.delegation_truncated,
+            "unknown_reads":self.unknown_reads,"unknown_writes":self.unknown_writes
+        });
+        report["globals"] = serde_json::json!({
+            "observed_globals":self.observed_globals,"pointer_cells":self.pointer_cells,
+            "strided_tables":self.strided_tables,"object_labels":self.object_labels,
+            "observations":{"direct":self.direct_sites,"pointer":self.pointer_sites,"strided":self.strided_sites,
+                "placed":self.placed_sites,"multiple_places":self.may_sites},
+            "delegated":{"reads":self.delegated_reads,"writes":self.delegated_writes,"pointer_cells":self.delegated_pointer_cells,
+                "pointee":self.delegated_kinds[0],"direct":self.delegated_kinds[1],"strided":self.delegated_kinds[2]}
+        });
+        report["evidence"] = serde_json::json!({
+            "return_values":{"functions":self.returning,"facts":self.return_facts,"mode_specific":self.return_fixed_mode},
+            "caller_arguments":{"functions":self.evidenced,"registers":self.evidenced_registers,"constant":self.evidenced_constant,"incomplete":self.evidenced_incomplete},
+            "mode_specific_effects":self.mode_specific_effects,"closed_mode_effects":self.closed_mode_effects,"guarded_effects":self.guarded,
+            "return_origins":{"functions":self.origins,"registers":self.origin_registers,"places":self.origin_places},
+            "remainders":{"scoped":self.remainders_scoped,"legacy":self.remainders_legacy,"uses":self.remainder_uses},
+            "declared":{"functions":self.declared,"here":self.declared_here,"callers":self.declared_callers},
+            "proved_receipts":{"functions":self.receipts,"here":self.receipt_here,"callers":self.receipt_callers}
+        });
+        report
+    }
+
+    pub(crate) fn render_text(&self, header: &Header, out: &mut impl Write) -> io::Result<()> {
+        let initial_data_edges = self.indirect_edges.get(&EdgeKind::IndirectInitialData).copied().unwrap_or(0);
+        writeln!(out, "functions: {} (failed {}, unresolved {}); blocks: {}; ops: {}", self.functions, self.failed, self.unresolved, self.blocks, self.ops)?;
+        writeln!(out, "unmodeled instructions: {} functions; MXCSR-control guards: {} sites in {} functions", self.unmodeled_here, self.mxcsr_sites, self.mxcsr_functions)?;
+        writeln!(out, "partial types: {} functions", self.partial_types)?;
+        if self.mxcsr_sites != 0 {
+            writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
+        }
+        writeln!(out, "image: {} {} {} view={}", header.semantic_contract.sha1, header.semantic_contract.isa, header.semantic_contract.abi, header.semantic_contract.view.as_str())?;
+        let (bodies, contracts): (Vec<_>, Vec<_>) = header.contracts.iter()
+            .partition(|contract| contract.starts_with(crate::whole::DECLARED_BODY_PREFIX));
+        if !contracts.is_empty() {
+            writeln!(out, "contracts: {}", contracts.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))?;
+        }
+        if !bodies.is_empty() {
+            let entries: Vec<_> = bodies.iter().filter_map(|body| body.strip_prefix(crate::whole::DECLARED_BODY_PREFIX)?.split(": ").next()).collect();
+            writeln!(out, "declared bodies ({}): {}", entries.len(), entries.join(" "))?;
+        }
+        writeln!(out, "proved direct calls: {} (external {}); machine returns: {}", self.direct_calls, self.external_calls, self.machine_returns)?;
+        let edges = |kind| self.indirect_edges.get(&kind).copied().unwrap_or(0);
+        if self.inventoried == 0 {
+            let sites = |kind| self.legacy_sites_by_kind.get(&kind).copied().unwrap_or(0);
+            writeln!(out, "indirect call edges (sites): proved constant {} ({}), proved table {} ({}); corroborated table run {} ({}), field {} ({}), parameter {} ({}), ABI-conditional {} ({})",
+                edges(EdgeKind::IndirectConstant), sites(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), sites(EdgeKind::IndirectTable),
+                edges(EdgeKind::IndirectTableRun), sites(EdgeKind::IndirectTableRun), edges(EdgeKind::IndirectField), sites(EdgeKind::IndirectField),
+                edges(EdgeKind::IndirectParam), sites(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi), sites(EdgeKind::IndirectAbi))?;
+        } else {
+            writeln!(out, "indirect sites: {} (closed {}, partially evidenced {}, open {}); computed calls {}, trampoline calls {}, jumps {}; source PC unavailable {}",
+                self.closed_sites + self.partial_sites + self.open_sites, self.closed_sites, self.partial_sites, self.open_sites,
+                self.computed_calls, self.trampoline_calls, self.jumps, self.without_pc)?;
+            let missing = self.functions - self.inventoried;
+            if missing != 0 {
+                writeln!(out, "site inventory unavailable for {missing} functions; {} additional sites have legacy edge evidence", self.legacy_sites)?;
+            }
+            writeln!(out, "indirect call edges (code-pointer evidence): proved constant {}, proved table {}; corroborated table run {}, field {}, parameter {}, ABI-conditional {}",
+                edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
+                edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi))?;
+        }
+        if initial_data_edges != 0 || self.initial_data_sites != 0 {
+            writeln!(out, "indirect:initial_data: {initial_data_edges} initializer-only edges, {} sites with writable initial bytes (corroborated, not exhaustive); ABI-conditional: {} edges, {} sites",
+                self.initial_data_sites, self.initial_abi_edges, self.initial_abi_sites)?;
+        }
+        writeln!(out, "functions with unknown callers: {}; unknown calls: {}", self.unknown_callers, self.unknown_calls)?;
+        writeln!(out, "caller-dead outputs: {} (plus {} among known callers only)", self.caller_dead, self.caller_dead_known_only)?;
+        writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; image object/import labels: {}",
+            self.observed_globals, self.pointer_cells, self.strided_tables, self.object_labels)?;
+        writeln!(out, "observations: direct {}, through pointer cells {}, strided {} (including strided pointees); of them placed by the effect analysis {} ({} at one of several places)",
+            self.direct_sites, self.pointer_sites, self.strided_sites, self.placed_sites, self.may_sites)?;
+        writeln!(out, "delegated observations: via_call R{} W{} (pointer-cell layouts: {}); delegation-truncated functions: {}",
+            self.delegated_reads, self.delegated_writes, self.delegated_pointer_cells, self.delegation_truncated)?;
+        if self.delegated_kinds[1] + self.delegated_kinds[2] != 0 {
+            writeln!(out, "delegated coordinates: pointer-cell pointees {}, direct global bytes {}, strided global elements {}",
+                self.delegated_kinds[0], self.delegated_kinds[1], self.delegated_kinds[2])?;
+        }
+        if self.unmodeled != 0 {
+            writeln!(out, "functions holding an instruction the lifter does not model: {} in their own body, {} counting the bodies they call (presence in analyzed code; their rows describe modeled instructions only)", self.unmodeled_here, self.unmodeled)?;
+        }
+        if self.returning + self.evidenced != 0 {
+            writeln!(out, "proved return values: {} functions, {} register facts at modeled returns ({} functions for any caller, {} only at calls that establish their link mode)", self.returning, self.return_facts, self.returning - self.return_fixed_mode, self.return_fixed_mode)?;
+            writeln!(out, "known-caller argument evidence: {} functions, {} registers ({} one constant at every included direct site); {} functions also have known call sites the evidence leaves out (a caller that failed analysis, or a computed call); not a proof about unknown callers",
+                self.evidenced, self.evidenced_registers, self.evidenced_constant, self.evidenced_incomplete)?;
+        }
+        writeln!(out, "functions with unknown reads: {}; unknown writes: {}", self.unknown_reads, self.unknown_writes)?;
+        if self.mode_specific_effects != 0 {
+            writeln!(out, "  of them returning in one link mode only: {} ({} with no unresolved transfer or unknown memory at a call that establishes that mode; the flags count them for any caller)", self.mode_specific_effects, self.closed_mode_effects)?;
+        }
+        if self.guarded != 0 {
+            writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract (guarded-effects; their registers and return values do not): {}", self.guarded)?;
+        }
+        if self.origins != 0 {
+            writeln!(out, "proved return origins: {} functions, {} registers holding an address at one of {} described places at every modeled return", self.origins, self.origin_registers, self.origin_places)?;
+        }
+        if self.remainders_scoped + self.remainders_legacy + self.remainder_uses != 0 {
+            writeln!(out, "scoped remainder claims: {} returns, {} call-site discharges; {} legacy returns without scope or basis",
+                self.remainders_scoped, self.remainder_uses, self.remainders_legacy)?;
+        }
+        if self.declared != 0 {
+            writeln!(out, "functions resting on a declared body (declared-contract; an assumption of the project, checked against nothing): {}, of them {} analyzed as their own declared body; {} functions have known-caller evidence observed in such rows", self.declared, self.declared_here, self.declared_callers)?;
+        }
+        if self.receipts != 0 || self.receipt_callers != 0 {
+            writeln!(out, "functions using a receipt proved against the lifted code (proved-receipt): {}, of them {} using their own receipt; {} functions have known-caller evidence observed in such rows",
+                self.receipts, self.receipt_here, self.receipt_callers)?;
+        }
+        Ok(())
+    }
 }

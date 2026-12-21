@@ -401,9 +401,9 @@ impl Serialize for ExportNames<'_> {
 }
 
 impl Graph {
-    pub(crate) fn certificate(&self, selectors: &Selectors, index: &Index, stats: &str, slots: &[(u64,u16,Pc)]) -> String {
+    pub(crate) fn certificate(&self, selectors: &Selectors, index: &Index, stats: &crate::query::StatsSummary, slots: &[(u64,u16,Pc)]) -> String {
         let exports = index.exports.as_ref().map(|t| (t.image, t.summaries_included, ExportNames(&t.symbols)));
-        let source = (&index.annotations, &index.function_aliases, exports);
+        let source = (&index.header, &index.annotations, &index.function_aliases, exports);
         let digest = if index.objects.is_sorted() {
             crate::session::sha256::serialized((selectors,&index.objects,source,self,stats,slots))
         } else {

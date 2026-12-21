@@ -1,4 +1,4 @@
-//! QIDX v13: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v14: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -18,7 +18,7 @@ use arch_common::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, PublishedSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x0d\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x0e\0";
 pub(super) const PREFIX_LEN: u64 = 84;
 const ROW_ENTRY_LEN: usize = 40;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -31,7 +31,7 @@ struct Directory {
     objects: Vec<ObjectName>,
     selectors: Selectors,
     dependencies: Graph,
-    stats: String,
+    stats: crate::query::StatsSummary,
     slots: Vec<(u64, u16, crate::Pc)>,
     linked_dispatch: Vec<crate::DispatchTable>,
 }
@@ -43,7 +43,7 @@ struct Row {
 
 pub(super) struct Snapshot {
     pub(super) index: Index,
-    pub(super) stats: String,
+    pub(super) stats: crate::query::StatsSummary,
     pub(super) selectors: Selectors,
     dependencies: Graph,
     authority: crate::SourceAuthority,
@@ -378,8 +378,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     let row_bytes = index.functions.len().checked_mul(ROW_ENTRY_LEN).filter(|n| *n <= MAX_DIRECTORY_BYTES - 8)
         .ok_or_else(|| invalid("query directory exceeds byte limit"))?;
     let (selectors, ordinals) = Selectors::build(&index);
-    let mut stats = Vec::new();
-    index.query("--stats", None, &mut stats).map_err(invalid)?;
+    let stats = index.stats_summary().map_err(invalid)?;
     out.write_all(&[0; PREFIX_LEN as usize])?;
     let mut buffer = Vec::new();
     let mut offset = PREFIX_LEN;
@@ -401,7 +400,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
         dependencies,
         linked_dispatch: index.linked_dispatch,
         header: index.header, annotations: index.annotations, objects: index.objects, selectors,
-        stats: String::from_utf8(stats).map_err(invalid)?,
+        stats,
     };
     buffer.clear();
     buffer.extend_from_slice(&[0; 8]);
@@ -598,7 +597,7 @@ mod tests {
         }
         let mut bytes = std::fs::read(&cache)?;
         let offset = u64::from_le_bytes(bytes[12..20].try_into()?) as usize;
-        let marker = b"functions: ";
+        let marker = b"\"stats\":{\"functions\":";
         let at = bytes[offset..].windows(marker.len()).position(|s| s == marker).expect("stats");
         bytes[offset + at + marker.len()] = b'9';
         let checksum = digest_parts([&bytes[20..52],&bytes[offset..]]);

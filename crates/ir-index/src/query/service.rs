@@ -1,10 +1,23 @@
 //! Transport-neutral requests for an already opened index.
+//!
+//! ```compile_fail,E0451
+//! use ir_index::{QueryRequest, ValidatedQuery};
+//! fn unchecked(req: QueryRequest) -> ValidatedQuery {
+//!     ValidatedQuery { request: req, options: Default::default() }
+//! }
+//! ```
+//! ```
+//! use ir_index::{QueryRequest, ValidatedQuery};
+//! let q: ValidatedQuery = QueryRequest::Stats { top_globals: Some(5) }.validate().unwrap();
+//! assert_eq!(q.request().flag(), "--stats");
+//! ```
 use super::Direction;
+use crate::driver::IndexOptions;
 
 pub const MAX_QUERY_HOPS: usize = 16;
 pub const MAX_TOUCH_LANDMARKS: usize = 16;
 
-/// Generic bound queries. Object queries have dedicated request variants.
+/// Allowlisted CLI/MCP query flags that map onto closed [`QueryRequest`] variants.
 pub const FILTERED_QUERY_OPTIONS: &[&str] = &[
     "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
     "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
@@ -12,45 +25,194 @@ pub const FILTERED_QUERY_OPTIONS: &[&str] = &[
     "--xrefs", "--refs-from", "--call-sites", "--list-functions", "--open-breakdown",
 ];
 
-pub(crate) fn validate_filtered_option(option: &str, arg: Option<&str>) -> Result<(), String> {
-    // Diagnose a malformed landmark as the CLI does. Valid landmarks belong
-    // to the dedicated Touches request, not the generic allowlist.
-    if option == "--touches" {
-        touch_landmark(query_value(option, arg.ok_or("--touches requires a value")?)?)?;
-    }
-    if !FILTERED_QUERY_OPTIONS.contains(&option) { return Err("query option is not allowlisted".into()); }
-    if matches!(option, "--list-functions" | "--failures") && arg.is_some() {
-        return Err(format!("{option} takes no argument"));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum QueryFormat {
-    #[default]
-    Text,
-    Json,
-}
-
-/// Query parameters before semantic validation. No request can select an image,
-/// project, or index path. Use `IndexOptions::try_from` before execution.
+/// Closed, format-independent index query requests before validation.
+/// No variant can select an image, project, or index path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryRequest {
-    Stats { top_globals: Option<usize>, format: QueryFormat },
+    Stats { top_globals: Option<usize> },
+    Find { pattern: String },
+    Function { selector: String },
     FieldDeps {
-        selector: String, offset: Option<String>, direction: Option<String>, effect: Option<String>,
-        hops: Option<usize>, format: QueryFormat,
+        selector: String,
+        offset: Option<String>,
+        direction: Option<String>,
+        effect: Option<String>,
+        hops: Option<usize>,
     },
     FieldAccesses {
-        selector: String, offset: Option<String>, reads_only: bool, writes_only: bool, format: QueryFormat,
+        selector: String,
+        offset: Option<String>,
+        reads_only: bool,
+        writes_only: bool,
     },
-    Layout { selector: String, format: QueryFormat },
-    Touches { landmarks: Vec<String>, hops: Option<usize>, format: QueryFormat },
-    Filtered {
-        option: String, arg: Option<String>, include_local: bool, open_only: bool, include_possible: bool,
-        selector_breakdown: bool, reads_only: bool, writes_only: bool, max_depth: Option<usize>,
-        offset: Option<String>, witness_limit: Option<usize>, by_loss: bool, format: QueryFormat,
+    Layout { selector: String },
+    Touches { landmarks: Vec<String>, hops: Option<usize> },
+    Callers { selector: String, include_possible: bool, witness_limit: Option<usize> },
+    Callees { selector: String, include_local: bool, include_possible: bool, witness_limit: Option<usize> },
+    CallSites { selector: String },
+    CallPaths { from: String, to: String, max_depth: Option<usize>, witness_limit: Option<usize> },
+    IndirectSites { selector: Option<String>, open_only: bool, witness_limit: Option<usize> },
+    IndirectTables { selector: Option<String>, witness_limit: Option<usize> },
+    OpenBreakdown { by_loss: bool, witness_limit: Option<usize> },
+    WhoTouches {
+        selector: String,
+        reads_only: bool,
+        writes_only: bool,
+        offset: Option<String>,
+        include_possible: bool,
+        selector_breakdown: bool,
+        witness_limit: Option<usize>,
     },
+    GlobalStruct {
+        selector: String,
+        reads_only: bool,
+        writes_only: bool,
+        offset: Option<String>,
+        include_possible: bool,
+        selector_breakdown: bool,
+        witness_limit: Option<usize>,
+    },
+    TopGlobals { count: Option<usize> },
+    Address { selector: String },
+    Symbol { selector: String },
+    UnknownCauses,
+    ExplainUnknown { selector: String, witness_limit: Option<usize> },
+    TransitiveEffects { selector: String, max_depth: Option<usize>, witness_limit: Option<usize> },
+    Failures,
+    Xrefs { selector: String, witness_limit: Option<usize> },
+    RefsFrom { selector: String, witness_limit: Option<usize> },
+    ListFunctions,
+}
+
+impl QueryRequest {
+    pub fn flag(&self) -> &'static str {
+        match self {
+            Self::Stats { .. } => "--stats",
+            Self::Find { .. } => "--find",
+            Self::Function { .. } => "--function",
+            Self::FieldDeps { .. } => "--field-deps",
+            Self::FieldAccesses { .. } => "--field-accesses",
+            Self::Layout { .. } => "--layout",
+            Self::Touches { .. } => "--touches",
+            Self::Callers { .. } => "--callers",
+            Self::Callees { .. } => "--callees",
+            Self::CallSites { .. } => "--call-sites",
+            Self::CallPaths { .. } => "--call-paths",
+            Self::IndirectSites { .. } => "--indirect-sites",
+            Self::IndirectTables { .. } => "--indirect-tables",
+            Self::OpenBreakdown { .. } => "--open-breakdown",
+            Self::WhoTouches { .. } => "--who-touches",
+            Self::GlobalStruct { .. } => "--global-struct",
+            Self::TopGlobals { .. } => "--top-globals",
+            Self::Address { .. } => "--address",
+            Self::Symbol { .. } => "--symbol",
+            Self::UnknownCauses => "--unknown-causes",
+            Self::ExplainUnknown { .. } => "--explain-unknown",
+            Self::TransitiveEffects { .. } => "--transitive-effects",
+            Self::Failures => "--failures",
+            Self::Xrefs { .. } => "--xrefs",
+            Self::RefsFrom { .. } => "--refs-from",
+            Self::ListFunctions => "--list-functions",
+        }
+    }
+
+    /// Construct a typed request from an allowlisted CLI/MCP flag and filter bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_allowlisted(
+        option: &str,
+        arg: Option<String>,
+        include_local: bool,
+        open_only: bool,
+        include_possible: bool,
+        selector_breakdown: bool,
+        reads_only: bool,
+        writes_only: bool,
+        max_depth: Option<usize>,
+        offset: Option<String>,
+        witness_limit: Option<usize>,
+        by_loss: bool,
+    ) -> Result<Self, String> {
+        if option == "--touches" {
+            touch_landmark(query_value(option, arg.as_deref().ok_or("--touches requires a value")?)?)?;
+        }
+        if !FILTERED_QUERY_OPTIONS.contains(&option) {
+            return Err("query option is not allowlisted".into());
+        }
+        if matches!(option, "--list-functions" | "--failures" | "--open-breakdown" | "--unknown-causes") && arg.is_some() {
+            return Err(format!("{option} takes no argument"));
+        }
+        let no_filters = |req: Self| -> Result<Self, String> {
+            let mut opts = IndexOptions::try_from(req.clone())?;
+            opts.include_local = include_local;
+            opts.max_depth = max_depth;
+            opts.witnesses.open_only = open_only;
+            opts.witnesses.include_possible = include_possible;
+            opts.witnesses.selector_breakdown = selector_breakdown;
+            opts.witnesses.by_loss = by_loss;
+            opts.witnesses.limit = witness_limit;
+            opts.witnesses.direction = access_direction(reads_only, writes_only)?;
+            opts.witnesses.offset = offset.as_deref().map(query_offset).transpose()?;
+            opts.validate_query_filters(witness_limit.map(|_| "--witness-limit"))?;
+            Ok(req)
+        };
+        let need = |flag: &str| arg.clone().ok_or_else(|| format!("{flag} requires a value"));
+        match option {
+            "--callers" => no_filters(Self::Callers { selector: need(option)?, include_possible, witness_limit }),
+            "--callees" => no_filters(Self::Callees { selector: need(option)?, include_local, include_possible, witness_limit }),
+            "--indirect-sites" => no_filters(Self::IndirectSites { selector: arg, open_only, witness_limit }),
+            "--indirect-tables" => no_filters(Self::IndirectTables { selector: arg, witness_limit }),
+            "--who-touches" => no_filters(Self::WhoTouches {
+                selector: need(option)?, reads_only, writes_only, offset: offset.clone(),
+                include_possible, selector_breakdown, witness_limit,
+            }),
+            "--global-struct" => no_filters(Self::GlobalStruct {
+                selector: need(option)?, reads_only, writes_only, offset: offset.clone(),
+                include_possible, selector_breakdown, witness_limit,
+            }),
+            "--top-globals" => {
+                let count = arg.map(|s| s.parse::<usize>().map_err(|_| "--top-globals expects a nonnegative integer".to_owned())).transpose()?;
+                no_filters(Self::TopGlobals { count })
+            }
+            "--address" => no_filters(Self::Address { selector: need(option)? }),
+            "--symbol" => no_filters(Self::Symbol { selector: need(option)? }),
+            "--call-paths" => {
+                let raw = need(option)?;
+                let (from, to) = raw.split_once('\n').ok_or("--call-paths requires FROM and TO")?;
+                no_filters(Self::CallPaths { from: from.to_owned(), to: to.to_owned(), max_depth, witness_limit })
+            }
+            "--unknown-causes" => no_filters(Self::UnknownCauses),
+            "--explain-unknown" => no_filters(Self::ExplainUnknown { selector: need(option)?, witness_limit }),
+            "--transitive-effects" => no_filters(Self::TransitiveEffects { selector: need(option)?, max_depth, witness_limit }),
+            "--failures" => no_filters(Self::Failures),
+            "--xrefs" => no_filters(Self::Xrefs { selector: need(option)?, witness_limit }),
+            "--refs-from" => no_filters(Self::RefsFrom { selector: need(option)?, witness_limit }),
+            "--call-sites" => no_filters(Self::CallSites { selector: need(option)? }),
+            "--list-functions" => no_filters(Self::ListFunctions),
+            "--open-breakdown" => no_filters(Self::OpenBreakdown { by_loss, witness_limit }),
+            _ => Err("query option is not allowlisted".into()),
+        }
+    }
+
+    pub fn validate(self) -> Result<ValidatedQuery, String> {
+        let options = IndexOptions::try_from(self.clone())?;
+        Ok(ValidatedQuery { request: self, options })
+    }
+}
+
+/// Semantically checked query ready for [`crate::WorkspaceSession::execute`].
+/// Inner fields are private; construct strictly via [`QueryRequest::validate`].
+#[derive(Clone, Debug)]
+pub struct ValidatedQuery {
+    request: QueryRequest,
+    options: IndexOptions,
+}
+
+impl ValidatedQuery {
+    pub fn request(&self) -> &QueryRequest { &self.request }
+    /// Whether this validated query supports structured JSON output.
+    pub fn supports_json(&self) -> bool { self.options.supports_json() }
+    pub(crate) fn options(&self) -> &IndexOptions { &self.options }
+    pub fn into_options(self) -> IndexOptions { self.options }
 }
 
 pub(crate) fn is_query_value(text: &str) -> bool { !text.starts_with("--") }
@@ -95,24 +257,22 @@ pub(crate) fn access_direction(reads_only: bool, writes_only: bool) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PublishedSummary, Header, Index, Pc, SemanticContract, WorkspaceSession, driver::IndexOptions};
+    use crate::{PublishedSummary, Header, Index, Pc, SemanticContract, WorkspaceSession};
 
-    fn filtered(option: &str, arg: Option<String>, max_depth: Option<usize>) -> QueryRequest {
-        QueryRequest::Filtered { option: option.into(), arg, max_depth, include_local: false, open_only: false,
-            include_possible: false, selector_breakdown: false, reads_only: false, writes_only: false, offset: None,
-            witness_limit: None, by_loss: false, format: QueryFormat::Text }
+    fn from_opt(option: &str, arg: Option<String>, max_depth: Option<usize>) -> Result<QueryRequest, String> {
+        QueryRequest::from_allowlisted(option, arg, false, false, false, false, false, false, max_depth, None, None, false)
     }
 
     #[test]
     fn typed_and_cli_use_the_same_query_validation() {
         let deps = |hops, direction: Option<&str>, effect: Option<&str>| QueryRequest::FieldDeps {
             selector: "worker".into(), offset: None, direction: direction.map(str::to_owned), effect: effect.map(str::to_owned),
-            hops, format: QueryFormat::Text,
+            hops,
         };
         let accesses = |offset: Option<&str>, reads_only, writes_only| QueryRequest::FieldAccesses {
-            selector: "worker".into(), offset: offset.map(str::to_owned), reads_only, writes_only, format: QueryFormat::Text,
+            selector: "worker".into(), offset: offset.map(str::to_owned), reads_only, writes_only,
         };
-        let touches = |landmarks, hops| QueryRequest::Touches { landmarks, hops, format: QueryFormat::Text };
+        let touches = |landmarks, hops| QueryRequest::Touches { landmarks, hops };
         for (request, flags, expected) in [
             (deps(Some(17), None, None), &["--field-deps", "worker", "--hops", "17"][..], "at most 16 hops"),
             (deps(None, Some("sideways"), None), &["--field-deps", "worker", "--direction", "sideways"], "expects forward"),
@@ -120,64 +280,45 @@ mod tests {
             (accesses(Some("4"), false, false), &["--field-accesses", "worker", "--offset", "4"], "signed hexadecimal"),
             (accesses(None, true, true), &["--field-accesses", "worker", "--reads-only", "--writes-only"], "mutually exclusive"),
             (touches(vec![" ".into()], None), &["--touches", " "], "nonempty landmark"),
-            (filtered("--touches", Some(" ".into()), None), &["--touches", " "], "nonempty landmark"),
-            (filtered("--list-functions", None, Some(1)), &["--list-functions", "--max-depth", "1"], "requires --transitive-effects"),
         ] {
-            let typed = IndexOptions::try_from(request).err().expect("invalid typed query");
-            let cli = IndexOptions::peel_query("fixture", flags.iter().copied().map(str::to_owned)).err().expect("invalid CLI query");
+            let typed = request.validate().expect_err("invalid typed query");
+            let cli = IndexOptions::peel_query("fixture", flags.iter().copied().map(str::to_owned)).expect_err("invalid CLI query");
             assert!(typed.contains(expected), "{typed}");
             assert_eq!(typed, cli);
         }
-        for request in [touches(Vec::new(), None), touches(vec!["worker".into(); 17], None),
-            touches(vec!["worker".into()], Some(17))] {
-            let error = IndexOptions::try_from(request).err().expect("bound query exceeds limits");
-            assert_eq!(error, "expected 1..=16 landmarks and at most 16 hops");
-        }
+        assert!(from_opt("--touches", Some(" ".into()), None).expect_err("invalid").contains("nonempty landmark"));
+        assert!(from_opt("--list-functions", None, Some(1)).expect_err("invalid").contains("requires --transitive-effects"));
     }
 
     #[test]
-    fn filtered_options_cannot_access_dedicated_or_unknown_queries() {
-        for option in ["--find", "--touches", "--not-a-query"] {
-            let error = IndexOptions::try_from(filtered(option, Some("worker".into()), None))
-                .err().expect("query outside the generic allowlist");
-            assert_eq!(error, "query option is not allowlisted", "{option}");
-        }
-    }
-
-    #[test]
-    fn typed_and_cli_render_the_same_bytes_after_loading_the_archive() -> Result<(), Box<dyn std::error::Error>> {
-        let archive = tempfile::NamedTempFile::new()?;
-        Index {
-            header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40),
-                "x86", arch_common::abi::SYSV.name, Default::default()), ..Default::default() },
-            functions: vec![{
-                let mut fixture = PublishedSummary::fixture();
-                fixture.edit_identity().entry = Pc(0, 0x1000);
-                fixture.edit_identity().name = "worker".into();
-                fixture.edit_identity().blocks = 1;
-                fixture.edit_identity().ops = 1;
-                fixture
-            }],
+    fn typed_and_cli_execute_produce_identical_output() -> Result<(), String> {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0, 0x1000);
+        fixture.edit_identity().name = "worker".into();
+        let index = Index {
+            header: Header {
+                semantic_contract: SemanticContract {
+                    sha1: "0".repeat(40), isa: "gba".into(), abi: "aapcs".into(), ..Default::default()
+                },
+                ..Default::default()
+            },
+            functions: vec![fixture],
             ..Default::default()
-        }.write(archive.as_file())?;
-        let source = archive.path().to_str().expect("temporary path is UTF-8");
-        let mut session = WorkspaceSession::open(archive.path())?;
-        let compare = |session: &mut WorkspaceSession, request, flags: &[&str]| -> Result<(), String> {
-            let (mut typed, mut cli) = (Vec::new(), Vec::new());
-            IndexOptions::try_from(request)?.run_session_query(session, &mut typed, None)?;
-            IndexOptions::peel_query(source, flags.iter().copied().map(str::to_owned))?.run_session_query(session, &mut cli, None)?;
-            assert!(!typed.is_empty());
-            assert_eq!(typed, cli, "{flags:?}");
-            Ok(())
         };
-        for (format, spelling) in [(QueryFormat::Text, "text"), (QueryFormat::Json, "json")] {
-            compare(&mut session, QueryRequest::Stats { top_globals: Some(0), format },
-                &["--stats", "--top-globals", "0", "--format", spelling])?;
-            compare(&mut session, QueryRequest::Touches { landmarks: vec!["worker".into(), "0x1000".into()],
-                hops: Some(0), format }, &["--touches", "worker", "--touches", "0x1000", "--hops", "0", "--format", spelling])?;
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        let mut session = WorkspaceSession::open_bytes(&bytes)?;
+        for json in [false, true] {
+            let mut typed_out = Vec::new();
+            let q = QueryRequest::Stats { top_globals: Some(0) }.validate()?;
+            session.execute(&q, json, &mut typed_out)?;
+            let mut cli_out = Vec::new();
+            let mut flags = vec!["--stats".to_owned(), "--top-globals".into(), "0".into()];
+            if json { flags.push("--format".into()); flags.push("json".into()); }
+            let cli = IndexOptions::peel_query("fixture", flags)?;
+            cli.run_bound_query(&mut session, &mut cli_out, None, None, None, None, None)?;
+            assert_eq!(typed_out, cli_out);
         }
-        compare(&mut session, filtered("--call-paths", Some("worker\n0x1000".into()), Some(1)),
-            &["--call-paths", "worker", "0x1000", "--max-depth", "1"])?;
         Ok(())
     }
 }

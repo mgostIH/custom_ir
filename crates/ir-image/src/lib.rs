@@ -34,6 +34,7 @@ use ir_analysis::project::CodeRange;
 use ir_core::provenance::Address;
 
 pub use arch_common::target::ExecutionPc;
+pub mod dwarf;
 pub mod elf;
 pub mod n64;
 pub mod pe;

@@ -54,6 +54,43 @@ impl WorkspaceSession {
         Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None }, atlas: None, dependencies: None })
     }
 
+    /// Open an archival index directly from in-memory bytes (used by unit tests).
+    #[cfg(test)]
+    pub(crate) fn open_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let index = Index::read(BufReader::new(bytes))?;
+        let (selectors, ordinals) = Selectors::build(&index);
+        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None }, atlas: None, dependencies: None })
+    }
+
+    /// Execute a validated query without bypassing lazy QIDX paths.
+    pub fn execute(&mut self, query: &crate::ValidatedQuery, json: bool, out: impl Write) -> Result<(), String> {
+        self.execute_bound(query, QueryPresentation { json, ..Default::default() }, out)
+    }
+
+    /// Execute a validated query with display-only presentation resources.
+    /// `witness_limit` and `by_loss` live on the validated query itself and
+    /// are rejected if also supplied via `presentation`.
+    pub fn execute_bound(
+        &mut self,
+        query: &crate::ValidatedQuery,
+        presentation: QueryPresentation<'_>,
+        out: impl Write,
+    ) -> Result<(), String> {
+        let QueryPresentation { json, project, overlay, trace, hardware, witness_limit, by_loss } = presentation;
+        if witness_limit.is_some() || by_loss {
+            return Err("witness_limit and by_loss belong on QueryRequest, not QueryPresentation".into());
+        }
+        if let Some(trace) = trace {
+            trace.check_query_header(self.header()).map_err(|error| error.to_string())?;
+        }
+        let mut options = query.options().query_options();
+        options.json = json;
+        options.overlay = overlay;
+        options.trace = trace;
+        let (flag, arg) = query.options().primary_query().ok_or("missing validated query")?;
+        self.query_with_options(flag, arg, out, project, hardware, options)
+    }
+
     /// Open an explicit cache after checking its schema, directory integrity
     /// and exact source SHA-256. A corrupted body fails when requested, before
     /// decoding or rendering; unrequested body bytes are not read.
@@ -146,24 +183,37 @@ impl WorkspaceSession {
             project.check_image(&header.semantic_contract.sha1, &header.semantic_contract.isa, &header.semantic_contract.abi)?;
             project.check_placement(header.semantic_contract.placement.load_base())?;
         }
-        // QIDX certifies the exact text census, not a structured report.
-        if option == "--stats" && !options.json {
+        // QIDX certifies the typed census summary, not pre-rendered text.
+        if option == "--stats" && (!options.json || options.stats_top_globals.is_none()) {
             if arg.is_some() { return Err("--stats takes no argument".into()); }
-            let stats = match &mut self.backing {
-                Backing::Archive { stats, index, .. } => {
+            match &mut self.backing {
+                Backing::Archive { stats, index, .. } if !options.json => {
                     if stats.is_none() {
                         let mut bytes = Vec::new();
                         index.query("--stats", None, &mut bytes)?;
                         *stats = Some(bytes);
                     }
-                    stats.as_deref().expect("computed stats")
+                    out.write_all(stats.as_deref().expect("computed stats")).map_err(|e| e.to_string())?;
+                }
+                Backing::Archive { index, .. } => {
+                    return index.query_with_options("--stats", None, out, project, hardware, options);
                 }
                 Backing::Seekable(snapshot) => {
                     snapshot.require_certificate()?;
-                    snapshot.stats.as_bytes()
+                    if options.json {
+                        let report = snapshot.stats.render_json(&snapshot.index.header);
+                        crate::display::write_address_json(&mut out, &report).map_err(|e| e.to_string())?;
+                        return writeln!(out).map_err(|e| e.to_string());
+                    }
+                    snapshot.stats.render_text(&snapshot.index.header, &mut out).map_err(|e| e.to_string())?;
                 }
-            };
-            return out.write_all(stats).map_err(|e| e.to_string());
+            }
+            if let Some(count) = options.stats_top_globals {
+                let count = count.to_string();
+                let ranking = QueryOptions { stats_top_globals: None, ..options };
+                self.query_with_options("--top-globals", Some(&count), out, project, hardware, ranking)?;
+            }
+            return Ok(());
         }
         if option == "--list-functions" && let Backing::Seekable(snapshot) = &self.backing {
             if arg.is_some() { return Err("--list-functions takes no argument".into()); }
