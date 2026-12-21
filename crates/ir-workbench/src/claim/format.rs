@@ -1,32 +1,55 @@
 use super::*;
-pub fn tactic_steps(trace: &check::Synthesis, open: bool) -> Vec<Value> {
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TacticCost {
+    pub calls: usize,
+    pub ticks: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TacticGoal {
+    pub kind: &'static str,
+    pub block: u32,
+    pub operands: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TacticStep {
+    pub goal: TacticGoal,
+    pub tactic: &'static str,
+    pub budget: TacticCost,
+    pub cost: TacticCost,
+    pub outcome: &'static str,
+    pub contributed: bool,
+    pub invariants: Vec<String>,
+}
+
+pub fn tactic_steps(trace: &check::Synthesis, open: bool) -> Vec<TacticStep> {
     trace
         .take()
         .into_iter()
-        .map(|s| {
-            json!({
-                "goal":{"kind":s.goal,"block":s.at.0,"operands":s.operands}, "tactic":s.tactic,
-                "budget":{"calls":s.budget.0,"ticks":s.budget.1}, "cost":{"calls":s.cost.0,"ticks":s.cost.1},
-                "outcome":s.outcome, "contributed":s.contributed && (!open || s.outcome == "witnessed"),
-                "invariants":s.invariants,
-            })
+        .map(|s| TacticStep {
+            goal: TacticGoal { kind: s.goal, block: s.at.0, operands: s.operands },
+            tactic: s.tactic,
+            budget: TacticCost { calls: s.budget.0, ticks: s.budget.1 },
+            cost: TacticCost { calls: s.cost.0, ticks: s.cost.1 },
+            outcome: s.outcome,
+            contributed: s.contributed && (!open || s.outcome == "witnessed"),
+            invariants: s.invariants,
         })
         .collect()
 }
 
-pub fn explain_steps(steps: &[Value]) -> String {
+pub fn explain_steps(steps: &[TacticStep]) -> String {
     let mut text = String::new();
     for step in steps {
         text += &format!(
             "\n  {}: {} ({} calls, {} ticks)",
-            step["tactic"].as_str().expect("tactic"),
-            step["outcome"].as_str().expect("outcome"),
-            step["cost"]["calls"],
-            step["cost"]["ticks"]
+            step.tactic, step.outcome, step.cost.calls, step.cost.ticks
         );
-        for clause in step["invariants"].as_array().expect("invariants") {
+        for clause in &step.invariants {
             text += "\n    ";
-            text += clause.as_str().expect("checked invariant");
+            text += clause;
         }
     }
     text

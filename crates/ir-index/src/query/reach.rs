@@ -133,7 +133,7 @@ impl Index {
             if f.machine().local_unresolved { unresolved.push(pc); }
             if f.local().unmodeled_here {
                 unsupported.push(pc);
-            } else if !f.local().unmodeled && f.diagnostics().iter().any(|d| d.starts_with("UnsupportedInstruction at ")) {
+            } else if !f.local().unmodeled && f.machine().discovery_unsupported {
                 discovery_unsupported.push(pc);
             }
         }

@@ -71,8 +71,12 @@ pub struct FunctionIdentity {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RetainedMachineEvidence {
     pub local_unresolved: bool,
+    /// True when discovery recorded an unsupported instruction outside the analyzed body.
+    pub discovery_unsupported: bool,
     /// Source PCs where discovery stopped at an indirect-analysis limit.
     pub indirect_analysis_limits: Vec<Pc>,
+    /// Typed local discovery/analysis blocker labels independent of optional diagnostic prose.
+    pub local_blockers: Vec<String>,
     /// True when the function entry lies in a linker PLT/linkage-stub section.
     pub linkage_stub: bool,
     pub effects: EffectFlags,
@@ -81,6 +85,36 @@ pub struct RetainedMachineEvidence {
     /// Every fact of the row that crosses such a call holds only if the
     /// declared bodies describe those functions.
     pub declared: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReturnSiteRecord {
+    pub pc: Pc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_bit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ReturnSiteRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            pc: Pc,
+            #[serde(default)]
+            link_bit: Option<bool>,
+            #[serde(default)]
+            rejection: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.link_bit.is_some() && wire.rejection.is_some() {
+            return Err(serde::de::Error::custom(
+                "return encoding cannot carry both link_bit and rejection",
+            ));
+        }
+        Ok(Self { pc: wire.pc, link_bit: wire.link_bit, rejection: wire.rejection })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +185,8 @@ pub struct LocalFacts {
     pub data_refs_truncated: bool,
     /// Omitted call argument tuples while fitting the archival row.
     pub call_args_truncated: bool,
+    /// Structured return-site encoding and rejection facts independent of diagnostic prose.
+    pub return_encodings: Vec<ReturnSiteRecord>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -874,5 +910,13 @@ mod tests {
         assert_eq!(decoded.component(), local.as_ref());
         assert_eq!(decoded.call_facts(), row.call_facts());
         Ok(())
+    }
+
+    #[test]
+    fn return_site_record_rejects_both_link_bit_and_rejection() {
+        let json = r#"{"pc":[0,4096],"link_bit":true,"rejection":"no_web"}"#;
+        let err = serde_json::from_str::<ReturnSiteRecord>(json)
+            .expect_err("mutually exclusive fields must fail decode");
+        assert!(err.to_string().contains("link_bit and rejection"), "{err}");
     }
 }

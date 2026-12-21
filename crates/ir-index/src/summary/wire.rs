@@ -10,8 +10,12 @@ use serde::{Deserializer, Serializer, de::Error};
 struct Machine {
     #[serde(default, skip_serializing_if = "is_false")]
     local_unresolved: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    discovery_unsupported: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     indirect_analysis_limits: Vec<Pc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_blockers: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     linkage_stub: bool,
     #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
@@ -87,6 +91,8 @@ struct Local {
     data_refs_truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     call_args_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    return_encodings: Vec<ReturnSiteRecord>,
 }
 
 #[derive(Serialize, Deserialize)]

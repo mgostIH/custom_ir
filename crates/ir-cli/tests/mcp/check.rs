@@ -180,7 +180,13 @@ fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
             fixture.edit_identity().name = name.into();
             fixture.edit_identity().blocks = 1;
             fixture.edit_identity().ops = 2;
-            *fixture.edit_diagnostics() = if ctx == 0 { vec!["return-site-encoding 0x1010/ctx0 conditional_link_bit=1".into()] } else { vec![] };
+            if ctx == 0 {
+                fixture.edit_local().return_encodings.push(ir_index::summary::ReturnSiteRecord {
+                    pc: Pc(0, 0x1010),
+                    link_bit: Some(true),
+                    rejection: None,
+                });
+            }
             fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
             fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord { block: Some(0), source, kind, origin: SiteOrigin::Field,
                 completeness: Completeness::Open, location: coordinate, reason: None, targets: vec![], evidence: Default::default() }]);

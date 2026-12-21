@@ -320,12 +320,7 @@ impl Facts {
         {
             return (Bucket::Local, Evidence { function: Some(call.target), pc: Some(call.source), ..evidence("unmodeled_here_in_direct_callee") });
         }
-        if let Some(d) = f.diagnostics().iter().map(String::as_str).chain(f.failure())
-            .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
-                && !crate::compact::diagnostics::reserved(d)
-                && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
-            .min()
-        {
+        if let Some(d) = f.machine().local_blockers.iter().map(String::as_str).min() {
             return (Bucket::Local, evidence(d));
         }
         if s.source.is_none() && f.delegation_truncated() { return (Bucket::Local, evidence("delegation_truncated_at_unsourced_site")); }
@@ -340,11 +335,6 @@ impl Facts {
         (Bucket::Opaque, evidence(if s.kind == SiteKind::IndirectJump { "residual_jump_without_receiver_evidence" }
             else { "no_attributable_v20_receiver_evidence" }))
     }
-}
-
-fn blocked(reason: &str) -> bool {
-    ["budget", "truncat", "capped", "incomplete_scan", "BlockLimit", "IndirectLimit", "Retypd", "retypd"]
-        .into_iter().any(|marker| reason.contains(marker))
 }
 
 fn report(index: &Index, limit: usize) -> Report<'_> {
@@ -849,13 +839,14 @@ mod tests {
             fixture.edit_identity().entry = Pc(0, 0x1000);
             fixture.edit_joined().indirect_sites = Some(vec![dispatch(0)]);
             *fixture.edit_diagnostics() = vec!["IndirectLimit at 0x1008".into(), "BlockLimit at 0x1010".into()];
+            fixture.edit_machine().local_blockers = vec!["IndirectLimit at 0x1008".into(), "BlockLimit at 0x1010".into()];
             fixture
         }], ..Default::default() };
         for json in [false, true] {
             let mut first = Vec::new();
             let mut second = Vec::new();
             write(&index, 5, json, &mut first)?;
-            index.functions[0].edit_diagnostics().reverse();
+            index.functions[0].edit_diagnostics().clear();
             write(&index, 5, json, &mut second)?;
             assert_eq!(first, second);
             assert!(String::from_utf8_lossy(&first).contains("BlockLimit at 0x1010"));

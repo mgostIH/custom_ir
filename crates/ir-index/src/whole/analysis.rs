@@ -213,6 +213,9 @@ impl Context<'_, '_, '_, '_> {
                         .map_err(|error| error.to_string())?;
                     analysis_times.partial_regions.extend(fs.keys().copied());
                     type_budget = Some(format!("partial types: {error}; type constraints omitted"));
+                    for &i in members {
+                        catalog[i].analysis.machine.local_blockers.push(format!("partial types: {error}; type constraints omitted"));
+                    }
                     Ok(analysis)
                 }
                 other => other,
@@ -360,8 +363,12 @@ impl Context<'_, '_, '_, '_> {
                     }
                     summary.identity.name = std::mem::take(&mut item.analysis.identity.name);
                     summary.machine.local_unresolved = item.analysis.machine.local_unresolved;
+                    summary.machine.discovery_unsupported = item.analysis.machine.discovery_unsupported;
                     summary.machine.linkage_stub = item.analysis.machine.linkage_stub;
                     summary.machine.indirect_analysis_limits = std::mem::take(&mut item.analysis.machine.indirect_analysis_limits);
+                    summary.machine.local_blockers.extend(std::mem::take(&mut item.analysis.machine.local_blockers));
+                    summary.machine.local_blockers.sort_unstable();
+                    summary.machine.local_blockers.dedup();
                     summary.machine.declared |= is_declared(a);
                     summary.sites.observations = observations;
                     summary.notes.0.append(&mut item.analysis.notes.0);

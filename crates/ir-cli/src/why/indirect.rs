@@ -150,5 +150,5 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         }
     }
     let linked_targets = ir_index::display::linked_targets(row, &function.joined().calls, &snapshot.linked_dispatch).collect();
-    Ok(Report { body: report, encoding, linked_targets, shape_offsets: row.writer_uses_shape_offset() })
+    Ok(Report { body: report, encoding, linked_targets, shape_offsets: row.writer_uses_shape_offset(), tactics: None })
 }

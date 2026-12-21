@@ -22,27 +22,46 @@ pub(crate) mod replay;
 
 /// Guard decisions are observations of the bound invocation snapshot. They
 /// never authorize a rewrite or provide a concrete execution witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardDischarge {
+    Original,
+    Proved,
+    ResidualRequired,
+    Unknown,
+}
+
+impl GuardDischarge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Proved => "proved",
+            Self::ResidualRequired => "residual_required",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 pub struct CallGuard {
-    pub discharge: &'static str,
+    pub discharge: GuardDischarge,
     pub constants: Vec<Option<u64>>,
     pub zero_possible: Vec<Option<bool>>,
 }
 pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,String> {
     let binding = scope.calls.and_then(|p| p.site(block)).ok_or("no checked call at site")?;
-    let mut result = CallGuard { discharge:"original", constants: vec![], zero_possible: vec![] };
+    let mut result = CallGuard { discharge: GuardDischarge::Original, constants: vec![], zero_possible: vec![] };
     if binding.relation().is_none() { return Ok(result); }
     let regs = binding.guards().iter().map(|&(r,w,..)| (r,w)).collect::<Vec<_>>();
     let Encode::Projected(p) = path::encode_observation(scope,Site::Term(block),&[],&regs,false,None)? else {
-        result.discharge = "unknown";
+        result.discharge = GuardDischarge::Unknown;
         return Ok(result);
     };
     let mut q = Queries::from_budget(p.solver,p.query_budget);
     let pre = binding.guard(q.terms(),p.outputs.iter().copied());
     let no = q.terms().not(pre);
     result.discharge = match q.solve(&[p.guard,no])? {
-        Answer::Unsat => "proved",
-        Answer::Unknown(_) => "unknown",
-        Answer::Sat(_) => "residual_required",
+        Answer::Unsat => GuardDischarge::Proved,
+        Answer::Unknown(_) => GuardDischarge::Unknown,
+        Answer::Sat(_) => GuardDischarge::ResidualRequired,
     };
     for (&word,&(_,width)) in p.outputs.iter().zip(&regs) {
         result.constants.push(q.terms().bv_value(word).map(|v|v.low_u64()));

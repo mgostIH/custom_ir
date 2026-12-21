@@ -209,6 +209,7 @@ pub(crate) struct Report {
     encoding: Option<ir_index::display::ReturnEncoding>,
     linked_targets: std::collections::BTreeSet<Pc>,
     shape_offsets: bool,
+    tactics: Option<(&'static str, Vec<claim::TacticStep>)>,
 }
 
 impl Report {
@@ -266,6 +267,7 @@ pub(crate) fn bound(
         }).transpose()?;
         let open = subject.control_issue();
         let query = claim::QueryLimits {limits, budget:Some(budget), replay_steps:(replay!=0).then_some(replay), synthesize,..Default::default()};
+        let mut tactics = None;
         let (observations, note) = match request.kind {
             Kind::L3 => unreachable!("dual recovery above"),
             Kind::GuardedReturn => {
@@ -289,8 +291,9 @@ pub(crate) fn bound(
                         (0..=u16::MAX).map_while(|id| arch.register(RegId(id)))
                             .find(|r| r.name.strip_prefix('$') == Some(value)).map_or(value, |r| r.name)
                     } else { value };
-                    let row = claim::explain_bounds(subject,at,value,query)?;
-                    (vec![row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
+                    let explained = claim::explain_bounds(subject,at,value,query)?;
+                    tactics = explained.tactics;
+                    (vec![explained.row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
                 }
                 _ => {
                     (claim::explain_pruning(subject,at,query)?, "Independent check-subject pruning is not the presentation rewrite. Only edges with a feasible exact projection and an UNSAT alternative are reported. This does not prove that the target block is unreachable by other edges.")
@@ -298,7 +301,7 @@ pub(crate) fn bound(
             },
         };
         let frame = subject.prepared.frame().map_or(FrameContract::StrictFlatMemory, |frame| frame.contract());
-        Ok(json!({"schema":"custom-ir-why-v1", "kind":request.kind.name(), "target":target,
+        Ok((json!({"schema":"custom-ir-why-v1", "kind":request.kind.name(), "target":target,
             "function":subject.label, "entry":subject.entry.map(Pc::from), "image_sha1":image.image.digest(),
             "contract":{"isa":isa, "abi":abi_name, "frame":format!("{frame:?}"),
                 "ordinary_ram":ordinary_ram, "immutable_image_reads":!subject.prepared.readonly().is_empty(),
@@ -309,8 +312,8 @@ pub(crate) fn bound(
                 "open_cfg_linked_target":open.and_then(|cause| cause.call).filter(|call| call.original_target != call.linked_target)
                     .map(|call| Pc::from(call.linked_target))},
             "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at, subject.calls.is_some())), 
-            "observations":observations, "note":note}))
-    }).map(Report::live)
+            "observations":observations, "note":note}), tactics))
+    }).map(|(body, tactics)| Report { tactics, ..Report::live(body) })
 }
 
 fn abi_name(image: &Image) -> (&'static str, &'static str) {
@@ -561,8 +564,8 @@ pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat
                             writeln!(out, "    structural refinement: {}; UNSAT refinement: {}",
                                 projection["structural_refinement"], projection["unsat_refinement"])?;
                         }
-                        if let Some(steps) = row["tactics"].as_array() {
-                            writeln!(out, "    Synthesis ({}):{}", row["tactics_scope"].as_str().unwrap_or(scope), check::explain_steps(steps))?;
+                        if let Some((tactics_scope, steps)) = &explanation.tactics {
+                            writeln!(out, "    Synthesis ({tactics_scope}):{}", check::explain_steps(steps))?;
                         }
                         if !row["witnessed_values"].is_null() { writeln!(out, "    replayed values: {}", row["witnessed_values"])?; }
                         if !row["rejected_target"].is_null() { writeln!(out, "    rejected edge to bb{} (PC {})", row["rejected_target"], row["rejected_target_pc"])?; }

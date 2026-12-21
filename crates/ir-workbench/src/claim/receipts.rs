@@ -178,15 +178,19 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
         vec![Site::Term(block)], Property::GuardComplement, limits.ranges,
     );
     let evidence = match guard.discharge {
-        "proved" => Evidence::Universal(Property::GuardComplement),
-        _ => Evidence::Incomplete(Failure::Unsupported(format!("call guard: {}",guard.discharge))),
+        check::GuardDischarge::Proved => Evidence::Universal(Property::GuardComplement),
+        check::GuardDischarge::Original
+        | check::GuardDischarge::ResidualRequired
+        | check::GuardDischarge::Unknown => {
+            Evidence::Incomplete(Failure::Unsupported(format!("call guard: {}", guard.discharge.as_str())))
+        }
     };
     let decision = decide(stmt,"guard_unsat_complement",json!({}),evidence,&control)?;
     let reach = ReachabilityResult::new(SiteReachability::Undetermined,false,None,&control);
     let mut row = record(&decision,&reach,true);
-    row["discharge"] = guard.discharge.into();
-    if control.issue().is_some() && guard.discharge == "proved" {
-        row["lifted_cfg"]["discharge"] = guard.discharge.into();
+    row["discharge"] = guard.discharge.as_str().into();
+    if control.issue().is_some() && guard.discharge == check::GuardDischarge::Proved {
+        row["lifted_cfg"]["discharge"] = guard.discharge.as_str().into();
     }
     row["entry_values"] = guard.constants.into();
     row["zero_possible"] = guard.zero_possible.into();

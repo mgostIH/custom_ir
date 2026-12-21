@@ -371,11 +371,11 @@ impl ReachabilityResult {
 }
 
 pub struct QueryTelemetry {
-    pub(super) steps: Vec<Value>,
+    pub(super) steps: Vec<TacticStep>,
     pub(super) work: (usize, u64),
 }
 impl QueryTelemetry {
-    pub fn steps(&self) -> &[Value] {
+    pub fn steps(&self) -> &[TacticStep] {
         &self.steps
     }
     pub fn work(&self) -> (usize, u64) {

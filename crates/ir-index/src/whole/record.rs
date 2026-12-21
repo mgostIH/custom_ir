@@ -739,6 +739,7 @@ pub(super) fn summarize(
         }
         let delegation_truncated = region.delegation_truncated.contains_key(&entry) || exported != 0
             || omitted != 0 || delegated_accesses.len() != selected;
+        let mut return_encodings = Vec::new();
         if let Some(sites) = sources.get(&entry) {
             for (n, body) in f.blocks.iter().enumerate() {
                 let block = BlockId(n as u32);
@@ -748,10 +749,17 @@ pub(super) fn summarize(
                 // immediately preceding matching POP and a reaching LR save.
                 if !(crate::display::ReturnEncoding::is_native(abi, inst)
                     || frame.return_causes.contains_key(&block) && pop_bx(abi, inst, sites)) { continue; }
-                let mut line = format!("return-site-encoding {}", Pc::from(inst.address));
+                let pc = Pc::from(inst.address);
+                let mut line = format!("return-site-encoding {pc}");
                 let reason = frame.return_rejections.get(&block).copied();
+                let link_bit = if reason.is_none() { frame.fixed_return_link_bit(block) } else { None };
+                return_encodings.push(crate::summary::ReturnSiteRecord {
+                    pc,
+                    link_bit,
+                    rejection: reason.map(str::to_owned),
+                });
                 if let Some(reason) = reason { let _ = write!(line, " return-reject {reason}"); }
-                else if let Some(bit) = frame.fixed_return_link_bit(block) { let _ = write!(line, " conditional_link_bit={}", u8::from(bit)); }
+                else if let Some(bit) = link_bit { let _ = write!(line, " conditional_link_bit={}", u8::from(bit)); }
                 if let Some((seed, point)) = frame.return_causes.get(&block).copied().or_else(||
                     matches!(reason, Some("escaping_return_slot" | "argument_conflict" | "floor_above_slot"))
                         .then_some(frame.return_escape).flatten()) {
@@ -765,8 +773,12 @@ pub(super) fn summarize(
                 diagnostics.push(line);
             }
         }
+        return_encodings.sort_unstable_by_key(|r| (r.pc, r.link_bit, r.rejection.clone()));
+        let mut layout_blockers = Vec::new();
         if let Some(error) = &layout_budget {
-            diagnostics.push(format!("partial types: {error}; layouts omitted"));
+            let note = format!("partial types: {error}; layouts omitted");
+            layout_blockers.push(note.clone());
+            diagnostics.push(note);
         }
         let mut regular_accesses: Vec<_> = [(false, &local.memory_reads), (true, &local.memory_writes)].into_iter()
             .flat_map(|(write, regions)| regions.iter().filter_map(move |r| {
@@ -814,6 +826,7 @@ pub(super) fn summarize(
                     guarded: local.guarded,
                     range_specialized: local.range_specialized,
                 },
+                local_blockers: layout_blockers,
                 ..Default::default()
             },
             local: LocalFacts {
@@ -845,6 +858,7 @@ pub(super) fn summarize(
                 unknown_causes: local.unknown_causes,
                 unknown_sites: cause_sites(sources, entry, &local.cause_sites),
                 effects_mode,
+                return_encodings,
                 ..Default::default()
             },
             transfers: Transfers {

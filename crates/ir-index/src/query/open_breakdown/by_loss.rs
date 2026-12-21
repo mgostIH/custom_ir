@@ -25,23 +25,31 @@ fn note_keys(site: &IndirectRecord) -> impl Iterator<Item = NoteKey> {
         .map(|pc| NoteKey::Return(address(pc))))
 }
 
-fn return_encoding<'a>(site: &IndirectRecord, proved: impl FnOnce(Address) -> bool,
-    marker: impl FnOnce(NoteKey) -> Option<&'a str>) -> Option<ReturnEncoding> {
+fn return_encoding(
+    site: &IndirectRecord,
+    proved: impl FnOnce(Address) -> bool,
+    record: impl FnOnce(Address) -> Option<(Option<bool>, bool)>,
+) -> Option<ReturnEncoding> {
     let pc = address(site.source.filter(|_| site.kind == SiteKind::IndirectJump)?);
     if proved(pc) { return Some(ReturnEncoding::Machine); }
-    let link_bit = match marker(NoteKey::Return(pc))?.split_ascii_whitespace().next() {
-        Some("conditional_link_bit=0") => Some(false),
-        Some("conditional_link_bit=1") => Some(true),
-        _ => None,
-    };
+    let (link_bit, _rejected) = record(pc)?;
     Some(ReturnEncoding::Native { link_bit })
 }
 
 impl PublishedSummary {
     /// A proved return takes precedence even if its native encoding was recorded too.
     pub fn site_return_encoding(&self, site: &IndirectRecord) -> Option<ReturnEncoding> {
-        return_encoding(site, |pc| self.local().machine_return_sites.contains(&Pc(pc.0, pc.1)),
-            |key| self.diagnostics().iter().filter_map(|line| note(line)).find_map(|(k, rest)| (k == key).then_some(rest)))
+        return_encoding(
+            site,
+            |pc| self.local().machine_return_sites.contains(&Pc(pc.0, pc.1)),
+            |pc| {
+                self.local()
+                    .return_encodings
+                    .iter()
+                    .find(|rec| address(rec.pc) == pc)
+                    .map(|rec| (rec.link_bit, rec.rejection.is_some()))
+            },
+        )
     }
 
     /// A marker belongs to its original site, not every transfer in this body.
@@ -58,6 +66,7 @@ impl PublishedSummary {
 struct Diagnostics<'a> {
     losses: HashMap<(Option<Address>, Option<u32>, SiteKind), &'a FlowLoss>,
     notes: HashMap<NoteKey, Vec<(usize, &'a str)>>,
+    encodings: HashMap<Address, &'a crate::summary::ReturnSiteRecord>,
     proved: HashSet<Address>,
 }
 
@@ -65,13 +74,17 @@ impl<'a> Diagnostics<'a> {
     fn index(f: &'a PublishedSummary, examples: bool) -> Self {
         let mut out = Self::default();
         out.proved.extend(f.local().machine_return_sites.iter().copied().map(address));
+        for rec in &f.local().return_encodings {
+            out.encodings.entry(address(rec.pc)).or_insert(rec);
+        }
         for loss in &f.joined().flow_losses {
             out.losses.entry((loss.source.map(address), loss.block, loss.kind)).or_insert(loss);
         }
-        for (i, line) in f.diagnostics().iter().enumerate() {
-            if let Some((key, reason)) = note(line) && (examples || matches!(key, NoteKey::Return(_))) {
-                let notes = out.notes.entry(key).or_default();
-                if !reason.is_empty() { notes.push((i, reason)); }
+        if examples {
+            for (i, line) in f.diagnostics().iter().enumerate() {
+                if let Some((key, reason)) = note(line) && !reason.is_empty() {
+                    out.notes.entry(key).or_default().push((i, reason));
+                }
             }
         }
         out
@@ -85,8 +98,11 @@ impl<'a> Diagnostics<'a> {
 }
 
 fn shape(diagnostics: &Diagnostics<'_>, s: &IndirectRecord, imports: &BTreeSet<u64>) -> &'static str {
-    if let Some(encoding) = return_encoding(s, |pc| diagnostics.proved.contains(&pc),
-        |key| diagnostics.notes.get(&key).map(|notes| notes.first().map_or("", |&(_, reason)| reason))) {
+    if let Some(encoding) = return_encoding(
+        s,
+        |pc| diagnostics.proved.contains(&pc),
+        |pc| diagnostics.encodings.get(&pc).map(|rec| (rec.link_bit, rec.rejection.is_some())),
+    ) {
         return encoding.label();
     }
     if s.evidence.slot.is_some() { return "vptr_slot"; }
@@ -171,8 +187,8 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
             let blocker = frontier.map(|l| l.blocker);
             let key = Key {
                 return_rejection: s.source.filter(|_| s.kind == SiteKind::IndirectJump)
-                    .and_then(|pc| diagnostics.notes.get(&NoteKey::Return(address(pc))))
-                    .and_then(|notes| notes.first()?.1.strip_prefix("return-reject ")?.split_ascii_whitespace().next()),
+                    .and_then(|pc| diagnostics.encodings.get(&address(pc)))
+                    .and_then(|rec| rec.rejection.as_deref()),
                 transfer_shape: shape(&diagnostics, s, &imports), blocker,
                 receiver_kind: receiver_kind(frontier.and_then(|l| l.receiver.as_deref())),
                 owner_relation: frontier.map_or("absent", |l| if l.owner == f.entry { "consumer" } else { "frontier" }),

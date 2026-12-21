@@ -61,7 +61,8 @@ pub(super) fn report_queries(
         }
         if let Some(file) = &mut telemetry {
             for step in result.telemetry().steps() {
-                writeln!(file, "{step}").map_err(|e| e.to_string())?;
+                serde_json::to_writer(&mut *file, step).map_err(|e| e.to_string())?;
+                writeln!(file).map_err(|e| e.to_string())?;
             }
         }
         writeln!(out, "{}", result.detail()).map_err(|e| e.to_string())?;

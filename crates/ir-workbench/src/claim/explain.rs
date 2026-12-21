@@ -67,12 +67,17 @@ fn reachability(
     })
 }
 
+pub struct BoundsExplanation {
+    pub row: Value,
+    pub tactics: Option<(&'static str, Vec<TacticStep>)>,
+}
+
 pub fn explain_bounds(
     subject: &MachineSubject<'_>,
     at: BlockId,
     selector: &str,
     limits: QueryLimits<'_>,
-) -> Result<Value, String> {
+) -> Result<BoundsExplanation, String> {
     if !selector.trim().starts_with('%') {
         subject.require_registers(false)?;
     }
@@ -190,12 +195,17 @@ pub fn explain_bounds(
 
     let Value::Object(metadata) = metadata else { unreachable!("bounds metadata") };
     row.as_object_mut().expect("record").extend(metadata);
-    if limits.synthesize {
+    let tactics = if limits.synthesize {
         let scoped_out = incomplete || !matches!(control, ControlAssessment::Closed(_));
-        row["tactics"] = tactic_steps(&trace, scoped_out).into();
-        row["tactics_scope"] = json!(if scoped_out { "lifted_cfg" } else { "machine" });
-    }
-    Ok(row)
+        let steps = tactic_steps(&trace, scoped_out);
+        let scope = if scoped_out { "lifted_cfg" } else { "machine" };
+        row["tactics"] = json!(steps);
+        row["tactics_scope"] = json!(scope);
+        Some((scope, steps))
+    } else {
+        None
+    };
+    Ok(BoundsExplanation { row, tactics })
 }
 
 pub fn explain_pruning(

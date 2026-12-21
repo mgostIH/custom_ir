@@ -763,13 +763,32 @@ fn catalog_loop(
                 DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::UnsupportedInstruction | DiagnosticKind::InvalidTarget
                 | DiagnosticKind::FunctionLimit | DiagnosticKind::BlockLimit);
+            if d.kind == DiagnosticKind::UnsupportedInstruction {
+                item.analysis.machine.discovery_unsupported = true;
+            }
             if d.kind == DiagnosticKind::IndirectAnalysisLimit {
                 item.analysis.machine.indirect_analysis_limits.push(d.source.into());
             }
-            item.analysis.notes.0.push(diagnostic_message(d));
+            let is_local_blocker = matches!(
+                d.kind,
+                DiagnosticKind::BlockLimit
+                    | DiagnosticKind::IndirectLimit
+                    | DiagnosticKind::IndirectAnalysisLimit
+                    | DiagnosticKind::ResolverStopped(
+                        ir_analysis::discover::ResolverStop::BudgetExhausted
+                            | ir_analysis::discover::ResolverStop::TargetLimit
+                    )
+            );
+            let message = diagnostic_message(d);
+            if is_local_blocker {
+                item.analysis.machine.local_blockers.push(message.clone());
+            }
+            item.analysis.notes.0.push(message);
         }
         item.analysis.machine.indirect_analysis_limits.sort_unstable();
         item.analysis.machine.indirect_analysis_limits.dedup();
+        item.analysis.machine.local_blockers.sort_unstable();
+        item.analysis.machine.local_blockers.dedup();
     }
     Ok((catalog, rejected_seeds, seeded))
 }

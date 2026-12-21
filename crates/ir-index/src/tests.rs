@@ -2613,11 +2613,17 @@ fn transitive_effects_warn_about_discovery_only_unsupported_instructions() -> Re
     let mut index = call_graph();
     let leaf = &mut index.functions[2];
     leaf.edit_machine().local_unresolved = true;
+    leaf.edit_machine().discovery_unsupported = true;
     leaf.edit_diagnostics().push("UnsupportedInstruction at 0x3008/ctx1 -> 0x3100/ctx1".into());
     let index = Index::read(wire(&index).as_slice())?;
     let report = reach(&index, "--transitive-effects", "Top", None, None)?;
     assert!(report.contains("discovery reported an unsupported instruction outside the analyzed body of 1 function: Leaf@0x3000/ctx1\n"), "{report}");
     assert!(!report.contains("an instruction the lifter does not model is in the body"), "{report}");
+    // Clearing optional diagnostic prose must not change the typed classification.
+    let mut stripped = index;
+    stripped.functions[2].edit_diagnostics().clear();
+    let stripped_report = reach(&stripped, "--transitive-effects", "Top", None, None)?;
+    assert_eq!(report, stripped_report);
     Ok(())
 }
 #[test]

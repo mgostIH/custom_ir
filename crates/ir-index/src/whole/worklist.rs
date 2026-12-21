@@ -361,8 +361,13 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                     let note = format!("SCC fallback: the joint analysis of {} mutually recursive functions failed ({error}); \
                         retried alone with calls to other members of the cycle treated as unknown calls", members.len());
                     for &i in &members {
-                        if let Some(row) = st.rows.get_mut(&addresses[i]) { row.notes.0.push(note.clone()); }
-                        else { st.catalog[i].analysis.notes.0.push(note.clone()); }
+                        if let Some(row) = st.rows.get_mut(&addresses[i]) {
+                            row.machine.local_blockers.push(note.clone());
+                            row.notes.0.push(note.clone());
+                        } else {
+                            st.catalog[i].analysis.machine.local_blockers.push(note.clone());
+                            st.catalog[i].analysis.notes.0.push(note.clone());
+                        }
                         for &j in edges[i].iter().filter(|&&j| component(j) == component_id) {
                             st.scc_uses.entry(addresses[j]).or_default().incomplete = true;
                         }

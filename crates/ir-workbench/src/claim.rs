@@ -115,13 +115,16 @@ mod tests;
 
 use cfg::{check_alignment, query_block, return_blocks};
 pub use cfg::{check_alignment_at, pc_site};
-pub use comparison::{AxiomSubject, ComparisonBody, Originals, PropertySummary, compare, compare_axioms, compare_properties};
+pub use comparison::{
+    AxiomSubject, CompareVerdict, Comparison, ComparisonBody, Originals, PropertySummary,
+    compare, compare_axioms, compare_properties,
+};
 use control::{ControlAssessment, ControlInventory, PremiseSet, assess_control};
 pub use control::{ControlIssue, OpenControlReason, Premise, machine_return};
 pub use decision::*;
-pub use explain::{explain_bounds, explain_pruning};
+pub use explain::{BoundsExplanation, explain_bounds, explain_pruning};
 use format::{bounds as render_bounds, literal, shown_block, tactic_steps, witness_entry};
-pub use format::{explain_steps, hex, witness_json};
+pub use format::{TacticCost, TacticGoal, TacticStep, explain_steps, hex, witness_json};
 use parse::{AssertionAtom, Operand2, assertion, dependence_input, register, register_name, resolve_operand, site};
 pub use prepare::{
     AuditMemory, MachineMemory, MachinePreparation, PreparationError, audit_boot_ranges, index_placement, prepare_machine,

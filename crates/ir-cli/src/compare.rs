@@ -247,8 +247,38 @@ fn bound(image: &Image) -> BoundImage<'_, '_> {
 
 fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }
 
+enum QuerySide {
+    Checked {
+        report: Value,
+        summary: Option<claim::PropertySummary>,
+    },
+    ReceiptRefusal(Value),
+    Error(String),
+}
+
+impl QuerySide {
+    fn into_report(self) -> Value {
+        match self {
+            Self::Checked { report, .. } | Self::ReceiptRefusal(report) => report,
+            Self::Error(reason) => json!({"verdict":"error","error":reason}),
+        }
+    }
+    fn summary(&self) -> Option<&claim::PropertySummary> {
+        match self {
+            Self::Checked { summary, .. } => summary.as_ref(),
+            Self::ReceiptRefusal(_) | Self::Error(_) => None,
+        }
+    }
+    fn refusal_report(&self) -> Option<&Value> {
+        match self {
+            Self::ReceiptRefusal(report) => Some(report),
+            Self::Checked { .. } | Self::Error(_) => None,
+        }
+    }
+}
+
 impl Source {
-    fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<(Value,Option<claim::PropertySummary>), String> {
+    fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<QuerySide, String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         let request = CheckRequest::new(std::slice::from_ref(query), settings, TextFormat::Json);
@@ -261,14 +291,14 @@ impl Source {
                 let package = receipts.zip(raw);
                 let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,Some(raw),None)).transpose() {
                     Ok(session) => session,
-                    Err(why) => return Ok((receipt_refusal(which, &why),None)),
+                    Err(why) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                 };
                 let mut bound = bound(&img);
                 bound.receipts = session.as_ref();
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, target.root(&img)?, request, None) {
                     Ok(result) => result,
-                    Err(check::AnalysisError::Receipt(why)) => return Ok((receipt_refusal(which, &why),None)),
+                    Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                     Err(check::AnalysisError::Message(reason)) => return Err(reason),
                 }
             }
@@ -280,7 +310,7 @@ impl Source {
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
                 let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, None, None)).transpose() {
                     Ok(session) => session,
-                    Err(why) => return Ok((receipt_refusal(which, &why),None)),
+                    Err(why) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                 };
                 let mut bound = bound(&img);
                 bound.cartridge = Some(&cart);
@@ -289,17 +319,17 @@ impl Source {
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, root, request, None) {
                     Ok(result) => result,
-                    Err(check::AnalysisError::Receipt(why)) => return Ok((receipt_refusal(which, &why),None)),
+                    Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                     Err(check::AnalysisError::Message(reason)) => return Err(reason),
                 }
             }
         };
         let summary = match status { check::ReportStatus::Verdict(_,summary)=>summary,check::ReportStatus::QueryError(_)=>None };
-        Ok((serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,summary))
+        Ok(QuerySide::Checked { report: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, summary })
     }
 
     fn with_prepared(self, which: &str, table: Option<&str>, contract: Contract<'static>,
-        f: impl FnOnce(Subject<'_, '_>, Contract<'static>) -> Result<Value, String>) -> Result<Value, String> {
+        f: impl FnOnce(Subject<'_, '_>, Contract<'static>) -> Result<claim::Comparison, String>) -> Result<claim::Comparison, String> {
         match self {
             Self::Ir((function, _)) => {
                 let label = format!("standalone IR (@{})", function.name);
@@ -317,7 +347,7 @@ impl Source {
                         let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None)
                             .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
-                            Err(reason) => return Ok(receipt_refusal(which, &reason)),
+                            Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
                         };
                         f(Subject { label:&subject.label, body:ComparisonBody::Originals(&calls),side, applications },contract)
                     } else {
@@ -342,7 +372,7 @@ impl Source {
                         let (calls, applications) = match check::Session::load(Path::new(&dir), &img, None, None)
                             .and_then(|session| session.ram(&img, entry, ir_sat::receipt::RamHost::Comparison(&contract, &side))) {
                             Ok(value) => value,
-                            Err(reason) => return Ok(receipt_refusal(which, &reason)),
+                            Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
                         };
                         f(Subject { label: &subject.label, body:ComparisonBody::Originals(&calls),side, applications }, contract)
                     } else {
@@ -496,50 +526,67 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
         [Source::Gba(..), Source::Gba(..)] => true,
         _ => false,
     };
-    let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
-        else if let Some((kind, expression)) = property { property_report(sources, kind, expression) }
-        else if left_ax.is_some() || right_ax.is_some() { compare_with_axioms_cli(sources, &o, left_ax, right_ax)? }
-        else { behavioral(sources, &o)? };
+    let comparison = if !matched {
+        claim::Comparison::new(claim::CompareVerdict::Unknown, unknown("contract", "subject kind, ABI or signature mismatch"))
+    } else if let Some((kind, expression)) = property {
+        property_report(sources, kind, expression)
+    } else if left_ax.is_some() || right_ax.is_some() {
+        compare_with_axioms_cli(sources, &o, left_ax, right_ax)?
+    } else {
+        behavioral(sources, &o)?
+    };
+    let stage = if property.is_some() { "property" } else { "behavior" };
+    let verdict = comparison.verdict;
+    let mut report = comparison.report;
+    report["verdict"] = verdict.as_str().into();
     report["format"] = FORMAT.into();
-    report["stage"] = if property.is_some() { "property" } else { "behavior" }.into();
-    let verdict = report["verdict"].as_str().expect("verdict");
-    let code = match verdict { "Equivalent" | "Agreement" => 0, "Unknown" => 2, _ => 1 };
+    report["stage"] = stage.into();
+    let code = verdict.exit_code();
     if o.format == TextFormat::Json {
         serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
     } else {
-        writeln!(out, "{verdict} ({})", report["stage"].as_str().expect("stage")).map_err(|e| e.to_string())?;
-        for (k, v) in report.as_object().expect("report") {
-            if !matches!(k.as_str(), "format" | "stage" | "verdict") { writeln!(out, "{k}: {v}").map_err(|e| e.to_string())?; }
+        writeln!(out, "{} ({stage})", verdict.as_str()).map_err(|e| e.to_string())?;
+        if let Some(obj) = report.as_object() {
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "format" | "stage" | "verdict") {
+                    writeln!(out, "{k}: {v}").map_err(|e| e.to_string())?;
+                }
+            }
         }
     }
     Ok(code)
 }
 
-fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> Value {
+fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> claim::Comparison {
     let widths = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => match compare::register_widths([a, b]) {
             Ok(bank) => Some(bank),
-            Err(reason) => return unknown("contract", &reason),
+            Err(reason) => return claim::Comparison::new(claim::CompareVerdict::Unknown, unknown("contract", &reason)),
         },
         _ => None, // Machine subjects already share one architectural ABI.
     };
-    let error = |reason: &str| json!({"verdict":"error","error":reason});
-    let [(l,left_summary),(r,right_summary)] = match kind.parse(None, expression) {
+    let [left_side, right_side] = match kind.parse(None, expression) {
         Ok(query) => {
             let [left, right] = sources;
-            [("left", left), ("right", right)].map(|(side,source)| source.query(side,&query).unwrap_or_else(|reason| (error(&reason),None)))
+            [("left", left), ("right", right)].map(|(side, source)| {
+                source.query(side, &query).unwrap_or_else(QuerySide::Error)
+            })
         }
-        Err(reason) => [(error(&reason),None), (error(&reason),None)],
+        Err(reason) => [QuerySide::Error(reason.clone()), QuerySide::Error(reason)],
     };
-    let mut report = [&l,&r].into_iter().find(|v| v["blocker"]["kind"] == "receipt")
-        .cloned().unwrap_or_else(|| claim::compare_properties(kind,left_summary.as_ref(),right_summary.as_ref()));
+    let mut comparison = left_side
+        .refusal_report()
+        .or_else(|| right_side.refusal_report())
+        .map(|refusal| claim::Comparison::new(claim::CompareVerdict::Unknown, refusal.clone()))
+        .unwrap_or_else(|| claim::compare_properties(kind, left_side.summary(), right_side.summary()));
     let query_name = match kind {
         CheckKind::Reach => "--reach",
         CheckKind::Bounds => "--bounds",
         CheckKind::Assert => "--assert",
         CheckKind::DependsOn | CheckKind::Sink => unreachable!("compare supports reach, bounds, and assertions"),
     };
+    let report = &mut comparison.report;
     report["contract"] = json!({
         "query":query_name, "expression":expression, "scope":"independent check verdicts only; no relational claim",
         "host":{"model":"check_byte_ram","canonical_48":false,
@@ -547,9 +594,9 @@ fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> V
             "immutable_store":"immutable bytes unchanged without faulting on immutability; other bytes updated"}
     });
     if let Some(bank) = widths { report["contract"]["register_widths"] = json!(bank); }
-    report["left"] = l;
-    report["right"] = r;
-    report
+    report["left"] = left_side.into_report();
+    report["right"] = right_side.into_report();
+    comparison
 }
 
 fn compare_with_axioms_cli(
@@ -557,7 +604,7 @@ fn compare_with_axioms_cli(
     o: &Options,
     left_ax: Option<&str>,
     right_ax: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<claim::Comparison, String> {
     use ir_core::ast::{Bits, Width};
     use ir_sat::spec::{
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
@@ -736,7 +783,7 @@ fn compare_with_axioms_cli(
     claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits)
 }
 
-fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
+fn behavioral(sources: [Source; 2], o: &Options) -> Result<claim::Comparison, String> {
     if !o.ram.is_empty() || !o.init_reg.is_empty() {
         return Err("--ram and --init-reg are currently supported with --axioms comparisons only".into());
     }
@@ -784,24 +831,27 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     }))
 }
 
-fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<Value, String> {
+fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<claim::Comparison, String> {
     let describe = |s:&Subject<'_, '_>| json!({"label":s.label,
         "applications":s.applications,
         "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.body.function().to_string().as_bytes())),
         "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))});
     let subjects = [describe(&l),describe(&r)];
     c.sides = [l.side, r.side];
-    let mut report = match claim::compare(l.body,r.body,&mut c,limits)? {
+    let (verdict, mut report) = match claim::compare(l.body,r.body,&mut c,limits)? {
             Verdict::Equivalent(proof) => {
                 let proof = match proof {
                     Proof::Complete => json!({"method":"complete_paths"}),
                     Proof::Specialized { residual_blocks } => json!({"method":"specialized_complete_paths","residual_blocks":residual_blocks}),
                     Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
                 };
-                json!({"verdict":"Equivalent","proof":proof})
+                (claim::CompareVerdict::Equivalent, json!({"verdict":"Equivalent","proof":proof}))
             }
-            Verdict::Divergent(w) => divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
-            Verdict::Unknown { kind, reason } => unknown(kind, &reason),
+            Verdict::Divergent(w) => (
+                claim::CompareVerdict::Divergent,
+                divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
+            ),
+            Verdict::Unknown { kind, reason } => (claim::CompareVerdict::Unknown, unknown(kind, &reason)),
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({
@@ -828,7 +878,7 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
             }})),
         "limits":{"blocks_per_segment":limits.max_blocks,"states_per_segment":limits.max_states,"ticks":limits.max_ticks,"gates":limits.max_gates}
     });
-    Ok(report)
+    Ok(claim::Comparison::new(verdict, report))
 }
 
 fn bits(b: &Bits) -> Value { json!({"width_bits":b.width(),"value":b.to_string()}) }

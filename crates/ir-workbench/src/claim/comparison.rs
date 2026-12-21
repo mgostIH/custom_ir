@@ -24,39 +24,100 @@ impl CheckResult {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum CompareVerdict {
+    Equivalent,
+    Agreement,
+    Divergent,
+    DifferentBounds,
+    DifferentOuterBounds,
+    BothFailed,
+    LeftFailed,
+    RightFailed,
+    Unknown,
+}
+
+impl CompareVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Equivalent => "Equivalent",
+            Self::Agreement => "Agreement",
+            Self::Divergent => "Divergent",
+            Self::DifferentBounds => "DifferentBounds",
+            Self::DifferentOuterBounds => "DifferentOuterBounds",
+            Self::BothFailed => "BothFailed",
+            Self::LeftFailed => "LeftFailed",
+            Self::RightFailed => "RightFailed",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Equivalent | Self::Agreement => 0,
+            Self::Unknown => 2,
+            Self::Divergent
+            | Self::DifferentBounds
+            | Self::DifferentOuterBounds
+            | Self::BothFailed
+            | Self::LeftFailed
+            | Self::RightFailed => 1,
+        }
+    }
+}
+
+/// Typed comparison result carrying its verdict separately from rendered JSON.
+pub struct Comparison {
+    pub verdict: CompareVerdict,
+    pub report: Value,
+}
+
+impl Comparison {
+    pub fn new(verdict: CompareVerdict, report: Value) -> Self {
+        Self { verdict, report }
+    }
+}
+
+fn unknown_comparison(kind: &str, reason: &str) -> Comparison {
+    Comparison::new(CompareVerdict::Unknown, unknown(kind, reason))
+}
+
 fn unknown(kind: &str, reason: &str) -> Value {
     json!({"verdict":"Unknown","blocker":{"kind":kind,"reason":reason}})
 }
-pub fn compare_properties(kind: CheckKind, l: Option<&PropertySummary>, r: Option<&PropertySummary>) -> Value {
+pub fn compare_properties(kind: CheckKind, l: Option<&PropertySummary>, r: Option<&PropertySummary>) -> Comparison {
     let status = |side: &PropertySummary| match side.outcome {
         Outcome::Holds => Some(true),
         Outcome::Refuted => Some(false),
         Outcome::Unknown => None,
     };
     let (Some(a), Some(b)) = (l, r) else {
-        return unknown("property", "at least one independent check was inconclusive");
+        return unknown_comparison("property", "at least one independent check was inconclusive");
     };
     match (status(a), status(b)) {
         (Some(_), Some(_))
             if !matches!(kind, CheckKind::Reach)
                 && (a.reach != SiteReachability::Witnessed || b.reach != SiteReachability::Witnessed) =>
         {
-            unknown("reachability", "both observation sites require concrete witnesses")
+            unknown_comparison("reachability", "both observation sites require concrete witnesses")
         }
         (Some(true), Some(true))
             if matches!(kind, CheckKind::Bounds) && a.bounds.map(|x| x.0) != b.bounds.map(|x| x.0) =>
         {
             if [a, b].iter().all(|row| row.bounds.is_some_and(|(_, exact)| exact)) {
-                json!({"verdict":"DifferentBounds"})
+                Comparison::new(CompareVerdict::DifferentBounds, json!({"verdict":"DifferentBounds"}))
             } else {
-                json!({"verdict":"DifferentOuterBounds","note":"Unequal outer enclosures do not establish different reachable ranges."})
+                Comparison::new(
+                    CompareVerdict::DifferentOuterBounds,
+                    json!({"verdict":"DifferentOuterBounds","note":"Unequal outer enclosures do not establish different reachable ranges."}),
+                )
             }
         }
-        (Some(true), Some(true)) => json!({"verdict":"Agreement"}),
-        (Some(false), Some(false)) => json!({"verdict":"BothFailed"}),
-        (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
-        (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
-        _ => unknown("property", "at least one independent check was inconclusive"),
+        (Some(true), Some(true)) => Comparison::new(CompareVerdict::Agreement, json!({"verdict":"Agreement"})),
+        (Some(false), Some(false)) => Comparison::new(CompareVerdict::BothFailed, json!({"verdict":"BothFailed"})),
+        (Some(false), Some(true)) => Comparison::new(CompareVerdict::LeftFailed, json!({"verdict":"LeftFailed"})),
+        (Some(true), Some(false)) => Comparison::new(CompareVerdict::RightFailed, json!({"verdict":"RightFailed"})),
+        _ => unknown_comparison("property", "at least one independent check was inconclusive"),
     }
 }
 
@@ -249,7 +310,7 @@ pub fn compare_axioms(
     contract: &SpecContract,
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
-) -> Result<Value, String> {
+) -> Result<Comparison, String> {
     let mut bound = std::collections::BTreeSet::new();
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
@@ -259,7 +320,7 @@ pub fn compare_axioms(
         bound.extend(plan.sites.values().map(|site| site.premise()));
     }
     if bound.is_empty() {
-        return Ok(unknown("premises", "conditional comparison requires a bound call premise"));
+        return Ok(unknown_comparison("premises", "conditional comparison requires a bound call premise"));
     }
     match compare_with_axioms(
         left.program().original().function(),
@@ -270,42 +331,51 @@ pub fn compare_axioms(
     )? {
         AxiomVerdict::ProvedConditional { certificate, premises } => {
             if bound != premises {
-                return Ok(unknown("premises", "proof premises differ from bound calls"));
+                return Ok(unknown_comparison("premises", "proof premises differ from bound calls"));
             }
             let premise_ids: Vec<String> = premises
                 .iter()
                 .map(|p| super::format::digest_hex(p.key().bytes()))
                 .collect();
-            Ok(json!({
-                "verdict": "Equivalent",
-                "trust": "Conditional", "status":"conditional", "scope":"machine",
-                "premises": "Conditional",
-                "premise_ids": premise_ids,
-                "axioms": all_descs,
-                "certificate": format!("{certificate:?}"),
-            }))
+            Ok(Comparison::new(
+                CompareVerdict::Equivalent,
+                json!({
+                    "verdict": "Equivalent",
+                    "trust": "Conditional", "status":"conditional", "scope":"machine",
+                    "premises": "Conditional",
+                    "premise_ids": premise_ids,
+                    "axioms": all_descs,
+                    "certificate": format!("{certificate:?}"),
+                }),
+            ))
         }
-        AxiomVerdict::ReplayedCounterexample(cex) => Ok(json!({
-            "verdict": "Divergent", "status":"witnessed", "scope":"original_body_replay",
-            "witness_provenance": "ReplayedOriginalBodies",
-            "failure_kind": "ReplayedCounterexample",
-            "binary_outputs": format!("{:?}", cex.binary_outputs),
-            "spec_outputs": format!("{:?}", cex.spec_outputs),
-            "axioms": all_descs,
-        })),
+        AxiomVerdict::ReplayedCounterexample(cex) => Ok(Comparison::new(
+            CompareVerdict::Divergent,
+            json!({
+                "verdict": "Divergent", "status":"witnessed", "scope":"original_body_replay",
+                "witness_provenance": "ReplayedOriginalBodies",
+                "failure_kind": "ReplayedCounterexample",
+                "binary_outputs": format!("{:?}", cex.binary_outputs),
+                "spec_outputs": format!("{:?}", cex.spec_outputs),
+                "axioms": all_descs,
+            }),
+        )),
         AxiomVerdict::AbstractCountermodel {
             reasons,
             assignments,
             dispatched_target,
-        } => Ok(json!({
-            "verdict": "Unknown", "status":"unknown", "scope":"machine",
-            "witness_provenance": "Abstract",
-            "failure_kind": "AbstractCountermodel",
-            "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
-            "assignments": assignments.into_iter().map(|(k, v)| (k, json!(format!("{:#x}", v.low_u64())))).collect::<serde_json::Map<_, _>>(),
-            "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
-            "axioms": all_descs,
-        })),
+        } => Ok(Comparison::new(
+            CompareVerdict::Unknown,
+            json!({
+                "verdict": "Unknown", "status":"unknown", "scope":"machine",
+                "witness_provenance": "Abstract",
+                "failure_kind": "AbstractCountermodel",
+                "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
+                "assignments": assignments.into_iter().map(|(k, v)| (k, json!(format!("{:#x}", v.low_u64())))).collect::<serde_json::Map<_, _>>(),
+                "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
+                "axioms": all_descs,
+            }),
+        )),
     }
 }
 

@@ -190,7 +190,7 @@ fn interrupted_machine_bounds_retain_only_informational_facts() -> Result<(), St
     let result = check_machine(&s, &CheckQuery::Bounds { block: "return", operand: "reg2" }, limits)?;
     assert_eq!(result.outcome(), Outcome::Unknown);
     assert!(matches!(result.decision(), Decision::Unknown(c) if matches!(c.reason(), Failure::Solver(check::Unknown::Budget(_)))));
-    let why = explain_bounds(&s, s.resolve_query_block("return")?, "reg2", limits)?;
+    let why = explain_bounds(&s, s.resolve_query_block("return")?, "reg2", limits)?.row;
     for row in [result.into_record(), why] {
         assert_eq!(row["status"], "unknown", "{row}");
         assert!(row["outer"].is_null() && row["incomplete"]["facts"]["outer"].is_object(), "{row}");
