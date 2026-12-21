@@ -22,6 +22,7 @@ pub(crate) struct ChoiceKey {
 }
 
 pub(super) struct ChoiceFrame {
+    isolated: bool,
     queue: Option<std::cell::RefCell<std::collections::VecDeque<u16>>>,
     default_undef_flags: bool,
     root: Address,
@@ -464,18 +465,29 @@ impl<'a> Host<'a> {
         self.active_site = site;
     }
 
-    /// Isolate a nested callee's dynamic choices from its caller's choice stream,
-    /// recording a true per-call-site occurrence count in `call_path`.
-    pub(super) fn enter_call(&mut self, site: BlockId, target: Address, default_undef_flags: bool) {
+    /// Push a call frame for `ChoiceKey` tracking. When `isolate_choices` is true
+    /// (unmodeled/axiom-abstracted callee), isolate its undefined-flag queue from
+    /// the caller so hidden reads never shift caller ordinals; when false (modeled
+    /// callee), keep the shared SMT choice tape active while tracking `call_path`.
+    pub(super) fn enter_call(&mut self, site: BlockId, target: Address, isolate_choices: bool) {
         let occ = {
             let count = self.call_counts.entry(site).or_insert(0);
             let current = *count;
             *count = count.saturating_add(1);
             current
         };
+        let (queue, default_undef_flags) = if isolate_choices {
+            (
+                self.undef_flags.take(),
+                std::mem::replace(&mut self.default_undef_flags, true),
+            )
+        } else {
+            (None, self.default_undef_flags)
+        };
         let saved = ChoiceFrame {
-            queue: self.undef_flags.take(),
-            default_undef_flags: std::mem::replace(&mut self.default_undef_flags, default_undef_flags),
+            isolated: isolate_choices,
+            queue,
+            default_undef_flags,
             root: std::mem::replace(&mut self.root, target),
             visit: std::mem::replace(&mut self.visit, 0),
             call_counts: std::mem::take(&mut self.call_counts),
@@ -488,8 +500,10 @@ impl<'a> Host<'a> {
     pub(super) fn leave_call(&mut self) {
         self.call_path.pop();
         if let Some(saved) = self.call_stack.pop() {
-            self.undef_flags = saved.queue;
-            self.default_undef_flags = saved.default_undef_flags;
+            if saved.isolated {
+                self.undef_flags = saved.queue;
+                self.default_undef_flags = saved.default_undef_flags;
+            }
             self.root = saved.root;
             self.visit = saved.visit;
             self.call_counts = saved.call_counts;

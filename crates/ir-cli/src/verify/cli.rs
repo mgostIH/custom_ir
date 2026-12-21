@@ -257,7 +257,14 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 if sel.context.is_some_and(|c| c != arch_common::registers::mips::MIPS.0) {
                     return Err("--n64 entry context must be omitted or match MIPS context".into());
                 }
-                Guest::N64 { n64, entry: sel.pc }
+                let resolved = ir_index::GuestCodePc::resolve(
+                    &arch_common::abi::O32,
+                    ir_index::overlay::PcSelector {
+                        pc: sel.pc,
+                        context: Some(arch_common::registers::mips::MIPS.0),
+                    },
+                )?;
+                Guest::N64 { n64, entry: resolved.address().pc }
             }
             (None, None, None, None, Some(rom), Some(sel), None, Some(_), false) =>
                 Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?.code() },

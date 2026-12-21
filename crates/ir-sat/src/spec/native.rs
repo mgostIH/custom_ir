@@ -1287,6 +1287,28 @@ mod tests {
         let mem = PhysicalMemory::all(&c);
         let mut regs = BTreeMap::new();
         let mut stores = Vec::new();
+        let target = ir_core::provenance::Address {
+            context: ir_core::ast::ContextId(0),
+            pc: 0x4000,
+        };
+        // Modeled callee (`isolate_choices = false`) shares the caller's SMT tape.
+        {
+            let mut modeled_host = Host::with_undef_flags_mode(
+                &c,
+                Side::Binary,
+                Bus::Flat,
+                &mem,
+                &mut regs,
+                &mut stores,
+                0,
+                &[0xaaaa, 0xbbbb],
+                false,
+            );
+            modeled_host.enter_call(BlockId(5), target, false);
+            assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m0")?.low_u64(), 0xaaaa);
+            modeled_host.leave_call();
+            assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m1")?.low_u64(), 0xbbbb);
+        }
         let mut host = Host::with_undef_flags_mode(
             &c,
             Side::Spec,
@@ -1301,11 +1323,7 @@ mod tests {
         host.set_site(Site::Inst(BlockId(0), 1));
         let first = host.event(Event::ReadInput(0, Width::B16))?.ok_or("first")?;
         assert_eq!(first.low_u64(), 0x1111);
-        let target = ir_core::provenance::Address {
-            context: ir_core::ast::ContextId(0),
-            pc: 0x4000,
-        };
-        // Two calls from the SAME call_block must get distinct occurrence counts (0 vs 1).
+        // Unmodeled callee (`isolate_choices = true`) isolates its reads from the caller's tape.
         host.enter_call(BlockId(3), target, true);
         let nested0 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested0")?;
         assert_eq!(nested0.low_u64(), 0);

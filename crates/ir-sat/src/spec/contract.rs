@@ -258,10 +258,21 @@ impl Contract {
 
     fn memory_word(&self, slot: MemoryWord) -> Result<Width, String> {
         let n = usize::from(slot.width.bits() / 8);
-        if slot.width.bits().is_multiple_of(8)
-            && let Some((i, _)) = self.locate(slot.address, n)
-            && self.regions[i].kind != RegionKind::MmioWrite {
-            return Ok(slot.width);
+        if slot.width.bits().is_multiple_of(8) {
+            if self.has_overlaps() {
+                let (components, _) = self.physical_layout()?;
+                if let Some(end) = n.checked_sub(1).and_then(|d| slot.address.checked_add(d as u64))
+                    && components
+                        .iter()
+                        .any(|c| slot.address >= c.start && end <= c.end && c.kind != RegionKind::MmioWrite)
+                {
+                    return Ok(slot.width);
+                }
+            } else if let Some((i, _)) = self.locate(slot.address, n)
+                && self.regions[i].kind != RegionKind::MmioWrite
+            {
+                return Ok(slot.width);
+            }
         }
         Err(format!("interface memory word {slot:?} is not a readable mapped byte range"))
     }

@@ -3,10 +3,19 @@ use num_bigint::BigUint;
 
 use crate::spec::{Case, Contract, WordInit};
 
+struct OverlapTarget {
+    value: u8,
+    free: u8,
+    locs: Vec<(usize, usize)>,
+}
+
 pub(super) struct Cases<'a> {
     contract: &'a Contract,
     words: Vec<WordRange>,
     variable_regions: Vec<usize>,
+    /// Precomputed variable overlapping physical bytes.
+    /// Cached once in `Cases::new` so `fill()` stays O(variable_bytes).
+    overlap_targets: Option<Vec<OverlapTarget>>,
     random: Random,
     pub(super) input: Case,
 }
@@ -115,23 +124,38 @@ impl<'a> Cases<'a> {
                 .map(|region| region.bytes.iter().map(|byte| byte.value).collect())
                 .collect(),
         };
-        if contract.has_overlaps()
+        let overlap_targets = if contract.has_overlaps()
             && let Ok((_, layout)) = contract.physical_layout()
         {
+            let mut sites: std::collections::BTreeMap<u64, Vec<(usize, usize)>> =
+                std::collections::BTreeMap::new();
             for (i, r) in contract.regions.iter().enumerate() {
-                for (off, dst) in input.memory[i].iter_mut().enumerate() {
-                    if let Some(addr) = r.base.checked_add(off as u64)
-                        && let Some((b, _)) = layout.get(&addr)
-                    {
-                        *dst = b.value;
+                for off in 0..r.bytes.len() {
+                    if let Some(addr) = r.base.checked_add(off as u64) {
+                        sites.entry(addr).or_default().push((i, off));
                     }
                 }
             }
-        }
+            let mut targets = Vec::new();
+            for (addr, (b, _)) in layout {
+                if let Some(locs) = sites.remove(&addr) {
+                    for &(ri, off) in &locs {
+                        input.memory[ri][off] = b.value;
+                    }
+                    if b.free != 0 {
+                        targets.push(OverlapTarget { value: b.value, free: b.free, locs });
+                    }
+                }
+            }
+            Some(targets)
+        } else {
+            None
+        };
         Self {
             contract,
             words,
             variable_regions,
+            overlap_targets,
             input,
             random: Random(seed),
         }
@@ -166,24 +190,12 @@ impl<'a> Cases<'a> {
         }
         const BYTE_EDGES: [u8; 8] = [0, 0xff, 1, 2, 0x7f, 0x80, 0x55, 0xaa];
         let byte_edge = edge.and_then(|i| BYTE_EDGES.get(i).copied());
-        if self.contract.has_overlaps() {
-            if let Ok((_, layout)) = self.contract.physical_layout() {
-                let mut realized = std::collections::BTreeMap::new();
-                for (addr, (b, _)) in layout {
-                    let val = if b.free != 0 {
-                        let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
-                        b.value | (fresh & b.free)
-                    } else {
-                        b.value
-                    };
-                    realized.insert(addr, val);
-                }
-                for (i, r) in self.contract.regions.iter().enumerate() {
-                    for (off, dst) in self.input.memory[i].iter_mut().enumerate() {
-                        if let Some(addr) = r.base.checked_add(off as u64) {
-                            *dst = realized[&addr];
-                        }
-                    }
+        if let Some(targets) = &self.overlap_targets {
+            for target in targets {
+                let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
+                let byte = target.value | (fresh & target.free);
+                for &(ri, off) in &target.locs {
+                    self.input.memory[ri][off] = byte;
                 }
             }
         } else {

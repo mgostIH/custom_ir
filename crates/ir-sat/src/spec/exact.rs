@@ -1107,6 +1107,14 @@ impl<'a> Engine<'a> {
                                     .and_then(|n| u16::try_from(n).ok())
                                     .and_then(ast::Width::new)
                                     .ok_or("invalid precondition byte span width")?;
+                                let len = usize::try_from(range.len.get()).map_err(|_| "precondition span too large")?;
+                                let (region_idx, _) = self
+                                    .contract
+                                    .locate(base, len)
+                                    .ok_or("unmapped precondition byte span")?;
+                                if self.contract.regions[region_idx].kind == RegionKind::MmioWrite {
+                                    return Err("precondition reads write-only MMIO region".into());
+                                }
                                 raw_word(&mut self.s, self.contract, &memory, super::MemoryWord { address: base, width, endian: *endian })
                             }
                             ValueSource::Constant(bits) => word::constant(&mut self.s, bits),

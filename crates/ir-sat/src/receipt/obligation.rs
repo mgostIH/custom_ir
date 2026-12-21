@@ -109,6 +109,24 @@ impl<'a> Task<'a> {
         if r.interface.is_none() && domain.requires.is_some() {
             return Err(Refusal::Invalid("domain preconditions require an interface verification request".into()));
         }
+        if r.program.machine() == MachineKind::MipsO32N64 {
+            // Exact symbolic backend uses Bus::Flat until Phase 56.4 unifies AddressRule:
+            // reject short/aliased O32 region spellings so distinct keys cannot mask aliases.
+            let mut normalized = BTreeMap::new();
+            for region in &domain.regions {
+                let base = region.absolute_base()?;
+                let canon = i64::from(base as u32 as i32) as u64;
+                if base != canon {
+                    return Err(Refusal::MappingMismatch);
+                }
+                for i in 0..region.bytes.len() {
+                    let addr = canon.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
+                    if normalized.insert(addr, ()).is_some() {
+                        return Err(Refusal::Overlap);
+                    }
+                }
+            }
+        }
         if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg)
             || !domain.regions.is_sorted_by(|l, r| match (l.absolute_base(), r.absolute_base()) {
                 (Ok(a), Ok(b)) => a < b,

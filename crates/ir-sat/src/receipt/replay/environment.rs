@@ -7,6 +7,7 @@ use std::ops::Range;
 pub(super) struct Environment<'a> {
     bodies: &'a OriginalBodies,
     contract: spec::Contract,
+    layout: Option<(Vec<spec::PhysicalComponent>, BTreeMap<u64, RegionKind>)>,
     regs: BTreeMap<RegId, Bits>,
     ram: Arc<BTreeMap<u64, u8>>,
     default: Option<u8>,
@@ -238,9 +239,17 @@ impl<'a> Environment<'a> {
             &initial.memory,
             initial.default_byte,
         );
+        let layout = if contract.has_overlaps() {
+            let (components, bytes) = contract.physical_layout().map_err(Refusal::Invalid)?;
+            let kinds = bytes.into_iter().map(|(a, (_, k))| (a, k)).collect();
+            Some((components, kinds))
+        } else {
+            None
+        };
         Ok(Self {
             bodies,
             contract,
+            layout,
             regs: initial.registers.clone(),
             ram: Arc::new(initial.memory.clone()),
             default: initial.default_byte,
@@ -280,6 +289,9 @@ impl<'a> Environment<'a> {
         }
     }
     fn kind(&self, a: u64) -> Option<RegionKind> {
+        if let Some((_, kinds)) = &self.layout {
+            return kinds.get(&a).copied();
+        }
         self.contract
             .locate(a, 1)
             .map(|(i, _)| self.contract.regions[i].kind)
@@ -480,10 +492,16 @@ impl<'a> Environment<'a> {
             return Err("discontinuous address".into());
         }
         let bounded = self.host().immutable_write == ImmutableWrite::RejectContractViolation;
-        let kind = self
-            .contract
-            .locate(a, n)
-            .map(|(i, _)| self.contract.regions[i].kind);
+        let kind = if let Some((components, _)) = &self.layout {
+            components
+                .iter()
+                .find(|c| a >= c.start && end <= c.end)
+                .map(|c| c.kind)
+        } else {
+            self.contract
+                .locate(a, n)
+                .map(|(i, _)| self.contract.regions[i].kind)
+        };
         if bounded && kind.is_none() {
             return Err(fail(self));
         }

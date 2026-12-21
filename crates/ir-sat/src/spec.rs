@@ -522,3 +522,4 @@ impl Default for DifferentialOptions {
 }
 
 mod contract;
+pub(crate) use contract::PhysicalComponent;
