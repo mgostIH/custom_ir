@@ -85,7 +85,12 @@ pub struct AnalysisContext {
 
 fn abi_context_digest(a: &Abi<'_>) -> [u8; 32] {
     use arch_common::{ArgBankLayout, CodePointerKind, PointerDisplacement, ReturnAddress};
-    let mut e = Encoder::domain(b"custom-ir-analysis-abi-v1");
+    // Frozen V31 analysis-context ABI encoding: matches pre-cutover `abi_key(abi, &[])`
+    // byte-for-byte so Receipt version bumps never perturb V31 `AnalysisContext` or SCC keys.
+    let mut e = Encoder(arch_common::sha256::Sha256::new());
+    e.0.update(b"custom-ir-receipts-v3\0");
+    e.u32(1);
+    e.bytes(b"abi");
     e.u16(a.stack_pointer.0);
     e.option(a.program_counter, |e, r| e.u16(r.0));
     e.u16(a.stack_alignment);
@@ -139,6 +144,8 @@ fn abi_context_digest(a: &Abi<'_>) -> [u8; 32] {
         ArgBankLayout::PositionalPaired => 1,
         ArgBankLayout::LeadingFpPrefix => 2,
     });
+    // Trailing empty register-bank sequence from `abi_key(abi, &[])`.
+    e.u64(0);
     e.digest()
 }
 

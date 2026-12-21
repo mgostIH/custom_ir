@@ -12,6 +12,7 @@ mod native;
 mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
+pub(crate) use native::entry_requires_hold;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WordInit {

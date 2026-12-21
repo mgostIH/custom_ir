@@ -50,13 +50,14 @@ pub(super) fn prepare(
 /// requirement remains a typed register interval in the checked domain.
 pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn) -> Result<(), String> {
     let (result, input) = (RegId(bound.result), RegId(bound.divisor));
-    let Some(WordInit::Range { lo, hi }) = c.registers.get(&input) else {
-        return Err("missing entry range".into());
+    let (width, lo, hi) = match c.registers.get(&input) {
+        Some(WordInit::Range { lo, hi }) => (lo.width(), lo.low_u64(), hi.low_u64()),
+        Some(WordInit::Fixed(value)) => (value.width(), value.low_u64(), value.low_u64()),
+        Some(WordInit::Full(_)) | None => return Err("missing entry range".into()),
     };
-    let width = lo.width();
     if width.bits() > 64
-        || lo.low_u64() != bound.min
-        || hi.low_u64() != u64::MAX >> (64 - width.bits())
+        || lo != bound.min
+        || hi != u64::MAX >> (64 - width.bits())
         || !matches!(c.outputs.as_slice(),[(Output::Register(r),Output::Return(0))] if *r == result)
         || spec.blocks.len() != 1
         || !spec.blocks[0].insts.is_empty()

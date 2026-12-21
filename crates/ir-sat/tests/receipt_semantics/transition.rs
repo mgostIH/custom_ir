@@ -541,7 +541,7 @@ fn overlay() -> Domain {
     let mut d = domain();
     d.regions = vec![Region {
         kind: RegionKind::ReadOnly,
-        span: ByteSpan::absolute(81, 4).expect("span"),
+        span: ByteSpan::absolute(81, 1).expect("span"),
         bytes: vec![(203, 0)],
     }];
     d

@@ -1049,6 +1049,52 @@ impl<'a> Engine<'a> {
             memory.push(array);
             free.push(base);
         }
+        if let Some(requires) = &self.contract.requires {
+            use crate::receipt::{Base, Moment, Requirement, ValueSource};
+            let one = self.s.bv_u64(1, 1);
+            for req in &requires.conjuncts {
+                if let Requirement::Predicate(pred) = req {
+                    let mut args = Vec::with_capacity(pred.arguments().len());
+                    for arg in pred.arguments() {
+                        let term = match arg {
+                            ValueSource::Register { when: Moment::Entry, reg } => {
+                                *registers.get(reg).ok_or_else(|| format!("missing entry register r{} for precondition", reg.0))?
+                            }
+                            ValueSource::Bytes { when: Moment::Entry, range, endian } => {
+                                let base = match range.base {
+                                    Base::Absolute(a) => a
+                                        .checked_add_signed(range.displacement)
+                                        .ok_or("wrapping precondition byte span")?,
+                                    Base::EntryReg(_) | Base::EntrySp => {
+                                        return Err("symbolic relative precondition byte spans are not yet supported in exact lowering".into());
+                                    }
+                                };
+                                let width = range
+                                    .len
+                                    .get()
+                                    .checked_mul(8)
+                                    .and_then(|n| u16::try_from(n).ok())
+                                    .and_then(ast::Width::new)
+                                    .ok_or("invalid precondition byte span width")?;
+                                raw_word(&mut self.s, self.contract, &memory, super::MemoryWord { address: base, width, endian: *endian })
+                            }
+                            ValueSource::Constant(bits) => word::constant(&mut self.s, bits),
+                            ValueSource::Register { when: Moment::Exit, .. }
+                            | ValueSource::Bytes { when: Moment::Exit, .. } => {
+                                return Err("exit value in entry precondition".into());
+                            }
+                            ValueSource::Parameter(_) => {
+                                return Err("unbound parameter in entry precondition".into());
+                            }
+                        };
+                        args.push(term);
+                    }
+                    let bit = inductive::apply(&mut self.s, pred.body().function(), &args)?[0];
+                    let ok = self.s.eq(bit, one);
+                    domain = self.s.and2(domain, ok);
+                }
+            }
+        }
         Ok((
             Entry {
                 registers,

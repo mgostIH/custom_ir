@@ -341,6 +341,76 @@ fn observe(
     Ok(())
 }
 
+/// Evaluates all pure entry preconditions in `c.requires` against a concrete `case`.
+pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, String> {
+    let Some(requires) = &c.requires else {
+        return Ok(true);
+    };
+    use crate::receipt::{Base, Moment, Requirement, ValueSource};
+    for req in &requires.conjuncts {
+        if let Requirement::Predicate(pred) = req {
+            let mut args = Vec::with_capacity(pred.arguments().len());
+            for arg in pred.arguments() {
+                let value = match arg {
+                    ValueSource::Register { when: Moment::Entry, reg } => register(&case.registers, *reg)?,
+                    ValueSource::Bytes { when: Moment::Entry, range, endian } => {
+                        let base = match range.base {
+                            Base::Absolute(a) => a
+                                .checked_add_signed(range.displacement)
+                                .ok_or("wrapping precondition byte span")?,
+                            Base::EntryReg(r) => {
+                                let raw = register(&case.registers, r)?;
+                                if raw.width().bits() > 64 {
+                                    return Err("precondition base register wider than 64 bits".into());
+                                }
+                                raw.low_u64()
+                                    .checked_add_signed(range.displacement)
+                                    .ok_or("wrapping relative precondition byte span")?
+                            }
+                            Base::EntrySp => {
+                                return Err("symbolic EntrySp precondition byte span is unsupported".into());
+                            }
+                        };
+                        let width = range
+                            .len
+                            .get()
+                            .checked_mul(8)
+                            .and_then(|n| u16::try_from(n).ok())
+                            .and_then(ir_core::ast::Width::new)
+                            .ok_or("invalid precondition byte span width")?;
+                        let len = usize::try_from(range.len.get()).map_err(|_| "precondition span too large")?;
+                        let (region, offset) = c
+                            .locate(base, len)
+                            .ok_or("unavailable precondition byte span")?;
+                        if c.regions[region].kind == RegionKind::MmioWrite {
+                            return Err("precondition reads write-only MMIO region".into());
+                        }
+                        let bytes = &case.memory[region][offset..offset + len];
+                        match endian {
+                            ir_core::ast::Endian::Little => Bits::from_le_bytes(width, bytes),
+                            ir_core::ast::Endian::Big => Bits::from_be_bytes(width, bytes),
+                        }
+                    }
+                    ValueSource::Constant(bits) => bits.clone(),
+                    ValueSource::Register { when: Moment::Exit, .. }
+                    | ValueSource::Bytes { when: Moment::Exit, .. } => {
+                        return Err("exit value in entry precondition".into());
+                    }
+                    ValueSource::Parameter(_) => {
+                        return Err("unbound parameter in entry precondition".into());
+                    }
+                };
+                args.push(value);
+            }
+            let out = super::exact::inductive::evaluate(pred.body().function(), &args)?;
+            if out.first().is_none_or(|b| b.low_u64() == 0) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Test the contracted observations with repeatable edge cases and random inputs.
 /// A mismatch is a counterexample; a successful sample is not a proof.
 pub fn differential(
@@ -394,21 +464,38 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
-    for i in 0..options.cases {
+    let mut sampled = 0usize;
+    let mut attempts = 0usize;
+    let max_attempts = options.cases.saturating_mul(16).max(64);
+    while sampled < options.cases {
+        if attempts >= max_attempts {
+            return Err("could not sample enough cases satisfying entry preconditions".into());
+        }
+        let i = attempts;
+        attempts += 1;
         cases.fill(i);
-        for (reg, value) in overrides(i) {
+        for (reg, value) in overrides(sampled) {
             match c.registers.get(&reg) {
-                Some(init) if init.width().bits() <= 64 && init.contains(&Bits::from_u64(init.width(), value)) => {
+                Some(init)
+                    if (init.width().bits() == 64 || value <= (u64::MAX >> (64 - init.width().bits())))
+                        && init.width().bits() <= 64
+                        && init.contains(&Bits::from_u64(init.width(), value)) =>
+                {
                     cases.input.registers.insert(reg, Bits::from_u64(init.width(), value));
                 }
                 _ => {
                     return Err(format!(
-                        "case {i}: differential override for register {} is outside its declared range",
+                        "case {sampled}: differential override for register {} is outside its declared range",
                         reg.0
                     ));
                 }
             }
         }
+        if !entry_requires_hold(c, &cases.input)? {
+            continue;
+        }
+        let i = sampled;
+        sampled += 1;
         if let Some((binary, spec)) = &native {
             state
                 .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
@@ -482,6 +569,9 @@ pub(super) fn replay_with_undef_flags(
 ) -> Result<(Observations, Observations), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
+    if !entry_requires_hold(c, case)? {
+        return Err("case violates entry preconditions".into());
+    }
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
     let mut state = State::new(c);
     let mut actual = empty_observations(c);

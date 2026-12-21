@@ -192,6 +192,7 @@ impl Request {
 }
 fn region(r: &wire::Region) -> Result<crate::spec::Region, Refusal> {
     use crate::spec;
+    r.validate().map_err(Refusal::Invalid)?;
     Ok(spec::Region {
         base: r.absolute_base()?,
         bytes: r

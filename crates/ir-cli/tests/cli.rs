@@ -322,7 +322,7 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
         ("diff", &["Usage: custom-ir diff A.index B.index", "--format text|json", "--summary", "--top N"], &["--who-touches"]),
         ("scorecard", &["Usage: custom-ir scorecard INDEX", "--per-function", "--output PATH"], &["--who-touches"]),
         ("verify", &["Usage: custom-ir verify", "--demo NAME", "--counterexample FILE",
-            "--export-summary DIR", "v3 receipt DAG", "--callee-summary DIR"], &["--who-touches"]),
+            "--export-summary DIR", "v4 receipt DAG", "--callee-summary DIR"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
             "inspect callees for transitive effects"], &["--demo"]),
         ("n64", &["custom-ir n64", "--n64 PATH", "--index-all --index-out FILE", "--query-index FILE",

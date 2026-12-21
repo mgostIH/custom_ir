@@ -192,7 +192,16 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
     if control.issue().is_some() && guard.discharge == check::GuardDischarge::Proved {
         row["lifted_cfg"]["discharge"] = guard.discharge.as_str().into();
     }
-    row["entry_values"] = guard.constants.into();
+    row["entry_values"] = guard
+        .constants
+        .into_iter()
+        .map(|v| match v {
+            None => Value::Null,
+            Some(bits) if bits.width().bits() <= 64 => json!(bits.low_u64()),
+            Some(bits) => json!(format!("{bits}")),
+        })
+        .collect::<Vec<_>>()
+        .into();
     row["zero_possible"] = guard.zero_possible.into();
     row["open_cfg_reason"] = json!(control.issue().map(|issue|issue.to_string()));
     row["proof_scope"] = if control.issue().is_some() {"lifted_cfg_only"} else {"closed_cfg"}.into();

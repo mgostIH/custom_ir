@@ -107,7 +107,10 @@ impl Plan {
             let mut ranges = Vec::new();
             if let Some(r) = &relation {
                 let domain = &self.contracts[&at].1;
-                let proof = if r.statement().claim().exits.termination != Termination::Total || bindings.keys().any(|&(caller,_)| caller == at) {
+                let proof = if r.statement().claim().exits.termination != Termination::Total
+                    || bindings.keys().any(|&(caller, _)| caller == at)
+                    || domain.requires.is_some()
+                {
                     Err(Refusal::UnsupportedOperation)
                 } else { transport(&self.programs[&at], domain, &r.statement().claim().predicate) };
                 if let Err(reason) = proof {

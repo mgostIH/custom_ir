@@ -22,7 +22,7 @@ impl<'a> Session<'a> {
             if !std::mem::replace(&mut wrote_header, true) {
                 writeln!(
                     out,
-                    "  // Checked v3 receipts (re-verified under canonical lift mxcsr=false against current image):"
+                    "  // Checked v4 receipts (re-verified under canonical lift mxcsr=false against current image):"
                 )?;
             }
             let (tag, premise_count) = match admission {

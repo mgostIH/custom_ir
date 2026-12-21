@@ -45,21 +45,20 @@ impl Predicate {
     ) -> Result<Self, String> {
         Self::check_mapped(body, arguments, at, registers, params, &[])
     }
-    /// `mapped` lists raw, readable snapshot intervals, never device ranges.
-    /// Dynamic bases need an explicit matching range in the entry contract.
-    pub fn check_mapped(
-        body: Arc<OwnedVerifiedFunction>,
-        arguments: Box<[ValueSource]>,
+    /// Re-validate an already-constructed predicate against a target contract's
+    /// registers, parameters, and readable mapped byte spans.
+    pub fn validate_against(
+        &self,
         at: Moment,
         registers: &BTreeMap<RegId, Width>,
         params: &[Width],
         mapped: &[ByteSpan],
-    ) -> Result<Self, String> {
-        let f = body.function();
-        if f.returns != [Width::B1] || f.params.len() != arguments.len() {
+    ) -> Result<(), String> {
+        let f = self.body.function();
+        if f.returns != [Width::B1] || f.params.len() != self.arguments.len() {
             return Err("predicate signature".into());
         }
-        for (binding, value) in f.params.iter().zip(&arguments) {
+        for (binding, value) in f.params.iter().zip(&self.arguments) {
             let width = match value {
                 ValueSource::Register {
                     when: Moment::Exit, ..
@@ -113,6 +112,21 @@ impl Predicate {
                 return Err("missing or wrong-width predicate argument".into());
             }
         }
+        Ok(())
+    }
+    /// `mapped` lists raw, readable snapshot intervals, never device ranges.
+    /// Dynamic bases need an explicit matching range in the entry contract.
+    pub fn check_mapped(
+        body: Arc<OwnedVerifiedFunction>,
+        arguments: Box<[ValueSource]>,
+        at: Moment,
+        registers: &BTreeMap<RegId, Width>,
+        params: &[Width],
+        mapped: &[ByteSpan],
+    ) -> Result<Self, String> {
+        let candidate = Self { body, arguments };
+        candidate.validate_against(at, registers, params, mapped)?;
+        let f = candidate.body.function();
         let mut incoming = vec![0usize; f.blocks.len()];
         for block in &f.blocks {
             if block.insts.iter().any(|i| !i.op.is_total_pure())
@@ -140,7 +154,7 @@ impl Predicate {
         if incoming.iter().any(|&n| n != 0) {
             return Err("cyclic predicate".into());
         }
-        Ok(Self { body, arguments })
+        Ok(candidate)
     }
 }
 #[derive(Clone, Debug)]

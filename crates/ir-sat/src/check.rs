@@ -43,7 +43,7 @@ impl GuardDischarge {
 
 pub struct CallGuard {
     pub discharge: GuardDischarge,
-    pub constants: Vec<Option<u64>>,
+    pub constants: Vec<Option<Bits>>,
     pub zero_possible: Vec<Option<bool>>,
 }
 pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,String> {
@@ -64,7 +64,10 @@ pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,Str
         Answer::Sat(_) => GuardDischarge::ResidualRequired,
     };
     for (&word,&(_,width)) in p.outputs.iter().zip(&regs) {
-        result.constants.push(q.terms().bv_value(word).map(|v|v.low_u64()));
+        result.constants.push(match q.terms().bv_value(word) {
+            Some(v) => Some(crate::word::bits_of(v)?),
+            None => None,
+        });
         let z = q.terms().bv_u64(0,width.bits().into());
         let equal = q.terms().eq(word,z);
         result.zero_possible.push(match q.solve(&[p.guard,equal])? {

@@ -106,6 +106,9 @@ impl<'a> Task<'a> {
     ) -> Result<Self, Refusal> {
         let domain = &r.domain;
         interface::validate_registers(domain)?;
+        if r.interface.is_none() && domain.requires.is_some() {
+            return Err(Refusal::Invalid("domain preconditions require an interface verification request".into()));
+        }
         if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg) || !domain.regions.is_sorted_by(|l, r| l.span < r.span) {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }
@@ -182,8 +185,9 @@ impl<'a> Task<'a> {
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         for region in &domain.regions {
+            region.validate().map_err(Refusal::Invalid)?;
             let base = region.absolute_base()?;
-            let span = ByteSpan::absolute(base, region.bytes.len() as u64)?;
+            let span = region.span;
             if region.kind != RegionKind::MmioWrite {
                 reads.push(span);
             }
@@ -463,6 +467,7 @@ impl<'a> Task<'a> {
             memory: domain.regions.iter().map(|r| vec![0; r.bytes.len()]).collect(),
         };
         // Mixed radix, one digit per independent register and per free bit.
+        let mut checked = 0u64;
         for index in 0..cases {
             let mut digits = index;
             for (reg, width, lo, radix) in &radices {
@@ -487,6 +492,9 @@ impl<'a> Task<'a> {
                     }
                 }
             }
+            if !spec::entry_requires_hold(&self.contract, &case)? {
+                continue;
+            }
             let (left, right) = spec::replay(
                 self.binary,
                 &self.model,
@@ -497,8 +505,12 @@ impl<'a> Task<'a> {
             if left != right {
                 return Err(Refusal::UnavailableProof);
             }
+            checked += 1;
         }
-        Ok(cases)
+        if checked == 0 {
+            return Err(Refusal::Invalid("unsatisfiable entry precondition".into()));
+        }
+        Ok(checked)
     }
     pub fn check(
         &self,

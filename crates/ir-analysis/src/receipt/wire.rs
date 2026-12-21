@@ -330,11 +330,18 @@ impl MemoryWord {
     }
 
     pub fn absolute_address(&self) -> Result<u64, String> {
-        match self.span.base {
-            Base::Absolute(base) => base.checked_add_signed(self.span.displacement)
-                .ok_or_else(|| "wrapping absolute memory word displacement".into()),
-            Base::EntryReg(_) | Base::EntrySp => Err("expected absolute memory word span".into()),
-        }
+        let start = match self.span.base {
+            Base::Absolute(base) => base
+                .checked_add_signed(self.span.displacement)
+                .ok_or_else(|| String::from("wrapping absolute memory word displacement"))?,
+            Base::EntryReg(_) | Base::EntrySp => {
+                return Err("expected absolute memory word span".into());
+            }
+        };
+        start
+            .checked_add(self.span.len.get() - 1)
+            .ok_or_else(|| String::from("wrapping absolute memory word span"))?;
+        Ok(start)
     }
 
     fn encode(&self, e: &mut Encoder) {

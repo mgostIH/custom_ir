@@ -154,18 +154,64 @@ fn noncanonical_and_malformed_wide_register_domains_are_refused() {
     };
     assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
 
-    // Valid 128-bit fixed register is accepted in Receipt v4.
+    // Singleton and full-width ranges must use Fixed and Full respectively.
     r.domain.registers[0] = wire::RegisterDomain {
         reg: RegId(0),
-        width: Width::new(128).expect("valid IR width"),
-        init: wire::RegisterInit::Fixed { bytes: vec![0xaa; 16] },
+        width: Width::B8,
+        init: wire::RegisterInit::Range { lo: vec![7], hi: vec![7] },
     };
-    let dir = std::env::temp_dir().join(format!("wide-register-v4-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir(&dir).expect("fresh output");
-    let _package = Package(dir);
-    Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method)
-        .expect("128-bit register supported in Receipt v4");
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+    r.domain.registers[0] = wire::RegisterDomain {
+        reg: RegId(0),
+        width: Width::B8,
+        init: wire::RegisterInit::Range { lo: vec![0], hi: vec![0xff] },
+    };
+    assert!(Request::new(r.program.clone(), parse(RET).expect("model"), r.domain.clone(), r.method).is_err());
+
+    // Region span length mismatch must be rejected on decode/admission.
+    let mut bad_span = request(4, RET, ExactSmtUnsat);
+    bad_span.domain.regions[0].span = ByteSpan::absolute(16, 4).expect("4-byte span");
+    let dir_bad = std::env::temp_dir().join(format!("bad-span-v4-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_bad);
+    fs::create_dir(&dir_bad).expect("fresh output");
+    let _pkg_bad = Package(dir_bad);
+    assert!(publish(&_pkg_bad.0, &[bad_span]).is_err());
+
+    // Valid 128-bit fixed register survives publish -> admit -> reopen -> replay intact.
+    let hi_bits: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let wide_prog = Program::supplied(
+        at(4),
+        MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        parse("fn @wide128() -> () { entry: %x: bv128 = read_reg[0, bv128]\n write_reg[0, bv128] %x\n ret }")
+            .expect("wide128 body"),
+    )
+    .expect("verified wide128");
+    let wide_domain = Domain {
+        registers: vec![wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::new(128).expect("valid IR width"),
+            init: wire::RegisterInit::Fixed { bytes: hi_bits.to_vec() },
+        }],
+        regions: vec![],
+        gba: false,
+        target: None,
+        requires: None,
+    };
+    let wide_req = Request::new(
+        wide_prog,
+        parse("fn @wide128() -> () { entry: ret }").expect("model"),
+        wide_domain,
+        ExactSmtUnsat,
+    )
+    .expect("128-bit register supported in Receipt v4");
+    let wide_pkg = Package::new(std::slice::from_ref(&wide_req));
+    let wide_plan = admit(&wide_pkg.0, &[wide_req]).expect("128-bit receipt admits and reopens");
+    let admitted_domain = &wide_plan.contract(at(4)).expect("contract").1;
+    assert_eq!(
+        admitted_domain.registers[0].init,
+        wire::RegisterInit::Fixed { bytes: hi_bits.to_vec() }
+    );
 
     // Noncanonical entry precondition cases: exit moment, missing byte map,
     // wrong width, noncanonical constant high bits, and cyclic predicate.
@@ -241,6 +287,76 @@ fn noncanonical_and_malformed_wide_register_domains_are_refused() {
         Request::new(with_req.program, parse(RET).expect("model"), with_req.domain, with_req.method).is_err(),
         "non-interface request must not silently drop domain.requires"
     );
+
+    // Wrapping absolute MemoryWord rejected before decoding width/address.
+    let wrap_word = wire::MemoryWord {
+        span: ByteSpan {
+            base: Base::Absolute(u64::MAX),
+            displacement: 0,
+            len: std::num::NonZeroU64::new(2).expect("len"),
+        },
+        endian: ir_core::ast::Endian::Little,
+    };
+    assert!(wrap_word.absolute_address().is_err(), "wrapping absolute MemoryWord must be rejected");
+}
+
+#[test]
+fn pure_entry_precondition_constrains_exact_replay_and_receipt_roundtrip() -> Result<(), String> {
+    use ir_core::ast::{Bits, RegId, Width};
+    use spec::{Contract, ExactLimits, Output, Source, Verdict, WordInit, exact, replay};
+
+    let binary = parse("fn @id() -> () { entry: %x: bv8 = read_reg[0, bv8]\n write_reg[0, bv8] %x\n ret }")?;
+    let spec_zero = parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?;
+    let pred_fn = parse("fn @is_zero(%x: bv8) -> bv1 { entry: %z: bv1 = eq %x, 0:bv8\n ret %z }")?;
+    let pred = Predicate::check(
+        std::sync::Arc::new(
+            ir_core::verified::OwnedVerifiedFunction::verify(pred_fn).map_err(|e| e.to_string())?,
+        ),
+        Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+        Moment::Entry,
+        &[(RegId(0), Width::B8)].into(),
+        &[],
+    )?;
+    let base_contract = Contract {
+        registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+        spec_args: vec![],
+        outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+        ..Default::default()
+    };
+    // Without `requires`, guest returning r0 mismatches spec returning 0.
+    assert!(matches!(
+        exact(&binary, &spec_zero, &base_contract, ExactLimits::default())?,
+        Verdict::Counterexample(_)
+    ));
+
+    // With `requires r0 == 0`, exact proves equivalence and replay rejects r0 == 1.
+    let mut guarded = base_contract;
+    guarded.requires = Some(Precondition {
+        conjuncts: Box::new([Requirement::Predicate(pred)]),
+    });
+    assert!(matches!(
+        exact(&binary, &spec_zero, &guarded, ExactLimits::default())?,
+        Verdict::ProvedEquivalent { .. }
+    ));
+    let bad_case = spec::Case {
+        registers: [(RegId(0), Bits::from_u64(Width::B8, 1))].into(),
+        memory: vec![],
+    };
+    assert!(replay(&binary, &spec_zero, &guarded, &bad_case, 16).is_err());
+
+    // Roundtrip through Receipt v4 publish -> admit -> reopen.
+    let prog = Program::supplied(at(4), MachineKind::GbaAapcs, &arch_common::abi::AAPCS, binary)
+        .map_err(|e| e.to_string())?;
+    let req = Request::verification(prog, spec_zero, guarded.clone(), ExactSmtUnsat)
+        .map_err(|e| e.to_string())?;
+    assert!(req.domain.requires.is_some(), "domain.requires must persist in Receipt v4");
+    let pkg = Package::new(std::slice::from_ref(&req));
+    let plan = admit(&pkg.0, &[req]).map_err(|e| e.to_string())?;
+    assert!(plan.contract(at(4)).expect("admitted").1.requires.is_some());
+
+    // Unrelated empty-args source check to silence unused import warnings if any.
+    let _ = Source::Constant(Bits::from_u64(Width::B8, 0));
+    Ok(())
 }
 fn plain(method: ExactMethod) -> Request {
     request(4, RET, method)
@@ -858,13 +974,17 @@ fn mutation_21_untrusted_io() {
     let data = fs::read_to_string(&path).expect("read manifest");
     for prefix in [
         "\"extra\":true,",
-        "\"format\":\"custom-ir-receipts-v3\",",
         "\"path\":\"../x\",",
         "\"path\":\"/x\",",
     ] {
         fs::write(&path, format!("{{{prefix}{}", &data[1..])).expect("inject field");
         p.rejects(&rs);
     }
+    // Single format key set to legacy Receipt v3 must be rejected outright.
+    let v3_manifest = data.replace("\"custom-ir-receipts-v4\"", "\"custom-ir-receipts-v3\"");
+    assert_ne!(v3_manifest, data, "manifest must contain v4 format tag");
+    fs::write(&path, v3_manifest).expect("write legacy v3 manifest");
+    p.rejects(&rs);
     fs::write(&path, "{").expect("partial manifest");
     p.rejects(&rs);
     fs::File::create(&path)

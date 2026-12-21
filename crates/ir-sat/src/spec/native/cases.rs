@@ -1,4 +1,5 @@
 use ir_core::ast::{Bits, RegId, Width};
+use num_bigint::BigUint;
 
 use crate::spec::{Case, Contract, WordInit};
 
@@ -10,12 +11,56 @@ pub(super) struct Cases<'a> {
     pub(super) input: Case,
 }
 
-struct WordRange {
-    reg: RegId,
-    width: Width,
-    lo: u64,
-    hi: u64,
-    edges: Vec<u64>,
+enum WordRange {
+    Narrow {
+        reg: RegId,
+        width: Width,
+        lo: u64,
+        hi: u64,
+        edges: Vec<u64>,
+    },
+    Wide {
+        reg: RegId,
+        width: Width,
+        lo: BigUint,
+        hi: BigUint,
+        edges: Vec<Bits>,
+    },
+}
+
+fn bits_to_biguint(b: &Bits) -> BigUint {
+    b.as_biguint()
+        .cloned()
+        .unwrap_or_else(|| BigUint::from(b.low_u64()))
+}
+
+fn wide_edges(width: Width, lo: &BigUint, hi: &BigUint) -> Vec<Bits> {
+    let mut edges = Vec::new();
+    let one = BigUint::from(1u64);
+    let max64 = BigUint::from(u64::MAX);
+    let sign = one.clone() << (usize::from(width.bits()) - 1);
+    let candidates = [
+        lo.clone(),
+        hi.clone(),
+        lo + &one,
+        if hi > &one { hi - &one } else { hi.clone() },
+        BigUint::from(0u64),
+        one.clone(),
+        max64.clone(),
+        &max64 + &one,
+        &max64 + BigUint::from(2u64),
+        sign.clone(),
+        if sign > one { sign - &one } else { sign },
+    ];
+    for value in candidates {
+        if &value >= lo && &value <= hi {
+            let bits = Bits::from_biguint(width, value);
+            if !edges.contains(&bits) {
+                edges.push(bits);
+            }
+        }
+    }
+    edges
 }
 
 impl<'a> Cases<'a> {
@@ -27,13 +72,25 @@ impl<'a> Cases<'a> {
                 WordInit::Fixed(_) => None,
                 WordInit::Full(width) if width.bits() <= 64 => {
                     let (lo, hi) = (0, u64::MAX >> (64 - width.bits()));
-                    Some(WordRange { reg, width: *width, lo, hi, edges: word_edges(*width, lo, hi) })
+                    Some(WordRange::Narrow { reg, width: *width, lo, hi, edges: word_edges(*width, lo, hi) })
                 }
                 WordInit::Range { lo, hi } if lo.width().bits() <= 64 => {
                     let (width, lo, hi) = (lo.width(), lo.low_u64(), hi.low_u64());
-                    Some(WordRange { reg, width, lo, hi, edges: word_edges(width, lo, hi) })
+                    Some(WordRange::Narrow { reg, width, lo, hi, edges: word_edges(width, lo, hi) })
                 }
-                WordInit::Full(_) | WordInit::Range { .. } => None,
+                WordInit::Full(width) => {
+                    let lo = BigUint::from(0u64);
+                    let hi = (BigUint::from(1u64) << usize::from(width.bits())) - BigUint::from(1u64);
+                    let edges = wide_edges(*width, &lo, &hi);
+                    Some(WordRange::Wide { reg, width: *width, lo, hi, edges })
+                }
+                WordInit::Range { lo, hi } => {
+                    let width = lo.width();
+                    let lo = bits_to_biguint(lo);
+                    let hi = bits_to_biguint(hi);
+                    let edges = wide_edges(width, &lo, &hi);
+                    Some(WordRange::Wide { reg, width, lo, hi, edges })
+                }
             })
             .collect();
         let variable_regions = contract
@@ -76,10 +133,23 @@ impl<'a> Cases<'a> {
             _ => None,
         };
         for word in &self.words {
-            let value = edge
-                .and_then(|i| word.edges.get(i).copied())
-                .unwrap_or_else(|| self.random.inclusive(word.lo, word.hi));
-            self.input.registers.insert(word.reg, Bits::from_u64(word.width, value));
+            match word {
+                WordRange::Narrow { reg, width, lo, hi, edges } => {
+                    let value = edge
+                        .and_then(|i| edges.get(i).copied())
+                        .unwrap_or_else(|| self.random.inclusive(*lo, *hi));
+                    self.input.registers.insert(*reg, Bits::from_u64(*width, value));
+                }
+                WordRange::Wide { reg, width, lo, hi, edges } => {
+                    let bits = edge
+                        .and_then(|i| edges.get(i).cloned())
+                        .unwrap_or_else(|| {
+                            let value = self.random.inclusive_big(*width, lo, hi);
+                            Bits::from_biguint(*width, value)
+                        });
+                    self.input.registers.insert(*reg, bits);
+                }
+            }
         }
         const BYTE_EDGES: [u8; 8] = [0, 0xff, 1, 2, 0x7f, 0x80, 0x55, 0xaa];
         let byte_edge = edge.and_then(|i| BYTE_EDGES.get(i).copied());
@@ -152,6 +222,42 @@ impl Random {
             }
         }
     }
+
+    fn inclusive_big(&mut self, width: Width, lo: &BigUint, hi: &BigUint) -> BigUint {
+        let span = (hi - lo) + BigUint::from(1u64);
+        if span <= BigUint::from(1u64) {
+            return lo.clone();
+        }
+        let max_bits = usize::from(width.bits());
+        let byte_len = max_bits.div_ceil(8);
+        let top_mask = {
+            let rem = max_bits % 8;
+            if rem == 0 { 0xffu8 } else { (1u8 << rem) - 1 }
+        };
+        let mut bytes = vec![0u8; byte_len];
+        let mut draw = || {
+            for chunk in bytes.chunks_mut(8) {
+                let raw = self.next().to_le_bytes();
+                chunk.copy_from_slice(&raw[..chunk.len()]);
+            }
+            if let Some(last) = bytes.last_mut() {
+                *last &= top_mask;
+            }
+            BigUint::from_bytes_le(&bytes)
+        };
+        let modulus = BigUint::from(1u64) << max_bits;
+        let rem = &modulus % &span;
+        if rem == BigUint::from(0u64) {
+            return lo + (draw() % &span);
+        }
+        let threshold = &modulus - &rem;
+        loop {
+            let value = draw();
+            if value < threshold {
+                return lo + (value % &span);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +308,32 @@ mod tests {
         assert!(pointer_values.contains(&(lo + 4)));
         assert!(pointer_values.iter().any(|&value| lo + 1 < value && value < hi - 1));
         assert_eq!(masks, [true; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_bv65_range_samples_both_endpoints() -> Result<(), String> {
+        let w = Width::new(65).ok_or("bv65")?;
+        let lo: BigUint = BigUint::from(1u64) << 64;
+        let hi = &lo + BigUint::from(1u64);
+        let reg = RegId(0);
+        let mut contract = Contract::default();
+        contract.registers.insert(
+            reg,
+            WordInit::range(Bits::from_biguint(w, lo.clone()), Bits::from_biguint(w, hi.clone()))?,
+        );
+        let mut cases = Cases::new(&contract, 0);
+        let mut saw_lo = false;
+        let mut saw_hi = false;
+        for index in 0..32 {
+            cases.fill(index);
+            let got = &cases.input.registers[&reg];
+            contract.validate_case(&cases.input)?;
+            let val = bits_to_biguint(got);
+            if val == lo { saw_lo = true; }
+            if val == hi { saw_hi = true; }
+        }
+        assert!(saw_lo && saw_hi, "wide bv65 range must sample both endpoints");
         Ok(())
     }
 }

@@ -168,30 +168,18 @@ impl Contract {
             plan.validate(binary, self).map_err(|e| e.to_string())?;
         }
         if let Some(requires) = &self.requires {
-            use crate::receipt::{Moment, Requirement, ValueSource};
+            use crate::receipt::{Moment, Requirement};
+            use ir_analysis::receipt::ByteSpan;
+            let widths: BTreeMap<_, _> = self.registers.iter().map(|(&r, init)| (r, init.width())).collect();
+            let mapped = self
+                .regions
+                .iter()
+                .filter(|r| r.kind != RegionKind::MmioWrite)
+                .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64))
+                .collect::<Result<Vec<_>, _>>()?;
             for req in &requires.conjuncts {
                 if let Requirement::Predicate(pred) = req {
-                    for (arg, param) in pred.arguments().iter().zip(&pred.body().function().params) {
-                        let width = match arg {
-                            ValueSource::Register { when: Moment::Exit, .. }
-                            | ValueSource::Bytes { when: Moment::Exit, .. } => {
-                                return Err("exit value in entry precondition".into());
-                            }
-                            ValueSource::Register { when: Moment::Entry, reg } => {
-                                self.registers.get(reg).map(WordInit::width)
-                            }
-                            ValueSource::Bytes { when: Moment::Entry, range, .. } => {
-                                range.len.get().checked_mul(8)
-                                    .and_then(|n| u16::try_from(n).ok())
-                                    .and_then(Width::new)
-                            }
-                            ValueSource::Constant(value) => Some(value.width()),
-                            ValueSource::Parameter(_) => None,
-                        };
-                        if width != Some(param.width) {
-                            return Err("unavailable or wrong-width entry precondition argument".into());
-                        }
-                    }
+                    pred.validate_against(Moment::Entry, &widths, &[], &mapped)?;
                 }
             }
         }

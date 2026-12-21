@@ -327,7 +327,7 @@ impl Project {
         annotations.fields.sort_unstable_by_key(|ann| (ann.base, ann.kind, ann.offset));
 
         if project_file(&root, "facts/summaries.jsonl", true)?.is_some() {
-            return Err("legacy summary receipts are not supported; publish a v3 proof package".into());
+            return Err("legacy summary receipts are not supported; publish a v4 proof package".into());
         }
         let receipt_package = if let Some(ReceiptPackage::V4 { path }) = &manifest.receipt_package {
             use crate::receipt::wire;
