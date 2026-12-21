@@ -261,7 +261,25 @@ fn elimination_telemetry_distinguishes_false_guard_mixed_arms_nested_and_force_o
         &mut Vec::new(),
         Some(&mut t_twice),
     );
-    assert!(t_twice.original_callee_activations + t_twice.eliminated_callee_activations >= 2);
+    // Entry range is asserted in the solver domain rather than `state.path`,
+    // so both arms remain syntactically reachable at each of the two call sites (2 + 2 = 4).
+    assert_eq!(t_twice.eliminated_callee_activations, 0);
+    assert_eq!(t_twice.original_callee_activations, 4);
+
+    // Budget abort at max_states=1 must not count a phantom callee activation.
+    let mut t_clip = EliminationTelemetry::default();
+    let clip_res = exact_with_telemetry(
+        root.program.original().function(),
+        &parse(CHILD)?,
+        &c_mixed,
+        ExactLimits { max_states: 1, ..ExactLimits::default() },
+        &mut Vec::new(),
+        Some(&mut t_clip),
+    );
+    assert!(clip_res.is_err(), "max_states=1 should clip before entering callee");
+    assert_eq!(t_clip.original_callee_activations, 0);
+    assert_eq!(t_clip.projected_callee_activations, 0);
+    assert_eq!(t_clip.eliminated_callee_activations, 0);
     Ok(())
 }
 

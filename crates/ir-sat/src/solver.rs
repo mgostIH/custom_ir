@@ -45,18 +45,22 @@ impl Cdcl {
 
     /// A single solve over permanent clauses, never under assumptions, within
     /// `max_ticks` of work (including the work of adding the clauses).
-    pub(crate) fn search_with_proof(mut self, max_ticks: u64) -> Result<Search, String> {
+    pub(crate) fn search_with_proof_and_ticks(mut self, max_ticks: u64) -> (Result<Search, String>, u64) {
         if self.ticks() > max_ticks {
-            return Ok(Search::Limit);
+            let ticks = self.ticks();
+            return (Ok(Search::Limit), ticks);
         }
         self.backend.set_tick_limit(Some(max_ticks));
         let status = self.backend.solve();
+        let ticks = self.ticks();
         // A terminal result can precede the backend's next budget poll.
-        if self.ticks() > max_ticks {
-            return Ok(Search::Limit);
+        if ticks > max_ticks {
+            return (Ok(Search::Limit), ticks);
         }
-        self.backend.finish_proof().map_err(|e| format!("writing DRAT proof: {e}"))?;
-        self.answer(status)
+        if let Err(e) = self.backend.finish_proof() {
+            return (Err(format!("writing DRAT proof: {e}")), ticks);
+        }
+        (self.answer(status), ticks)
     }
 
     /// Cumulative deterministic work, including clause addition.

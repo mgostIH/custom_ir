@@ -27,17 +27,44 @@ impl Write for ProofOutput {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DratStats {
+    pub clauses: u64,
+    pub ticks: u64,
+}
+
 pub(super) fn query(cnf: &Cnf, max_ticks: u64) -> Result<Certified, String> {
+    query_with_stats(cnf, max_ticks, None)
+}
+
+pub(super) fn query_with_stats(
+    cnf: &Cnf,
+    max_ticks: u64,
+    mut stats_out: Option<&mut DratStats>,
+) -> Result<Certified, String> {
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut solver = Cdcl::with_proof(cnf.num_vars(), ProofOutput(Arc::clone(&output)))?;
     let mut clause = Vec::new();
+    let mut clause_count = 0u64;
     for lits in cnf.clauses() {
         clause.clear();
         clause.extend(lits.iter().map(|lit| lit.to_dimacs()));
         solver.add_clause(&clause)?;
-        if solver.ticks() > max_ticks { return Err("SAT proof query tick limit exhausted".into()); }
+        clause_count = clause_count.saturating_add(1);
+        if solver.ticks() > max_ticks {
+            if let Some(s) = stats_out.as_deref_mut() {
+                s.clauses = clause_count;
+                s.ticks = solver.ticks();
+            }
+            return Err("SAT proof query tick limit exhausted".into());
+        }
     }
-    match solver.search_with_proof(max_ticks)? {
+    let (search, ticks) = solver.search_with_proof_and_ticks(max_ticks);
+    if let Some(s) = stats_out {
+        s.clauses = clause_count;
+        s.ticks = ticks;
+    }
+    match search? {
         Search::Sat(bits) => Ok(Certified::Sat(bits)),
         Search::Unsat => {
             let drat = Arc::into_inner(output)

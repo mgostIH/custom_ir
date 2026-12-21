@@ -203,6 +203,6 @@ fn proof_flush_error_is_not_a_certificate() -> Result<(), String> {
     }
     let mut solver = Cdcl::with_proof(0, FailsFlush)?;
     solver.add_clause(&[])?;
-    assert_eq!(solver.search_with_proof(1_000_000).err().as_deref(), Some("writing DRAT proof: test flush failure"));
+    assert_eq!(solver.search_with_proof_and_ticks(1_000_000).0.err().as_deref(), Some("writing DRAT proof: test flush failure"));
     Ok(())
 }

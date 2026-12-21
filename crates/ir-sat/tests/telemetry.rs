@@ -51,9 +51,22 @@ fn telemetry_records_stores_terms_and_counterexample_or_abort() -> Result<(), St
     )?;
     assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }));
     assert!(telemetry.terms_created > 0);
-    assert!(telemetry.array_stores >= 8);
-    assert_eq!(telemetry.physical_store_bytes, telemetry.array_stores);
+    assert_eq!(telemetry.array_stores, 8);
+    assert_eq!(telemetry.physical_store_bytes, 8);
     assert_eq!(telemetry.eliminated_callee_activations, 0);
+
+    // DRAT mode captures CNF clauses & ticks from the fresh proof solver.
+    let mut drat_t = EliminationTelemetry::default();
+    let drat_v = exact_with_telemetry(
+        &bin,
+        &spec,
+        &contract,
+        ExactLimits { drat: true, ..ExactLimits::default() },
+        &mut Vec::new(),
+        Some(&mut drat_t),
+    )?;
+    assert!(matches!(drat_v, Verdict::ProvedEquivalent { .. }));
+    assert!(drat_t.clauses > 0, "expected DRAT clause count");
 
     // Wrong spec still populates telemetry.
     let bad_spec = parse("fn @bad(%x: bv32) -> bv32 { entry: %y: bv32 = add %x, 1:bv32\n ret %y }")?;
@@ -84,6 +97,7 @@ fn telemetry_records_stores_terms_and_counterexample_or_abort() -> Result<(), St
     )?;
     assert!(matches!(forced_v, Verdict::ProvedEquivalent { .. }));
     assert_eq!(forced_t.eliminated_callee_activations, 0);
+    assert_eq!(forced_t.projected_callee_activations, 0);
     Ok(())
 }
 
@@ -109,7 +123,7 @@ fn telemetry_records_force_original_refusal_on_direct_call_without_plan() -> Res
         ..Contract::default()
     };
     let mut telemetry = EliminationTelemetry::default();
-    let _ = exact_with_telemetry(
+    let result = exact_with_telemetry(
         &bin,
         &spec,
         &contract,
@@ -120,7 +134,9 @@ fn telemetry_records_force_original_refusal_on_direct_call_without_plan() -> Res
         &mut Vec::new(),
         Some(&mut telemetry),
     );
+    assert!(result.is_err(), "unbound direct call should fail");
     assert_eq!(telemetry.eliminated_callee_activations, 0);
+    assert_eq!(telemetry.original_callee_activations, 0);
     assert_eq!(telemetry.elimination_refusals.get("no_plan").copied(), Some(1));
     assert!(telemetry.terms_created > 0);
     Ok(())

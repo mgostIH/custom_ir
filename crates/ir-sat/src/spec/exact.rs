@@ -19,7 +19,7 @@ use super::{
     RegionKind, Source, Verdict,
     axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
     native::{replay_binary, replay_with_callees, replay_with_undef_flags},
-    proof::{Certified, query},
+    proof::{Certified, DratStats, query, query_with_stats},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
@@ -104,15 +104,8 @@ pub fn exact_with_telemetry(
     contract.validate(binary, spec)?;
     if !contract.loops.is_empty() {
         let start = trace.len();
-        let result = inductive::prove_traced(binary, spec, contract, limits, trace);
-        if let Some(out) = telemetry {
-            for entry in &trace[start..] {
-                if entry.counted {
-                    out.gates = out.gates.saturating_add(entry.gates);
-                    out.solver_ticks = out.solver_ticks.saturating_add(entry.ticks);
-                }
-            }
-        }
+        let result = inductive::prove_traced_with_telemetry(binary, spec, contract, limits, trace, telemetry);
+        let _ = start;
         return result;
     }
     // A shared, unconstrained immutable table is a stronger obligation than
@@ -144,6 +137,7 @@ fn miter(
     };
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let mut retry_concrete = false;
+    let mut drat_stats = DratStats::default();
     let result = (|| -> Result<Verdict, String> {
         let (entry, domain) = engine.entry_with_tables(universal_tables)?;
         let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
@@ -165,7 +159,7 @@ fn miter(
         };
         let model = if limits.drat {
             let cnf = s.certified_cnf(DRAT_ROM_LIMIT).map_err(inconclusive)?;
-            match query(cnf.cnf(), limits.max_ticks)? {
+            match query_with_stats(cnf.cnf(), limits.max_ticks, Some(&mut drat_stats))? {
                 Certified::Unsat(proof) => return Ok(proved(Certificate::Drat(proof))),
                 Certified::Sat(_) if universal_tables => {
                     retry_concrete = true;
@@ -222,6 +216,8 @@ fn miter(
         out.merge(&engine.telemetry);
         let stats = engine.s.stats().clone();
         out.record_solver_stats(&engine.s, &stats);
+        out.clauses = out.clauses.saturating_add(drat_stats.clauses);
+        out.solver_ticks = out.solver_ticks.saturating_add(drat_stats.ticks);
     }
     if retry_concrete {
         return miter(binary, spec, contract, limits, false, telemetry);
@@ -1753,15 +1749,20 @@ impl<'a> Engine<'a> {
                         if is_false(&self.s, path) {
                             continue;
                         }
-                        if is_complement {
-                            self.telemetry.original_callee_activations += 1;
-                            if binding.projected > 0 && !self.open && !limits.force_original {
-                                self.telemetry.guarded_original_activations += 1;
+                        if *remaining > 0 {
+                            if is_complement {
+                                self.telemetry.original_callee_activations += 1;
+                                if binding.projected > 0 && !self.open && !limits.force_original {
+                                    self.telemetry.guarded_original_activations += 1;
+                                }
+                            } else if projected > 0 {
+                                // Residual-body projection still runs the cloned original
+                                // body until Phase 56.5 replaces it with true elimination.
+                                self.telemetry.projected_callee_activations += 1;
+                                self.telemetry.original_callee_activations += 1;
+                            } else {
+                                self.telemetry.original_callee_activations += 1;
                             }
-                        } else if projected > 0 {
-                            self.telemetry.eliminated_callee_activations += 1;
-                        } else {
-                            self.telemetry.original_callee_activations += 1;
                         }
                         let mut child = self.fork(&state)?;
                         child.path = path;
@@ -1870,6 +1871,9 @@ impl<'a> Engine<'a> {
         watched: bool,
     ) -> Result<Transfer, String> {
         let len = usize::from(access.width.bits() / 8);
+        if write.is_some() {
+            self.telemetry.physical_store_bytes = self.telemetry.physical_store_bytes.saturating_add(len as u64);
+        }
         self.spend(self.contract.regions.len() + len * 8)?;
         let permits = |kind: RegionKind| match kind {
             RegionKind::Ram | RegionKind::ObservedRam => true,
@@ -2029,7 +2033,6 @@ impl<'a> Engine<'a> {
             let at = s.bvadd(physical, offset);
             array = s.store(array, at, byte);
             self.telemetry.array_stores += 1;
-            self.telemetry.physical_store_bytes += 1;
         }
         memory[region] = match guard {
             Some(hit) => s.ite(hit, array, memory[region]),

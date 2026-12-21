@@ -122,6 +122,7 @@ fn execute(
             && options.counterexample.is_none()
             && !options.houdini
             && !options.trace_obligations
+            && !matches!(options.check, Check::Exact { limits, .. } if limits.force_original)
             && contract::read(contract_path, None, options.max_bytes, Some(&arch_common::abi::SYSV))
                 .is_ok_and(|c| {
                     c.binary_exit == ir_sat::spec::BinaryExit::Return
@@ -676,6 +677,7 @@ fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) 
     serde_json::json!({
         "force_original": force_original,
         "original_callee_activations": t.original_callee_activations,
+        "projected_callee_activations": t.projected_callee_activations,
         "eliminated_callee_activations": t.eliminated_callee_activations,
         "guarded_original_activations": t.guarded_original_activations,
         "elimination_refusals": t.elimination_refusals,
@@ -695,12 +697,14 @@ fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) 
 fn print_telemetry(t: &ir_sat::spec::EliminationTelemetry, force_original: bool, out: &mut impl Write) -> Result<()> {
     writeln!(
         out,
-        "Telemetry (nonsemantic, force_original={force_original}): original_callee_activations={} eliminated_callee_activations={} guarded_original_activations={} terms_created={} gates={} solver_ticks={} array_stores={} physical_store_bytes={}",
+        "Telemetry (nonsemantic, force_original={force_original}): original_callee_activations={} projected_callee_activations={} eliminated_callee_activations={} guarded_original_activations={} terms_created={} gates={} clauses={} solver_ticks={} array_stores={} physical_store_bytes={}",
         t.original_callee_activations,
+        t.projected_callee_activations,
         t.eliminated_callee_activations,
         t.guarded_original_activations,
         t.terms_created,
         t.gates,
+        t.clauses,
         t.solver_ticks,
         t.array_stores,
         t.physical_store_bytes,

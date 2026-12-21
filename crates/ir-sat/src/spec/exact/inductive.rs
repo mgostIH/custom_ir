@@ -401,6 +401,18 @@ pub(super) fn prove_traced(
     limits: ExactLimits,
     trace: &mut Vec<ObligationTrace>,
 ) -> Result<Verdict, String> {
+    prove_traced_with_telemetry(binary, spec, contract, limits, trace, None)
+}
+
+pub(super) fn prove_traced_with_telemetry(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<ObligationTrace>,
+    telemetry: Option<&mut crate::spec::EliminationTelemetry>,
+) -> Result<Verdict, String> {
+    let start_trace = trace.len();
     let plan = Plan::new(binary, contract)?;
     let config = sat_smt::Config {
         tick_limit: Some(limits.max_ticks),
@@ -423,30 +435,44 @@ pub(super) fn prove_traced(
     let mut prover = Prover {
         engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(), trace,
     };
-    if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
-        return Ok(failure);
-    }
-    // Each cut point starts from the entry paths of the cut points it is reachable from
-    // (a cut point no entry path reaches has no obligations).
-    let headers: Vec<usize> = prover.plan.loops.keys().copied().collect();
-    for header in headers {
-        let Some(base) = prover.base(header, &arrivals) else { continue };
-        let state = prover.fresh(header, &base)?;
-        if let Some(failure) = prover.cut(header, state)? {
+    let result = (|| -> Result<Verdict, String> {
+        if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
             return Ok(failure);
         }
+        // Each cut point starts from the entry paths of the cut points it is reachable from
+        // (a cut point no entry path reaches has no obligations).
+        let headers: Vec<usize> = prover.plan.loops.keys().copied().collect();
+        for header in headers {
+            let Some(base) = prover.base(header, &arrivals) else { continue };
+            let state = prover.fresh(header, &base)?;
+            if let Some(failure) = prover.cut(header, state)? {
+                return Ok(failure);
+            }
+        }
+        let proof = InductiveProof {
+            cuts: prover.plan.loops.keys().copied().collect(),
+            termination: prover.plan.termination,
+            queries: std::mem::take(&mut prover.queries),
+        };
+        let certificate = Certificate::Inductive(Box::new(proof));
+        Ok(if prover.plan.termination {
+            Verdict::ProvedEquivalent { certificate }
+        } else {
+            Verdict::ProvedPartial { certificate }
+        })
+    })();
+    if let Some(out) = telemetry {
+        out.merge(&prover.engine.telemetry);
+        let stats = prover.engine.s.stats().clone();
+        out.record_solver_stats(&prover.engine.s, &stats);
+        for entry in &prover.trace[start_trace..] {
+            if entry.counted {
+                out.gates = out.gates.saturating_add(entry.gates);
+                out.solver_ticks = out.solver_ticks.saturating_add(entry.ticks);
+            }
+        }
     }
-    let proof = InductiveProof {
-        cuts: prover.plan.loops.keys().copied().collect(),
-        termination: prover.plan.termination,
-        queries: prover.queries,
-    };
-    let certificate = Certificate::Inductive(Box::new(proof));
-    Ok(if prover.plan.termination {
-        Verdict::ProvedEquivalent { certificate }
-    } else {
-        Verdict::ProvedPartial { certificate }
-    })
+    result
 }
 
 impl Prover<'_> {

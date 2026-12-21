@@ -247,15 +247,14 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         Input::Files { guest, spec, contract }
     };
     // `--max-bytes` also bounds the contract's regions, which every check decodes.
-    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-") && *flag != "--max-bytes")
-        || proof_dir.is_some()
-        || seen.contains("--force-original");
+    let exact_only = seen.iter().any(|flag| flag.starts_with("--max-") && *flag != "--max-bytes") || proof_dir.is_some();
+    let force_original = seen.contains("--force-original");
     let fuzz_only = seen.contains("--seed") || seen.contains("--cases");
     let check = if let Some(file) = replay {
         // A composed replay checks the composition's obligations with the proof's limits.
         let limits_only = callee_summary.is_some() && proof_dir.is_none();
-        if engine.is_some() || fuzz_only || (exact_only && !limits_only) || counterexample.is_some() {
-            return Err("--replay cannot be combined with solver/testing options or --counterexample \
+        if engine.is_some() || fuzz_only || (exact_only && !limits_only) || force_original || counterexample.is_some() {
+            return Err("--replay cannot be combined with solver/testing options, --force-original, or --counterexample \
                 (with --callee-summary it accepts the --max-* limits of its obligations)".into());
         }
         Check::Replay { file, block_budget: diff.block_budget, limits: exact }
@@ -268,16 +267,19 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 // SAT-SMT's internal enumeration can cover only active variables;
                 // ExactExhaustive receipts enumerate the entire declared domain.
                 if export_summary.is_some() { exact.exhaustive_limit = 0; }
-                exact.force_original = seen.contains("--force-original");
+                exact.force_original = force_original;
                 Check::Exact { limits: ExactLimits { drat: proof_dir.is_some(), ..exact }, proof_dir }
             }
             Engine::Fuzz => {
-                if exact_only { return Err("--proof-dir and --max-* require --sat".into()); }
+                if exact_only || force_original { return Err("--proof-dir, --force-original, and --max-* require --sat".into()); }
                 Check::Differential(diff)
             }
         }
     };
     if inductive && !matches!(check, Check::Exact { .. }) { return Err("--inductive requires --sat".into()); }
+    if force_original && (axioms.is_some() || houdini) {
+        return Err("--force-original cannot be combined with --axioms or --houdini".into());
+    }
     if (houdini || trace_obligations) && !matches!(check, Check::Exact { .. }) {
         return Err("--houdini and --trace-obligations require --sat".into());
     }

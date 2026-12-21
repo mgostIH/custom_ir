@@ -327,6 +327,10 @@ pub enum Verdict {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EliminationTelemetry {
     pub original_callee_activations: u64,
+    /// Callee invocations that entered a residual-body projection (still executes
+    /// the cloned original body until Phase 56.5 elimination).
+    pub projected_callee_activations: u64,
+    /// Callee invocations that genuinely skipped entering the original body.
     pub eliminated_callee_activations: u64,
     pub guarded_original_activations: u64,
     pub elimination_refusals: BTreeMap<String, u64>,
@@ -355,6 +359,7 @@ impl EliminationTelemetry {
 
     pub fn merge(&mut self, other: &Self) {
         self.original_callee_activations = self.original_callee_activations.saturating_add(other.original_callee_activations);
+        self.projected_callee_activations = self.projected_callee_activations.saturating_add(other.projected_callee_activations);
         self.eliminated_callee_activations = self.eliminated_callee_activations.saturating_add(other.eliminated_callee_activations);
         self.guarded_original_activations = self.guarded_original_activations.saturating_add(other.guarded_original_activations);
         for (k, v) in &other.elimination_refusals {
