@@ -254,7 +254,7 @@ fn elf_rtti(image: &elf::Executable, readonly: &[(u64, &[u8])]) -> Result<ir_ind
 }
 
 fn pe_rtti(image: &pe::Executable, readonly: &ReadOnlyImage<'_>, data_ranges: &[(u64, u64)]) -> ir_index::whole::rtti::RttiObjects {
-    ir_index::whole::rtti::msvc_objects(readonly, data_ranges, image.base,
+    ir_index::whole::rtti::msvc_objects(readonly, data_ranges, image.base(),
         |at| image.code_end(at).is_some() || image.imports.contains_key(&at), |at| image.initial_data(at))
 }
 
@@ -399,7 +399,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 let (readonly, readonly_contract) = readonly(executable, options, scoped);
                 let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
                 let purpose = pe_decode_purpose(options);
-                let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
+                let origin = if specializing { specialization_origin(kind, image.base(), assume_mxcsr) } else { image.origin(assume_mxcsr) };
                 let project = options.project.as_ref();
                 let restricted;
                 let thunk_readonly = if let Some(project) = project {

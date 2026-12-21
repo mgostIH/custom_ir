@@ -1,9 +1,9 @@
 //! Safe synchronous IRPB client and server-side capability dispatch.
 
-use std::{collections::{BTreeSet, VecDeque}, io::{Read, Write}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, io::{Read, Write}, sync::Arc};
 
 use arch_common::MachineTarget;
-use crate::{Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
+use crate::{Capability, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
 use crate::check_epoch;
 
 pub mod protocol;
@@ -14,7 +14,10 @@ pub struct TransportMachine<R, W> {
     reader: R,
     writer: W,
     contract: ImageContract,
-    objects: Vec<LoadedObject>,
+    objects: Arc<Vec<LoadedObject>>,
+    inventories: BTreeMap<u64, Arc<Vec<LoadedObject>>>,
+    pending: VecDeque<RuntimeEvent>,
+    pending_bytes: usize,
     capabilities: Capabilities,
     closed: bool,
 }
@@ -34,13 +37,92 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         contract.placement.validate()?;
         validate_loaded_objects(&objects)?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, objects, capabilities, closed: false })
+        Ok(Self { reader, writer, contract, objects: Arc::new(objects), inventories: BTreeMap::new(),
+            pending: VecDeque::new(), pending_bytes: 0, capabilities, closed: false })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
 
     pub fn into_streams(self) -> (R, W) { (self.reader, self.writer) }
     pub fn streams_mut(&mut self) -> (&mut R, &mut W) { (&mut self.reader, &mut self.writer) }
+
+    fn drain_remote(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        let mut received: Vec<RuntimeEvent> = Vec::new();
+        let mut received_bytes = 0;
+        let mut staged_objects = self.objects.clone();
+        let mut failure = None;
+        for page in 0..protocol::MAX_DRAIN_PAGES {
+            let response = self.exchange(Message::DrainEvents, 0x86, |message| {
+                if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
+                    Some((more, events))
+                } else { None }
+            });
+            let (more, events) = match response {
+                Ok(page) => page,
+                // A framed error does not terminate an announced continuation.
+                // Discard the whole batch through its terminal page.
+                Err(error) if page != 0 && !self.closed => {
+                    if failure.is_none() {
+                        received = Vec::new();
+                        failure = Some(error);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let mut previous = received.last().map(|event| event.epoch);
+            for event in &events {
+                if failure.is_none() && let Some(last) = previous && let Err(error) = check_epoch(last, event.epoch) {
+                    failure = Some(error);
+                    received = Vec::new();
+                }
+                previous = Some(event.epoch);
+                received_bytes += event.retained_bytes();
+            }
+            if received_bytes > MAX_QUEUED_EVENT_BYTES {
+                self.closed = true;
+                return Err(RuntimeError::EventQueueFull);
+            }
+            if failure.is_none() {
+                for event in &events {
+                    if let EventPayload::ObjectMapped { object } = &event.payload
+                        && let Err(error) = insert_loaded_object(Arc::make_mut(&mut staged_objects), object.clone())
+                    {
+                        failure = Some(error);
+                        received = Vec::new();
+                        break;
+                    }
+                }
+            }
+            if failure.is_none() {
+                if received.is_empty() { received = events; } else { received.extend(events); }
+            }
+            if !more {
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                self.objects = staged_objects;
+                return Ok(received);
+            }
+        }
+        self.closed = true;
+        Err(RuntimeError::DrainPageLimit)
+    }
+
+    fn sync_pending(&mut self) -> Result<(), RuntimeError> {
+        let events = self.drain_remote()?;
+        let added: usize = events.iter().map(RuntimeEvent::retained_bytes).sum();
+        if self.pending_bytes.saturating_add(added) > MAX_QUEUED_EVENT_BYTES {
+            self.closed = true;
+            return Err(RuntimeError::EventQueueFull);
+        }
+        if let (Some(last), Some(first)) = (self.pending.back(), events.first()) {
+            check_epoch(last.epoch, first.epoch)?;
+        }
+        self.pending_bytes += added;
+        self.pending.extend(events);
+        Ok(())
+    }
 
     fn exchange<T>(&mut self, request: Message, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         self.send(|writer, arch| write_message(writer, arch, &request), tag, response)
@@ -87,12 +169,8 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
         query.validate()?;
         self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| {
             let Message::SnapshotResponse(state) = message else { return None; };
-            let mut ends = state.chase_ends.iter();
-            for span in &query.mem_spans {
-                if let MemSpanQuery::PointerChase { mode, .. } = span
-                    && matches!(ends.next()?, ChaseEnd::Unavailable(_)) && *mode == ChaseMode::Required { return None; }
-            }
-            ends.next().is_none().then_some(state)
+            query.validate_result(&state).ok()?;
+            Some(state)
         })
     }
 
@@ -110,66 +188,14 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        let mut received: Vec<RuntimeEvent> = Vec::new();
-        let mut received_bytes = 0;
-        let mut staged_objects = self.objects.clone();
-        let mut failure = None;
-        for page in 0..protocol::MAX_DRAIN_PAGES {
-            let response = self.exchange(Message::DrainEvents, 0x86, |message| {
-                if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
-                    Some((more, events))
-                } else { None }
-            });
-            let (more, events) = match response {
-                Ok(page) => page,
-                // A framed error does not terminate an announced continuation.
-                // Discard the whole batch through its terminal page.
-                Err(error) if page != 0 && !self.closed => {
-                    if failure.is_none() {
-                        received = Vec::new();
-                        failure = Some(error);
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let mut previous = received.last().map(|event| event.epoch);
-            for event in &events {
-                if failure.is_none() && let Some(last) = previous && let Err(error) = check_epoch(last, event.epoch) {
-                    failure = Some(error);
-                    received = Vec::new();
-                }
-                previous = Some(event.epoch);
-                received_bytes += event.retained_bytes();
-            }
-            if received_bytes > MAX_QUEUED_EVENT_BYTES {
-                self.closed = true;
-                return Err(RuntimeError::EventQueueFull);
-            }
-            if failure.is_none() {
-                for event in &events {
-                    if let EventPayload::ObjectMapped { object } = &event.payload
-                        && let Err(error) = insert_loaded_object(&mut staged_objects, object.clone())
-                    {
-                        failure = Some(error);
-                        received = Vec::new();
-                        break;
-                    }
-                }
-            }
-            if failure.is_none() {
-                if received.is_empty() { received = events; } else { received.extend(events); }
-            }
-            if !more {
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-                self.objects = staged_objects;
-                return Ok(received);
-            }
+        let mut out: Vec<RuntimeEvent> = self.pending.drain(..).collect();
+        self.pending_bytes = 0;
+        let remote = self.drain_remote()?;
+        if let (Some(last), Some(first)) = (out.last(), remote.first()) {
+            check_epoch(last.epoch, first.epoch)?;
         }
-        self.closed = true;
-        Err(RuntimeError::DrainPageLimit)
+        out.extend(remote);
+        Ok(out)
     }
 }
 
@@ -184,17 +210,31 @@ impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
 impl<R: Read, W: Write> ReversibleMachine for TransportMachine<R, W> {
     fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
         require(self.capabilities, Capability::Reversible)?;
-        self.exchange(Message::Checkpoint, 0x88, |message| if let Message::CheckpointResponse(id) = message { Some(id) } else { None })
+        self.sync_pending()?;
+        let id = self.exchange(Message::Checkpoint, 0x88, |message| if let Message::CheckpointResponse(id) = message { Some(id) } else { None })?;
+        let std::collections::btree_map::Entry::Vacant(slot) = self.inventories.entry(id.0) else {
+            self.closed = true;
+            return Err(ProtocolError::UnexpectedResponse.into());
+        };
+        slot.insert(Arc::clone(&self.objects));
+        Ok(id)
     }
 
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Reversible)?;
-        self.exchange(Message::Restore(id), 0x89, |message| matches!(message, Message::RestoreResponse).then_some(()))
+        let saved = self.inventories.get(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))?.clone();
+        self.sync_pending()?;
+        self.exchange(Message::Restore(id), 0x89, |message| matches!(message, Message::RestoreResponse).then_some(()))?;
+        self.objects = saved;
+        Ok(())
     }
 
     fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Reversible)?;
-        self.exchange(Message::ReleaseCheckpoint(id), 0x8a, |message| matches!(message, Message::ReleaseCheckpointResponse).then_some(()))
+        if !self.inventories.contains_key(&id.0) { return Err(RuntimeError::UnknownCheckpoint(id)); }
+        self.exchange(Message::ReleaseCheckpoint(id), 0x8a, |message| matches!(message, Message::ReleaseCheckpointResponse).then_some(()))?;
+        self.inventories.remove(&id.0);
+        Ok(())
     }
 }
 

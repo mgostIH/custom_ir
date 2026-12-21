@@ -1709,13 +1709,28 @@ struct RequiredSlots {
 fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> Cow<'a, PublishedSummary> {
     if fits_record(summary) { return Cow::Borrowed(summary); }
     let mut fitted = summary.clone();
-    // Optional abstention notes must never displace analysis evidence.
-    let keep = |d: &str| !matches!(d.split_once(' '),
-        Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _)));
-    let before = fitted.diagnostics().len();
-    fitted.publication_notes().retain(|d| keep(d));
-    let removed_component = fitted.retain_component_notes(keep);
-    if (before != fitted.diagnostics().len() || removed_component) && fits_record(&fitted) { return Cow::Owned(fitted); }
+    // Only spend spare capacity on presentation after all evidence fits.
+    // Once evidence itself needs truncation, omit prose entirely.
+    if !summary.diagnostics().is_empty() || !summary.component().diagnostics().is_empty() {
+        fitted.clear_diagnostics();
+        if fits_record(&fitted) {
+            for component in [false, true] {
+                let notes = if component { summary.component().diagnostics() } else { summary.diagnostics() };
+                let (mut lo, mut hi) = (0, notes.len() + 1);
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    fitted.fit_notes(component).extend_from_slice(&notes[lo..mid]);
+                    if fits_record(&fitted) {
+                        lo = mid;
+                    } else {
+                        fitted.fit_notes(component).truncate(lo);
+                        hi = mid;
+                    }
+                }
+            }
+            return Cow::Owned(fitted);
+        }
+    }
     if !fitted.joined().flow_losses.is_empty() {
         fitted.joined_mut().flow_losses.clear();
         if fits_record(&fitted) { return Cow::Owned(fitted); }
@@ -1754,11 +1769,6 @@ fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> Co
     if fitted.joined().calls.iter().any(|edge| !edge.args.is_empty()) {
         for edge in &mut fitted.joined_mut().calls { edge.args.clear(); }
         fitted.fit_local().call_args_truncated = true;
-        if fits_record(&fitted) { return Cow::Owned(fitted); }
-    }
-    // Prose must not displace delegated witnesses or set the typed flag.
-    if !fitted.diagnostics().is_empty() || !fitted.component().diagnostics().is_empty() {
-        fitted.clear_diagnostics();
         if fits_record(&fitted) { return Cow::Owned(fitted); }
     }
     if fitted.local().delegated_accesses.is_empty() { return Cow::Owned(fitted); }

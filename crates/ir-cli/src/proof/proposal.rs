@@ -90,8 +90,8 @@ struct Seed {
     query_regs: Vec<u16>, query_memory: Vec<Query>, registers: Vec<Register>, memory: Vec<Memory>, chase_ends: Vec<End>,
 }
 impl Seed {
-    fn validate_query(&self, target: MachineTarget) -> Result<(), String> {
-        let mut ends = self.chase_ends.iter();
+    fn validate_query(&self, contract: &ImageContract) -> Result<(), String> {
+        let target = contract.target;
         let mut query = StateQuery {
             regs: self.query_regs.iter().copied().map(RegId).collect(),
             mem_spans: Vec::with_capacity(self.query_memory.len()),
@@ -108,10 +108,6 @@ impl Seed {
                     MemSpanQuery::RegRelative { reg: address_reg(*reg)?, offset: *offset, len: *len }
                 }
                 Query::PointerChase { reg, offsets, required, node_len, width, little_endian, offset, len } => {
-                    let end = ends.next().ok_or("missing pointer-chase termination")?;
-                    if *required && matches!(end, End::Unavailable(_)) {
-                        return Err("required pointer chase cannot end unavailable".into());
-                    }
                     MemSpanQuery::PointerChase {
                         reg: address_reg(*reg)?, offsets: offsets.clone(), node_len: *node_len, width: super::parse_width(*width)?,
                         mode: if *required { ChaseMode::Required } else { ChaseMode::ReadablePrefix },
@@ -120,8 +116,43 @@ impl Seed {
                 }
             });
         }
-        if ends.next().is_some() { return Err("unexpected pointer-chase termination".into()); }
-        query.validate().map_err(|e| format!("invalid entry seed query: {e}"))
+        let decode = |hex: &str| -> Result<Vec<u8>, String> {
+            if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid entry seed bytes".into());
+            }
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16)
+                .map_err(|_| "invalid entry seed hex".to_string())).collect()
+        };
+        let mut regs = BTreeMap::new();
+        for r in &self.registers {
+            let id = RegId(r.id);
+            let width = target.bank().width(id).filter(|w| w.bits() == r.width).ok_or("invalid seed register")?;
+            let bytes = decode(&r.little_endian_hex)?;
+            if bytes.len() != usize::from(r.width.div_ceil(8))
+                || !r.width.is_multiple_of(8) && bytes[bytes.len()-1] >> (r.width % 8) != 0
+                || regs.insert(id, ir_protocol::Bits::from_le_bytes(width, &bytes)).is_some()
+            {
+                return Err("invalid or duplicate seed register".into());
+            }
+        }
+        let entry = Coord::from(self.entry);
+        ir_protocol::validate_regs(target, &regs).map_err(|e| e.to_string())?;
+        ir_protocol::validate_position(target, entry, &regs, Some(&contract.placement)).map_err(|e| e.to_string())?;
+        let mut mem = ir_protocol::MemoryMap::default();
+        let mut end = 0;
+        for m in &self.memory {
+            if m.addr < end { return Err("overlapping or unordered seed memory permissions".into()); }
+            let bytes = decode(&m.hex)?;
+            end = m.addr.checked_add(bytes.len() as u64).ok_or("wrapping seed memory")?;
+            mem.insert(m.addr, bytes, m.writable).map_err(|e| e.to_string())?;
+        }
+        let chase_ends = self.chase_ends.iter().map(|end| match end {
+            End::Null => ChaseEnd::Null, End::DepthLimit => ChaseEnd::DepthLimit,
+            End::Unavailable(addr) => ChaseEnd::Unavailable(*addr),
+        }).collect();
+        query.validate_result(&ir_protocol::PartialState {
+            location: entry.into(), epoch: ir_protocol::Epoch(self.epoch), regs, mem, chase_ends,
+        }).map_err(|e| format!("invalid entry seed query: {e}"))
     }
 }
 
@@ -292,16 +323,12 @@ impl ProposeRequest {
             }
         }
         if let Some(s) = &self.seed {
-            s.validate_query(contract.target)?;
-            let bytes = |hex: &str| !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            s.validate_query(&contract)?;
             if !valid(s.entry) || s.mapping == 0 || s.at > interval.after || interval.after >= interval.through
                 || on_path(s.at).is_none_or(|a| a.branch != s.branch)
                 || self.ancestry.iter().any(|a| a.start > s.at && matches!(a.cause, Cause::Mutation { .. }))
                 || coverage.losses.iter().any(|r| !matches!(r.reason, Loss::StepLimit) || r.omitted_projections != 0)
-                || s.registers.iter().any(|r| !bytes(&r.little_endian_hex) || r.little_endian_hex.len() != 2 * usize::from(r.width.div_ceil(8))
-                    || contract.target.bank().width(ir_protocol::RegId(r.id)).is_none_or(|w| w.bits() != r.width))
-                || s.query_regs.iter().any(|id| !s.registers.iter().any(|r| r.id == *id))
-                || s.memory.iter().any(|m| !bytes(&m.hex) || m.addr.checked_add((m.hex.len() / 2) as u64).is_none()) {
+            {
                 return Err("invalid entry seed".into());
             }
         }
@@ -327,14 +354,20 @@ impl ProposeRequest {
             }
             Ok(Coordinate { addr, ..c })
         };
+        // Branches retain their own occurrences in the proposal. A binary
+        // call has one premise across the selected lineage, not one per branch.
+        let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
+        for d in self.dispatches {
+            let owner = translate(d.owner)?;
+            if Address::from(owner) != program.entry() { return Err("dispatch owner does not match bound program".into()); }
+            let targets = groups.entry((owner, translate(d.site)?)).or_default();
+            for target in d.targets { targets.insert(translate(target)?); }
+        }
         let mut file = AxiomFile { axioms: Vec::new(), sites: Vec::new() };
-        for (i, mut d) in self.dispatches.into_iter().enumerate() {
-            if Address::from(translate(d.owner)?) != program.entry() { return Err("dispatch owner does not match bound program".into()); }
-            d.site = translate(d.site)?;
-            for target in &mut d.targets { *target = translate(*target)?; }
+        for (i, ((_, site), targets)) in groups.into_iter().enumerate() {
             let label = format!("observed_dispatch_{i}");
-            file.sites.push(SiteBindingSpec { call: Some(d.site), target: None, axiom: label.clone(), arg_regs: vec![], result_regs: vec![] });
-            file.axioms.push(AxiomSpec::ConditionalDispatch { label, domain: 1000, id: i as u64 + 1, site: d.site, targets: d.targets });
+            file.sites.push(SiteBindingSpec { call: Some(site), target: None, axiom: label.clone(), arg_regs: vec![], result_regs: vec![] });
+            file.axioms.push(AxiomSpec::ConditionalDispatch { label, domain: 1000, id: i as u64 + 1, site, targets: targets.into_iter().collect() });
         }
         Ok(file)
     }
@@ -370,6 +403,7 @@ mod tests {
         let symbol = |name| file.symbols().find(|s| s.name() == Ok(name)).expect("symbol").address();
         let owner = symbol("sample");
         let target = symbol("marker");
+        let other = symbol("add_value");
         let runtime_base = 0x7000_0000u64;
         let spans = file.segments().filter(|s| s.size() != 0).map(|s| AddrSpan {
             start: runtime_base + s.address(), len: s.size(),
@@ -387,7 +421,7 @@ mod tests {
             src: coord(owner + 1), owner: Some(coord(owner)), dst: coord(target).into(),
             kind: TransferKind::IndirectCall, vptr: None, vptr_offset: None,
         }};
-        let journal = EventJournal::from_events(contract, vec![row], Completeness::Complete)?;
+        let mut journal = EventJournal::from_events(contract, vec![row.clone()], Completeness::Complete)?;
         let out = render_proposal(&propose(select(&journal, Default::default())?, &image)?, None)?;
         let elf = ir_image::elf::Executable::load(&raw, None)?;
         assert_eq!(elf.base, 0x5555_5555_4000);
@@ -400,6 +434,23 @@ mod tests {
         let AxiomSpec::ConditionalDispatch { site: bound, targets, .. } = &file.axioms[0] else { panic!("dispatch") };
         assert_eq!(*bound, site);
         assert_eq!(targets, &[Coordinate::from(coord(elf.base + target))]);
+        let checkpoint = ir_protocol::CheckpointId(1);
+        journal.checkpoint(checkpoint)?;
+        journal.restore(checkpoint)?;
+        let mut repeated = row;
+        repeated.epoch = Epoch(2);
+        let mut distinct = repeated.clone();
+        distinct.epoch = Epoch(3);
+        let EventPayload::Transfer { dst, .. } = &mut distinct.payload else { unreachable!() };
+        *dst = coord(other).into();
+        journal.append(vec![repeated, distinct], None, Completeness::Complete, None)?;
+        let branched = render_proposal(&propose(select(&journal, Default::default())?, &image)?, None)?;
+        assert_eq!(branched["dispatches"][0]["occurrences"], json!([2]));
+        assert_eq!(branched["dispatches"][1]["occurrences"], json!([4,5]));
+        let merged = bind(branched)?;
+        assert_eq!((merged.sites.len(), merged.axioms.len()), (1, 1));
+        let AxiomSpec::ConditionalDispatch { targets, .. } = &merged.axioms[0] else { panic!("dispatch") };
+        assert_eq!(targets, &[Coordinate::from(coord(elf.base + target)), Coordinate::from(coord(elf.base + other))]);
         for invalid in ["0xffffffffffffffff", "0x800000000000"] {
             let mut bad = out.clone();
             bad["dispatches"][0]["targets"][0]["addr"] = json!(invalid);
@@ -439,6 +490,14 @@ mod tests {
         let check = |v: &Value| run_propose(serde_json::from_value(v.clone()).expect("wire"));
         out["seed"]["query_memory"] = json!([{"kind":"absolute","span":{"start":"0x1000","len":0}}]);
         assert!(check(&out).is_err());
+        out["seed"]["query_memory"][0]["span"]["len"] = json!(4);
+        assert!(check(&out).is_err(), "empty capture");
+        out["seed"]["memory"] = json!([{"addr":"0x1000","hex":"0102","writable":false},
+            {"addr":"0x1002","hex":"0304","writable":true}]);
+        assert_eq!(check(&out)?, out);
+        out["seed"]["memory"][1]["addr"] = json!("0x1001");
+        assert!(check(&out).is_err(), "conflicting permissions");
+        out["seed"]["memory"] = json!([]);
         out["seed"]["query_memory"] = json!([]);
         out["seed"]["chase_ends"] = json!(["null"]);
         assert!(check(&out).is_err());
@@ -449,6 +508,8 @@ mod tests {
         out["seed"]["chase_ends"] = json!([{"unavailable":4096}]);
         assert!(check(&out).is_err());
         out["seed"]["query_memory"][0]["required"] = json!(false);
+        assert!(check(&out).is_err(), "unbound chase root");
+        out["seed"]["registers"] = json!([{"id":1,"width":64,"little_endian_hex":"0010000000000000"}]);
         assert_eq!(check(&out)?, out);
         out["seed"]["query_memory"][0]["width"] = json!(1);
         assert!(check(&out).is_err());

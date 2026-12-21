@@ -616,10 +616,8 @@ impl PublishedSummary {
     }
     pub(crate) fn truncate_delegations(&mut self) { Arc::make_mut(&mut self.component).delegation_truncated = true; }
     pub(crate) fn has_unprojected_calls(&self) -> bool { self.joined.projected.is_none() }
-    pub(crate) fn retain_component_notes(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
-        if self.component.notes.0.iter().all(|d| keep(d)) { return false; }
-        Arc::make_mut(&mut self.component).notes.0.retain(|d| keep(d));
-        true
+    pub(crate) fn fit_notes(&mut self, component: bool) -> &mut Vec<String> {
+        if component { &mut Arc::make_mut(&mut self.component).notes.0 } else { self.publication_notes() }
     }
     pub(crate) fn fit_local(&mut self) -> &mut LocalFacts {
         &mut Arc::make_mut(&mut self.component).body_mut().expect("only successful rows have optional facts").local

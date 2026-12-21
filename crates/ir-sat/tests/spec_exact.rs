@@ -900,7 +900,7 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         arguments: Box::new([Width::B64]),
         results: Box::new([Width::B64]),
     };
-    let pure_ax = Axiom::Pure(pure_sym.clone());
+    let pure_ax = Axiom::Pure(pure_sym);
     let pure_id = PremiseId::declaration(&pure_ax);
     let caller = parse("fn @caller() -> () {
         entry:
@@ -915,7 +915,6 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         SiteAxiom::Pure {
             premise: pure_id,
             site: Address { context: ir_core::ast::ContextId(0), pc: 0x2000 },
-            symbol: pure_sym,
             arg_regs: Box::new([RegId(0)]),
             result_regs: Box::new([RegId(1)]),
             preserved: Box::new([RegId(0)]),
@@ -949,7 +948,7 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         coupling: Coupling::Independent,
         status: EntropyStatus::AlwaysValue,
     };
-    let ent_ax = Axiom::Entropy(ent_src.clone());
+    let ent_ax = Axiom::Entropy(ent_src);
     let ent_id = PremiseId::declaration(&ent_ax);
     let mut ent_plan = SiteAxiomPlan::default();
     ent_plan.premises.insert(ent_id, ent_ax);
@@ -958,7 +957,6 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         SiteAxiom::Entropy {
             premise: ent_id,
             site: Address { context: ir_core::ast::ContextId(0), pc: 0x3000 },
-            source: ent_src,
             result_reg: RegId(1),
             preserved: Box::new([]),
             stack_pointer: None,
@@ -972,6 +970,22 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         site_axioms: Some(Arc::clone(&ent_plan)),
         ..Contract::default()
     };
+    let paired = |contract: &Contract| ir_sat::spec::axioms::compare_with_axioms(
+        &caller, &caller, contract, contract.site_axioms.clone(), Default::default(),
+    );
+    assert!(matches!(paired(&ent_contract)?, AxiomVerdict::AbstractCountermodel { .. }));
+    let mut changed = ent_contract.clone();
+    let plan = Arc::make_mut(changed.site_axioms.as_mut().expect("plan"));
+    let Axiom::Entropy(e) = plan.premises.get_mut(&ent_id).expect("entropy") else { unreachable!() };
+    e.coupling = Coupling::SharedChannel(ir_sat::receipt::ChannelId(7));
+    assert!(paired(&changed).is_err(), "changing coupling requires a new premise");
+    let plan = Arc::make_mut(changed.site_axioms.as_mut().expect("plan"));
+    let shared = plan.premises.remove(&ent_id).expect("entropy");
+    let id = PremiseId::declaration(&shared);
+    plan.premises.insert(id, shared);
+    let SiteAxiom::Entropy { premise, .. } = plan.sites.get_mut(&(None, BlockId(0))).expect("site") else { unreachable!() };
+    *premise = id;
+    assert!(matches!(paired(&changed)?, AxiomVerdict::ProvedConditional { premises, .. } if premises.contains(&id)));
     let spec_zero = parse("fn @zero() -> () { entry: write_reg[1, bv64] 0:bv64\n ret }")?;
     match exact_with_axioms(&caller, &spec_zero, &ent_contract, Default::default())? {
         AxiomVerdict::AbstractCountermodel { reasons, .. } => {
@@ -981,6 +995,46 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         | AxiomVerdict::ReplayedCounterexample(_)) => {
             return Err(format!("expected AbstractCountermodel(Entropy), got {other:?}"));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn callee_replay_requires_checked_stack_recovery_even_without_undefined_flags() -> Result<(), String> {
+    use ir_sat::{receipt::{Axiom, PremiseId, PureSymbol, SymbolId},
+        spec::axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan, exact_with_axioms}};
+    use std::sync::Arc;
+    let caller = parse("fn @caller() -> () {
+        entry: call 0:bv32, 0x1000:bv64, cont
+        cont: ret
+    }")?;
+    let spec = parse("fn @zero() -> bv64 { entry: ret 0:bv64 }")?;
+    let ax = Axiom::Pure(PureSymbol { id: SymbolId::new(1, 2), arguments: Box::new([]), results: Box::new([Width::B64]) });
+    let premise = PremiseId::declaration(&ax);
+    let target = arch_common::MachineTarget::X86_SYSV;
+    let resume = target.pc(ContextId(0), 0x2000).expect("resume");
+    let boundary = target.return_boundary(resume).expect("boundary");
+    let sp = target.abi().stack_pointer;
+    let key = (None, BlockId(0));
+    let mut plan = SiteAxiomPlan::default();
+    plan.premises.insert(premise, ax);
+    plan.sites.insert(key, SiteAxiom::Pure { premise, site: Address { context: ContextId(0), pc: 0x1ffb },
+        arg_regs: Box::new([]), result_regs: Box::new([RegId(0)]), preserved: Box::new([]),
+        stack_pointer: Some(sp), stack_adjust: 8 });
+    plan.call_resumes.insert(key, (resume.address(), boundary));
+    for (before, after, witnessed) in [(0x3000, 0x3008, true), (0x3000, 0x3000, false), (u64::MAX - 7, 0, false)] {
+        let callee = parse(&format!("fn @callee() -> () {{
+            entry: write_reg[0, bv64] 1:bv64
+            write_reg[4, bv64] {after}:bv64
+            indirect_jump 0:bv32, 0x2000:bv64
+        }}"))?;
+        plan.callee_bodies.insert(Address { context: ContextId(0), pc: 0x1000 }, Arc::new(callee));
+        let contract = Contract { registers: [(RegId(0), WordInit::Fixed(Bits::from_u64(Width::B64, 0))),
+            (sp, WordInit::Fixed(Bits::from_u64(Width::B64, before)))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            site_axioms: Some(Arc::new(plan.clone())), ..Default::default() };
+        let verdict = exact_with_axioms(&caller, &spec, &contract, Default::default())?;
+        assert_eq!(matches!(verdict, AxiomVerdict::ReplayedCounterexample(_)), witnessed, "{verdict:?}");
     }
     Ok(())
 }

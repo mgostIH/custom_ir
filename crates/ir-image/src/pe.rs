@@ -130,15 +130,19 @@ impl DecodedCode {
 }
 
 /// One loaded executable, using RVAs internally and guest addresses at its API.
+/// ```compile_fail
+/// fn move_slots(image: &mut ir_image::pe::Executable) { image.base -= 8; }
+/// ```
 pub struct Executable {
     pub digest: String,
-    pub base: u64,
+    base: u64,
     pub preferred: u64,
     pub entry: Option<Address>,
     pub functions: std::sync::Arc<crate::Functions>,
     pub roots: BTreeSet<Address>,
     pub imports: BTreeMap<u64, String>,
     import_table: Vec<Import>,
+    import_slots: Vec<Span>,
     pub import_counts: BTreeMap<String, usize>,
     pub exports: Vec<Export>,
     pub delay_imports: usize,
@@ -191,6 +195,7 @@ impl Executable {
         let mut image = Self {
             digest: String::new(), base: preferred, preferred, entry: None,
             functions: Default::default(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
+            import_slots: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
             guard_dispatch: None,
@@ -344,21 +349,19 @@ impl Executable {
         }
     }
 
+    pub fn base(&self) -> u64 { self.base }
+
     pub fn import_table(&self) -> &[Import] { &self.import_table }
 
     pub(crate) fn readonly(&self, purpose: ReadonlyPurpose) -> Vec<(u64, &[u8])> {
         if purpose == ReadonlyPurpose::StaticDispatch {
             return self.memory_spans(self.readonly.iter().copied());
         }
-        let holes: Vec<_> = self.import_table.iter().map(|import| {
-            let rva = va_to_rva(self.base, VAddr(import.slot)).expect("validated import slot");
-            (rva, rva + 8)
-        }).collect();
         let mut spans = Vec::new();
         for span in self.readonly.iter().copied().filter(|&(start, _)| {
             self.section(start).is_some_and(|section| section.flags & WRITE == 0)
         }) {
-            append_without_holes(&mut spans, span, &holes);
+            append_without_holes(&mut spans, span, &self.import_slots);
         }
         self.memory_spans(spans.into_iter())
     }
@@ -411,9 +414,10 @@ impl Executable {
     }
 
     pub fn overlaps_import_slot(&self, address: u64, len: usize) -> bool {
-        address.checked_add(len as u64).is_none_or(|end|
-            self.import_table.get(self.import_table.partition_point(|import| import.slot + 8 <= address))
-                .is_some_and(|import| import.slot < end))
+        let Some(end) = address.checked_add(len as u64) else { return true };
+        let start = address.saturating_sub(self.base);
+        let past = self.import_slots.partition_point(|&(_, hi)| u64::from(hi.0) <= start);
+        self.import_slots.get(past).is_some_and(|&(lo, _)| u64::from(lo.0) < end.saturating_sub(self.base))
     }
 
     pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {
@@ -773,6 +777,7 @@ impl Executable {
     fn bind(&mut self, eager: Vec<ImportSlot>, size: u32) -> Result<(), String> {
         let mut symbols = BTreeMap::new();
         let mut next = at(self.base, Rva(size)).pc;
+        self.import_slots.reserve(eager.len());
         for ImportSlot { dll, name, rva } in eager {
             let address = match symbols.entry((dll.clone(), name.clone())) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -792,8 +797,10 @@ impl Executable {
             };
             *self.import_counts.entry(dll.clone()).or_default() += 1;
             self.write_word(rva, address);
+            self.import_slots.push((rva, rva + 8));
             self.import_table.push(Import { dll, name, slot: at(self.base, rva).pc, address });
         }
+        self.import_slots.sort_unstable();
         self.import_table.sort_unstable_by_key(|import| import.slot);
         Ok(())
     }
@@ -1364,6 +1371,22 @@ mod tests {
         let lifter = analysis_lifter(false);
         let error = image.decode_admitted(at, at, &lifter).expect_err("overlapping instruction");
         assert!(error.contains("unverified loader bytes"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn rebased_iat_excluded_byte_for_byte_from_numeric_view() -> Result<(), String> {
+        let base = IMAGE_BASE + 0x10000;
+        let image = Executable::load(&fixture(false), Some(base))?;
+        let view = crate::LoadedExecutable::Pe(&image).numeric();
+        let slot = base + u64::from(NAMED_IAT_RVA);
+        assert_eq!(image.base(), base);
+        for pc in slot - 1..slot + 8 {
+            let numeric = view.spans().iter().any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&pc));
+            assert_eq!(numeric, pc < slot);
+            assert_eq!(image.immutable_bytes(pc, 1), numeric);
+        }
+        assert!(!image.immutable_bytes(slot - 1, 2));
         Ok(())
     }
 

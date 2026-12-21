@@ -38,7 +38,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     if x86 { options.validate_x86_mode(if matches!(image.bytes(), ImageBytes::Elf(_)) { "--elf" } else { "--pe" })?; }
     let origin = match image.bytes() {
         ImageBytes::Elf(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Elf, image.base, mxcsr)),
-        ImageBytes::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base, mxcsr)),
+        ImageBytes::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base(), mxcsr)),
         ImageBytes::Elf(image) => Some(image.origin(mxcsr)),
         ImageBytes::Pe(image) => Some(image.origin(mxcsr)),
         ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,

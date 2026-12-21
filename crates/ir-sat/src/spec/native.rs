@@ -488,25 +488,24 @@ pub(super) fn replay_with_undef_flags(
     let mut expected = empty_observations(c);
     if let Some(plan) = &c.calls {
         if c.symbolic_undefined_flags {
-            let mut callees = std::collections::BTreeMap::new();
-            let mut resumes = std::collections::BTreeMap::new();
+            let mut evidence = super::SiteAxiomPlan::default();
             let root = plan.root();
             for (&addr, prog) in plan.bodies.programs() {
                 let owner = (addr != root).then_some(addr);
                 if addr != root {
-                    callees.insert(addr, std::sync::Arc::new(prog.original().function().clone()));
+                    evidence.callee_bodies.insert(addr, std::sync::Arc::new(prog.original().function().clone()));
                 }
                 if let Some(m) = prog.machine_body() {
                     for (&block, call) in &m.calls {
-                        resumes.insert((owner, block), call.resume());
+                        let boundary = prog.boundary().ok_or("missing machine return boundary")?;
+                        evidence.call_resumes.insert((owner, block), (call.resume(), boundary));
                     }
                 }
             }
             let mut remaining = block_budget.saturating_mul(16).max(block_budget);
-            let sp_check = plan.bodies.programs().get(&root).and_then(|p| p.machine_body()).map(|m| (m.sp, 8u64));
             state
                 .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, undef_flags, false, &mut actual, |args, host| {
-                    run_callee_frame(None, binary, &callees, &resumes, sp_check, true, args, host, &mut remaining, 0)?
+                    run_callee_frame(None, binary, Some(&evidence), true, args, host, &mut remaining, 0)?
                         .ok_or_else(|| OUT_OF_FUEL.into())
                 })
                 .map_err(|error| format!("original-body replay: {error}"))?;
@@ -576,13 +575,11 @@ pub(super) fn replay_with_callees(
     block_budget: u64,
     left_undef_flags: &[u16],
     right_undef_flags: &[u16],
-    left_callees: Option<&std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>>,
-    right_callees: Option<&std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>>,
-    left_resumes: Option<&std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>>,
-    right_resumes: Option<&std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>>,
+    right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
 ) -> Result<(Observations, Observations), String> {
-    if !compare_mode && left_callees.is_none_or(std::collections::BTreeMap::is_empty) {
+    let left_plan = c.site_axioms.as_deref();
+    if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
         return replay_with_undef_flags(left, right, c, case, block_budget, left_undef_flags);
     }
     c.validate(left, right)?;
@@ -590,18 +587,13 @@ pub(super) fn replay_with_callees(
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
-    let empty_bodies = std::collections::BTreeMap::new();
-    let empty_resumes = std::collections::BTreeMap::new();
     let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
-    let sp_check = c.symbolic_undefined_flags.then_some((RegId(4), 8u64));
     state
         .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, &mut actual, |args, host| {
             run_callee_frame(
                 None,
                 left,
-                left_callees.unwrap_or(&empty_bodies),
-                left_resumes.unwrap_or(&empty_resumes),
-                sp_check,
+                left_plan,
                 c.symbolic_undefined_flags,
                 args,
                 host,
@@ -621,9 +613,7 @@ pub(super) fn replay_with_callees(
                 run_callee_frame(
                     None,
                     right,
-                    right_callees.unwrap_or(&empty_bodies),
-                    right_resumes.unwrap_or(&empty_resumes),
-                    sp_check,
+                    right_plan,
                     c.symbolic_undefined_flags,
                     args,
                     host,
@@ -644,9 +634,7 @@ pub(super) fn replay_with_callees(
 fn run_callee_frame(
     owner: Option<ir_core::provenance::Address>,
     function: &Function,
-    callees: &std::collections::BTreeMap<ir_core::provenance::Address, std::sync::Arc<Function>>,
-    resumes: &std::collections::BTreeMap<(Option<ir_core::provenance::Address>, BlockId), ir_core::provenance::Address>,
-    sp_check: Option<(RegId, u64)>,
+    plan: Option<&super::SiteAxiomPlan>,
     allow_callee_undef_default: bool,
     args: &[Bits],
     host: &mut Host<'_>,
@@ -666,17 +654,25 @@ fn run_callee_frame(
                     if depth >= MAX_DEPTH {
                         return Err("callee replay depth limit exhausted".into());
                     }
-                    let Some(callee_fn) = callees.get(&target) else {
+                    let evidence = plan.ok_or("missing callee replay evidence")?;
+                    let Some(callee_fn) = evidence.callee_bodies.get(&target) else {
                         return Err(format!("missing callee body for {target:#x?}"));
                     };
                     let expected_resume = match site {
-                        Some(Site::Term(block)) => resumes.get(&(owner, block)).copied(),
+                        Some(Site::Term(block)) => evidence.call_resumes.get(&(owner, block)).copied(),
                         _ => None,
                     };
-                    let Some(want) = expected_resume else {
+                    let Some((want, boundary)) = expected_resume else {
                         return Err(format!("missing resume metadata for call to {target:#x?}"));
                     };
-                    let sp_before = sp_check.and_then(|(sp, adj)| Some((sp, host.read_reg(sp)?, adj)));
+                    let sp_before = match boundary.storage() {
+                        arch_common::call::ReturnStorage::Stack { sp, adjust, width, .. } => {
+                            let before = host.read_reg(sp).ok_or("missing callee stack pointer")?;
+                            if before.width() != width { return Err("wrong stack pointer width".into()); }
+                            Some((sp, before, u64::from(adjust)))
+                        }
+                        arch_common::call::ReturnStorage::Link { .. } => None,
+                    };
                     // Keep the caller's queued SMT undefined-flag choices strictly isolated
                     // from axiom-abstracted callee bodies (never consume caller values).
                     let saved_undef = (depth == 0 && allow_callee_undef_default)
@@ -684,9 +680,7 @@ fn run_callee_frame(
                     let callee_res = run_callee_frame(
                         Some(target),
                         callee_fn,
-                        callees,
-                        resumes,
-                        sp_check,
+                        plan,
                         allow_callee_undef_default,
                         &[],
                         host,
@@ -713,7 +707,7 @@ fn run_callee_frame(
                     if let Some((sp, before, adj)) = sp_before {
                         let after = host.read_reg(sp).ok_or("callee dropped stack pointer")?;
                         if after.width() != before.width()
-                            || after.low_u64() != before.low_u64().wrapping_add(adj)
+                            || Some(after.low_u64()) != before.low_u64().checked_add(adj)
                         {
                             return Err(format!(
                                 "callee return failed to restore SP: before={:#x}, after={:#x}, expected +{adj}",

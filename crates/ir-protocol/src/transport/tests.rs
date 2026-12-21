@@ -298,6 +298,59 @@ fn decoded_caps_and_architectural_values_are_checked_at_the_wire_boundary() {
 }
 
 #[test]
+fn snapshot_requires_contiguous_coverage_across_permission_boundaries() {
+    let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 4 })] };
+    for split in [None, Some(2), Some(3)] {
+        let mut mem = MemoryMap::default();
+        if let Some(offset) = split {
+            mem.insert(DATA, vec![1, 2], false).expect("read-only prefix");
+            mem.insert(DATA + offset, vec![3, 4], true).expect("writable suffix");
+        }
+        let state = PartialState { location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(1), chase_ends: vec![] };
+        let mut wire = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![] });
+        wire.extend(encode(&Message::SnapshotResponse(state.clone())));
+        let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &contract()).expect("hello");
+        let result = client.snapshot(&query);
+        if split == Some(2) { assert_eq!(result.expect("covered"), state); }
+        else { assert!(matches!(result, Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse)))); }
+    }
+}
+
+#[test]
+fn reversible_inventory_tracks_only_successful_checkpoint_operations() {
+    let id = CheckpointId(7);
+    let obj = LoadedObject { id: crate::ObjectId(1), digest: ImageDigest([1; 20]), runtime_base: DATA,
+        spans: vec![AddrSpan { start: DATA, len: 8 }], name: None };
+    let messages = [
+        Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE | CAP_REVERSIBLE).expect("caps"), objects: vec![] },
+        Message::DrainEventsResponse { more: false, events: vec![] },
+        Message::CheckpointResponse(id),
+        Message::DrainEventsResponse { more: false, events: vec![RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(0),
+            payload: EventPayload::ObjectMapped { object: obj.clone() } }] },
+        Message::DrainEventsResponse { more: false, events: vec![] },
+        Message::Error(RuntimeError::RemoteIo),
+        Message::Error(RuntimeError::RemoteIo),
+        Message::DrainEventsResponse { more: false, events: vec![] },
+        Message::RestoreResponse,
+        Message::DrainEventsResponse { more: false, events: vec![] },
+        Message::ReleaseCheckpointResponse,
+    ];
+    let wire: Vec<_> = messages.iter().flat_map(encode).collect();
+    let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &contract()).expect("hello");
+    assert_eq!(client.checkpoint().expect("checkpoint"), id);
+    client.drain_events().expect("branch A");
+    assert_eq!(client.loaded_objects(), std::slice::from_ref(&obj));
+    assert!(client.restore(id).is_err());
+    assert_eq!(client.loaded_objects(), &[obj]);
+    assert!(client.release_checkpoint(id).is_err());
+    client.restore(id).expect("still live");
+    assert!(client.drain_events().expect("branch B").is_empty());
+    assert!(client.loaded_objects().is_empty());
+    client.release_checkpoint(id).expect("release");
+    assert!(matches!(client.restore(id), Err(RuntimeError::UnknownCheckpoint(saved)) if saved == id));
+}
+
+#[test]
 fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     let mut image = contract();
     image.placement.runtime_base = 0x2000;

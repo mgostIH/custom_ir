@@ -398,20 +398,39 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
         let invalid = |e| RuntimeError::InvalidProgram(entry, e);
+        let bank = self.contract.target.bank();
+        let physical = |reg, width| bank.register(reg).is_some_and(|desc| desc.width == width);
+        if unit.inputs.len() != unit.function.params.len()
+            || unit.inputs.iter().zip(&unit.function.params).any(|(&reg, param)| !physical(reg, param.width))
+        {
+            return Err(invalid("invalid architectural input bindings".into()));
+        }
         if !unit.outputs.is_empty() && (unit.outputs.len() != unit.function.returns.len()
-            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.target.bank().width(reg) != Some(width))) {
+            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| !physical(reg, width))) {
             return Err(invalid("invalid architectural return bindings".into()));
         }
         let layout = unit.observation.layout();
         if self.state.status.layout.is_some_and(|prior| Some(prior) != layout) {
             return Err(invalid("incompatible replay layouts across execution units".into()));
         }
-        self.state.status.layout = layout;
-        let args: Vec<_> = unit.inputs.iter().map(|&reg| self.state.status.read(&self.state.state, self.contract.target, reg)).collect::<Result<_, _>>()?;
         let exec = match self.validated.entry((std::ptr::from_ref(unit.function).addr(), std::ptr::from_ref(unit.observation).addr())) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Executable::bind(unit.function, layout).map_err(invalid)?),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                if layout.is_some_and(|l| l.status().iter().any(|b| !physical(b.carrier(), Width::B1))) {
+                    return Err(invalid("invalid status carrier".into()));
+                }
+                for inst in unit.function.blocks.iter().flat_map(|b| &b.insts) {
+                    if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op
+                        && !physical(reg, width)
+                    {
+                        return Err(invalid(format!("invalid physical register {reg:?} at width {width}")));
+                    }
+                }
+                slot.insert(Executable::bind(unit.function, layout).map_err(invalid)?)
+            }
         };
+        self.state.status.layout = layout;
+        let args: Vec<_> = unit.inputs.iter().map(|&reg| self.state.status.read(&self.state.state, self.contract.target, reg)).collect::<Result<_, _>>()?;
         let machine = exec.start(&args).map_err(invalid)?;
         Ok(Frame { unit, machine, entry, owner, instruction: None, instruction_sites: BTreeSet::new(), slot_values: BTreeSet::new() })
     }
@@ -424,12 +443,13 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         }).unwrap_or(frame.entry)
     }
 
-    fn destination(&self, address: Address) -> (TargetAddr, Option<IrUnit<'a>>) {
+    fn destination(&self, address: Address) -> Result<(TargetAddr, Option<IrUnit<'a>>), RuntimeError> {
+        self.contract.target.pc(address.context, address.pc).map_err(|_| RuntimeError::InvalidAddress(address.pc))?;
         let placement = &self.contract.placement;
         let addr = placement.runtime_to_static(address.pc).map(|addr| Coord { context: address.context.0, addr });
         let unit = addr.and_then(|at| self.load(at));
         let target = placement.target(address);
-        if unit.is_some() && let Some(at) = addr { (TargetAddr::Module(at), unit) } else { (target, unit) }
+        Ok(if unit.is_some() && let Some(at) = addr { (TargetAddr::Module(at), unit) } else { (target, unit) })
     }
 
     fn load(&self, at: Coord) -> Option<IrUnit<'a>> {
@@ -484,11 +504,16 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 let at = caller.machine.site().map_or(caller.entry, |site| self.source(&caller, site));
                 let mut resume = Address::from(at);
                 resume.pc = self.contract.placement.static_to_runtime(at.addr).expect("loaded continuation");
+                if self.contract.target.pc(resume.context, resume.pc).is_err() {
+                    return Some(StopReason::Fault(FaultKind::InvalidAddress));
+                }
                 self.set_destination(resume, at.into());
                 self.state.frame = Some(caller);
             }
             Some(Caller::Native { resume, owner }) => {
-                let (target, unit) = self.destination(resume);
+                let Ok((target, unit)) = self.destination(resume) else {
+                    return Some(StopReason::Fault(FaultKind::InvalidAddress));
+                };
                 self.set_destination(resume, target);
                 self.state.pending = unit.map(|unit| (unit, owner));
                 if unit.is_none() { return Some(StopReason::ExternalBoundary(Boundary::UnmappedCode(target))); }
@@ -569,13 +594,20 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         -> (Option<ProbeId>, Option<TargetAddr>)
     {
         let Site::Term(block) = site else { unreachable!("only terminators transfer") };
-        let (dst, unit) = self.destination(address);
+        let destination = self.destination(address);
+        // Keep the raw attempted transfer observable, but never execute it or
+        // commit it as the machine's next position on a coordinate fault.
+        let dst = destination.as_ref().map_or_else(|_| self.contract.placement.target(address), |d| d.0);
         let (kind, caller) = frame.transfer(block);
         let hit = kind.and_then(|kind| {
             let mut obs = self.environment(until, frame.unit.observation.io()).observation;
             obs.transfer(coord, dst, kind, frame.owner);
             obs.hit
         });
+        let Ok((_, unit)) = destination else {
+            self.state.terminal = Some(StopReason::Fault(FaultKind::InvalidAddress));
+            return (hit, None);
+        };
         let explicit = !matches!(frame.unit.control, UnitControl::Lifted { exits, .. } if exits.is_fallthrough(block));
         let term = &frame.unit.function.blocks[block.0 as usize].term;
         let matched = caller.is_none() && matches!(term, Term::IndirectJump { target, .. }
@@ -808,20 +840,25 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         }
         let arch = self.contract.target;
         ir_protocol::contract::validate_regs(arch, &delta.regs)?;
+        let state = &self.state.state;
+        let pc = arch.bank().pc;
+        let gba = arch.profile().isa() == arch_common::Isa::Gba;
+        let mode = arch_common::registers::gba::T;
+        let redirect = if delta.regs.contains_key(&pc) || (gba && delta.regs.contains_key(&mode)) {
+            let proposed = |r| delta.regs.get(&r).unwrap_or_else(|| &state.regs[&r]).low_u64();
+            let context = if gba { proposed(mode) as u32 } else {
+                match state.location { TargetAddr::Module(at) => at.context, TargetAddr::External { context, .. } => context }
+            };
+            let address = Address { context: ir_core::ast::ContextId(context), pc: proposed(pc) };
+            Some((address, self.destination(address)?))
+        } else { None };
         let state = &mut self.state.state;
         let mut epoch = state.epoch;
         epoch.advance()?;
         state.mem.write_batch(&delta.mem)?;
         state.epoch = epoch;
         for (&reg, value) in &delta.regs { write_reg(state, arch, reg, value.clone()); }
-        let pc = arch.bank().pc;
-        let mode_edit = arch.profile().isa() == arch_common::Isa::Gba && delta.regs.contains_key(&arch_common::registers::gba::T);
-        if delta.regs.contains_key(&pc) || mode_edit {
-            let context = if arch.profile().isa() == arch_common::Isa::Gba { state.regs[&arch_common::registers::gba::T].low_u64() as u32 }
-                else { match state.location { TargetAddr::Module(at) => at.context, TargetAddr::External { context, .. } => context } };
-            let addr = state.regs[&pc].low_u64();
-            let address = Address { context: ir_core::ast::ContextId(context), pc: addr & if arch.profile().isa() == arch_common::Isa::Gba { if context == 1 { !1 } else { !3 } } else { u64::MAX } };
-            let (target, unit) = self.destination(address);
+        if let Some((address, (target, unit))) = redirect {
             self.set_destination(address, target);
             self.state.frame = None;
             self.state.pending = if let TargetAddr::Module(at) = target { unit.map(|unit| (unit, at)) } else { None };
@@ -972,7 +1009,10 @@ impl Observation<'_> {
         }).collect();
         if !mem_spans.is_empty() {
             let value = self.state.select_with(&StateQuery { regs: vec![], mem_spans }, |reg| self.read(reg));
-            if let Some(state) = self.capture(probe.id, value) {
+            if let Some(mut state) = self.capture(probe.id, value) {
+                // Probe slices carry no StateQuery; avoid pinning an implicit PC root
+                // against an in-flight PC write when serialized over IRPB.
+                state.regs.clear();
                 let id = format!("probe-{}-{}", probe.id.0, state.epoch.0);
                 self.emit(probe.id, EventPayload::Snapshot { id, state, note: None });
             }

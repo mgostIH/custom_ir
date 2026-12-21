@@ -1,4 +1,8 @@
 //! Lossless occurrence history. The observer clock and sequence numbers never rewind.
+//! ```compile_fail
+//! use ir_runtime::journal::{BranchId, SnapshotId};
+//! fn confuse(id: SnapshotId) -> BranchId { id }
+//! ```
 use std::{collections::BTreeMap, mem::size_of_val, num::NonZeroU64, sync::Arc};
 
 use ir_protocol::{
@@ -304,14 +308,11 @@ impl EventJournal {
 
     pub fn capture(&mut self, query: StateQuery, state: PartialState) -> Result<SnapshotId, RuntimeError> {
         self.usable()?;
-        query.validate()?;
+        query.validate_result(&state)?;
         check_epoch(self.last_epoch, state.epoch)?;
         validate_regs(self.image.target, &state.regs)?;
         if let TargetAddr::Module(at) = state.location {
             validate_position(self.image.target, at, &state.regs, Some(&self.image.placement))?;
-        }
-        for reg in &query.regs {
-            if !state.regs.contains_key(reg) { return Err(RuntimeError::MissingRegister(*reg)); }
         }
         let id = self.snapshots.last_key_value().map_or(Ok(SnapshotId::FIRST), |(id, _)| id.next())?;
         self.last_epoch = state.epoch;

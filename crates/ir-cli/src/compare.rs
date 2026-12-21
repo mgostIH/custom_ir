@@ -562,7 +562,7 @@ fn compare_with_axioms_cli(
     use ir_sat::spec::{
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
     };
-    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>, Vec<(u64, Vec<u8>)>);
+    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>);
     let [left_src, right_src] = sources;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
@@ -582,18 +582,17 @@ fn compare_with_axioms_cli(
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
         };
         let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, 4096);
-        let (plan, descs) = if let Some(p) = ax_path {
+        let plan = if let Some(p) = ax_path {
             let root_prog = lift(at).map_err(|e| e.to_string())?;
-            let (plan, descs) = crate::proof::load_site_axioms(Path::new(p), &root_prog, elf_img, lift)?;
-            (Some(plan), descs)
+            Some(crate::proof::load_site_axioms(Path::new(p), &root_prog, elf_img, lift)?.0)
         } else {
-            (None, Vec::new())
+            None
         };
         let program = claim::AxiomSubject::elf(img.into_admitted(), raw, at)?;
-        Ok((program, plan, descs, ro))
+        Ok((program, plan, ro))
     };
-    let (l_prog, l_plan, l_descs, l_ro) = load_side(left_src, left_ax)?;
-    let (r_prog, r_plan, r_descs, r_ro) = load_side(right_src, right_ax)?;
+    let (l_prog, l_plan, l_ro) = load_side(left_src, left_ax)?;
+    let (r_prog, r_plan, r_ro) = load_side(right_src, right_ax)?;
     let abi = &arch_common::abi::SYSV;
     let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
     let mut registers = std::collections::BTreeMap::new();
@@ -734,9 +733,7 @@ fn compare_with_axioms_cli(
         ..SpecContract::default()
     };
     let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
-    let mut all_descs = l_descs;
-    all_descs.extend(r_descs);
-    claim::compare_axioms(&l_prog,&r_prog,&contract,r_plan,limits,all_descs)
+    claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits)
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {

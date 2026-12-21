@@ -13,7 +13,7 @@ use ir_core::{
 };
 
 use crate::{
-    receipt::{AbstractReason, Axiom, EntropySource, PremiseId, PureSymbol},
+    receipt::{AbstractReason, Axiom, PremiseId, Program},
     spec::{Certificate, Contract, Counterexample, ExactLimits},
 };
 use ir_core::ast::Bits;
@@ -77,9 +77,8 @@ pub struct SiteAxiomPlan {
     /// Real lifted callee bodies used exclusively for concrete
     /// `ReplayedCounterexample` replay (never trusted by the SMT solver).
     pub callee_bodies: BTreeMap<Address, Arc<Function>>,
-    /// Expected resume address for each `Term::Call` site in the root function
-    /// (checked during concrete callee replay before popping a frame).
-    pub call_resumes: BTreeMap<(Option<Address>, BlockId), Address>,
+    /// Resume and return convention for each replayable call, including nested calls.
+    pub call_resumes: BTreeMap<(Option<Address>, BlockId), (Address, arch_common::call::ReturnBoundary)>,
 }
 
 impl SiteAxiomPlan {
@@ -94,6 +93,45 @@ impl SiteAxiomPlan {
     pub fn get(&self, owner: Option<Address>, block: BlockId) -> Option<&SiteAxiom> {
         self.sites.get(&(owner, block))
     }
+
+    /// Check the operational binding against the actual owner, not just the premise hash.
+    pub fn check_machine_site(&self, program: &Program, owner: Option<Address>, block: BlockId) -> Result<(), String> {
+        let body = program.machine_body().ok_or("expected machine call owner")?;
+        let abi = program.stack_abi().ok_or("unknown call ABI")?;
+        let call = body.calls.get(&block).ok_or("missing machine call")?;
+        let boundary = program.boundary().ok_or("missing machine return boundary")?;
+        let site = self.get(owner, block).ok_or("missing site binding")?;
+        if owner.is_some_and(|entry| entry != program.entry()) || site.site() != call.source()
+            || self.call_resumes.get(&(owner, block)) != Some(&(call.resume(), boundary))
+        {
+            return Err("axiom call source or resume differs from admitted call".into());
+        }
+        let ax = self.premises.get(&site.premise()).ok_or("undeclared site premise")?;
+        if PremiseId::declaration(ax) != site.premise() {
+            return Err("axiom declaration differs from premise".into());
+        }
+        let maps = |regs: &[RegId], widths: &[ir_core::ast::Width], lanes: &[RegId]| {
+            regs.len() == widths.len() && lanes.starts_with(regs)
+                && regs.iter().zip(widths).all(|(r, w)| body.registers.get(r).is_some_and(|rw| rw.bits() >= w.bits()))
+        };
+        let (sp, adjust) = match (site, ax) {
+            (SiteAxiom::Pure { arg_regs, result_regs, preserved, stack_pointer, stack_adjust, .. }, Axiom::Pure(p))
+                if maps(arg_regs, &p.arguments, abi.args) && maps(result_regs, &p.results, abi.results)
+                    && preserved.as_ref() == abi.callee_saved => (*stack_pointer, *stack_adjust),
+            (SiteAxiom::Entropy { result_reg, preserved, stack_pointer, stack_adjust, .. }, Axiom::Entropy(e))
+                if maps(&[*result_reg], &[e.width], abi.results) && preserved.as_ref() == abi.callee_saved =>
+                    (*stack_pointer, *stack_adjust),
+            (SiteAxiom::ConditionalDispatch { resume, stack_pointer, stack_adjust, .. }, Axiom::ConditionalDispatch(_))
+                if *resume == call.resume() && matches!(program.original().function().blocks[block.0 as usize].term,
+                    ir_core::ast::Term::Call { target: ir_core::ast::Operand::Value(_), .. }) =>
+                    (*stack_pointer, *stack_adjust),
+            _ => return Err("axiom binding disagrees with declaration or machine ABI".into()),
+        };
+        if sp != Some(body.sp) || adjust != i64::from(abi.call_return_stack_adjust) {
+            return Err("axiom stack behavior differs from machine ABI".into());
+        }
+        Ok(())
+    }
 }
 
 /// How a single binary `Term::Call` site is modeled under a declared premise.
@@ -104,7 +142,6 @@ pub enum SiteAxiom {
     Pure {
         premise: PremiseId,
         site: Address,
-        symbol: PureSymbol,
         arg_regs: Box<[RegId]>,
         result_regs: Box<[RegId]>,
         preserved: Box<[RegId]>,
@@ -116,7 +153,6 @@ pub enum SiteAxiom {
     Entropy {
         premise: PremiseId,
         site: Address,
-        source: EntropySource,
         result_reg: RegId,
         preserved: Box<[RegId]>,
         stack_pointer: Option<RegId>,

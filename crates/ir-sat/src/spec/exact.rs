@@ -253,8 +253,9 @@ pub(super) fn miter_with_axioms(
                 return Err("site axiom binding references undeclared premise".into());
             };
             let ok = match (site, ax) {
-                (SiteAxiom::Pure { .. }, Axiom::Pure(_))
-                | (SiteAxiom::Entropy { .. }, Axiom::Entropy(_)) => true,
+                (SiteAxiom::Pure { arg_regs, result_regs, .. }, Axiom::Pure(p)) =>
+                    arg_regs.len() == p.arguments.len() && result_regs.len() == p.results.len(),
+                (SiteAxiom::Entropy { .. }, Axiom::Entropy(_)) => true,
                 (
                     SiteAxiom::ConditionalDispatch { site, targets, .. },
                     Axiom::ConditionalDispatch(decl),
@@ -406,10 +407,6 @@ pub(super) fn miter_with_axioms(
         })
         .unwrap_or_default();
     let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-    let left_callees = contract.site_axioms.as_deref().map(|p| &p.callee_bodies);
-    let right_callees = right_axioms.as_deref().map(|p| &p.callee_bodies);
-    let left_resumes = contract.site_axioms.as_deref().map(|p| &p.call_resumes);
-    let right_resumes = right_axioms.as_deref().map(|p| &p.call_resumes);
     // Concrete replay against the real original bodies (and authenticated callee
     // bodies): only emit ReplayedCounterexample when the concrete witness
     // genuinely reproduces the mismatch.
@@ -421,10 +418,7 @@ pub(super) fn miter_with_axioms(
         budget,
         &left_undef,
         &right_undef,
-        left_callees,
-        right_callees,
-        left_resumes,
-        right_resumes,
+        right_axioms.as_deref(),
         compare_mode,
     ) && binary_outputs != spec_outputs
     {
@@ -1436,7 +1430,6 @@ impl<'a> Engine<'a> {
                         match site_axiom {
                             SiteAxiom::Pure {
                                 premise,
-                                symbol,
                                 arg_regs,
                                 result_regs,
                                 preserved,
@@ -1444,6 +1437,9 @@ impl<'a> Engine<'a> {
                                 stack_adjust,
                                 ..
                             } => {
+                                let Axiom::Pure(symbol) = &axiom_plan.premises[premise] else {
+                                    unreachable!("validated pure premise")
+                                };
                                 let args: Vec<Term> = arg_regs
                                     .iter()
                                     .zip(symbol.arguments.iter())
@@ -1515,13 +1511,16 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             SiteAxiom::Entropy {
-                                source,
+                                premise,
                                 result_reg,
                                 preserved,
                                 stack_pointer,
                                 stack_adjust,
                                 ..
                             } => {
+                                let Axiom::Entropy(source) = &axiom_plan.premises[premise] else {
+                                    unreachable!("validated entropy premise")
+                                };
                                 let stream = Stream::new(self.run_id, source.id, source.coupling);
                                 let ord = state.entropy_ordinals.entry(stream).or_default();
                                 let draw_idx = *ord;

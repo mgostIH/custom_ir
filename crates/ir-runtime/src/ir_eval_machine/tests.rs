@@ -474,6 +474,62 @@ fn mips_pointer_sampling_reads_four_big_endian_bytes_and_sign_extends() {
 }
 
 #[test]
+fn invalid_execution_coordinates_neither_commit_deltas_nor_enter_mapped_units() {
+    for (target, pc) in [(MachineTarget::X86_SYSV, 0x0000_8000_0000_0000),
+        (MachineTarget::MIPS_O32, 2), (MachineTarget::GBA, 0x0800_0002)]
+    {
+        let width = target.profile().register_pointer_width();
+        let mut body = program(vec![], Term::IndirectJump { context: n(Width::B32, 0), target: n(width, pc) });
+        let return_unit = program(vec![], Term::Return(vec![])).remove(&ENTRY).expect("return");
+        if target == MachineTarget::GBA {
+            body.insert(Coord { context: 1, addr: pc }, return_unit.clone());
+        }
+        body.insert(Coord { addr: pc, ..ENTRY }, return_unit);
+        let mut seed = sparse(ENTRY, []);
+        seed.mem.insert(0x1000, vec![1], true).expect("data");
+        let mut m = IrEvalMachine::new(ImageContract { target, ..contract() }, (&body, &*FLAT), seed).expect("machine");
+        let before = m.state.state.clone();
+        let mut delta = StateDelta { regs: [(target.bank().pc, Bits::from_u64(width, pc))].into(),
+            mem: vec![(0x1000, vec![2])], ..Default::default() };
+        assert!(matches!(m.apply(&delta), Err(RuntimeError::InvalidAddress(addr)) if addr == pc));
+        assert_eq!(m.state.state, before);
+        let stop = m.run(RunUntil::Exit).expect("transfer fault");
+        assert_eq!((stop.reason, stop.location), (StopReason::Fault(FaultKind::InvalidAddress), ENTRY.into()));
+        if target == MachineTarget::GBA {
+            let mode = arch_common::registers::gba::T;
+            delta.regs.insert(mode, Bits::from_u64(Width::B1, 1));
+            m.apply(&delta).expect("halfword-aligned Thumb PC");
+            delta.regs.remove(&target.bank().pc);
+            delta.regs.insert(mode, Bits::from_u64(Width::B1, 0));
+            assert!(matches!(m.apply(&delta), Err(RuntimeError::InvalidAddress(_))));
+            assert_eq!(m.state.state.location, Coord { context: 1, addr: pc }.into());
+            assert_eq!(m.run(RunUntil::Exit).expect("Thumb unit").reason, StopReason::Exited(0));
+        }
+    }
+}
+
+#[test]
+fn aggregate_flags_are_protocol_views_not_machine_ir_cells() {
+    use ir_core::observation::{StatusBinding, StatusSlot};
+    let cf = arch_common::registers::x86::CF;
+    let layout = ReplayLayout::new([StatusBinding::new(StatusSlot::new(0).expect("slot"), cf)], []).expect("layout");
+    let obs = ObservationContract::replay(ExecutionPolicy::new(MemoryContract::PreciseFaults,
+        ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::PlainRam), layout).expect("replay");
+    let body = BTreeMap::from([(ENTRY, ir_core::text::parse("fn @alias() -> bv64 {
+        entry:
+            %old: bv64 = read_reg[65535, bv64]
+            write_status[0] 1:bv1, 1:bv1
+            %new: bv64 = read_reg[65535, bv64]
+            ret %new
+    }").expect("flags"))]);
+    let mut m = IrEvalMachine::new(contract(), (&body, &obs), sparse(ENTRY, [])).expect("machine");
+    m.apply(&StateDelta { regs: [(RFLAGS, Bits::from_u64(Width::B64, 2))].into(), ..Default::default() }).expect("flags delta");
+    assert!(matches!(m.run(RunUntil::Exit), Err(RuntimeError::InvalidProgram(_, msg)) if msg.contains("physical register")));
+    let state = m.snapshot(&StateQuery { regs: vec![RFLAGS, cf], ..Default::default() }).expect("aggregate snapshot");
+    assert_eq!((state.regs[&RFLAGS].low_u64(), state.regs[&cf].low_u64()), (2, 0));
+}
+
+#[test]
 fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
     for (arch, initial_context, target_context) in [(MachineTarget::GBA, 0, 1), (MachineTarget::MIPS_O32, 1, 1)] {
         let c = ImageContract { target: arch, ..contract() };

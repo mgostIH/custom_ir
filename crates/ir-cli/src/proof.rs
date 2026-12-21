@@ -641,7 +641,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
                 &arch_common::abi::WIN64,
                 &lifter,
                 at.pc,
-                (&raw, image.base, bytes),
+                (&raw, image.base(), bytes),
                 at,
                 &windows,
             )?)
@@ -961,7 +961,7 @@ pub(crate) fn load_site_axioms(
         enriched["premise_id"] = json!(hex(premise.key().bytes()));
         descriptors.push(enriched);
         let resume = machine.calls[&block_id].resume();
-        plan.call_resumes.insert((None, block_id), resume);
+        plan.call_resumes.insert((None, block_id), (resume, program.boundary().ok_or("missing return boundary")?));
         let site_axiom = match ax {
                 Axiom::Pure(symbol) => {
                     if let Some(addr) = direct
@@ -1001,7 +1001,6 @@ pub(crate) fn load_site_axioms(
                     SiteAxiom::Pure {
                         premise,
                         site: site_addr,
-                        symbol: symbol.clone(),
                         arg_regs,
                         result_regs,
                         preserved,
@@ -1035,7 +1034,10 @@ pub(crate) fn load_site_axioms(
                         stack_adjust: adjust,
                     }
                 }
-                Axiom::Entropy(source) => {
+                Axiom::Entropy(_) => {
+                    if !binding.arg_regs.is_empty() || binding.result_regs.len() > 1 {
+                        return Err("entropy binding takes no arguments and one result".into());
+                    }
                     let result_reg = binding
                         .result_regs
                         .first()
@@ -1046,7 +1048,6 @@ pub(crate) fn load_site_axioms(
                     SiteAxiom::Entropy {
                         premise,
                         site: site_addr,
-                        source: source.clone(),
                         result_reg,
                         preserved: abi.callee_saved.iter().copied().collect(),
                         stack_pointer: sp,
@@ -1058,6 +1059,7 @@ pub(crate) fn load_site_axioms(
                 }
         };
         plan.sites.insert((None, block_id), site_axiom);
+        plan.check_machine_site(program, None, block_id)?;
     }
     Ok((Arc::new(plan), descriptors))
 }

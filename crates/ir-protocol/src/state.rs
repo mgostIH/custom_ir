@@ -204,7 +204,10 @@ impl StateQuery {
         for span in &self.mem_spans {
             let size = match span {
                 MemSpanQuery::Absolute(span) => { span.validate()?; span.len }
-                MemSpanQuery::RegRelative { len, .. } => u64::from(*len),
+                MemSpanQuery::RegRelative { len, .. } => {
+                    if *len == 0 { return Err(RuntimeError::InvalidSpan(AddrSpan { start: 0, len: 0 })); }
+                    u64::from(*len)
+                }
                 MemSpanQuery::PointerChase { offsets, width, len, node_len, .. } => {
                     if *len == 0 || width.bits() > 64 || !width.bits().is_multiple_of(8) {
                         return Err(RuntimeError::InvalidSpan(AddrSpan { start: 0, len: u64::from(*len) }));
@@ -272,7 +275,63 @@ impl PartialState {
     }
 }
 
+impl MemSpanQuery {
+    /// Capture and admission must follow exactly the same links, including
+    /// unreadable prefixes and the final non-null leaf.
+    fn resolve(
+        &self, regs: &BTreeMap<RegId, Bits>,
+        mut visit: impl FnMut(AddrSpan, Option<(Width, Endian)>) -> Result<Option<u64>, RuntimeError>,
+    ) -> Result<Option<ChaseEnd>, RuntimeError> {
+        let base = |reg| word(reg, regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?);
+        match self {
+            Self::Absolute(span) => { visit(*span, None)?; }
+            Self::RegRelative { reg, offset, len } => {
+                visit(AddrSpan::new(relative(base(*reg)?, *offset)?, u64::from(*len))?, None)?;
+            }
+            Self::PointerChase { reg, offsets, mode, node_len, width, endian, offset, len } => {
+                let mut addr = base(*reg)?;
+                let mut steps = offsets.iter();
+                return Ok(Some(loop {
+                    if addr == 0 { break ChaseEnd::Null; }
+                    let step = steps.next();
+                    let start = relative(addr, step.copied().unwrap_or(*offset))?;
+                    let size = if step.is_some() { u64::from(width.bits() / 8).max(u64::from(*node_len)) } else { u64::from(*len) };
+                    match AddrSpan::new(start, size).and_then(|span| visit(span, step.map(|_| (*width, *endian)))) {
+                        Ok(Some(next)) => addr = next,
+                        Ok(None) => break ChaseEnd::DepthLimit,
+                        Err(RuntimeError::MissingMemorySpan(_) | RuntimeError::InvalidSpan(_))
+                            if *mode == ChaseMode::ReadablePrefix => break ChaseEnd::Unavailable(start),
+                        Err(error) => return Err(error),
+                    }
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl StateQuery {
+    /// Require every requested byte in permission-bearing segments, including
+    /// split spans. A read query does not require the segments to be writable.
+    pub fn validate_result(&self, state: &PartialState) -> Result<(), RuntimeError> {
+        self.validate()?;
+        for reg in &self.regs {
+            if !state.regs.contains_key(reg) { return Err(RuntimeError::MissingRegister(*reg)); }
+        }
+        let mut ends = state.chase_ends.iter();
+        for query in &self.mem_spans {
+            let end = query.resolve(&state.regs, |span, link| {
+                state.mem.check(span.start, span.len, false)?;
+                link.map(|(w, e)| read_word(&state.mem, span.start, w, e)).transpose()
+            })?;
+            if let Some(end) = end && ends.next() != Some(&end) {
+                return Err(RuntimeError::Trace("snapshot pointer chase does not match query".into()));
+            }
+        }
+        if ends.next().is_some() { return Err(RuntimeError::Trace("unexpected pointer-chase termination".into())); }
+        Ok(())
+    }
+
     /// Resolve a query against a stopped machine. `capture` must add the whole
     /// span with its permissions or leave the output unchanged on missing memory.
     pub fn capture_with(
@@ -287,32 +346,19 @@ impl StateQuery {
         for &reg in &self.regs {
             if let std::collections::btree_map::Entry::Vacant(entry) = regs.entry(reg) { entry.insert(read(reg)?); }
         }
-        let mut register_addr = |reg| word(reg, &read(reg)?);
-        for span in &self.mem_spans {
-            let span = match span {
-                MemSpanQuery::Absolute(span) => *span,
-                MemSpanQuery::RegRelative { reg, offset, len } => AddrSpan::new(relative(register_addr(*reg)?, *offset)?, u64::from(*len))?,
-                MemSpanQuery::PointerChase { reg, offsets, mode, node_len, width, endian, offset, len } => {
-                    let mut addr = register_addr(*reg)?;
-                    let mut steps = offsets.iter();
-                    let end = loop {
-                        if addr == 0 { break ChaseEnd::Null; }
-                        let step = steps.next();
-                        let start = relative(addr, step.copied().unwrap_or(*offset))?;
-                        let size = if step.is_some() { u64::from(width.bits() / 8).max(u64::from(*node_len)) } else { u64::from(*len) };
-                        let result = AddrSpan::new(start, size).and_then(|span| capture(&mut mem, span));
-                        if *mode == ChaseMode::ReadablePrefix && matches!(result, Err(RuntimeError::MissingMemorySpan(_) | RuntimeError::InvalidSpan(_))) {
-                            break ChaseEnd::Unavailable(start);
-                        }
-                        result?;
-                        if step.is_none() { break ChaseEnd::DepthLimit; }
-                        addr = read_word(&mem, start, *width, *endian)?;
-                    };
-                    chase_ends.push(end);
-                    continue;
-                }
-            };
-            capture(&mut mem, span)?;
+        for query in &self.mem_spans {
+            // The address register is part of the evidence for relative reads.
+            if let MemSpanQuery::RegRelative { reg, .. } | MemSpanQuery::PointerChase { reg, .. } = query
+                && let std::collections::btree_map::Entry::Vacant(entry) = regs.entry(*reg)
+            {
+                entry.insert(read(*reg)?);
+            }
+            if let Some(end) = query.resolve(&regs, |span, link| {
+                capture(&mut mem, span)?;
+                link.map(|(w, e)| read_word(&mem, span.start, w, e)).transpose()
+            })? {
+                chase_ends.push(end);
+            }
         }
         Ok(PartialState { location, chase_ends, regs, mem, epoch })
     }
@@ -394,6 +440,12 @@ mod tests {
         let prefix = state.select(&query).expect("explicitly bounded exploration");
         assert_eq!(prefix.chase_ends, [ChaseEnd::Unavailable(0x300)]);
         assert_eq!(prefix.mem, state.mem);
+        query.validate_result(&prefix).expect("checked prefix with implicit address register");
+        let mut forged = prefix;
+        forged.chase_ends[0] = ChaseEnd::Null;
+        assert!(query.validate_result(&forged).is_err());
+        forged.chase_ends[0] = ChaseEnd::Unavailable(0x301);
+        assert!(query.validate_result(&forged).is_err());
     }
 
     #[test]
@@ -408,5 +460,10 @@ mod tests {
         assert_eq!(selected.mem.read_exact(0xffc, 4), Ok(vec![0x20, 0, 0, 0]));
         assert_eq!(selected.mem.read_exact(0x21, 2), Ok(vec![2, 3]));
         assert!(!selected.mem.segments().last().expect("pointer cell").1.writable);
+        query.validate_result(&selected).expect("complete chase");
+        let mut missing = selected;
+        missing.mem = MemoryMap::default();
+        missing.mem.insert(0xffc, vec![0x20, 0, 0, 0], false).expect("pointer");
+        assert!(matches!(query.validate_result(&missing), Err(RuntimeError::MissingMemorySpan(_))));
     }
 }

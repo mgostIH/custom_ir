@@ -275,7 +275,7 @@ fn program(
                 &arch_common::abi::WIN64,
                 &lifter,
                 entry.pc,
-                (raw, image.base, bytes),
+                (raw, image.base(), bytes),
                 entry,
                 &windows,
             )

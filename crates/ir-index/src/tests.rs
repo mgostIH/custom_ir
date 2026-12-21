@@ -2031,6 +2031,18 @@ fn optional_flow_diagnostics_never_evict_parameter_fields() {
 }
 
 #[test]
+fn arbitrary_prose_cannot_truncate_semantic_fields() {
+    let mut row = function(Pc(0, 0x100), "", vec![]);
+    row.edit_local().param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
+        arithmetic:Default::default(), source:None, type_hint:None, guarded:false, guards:Vec::new() });
+    row.edit_identity().name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&row).expect("row"));
+    let expected = row.clone();
+    row.edit_component_diagnostics().push("ordinary component note".into());
+    row.add_publication_note("ordinary publication note".into());
+    assert_eq!(*fit_record(&row, &RequiredSlots::default()), expected);
+}
+
+#[test]
 fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), String> {
     let mut index = make_index();
     let target = Pc(0, 0x200);
@@ -2053,6 +2065,12 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
     assert!(!fitted.local().call_args_truncated);
     assert_eq!(fitted.joined().calls, caller.joined().calls);
     assert_eq!(fitted.diagnostics(), &with_notes.diagnostics()[..1]);
+    // A large note alone cannot truncate arguments. Force semantic overflow
+    // with required identity bytes for the truncation round trip.
+    assert_eq!(fit_record(&caller, &RequiredSlots::default()).joined().calls, caller.joined().calls);
+    caller.edit_diagnostics().clear();
+    let padding = MAX_RECORD_BYTES - record_bytes(&caller).expect("row");
+    caller.edit_identity().name.push_str(&"x".repeat(padding));
     index.functions = vec![caller, function(target, "destination", vec![])];
     let decoded = Index::read(wire(&index).as_slice())?;
     assert!(decoded.functions[0].local().call_args_truncated && decoded.functions[0].joined().calls[0].args.is_empty());

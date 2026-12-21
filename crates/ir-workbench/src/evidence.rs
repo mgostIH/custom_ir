@@ -1,5 +1,15 @@
 //! Selection is over a clipped path, not over the append order of a session.
 //! A proposal carries observations, never a proof or authority to close a claim.
+//! ```compile_fail
+//! use ir_workbench::{claim::ProvedOnMachine, evidence::UntrustedProposal};
+//! fn promote(p: UntrustedProposal) -> ProvedOnMachine { p.into() }
+//! ```
+//! A replay seed is the journal's query-bound capture, not detached state.
+//! ```compile_fail
+//! use ir_protocol::PartialState;
+//! use ir_runtime::journal::CapturedSnapshot as ReplaySeed;
+//! fn detach(s: PartialState) -> ReplaySeed { s.into() }
+//! ```
 use std::{collections::{BTreeMap, BTreeSet}, fmt};
 
 use arch_common::{Rva, Transfer};

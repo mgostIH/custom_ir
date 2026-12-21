@@ -2,7 +2,7 @@ use super::*;
 use ir_sat::{
     compare::{self, Contract, Observe, Verdict},
     equiv::{RamExit, RamLimits},
-    receipt::{Program, RamPlan},
+    receipt::{Axiom, Program, RamPlan},
     spec::{
         Contract as SpecContract, ExactLimits, SiteAxiomPlan,
         axioms::{AxiomVerdict, compare_with_axioms},
@@ -181,35 +181,82 @@ impl AxiomSubject {
     }
 }
 
+fn authenticate_plan(
+    root: &Program,
+    plan: &SiteAxiomPlan,
+    mut relift: impl FnMut(Address) -> Result<Program, String>,
+) -> Result<(), String> {
+    let mut children = BTreeMap::new();
+    for (&entry, supplied) in &plan.callee_bodies {
+        let program = relift(entry)?;
+        if entry != program.entry() || supplied.as_ref() != program.original().function() {
+            return Err(format!("replay callee {entry:?} differs from admitted image"));
+        }
+        children.insert(entry, program);
+    }
+    let program = |owner| match owner {
+        None => Ok(root),
+        Some(entry) => children.get(&entry).ok_or("missing admitted callee owner"),
+    };
+    for (&(owner, block), &(resume, boundary)) in &plan.call_resumes {
+        let caller = program(owner)?;
+        if caller.boundary() != Some(boundary)
+            || caller.machine_body().and_then(|b| b.calls.get(&block)).is_none_or(|call| call.resume() != resume)
+        {
+            return Err("replay return evidence differs from admitted call".into());
+        }
+    }
+    for (&(owner, block), site) in &plan.sites {
+        plan.check_machine_site(program(owner)?, owner, block)?;
+        if let ir_sat::spec::SiteAxiom::ConditionalDispatch { targets, .. } = site {
+            for (target, supplied) in targets {
+                if plan.callee_bodies.get(target) != Some(supplied) {
+                    return Err(format!("dispatch target {target:?} differs from authenticated replay body"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn describe_plan(plan: &SiteAxiomPlan, side: &str, out: &mut Vec<Value>) -> Result<(), String> {
+    let coord = |a: Address| json!({"context": a.context.0, "addr": format!("{:#x}", a.pc)});
+    for (&(owner, _), site) in &plan.sites {
+        let premise = site.premise();
+        let (id, mut desc) = match &plan.premises[&premise] {
+            Axiom::Pure(p) => (p.id, json!({"kind":"pure",
+                "args":p.arguments.iter().map(|w| w.bits()).collect::<Vec<_>>(),
+                "results":p.results.iter().map(|w| w.bits()).collect::<Vec<_>>()})),
+            Axiom::Entropy(e) => (e.id, json!({"kind":"entropy", "width":e.width.bits(),
+                "coupling":e.coupling,"status":e.status})),
+            Axiom::ConditionalDispatch(d) => (d.id, json!({"kind":"conditional_dispatch",
+                "targets":d.targets.iter().copied().map(coord).collect::<Vec<_>>()})),
+            Axiom::External(_) => return Err("unsupported external call".into()),
+        };
+        desc["symbol_id"] = json!(super::format::digest_hex(id.key().bytes()));
+        desc["premise_id"] = json!(super::format::digest_hex(premise.key().bytes()));
+        desc["side"] = json!(side);
+        desc["owner"] = json!(owner.map(coord));
+        desc["site"] = coord(site.site());
+        out.push(desc);
+    }
+    Ok(())
+}
+
 pub fn compare_axioms(
     left: &AxiomSubject,
     right: &AxiomSubject,
     contract: &SpecContract,
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
-    all_descs: Vec<Value>,
 ) -> Result<Value, String> {
     let mut bound = std::collections::BTreeSet::new();
-    for (subject, plan) in [(left, contract.site_axioms.as_deref()), (right, r_plan.as_deref())] {
+    let mut all_descs = Vec::new();
+    for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
         let Some(plan) = plan else { continue };
-        let body = subject.program().machine_body().expect("admitted ELF");
-        for (&(owner, block), site) in &plan.sites {
-            if let ir_sat::spec::SiteAxiom::ConditionalDispatch { targets, .. } = site {
-                for (target, supplied) in targets.iter() {
-                    let relifted = subject.relift(*target)?;
-                    if supplied.as_ref() != relifted.original().function() {
-                        return Err(format!("conditional dispatch target {target:?} does not match admitted image"));
-                    }
-                }
-            }
-            if owner.is_some() { continue; }
-            if body.calls.get(&block).is_none_or(|call| call.source() != site.site())
-                || !plan.premises.contains_key(&site.premise())
-            {
-                return Err("axiom does not bind an admitted call".into());
-            }
-            bound.insert(site.premise());
-        }
+        authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))?;
+        describe_plan(plan, side, &mut all_descs)?;
+        bound.extend(plan.sites.values().map(|site| site.premise()));
     }
     if bound.is_empty() {
         return Ok(unknown("premises", "conditional comparison requires a bound call premise"));
@@ -222,8 +269,8 @@ pub fn compare_axioms(
         limits,
     )? {
         AxiomVerdict::ProvedConditional { certificate, premises } => {
-            if !bound.is_subset(&premises) {
-                return Ok(unknown("premises", "proof omitted a bound call premise"));
+            if bound != premises {
+                return Ok(unknown("premises", "proof premises differ from bound calls"));
             }
             let premise_ids: Vec<String> = premises
                 .iter()
@@ -259,5 +306,62 @@ pub fn compare_axioms(
             "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
             "axioms": all_descs,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_sat::{receipt::{MachineKind, PremiseId, PureSymbol, SymbolId}, spec::SiteAxiom};
+
+    #[test]
+    fn replay_checks_each_body_owner_resume_and_abi() -> Result<(), String> {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let abi = &arch_common::abi::SYSV;
+        let lift = |entry: Address| Program::linked(
+            MachineKind::X86SysVElf64, abi, &ir_image::elf::analysis_lifter(false),
+            entry.pc, &[0xe8, 0xfb, 0x0f, 0, 0, 0xc3], entry, &[entry, at(entry.pc + 5)],
+        );
+        let root = lift(at(0x1000))?;
+        let child = lift(at(0x2000))?;
+        let ax = Axiom::Pure(PureSymbol { id: SymbolId::new(1, 2), arguments: Box::new([]),
+            results: Box::new([ir_core::ast::Width::B64]) });
+        let premise = PremiseId::declaration(&ax);
+        let mut plan = SiteAxiomPlan::default();
+        plan.premises.insert(premise, ax);
+        plan.callee_bodies.insert(child.entry(), Arc::new(child.original().function().clone()));
+        for (owner, program) in [(None, &root), (Some(child.entry()), &child)] {
+            let (&block, call) = program.machine_body().expect("machine").calls.first_key_value().expect("call");
+            plan.call_resumes.insert((owner, block), (call.resume(), program.boundary().expect("boundary")));
+            plan.sites.insert((owner, block), SiteAxiom::Pure {
+                premise, site: call.source(), arg_regs: Box::new([]), result_regs: Box::new([abi.results[0]]),
+                preserved: abi.callee_saved.into(), stack_pointer: Some(abi.stack_pointer),
+                stack_adjust: i64::from(abi.call_return_stack_adjust),
+            });
+        }
+        let check = |plan: &SiteAxiomPlan| authenticate_plan(&root, plan, lift);
+        check(&plan)?;
+        let mut forged = plan.clone();
+        forged.callee_bodies.insert(child.entry(), Arc::new(root.original().function().clone()));
+        assert!(check(&forged).is_err());
+        let key = *plan.sites.last_key_value().expect("nested").0;
+        let mut forged = plan.clone();
+        forged.call_resumes.get_mut(&key).expect("resume").0.pc += 1;
+        assert!(check(&forged).is_err());
+        forged.call_resumes.remove(&key);
+        assert!(check(&forged).is_err());
+        for mutation in 0..4 {
+            let mut forged = plan.clone();
+            let SiteAxiom::Pure { site, result_regs, preserved, stack_adjust, .. } =
+                forged.sites.get_mut(&key).expect("site") else { unreachable!() };
+            match mutation {
+                0 => site.pc += 1,
+                1 => result_regs[0] = abi.stack_pointer,
+                2 => *preserved = Box::new([]),
+                _ => *stack_adjust = 0,
+            }
+            assert!(check(&forged).is_err());
+        }
+        Ok(())
     }
 }

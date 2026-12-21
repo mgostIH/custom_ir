@@ -603,6 +603,12 @@ fn receiver_index() -> Index {
     index
 }
 
+fn force_semantic_overflow(row: &mut PublishedSummary) {
+    // Optional presentation notes cannot force semantic truncation.
+    let padding = crate::MAX_RECORD_BYTES - crate::record_bytes(row).expect("row");
+    row.edit_identity().name.push_str(&"x".repeat(padding));
+}
+
 #[test]
 fn fitting_drops_only_membership_dependent_receiver_exclusions() -> Result {
     let mut index = receiver_index();
@@ -621,8 +627,7 @@ fn fitting_drops_only_membership_dependent_receiver_exclusions() -> Result {
     joined.receiver_scopes[0].installation = None;
     joined.receiver_scopes.push(local);
     sites.push(other);
-    row.edit_diagnostics().push(String::new());
-    row.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(row).expect("row"));
+    force_semantic_overflow(row);
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let round_trip = Index::read(bytes.as_slice())?;
@@ -1054,8 +1059,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         let method = &mut tight.functions[2];
         method.edit_joined().method_slots.push((s.table,1));
         method.edit_joined().method_slots_truncated = true;
-        method.edit_diagnostics().push(String::new());
-        method.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+        force_semantic_overflow(method);
         let mut bytes = Vec::new();
         tight.write(&mut bytes)?;
         let fitted = Index::read(bytes.as_slice())?;
@@ -1084,8 +1088,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     // Fitting an unrelated row must not break the consumer's witness.
     let method = &mut scoped.functions[2];
     method.edit_joined().method_slots.extend((0..32).map(|i| (0x4300,i)));
-    method.edit_diagnostics().push(String::new());
-    method.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+    force_semantic_overflow(method);
     let mut bytes = Vec::new();
     scoped.write(&mut bytes)?;
     let fitted = Index::read(bytes.as_slice())?;

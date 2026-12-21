@@ -29,6 +29,16 @@ fn capture(j: &mut EventJournal) -> SnapshotId {
 }
 
 #[test]
+fn missing_snapshot_bytes_cannot_receive_an_id_or_advance_the_clock() {
+    let mut j = journal();
+    let query = StateQuery { regs: vec![], mem_spans: vec![ir_protocol::MemSpanQuery::Absolute(AddrSpan { start: 0x2010, len: 2 })] };
+    let state = PartialState { location: SITE.into(), epoch: Epoch(10), regs: Default::default(), mem: MemoryMap::default(), chase_ends: vec![] };
+    assert!(matches!(j.capture(query, state), Err(RuntimeError::MissingMemorySpan(_))));
+    assert_eq!(j.last_epoch, Epoch(0));
+    assert_eq!(capture(&mut j), SnapshotId::FIRST);
+}
+
+#[test]
 fn mapping_events_update_checkpoint_inventory_atomically_without_a_supplied_table() {
     let mapped = event(2, 1, EventPayload::ObjectMapped { object: object() });
     let mut j = journal();

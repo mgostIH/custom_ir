@@ -620,7 +620,21 @@ pub fn write_message(out: &mut impl Write, arch: MachineTarget, message: &Messag
 }
 
 pub(super) fn write_snapshot(out: &mut impl Write, arch: MachineTarget, query: &StateQuery) -> std::result::Result<(), RuntimeError> {
-    write_encoded(out, arch, |encoder| { 0x02u8.put(encoder)?; query.put(encoder) })
+    // Ask for the roots explicitly: peers may return only the named registers.
+    // The client must be able to resolve every relative span from the response.
+    let mut regs = std::borrow::Cow::Borrowed(&query.regs);
+    for span in &query.mem_spans {
+        if let MemSpanQuery::RegRelative { reg, .. } | MemSpanQuery::PointerChase { reg, .. } = span
+            && !regs.contains(reg)
+        {
+            regs.to_mut().push(*reg);
+        }
+    }
+    write_encoded(out, arch, |encoder| {
+        0x02u8.put(encoder)?;
+        regs.put(encoder)?;
+        query.mem_spans.put(encoder)
+    })
 }
 
 pub(super) fn write_apply(out: &mut impl Write, arch: MachineTarget, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
