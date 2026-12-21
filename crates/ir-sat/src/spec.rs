@@ -11,7 +11,7 @@ mod exact;
 mod native;
 mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
-pub use native::{differential, differential_with_register_cases, replay};
+pub use native::{differential, differential_with_register_cases, replay, replay_with_choices};
 pub(crate) use native::entry_requires_hold;
 pub(crate) use exact::{check_entry, producer_bounds, solver_config};
 pub(crate) use exact::inductive::{apply as apply_pure, pure_acyclic};
@@ -329,8 +329,30 @@ pub struct Observations {
     pub preserved: Vec<Bits>,
     pub stores: Vec<Store>,
 }
+/// One keyed undefined-flag choice (`ReadInput(0, bv16)`) recorded during
+/// symbolic execution or concrete replay so witness replay reproduces it.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ChoiceEntry {
+    pub binary: bool,
+    pub root_context: u32,
+    pub root_pc: u64,
+    pub call_path: Vec<(u32, u32)>,
+    pub site_is_term: bool,
+    pub site_block: u32,
+    pub site_index: u32,
+    pub visit: u32,
+    pub width: u32,
+    pub value: u16,
+}
+
 #[derive(Clone, Debug)]
-pub struct Counterexample { pub inputs: Case, pub binary_outputs: Observations, pub spec_outputs: Observations, pub case: Option<usize> }
+pub struct Counterexample {
+    pub inputs: Case,
+    pub binary_outputs: Observations,
+    pub spec_outputs: Observations,
+    pub case: Option<usize>,
+    pub undef_flags: Vec<ChoiceEntry>,
+}
 
 /// Which inductive obligation (see [`LoopAnnotation`]) a query checked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

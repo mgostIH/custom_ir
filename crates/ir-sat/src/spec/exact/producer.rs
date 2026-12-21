@@ -34,7 +34,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Track {
         Entry(RegId, i64),
-        Const(u64),
+        Const(u64, ast::Width),
     }
     let mut bounds = Bounds::default();
     let mut dynamic = [false; 2];
@@ -75,7 +75,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     Op::WriteReg(r, _) => {
                         let next = match inst.args.first() {
                             Some(Operand::Imm(bits)) if bits.width().bits() <= 64 => {
-                                Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                                Some(Track::Const(bits.low_u64(), bits.width()))
                             }
                             Some(Operand::Value(id)) => vals.get(id).copied(),
                             _ => None,
@@ -94,7 +94,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     }
                     Op::Const(bits) if bits.width().bits() <= 64 => {
                         if let [res] = inst.results.as_slice() {
-                            vals.insert(res.id, Track::Const(crate::spec::cpu_address(c.address_rule(), bits)));
+                            vals.insert(res.id, Track::Const(bits.low_u64(), bits.width()));
                         }
                     }
                     Op::Binary(op @ (Binary::Add | Binary::Sub)) => {
@@ -110,7 +110,14 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                                     })
                                 }
                                 Operand::Value(id) => match vals.get(id) {
-                                    Some(Track::Const(k)) => Some(*k as i64),
+                                    Some(Track::Const(k, w)) if matches!(*w, ast::Width::B32 | ast::Width::B64) => {
+                                        Some(if *w == ast::Width::B32 {
+                                            i64::from(*k as i32)
+                                        } else {
+                                            *k as i64
+                                        })
+                                    }
+                                    Some(Track::Const(k, _)) => Some(*k as i64),
                                     _ => None,
                                 },
                                 _ => None,
@@ -118,7 +125,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                             let lhs_track = match lhs {
                                 Operand::Value(id) => vals.get(id).copied(),
                                 Operand::Imm(bits) if bits.width().bits() <= 64 => {
-                                    Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                                    Some(Track::Const(bits.low_u64(), bits.width()))
                                 }
                                 _ => None,
                             };
@@ -128,13 +135,14 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                                         let next = if *op == Binary::Add { old.checked_add(delta) } else { old.checked_sub(delta) };
                                         next.map(|d| Track::Entry(r, d))
                                     }
-                                    Track::Const(base) => {
+                                    Track::Const(base, w) => {
                                         let next = if *op == Binary::Add {
                                             base.wrapping_add(delta as u64)
                                         } else {
                                             base.wrapping_sub(delta as u64)
                                         };
-                                        Some(Track::Const(next))
+                                        let masked = ir_core::ast::Bits::from_u64(w, next).low_u64();
+                                        Some(Track::Const(masked, w))
                                     }
                                 };
                                 if let Some(t) = derived {
@@ -149,7 +157,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                         let addr_track = match &inst.args[0] {
                             Operand::Value(id) => vals.get(id).copied(),
                             Operand::Imm(bits) if bits.width().bits() <= 64 => {
-                                Some(Track::Const(crate::spec::cpu_address(c.address_rule(), bits)))
+                                Some(Track::Const(bits.low_u64(), bits.width()))
                             }
                             _ => None,
                         };
@@ -161,7 +169,9 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                                     dynamic[usize::from(write)] = true;
                                 }
                             }
-                            Some(Track::Const(raw)) => {
+                            Some(Track::Const(val, w)) => {
+                                let bits = ir_core::ast::Bits::from_u64(w, val);
+                                let raw = crate::spec::cpu_address(c.address_rule(), &bits);
                                 if let Ok(p) = c.binary_bus.physical(raw, *access)
                                     && let Ok(span) = ByteSpan::absolute(p, len)
                                 {
@@ -180,9 +190,8 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }
-            if matches!(b.term, ast::Term::Call { .. }) {
-                continue;
-            }
+            let empty = BTreeMap::new();
+            let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty } else { &regs };
             for edge in b.term.edges() {
                 let target = edge.block.0 as usize;
                 // Only propagate forward to higher-indexed blocks without backedges.
@@ -190,8 +199,8 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     continue;
                 }
                 match &mut reg_in[target] {
-                    None => reg_in[target] = Some(regs.clone()),
-                    Some(existing) => existing.retain(|k, v| regs.get(k) == Some(v)),
+                    None => reg_in[target] = Some(out_regs.clone()),
+                    Some(existing) => existing.retain(|k, v| out_regs.get(k) == Some(v)),
                 }
             }
         }
@@ -455,6 +464,54 @@ mod tests {
         };
         let lbounds = producer_bounds(&looped, &lc)?;
         assert!(lbounds.permitted_union, "backedge-targeted block must stay conservative");
+        Ok(())
+    }
+
+    #[test]
+    fn producer_bounds_merges_unknown_across_call_continuation() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @diamond_call(%cond:bv1) -> () {
+                bb0: write_reg[0,bv64] 0x1000:bv64
+                     br_if %cond, bb1, bb2
+                bb1: call 0:bv32, 0x2000:bv64, bb3
+                bb2: jump bb3
+                bb3: %p:bv64 = read_reg[0,bv64]
+                     write_mem[bv8,le,align=1] %p, 1:bv8
+                     ret
+            }",
+        )?;
+        let c = Contract {
+            regions: vec![
+                Region::absolute(0x1000, vec![Byte::ANY], RegionKind::Ram)?,
+                Region::absolute(0x2000, vec![Byte::ANY], RegionKind::Ram)?,
+            ],
+            ..Default::default()
+        };
+        let bounds = producer_bounds(&f, &c)?;
+        assert!(bounds.permitted_union, "call edge must poison bypass constant at join");
+        assert!(bounds.writes.iter().any(|s| s.base == Base::Absolute(0x2000)));
+        Ok(())
+    }
+
+    #[test]
+    fn producer_bounds_wraps_constants_at_ir_width() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @wrap32() -> () {
+                bb0: write_reg[0,bv32] 0xffffffff:bv32
+                     jump bb1
+                bb1: %b:bv32 = read_reg[0,bv32]
+                     %a:bv32 = add %b, 1:bv32
+                     write_mem[bv8,le,align=1] %a, 7:bv8
+                     ret
+            }",
+        )?;
+        let c = Contract {
+            regions: vec![Region::absolute(0, vec![Byte::ANY], RegionKind::Ram)?],
+            ..Default::default()
+        };
+        let bounds = producer_bounds(&f, &c)?;
+        assert!(!bounds.permitted_union, "bv32 0xffffffff + 1 must wrap to 0");
+        assert_eq!(bounds.writes, vec![ByteSpan::absolute(0, 1)?]);
         Ok(())
     }
 }

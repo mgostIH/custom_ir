@@ -107,8 +107,7 @@ impl Contract {
         use crate::receipt::MachineKind;
         match self.machine.as_ref().map(|p| p.machine()) {
             Some(MachineKind::MipsO32N64) => AddressRule::MipsSignExtended32,
-            Some(MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus)
-                if self.binary_exit == BinaryExit::MachineReturn => AddressRule::X86Canonical48,
+            Some(MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus) => AddressRule::X86Canonical48,
             _ if self.binary_bus == Bus::Gba || self.spec_bus == Bus::Gba => AddressRule::GbaPhysical,
             _ => AddressRule::Flat64,
         }
@@ -610,5 +609,25 @@ mod tests {
         assert_eq!(Bus::Flat.physical(0x2001, half), Ok(0x2001));
         assert_eq!(Bus::Gba.physical(0x2001, half), Ok(0x2000));
         assert!(Bus::Gba.physical(0x2001, Access { align: 2, ..half }).is_err());
+    }
+
+    #[test]
+    fn x86_address_rule_stays_canonical_for_indirect_exit() {
+        let p = crate::receipt::Program::supplied(
+            ir_core::provenance::Address { context: arch_common::registers::x86::LONG, pc: 0x1000 },
+            crate::receipt::MachineKind::X86Win64Pe32Plus,
+            &arch_common::abi::WIN64,
+            ir_core::text::parse("fn @f() -> () { entry: ret }").expect("parse"),
+        )
+        .expect("program");
+        let c = Contract {
+            machine: Some(p),
+            binary_exit: BinaryExit::Indirect(ir_core::provenance::Address {
+                context: arch_common::registers::x86::LONG,
+                pc: 0x2000,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(c.address_rule(), AddressRule::X86Canonical48);
     }
 }

@@ -914,13 +914,14 @@ impl Prover<'_> {
                 binary_outputs: binary.clone(),
                 spec_outputs: spec.clone(),
                 case: None,
+                undef_flags: Vec::new(),
             })));
         }
         if let Ok((binary_outputs, spec_outputs)) = crate::spec::replay(self.binary, self.spec_function, contract, &inputs, budget)
             && binary_outputs != spec_outputs
         {
             return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
-                inputs, binary_outputs, spec_outputs, case: None,
+                inputs, binary_outputs, spec_outputs, case: None, undef_flags: Vec::new(),
             })));
         }
         Ok(Verdict::InvariantFailed(Box::new(InvariantFailure { obligation, inputs, from, case, replay })))

@@ -8,14 +8,18 @@ use ir_core::ast::Op;
 /// Bind an interface to its unmodified executable. A bare return in a machine
 /// interface denotes the ABI return, never an SSA return or a fixed target.
 pub fn bind_machine(program: &Program, contract: &mut Contract, max_bytes: usize) -> Result<(), String> {
+    let allowed_undef = matches!(program.machine(), MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus);
     let Some(body) = program.machine_body() else {
         if contract.binary_exit == BinaryExit::MachineReturn || contract.machine.is_some() {
             return Err("MachineReturn requires a machine program".into());
         }
+        if contract.symbolic_undefined_flags != allowed_undef {
+            return Err("symbolic undefined flags policy does not match the machine kind".into());
+        }
         return Ok(());
     };
     contract.machine = Some(program.clone());
-    contract.symbolic_undefined_flags = matches!(program.machine(), MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus);
+    contract.symbolic_undefined_flags = allowed_undef;
     if matches!(contract.binary_exit, BinaryExit::Indirect(_)) { return Ok(()); }
     let boundary = program.boundary().ok_or("missing return boundary")?;
     let abi = boundary.target().abi();

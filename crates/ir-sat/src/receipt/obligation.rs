@@ -539,6 +539,8 @@ impl<'a> Task<'a> {
         stored: Option<&wire::ProofRecord>,
         dependencies: Vec<wire::Dependency>,
         premises: &BTreeSet<PremiseId>,
+        force_original: bool,
+        telemetry: &mut crate::spec::EliminationTelemetry,
     ) -> Result<wire::ProofRecord, Refusal> {
         use ExactMethod::*;
         let method = self.request.method;
@@ -576,10 +578,11 @@ impl<'a> Task<'a> {
             let limits = ExactLimits {
                 drat: method == ExactSatDrat,
                 exhaustive_limit: 0,
+                force_original,
                 ..Default::default()
             };
             let result =
-                spec::exact_traced(self.binary, &self.model, &self.contract, limits, &mut trace).map_err(|e| {
+                spec::exact_with_telemetry(self.binary, &self.model, &self.contract, limits, &mut trace, Some(telemetry)).map_err(|e| {
                     if e.contains("budget") || e.contains("limit") {
                         Refusal::Budget("exact solver")
                     } else {

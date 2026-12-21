@@ -17,7 +17,7 @@ use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
     RegionKind, Source, Verdict,
     axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
-    native::{ChoiceCursor, ChoiceKey, replay_binary, replay_with_callees, replay_with_undef_flags},
+    native::{ChoiceCursor, ChoiceKey, replay_binary, replay_with_callees, replay_with_undef_flags_recorded},
     proof::{Certified, DratStats, query, query_with_stats},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -247,7 +247,7 @@ fn miter(
         let inputs = entry.decode(terms, &model, contract)?;
         let undef_flags = binary_summary.choices(terms, &model);
         let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-        let (binary_outputs, spec_outputs) = replay_with_undef_flags(binary, spec, contract, &inputs, budget, &undef_flags)
+        let (binary_outputs, spec_outputs, recorded_choices) = replay_with_undef_flags_recorded(binary, spec, contract, &inputs, budget, &undef_flags)
             .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
         if !holds(both_succeeded) {
             return Err("exact SAT input reaches an unsupported symbolic path".into());
@@ -260,6 +260,7 @@ fn miter(
             binary_outputs,
             spec_outputs,
             case: None,
+            undef_flags: recorded_choices,
         })))
     })();
     *planner = engine.planning.take().expect("owning miter");
@@ -498,6 +499,7 @@ pub(super) fn miter_with_axioms(
             binary_outputs,
             spec_outputs,
             case: None,
+            undef_flags: left_undef.iter().map(|(k, v)| k.to_entry(*v)).collect(),
         })));
     }
     Ok(AxiomVerdict::AbstractCountermodel {

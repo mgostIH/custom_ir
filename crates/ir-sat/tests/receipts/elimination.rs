@@ -227,16 +227,30 @@ fn guard_missing_in_only_second_inductive_case_replans() -> Result<(), Refusal> 
     Ok(())
 }
 
+fn x86_program(pc: u64, body: &str) -> Program {
+    Program::supplied(at(pc), MachineKind::X86SysVElf64, &arch_common::abi::SYSV, parse(body).expect(body)).expect("x86 program")
+}
+
 #[test]
 fn hidden_undefined_choices_never_shift_following_caller_witness() -> Result<(), Refusal> {
     let leaf = "fn @leaf() -> () { entry: %u:bv16 = read_input[0,bv16]\n write_reg[0,bv8] 1:bv8\n ret }";
-    let root = ROOT.replace("done: ret", "done: %u:bv16 = read_input[0,bv16]\n %b:bv8 = trunc[bv8] %u\n write_reg[0,bv8] %b\n ret");
+    let root_src = ROOT.replace("done: ret", "done: %u:bv16 = read_input[0,bv16]\n %b:bv8 = trunc[bv8] %u\n write_reg[0,bv8] %b\n ret");
     let c = Contract { symbolic_undefined_flags: true, ..scalar() };
-    let plan = checked(&[child(leaf, ONE, c.clone())?])?;
+    // A supplied GBA fixture must not publish symbolic undefined flags.
+    assert!(child(leaf, ONE, c.clone()).is_err());
+    let leaf_req = Request::verification(x86_program(4, leaf), parse(ONE)?, c.clone(), ExactSmtUnsat)?;
+    let plan = checked(&[leaf_req])?;
     for force_original in [true, false] {
-        let (v, t) = run(&plan, &root, ZERO, c.clone(), ExactLimits { force_original, ..Default::default() })?;
+        let root = x86_program(0, &root_src);
+        let mut rc = c.clone();
+        rc.calls = Some(Arc::new(plan.calls(&root, &rc)?));
+        let mut t = EliminationTelemetry::default();
+        let v = spec::exact_with_telemetry(root.original().function(), &parse(ZERO)?, &rc, ExactLimits { force_original, ..Default::default() }, &mut Vec::new(), Some(&mut t))?;
         let Verdict::Counterexample(w) = v else { panic!("missing original caller choice") };
         assert_ne!(w.binary_outputs.outputs[0].low_u64(), 0);
+        assert!(!w.undef_flags.is_empty(), "counterexample must persist keyed undefined-flag tape");
+        let (bin_out, spec_out) = spec::replay_with_choices(root.original().function(), &parse(ZERO)?, &rc, &w.inputs, 128, &w.undef_flags)?;
+        assert_eq!((bin_out, spec_out), (w.binary_outputs, w.spec_outputs));
         assert_eq!(t.eliminated_callee_activations, u64::from(!force_original));
     }
     Ok(())
@@ -265,9 +279,9 @@ fn independently_replaced_frame_closure_dependency_and_host_fail_readmission() -
 
 #[test]
 fn ram_eliminates_only_complete_flat_outputs_not_gba_or_visible_input() -> Result<(), Refusal> {
-    let root = program(0, ROOT);
     let limits = RamLimits { max_blocks: 2, ..Default::default() };
     for (gba, input) in [(false, false), (true, false), (false, true)] {
+        let root = if input { x86_program(0, ROOT) } else { program(0, ROOT) };
         let mut c = scalar();
         let mut leaf = "fn @leaf() -> () { entry: write_reg[0,bv8] 1:bv8\n ret }".to_owned();
         let mut rhs = ONE;
@@ -282,7 +296,12 @@ fn ram_eliminates_only_complete_flat_outputs_not_gba_or_visible_input() -> Resul
             leaf = SCRATCH.into();
             rhs = "fn @pair() -> (bv8,bv8) { entry: ret 1:bv8,7:bv8 }";
         }
-        let plan = checked(&[child(&leaf, rhs, c)?])?;
+        let leaf_req = if input {
+            Request::verification(x86_program(4, &leaf), parse(rhs)?, c, ExactSmtUnsat)?
+        } else {
+            child(&leaf, rhs, c)?
+        };
+        let plan = checked(&[leaf_req])?;
         let ram = plan.ram_calls(&root, RamHost::Direct(None))?;
         let compare = |limits| verify_ram_equivalence(ram.original(), &parse(&leaf)?,
             &RamContract { calls: [Some(&ram), None], private_stack: None }, limits);

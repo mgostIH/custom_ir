@@ -347,9 +347,9 @@ impl<'a> Environment<'a> {
             .or(self.default)
             .ok_or(Refusal::MappingMismatch)
     }
-    fn base(&self, base: Base, initial: &InitialState) -> Result<u64, Refusal> {
+    fn base(&self, base: Base, initial: &InitialState) -> Result<Bits, Refusal> {
         let reg = match base {
-            Base::Absolute(a) => return Ok(a),
+            Base::Absolute(a) => return Ok(Bits::from_u64(Width::B64, a)),
             Base::EntryReg(r) => r,
             Base::EntrySp => {
                 self.bodies.programs[&self.bodies.entry]
@@ -362,7 +362,7 @@ impl<'a> Environment<'a> {
             .registers
             .get(&reg)
             .filter(|v| v.width().bits() <= 64)
-            .map(Bits::low_u64)
+            .cloned()
             .ok_or(Refusal::UnprovedGuard)
     }
     fn span(
@@ -376,9 +376,21 @@ impl<'a> Environment<'a> {
             (Some(_), MachineKind::GbaAapcs) => AddressRule::GbaPhysical,
             _ => self.host().address,
         };
-        let raw = self.base(span.base, initial)?;
-        let base = physical(rule, raw)?;
-        if rule == AddressRule::MipsSignExtended32 && !matches!(span.base, Base::Absolute(_)) && raw != base {
+        let raw_bits = self.base(span.base, initial)?;
+        let raw = raw_bits.low_u64();
+        let base = if rule == AddressRule::MipsSignExtended32
+            && !matches!(span.base, Base::Absolute(_))
+            && raw_bits.width().bits() == 32
+        {
+            physical(rule, i64::from(raw as u32 as i32) as u64)?
+        } else {
+            physical(rule, raw)?
+        };
+        if rule == AddressRule::MipsSignExtended32
+            && !matches!(span.base, Base::Absolute(_))
+            && raw_bits.width().bits() == 64
+            && raw != base
+        {
             return Err(Refusal::MappingMismatch);
         }
         let word = matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::GbaPhysical);
@@ -416,7 +428,7 @@ impl<'a> Environment<'a> {
                 Requirement::StackCongruent | Requirement::ValidReturnToken => self.bodies.programs
                     [&self.bodies.entry].machine_body().is_some(),
                 Requirement::Aligned { base, alignment } => {
-                    self.base(*base, initial)?.is_multiple_of(alignment.get())
+                    self.base(*base, initial)?.low_u64().is_multiple_of(alignment.get())
                 }
                 Requirement::Mapped { range, write } => {
                     self.span(*range, initial)?.all(|a| self.mapped(a, *write))

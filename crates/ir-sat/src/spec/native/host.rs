@@ -21,6 +21,54 @@ pub(crate) struct ChoiceKey {
     pub width: Width,
 }
 
+impl ChoiceKey {
+    pub(crate) fn from_entry(entry: &crate::spec::ChoiceEntry) -> Result<(Self, u16), String> {
+        let width = match entry.width {
+            1 => Width::B1,
+            8 => Width::B8,
+            16 => Width::B16,
+            32 => Width::B32,
+            64 => Width::B64,
+            w => return Err(format!("unsupported choice width {w}")),
+        };
+        let inst = if entry.site_is_term {
+            Site::Term(BlockId(entry.site_block))
+        } else {
+            Site::Inst(BlockId(entry.site_block), usize::try_from(entry.site_index).map_err(|_| "choice site index overflow")?)
+        };
+        Ok((
+            Self {
+                side: if entry.binary { super::Side::Binary } else { super::Side::Spec },
+                root: Address { context: ir_core::ast::ContextId(entry.root_context), pc: entry.root_pc },
+                call_path: entry.call_path.iter().map(|&(b, n)| (BlockId(b), n)).collect(),
+                inst,
+                visit: entry.visit,
+                width,
+            },
+            entry.value,
+        ))
+    }
+
+    pub(crate) fn to_entry(&self, value: u16) -> crate::spec::ChoiceEntry {
+        let (site_is_term, site_block, site_index) = match self.inst {
+            Site::Term(b) => (true, b.0, 0),
+            Site::Inst(b, i) => (false, b.0, u32::try_from(i).expect("choice site index fits u32")),
+        };
+        crate::spec::ChoiceEntry {
+            binary: self.side == super::Side::Binary,
+            root_context: self.root.context.0,
+            root_pc: self.root.pc,
+            call_path: self.call_path.iter().map(|&(b, n)| (b.0, n)).collect(),
+            site_is_term,
+            site_block,
+            site_index,
+            visit: self.visit,
+            width: u32::from(self.width.bits()),
+            value,
+        }
+    }
+}
+
 /// The same dynamic numbering in symbolic exploration and original replay.
 /// A skipped frame still advances its caller's call-site occurrence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -359,6 +407,7 @@ pub(super) struct Host<'a> {
     window_count: usize,
     undef_flags: BTreeMap<ChoiceKey, u16>,
     default_undef_flags: bool,
+    explicit_undef_flags: bool,
     call_stack: Vec<(ChoiceCursor, bool)>,
     side: super::Side,
     cursor: ChoiceCursor,
@@ -442,6 +491,7 @@ impl<'a> Host<'a> {
             window_count,
             undef_flags,
             default_undef_flags,
+            explicit_undef_flags: false,
             call_stack: Vec::new(),
             side,
             cursor: ChoiceCursor::default(),
@@ -488,7 +538,7 @@ impl<'a> Host<'a> {
         }
         if entering {
             let Site::Term(block) = site else { return Err("not a call site".into()) };
-            self.enter_call(block, self.contract.symbolic_undefined_flags);
+            self.enter_call(block, self.contract.symbolic_undefined_flags && !self.explicit_undef_flags);
             Ok(Some(site))
         } else {
             self.leave_call();
@@ -496,7 +546,10 @@ impl<'a> Host<'a> {
         }
     }
 
-    #[cfg(test)]
+    pub(super) fn set_explicit_undef_flags(&mut self, explicit: bool) {
+        self.explicit_undef_flags = explicit;
+    }
+
     pub(super) fn recorded_choices(&self) -> &[(ChoiceKey, u16)] {
         &self.choices
     }

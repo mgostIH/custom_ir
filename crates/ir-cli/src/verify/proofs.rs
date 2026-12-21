@@ -88,6 +88,7 @@ pub(super) fn retire(input: Option<&Path>, outputs: [Option<&Path>; 2]) -> Resul
 pub(super) fn publish(
     dirs: [Option<&Path>; 2],
     requests: &[Request],
+    force_original: bool,
     out: &mut impl Write,
     record: &mut Option<serde_json::Value>,
 ) -> Result<()> {
@@ -97,10 +98,14 @@ pub(super) fn publish(
         let path = dir.join("manifest.json");
         let key = directory_key(dir)?;
         if previous.as_ref() != Some(&key) {
-            receipt::publish(dir, requests)?;
-            let plan = receipt::admit(dir, requests)?;
+            receipt::publish_with_options(dir, requests, force_original)?;
+            let (plan, recheck_telemetry) = receipt::admit_with_options(dir, requests, force_original)?;
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
+                if let Some(record) = record {
+                    record["recheck_telemetry"] = super::telemetry_json(&recheck_telemetry, force_original);
+                }
+                super::print_telemetry(&recheck_telemetry, force_original, out)?;
             }
             previous = Some(dir.canonicalize()?);
         }

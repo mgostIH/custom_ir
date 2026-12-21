@@ -140,7 +140,7 @@ pub mod environment;
 mod host;
 mod obligation;
 mod replay;
-pub use admit::{Plan, admit, invalidate, proposals, publish, publish_sample, session};
+pub use admit::{Plan, admit, admit_with_options, invalidate, proposals, publish, publish_sample, publish_with_options, session};
 pub use evidence::*;
 pub use host::*;
 pub use replay::*;

@@ -529,6 +529,21 @@ struct CaseInputs { registers: Vec<CaseRegister>, memory: Vec<CaseRegion> }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct WitnessChoice {
+    binary: bool,
+    root_context: u32,
+    root_pc: Number,
+    call_path: Vec<(u32, u32)>,
+    site_is_term: bool,
+    site_block: u32,
+    site_index: u32,
+    visit: u32,
+    width: u32,
+    value: u16,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Witness {
     format: String,
     aligned_loads: bool,
@@ -537,6 +552,8 @@ struct Witness {
     inputs: CaseInputs,
     binary: Value,
     spec: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    undef_flags: Vec<WitnessChoice>,
 }
 
 const WITNESS_FORMAT: &str = "verify_spec-counterexample-v1";
@@ -554,6 +571,18 @@ pub(super) fn encode_witness(
             })).collect::<Result<_, String>>()?,
         },
         binary: observations(&item.binary_outputs), spec: observations(&item.spec_outputs),
+        undef_flags: item.undef_flags.iter().map(|c| WitnessChoice {
+            binary: c.binary,
+            root_context: c.root_context,
+            root_pc: Number::Text(format!("{:#x}", c.root_pc)),
+            call_path: c.call_path.clone(),
+            site_is_term: c.site_is_term,
+            site_block: c.site_block,
+            site_index: c.site_index,
+            visit: c.visit,
+            width: c.width,
+            value: c.value,
+        }).collect(),
     };
     let mut json = serde_json::to_vec_pretty(&witness).map_err(|error| error.to_string())?;
     json.push(b'\n');
@@ -571,11 +600,11 @@ fn observations(observations: &Observations) -> Value {
     })
 }
 
-pub(super) fn replay_case(path: &Path, contract: &Contract, aligned: bool) -> Result<Case, String> {
+pub(super) fn replay_case(path: &Path, contract: &Contract, aligned: bool) -> Result<(Case, Vec<ir_sat::spec::ChoiceEntry>), String> {
     decode_witness(&load::read_data(path)?, contract, aligned).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Case, String> {
+fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<(Case, Vec<ir_sat::spec::ChoiceEntry>), String> {
     let witness: Witness = serde_json::from_slice(text).map_err(|error| error.to_string())?;
     if witness.format != WITNESS_FORMAT { return Err(format!("unknown witness format {:?}", witness.format)); }
     if witness.aligned_loads != aligned {
@@ -597,9 +626,23 @@ fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Cas
         if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has the wrong byte count")); }
         memory.push(bytes.collect::<Result<_, _>>()?);
     }
+    let undef_flags = witness.undef_flags.into_iter().map(|c| {
+        Ok::<_, String>(ir_sat::spec::ChoiceEntry {
+            binary: c.binary,
+            root_context: c.root_context,
+            root_pc: c.root_pc.get("choice root pc")?,
+            call_path: c.call_path,
+            site_is_term: c.site_is_term,
+            site_block: c.site_block,
+            site_index: c.site_index,
+            visit: c.visit,
+            width: c.width,
+            value: c.value,
+        })
+    }).collect::<Result<_, _>>()?;
     let case = Case { registers, memory };
     contract.validate_case(&case)?;
-    Ok(case)
+    Ok((case, undef_flags))
 }
 
 #[cfg(test)]

@@ -643,7 +643,8 @@ fn order(graph: &Graph) -> Result<Vec<Address>, Refusal> {
     Ok(out)
 }
 
-fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
+fn run(store: &mut Store<'_>, requests: &[Request], force_original: bool) -> Result<(Plan, crate::spec::EliminationTelemetry), Refusal> {
+    let mut telemetry = crate::spec::EliminationTelemetry::default();
     if requests.is_empty() || requests.len() > wire::MAX_NODES {
         return Err(Refusal::Budget("node count"));
     }
@@ -745,7 +746,7 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         }
         store.ir(r.program.original().function())?;
         store.ir(r.model.function())?;
-        let proof = task.check(store, files.as_ref().map(|s| &s.proof), links, &premises)?;
+        let proof = task.check(store, files.as_ref().map(|s| &s.proof), links, &premises, force_original, &mut telemetry)?;
         if files.as_ref().is_some_and(|s| s.proof != proof) {
             return Err(Refusal::UnavailableProof);
         }
@@ -789,7 +790,7 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
             nodes,
         })?;
     }
-    Ok(plan)
+    Ok((plan, telemetry))
 }
 
 /// Recover *untrusted* requests. Reopening always obtains the program from the
@@ -864,9 +865,17 @@ pub fn publish_sample(dir: &Path, sample: &EvidenceRecord) -> Result<PathBuf, Re
 
 /// Generate and validate all content before making the manifest visible.
 pub fn publish(dir: &Path, requests: &[Request]) -> Result<(), Refusal> {
-    run(&mut Store::open(dir, true)?, requests).map(drop)
+    publish_with_options(dir, requests, false).map(drop)
+}
+/// Generate and validate all content with explicit solver strategy options, returning actual telemetry.
+pub fn publish_with_options(dir: &Path, requests: &[Request], force_original: bool) -> Result<crate::spec::EliminationTelemetry, Refusal> {
+    run(&mut Store::open(dir, true)?, requests, force_original).map(|(_, t)| t)
 }
 /// Sole public admission entry point. Always reconstruct from current inputs.
 pub fn admit(dir: &Path, requests: &[Request]) -> Result<Plan, Refusal> {
-    run(&mut Store::open(dir, false)?, requests)
+    admit_with_options(dir, requests, false).map(|(p, _)| p)
+}
+/// Reopen and recheck with explicit solver strategy options, returning actual recheck telemetry.
+pub fn admit_with_options(dir: &Path, requests: &[Request], force_original: bool) -> Result<(Plan, crate::spec::EliminationTelemetry), Refusal> {
+    run(&mut Store::open(dir, false)?, requests, force_original)
 }

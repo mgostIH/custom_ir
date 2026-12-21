@@ -3,7 +3,7 @@
 use ir_sat::{
     receipt::{self, Refusal, wire},
     spec::{
-        Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases, replay,
+        Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases,
         synthesize,
     },
 };
@@ -624,11 +624,11 @@ fn execute(
             )
         }
         Check::Replay { file, block_budget, .. } => {
-            let inputs = contract::replay_case(file, &contract, aligned)?;
+            let (inputs, undef_flags) = contract::replay_case(file, &contract, aligned)?;
             if let Some(record) = record {
                 record["artifacts"]["replay"] = serde_json::json!(file);
             }
-            let (binary_outputs, spec_outputs) = replay(&binary, &spec, &contract, &inputs, block_budget)
+            let (binary_outputs, spec_outputs) = ir_sat::spec::replay_with_choices(&binary, &spec, &contract, &inputs, block_budget, &undef_flags)
                 .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
             if binary_outputs == spec_outputs {
                 *decision = evidence::VerificationResult::Replay;
@@ -640,6 +640,7 @@ fn execute(
                 binary_outputs,
                 spec_outputs,
                 case: None,
+                undef_flags,
             };
             *decision = evidence::VerificationResult::Counterexample;
             writeln!(out, "REPLAY {}: concrete observations differ", decision.heading())?;
@@ -661,8 +662,9 @@ fn execute(
                 }
             };
             if proof_dir.is_some() || options.export_summary.is_some() {
+                let force_original = exact_limits.force_original;
                 let requests = proofs::package(summary, &binary, &spec, &contract, &certificate)?;
-                proofs::publish([options.export_summary, proof_dir], &requests, out, record)?;
+                proofs::publish([options.export_summary, proof_dir], &requests, force_original, out, record)?;
             }
             let premises: Box<[_]> = contract.calls.iter().flat_map(|calls| calls.premises()).copied().collect();
             for id in &premises { writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?; }

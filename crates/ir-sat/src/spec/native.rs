@@ -599,6 +599,7 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
                 binary_outputs: actual,
                 spec_outputs: expected,
                 case: Some(i),
+                undef_flags: Vec::new(),
             })));
         }
     }
@@ -633,6 +634,23 @@ pub fn replay(
     replay_with_undef_flags(binary, spec, c, case, block_budget, &[])
 }
 
+/// Replay a concrete witness with its persisted keyed undefined-flag tape.
+/// When `choices` is non-empty, nested callee undefined-flag reads must be
+/// present in the tape rather than defaulting to zero.
+pub fn replay_with_choices(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    choices: &[crate::spec::ChoiceEntry],
+) -> Result<(Observations, Observations), String> {
+    let keyed: Vec<(ChoiceKey, u16)> = choices.iter().map(ChoiceKey::from_entry).collect::<Result<_, _>>()?;
+    let explicit = !keyed.is_empty();
+    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, &keyed, explicit)?;
+    Ok((actual, expected))
+}
+
 /// Replay a concrete case, feeding the SMT model's chosen `arch_x86::UNDEFINED_FLAGS`
 /// (`input 0, bv16`) values by original dynamic site to the binary host.
 pub(super) fn replay_with_undef_flags(
@@ -643,6 +661,30 @@ pub(super) fn replay_with_undef_flags(
     block_budget: u64,
     undef_flags: &[(ChoiceKey, u16)],
 ) -> Result<(Observations, Observations), String> {
+    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, undef_flags, false)?;
+    Ok((actual, expected))
+}
+
+pub(super) fn replay_with_undef_flags_recorded(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    undef_flags: &[(ChoiceKey, u16)],
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
+    replay_with_undef_flags_inner(binary, spec, c, case, block_budget, undef_flags, false)
+}
+
+fn replay_with_undef_flags_inner(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    undef_flags: &[(ChoiceKey, u16)],
+    explicit_undef_flags: bool,
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
     let frozen = c.frozen(&case.registers)?;
@@ -654,10 +696,11 @@ pub(super) fn replay_with_undef_flags(
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
+    let mut recorded = Vec::new();
     if let Some(plan) = &c.calls {
         // Replay with the complete bank and RAM, not the receipt observation:
         // SP and postcondition inputs may be absent from that projection.
-        state.run_with_undef_flags(case, Side::Binary, 0, undef_flags, &mut actual, |args, host| {
+        state.run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
             let mut stack = crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH);
             let mut machine = Executable::new(binary)?.start(args)?;
             let mut remaining = block_budget;
@@ -670,6 +713,7 @@ pub(super) fn replay_with_undef_flags(
                 if let Step::Exit(exit) = machine.step(host)? {
                     if host.advance(&mut stack, &mut machine, site, &exit)?.is_some() { continue; }
                     host.check_return(Some(site), &machine, &exit)?;
+                    recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
                     return Ok(exit);
                 }
             }
@@ -677,8 +721,10 @@ pub(super) fn replay_with_undef_flags(
     } else {
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
-            .run_with_undef_flags(case, Side::Binary, 0, undef_flags, &mut actual, |args, host| {
-                interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
+            .run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
+                let res = interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into());
+                recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
+                res
             })
             .map_err(|error| format!("binary replay: {error}"))?;
     }
@@ -687,7 +733,7 @@ pub(super) fn replay_with_undef_flags(
             interpret(&spec, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
         })
         .map_err(|error| format!("spec replay: {error}"))?;
-    Ok((actual, expected))
+    Ok((actual, expected, recorded))
 }
 
 /// Replay both sides concretely for `miter_with_axioms`, following direct and
@@ -1076,9 +1122,23 @@ impl<'a> State<'a> {
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
+        self.run_with_undef_flags_explicit(case, side, fast_count, undef_flags, false, observations, execute)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_undef_flags_explicit(
+        &mut self,
+        case: &Case,
+        side: Side,
+        fast_count: usize,
+        undef_flags: &[(ChoiceKey, u16)],
+        explicit_undef_flags: bool,
+        observations: &mut Observations,
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
+    ) -> Result<(), String> {
         let bus = side.bus(self.contract);
         let expected_exit = side.exit(self.contract);
-        self.run_with_undef_flags_mode(case, side, bus, expected_exit, fast_count, undef_flags, false, observations, execute)
+        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, false, explicit_undef_flags, observations, execute)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1091,6 +1151,23 @@ impl<'a> State<'a> {
         fast_count: usize,
         undef_flags: &[(ChoiceKey, u16)],
         default_undef_flags: bool,
+        observations: &mut Observations,
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
+    ) -> Result<(), String> {
+        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, default_undef_flags, false, observations, execute)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_undef_flags_mode_explicit(
+        &mut self,
+        case: &Case,
+        side: Side,
+        bus: Bus,
+        expected_exit: BinaryExit,
+        fast_count: usize,
+        undef_flags: &[(ChoiceKey, u16)],
+        default_undef_flags: bool,
+        explicit_undef_flags: bool,
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
@@ -1127,6 +1204,7 @@ impl<'a> State<'a> {
             undef_flags,
             default_undef_flags,
         );
+        host.set_explicit_undef_flags(explicit_undef_flags);
         if matches!(side, Side::Binary) {
             host.protected.extend(active_slot(c, case));
             host.bind_return(case)?;

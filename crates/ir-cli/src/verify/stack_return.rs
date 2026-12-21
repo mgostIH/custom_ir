@@ -91,7 +91,7 @@ pub(super) fn run(
         }
     };
     let requests = proofs::package(Some(prepared), binary, &spec, &contract, &certificate)?;
-    proofs::publish([options.export_summary, proof_dir], &requests, out, record)?;
+    proofs::publish([options.export_summary, proof_dir], &requests, false, out, record)?;
     *decision = evidence::VerificationResult::Total((&certificate).into(), Box::default());
     writeln!(
         out,
