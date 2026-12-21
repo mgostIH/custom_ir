@@ -17,7 +17,7 @@ pub use ram::{RamHost, RamPlan};
 pub(crate) use ram::RamActivation;
 mod verify;
 pub use verify::CallPlan;
-pub(crate) use verify::SiteBinding;
+pub(crate) use verify::{SiteBinding, return_operand};
 #[cfg(test)]
 mod tests;
 

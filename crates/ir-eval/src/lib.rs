@@ -59,6 +59,9 @@ pub trait MachineEnv {
 
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String>;
 
+    /// Interpret a CPU memory operand before the event loses its IR width.
+    fn memory_address(&self, operand: &Bits) -> u64 { operand.low_u64() }
+
     /// Supply a placeholder for an abstract value whose uses cannot affect an
     /// already sliced observation. Ordinary execution cannot evaluate havoc.
     fn havoc(&mut self, _width: Width) -> Result<Bits, String> {
@@ -482,7 +485,7 @@ fn dispatch(
     env: &mut impl MachineEnv,
 ) -> Result<ControlFlow<TrapReason, Option<Bits>>, String> {
     if matches!(op, Op::Observe(_)) { return Err("observer requires a bound replay layout".into()); }
-    if let Some(event) = as_event(op, args) {
+    if let Some(event) = as_event(op, args, env) {
         let expected = match event {
             Event::ReadReg(_, w) | Event::ReadInput(_, w) | Event::DeviceRead(_, w) => Some(w),
             Event::ReadMem(_, a) => Some(a.width),
@@ -516,12 +519,12 @@ fn dispatch(
     Ok(ControlFlow::Continue(None))
 }
 
-fn as_event<'a>(op: &Op, a: &[&'a Bits]) -> Option<Event<'a>> {
+fn as_event<'a>(op: &Op, a: &[&'a Bits], env: &impl MachineEnv) -> Option<Event<'a>> {
     Some(match *op {
         Op::ReadReg(r, w) => Event::ReadReg(r, w),
         Op::WriteReg(r, _) => Event::WriteReg(r, a[0]),
-        Op::ReadMem(m) => Event::ReadMem(a[0].low_u64(), m),
-        Op::WriteMem(m) => Event::WriteMem(a[0].low_u64(), m, a[1]),
+        Op::ReadMem(m) => Event::ReadMem(env.memory_address(a[0]), m),
+        Op::WriteMem(m) => Event::WriteMem(env.memory_address(a[0]), m, a[1]),
         Op::ReadInput(id, w) => Event::ReadInput(id, w),
         Op::Trap(n) => Event::Trap(n),
         Op::Barrier(n) => Event::Barrier(n),

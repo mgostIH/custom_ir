@@ -299,11 +299,7 @@ fn sat_check(case: &Case, input: &Input, expected: &Snapshot) -> Result<(), Stri
 }
 
 fn fixed_entry(input: &Input) -> Contract {
-    let region = |base, bytes: &[u8]| Region {
-        base,
-        bytes: bytes.iter().copied().map(Byte::fixed).collect(),
-        kind: RegionKind::Ram,
-    };
+    let region = |base, bytes: &[u8]| Region::absolute(base, bytes.iter().copied().map(Byte::fixed).collect(), RegionKind::Ram).expect("valid region");
     Contract {
         registers: input.registers.iter().map(|(&r, v)| (r, WordInit::Fixed(v.clone()))).collect(),
         regions: vec![region(FAST_BASE, &input.fast), region(SLOW_BASE, &input.slow)],
@@ -343,11 +339,7 @@ fn sat_verdict(case: &Case, input: &Input, expected: &Snapshot) -> Result<Verdic
         return Err(format!("SAT oracle needs a returning run, got {:?}", expected.exit));
     };
     let words = |base: u64| {
-        (0..REGION_LEN / 8).map(move |i| MemoryWord {
-            address: base + 8 * i as u64,
-            width: Width::B64,
-            endian: Endian::Little,
-        })
+        (0..REGION_LEN / 8).map(move |i| MemoryWord::absolute(base + 8 * i as u64, Width::B64, Endian::Little).expect("valid word"))
     };
     let mut outputs: Vec<(Output, Output)> =
         (0..values.len()).map(|i| (Output::Return(i), Output::Return(i))).collect();

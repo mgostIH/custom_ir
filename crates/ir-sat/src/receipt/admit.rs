@@ -705,25 +705,7 @@ fn run(store: &mut Store<'_>, requests: &[Request]) -> Result<Plan, Refusal> {
         if files.as_ref().is_some_and(|s| s.proof.dependencies != links) {
             return Err(Refusal::UnavailableProof);
         }
-        let mut stack_contract = None;
-        let body = if let Some(i) = &r.interface {
-            if i.stack_return {
-                let mut contract = i.contract.clone();
-                let f = stack_obligation(
-                    &r.program,
-                    i.spec.function(),
-                    &mut contract,
-                    crate::spec::ExactLimits::default().max_bytes,
-                )?;
-                stack_contract = Some(contract);
-                Arc::new(OwnedVerifiedFunction::verify(f).map_err(|e| Refusal::Invalid(e.to_string()))?)
-            } else {
-                r.program.shared_original()
-            }
-        } else {
-            r.program.shared_original()
-        };
-        let task = obligation::Task::new(r, body.function(), &links, &mut premises, &plan, stack_contract)?;
+        let task = obligation::Task::new(r, r.program.original().function(), &links, &mut premises, &plan)?;
         let subject = task.statement.subject().record();
         let claim = task.claim_record(store)?;
         for d in &claim.declarations {

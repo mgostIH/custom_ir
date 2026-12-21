@@ -36,18 +36,18 @@ pub fn compile_scalar(
     {
         return Err(Refusal::UnsupportedOperation);
     }
-    let address = |w: spec::MemoryWord| Operand::Imm(Bits::from_u64(Width::B64, w.address));
-    let access = |w: spec::MemoryWord| Access {
-        width: w.width,
+    let address = |w: spec::MemoryWord| -> Result<_, String> { Ok(Operand::Imm(Bits::from_u64(Width::B64, w.absolute_address()?))) };
+    let access = |w: spec::MemoryWord| -> Result<_, String> { Ok(Access {
+        width: w.width()?,
         endian: w.endian,
         align: 1,
-    };
+    }) };
     let mut insts = Vec::with_capacity(inputs.len());
     for (p, source) in f.params.drain(..).zip(inputs) {
         let (op, args) = match source {
             spec::Source::Register(r) => (Op::ReadReg(*r, p.width), vec![]),
             spec::Source::Constant(v) => (Op::Const(v.clone()), vec![]),
-            spec::Source::Memory(w) => (Op::ReadMem(access(*w)), vec![address(*w)]),
+            spec::Source::Memory(w) => (Op::ReadMem(access(*w)?), vec![address(*w)?]),
         };
         insts.push(Inst {
             results: vec![p],
@@ -63,7 +63,7 @@ pub fn compile_scalar(
             for ((v, &w), out) in values.drain(..).zip(&f.returns).zip(outputs) {
                 let (op, args) = match out {
                     ScalarOutput::Register(r) => (Op::WriteReg(*r, w), vec![v]),
-                    ScalarOutput::Memory(m) => (Op::WriteMem(access(*m)), vec![address(*m), v]),
+                    ScalarOutput::Memory(m) => (Op::WriteMem(access(*m)?), vec![address(*m)?, v]),
                 };
                 b.insts.push(Inst {
                     results: vec![],
@@ -113,7 +113,7 @@ pub(super) fn residual(
         return Ok(p.shared_original());
     };
     if p.machine_body().is_none()
-        || c.binary_exit == spec::BinaryExit::Return
+        || matches!(c.binary_exit, spec::BinaryExit::Return | spec::BinaryExit::MachineReturn)
         || c.postcondition.is_some()
         || c.requires.is_some()
         || c.outputs.is_empty()
@@ -416,7 +416,7 @@ impl<'a> Engine<'a> {
                 continue;
             }
             self.spend(r.bytes.len())?;
-            let base = self.map.regions[i].base;
+            let base = self.map.regions[i].absolute_base()?;
             for (j, &(fixed, free)) in r.bytes.iter().enumerate() {
                 if free == 255 {
                     continue;

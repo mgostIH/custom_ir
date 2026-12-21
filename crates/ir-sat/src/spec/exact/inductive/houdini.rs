@@ -194,8 +194,8 @@ impl Clause {
             CutValue::Register(reg) => format!("r{}", reg.0),
             CutValue::Param(index) => format!("p{index}"),
             CutValue::Entry(reg) => format!("r{}@entry", reg.0),
-            CutValue::Memory(word) => format!("[{:#x}]", word.address),
-            CutValue::EntryMemory(word) => format!("[{:#x}]@entry", word.address),
+            CutValue::Memory(word) => format!("[{:?}]", word.span),
+            CutValue::EntryMemory(word) => format!("[{:?}]@entry", word.span),
         };
         let w = |i: usize| values[i].width;
         match self {
@@ -592,7 +592,7 @@ pub(crate) fn synthesize(
     // Concrete runs: the states at each cut point, and each run's visit sequence.
     let mut states: BTreeMap<usize, Vec<Vec<u64>>> = BTreeMap::new();
     let mut runs: Vec<Vec<(usize, Vec<u64>)>> = Vec::new();
-    for case in sample_cases(&base, options.seed, options.runs) {
+    for case in sample_cases(&base, options.seed, options.runs)? {
         let trace = cut_trace(binary, &base, &case, &plan.cuts, options.max_visits, options.block_budget)?;
         match trace.end {
             CutTraceEnd::VisitLimit => stats.visit_limited_runs += 1,

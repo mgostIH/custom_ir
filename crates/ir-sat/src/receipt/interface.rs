@@ -2,7 +2,7 @@
 //! The scalar specification is not a machine state transformer. Its result writes
 //! are compiled into a residual transition retaining all unobserved machine effects.
 use super::*;
-use crate::spec::{self, BinaryExit, Bus, Contract, MemoryWord, Output, Source, WordInit};
+use crate::spec::{self, BinaryExit, Bus, Contract, Output, Source, WordInit};
 use ir_core::ast::{Op, Width};
 
 #[derive(Clone, Debug)]
@@ -183,7 +183,7 @@ pub(super) fn domain(c: &Contract) -> Result<wire::Domain, Refusal> {
         .iter()
         .map(|r| {
             Ok::<_, Refusal>(wire::Region {
-                span: ByteSpan::absolute(r.base, r.bytes.len() as u64)?,
+                span: r.span,
                 bytes: r.bytes.iter().map(|b| (b.value, b.free)).collect(),
                 kind: match r.kind {
                     spec::RegionKind::ReadOnly => wire::RegionKind::ReadOnly,
@@ -200,7 +200,7 @@ pub(super) fn domain(c: &Contract) -> Result<wire::Domain, Refusal> {
         regions,
         gba: c.binary_bus == Bus::Gba,
         target: match c.binary_exit {
-            BinaryExit::Return => None,
+            BinaryExit::Return | BinaryExit::MachineReturn => None,
             BinaryExit::Indirect(a) => Some(a.into()),
         },
         requires: c.requires.as_ref().map(precondition_record).transpose()?,
@@ -213,7 +213,18 @@ pub(super) fn observation_for(
     binary: &Function,
     machine: MachineKind,
 ) -> Result<Observation, Refusal> {
-    let address = if d.gba {
+    let stack = if c.binary_exit == BinaryExit::MachineReturn && let Some(p) = &c.machine
+        && let Some(abi) = p.stack_abi() {
+        let above = u64::from(abi.call_return_stack_adjust) + u64::from(abi.call_stack_home);
+        let below = c.regions.iter().filter(|r| r.span.base == Base::EntrySp && r.span.displacement <= 0
+            && matches!(r.kind, spec::RegionKind::Ram | spec::RegionKind::ObservedRam)
+            && i128::from(r.span.displacement) + i128::from(r.span.len.get()) >= i128::from(above))
+            .map(|r| r.span.displacement.unsigned_abs()).max().ok_or(Refusal::MappingMismatch)?;
+        StackPolicy::ReturnWindow { below, above: above.try_into().map_err(|_| Refusal::AbiMismatch)? }
+    } else { StackPolicy::Flat };
+    let address = if matches!(stack, StackPolicy::ReturnWindow { .. }) {
+        AddressRule::X86Canonical48
+    } else if d.gba {
         AddressRule::GbaPhysical
     } else if machine == MachineKind::MipsO32N64 {
         AddressRule::MipsSignExtended32
@@ -228,7 +239,7 @@ pub(super) fn observation_for(
                 regs.insert(*r);
             }
             Output::Memory(m) => {
-                words.insert(ByteSpan::absolute(m.address, u64::from(m.width.bits() / 8))?);
+                words.insert(m.span);
             }
             Output::Return(_) => (),
         }
@@ -253,7 +264,7 @@ pub(super) fn observation_for(
             address,
             immutable_write: ImmutableWrite::RejectContractViolation,
             fault: FaultPolicy::RequireCompletion,
-            stack: StackPolicy::Flat,
+            stack,
             events: EventPolicy::OrderedStores,
             memory: MemoryObservation::Selected,
             mapping: d.key(),
@@ -270,16 +281,10 @@ impl Request {
         method: ExactMethod,
     ) -> Result<Self, Refusal> {
         let spec = Arc::new(OwnedVerifiedFunction::verify(specification).map_err(|e| Refusal::Invalid(e.to_string()))?);
-        contract.regions.sort_by_key(|r| r.base);
         contract.calls = None;
-        let stack_return = program.machine_body().is_some() && contract.binary_exit == BinaryExit::Return;
-        if stack_return && !matches!(program.boundary().map(|b| b.storage()), Some(arch_common::call::ReturnStorage::Stack { .. })) {
-            return Err(Refusal::AbiMismatch);
-        }
-        if stack_return {
-            let sp = program.machine_body().ok_or(Refusal::AbiMismatch)?.sp;
-            contract.registers.entry(sp).or_insert(WordInit::Full(Width::B64));
-        }
+        bind_machine(&program, &mut contract, spec::ExactLimits::default().max_bytes)?;
+        contract.regions.sort_by_key(|r| r.span);
+        let stack_return = contract.binary_exit == BinaryExit::MachineReturn && program.stack_abi().is_some();
         let domain = domain(&contract)?;
         // The wire domain represents a singleton and full width canonically.
         for init in contract.registers.values_mut() {
@@ -303,6 +308,27 @@ impl Request {
     }
 }
 
+/// Bind all invocation-specific premises before constructing OriginalBodies:
+/// the replay subject (including link-return validation) depends on them.
+pub(super) fn entry_guards(binary: &Function, c: &Contract) -> Result<Vec<Requirement>, Refusal> {
+    let mut guards = Vec::new();
+    if let Some(req) = &c.requires { guards.extend(req.conjuncts.iter().cloned()); }
+    guards.extend(argument_guards(binary, c)?);
+    if c.binary_exit == BinaryExit::MachineReturn {
+        guards.extend([Requirement::StackCongruent, Requirement::ValidReturnToken]);
+    }
+    for r in &c.regions {
+        if matches!(r.span.base, Base::Absolute(_)) { continue; }
+        guards.push(Requirement::NonWrapping(r.span));
+        // Mapped denotes readable memory (and optionally writable RAM),
+        // not an output port. The domain still binds the MMIO extent.
+        if r.kind != spec::RegionKind::MmioWrite {
+            guards.push(Requirement::Mapped { range: r.span, write: r.kind != spec::RegionKind::ReadOnly });
+        }
+    }
+    Ok(guards)
+}
+
 /// Parameter bindings are assumptions of a projected relation too. A bare
 /// parameter is not an independent input once an interface supplies it.
 pub(super) fn argument_guards(f: &Function, c: &Contract) -> Result<Vec<Requirement>, Refusal> {
@@ -310,14 +336,14 @@ pub(super) fn argument_guards(f: &Function, c: &Contract) -> Result<Vec<Requirem
     let widths = c.registers.iter().map(|(&r,v)| (r,v.width())).collect();
     let params: Vec<_> = f.params.iter().map(|p| p.width).collect();
     let mapped = c.regions.iter().filter(|r| r.kind != spec::RegionKind::MmioWrite)
-        .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64)).collect::<Result<Vec<_>, _>>()?;
+        .map(|r| r.span).collect::<Vec<_>>();
     c.binary_args.iter().enumerate().map(|(n, source)| {
         let width = params.get(n).ok_or(Refusal::UnsupportedObservation)?;
         let arg = match source {
             Source::Constant(v) => ValueSource::Constant(v.clone()),
             Source::Register(reg) => ValueSource::Register { when: Moment::Entry, reg: *reg },
             Source::Memory(m) => ValueSource::Bytes { when: Moment::Entry,
-                range: ByteSpan::absolute(m.address, u64::from(m.width.bits()/8))?, endian: m.endian },
+                range: m.span, endian: m.endian },
         };
         let body = ir_core::text::parse(&format!("fn @binding(%x:{width},%y:{width}) -> bv1 {{ entry:\n %same:bv1 = eq %x,%y\n ret %same }}"))?;
         let body = OwnedVerifiedFunction::verify(body).map_err(|e| Refusal::Invalid(e.to_string()))?;
@@ -330,13 +356,13 @@ fn input(arg: &Source) -> Result<wire::Input, Refusal> {
     Ok(match arg {
         Source::Constant(v) => wire::Input::Constant(v.width(), wire::encode_bits_le(v)),
         Source::Register(r) => wire::Input::Register(*r),
-        Source::Memory(m) => wire::Input::Memory(wire::MemoryWord::absolute(m.address, m.width, m.endian)?),
+        Source::Memory(m) => wire::Input::Memory(*m),
     })
 }
 fn output(place: Output) -> Result<wire::Output, Refusal> {
     Ok(match place {
         Output::Register(r) => wire::Output::Register(r),
-        Output::Memory(m) => wire::Output::Memory(wire::MemoryWord::absolute(m.address, m.width, m.endian)?),
+        Output::Memory(m) => wire::Output::Memory(m),
         Output::Return(n) => wire::Output::Return(n.try_into().map_err(|_| Refusal::UnsupportedObservation)?),
     })
 }
@@ -388,22 +414,14 @@ impl Interface {
 fn source(v: &wire::Input) -> Result<Source, Refusal> {
     Ok(match v {
         wire::Input::Register(r) => Source::Register(*r),
-        wire::Input::Memory(m) => Source::Memory(MemoryWord {
-            address: m.absolute_address()?,
-            width: m.width()?,
-            endian: m.endian,
-        }),
+        wire::Input::Memory(m) => Source::Memory(*m),
         wire::Input::Constant(w, b) => Source::Constant(wire::decode_bits_le(*w, b)?),
     })
 }
 fn place(v: &wire::Output) -> Result<Output, Refusal> {
     Ok(match v {
         wire::Output::Register(r) => Output::Register(*r),
-        wire::Output::Memory(m) => Output::Memory(MemoryWord {
-            address: m.absolute_address()?,
-            width: m.width()?,
-            endian: m.endian,
-        }),
+        wire::Output::Memory(m) => Output::Memory(*m),
         wire::Output::Return(n) => Output::Return(*n as usize),
     })
 }
@@ -413,16 +431,8 @@ fn cut_value(v: &wire::CutValue) -> Result<spec::CutValue, Refusal> {
         Entry(r) => spec::CutValue::Entry(*r),
         Register(r) => spec::CutValue::Register(*r),
         Param(n) => spec::CutValue::Param(*n as usize),
-        Memory(m) => spec::CutValue::Memory(MemoryWord {
-            address: m.absolute_address()?,
-            width: m.width()?,
-            endian: m.endian,
-        }),
-        EntryMemory(m) => spec::CutValue::EntryMemory(MemoryWord {
-            address: m.absolute_address()?,
-            width: m.width()?,
-            endian: m.endian,
-        }),
+        Memory(m) => spec::CutValue::Memory(*m),
+        EntryMemory(m) => spec::CutValue::EntryMemory(*m),
     })
 }
 
@@ -533,6 +543,7 @@ pub(super) fn decode(
         outputs: i.outputs.iter().map(|(a, b)| Ok::<_, Refusal>((place(a)?, place(b)?))).collect::<Result<_, _>>()?,
         preserved: i.preserved.clone(),
         binary_exit: d.target.map_or(BinaryExit::Return, |a| BinaryExit::Indirect(a.into())),
+        machine: None,
         binary_bus: bus(d.gba),
         spec_bus: bus(i.spec_gba),
         loops,

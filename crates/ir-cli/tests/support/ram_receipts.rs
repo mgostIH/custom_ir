@@ -48,18 +48,10 @@ fn fixed(v: u64) -> WordInit {
     WordInit::Fixed(Bits::from_u64(Width::B64, v))
 }
 fn ram(base: u64, bytes: Vec<Byte>) -> Region {
-    Region {
-        base,
-        bytes,
-        kind: RegionKind::Ram,
-    }
+    Region::absolute(base, bytes, RegionKind::Ram).expect("valid region")
 }
 fn cell(base: u64) -> Output {
-    Output::Memory(MemoryWord {
-        address: base,
-        width: Width::B8,
-        endian: Endian::Little,
-    })
+    Output::Memory(MemoryWord::absolute(base, Width::B8, Endian::Little).expect("valid word"))
 }
 fn stack(base: u64, token: u64) -> Region {
     let mut bytes = vec![Byte::ANY; 16];
@@ -410,6 +402,16 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
     }
     let raw = b.build();
     fs::write(&path, &raw)?;
+    // The exported claim must be about the same Win64 return and the byte
+    // at entry RSP+8, not post-RET RSP+8 or a synthetic return-register model.
+    let spec_path = dir.0.join("home.ir");
+    let contract_path = dir.0.join("home.json");
+    fs::write(&spec_path, "fn @home() -> bv8 { entry: ret 7:bv8 }")?;
+    fs::write(&contract_path, r#"{"binary_args":[],"spec_args":[],"outputs":[{"binary":{"memory":{"address":{"entry_sp":8},"width":8,"endian":"le"}},"spec":{"return":0}}],"binary_exit":"machine_return","binary_bus":"flat","spec_bus":"flat"}"#)?;
+    let out = invoke(&["verify", "--pe", path_arg(&path), "--entry", &format!("{:#x}", IMAGE_BASE + 0x6000),
+        "--contract", path_arg(&contract_path), "--spec", path_arg(&spec_path), "--require", "exact-total",
+        "--export-summary", path_arg(&dir.0.join("home-proof"))]);
+    assert!(out.status.success(), "{out:?}");
     let start = file_offset(&raw, 0x6000);
     let token = IMAGE_BASE + 0x100a;
     let mut packages = Vec::new();

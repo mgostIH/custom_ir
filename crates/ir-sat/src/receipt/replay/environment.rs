@@ -59,14 +59,15 @@ pub(in crate::receipt) fn memory_contract(
     for r in &d.regions {
         let base = r.absolute_base()?;
         let mut region = super::super::region(r)?;
-        region.base = physical(h.address, base)?;
+        let start = physical(h.address, base)?;
+        region.span = ByteSpan::absolute(start, r.span.len.get())?;
         let last = r
             .bytes
             .len()
             .checked_sub(1)
             .ok_or(Refusal::MappingMismatch)? as u64;
         let end = base.checked_add(last).ok_or(Refusal::MappingMismatch)?;
-        if physical(h.address, end)?.checked_sub(region.base) != Some(last) {
+        if physical(h.address, end)?.checked_sub(start) != Some(last) {
             return Err(Refusal::MappingMismatch);
         }
         if region.kind == RegionKind::MmioWrite && h.events != EventPolicy::OrderedStores {
@@ -106,7 +107,7 @@ impl<'a> Environment<'a> {
             initial.params = args.into();
         }
         if !d.registers.is_sorted_by(|l, r| l.reg < r.reg)
-            || !d.regions.is_sorted_by(|l, r| l.span < r.span)
+            || !d.regions.is_sorted_by(|l, r| l.span <= r.span)
         {
             return Err(invalid("noncanonical domain"));
         }
@@ -144,7 +145,22 @@ impl<'a> Environment<'a> {
         {
             return Err(Refusal::AbiMismatch);
         }
-        let mut contract = memory_contract(d, h)?;
+        let resolve = |mut span: ByteSpan| -> Result<u64, Refusal> {
+            if span.base == Base::EntrySp {
+                span.base = Base::EntryReg(root.machine_body().ok_or(Refusal::AbiMismatch)?.sp);
+            }
+            if h.address == AddressRule::MipsSignExtended32 && let Base::EntryReg(r) = span.base
+                && let Some(v) = initial.registers.get(&r) && v.width() == Width::B64
+                && v.low_u64() as i32 as i64 as u64 != v.low_u64() { return Err(Refusal::MappingMismatch); }
+            Ok(spec::Contract::resolve_frozen_span(&initial.registers, span, h.address)?)
+        };
+        let mut contract = if d.regions.iter().any(|r| !matches!(r.span.base, Base::Absolute(_)) || r.span.displacement != 0) {
+            let mut resolved = d.clone();
+            for r in &mut resolved.regions {
+                r.span = ByteSpan::absolute(resolve(r.span)?, r.span.len.get())?;
+            }
+            memory_contract(&resolved, h)?
+        } else { memory_contract(d, h)? };
         if let StackPolicy::ReturnWindow { below, above } = h.stack {
             let sp = root.machine_body().ok_or(Refusal::AbiMismatch)?.sp;
             let top = initial.registers.get(&sp).ok_or(Refusal::AbiMismatch)?.low_u64();
@@ -155,7 +171,9 @@ impl<'a> Environment<'a> {
             if !canonical(base) || !canonical(last) || (base ^ last) >> 47 != 0 {
                 return Err(Refusal::AbiMismatch);
             }
-            contract.regions.push(spec::Region { base, kind: RegionKind::Ram, bytes: vec![spec::Byte::ANY; len as usize] });
+            if contract.locate(base, len as usize).is_none() {
+                contract.regions.push(spec::Region::absolute(base, vec![spec::Byte::ANY; len as usize], RegionKind::Ram)?);
+            }
         }
         let bounded = h.immutable_write == ImmutableWrite::RejectContractViolation;
         if bounded && initial.default_byte.is_some() {
@@ -177,9 +195,12 @@ impl<'a> Environment<'a> {
                 return Err(Refusal::MappingMismatch);
             }
         }
+        let merged = contract.has_overlaps().then(|| contract.physical_layout()).transpose()?;
         for region in &contract.regions {
+            let start = region.absolute_base()?;
             for (i, b) in region.bytes.iter().enumerate() {
-                let a = region.base + i as u64;
+                let a = start + i as u64;
+                let b = merged.as_ref().map_or(b, |(_, bytes)| &bytes[&a].0);
                 if region.kind == RegionKind::MmioWrite {
                     if initial.memory.contains_key(&a) {
                         return Err(Refusal::MappingMismatch);
@@ -200,13 +221,14 @@ impl<'a> Environment<'a> {
                     spec::Source::Constant(value) => value.clone(),
                     spec::Source::Register(r) => initial.registers.get(r).ok_or(Refusal::UnprovedGuard)?.clone(),
                     spec::Source::Memory(m) => {
-                        let bytes = (0..u64::from(m.width.bits()/8)).map(|i| {
-                            let a = m.address.checked_add(i).ok_or(Refusal::MappingMismatch)?;
+                        let base = resolve(m.span)?;
+                        let bytes = (0..m.span.len.get()).map(|i| {
+                            let a = base.checked_add(i).ok_or(Refusal::MappingMismatch)?;
                             initial.memory.get(&a).copied().ok_or(Refusal::MappingMismatch)
                         }).collect::<Result<Vec<_>, _>>()?;
                         match m.endian {
-                            Endian::Little => Bits::from_le_bytes(m.width, &bytes),
-                            Endian::Big => Bits::from_be_bytes(m.width, &bytes),
+                            Endian::Little => Bits::from_le_bytes(m.width()?, &bytes),
+                            Endian::Big => Bits::from_be_bytes(m.width()?, &bytes),
                         }
                     }
                 };
@@ -354,7 +376,11 @@ impl<'a> Environment<'a> {
             (Some(_), MachineKind::GbaAapcs) => AddressRule::GbaPhysical,
             _ => self.host().address,
         };
-        let base = physical(rule, self.base(span.base, initial)?)?;
+        let raw = self.base(span.base, initial)?;
+        let base = physical(rule, raw)?;
+        if rule == AddressRule::MipsSignExtended32 && !matches!(span.base, Base::Absolute(_)) && raw != base {
+            return Err(Refusal::MappingMismatch);
+        }
         let word = matches!(rule, AddressRule::MipsSignExtended32 | AddressRule::GbaPhysical);
         let x = if word { u64::from(base as u32) } else { base };
         let start = x.checked_add_signed(span.displacement).ok_or(Refusal::MappingMismatch)?;
@@ -487,6 +513,9 @@ impl<'a> Environment<'a> {
             return Err(fail(self));
         };
         let a = physical(rule, start).map_err(|e| e.to_string())?;
+        if rule == AddressRule::MipsSignExtended32 && a != start && self.bodies.programs[&self.bodies.entry].machine_body().is_some() {
+            return Err("non-sign-extended O32 CPU address".into());
+        }
         let end = physical(rule, last).map_err(|e| e.to_string())?;
         if end.checked_sub(a) != Some(n as u64 - 1) {
             return Err("discontinuous address".into());
@@ -511,8 +540,8 @@ impl<'a> Environment<'a> {
             {
                 return Err(fail(self));
             }
-            if matches!(kind, Some(RegionKind::ObservedRam | RegionKind::MmioWrite))
-                && self.host().events == EventPolicy::OrderedStores
+            if self.host().events == EventPolicy::OrderedStores
+                && (a..=end).any(|p| matches!(self.kind(p), Some(RegionKind::ObservedRam | RegionKind::MmioWrite)))
             {
                 self.stores.push(spec::Store {
                     address,
@@ -671,6 +700,10 @@ impl<'a> Environment<'a> {
     }
 }
 impl MachineEnv for Environment<'_> {
+    fn memory_address(&self, operand: &Bits) -> u64 {
+        spec::cpu_address(self.host().address, operand)
+    }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         match event {
             Event::ReadReg(r, w) => self

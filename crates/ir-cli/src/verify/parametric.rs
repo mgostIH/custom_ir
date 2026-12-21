@@ -723,8 +723,8 @@ mod tests {
                 WordInit::range(Bits::from_u64(Width::B32, lo), Bits::from_u64(Width::B32, hi))
                     .expect("valid range"),
             );
-            c.regions.push(Region { base: 0x0300_7ec0, bytes: vec![Byte::ANY; 64], kind: RegionKind::Ram });
-            c.regions.push(Region { base: 0x0200_0000, bytes: vec![Byte::ANY; 64], kind: RegionKind::ReadOnly });
+            c.regions.push(Region::absolute(0x0300_7ec0, vec![Byte::ANY; 64], RegionKind::Ram).expect("valid region"));
+            c.regions.push(Region::absolute(0x0200_0000, vec![Byte::ANY; 64], RegionKind::ReadOnly).expect("valid region"));
             check(&f, &c, ENTRY, 0x40, 4, ExactLimits::default())
         };
         let note = with_r0(0x0200_0000, 0x0200_003c)?;

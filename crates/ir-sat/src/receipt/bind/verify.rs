@@ -19,16 +19,16 @@ pub(crate) struct SiteBinding {
     pub model: Arc<OwnedVerifiedFunction>,
     pub guards: Vec<(RegId, Width, Bits, Bits)>,
     pub projected: usize,
+    pub prologue_len: usize,
     pub decision: BindingDecision,
     pub partial: bool,
 }
-impl SiteBinding {
-    /// A matching indirect destination alone is not a return. Require the
-    /// original transfer to consume the activation's complete captured token.
-    pub(crate) fn return_operand(&self, block: BlockId) -> Option<&Operand> {
+/// A matching destination alone is not a return. Both root and nested
+/// activations must consume the authentic, complete return operand.
+pub(crate) fn return_operand(program: &Program, block: BlockId) -> Option<&Operand> {
         use arch_common::call::{ReturnStorage, TokenRule};
         use ir_core::verified::DefSite;
-        let original = self.program.original();
+        let original = program.original();
         let f = original.function();
         let Exit::IndirectJump { context, target } = &f.blocks.get(block.0 as usize)?.term else {
             return None;
@@ -40,17 +40,16 @@ impl SiteBinding {
             };
             Some(&f.blocks[block.0 as usize].insts[inst])
         };
-        let boundary = self.invocation.boundary().return_boundary?;
+        let boundary = program.boundary()?;
         match boundary.storage() {
-            ReturnStorage::Link { .. } if matches!(boundary.rule(), TokenRule::Interwork { .. }) => ir_passes::returns::interwork_token(context, target, def),
+            ReturnStorage::Link { reg } if matches!(boundary.rule(), TokenRule::Interwork { .. }) => super::return_token(context, target, reg, def),
             ReturnStorage::Link { reg } => def(target)
                 .is_some_and(|i| i.op == ir_core::ast::Op::ReadReg(reg, Width::B64))
                 .then_some(target),
-            ReturnStorage::Stack { adjust: 8, .. } => self.program.machine_body()?
+            ReturnStorage::Stack { adjust: 8, .. } => program.machine_body()?
                 .ordinary_ret(Site::Term(block)).then_some(target),
             ReturnStorage::Stack { .. } => None,
         }
-    }
 }
 type Sites = BTreeMap<(Address, BlockId), Address>;
 
@@ -58,16 +57,16 @@ impl Plan {
     pub fn calls(&self, root: &Program, c: &Contract) -> Result<CallPlan, Refusal> {
         let d = interface::domain(c)?;
         let obs = interface::observation_for(c, &d, root.original().function(), root.machine())?;
-        let (mut bodies, sites) = self.resolve_sites(root, obs, d)?;
-        bodies.premises.conjuncts = interface::argument_guards(root.original().function(), c)?.into();
+        let premises = Precondition { conjuncts: interface::entry_guards(root.original().function(), c)?.into() };
+        let (mut bodies, sites) = self.resolve_sites(root, obs, d, premises)?;
         bodies.bind_args(&c.binary_args);
         self.bind_verification(bodies, sites)
     }
 
-    pub(super) fn resolve_sites(&self, root: &Program, obs: Observation, d: wire::Domain)
+    pub(super) fn resolve_sites(&self, root: &Program, obs: Observation, d: wire::Domain, premises: Precondition)
         -> Result<(OriginalBodies, Sites), Refusal> {
         let (selected, sites) = self.select_sites(root, &d)?;
-        let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, Precondition::default())?;
+        let bodies = OriginalBodies::new(root.entry(), selected.into_values(), obs, d, premises)?;
         Ok((bodies, sites))
     }
 
@@ -142,7 +141,19 @@ impl Plan {
             if o.host.address != bodies.observation.host.address || o.host.events != bodies.observation.host.events {
                 return Err(Refusal::HostMismatch);
             }
-            for segment in dom.regions.iter().filter(|r| r.kind == wire::RegionKind::ReadOnly) {
+            let claim = receipt.statement().claim();
+            let checked = self.interfaces.get(&target);
+            // A relative ROM cannot be compared at plan construction. Execute
+            // the original against the caller's live map, without importing
+            // any child initialization or readonly assumptions.
+            let relative_rom = dom.regions.iter().any(|r| r.kind == wire::RegionKind::ReadOnly
+                && !matches!(r.span.base, Base::Absolute(_)));
+            let projected = if relative_rom || dom.requires.is_some() || Arc::ptr_eq(&claim.model, &child.shared_original()) {
+                0
+            } else {
+                checked.map_or(0, |iface| iface.contract.outputs.len())
+            };
+            for segment in dom.regions.iter().filter(|r| projected != 0 && r.kind == wire::RegionKind::ReadOnly) {
                 let seg_base = segment.absolute_base()?;
                 for (i, &byte) in segment.bytes.iter().enumerate() {
                     let a = seg_base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
@@ -159,13 +170,6 @@ impl Plan {
                     }
                 }
             }
-            let claim = receipt.statement().claim();
-            let checked = self.interfaces.get(&target);
-            let projected = if dom.requires.is_some() || Arc::ptr_eq(&claim.model, &child.shared_original()) {
-                0
-            } else {
-                checked.map_or(0, |iface| iface.contract.outputs.len())
-            };
             let model = if projected == 0 {
                 child.shared_original()
             } else {
@@ -215,6 +219,7 @@ impl Plan {
                     model,
                     guards,
                     projected,
+                    prologue_len: checked.map_or(0, |iface| iface.contract.spec_args.len() + iface.spec.function().blocks[0].insts.len()),
                     decision,
                     partial: claim.exits.termination == Termination::Partial,
                 },

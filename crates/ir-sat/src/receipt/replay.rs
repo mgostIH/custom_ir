@@ -128,7 +128,7 @@ impl OriginalBodies {
         o.host.validate()?;
         let dynamic = matches!(o.host.stack, StackPolicy::ReturnWindow { .. });
         if dynamic && (!matches!(root.boundary().map(|b| b.storage()), Some(ReturnStorage::Stack { .. }))
-            || self.domain.target.is_some() || !self.domain.regions.is_empty()) {
+            || self.domain.target.is_some()) {
             return Err(Refusal::HostMismatch);
         }
         if self.domain.gba != (o.host.address == AddressRule::GbaPhysical)
@@ -138,6 +138,9 @@ impl OriginalBodies {
             || matches!(o.host.stack, StackPolicy::AbiPrivateLocals)
             || o.exits != ExitObservation::NormalOnly && root.machine_body().is_some()
                 && self.domain.target.is_none() && !dynamic && !ram
+                && !(matches!(root.boundary().map(|b| b.storage()), Some(ReturnStorage::Link { .. }))
+                    && self.premises.conjuncts.iter().any(|r| matches!(r, Requirement::ValidReturnToken))
+                    && self.premises.conjuncts.iter().any(|r| matches!(r, Requirement::StackCongruent)))
         {
             return Err(Refusal::HostMismatch);
         }
@@ -608,11 +611,7 @@ impl Token {
         };
         let decoded = boundary.capture(raw).and_then(|token| boundary.decode(token))
             .map_err(|_| Refusal::AbiMismatch)?.address();
-        let resume = match (resume, boundary.storage()) {
-            (Some(address), _) => address,
-            (None, ReturnStorage::Stack { .. }) => decoded,
-            _ => return Err(Refusal::AbiMismatch),
-        };
+        let resume = resume.unwrap_or(decoded);
         if decoded != resume {
             return Err(Refusal::AbiMismatch);
         }

@@ -111,6 +111,239 @@ const RESUME: u64 = X86 + 10;
 const TOP: u64 = 0x2008;
 const RET: u64 = 0x404040;
 #[test]
+fn producer_checks_real_ret_stack_geometry_and_aliasing() -> Result<(), String> {
+    use ir_sat::spec::{BinaryExit, Byte, Contract, MemoryWord, Output, Region, RegionKind, Verdict, WordInit, exact};
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    let entry = at(arch_common::registers::x86::LONG, X86);
+    let empty = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+    for (kind, abi, home) in [(MachineKind::X86Win64Pe32Plus, &arch_common::abi::WIN64, 32),
+        (MachineKind::X86SysVElf64, &arch_common::abi::SYSV, 0)] {
+        let lift = |code: &[u8], sites: &[u64]| -> Result<_, String> {
+            Ok(programs(kind, abi, &lifter, entry, code, &[sites])?.remove(0))
+        };
+        let ret = lift(&[0xc3], &[0])?;
+        let mut c = Contract { binary_exit: BinaryExit::MachineReturn,
+            registers: [(RegId(3), WordInit::Full(Width::B64))].into(), preserved: vec![RegId(3)], ..Default::default() };
+        bind_machine(&ret, &mut c, 64)?;
+        assert_eq!(c.regions[0].span.len.get(), 8 + home);
+        assert!(matches!(exact(ret.original().function(), &empty, &c, Default::default())?, Verdict::ProvedEquivalent { .. }));
+        let mut bad = c.clone();
+        bad.registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(word(TOP+8)));
+        assert!(exact(ret.original().function(), &empty, &bad, Default::default()).is_err());
+        let corrupt = lift(&[0xc6,0x04,0x24,0,0xc3], &[0,4])?;
+        bind_machine(&corrupt, &mut bad, 64)?;
+        bad.registers.insert(arch_common::registers::x86::RSP, WordInit::Full(Width::B64));
+        assert!(exact(corrupt.original().function(), &empty, &bad, Default::default()).is_err());
+        let alias = lift(&[0xc6,0x00,0x55,0xc3], &[0,3])?;
+        let mut through_rax = c.clone();
+        through_rax.registers.insert(RegId(0),WordInit::Full(Width::B64));
+        through_rax.regions.push(Region { span: ByteSpan { base: Base::EntryReg(RegId(0)), displacement: 0,
+            len: std::num::NonZeroU64::MIN }, bytes: vec![Byte::ANY], kind: RegionKind::Ram });
+        bind_machine(&alias,&mut through_rax,64)?;
+        assert!(exact(alias.original().function(),&empty,&through_rax,Default::default()).is_err());
+        let home_store = lift(&[0xc6,0x44,0x24,8,0x55,0xc3], &[0,5])?;
+        bind_machine(&home_store, &mut c, 64)?;
+        if home == 0 {
+            assert!(exact(home_store.original().function(), &empty, &c, Default::default()).is_err());
+        } else {
+            // RET has already advanced SP; this output is still at entry SP+8.
+            c.outputs.push((Output::Memory(MemoryWord { span: ByteSpan { base: Base::EntrySp, displacement: 8,
+                len: std::num::NonZeroU64::MIN }, endian: ir_core::ast::Endian::Little }), Output::Return(0)));
+            let spec = ir_core::text::parse("fn @home() -> bv8 { entry: ret 0x55:bv8 }")?;
+            assert!(matches!(exact(home_store.original().function(), &spec, &c, Default::default())?, Verdict::ProvedEquivalent { .. }));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn producer_checks_interwork_and_full_ra_after_the_delay_slot() -> Result<(), String> {
+    use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, Output, Region, RegionKind, Verdict, WordInit, exact};
+    let empty = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+    for (ctx, bytes) in [(arch_common::registers::gba::ARM, arm(&[0xe12fff1e])),
+        (arch_common::registers::gba::THUMB, vec![0x70,0x47])] {
+        let p = programs(MachineKind::GbaAapcs,&arch_common::abi::AAPCS,&arch_gba::Gba,at(ctx,GBA),&bytes,&[&[0]])?.remove(0);
+        let mut c = Contract { binary_bus: Bus::Gba, binary_exit: BinaryExit::MachineReturn,
+            preserved: vec![arch_common::registers::gba::LR], ..Default::default() };
+        bind_machine(&p, &mut c, 128)?;
+        assert!(matches!(exact(p.original().function(), &empty, &c, Default::default())?, Verdict::ProvedEquivalent { .. }));
+    }
+    // lbu v0,0(a0); jr ra; addiu v0,v0,1
+    let bytes: Vec<_> = [0x90820000u32,0x03e00008,0x24420001].into_iter().flat_map(u32::to_be_bytes).collect();
+    let p = programs(MachineKind::MipsO32N64,&arch_common::abi::O32,&arch_mips::Vr4300,
+        at(arch_common::registers::mips::MIPS,MIPS),&bytes,&[&[0,4]])?.remove(0);
+    let spec = ir_core::text::parse("fn @after() -> bv64 { entry: ret 43:bv64 }")?;
+    let mut c = Contract { binary_exit: BinaryExit::MachineReturn,
+        registers: [(RegId(4),WordInit::Fixed(word(0xffff_ffff_8000_0040)))].into(),
+        regions: vec![Region::absolute(0x8000_0040, vec![Byte::fixed(42)], RegionKind::Ram)?],
+        outputs: vec![(Output::Register(RegId(2)),Output::Return(0))], ..Default::default() };
+    bind_machine(&p, &mut c, 128)?;
+    assert!(matches!(exact(p.original().function(), &spec, &c, Default::default())?, Verdict::ProvedEquivalent { .. }));
+    // A word operand is an O32 pointer on either side. The same numeric
+    // bits in a bv64 operand are malformed, not shorthand for a kernel VA.
+    let input = ir_sat::spec::Case {
+        registers: c.registers.iter().map(|(&r, init)| (r, match init {
+            WordInit::Fixed(v) | WordInit::Range { lo: v, .. } => v.clone(),
+            WordInit::Full(width) => Bits::from_u64(*width, 0),
+        })).collect(), memory: vec![vec![42]],
+    };
+    for (width, valid) in [(32, true), (64, false)] {
+        let load = ir_core::text::parse(&format!("fn @load() -> bv64 {{ entry:
+            %x:bv8 = read_mem[bv8,be,align=1] 0x80000040:bv{width}
+            %v:bv64 = zext[bv64] %x
+            %r:bv64 = add %v,1:bv64
+            ret %r }}"))?;
+        let proof = exact(p.original().function(), &load, &c, Default::default());
+        let replay = ir_sat::spec::replay(p.original().function(), &load, &c, &input, 32);
+        if valid {
+            assert!(matches!(proof?, Verdict::ProvedEquivalent { .. }));
+            let (actual, expected) = replay?;
+            assert_eq!(actual, expected);
+        } else {
+            assert!(proof.is_err() && replay.is_err());
+        }
+    }
+    c.registers.insert(RegId(4),WordInit::Fixed(word(0x8000_0040)));
+    assert!(exact(p.original().function(), &spec, &c, Default::default()).is_err());
+    Ok(())
+}
+
+fn admitted_leaf(name: &str, p: &Program, spec: &str, c: ir_sat::spec::Contract) -> Result<Plan, Refusal> {
+    let request = Request::verification(p.clone(), ir_core::text::parse(spec)?, c, ExactMethod::ExactSmtUnsat)?;
+    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    publish(&dir, &[request])?;
+    let plan = session(&dir, |_| Ok(p.clone()))?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(plan)
+}
+
+#[test]
+fn unchecked_entry_alias_cannot_be_forgotten_by_a_return_relation() -> Result<(), Refusal> {
+    use ir_analysis::view::PreparedFunction;
+    use ir_core::verified::OwnedVerifiedFunction;
+    use ir_sat::spec::{BinaryExit, Byte, Contract, Region, RegionKind, WordInit};
+    use std::{borrow::Cow, sync::Arc};
+    let ps = programs(MachineKind::X86SysVElf64, &arch_common::abi::SYSV,
+        &arch_x86::assume_canonical_memory_and_control_targets(), at(arch_common::registers::x86::LONG, X86),
+        &[0xe8,1,0,0,0,0xc3,0xb8,0,0x10,0,0,0xc3], &[&[0,5], &[6,11]])?;
+    let (rax, rdi) = (RegId(0), RegId(7));
+    let pred = ir_core::text::parse("fn @bound(%x:bv64,%y:bv64) -> bv1 { entry: %ok:bv1 = ult %x,%y
+ ret %ok }")?;
+    let postcondition = Predicate::check(Arc::new(OwnedVerifiedFunction::verify(pred).expect("pure predicate")),
+        Box::new([ValueSource::Register { when: Moment::Exit, reg: rax }, ValueSource::Register { when: Moment::Entry, reg: rdi }]),
+        Moment::Exit, &[(rax, Width::B64), (rdi, Width::B64)].into(), &[])?;
+    let image = ir_passes::ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(ps[0].original().function()), &image, None, true)?;
+    for aliases in [false, true] {
+        let lo = if aliases { 0x1000 } else { 0x1001 };
+        let mut c = Contract { binary_exit: BinaryExit::MachineReturn, postcondition: Some(postcondition.clone()),
+            registers: [(rax, WordInit::Full(Width::B64)), (rdi, WordInit::range(word(lo), word(0x1002))?)].into(),
+            ..Default::default() };
+        if aliases {
+            c.regions = vec![Region::absolute(0x1000, vec![Byte::fixed(0)], RegionKind::Ram)?, Region {
+                span: ByteSpan { base: Base::EntryReg(rdi), displacement: 0, len: std::num::NonZeroU64::MIN },
+                bytes: vec![Byte::fixed(1)], kind: RegionKind::Ram,
+            }];
+        }
+        let plan = Arc::new(admitted_leaf("path-alias", &ps[1], "fn @truth() -> bv64 { entry: ret 1:bv64 }", c)?);
+        let calls = plan.path_calls(&ps[0], &prepared)?;
+        let (_, site) = calls.sites().next().ok_or(Refusal::UnresolvedTarget)?;
+        assert_eq!(site.relation().is_none(), aliases);
+        if aliases { assert_eq!(site.refusal(), Some(&Refusal::UnsupportedOperation)); }
+    }
+    Ok(())
+}
+
+#[test]
+fn win64_original_child_must_preserve_callers_full_xmm6() -> Result<(), Refusal> {
+    use ir_sat::spec::{BinaryExit, Byte, Contract, Region, RegionKind, Verdict, WordInit, exact};
+    let ps = programs(MachineKind::X86Win64Pe32Plus, &arch_common::abi::WIN64,
+        &arch_x86::assume_canonical_memory_and_control_targets(), at(arch_common::registers::x86::LONG, X86),
+        // lea rsp,[rsp-40]; call child; lea rsp,[rsp+40]; ret; child: pxor xmm6,xmm6; ret
+        &[0x48,0x8d,0x64,0x24,0xd8, 0xe8,6,0,0,0, 0x48,0x8d,0x64,0x24,0x28,0xc3, 0x66,0x0f,0xef,0xf6,0xc3],
+        &[&[0,5,10,15], &[16,20]])?;
+    let xmm6 = RegId(38);
+    let zero = WordInit::Fixed(Bits::from_u64(Width::new(128).expect("xmm"), 0));
+    let empty = "fn @noop() -> () { entry: ret }";
+    let plan = admitted_leaf("nested-xmm", &ps[1], empty, Contract { binary_exit: BinaryExit::MachineReturn,
+        registers: [(xmm6, zero.clone())].into(), ..Default::default() })?;
+    for fixed in [true, false] {
+        let mut c = Contract { binary_exit: BinaryExit::MachineReturn,
+            regions: vec![Region { span: ByteSpan { base: Base::EntrySp, displacement: -48, len: 48.try_into().expect("frame") },
+                bytes: vec![Byte::ANY; 48], kind: RegionKind::Ram }], ..Default::default() };
+        if fixed { c.registers.insert(xmm6, zero.clone()); }
+        bind_machine(&ps[0], &mut c, 512)?;
+        c.regions.sort_by_key(|r| r.span);
+        c.calls = Some(std::sync::Arc::new(plan.calls(&ps[0], &c)?));
+        let result = exact(ps[0].original().function(), &ir_core::text::parse(empty)?, &c, Default::default())?;
+        if fixed { assert!(matches!(result, Verdict::ProvedEquivalent { .. })); }
+        else { assert!(matches!(result, Verdict::Counterexample(_))); }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_return_root_runs_relative_rom_child_and_ignores_only_proof_reads() -> Result<(), Refusal> {
+    use arch_common::registers::gba::{ARM, LR};
+    use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, EliminationTelemetry, ExactLimits, Output,
+        Region, RegionKind, Verdict, WordInit, exact_with_telemetry};
+    let value = "fn @result() -> bv32 { entry: ret 42:bv32 }";
+    let load = "fn @read() -> bv32 { entry: %b:bv8 = read_mem[bv8,le,align=1] 0x02000000:bv32
+        %r:bv32 = zext[bv32] %b
+        ret %r }";
+    let fixed = |v| WordInit::Fixed(Bits::from_u64(Width::B32, v));
+    for relative in [false, true] {
+        // Save LR in r3 across a known leaf, restore, BX. The leaf either
+        // returns a literal (the only load is synthetic) or reads [r0].
+        let child = if relative { 0xe5d00000 } else { 0xe3a0002a };
+        let code = arm(&[0xe1a0300e,0xeb000001,0xe1a0e003,0xe12fff1e,child,0xe12fff1e]);
+        let ps = programs(MachineKind::GbaAapcs, &arch_common::abi::AAPCS, &arch_gba::Gba, at(ARM,GBA),
+            &code, &[&[0,4,8,12], &[16,20]])?;
+        let mut region = Region::absolute(RAM, vec![Byte::fixed(42)], RegionKind::Ram)?;
+        if relative { region.span.base = Base::EntryReg(RegId(0)); region.kind = RegionKind::ReadOnly; }
+        let mut c = Contract { binary_exit: BinaryExit::Indirect(at(ARM,GBA+8)), binary_bus: Bus::Gba,
+            registers: [(LR,fixed(GBA+8)), (RegId(0),fixed(RAM))].into(), regions: vec![region],
+            outputs: vec![(Output::Register(RegId(0)),Output::Return(0))], ..Default::default() };
+        let plan = admitted_leaf("nested-link", &ps[1], if relative { value } else { load }, c.clone())?;
+        c.binary_exit = BinaryExit::MachineReturn;
+        c.registers.remove(&LR);
+        bind_machine(&ps[0], &mut c, 128)?;
+        c.calls = Some(std::sync::Arc::new(plan.calls(&ps[0], &c)?));
+        for force_original in [false, true] {
+            let mut telemetry = EliminationTelemetry::default();
+            let result = exact_with_telemetry(ps[0].original().function(), &ir_core::text::parse(value)?, &c,
+                ExactLimits { force_original, ..Default::default() }, &mut Vec::new(), Some(&mut telemetry))?;
+            assert!(matches!(result, Verdict::ProvedEquivalent { .. }));
+            assert_eq!(telemetry.projected_callee_activations != 0, !relative && !force_original);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn arm_same_mode_return_checks_mode_and_replays_relative_mmio() -> Result<(), Refusal> {
+    use arch_common::registers::gba::{ARM, LR};
+    use ir_sat::spec::{BinaryExit, Bus, Byte, Contract, Region, RegionKind, WordInit, exact};
+    let code = arm(&[0xe1a0f00e]); // mov pc,lr
+    let p = programs(MachineKind::GbaAapcs, &arch_common::abi::AAPCS, &arch_gba::Gba, at(ARM, GBA), &code, &[&[0]])?.remove(0);
+    let empty = "fn @noop() -> () { entry: ret }";
+    let fixed = |v| WordInit::Fixed(Bits::from_u64(Width::B32, v));
+    let mut c = Contract { binary_exit: BinaryExit::MachineReturn, binary_bus: Bus::Gba,
+        registers: [(LR,fixed(GBA+2)), (RegId(0),fixed(0x04000000))].into(), preserved: vec![LR],
+        regions: vec![Region { span: ByteSpan { base: Base::EntryReg(RegId(0)), displacement: 0, len: std::num::NonZeroU64::MIN },
+            bytes: vec![Byte::fixed(0)], kind: RegionKind::MmioWrite }], ..Default::default() };
+    let plan = admitted_leaf("arm-mov", &p, empty, c.clone())?;
+    let originals = plan.originals(p.entry())?;
+    let replay = run(&originals, InitialState::default())?;
+    assert_eq!(replay.observation().target, Some(at(ARM,GBA)));
+    c.registers.insert(LR, fixed(GBA+1));
+    bind_machine(&p, &mut c, 64)?;
+    let proof = exact(p.original().function(), &ir_core::text::parse(empty)?, &c, Default::default());
+    assert!(proof.is_err(), "MOV pc,lr cannot resume Thumb");
+    Ok(())
+}
+#[test]
 fn stack_package_reopens_with_a_relocated_dynamic_token() -> Result<(), Refusal> {
     use ir_sat::spec::{Contract, Output};
     let entry = at(arch_common::registers::x86::LONG, X86);

@@ -410,12 +410,32 @@ fn a_faulting_spec_fails_the_postcondition_with_its_replay() -> Result<(), Strin
 }
 
 #[test]
+fn cut_keeps_the_entry_byte_outside_the_committed_write() -> Result<(), String> {
+    use ir_sat::spec::{Byte, Region, RegionKind, MemoryWord};
+    let mut c = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
+    c.regions.push(Region::absolute(0x1000, vec![Byte::ANY; 2], RegionKind::Ram)?);
+    let unchanged = MemoryWord::absolute(0x1001, Width::B8, ir_core::ast::Endian::Little)?;
+    c.spec_args.push(Source::Memory(unchanged));
+    let spec = parse("fn @id(%v:bv8) -> bv8 { entry: ret %v }")?;
+    let body = "fn @touch() -> bv8 { entry:
+ jump cut
+ cut:
+ write_mem[bv8, le, align=1] 0x1000:bv64, 7:bv8
+ %v:bv8 = read_mem[bv8, le, align=1] 0x1001:bv64
+ ret %v }";
+    assert!(matches!(exact(&parse(body)?, &spec, &c, ExactLimits::default())?, Verdict::ProvedPartial { .. }));
+    let outside = parse(&body.replace("0x1000", "0x0fff"))?;
+    assert!(matches!(exact(&outside, &spec, &c, ExactLimits::default())?, Verdict::InvariantFailed(_)));
+    Ok(())
+}
+
+#[test]
 fn cut_witness_replays_the_last_addressable_byte() -> Result<(), String> {
     use ir_sat::spec::{Byte, Region, RegionKind};
     let binary = parse("fn @last() -> bv8 { entry:\n jump cut\n cut:\n %x: bv8 = read_mem[bv8, le, align=1] 0xffffffffffffffff:bv64\n ret %x }")?;
     let spec = parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?;
     let mut contract = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
-    contract.regions.push(Region { base: u64::MAX, bytes: vec![Byte { value: 42, free: 0 }], kind: RegionKind::ReadOnly });
+    contract.regions.push(Region::absolute(u64::MAX, vec![Byte { value: 42, free: 0 }], RegionKind::ReadOnly).expect("valid region"));
     let verdict = exact(&binary, &spec, &contract, ExactLimits::default())?;
     let Verdict::Counterexample(witness) = verdict else { return Err(format!("expected refutation: {verdict:?}")); };
     assert_eq!(witness.binary_outputs.outputs[0].low_u64(), 42);

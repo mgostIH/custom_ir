@@ -9,7 +9,7 @@ use transition::{
     operand,
 };
 
-/// In addition to BX, Thumb can return via a same-mode high-register
+/// In addition to BX, ARM and Thumb can return via a same-mode
 /// move into PC. Require the exact LR read and normalization, not equality
 /// with a guessed return PC. The caller also checks the captured mode bit.
 pub(in crate::receipt) fn return_token<'a>(context: &Operand, target: &Operand, link: RegId,
@@ -18,8 +18,13 @@ pub(in crate::receipt) fn return_token<'a>(context: &Operand, target: &Operand, 
     let Operand::Imm(mode) = context else { return None };
     let and = def(target)?;
     let [raw,Operand::Imm(mask)] = and.args.as_slice() else { return None };
-    (mode.low_u64() == 1 && and.op == Op::Binary(ir_core::ast::Binary::And)
-        && mask.width() == Width::B32 && mask.low_u64() == u64::from(!1u32)
+    let expected = match mode.low_u64() {
+        0 => !3u32, // ARM
+        1 => !1u32, // Thumb
+        _ => return None,
+    };
+    (and.op == Op::Binary(ir_core::ast::Binary::And)
+        && mask.width() == Width::B32 && mask.low_u64() == u64::from(expected)
         && def(raw)?.op == Op::ReadReg(link,Width::B32)).then_some(raw)
 }
 

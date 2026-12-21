@@ -80,7 +80,7 @@ impl PhysicalMemory {
         if let Some(shared) = &mut self.shared {
             for (region, input) in contract.regions.iter().zip(&case.memory) {
                 for (i, &byte) in input.iter().enumerate() {
-                    if let Some(addr) = region.base.checked_add(i as u64)
+                    if let Some(addr) = region.absolute_base().expect("frozen region").checked_add(i as u64)
                         && let Some((cell, _)) = shared.bytes.get_mut(&addr)
                     {
                         *cell.get_mut() = byte;
@@ -98,7 +98,7 @@ impl PhysicalMemory {
             }
             return (0..r.bytes.len())
                 .map(|i| {
-                    r.base
+                    r.absolute_base().expect("frozen region")
                         .checked_add(i as u64)
                         .and_then(|a| shared.bytes.get(&a))
                         .map_or(0, |(c, _)| c.get())
@@ -125,10 +125,10 @@ impl PhysicalMemory {
         }
         for (r, backing) in contract.regions.iter().zip(&mut self.regions) {
             if let Backing::Ram(bytes) = backing
-                && addr >= r.base
-                && (addr - r.base) < r.bytes.len() as u64
+                && addr >= r.absolute_base().expect("frozen region")
+                && (addr - r.absolute_base().expect("frozen region")) < r.bytes.len() as u64
             {
-                bytes[(addr - r.base) as usize].set(byte);
+                bytes[(addr - r.absolute_base().expect("frozen region")) as usize].set(byte);
             }
         }
     }
@@ -344,8 +344,9 @@ pub(super) fn raw_word(
     contract: &Contract,
     memory: &PhysicalMemory,
     word: MemoryWord,
+    entry: &BTreeMap<RegId, Bits>,
 ) -> Result<Bits, String> {
-    memory.read_word(contract, word.address, word.width, word.endian)
+    memory.read_word(contract, contract.resolve(entry, word.span)?, word.width()?, word.endian)
 }
 
 pub(super) struct Host<'a> {
@@ -369,6 +370,8 @@ pub(super) struct Host<'a> {
     call_counts: BTreeMap<BlockId, u32>,
     active_site: Site,
     choices: Vec<(ChoiceKey, u16)>,
+    pub(super) protected: Vec<u64>,
+    entry_link: Option<u64>,
 }
 
 impl<'a> Host<'a> {
@@ -423,10 +426,10 @@ impl<'a> Host<'a> {
                 // particular, no address producing an ordered store may hit here.
                 windows[window_count] = match (region.kind, backing) {
                     (RegionKind::Ram, Backing::Ram(cells)) => {
-                        FastRegion::writable(region.base, cells, alignment)
+                        FastRegion::writable(region.absolute_base().expect("frozen region"), cells, alignment)
                     }
                     (RegionKind::ReadOnly, Backing::ReadOnly { bytes, .. }) => {
-                        FastRegion::readonly(region.base, bytes, alignment)
+                        FastRegion::readonly(region.absolute_base().expect("frozen region"), bytes, alignment)
                     }
                     _ => continue,
                 };
@@ -456,6 +459,8 @@ impl<'a> Host<'a> {
             call_counts: BTreeMap::new(),
             active_site: Site::Inst(BlockId(0), 0),
             choices: Vec::new(),
+            protected: Vec::new(),
+            entry_link: None,
         }
     }
 
@@ -520,6 +525,31 @@ impl<'a> Host<'a> {
         self.registers
     }
 
+    pub(super) fn bind_return(&mut self, case: &Case) -> Result<(), String> {
+        if self.contract.binary_exit != crate::spec::BinaryExit::MachineReturn { return Ok(()); }
+        let program = self.contract.machine.as_ref().ok_or("missing machine provenance")?;
+        if let arch_common::call::ReturnStorage::Link { reg } = program.boundary().ok_or("missing boundary")?.storage() {
+            self.entry_link = Some(case.registers.get(&reg).ok_or("missing link")?.low_u64());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_return(&self, site: Option<Site>, machine: &ir_eval::Machine<'_>, exit: &ir_eval::Exit) -> Result<(), String> {
+        if self.contract.binary_exit != crate::spec::BinaryExit::MachineReturn || !matches!(self.side, super::Side::Binary)
+            || !matches!(exit, ir_eval::Exit::IndirectJump(_)) { return Ok(()); }
+        let Some(Site::Term(block)) = site else { return Err("missing machine return site".into()); };
+        let program = self.contract.machine.as_ref().ok_or("missing machine provenance")?;
+        let operand = crate::receipt::return_operand(program, block).ok_or("not an authentic machine return")?;
+        if let Some(raw) = self.entry_link {
+            let actual = match operand {
+                ir_core::ast::Operand::Imm(bits) => bits,
+                ir_core::ast::Operand::Value(id) => machine.value(*id).ok_or("missing consumed return token")?,
+            };
+            if actual.low_u64() != raw { return Err("machine return consumed a different link token".into()); }
+        }
+        Ok(())
+    }
+
     fn transfer(
         &mut self,
         address: u64,
@@ -527,6 +557,13 @@ impl<'a> Host<'a> {
         value: Option<&Bits>,
     ) -> Result<Option<Bits>, String> {
         let physical = self.bus.physical(address, access)?;
+        if self.contract.address_rule() == crate::spec::AddressRule::MipsSignExtended32
+            && (address as i32 as i64 as u64) != address {
+            return Err("non-sign-extended O32 CPU address".into());
+        }
+        if value.is_some() && self.protected.iter().any(|&slot| {
+            (0..u64::from(access.width.bits()/8)).any(|i| physical.wrapping_add(i).wrapping_sub(slot) < 8)
+        }) { return Err("write to active return slot".into()); }
         let Some(value) = value else {
             return self
                 .memory
@@ -545,6 +582,10 @@ impl<'a> Host<'a> {
 }
 
 impl MachineEnv for Host<'_> {
+    fn memory_address(&self, operand: &Bits) -> u64 {
+        crate::spec::cpu_address(self.contract.address_rule(), operand)
+    }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         match event {
             Event::ReadMem(addr, access) => self.transfer(addr, access, None),

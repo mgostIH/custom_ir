@@ -15,7 +15,7 @@ fn options(cases: usize) -> DifferentialOptions {
 }
 
 fn region(base: u64, bytes: Vec<Byte>, kind: RegionKind) -> Region {
-    Region { base, bytes, kind }
+    Region::absolute(base, bytes, kind).expect("valid region")
 }
 
 fn returned() -> (Output, Output) {
@@ -195,10 +195,10 @@ fn @raw(%input: bv16) -> (bv64, bv16, bv16) {
         registers: BTreeMap::from([(RegId(2), WordInit::Fixed(bits(Width::B16, 0x23a1)))]),
         regions: vec![region(0x100, [0, 0xa1, 0x23, 0, 0, 0, 0, 0, 0].map(Byte::fixed).to_vec(), RegionKind::Ram)],
         binary_exit: BinaryExit::Indirect(Address { context: ContextId(1), pc: 42 }),
-        binary_args: vec![Source::Memory(MemoryWord { address: 0x101, width: Width::B16, endian: Endian::Little })],
+        binary_args: vec![Source::Memory(MemoryWord::absolute(0x101, Width::B16, Endian::Little).expect("valid word"))],
         spec_args: vec![Source::Constant(bits(Width::B16, 0))],
         outputs: vec![
-            (Output::Memory(MemoryWord { address: 0x101, width: Width::B64, endian: Endian::Big }), Output::Return(0)),
+            (Output::Memory(MemoryWord::absolute(0x101, Width::B64, Endian::Big).expect("valid word")), Output::Return(0)),
             (Output::Register(RegId(2)), Output::Return(1)),
             (Output::Register(RegId(2)), Output::Return(2)),
         ],

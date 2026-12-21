@@ -111,7 +111,7 @@ impl Engine<'_> {
             let valid_base = if abi == AddressRule::MipsSignExtended32 {
                 let sign = s.sext(x, 32);
                 let signed = s.eq(sign, a);
-                s.or2(signed, zero)
+                if matches!(span.base, Base::Absolute(_)) { s.or2(signed, zero) } else { signed }
             } else {
                 zero
             };
@@ -169,10 +169,61 @@ impl Engine<'_> {
                     let disjoint = self.s.not(hit);
                     self.s.and(&[va, vb, disjoint])
                 }
-                Requirement::Aligned { .. }
-                | Requirement::StackCongruent
-                | Requirement::ValidReturnToken
-                | Requirement::Immutable { .. } => return Err(Refusal::UnsupportedOperation),
+                Requirement::StackCongruent | Requirement::ValidReturnToken => {
+                    use arch_common::call::{ReturnStorage, TokenRule};
+                    let b = self.plan.bodies;
+                    let program = &b.programs[&b.entry];
+                    let body = program.machine_body().ok_or(Refusal::AbiMismatch)?;
+                    let sp = *st.regs.get(&body.sp).ok_or(Refusal::AbiMismatch)?;
+                    if matches!(req, Requirement::StackCongruent) {
+                        let width = self.s.width(sp);
+                        let modulus = self.s.bv_u64(u64::from(body.stack.modulus), width);
+                        let rem = self.s.bvurem(sp, modulus);
+                        let ok = transition::eq64(&mut self.s, rem, body.stack.residue.into());
+                        if program.machine() == MachineKind::MipsO32N64 {
+                            let word = self.s.extract(sp, 31, 0);
+                            let full = self.s.sext(word, 32);
+                            let signed = self.s.eq(full, sp);
+                            self.s.and2(ok, signed)
+                        } else { ok }
+                    } else {
+                        let boundary = program.boundary().ok_or(Refusal::AbiMismatch)?;
+                        match boundary.storage() {
+                            ReturnStorage::Stack { adjust: 8, .. } => {
+                                let valid = stack_range_valid(&mut self.s, sp, body.home.into());
+                                let raw = read(&mut self.s, st.ram, sp, 8, ir_core::ast::Endian::Little);
+                                let short = self.s.extract(raw, 47, 0);
+                                let long = self.s.sext(short, 16);
+                                let canonical = self.s.eq(raw, long);
+                                self.s.and2(valid, canonical)
+                            }
+                            ReturnStorage::Stack { .. } => return Err(Refusal::AbiMismatch),
+                            ReturnStorage::Link { reg } => {
+                                let raw = *st.regs.get(&reg).ok_or(Refusal::AbiMismatch)?;
+                                match boundary.rule() {
+                                    TokenRule::Exact { .. } => self.s.aligned(raw, 4),
+                                    TokenRule::Interwork { .. } => self.s.tt(),
+                                }
+                            }
+                        }
+                    }
+                }
+                Requirement::Immutable { range, content } => {
+                    let ((a, n), ok) = self.span(st, *range)?;
+                    self.spend(usize::try_from(n).map_err(|_| Refusal::Budget("immutable bytes"))?)?;
+                    let Base::Absolute(start) = range.base else { return Err(Refusal::UnsupportedOperation); };
+                    let start = start.checked_add_signed(range.displacement).ok_or(Refusal::MappingMismatch)?;
+                    let (i, off) = self.map.locate(start, n as usize).ok_or(Refusal::MappingMismatch)?;
+                    let r = &self.map.regions[i];
+                    let bytes = &r.bytes[off..off+n as usize];
+                    if r.kind != crate::spec::RegionKind::ReadOnly || bytes.iter().any(|b| b.free != 0)
+                        || immutable_key(&bytes.iter().map(|b| b.value).collect::<Vec<_>>()) != *content {
+                        return Err(Refusal::UnprovedGuard);
+                    }
+                    let same = transition::eq64(&mut self.s, a, start);
+                    self.s.and2(ok, same)
+                }
+                Requirement::Aligned { .. } => return Err(Refusal::UnsupportedOperation),
             };
             g = self.s.and2(g, holds);
         }
@@ -260,7 +311,7 @@ impl Engine<'_> {
             let n = self.map.regions[i].bytes.len();
             self.spend(n)?;
             for j in 0..n {
-                let p = self.s.bv_u64(self.map.regions[i].base + j as u64, 64);
+                let p = self.s.bv_u64(self.map.regions[i].absolute_base()? + j as u64, 64);
                 let old = self.s.select(before, p);
                 st.ram = self.s.store(st.ram, p, old);
             }
@@ -398,6 +449,22 @@ impl Plan {
     ) -> Result<Checked<ByteFrame, Closed>, Refusal> {
         let c = self.closed_source(at)?;
         let old = c.statement();
+        // A producer theorem already checked the frame and authentic closure
+        // in the original miter, including every inductive segment. Projection
+        // needs no loop-free re-execution and grants no capture/lifetime facts.
+        let proved = &old.claim().effects;
+        if matches!(proved.control, ControlEffect::Closed(_))
+            && old.claim().exits.termination == Termination::Total
+            && proved.writes == writes.clone().into()
+        {
+            let mut effects = proved.clone();
+            effects.registers.entries.retain(|_, v| *v == RegisterEffect::Preserve);
+            effects.validate(false)?;
+            let stmt = Statement::frame(old.subject().clone(), old.domain().clone(),
+                ByteFrame { effects, exits: old.claim().exits.clone() });
+            return Ok(evidence::project(c, stmt, &[ObligationKind::Projection, ObligationKind::Frame,
+                ObligationKind::Trace, ObligationKind::Control, ObligationKind::Exit]));
+        }
         let b = self.originals(at)?;
         let transition = Transition::new(&b);
         let mut e = Engine::new(&transition)?;

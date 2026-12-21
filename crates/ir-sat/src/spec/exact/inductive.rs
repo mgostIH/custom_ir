@@ -7,7 +7,7 @@ use ir_core::ast::{self, Bits, Function, Op, RegId, ValueId};
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    Engine, Entry, Registers, Side, State, Summary, inconclusive, is_false, raw_word, read_bytes, DRAT_ROM_LIMIT,
+    Engine, Entry, Registers, Side, State, Summary, inconclusive, is_false, DRAT_ROM_LIMIT,
 };
 use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
@@ -269,9 +269,7 @@ fn cut_value_width(binary: &Function, contract: &Contract, header: usize, value:
             Some(binary.blocks[header].params.get(index).ok_or_else(|| format!("bb{header} has no parameter {index}"))?.width.bits())
         }
         CutValue::Memory(word) | CutValue::EntryMemory(word) => {
-            let len = usize::from(word.width.bits() / 8);
-            contract.locate(word.address, len).ok_or_else(|| format!("memory word at {:#x} outside the regions", word.address))?;
-            Some(word.width.bits())
+            Some(contract.memory_word(word)?.bits())
         }
     })
 }
@@ -421,10 +419,12 @@ pub(super) fn prove_traced_with_telemetry(
         term_limit: limits.max_terms,
         ..sat_smt::Config::default()
     };
+    super::check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let (entry, domain) = engine.entry()?;
+    engine.prepare_frame(binary, &entry)?;
     let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
-    let start = engine.start(binary, &entry, Side::Binary);
+    let start = engine.start(binary, &entry, Side::Binary)?;
     let (cuts, uncut) = (plan.cuts.clone(), plan.uncut.clone());
     let (exits, arrivals) = if cuts[0] {
         // An annotated entry block: the entry state arrives there before its body runs.
@@ -538,14 +538,12 @@ impl Prover<'_> {
             }
         }
         let memory = if self.plan.writes_after_cuts {
-            self.engine.contract.regions.iter().enumerate().map(|(i, region)| match region.kind {
-                RegionKind::ReadOnly => self.entry.memory[i],
-                RegionKind::Ram | RegionKind::ObservedRam | RegionKind::MmioWrite => {
-                    s.declare_array(&format!("cut{header}_m{i}"), 64, 8)
-                }
-            }).collect()
+            // The cut invariant below relates this fresh map to the SAME
+            // invocation-entry byte, not to an independently fresh snapshot.
+            self.engine.frame.as_mut().expect("producer frame").after_cut = true;
+            s.declare_array(&format!("cut{header}_ram"), 64, 8)
         } else {
-            base.memory.clone()
+            base.memory
         };
         let path = s.tt();
         Ok(State { path, values, registers, memory, stores: Vec::new(), undef_flags: Vec::new(), entropy_ordinals: BTreeMap::new(), dispatched: Vec::new() })
@@ -553,8 +551,6 @@ impl Prover<'_> {
 
     /// A cut value in `state` (at cut point `header`).
     fn cut_value(&mut self, header: usize, state: &State, value: CutValue) -> Result<Term, String> {
-        let contract = self.engine.contract;
-        let s = &mut self.engine.s;
         Ok(match value {
             CutValue::Entry(reg) => *self.entry.registers.get(&reg).ok_or("entry register outside the contract")?,
             CutValue::Register(reg) => *state.registers.get(&reg).ok_or_else(|| format!("r{} undefined at bb{header}", reg.0))?,
@@ -562,8 +558,8 @@ impl Prover<'_> {
                 let param = self.binary.blocks[header].params.get(index).ok_or("cut parameter out of range")?;
                 *state.values.get(&param.id).ok_or("cut parameter unbound")?
             }
-            CutValue::Memory(word) => raw_word(s, contract, &state.memory, word),
-            CutValue::EntryMemory(word) => raw_word(s, contract, &self.entry.memory, word),
+            CutValue::Memory(word) => self.engine.raw_word(&self.entry.registers, state.memory, word)?,
+            CutValue::EntryMemory(word) => self.engine.raw_word(&self.entry.registers, self.entry.memory, word)?,
         })
     }
 
@@ -584,7 +580,8 @@ impl Prover<'_> {
 
     fn invariant(&mut self, header: usize, state: &State) -> Result<Term, String> {
         let annotation = self.plan.loops[&header];
-        let mut parts = Vec::with_capacity(1 + annotation.extra.len());
+        let mut parts = Vec::with_capacity(2 + annotation.extra.len());
+        parts.push(self.engine.frame_holds(&self.entry, state.memory));
         for predicate in std::iter::once(&annotation.invariant).chain(&annotation.extra) {
             let value = self.apply(header, state, &predicate.function, &predicate.args)?;
             parts.push(is_set(&mut self.engine.s, value));
@@ -795,7 +792,7 @@ impl Prover<'_> {
         let (from, block, values, state) = match start {
             Start::Entry => {
                 // Binary parameters bound as at entry.
-                let start = self.engine.start(self.binary, &self.entry, Side::Binary);
+                let start = self.engine.start(self.binary, &self.entry, Side::Binary)?;
                 let values = self.concrete_values(model, &start)?;
                 (None, 0, values, inputs.clone())
             }
@@ -838,7 +835,7 @@ impl Prover<'_> {
                     })
                     .unwrap_or_default()
             };
-            match step(self.binary, contract, block, values, &state, &inputs.registers, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
+            match step(self.binary, contract, block, values, &state, &inputs, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
                 Err(error) if error.contains("unconfigured input 0") => {
                     return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
                 }
@@ -927,13 +924,13 @@ impl Prover<'_> {
             bits_of(&model.eval_bv(s, term).ok_or("parameter without a model value")?)
         }).collect::<Result<Vec<_>, String>>()?;
         let mut memory = Vec::with_capacity(contract.regions.len());
-        for (region, &array) in contract.regions.iter().zip(&state.memory) {
+        for (i, region) in contract.regions.iter().enumerate() {
             let mut bytes = Vec::with_capacity(region.bytes.len());
-            // Region validation proves the inclusive last address fits, not the exclusive end.
+            let base = self.engine.windows[i].base;
             for offset in 0..region.bytes.len() {
-                let at = s.bv_u64(region.base + offset as u64, 64);
-                let byte = read_bytes(s, array, at, 1, ast::Endian::Little);
-                bytes.push(model.eval_bv(s, byte).ok_or("memory byte without a model value")?.low_u64() as u8);
+                let at = super::physical::add(&mut self.engine.s, base, offset as u64);
+                let byte = self.engine.read(state.memory, at, 1, ast::Endian::Little);
+                bytes.push(model.eval_bv(&self.engine.s, byte).ok_or("memory byte without a model value")?.low_u64() as u8);
             }
             memory.push(bytes);
         }
@@ -968,12 +965,16 @@ impl Prover<'_> {
 /// The concrete values of cut values at a cut state reached from the entry `inputs`.
 fn concrete_args(contract: &Contract, header: usize, inputs: &Case, cut: &CutState, args: &[CutValue]) -> Result<Vec<Bits>, String> {
     let word = |memory: &[Vec<u8>], word: MemoryWord| -> Result<Bits, String> {
-        let len = usize::from(word.width.bits() / 8);
-        let (region, offset) = contract.locate(word.address, len).ok_or("memory word outside the regions")?;
-        let bytes = &memory[region][offset..offset + len];
+        let width = word.width()?;
+        let frozen = contract.frozen(&inputs.registers)?;
+        let base = contract.resolve(&inputs.registers, word.span)?;
+        let bytes = (0..word.span.len.get()).map(|i| {
+            let (r, offset) = frozen.locate(base + i, 1).ok_or("memory word outside the regions")?;
+            Ok::<_, String>(memory[r][offset])
+        }).collect::<Result<Vec<_>, _>>()?;
         Ok(match word.endian {
-            ast::Endian::Little => Bits::from_le_bytes(word.width, bytes),
-            ast::Endian::Big => Bits::from_be_bytes(word.width, bytes),
+            ast::Endian::Little => Bits::from_le_bytes(width, &bytes),
+            ast::Endian::Big => Bits::from_be_bytes(width, &bytes),
         })
     };
     args.iter().map(|&arg| match arg {

@@ -94,7 +94,7 @@ impl Plan {
                 fault: FaultPolicy::NormalExecutions, stack: StackPolicy::Flat, events: EventPolicy::HiddenHost,
                 memory: MemoryObservation::None, mapping: domain.key(), policy_version: VERSION.memory },
         };
-        let (bodies, bindings) = self.resolve_sites(root, obs, domain)?;
+        let (bodies, bindings) = self.resolve_sites(root, obs, domain, Precondition::default())?;
         let mut sites = BTreeMap::new();
         for (&(caller, block), &at) in &bindings {
             if caller != root.entry() { continue; }
@@ -110,6 +110,19 @@ impl Plan {
                 let proof = if r.statement().claim().exits.termination != Termination::Total
                     || bindings.keys().any(|&(caller, _)| caller == at)
                     || domain.requires.is_some()
+                    // A relative window can couple even an unread byte to a
+                    // register interval or SP. PathSite checks no such alias guard.
+                    // Allow only the unconstrained EntrySp return window when every
+                    // region is Ram so plain MachineReturn theorems still transport.
+                    || domain.regions.iter().any(|r| match r.span.base {
+                        Base::Absolute(_) => false,
+                        Base::EntryReg(_) => true,
+                        Base::EntrySp => {
+                            r.kind != wire::RegionKind::Ram
+                                || r.bytes.iter().any(|&(_, free)| free != u8::MAX)
+                                || domain.regions.iter().any(|other| other.kind != wire::RegionKind::Ram)
+                        }
+                    })
                 {
                     Err(Refusal::UnsupportedOperation)
                 } else { transport(&self.programs[&at], domain, &r.statement().claim().predicate) };
@@ -141,9 +154,17 @@ impl Plan {
 // is covered by the checked completion proof. This transports no other effect.
 fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(), Refusal> {
     let f = p.original().function();
-    let clean: BTreeSet<_> = d.registers.iter()
+    let mut clean: BTreeSet<_> = d.registers.iter()
         .filter(|v| !matches!(v.init, wire::RegisterInit::Fixed { .. }))
         .map(|v| v.reg).collect();
+    // Stack-window validity and link-token validity also restrict these
+    // entry cells beyond their intervals. Never couple them by range alone.
+    if let Some(body) = p.machine_body() {
+        clean.remove(&body.sp);
+        if let Some(arch_common::call::ReturnStorage::Link { reg }) = p.boundary().map(|b| b.storage()) {
+            clean.remove(&reg);
+        }
+    }
     let mut dirty = BTreeSet::new();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::ReadReg(r, _) = i.op && !clean.contains(&r) { dirty.insert(r); }

@@ -82,7 +82,7 @@ impl Bus {
             Self::Flat => Ok(address),
             Self::Gba => {
                 let size = access.width.bits() / 8;
-                if access.endian != Endian::Little || !matches!(size, 1 | 2 | 4)
+                if address > u64::from(u32::MAX) || access.endian != Endian::Little || !matches!(size, 1 | 2 | 4)
                     || !(access.align == 1 || access.align == size) {
                     return Err(format!("unsupported GBA bus access: {access:?}"));
                 }
@@ -103,6 +103,56 @@ pub(crate) struct PhysicalComponent {
 pub(crate) type PhysicalLayout = (Vec<PhysicalComponent>, BTreeMap<u64, (Byte, RegionKind)>);
 
 impl Contract {
+    pub fn address_rule(&self) -> AddressRule {
+        use crate::receipt::MachineKind;
+        match self.machine.as_ref().map(|p| p.machine()) {
+            Some(MachineKind::MipsO32N64) => AddressRule::MipsSignExtended32,
+            Some(MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus)
+                if self.binary_exit == BinaryExit::MachineReturn => AddressRule::X86Canonical48,
+            _ if self.binary_bus == Bus::Gba || self.spec_bus == Bus::Gba => AddressRule::GbaPhysical,
+            _ => AddressRule::Flat64,
+        }
+    }
+
+    pub(crate) fn bound_span(&self, mut span: ByteSpan) -> Result<ByteSpan, String> {
+        if span.base == Base::EntrySp {
+            let body = self.machine.as_ref().and_then(|p| p.machine_body()).ok_or("missing machine SP binding")?;
+            span.base = Base::EntryReg(body.sp);
+        }
+        Ok(span)
+    }
+
+    pub fn resolve(&self, regs: &BTreeMap<RegId, Bits>, span: ByteSpan) -> Result<u64, String> {
+        let span = self.bound_span(span)?;
+        let rule = self.address_rule();
+        if let Base::EntryReg(r) = span.base
+            && let Some(v) = regs.get(&r)
+            && rule == AddressRule::MipsSignExtended32 && v.width().bits() == 64
+            && v.low_u64() != i64::from(v.low_u64() as u32 as i32) as u64
+        {
+            return Err("non-sign-extended MIPS O32 entry pointer".into());
+        }
+        Self::resolve_frozen_span(regs, span, rule)
+    }
+
+    pub(crate) fn dynamic_layout(&self) -> bool {
+        self.regions.iter().any(|r| !matches!(r.span.base, Base::Absolute(_)))
+    }
+
+    /// The concrete memory host always sees resolved, canonical physical intervals.
+    pub(crate) fn frozen(&self, regs: &BTreeMap<RegId, Bits>) -> Result<std::borrow::Cow<'_, Self>, String> {
+        use std::borrow::Cow;
+        if !self.dynamic_layout() && self.address_rule() != AddressRule::MipsSignExtended32 {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut frozen = self.clone();
+        for r in &mut frozen.regions {
+            r.span = ByteSpan::absolute(self.resolve(regs, r.span)?, r.span.len.get())?;
+        }
+        frozen.validate_domain()?;
+        Ok(Cow::Owned(frozen))
+    }
+
     /// True if any two declared regions share at least one physical byte,
     /// or if a region wraps past `u64::MAX` (fail closed).
     pub(crate) fn has_overlaps(&self) -> bool {
@@ -111,10 +161,9 @@ impl Contract {
             let Some(last) = r.bytes.len().checked_sub(1) else {
                 continue;
             };
-            let Some(end) = r.base.checked_add(last as u64) else {
-                return true;
-            };
-            spans.push((r.base, end));
+            let Ok(base) = r.absolute_base() else { return true };
+            let Some(end) = base.checked_add(last as u64) else { return true };
+            spans.push((base, end));
         }
         spans.sort_unstable();
         spans.windows(2).any(|p| p[0].1 >= p[1].0)
@@ -131,20 +180,15 @@ impl Contract {
             if len == 0 {
                 continue;
             }
-            let end = r
-                .base
-                .checked_add((len - 1) as u64)
-                .ok_or("wrapping interface region")?;
+            let base = r.absolute_base()?;
+            let end = base.checked_add((len - 1) as u64).ok_or("wrapping interface region")?;
             raw_spans.push(PhysicalComponent {
-                start: r.base,
+                start: base,
                 end,
                 kind: r.kind,
             });
             for (i, &byte) in r.bytes.iter().enumerate() {
-                let addr = r
-                    .base
-                    .checked_add(i as u64)
-                    .ok_or("wrapping interface region")?;
+                let addr = base + i as u64;
                 if let Some((prev_byte, prev_kind)) = bytes.get_mut(&addr) {
                     let compatible = matches!(
                         (*prev_kind, r.kind),
@@ -251,27 +295,40 @@ impl Contract {
     pub fn locate(&self, address: u64, len: usize) -> Option<(usize, usize)> {
         if len == 0 { return None }
         self.regions.iter().enumerate().find_map(|(i, r)| {
-            let off = usize::try_from(address.checked_sub(r.base)?).ok()?;
+            let off = usize::try_from(address.checked_sub(r.absolute_base().ok()?)?).ok()?;
             (off <= r.bytes.len().checked_sub(len)?).then_some((i, off))
         })
     }
 
-    fn memory_word(&self, slot: MemoryWord) -> Result<Width, String> {
-        let n = usize::from(slot.width.bits() / 8);
-        if slot.width.bits().is_multiple_of(8) {
-            if self.has_overlaps() {
-                let (components, _) = self.physical_layout()?;
-                if let Some(end) = n.checked_sub(1).and_then(|d| slot.address.checked_add(d as u64))
-                    && components
-                        .iter()
-                        .any(|c| slot.address >= c.start && end <= c.end && c.kind != RegionKind::MmioWrite)
-                {
-                    return Ok(slot.width);
-                }
-            } else if let Some((i, _)) = self.locate(slot.address, n)
-                && self.regions[i].kind != RegionKind::MmioWrite
-            {
-                return Ok(slot.width);
+    pub(super) fn memory_word(&self, slot: MemoryWord) -> Result<Width, String> {
+        let width = slot.width()?;
+        let span = self.bound_span(slot.span)?;
+        let position = |s: ByteSpan| -> Result<i128, String> {
+            Ok(match s.base {
+                Base::Absolute(_) => self.resolve(&BTreeMap::new(), s)?.into(),
+                Base::EntryReg(_) | Base::EntrySp => s.displacement.into(),
+            })
+        };
+        let start = position(span)?;
+        let end = start + i128::from(span.len.get());
+        // Require a connected cover in a single entry coordinate. Adjacent
+        // unrelated windows cannot jointly authorize a straddling transfer.
+        let mut ranges = Vec::new();
+        for r in self.regions.iter().filter(|r| r.kind != RegionKind::MmioWrite) {
+            let outer = self.bound_span(r.span)?;
+            if outer.base == span.base || matches!((outer.base, span.base), (Base::Absolute(_), Base::Absolute(_))) {
+                let a = position(outer)?;
+                let b = a + i128::from(outer.len.get());
+                if a <= start && end <= b { return Ok(width); }
+                ranges.push((a, b));
+            }
+        }
+        ranges.sort_unstable();
+        let mut through = start;
+        for (a, b) in ranges {
+            if a <= start || a < through {
+                through = through.max(b);
+                if through >= end { return Ok(width); }
             }
         }
         Err(format!("interface memory word {slot:?} is not a readable mapped byte range"))
@@ -288,6 +345,14 @@ impl Contract {
 
     fn side(&self, f: &Function, params: &[Source]) -> Result<BTreeMap<RegId, Width>, String> {
         verify(f)?;
+        if let Some(program) = &self.machine {
+            let body = program.machine_body().ok_or("missing live machine body")?;
+            for (&reg, init) in &self.registers {
+                if body.registers.get(&reg) != Some(&init.width()) {
+                    return Err(format!("invalid machine register r{} width", reg.0));
+                }
+            }
+        }
         if params.len() != f.params.len() { return Err(format!("{}: incorrect interface parameter count", f.name)) }
         for (binding, param) in f.params.iter().zip(params) {
             if self.input_width(param)? != binding.width {
@@ -320,7 +385,7 @@ impl Contract {
     /// a backend. All accepted domains are nonempty; an impossible range cannot
     /// turn an arbitrary candidate spec into a vacuous proof.
     pub fn validate(&self, binary: &Function, spec: &Function) -> Result<(), String> {
-        self.validate_domain()?;
+        self.validate_subject(binary)?;
         let lhs = self.side(binary, &self.binary_args)?;
         let rhs = self.side(spec, &self.spec_args)?;
         for &(a, b) in &self.outputs {
@@ -330,24 +395,6 @@ impl Contract {
         }
         if let Some(plan) = &self.calls {
             plan.validate(binary, self).map_err(|e| e.to_string())?;
-        }
-        if let Some(requires) = &self.requires {
-            use crate::receipt::{Moment, Requirement};
-            use ir_analysis::receipt::ByteSpan;
-            let widths: BTreeMap<_, _> = self.registers.iter().map(|(&r, init)| (r, init.width())).collect();
-            let mapped = self
-                .regions
-                .iter()
-                .filter(|r| r.kind != RegionKind::MmioWrite)
-                .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64))
-                .collect::<Result<Vec<_>, _>>()?;
-            for req in &requires.conjuncts {
-                if let Requirement::Predicate(pred) = req {
-                    pred.validate_against(Moment::Entry, &widths, &[], &mapped)?;
-                } else {
-                    return Err("only pure entry predicates are supported in Contract.requires".into());
-                }
-            }
         }
         if let Some(predicate) = &self.postcondition {
             use crate::receipt::{Moment, ValueSource};
@@ -373,13 +420,37 @@ impl Contract {
     /// Check the binary's typed interface and the input domain, as a binary-only query
     /// ([`super::reachable_call`], [`super::reachable_access`]) needs.
     pub fn validate_binary(&self, binary: &Function) -> Result<(), String> {
-        self.validate_domain()?;
+        self.validate_subject(binary)?;
         let lhs = self.side(binary, &self.binary_args)?;
         for &(place, _) in &self.outputs {
             self.output_width(place, binary, &lhs, self.binary_exit)?;
         }
         if let Some(plan) = &self.calls {
             plan.validate(binary, self).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn validate_subject(&self, binary: &Function) -> Result<(), String> {
+        if let Some(p) = &self.machine {
+            if p.machine_body().is_none() || ir_analysis::receipt::ir_key(p.original().function()) != ir_analysis::receipt::ir_key(binary) {
+                return Err("contract is not bound to the original live machine body".into());
+            }
+        } else if self.binary_exit == BinaryExit::MachineReturn {
+            return Err("MachineReturn requires an original live machine body".into());
+        }
+        self.validate_domain()?;
+        if let Some(requires) = &self.requires {
+            use crate::receipt::{Moment, Requirement};
+            let widths = self.registers.iter().map(|(&r, v)| (r, v.width())).collect();
+            let mapped = self.regions.iter().filter(|r| r.kind != RegionKind::MmioWrite).map(|r| r.span).collect::<Vec<_>>();
+            for req in &requires.conjuncts {
+                if let Requirement::Predicate(pred) = req {
+                    pred.validate_against(Moment::Entry, &widths, &[], &mapped)?;
+                } else {
+                    return Err("only pure entry predicates are supported in Contract.requires".into());
+                }
+            }
         }
         Ok(())
     }
@@ -391,23 +462,34 @@ impl Contract {
         }
         let mut spans = Vec::with_capacity(self.regions.len());
         for r in &self.regions {
-            let end = r.bytes.len().checked_sub(1).and_then(|n| u64::try_from(n).ok())
-                .and_then(|last| r.base.checked_add(last)).ok_or("empty or wrapping interface region")?;
-            // Both sides use this shared memory domain. A flat side may coexist
-            // with a GBA side but cannot widen the latter's supported map.
-            if self.binary_bus == Bus::Gba || self.spec_bus == Bus::Gba {
-                GbaWindow::validate(r.base, end, r.kind)?;
+            if r.span.len.get() != r.bytes.len() as u64 {
+                return Err("unmapped bytes: region size does not match its span".into());
+            }
+            match self.bound_span(r.span)?.base {
+                Base::Absolute(_) => {
+                    let base = self.resolve(&BTreeMap::new(), r.span)?;
+                    let end = base + (r.span.len.get() - 1);
+                    if self.binary_bus == Bus::Gba || self.spec_bus == Bus::Gba {
+                        GbaWindow::validate(base, end, r.kind)?;
+                    }
+                    spans.push((base, end));
+                }
+                Base::EntryReg(reg) => {
+                    if self.registers.get(&reg).is_none_or(|v| v.width().bits() > 64) {
+                        return Err("missing or wide region base register".into());
+                    }
+                }
+                Base::EntrySp => unreachable!("bound stack base"),
             }
             if r.bytes.iter().any(|b| b.value & b.free != 0) {
-                return Err(format!("fixed and symbolic bits overlap in region {:#x}", r.base));
+                return Err(format!("fixed and symbolic bits overlap in region {:?}", r.span));
             }
             if r.kind == RegionKind::MmioWrite && r.bytes.iter().any(|b| *b != Byte::fixed(0)) {
                 return Err("write-only MMIO has no initial data; use fixed zero extent bytes".into());
             }
-            spans.push((r.base, end));
         }
         spans.sort_unstable();
-        if spans.windows(2).any(|p| p[0].1 >= p[1].0) {
+        if !self.dynamic_layout() && spans.windows(2).any(|p| p[0].1 >= p[1].0) {
             self.physical_layout()?;
         }
         let mut saved = BTreeSet::new();
@@ -431,17 +513,16 @@ impl Contract {
         }
         for (region, input) in self.regions.iter().zip(&case.memory) {
             if input.len() != region.bytes.len() || input.iter().zip(&region.bytes).any(|(&n, byte)| n & !byte.free != byte.value) {
-                return Err(format!("invalid initial bytes for region {:#x}", region.base));
+                return Err(format!("invalid initial bytes for region {:?}", region.span));
             }
         }
-        if self.has_overlaps() {
+        let frozen = self.frozen(&case.registers)?;
+        if frozen.has_overlaps() {
             let mut physical: BTreeMap<u64, u8> = BTreeMap::new();
-            for (region, input) in self.regions.iter().zip(&case.memory) {
+            for (region, input) in frozen.regions.iter().zip(&case.memory) {
+                let base = region.absolute_base()?;
                 for (i, &value) in input.iter().enumerate() {
-                    let addr = region
-                        .base
-                        .checked_add(i as u64)
-                        .ok_or("wrapping interface region")?;
+                    let addr = base + i as u64;
                     if let Some(&prev) = physical.get(&addr)
                         && prev != value
                     {
@@ -463,9 +544,9 @@ mod tests {
     #[test]
     fn observation_mapping_rejects_straddles_and_impossible_domains() -> Result<(), String> {
         let f = parse("fn @byte() -> bv8 {\nentry:\n ret 0:bv8\n}")?;
-        let byte = MemoryWord { address: u64::MAX, width: Width::B8, endian: Endian::Little };
+        let byte = MemoryWord::absolute(u64::MAX, Width::B8, Endian::Little).expect("valid word");
         let mut c = Contract {
-            regions: vec![Region { base: u64::MAX, bytes: vec![Byte::ANY], kind: RegionKind::Ram }],
+            regions: vec![Region::absolute(u64::MAX, vec![Byte::ANY], RegionKind::Ram).expect("valid region")],
             outputs: vec![(Output::Memory(byte), Output::Return(0))],
             ..Default::default()
         };
@@ -514,7 +595,7 @@ mod tests {
             (0xffff_ffff, 2, ReadOnly, false), // extends beyond 32 bits
         ] {
             let byte = if kind == MmioWrite { Byte::fixed(0) } else { Byte::ANY };
-            let mut contract = Contract { regions: vec![Region { base, bytes: vec![byte; count], kind }], ..Default::default() };
+            let mut contract = Contract { regions: vec![Region::absolute(base, vec![byte; count], kind).expect("valid region")], ..Default::default() };
             assert!(contract.validate_domain().is_ok(), "flat {kind:?} at {base:#x}");
             for (binary_bus, spec_bus) in [(Bus::Gba, Bus::Flat), (Bus::Flat, Bus::Gba), (Bus::Gba, Bus::Gba)] {
                 (contract.binary_bus, contract.spec_bus) = (binary_bus, spec_bus);

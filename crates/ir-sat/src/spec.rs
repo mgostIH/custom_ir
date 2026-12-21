@@ -13,6 +13,7 @@ mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
 pub use native::{differential, differential_with_register_cases, replay};
 pub(crate) use native::entry_requires_hold;
+pub(crate) use exact::{check_entry, producer_bounds, solver_config};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WordInit {
@@ -151,7 +152,17 @@ pub enum RegionKind {
     MmioWrite,
 }
 #[derive(Clone, Debug)]
-pub struct Region { pub base: u64, pub bytes: Vec<Byte>, pub kind: RegionKind }
+pub struct Region { pub span: ByteSpan, pub bytes: Vec<Byte>, pub kind: RegionKind }
+
+impl Region {
+    pub fn absolute(base: u64, bytes: Vec<Byte>, kind: RegionKind) -> Result<Self, String> {
+        Ok(Self { span: ByteSpan::absolute(base, bytes.len() as u64)?, bytes, kind })
+    }
+
+    pub fn absolute_base(&self) -> Result<u64, String> {
+        Contract::resolve_frozen_span(&BTreeMap::new(), self.span, AddressRule::Flat64)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Bus {
@@ -167,14 +178,28 @@ pub enum Bus {
     /// write-only monitoring in the I/O window. Other GBA windows are unsupported.
     Gba,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MemoryWord { pub address: u64, pub width: Width, pub endian: Endian }
+pub use ir_analysis::receipt::{AddressRule, Base, ByteSpan, wire::MemoryWord};
+
+/// O32 words are signed pointers. A full-width operand, by contrast, must
+/// already be in the CPU representation; never repair a malformed bv64.
+pub(crate) fn cpu_address(rule: AddressRule, operand: &Bits) -> u64 {
+    if rule == AddressRule::MipsSignExtended32 && operand.width() == Width::B32 {
+        i64::from(operand.low_u64() as i32) as u64
+    } else { operand.low_u64() }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Source { Constant(Bits), Register(RegId), Memory(MemoryWord) }
 #[derive(Clone, Copy, Debug)]
 pub enum Output { Return(usize), Register(RegId), Memory(MemoryWord) }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum BinaryExit { #[default] Return, Indirect(Address) }
+pub enum BinaryExit {
+    #[default]
+    Return,
+    Indirect(Address),
+    /// Authentic return through the live program's invocation-entry token.
+    MachineReturn,
+}
 
 /// Same entry register bank and bytes on both sides, independent executions. Parameters
 /// read raw *initial* RAM (no bus events), returns/RAM/register mappings read final state.
@@ -190,6 +215,8 @@ pub struct Contract {
     pub outputs: Vec<(Output, Output)>,
     pub preserved: Vec<RegId>,
     pub binary_exit: BinaryExit,
+    /// The original verified machine body, never a caller-supplied return descriptor.
+    pub machine: Option<crate::receipt::Program>,
     pub binary_bus: Bus,
     pub spec_bus: Bus,
     pub loops: Vec<LoopAnnotation>,
@@ -224,7 +251,8 @@ pub struct Contract {
 /// The state at a cut point is fresh: registers that a block reachable from a cut point
 /// writes, block parameters and every value of such a block are unconstrained (only the
 /// invariant constrains them), and so is writable memory when such a block writes
-/// memory. Other registers, values computed before any cut point, and memory when
+/// memory, subject to the entry-byte frame and active return slot. Other registers,
+/// values computed before any cut point, and memory when
 /// nothing after a cut point writes keep their entry-path terms (no later write can
 /// change them). Observed stores are not supported.
 #[derive(Clone, Debug)]

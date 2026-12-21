@@ -131,7 +131,7 @@ impl<'a> Cases<'a> {
                 std::collections::BTreeMap::new();
             for (i, r) in contract.regions.iter().enumerate() {
                 for off in 0..r.bytes.len() {
-                    if let Some(addr) = r.base.checked_add(off as u64) {
+                    if let Some(addr) = r.absolute_base().ok().and_then(|base|base.checked_add(off as u64)) {
                         sites.entry(addr).or_default().push((i, off));
                     }
                 }
@@ -327,11 +327,7 @@ mod tests {
             pointer,
             WordInit::range(Bits::from_u64(Width::B64, lo), Bits::from_u64(Width::B64, hi))?,
         );
-        contract.regions.push(Region {
-            base: 0,
-            bytes: vec![Byte { value: 0xa0, free: 1 }, Byte { value: 0x42, free: 1 }],
-            kind: RegionKind::ReadOnly,
-        });
+        contract.regions.push(Region::absolute(0, vec![Byte { value: 0xa0, free: 1 }, Byte { value: 0x42, free: 1 }], RegionKind::ReadOnly).expect("valid region"));
 
         let mut first = Cases::new(&contract, 0);
         let mut second = Cases::new(&contract, 0);

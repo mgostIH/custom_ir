@@ -46,7 +46,7 @@ pub(super) fn step(
     block: usize,
     mut values: HashMap<ValueId, Bits>,
     state: &Case,
-    entry: &BTreeMap<RegId, Bits>,
+    entry: &Case,
     cuts: &[bool],
     uncut: &std::collections::BTreeSet<(usize, usize)>,
     block_budget: u64,
@@ -66,6 +66,8 @@ pub(super) fn step(
         .prepare_resume(block_id, &bindings)
         .map_err(|error| error.to_string())?;
     let mut machine = Executable::resume_prepared(prepared);
+    let frozen = c.frozen(&entry.registers)?;
+    let c = frozen.as_ref();
     let mut memory = PhysicalMemory::all(c);
     memory.reset_all(c, state);
     let mut registers = state.registers.clone();
@@ -73,6 +75,8 @@ pub(super) fn step(
     let mut end = None;
     {
         let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, undef_flags);
+        host.protected.extend(active_slot(c, entry));
+        host.bind_return(entry)?;
         'blocks: for _ in 0..block_budget {
             loop {
                 let at = match machine.site() {
@@ -80,6 +84,7 @@ pub(super) fn step(
                     Some(Site::Inst(..)) | None => None,
                 };
                 if let Step::Exit(exit) = machine.step(&mut host)? {
+                    host.check_return(at.map(|n| Site::Term(BlockId(n as u32))), &machine, &exit)?;
                     end = Some(Ok(exit));
                     break 'blocks;
                 }
@@ -134,16 +139,39 @@ pub(super) fn step(
     }
 }
 
-/// `count` entry cases drawn as [`differential`] draws them: the contract's edge values
-/// first, then seeded random values.
-pub(super) fn sample_cases(c: &Contract, seed: u64, count: usize) -> Vec<Case> {
+/// Conjoin masks and choose one value per resolved physical byte. An
+/// underflowing displacement or contradictory alias is not an entry state.
+fn admissible(c: &Contract, input: &mut Case) -> Result<bool, String> {
+    if c.dynamic_layout() {
+        let Ok(frozen) = c.frozen(&input.registers) else { return Ok(false) };
+        let (_, layout) = frozen.physical_layout()?;
+        let mut values = BTreeMap::new();
+        for (r, bytes) in frozen.regions.iter().zip(&mut input.memory) {
+            let start = r.absolute_base()?;
+            for (j, b) in bytes.iter_mut().enumerate() {
+                let at = start + j as u64;
+                let (mask, _) = layout[&at];
+                *b = *values.entry(at).or_insert(mask.value | (*b & mask.free));
+            }
+        }
+        return entry_requires_hold(&frozen, input);
+    }
+    entry_requires_hold(c, input)
+}
+
+/// Up to `count` admissible edge/random cases. Sampling is heuristic;
+/// sparse domains still go through the full inductive checker.
+pub(super) fn sample_cases(c: &Contract, seed: u64, count: usize) -> Result<Vec<Case>, String> {
     let mut cases = Cases::new(c, seed);
-    (0..count)
-        .map(|i| {
-            cases.fill(i);
-            cases.input.clone()
-        })
-        .collect()
+    let mut samples = Vec::new();
+    for i in 0..count.saturating_mul(16) {
+        cases.fill(i);
+        if admissible(c, &mut cases.input)? {
+            samples.push(cases.input.clone());
+            if samples.len() == count { break; }
+        }
+    }
+    Ok(samples)
 }
 
 pub(super) struct CutTrace {
@@ -172,6 +200,8 @@ pub(super) fn cut_trace(
     block_budget: u64,
 ) -> Result<CutTrace, String> {
     let executable = Executable::new(binary)?;
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
     let mut memory = PhysicalMemory::all(c);
     memory.reset_all(c, case);
     let args = Side::Binary
@@ -180,7 +210,7 @@ pub(super) fn cut_trace(
         .map(|source| match source {
             Source::Constant(value) => Ok(value.clone()),
             Source::Register(reg) => register(&case.registers, *reg),
-            Source::Memory(word) => raw_word(c, &memory, *word),
+            Source::Memory(word) => raw_word(c, &memory, *word, &case.registers),
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut machine = executable.start(&args)?;
@@ -253,7 +283,8 @@ pub(super) fn spec_observations(
     block_budget: u64,
 ) -> Result<Option<Observations>, String> {
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
-    let mut state = State::new(c);
+    let frozen = c.frozen(&case.registers)?;
+    let mut state = State::new(&frozen);
     let mut expected = empty_observations(c);
     let mut out_of_fuel = false;
     let run = state.run(case, Side::Spec, 0, &mut expected, |args, host| {
@@ -279,11 +310,18 @@ fn observe(
     exit: Exit,
     registers: &BTreeMap<RegId, Bits>,
     memory: &PhysicalMemory,
-    entry: &BTreeMap<RegId, Bits>,
+    entry: &Case,
     out: &mut Observations,
 ) -> Result<(), String> {
     let returns = match (expected_exit, exit) {
         (BinaryExit::Return, Exit::Return(values)) => values,
+        (BinaryExit::MachineReturn, Exit::IndirectJump(actual)) => {
+            let (target, sp, expected) = return_state(c, entry)?;
+            if target != actual || register(registers, sp)?.low_u64() != expected {
+                return Err("machine return token or SP mismatch".into());
+            }
+            Vec::new()
+        }
         (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => Vec::new(),
         (expected, actual) => return Err(format!("wrong exit: expected {expected:?}, got {actual:?}")),
     };
@@ -299,7 +337,7 @@ fn observe(
                 .cloned()
                 .ok_or_else(|| format!("missing return value {index}"))?,
             Output::Register(reg) => register(registers, reg)?,
-            Output::Memory(word) => raw_word(c, memory, word)?,
+            Output::Memory(word) => raw_word(c, memory, word, &entry.registers)?,
         });
     }
     if let Some(predicate) = &c.postcondition {
@@ -314,7 +352,7 @@ fn observe(
                         ValueSource::Register {
                             when: Moment::Entry,
                             reg,
-                        } => register(entry, *reg),
+                        } => register(&entry.registers, *reg),
                         ValueSource::Register {
                             when: Moment::Exit,
                             reg,
@@ -332,7 +370,7 @@ fn observe(
     }
     let preserved = match side {
         Side::Binary => registers,
-        Side::Spec => entry,
+        Side::Spec => &entry.registers,
     };
     out.preserved.clear();
     for &reg in &c.preserved {
@@ -341,8 +379,61 @@ fn observe(
     Ok(())
 }
 
+fn active_slot(c: &Contract, case: &Case) -> Option<u64> {
+    let program = c.machine.as_ref()?;
+    if c.binary_exit != BinaryExit::MachineReturn || program.stack_abi().is_none() { return None; }
+    case.registers.get(&program.machine_body()?.sp).map(Bits::low_u64)
+}
+
+fn return_state(c: &Contract, case: &Case) -> Result<(ir_core::provenance::Address, RegId, u64), String> {
+    use arch_common::call::ReturnStorage;
+    let program = c.machine.as_ref().ok_or("missing return provenance")?;
+    let body = program.machine_body().ok_or("missing machine body")?;
+    let boundary = program.boundary().ok_or("missing return boundary")?;
+    let sp = register(&case.registers, body.sp)?.low_u64();
+    if sp % u64::from(body.stack.modulus) != u64::from(body.stack.residue)
+        || (c.address_rule() == super::AddressRule::MipsSignExtended32 && sp as i32 as i64 as u64 != sp) {
+        return Err("invalid entry SP".into());
+    }
+    let (raw, next) = match boundary.storage() {
+        ReturnStorage::Stack { adjust, .. } => {
+            let home = u64::from(body.home);
+            let window = 8u64.checked_add(home).ok_or("wrapping return window")?;
+            let last = sp.checked_add(window - 1).ok_or("wrapping return window")?;
+            if !arch_common::registers::x86::canonical(sp)
+                || !arch_common::registers::x86::canonical(last)
+                || (sp >> 63) != (last >> 63)
+            {
+                return Err("noncanonical return window".into());
+            }
+            let mut raw = [0; 8];
+            for i in 0..window {
+                let a = sp.checked_add(i).ok_or("wrapping return window")?;
+                let (r, off) = c.locate(a, 1).ok_or("missing return window byte")?;
+                if !matches!(c.regions[r].kind, super::RegionKind::Ram | super::RegionKind::ObservedRam) {
+                    return Err("return window must be writable RAM".into());
+                }
+                if (i as usize) < raw.len() {
+                    raw[i as usize] = case.memory[r][off];
+                }
+            }
+            let next = sp.checked_add(adjust.into()).ok_or("wrapping return SP")?;
+            if !arch_common::registers::x86::canonical(next) || (sp >> 63) != (next >> 63) {
+                return Err("invalid return SP".into());
+            }
+            (u64::from_le_bytes(raw), next)
+        }
+        ReturnStorage::Link { reg } => (register(&case.registers, reg)?.low_u64(), sp),
+    };
+    let addr = boundary.capture(raw).and_then(|t| boundary.decode(t)).map_err(|_| "invalid return token")?.address();
+    Ok((addr, body.sp, next))
+}
+
 /// Evaluates all pure entry preconditions in `c.requires` against a concrete `case`.
 pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, String> {
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
+    if c.binary_exit == BinaryExit::MachineReturn && return_state(c, case).is_err() { return Ok(false); }
     let Some(requires) = &c.requires else {
         return Ok(true);
     };
@@ -354,11 +445,7 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
                 let value = match arg {
                     ValueSource::Register { when: Moment::Entry, reg } => register(&case.registers, *reg)?,
                     ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                        let rule = match c.binary_bus {
-                            Bus::Gba => ir_analysis::receipt::AddressRule::GbaPhysical,
-                            Bus::Flat => ir_analysis::receipt::AddressRule::Flat64,
-                        };
-                        let base = Contract::resolve_frozen_span(&case.registers, *range, rule)?;
+                        let base = c.resolve(&case.registers, *range)?;
                         let width = range
                             .len
                             .get()
@@ -422,7 +509,8 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
     let originals = (binary, spec);
     // Native lowering has no nested activation host. In that case run the
     // original bodies directly. No sampled candidate can authorize a claim.
-    let native = if c.calls.is_none() && !c.has_overlaps() {
+    let native = if c.calls.is_none() && !c.has_overlaps() && c.binary_exit != BinaryExit::MachineReturn
+        && c.address_rule() != super::AddressRule::MipsSignExtended32 {
         let binary = Native::compile_with(
             binary,
             CompileOptions {
@@ -472,7 +560,7 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
                 }
             }
         }
-        if !entry_requires_hold(c, &cases.input)? {
+        if !admissible(c, &mut cases.input)? {
             continue;
         }
         let i = sampled;
@@ -519,7 +607,7 @@ fn original_witness(plan: &crate::receipt::CallPlan, c: &Contract, case: &Case) 
         initial: crate::receipt::InitialState {
             registers: case.registers.clone(),
             memory: c.regions.iter().zip(&case.memory).filter(|(r, _)| r.kind != RegionKind::MmioWrite)
-                .flat_map(|(r, bytes)| bytes.iter().enumerate().map(move |(i, &b)| (r.base + i as u64, b))).collect(),
+                .flat_map(|(r, bytes)| bytes.iter().enumerate().map(move |(i, &b)| (r.absolute_base().expect("frozen region") + i as u64, b))).collect(),
             ..Default::default()
         },
         replies: Box::new([]),
@@ -550,6 +638,8 @@ pub(super) fn replay_with_undef_flags(
 ) -> Result<(Observations, Observations), String> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
     if !entry_requires_hold(c, case)? {
         return Err("case violates entry preconditions".into());
     }
@@ -604,7 +694,7 @@ pub(super) fn replay_with_undef_flags(
                 exit,
                 &observed.registers,
                 &memory,
-                &case.registers,
+                case,
                 &mut actual,
             )?;
         }
@@ -647,6 +737,8 @@ pub(super) fn replay_with_callees(
     }
     c.validate(left, right)?;
     c.validate_case(case)?;
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
@@ -746,6 +838,7 @@ fn run_callee_frame(
                         _ => return Err(format!("missing call-site block for {target:#x?}")),
                     };
                     host.enter_call(call_block, target, allow_callee_undef_default);
+                    if let Some((_, sp, _)) = &sp_before { host.protected.push(sp.low_u64()); }
                     let callee_res = run_callee_frame(
                         Some(target),
                         callee_fn,
@@ -756,6 +849,7 @@ fn run_callee_frame(
                         remaining,
                         depth + 1,
                     );
+                    if sp_before.is_some() { host.protected.pop(); }
                     host.leave_call();
                     let Some(callee_exit) = callee_res? else {
                         return Ok(None);
@@ -785,7 +879,10 @@ fn run_callee_frame(
                     }
                     break;
                 }
-                Step::Exit(exit) => return Ok(Some(exit)),
+                Step::Exit(exit) => {
+                    if depth == 0 { host.check_return(site, &machine, &exit)?; }
+                    return Ok(Some(exit));
+                }
                 Step::Advanced(_) => {
                     if terminator {
                         break;
@@ -807,6 +904,8 @@ pub(super) fn replay_binary(
     block: BlockId,
 ) -> Result<(), String> {
     c.validate_case(case)?;
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
     if let Some(plan) = &c.calls {
         let owner = owner.unwrap_or_else(|| plan.root());
         let point = crate::receipt::ReplayPoint {
@@ -830,10 +929,12 @@ pub(super) fn replay_binary(
         .map(|v| match v {
             Source::Constant(v) => Ok(v.clone()),
             Source::Register(r) => register(&regs, *r),
-            Source::Memory(w) => raw_word(c, &memory, *w),
+            Source::Memory(w) => raw_word(c, &memory, *w, &case.registers),
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut host = Host::new(c, c.binary_bus, &memory, &mut regs, &mut stores, 0);
+    host.protected.extend(active_slot(c, case));
+    host.bind_return(case)?;
     let mut machine = binary.start(&args)?;
     while budget > 0 {
         let site = machine.site();
@@ -878,8 +979,10 @@ fn interpret(
     let mut machine = program.start(args)?;
     for _ in 0..block_budget {
         loop {
-            let terminator = matches!(machine.site(), Some(Site::Term(_)));
+            let site = machine.site();
+            let terminator = matches!(site, Some(Site::Term(_)));
             if let Step::Exit(exit) = machine.step(host)? {
+                host.check_return(site, &machine, &exit)?;
                 return Ok(Some(exit));
             }
             // Every executed terminator starts a new block, including self-loops.
@@ -1032,7 +1135,7 @@ impl<'a> State<'a> {
             self.args.push(match source {
                 Source::Constant(value) => value.clone(),
                 Source::Register(reg) => register(&case.registers, *reg)?,
-                Source::Memory(word) => raw_word(c, &self.memory, *word)?,
+                Source::Memory(word) => raw_word(c, &self.memory, *word, &case.registers)?,
             });
         }
         observations.stores.clear();
@@ -1047,6 +1150,10 @@ impl<'a> State<'a> {
             undef_flags,
             default_undef_flags,
         );
+        if matches!(side, Side::Binary) {
+            host.protected.extend(active_slot(c, case));
+            host.bind_return(case)?;
+        }
         let exit = execute(&self.args, &mut host)?;
         observe(
             c,
@@ -1055,7 +1162,7 @@ impl<'a> State<'a> {
             exit,
             &self.registers,
             &self.memory,
-            &case.registers,
+            case,
             observations,
         )
     }
@@ -1087,6 +1194,48 @@ mod tests {
     }
 
     #[test]
+    fn entry_bases_are_frozen_and_alias_constraints_are_conjunctive() -> Result<(), String> {
+        use crate::spec::{Base, Byte, ByteSpan, ExactLimits, MemoryWord, Region, WordInit, exact};
+        use ir_core::ast::{Endian, Width};
+        let span = |r| ByteSpan { base: Base::EntryReg(RegId(r)), displacement: 0, len: std::num::NonZeroU64::MIN };
+        let binary = parse("fn @alias() -> () { entry:
+ %a:bv64 = read_reg[0, bv64]
+ write_reg[0, bv64] 0:bv64
+ write_mem[bv8, le, align=1] %a, 11:bv8
+ ret }")?;
+        let spec = parse("fn @eleven() -> bv8 { entry: ret 11:bv8 }")?;
+        let fixed = WordInit::Fixed(Bits::from_u64(Width::B64, 0x1000));
+        let mut c = Contract { registers: [(RegId(0), fixed.clone()), (RegId(1), fixed)].into(),
+            regions: vec![Region { span: span(0), kind: RegionKind::Ram, bytes: vec![Byte { value: 0x02, free: 0xfc }] },
+                Region { span: span(1), kind: RegionKind::Ram, bytes: vec![Byte { value: 0x80, free: 0x7f }] }],
+            outputs: [0,1].into_iter().map(|r| (Output::Memory(MemoryWord { span: span(r), endian: Endian::Little }), Output::Return(0))).collect(),
+            ..Default::default() };
+        assert!(matches!(exact(&binary, &spec, &c, ExactLimits::default())?, Verdict::ProvedEquivalent { .. }));
+        c.regions[1].bytes[0] = Byte::fixed(1);
+        assert!(exact(&binary, &spec, &c, ExactLimits::default()).expect_err("empty alias domain").contains("unsatisfiable"));
+        c.regions[1].bytes[0] = Byte::fixed(2);
+        c.regions[1].kind = RegionKind::ReadOnly;
+        assert!(exact(&binary, &spec, &c, ExactLimits::default()).expect_err("immutable alias").contains("incompatible"));
+        Ok(())
+    }
+
+    #[test]
+    fn gba_store_checks_the_preceding_physical_byte() -> Result<(), String> {
+        use crate::spec::{Byte, Region, exact};
+        let binary = parse("fn @store() -> () { entry:
+ write_mem[bv32, le, align=1] 0x02000003:bv32, 1:bv32
+ ret }")?;
+        let spec = parse("fn @empty() -> () { entry: ret }")?;
+        let mut c = Contract { binary_bus: Bus::Gba,
+            registers: [(RegId(0), super::super::WordInit::Full(ir_core::ast::Width::B32))].into(), preserved: vec![RegId(0)],
+            regions: vec![Region::absolute(0x0200_0000, vec![Byte::ANY; 4], RegionKind::Ram)?], ..Default::default() };
+        assert!(matches!(exact(&binary,&spec,&c,Default::default())?, Verdict::ProvedEquivalent { .. }));
+        c.regions[0] = Region::absolute(0x0200_0001, vec![Byte::ANY; 6], RegionKind::Ram)?;
+        assert!(exact(&binary, &spec, &c, Default::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn coherent_overlapping_windows_share_physical_bytes_and_reject_conflicts() -> Result<(), String> {
         use crate::spec::{Byte, ExactLimits, Region, exact};
         use ir_core::ast::{Endian, Width};
@@ -1104,25 +1253,13 @@ mod tests {
         let c = Contract {
             registers: [(RegId(0), crate::spec::WordInit::Full(Width::B8))].into(),
             regions: vec![
-                Region {
-                    base: 0x1000,
-                    bytes: vec![Byte::fixed(0x11), Byte { value: 0x02, free: 0xfd }],
-                    kind: RegionKind::Ram,
-                },
-                Region {
-                    base: 0x1001,
-                    bytes: vec![Byte { value: 0x04, free: 0xfb }, Byte::ANY],
-                    kind: RegionKind::ObservedRam,
-                },
+                Region::absolute(0x1000, vec![Byte::fixed(0x11), Byte { value: 0x02, free: 0xfd }], RegionKind::Ram).expect("valid region"),
+                Region::absolute(0x1001, vec![Byte { value: 0x04, free: 0xfb }, Byte::ANY], RegionKind::ObservedRam).expect("valid region"),
             ],
             outputs: vec![
                 (Output::Register(RegId(0)), Output::Return(0)),
                 (
-                    Output::Memory(crate::spec::MemoryWord {
-                        address: 0x1001,
-                        width: Width::B8,
-                        endian: Endian::Little,
-                    }),
+                    Output::Memory(crate::spec::MemoryWord::absolute(0x1001, Width::B8, Endian::Little).expect("valid word")),
                     Output::Return(0),
                 ),
             ],
@@ -1156,16 +1293,16 @@ mod tests {
         mismatch.regions[1].kind = RegionKind::ReadOnly;
         assert!(mismatch.validate_domain().is_err());
 
-        // Symbolic exact backend fails closed until Phase 56.4 unified symbolic RAM.
-        assert!(exact(&bin, &spec_fn, &c, ExactLimits::default()).is_err());
+        // The observed alias makes the unmatched store visible, even though
+        // the register and the overlapping output byte both match.
+        assert!(matches!(exact(&bin, &spec_fn, &c, ExactLimits::default())?, Verdict::Counterexample(_)));
+        let mut ordinary = c.clone();
+        ordinary.regions[1].kind = RegionKind::Ram;
+        assert!(matches!(exact(&bin, &spec_fn, &ordinary, ExactLimits::default())?, Verdict::ProvedEquivalent { .. }));
 
         // Overlapping windows still forbid straddling into an unrelated adjacent ReadOnly region.
         let mut adj = c.clone();
-        adj.regions.push(Region {
-            base: 0x1003,
-            bytes: vec![Byte::fixed(0x99)],
-            kind: RegionKind::ReadOnly,
-        });
+        adj.regions.push(Region::absolute(0x1003, vec![Byte::fixed(0x99)], RegionKind::ReadOnly).expect("valid region"));
         let straddle_write = parse(
             "fn @straddle() -> () {
                 entry:
@@ -1234,11 +1371,7 @@ mod tests {
         )?;
         let c_rel = Contract {
             registers: [(RegId(0), crate::spec::WordInit::Fixed(Bits::from_u64(Width::B64, 0x2004)))].into(),
-            regions: vec![Region {
-                base: 0x2000,
-                bytes: vec![Byte::fixed(7), Byte::fixed(0), Byte::fixed(0), Byte::fixed(0)],
-                kind: RegionKind::Ram,
-            }],
+            regions: vec![Region::absolute(0x2000, vec![Byte::fixed(7), Byte::fixed(0), Byte::fixed(0), Byte::fixed(0)], RegionKind::Ram).expect("valid region")],
             requires: Some(Precondition {
                 conjuncts: Box::new([Requirement::Predicate(pred_rel)]),
             }),

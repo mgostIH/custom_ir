@@ -2,7 +2,7 @@
 //! and variable initial memory bits are the only free inputs of this profile.
 use super::{admit::Store, *};
 use crate::spec::{self, Certificate, ExactLimits, Output, Verdict};
-use ir_core::ast::{Endian, Op, Operand, Term, Width};
+use ir_core::ast::{Endian, Op, Operand, Term};
 use sat_types::dimacs::{ParseOptions, parse_dimacs};
 use std::borrow::Cow;
 use wire::{ExactRecord, Obligation, RegionKind};
@@ -102,36 +102,14 @@ impl<'a> Task<'a> {
         links: &[wire::Dependency],
         premises: &mut BTreeSet<PremiseId>,
         plan: &Plan,
-        stack_contract: Option<spec::Contract>,
     ) -> Result<Self, Refusal> {
         let domain = &r.domain;
         interface::validate_registers(domain)?;
         if r.interface.is_none() && domain.requires.is_some() {
             return Err(Refusal::Invalid("domain preconditions require an interface verification request".into()));
         }
-        if r.program.machine() == MachineKind::MipsO32N64 {
-            // Exact symbolic backend uses Bus::Flat until Phase 56.4 unifies AddressRule:
-            // reject short/aliased O32 region spellings so distinct keys cannot mask aliases.
-            let mut normalized = BTreeMap::new();
-            for region in &domain.regions {
-                let base = region.absolute_base()?;
-                let canon = i64::from(base as u32 as i32) as u64;
-                if base != canon {
-                    return Err(Refusal::MappingMismatch);
-                }
-                for i in 0..region.bytes.len() {
-                    let addr = canon.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
-                    if normalized.insert(addr, ()).is_some() {
-                        return Err(Refusal::Overlap);
-                    }
-                }
-            }
-        }
         if !domain.registers.is_sorted_by(|l, r| l.reg < r.reg)
-            || !domain.regions.is_sorted_by(|l, r| match (l.absolute_base(), r.absolute_base()) {
-                (Ok(a), Ok(b)) => a < b,
-                _ => l.span < r.span,
-            })
+            || !domain.regions.is_sorted_by(|l, r| l.span <= r.span)
         {
             return Err(Refusal::Invalid("noncanonical domain".into()));
         }
@@ -200,7 +178,6 @@ impl<'a> Task<'a> {
         let mut reads = Vec::new();
         for region in &domain.regions {
             region.validate().map_err(Refusal::Invalid)?;
-            let base = region.absolute_base()?;
             let span = region.span;
             if region.kind != RegionKind::MmioWrite {
                 reads.push(span);
@@ -211,10 +188,9 @@ impl<'a> Task<'a> {
             if r.interface.is_none() && matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) {
                 words.push(span);
                 for i in 0..region.bytes.len() {
-                    let addr = base.checked_add(i as u64).ok_or(Refusal::MappingMismatch)?;
+                    let displacement = span.displacement.checked_add(i as i64).ok_or(Refusal::MappingMismatch)?;
                     let out = Output::Memory(spec::MemoryWord {
-                        address: addr,
-                        width: Width::B8,
+                        span: ByteSpan { displacement, len: std::num::NonZeroU64::MIN, ..span },
                         endian: Endian::Little,
                     });
                     c.outputs.push((out, out));
@@ -225,36 +201,9 @@ impl<'a> Task<'a> {
         let mut requirements = guard(domain)?.conjuncts.into_vec();
         let range_guards = requirements.len();
         let observation = if let Some(i) = &r.interface {
-            c = stack_contract.unwrap_or_else(|| i.contract.clone());
-            if let Some(req) = &c.requires {
-                requirements.extend(req.conjuncts.iter().cloned());
-            }
-            requirements.extend(interface::argument_guards(binary, &c)?);
-            let mut observation = interface::observation_for(&c, domain, binary, r.program.machine())?;
-            if i.stack_return {
-                let bytes = c.regions[0].bytes.len() as u64;
-                let below = bytes
-                    - u64::from(
-                        r.program
-                            .stack_abi()
-                            .ok_or(Refusal::AbiMismatch)?
-                            .call_return_stack_adjust,
-                    );
-                let mut span = ByteSpan::absolute(0, bytes)?;
-                span.base = Base::EntrySp;
-                span.displacement = -(below as i64);
-                reads.push(span);
-                let home = u64::from(r.program.machine_body().ok_or(Refusal::AbiMismatch)?.home);
-                let above = std::num::NonZeroU64::new(bytes - below + home).ok_or(Refusal::AbiMismatch)?;
-                let window = ByteSpan { len: std::num::NonZeroU64::new(bytes + home).ok_or(Refusal::AbiMismatch)?, ..span };
-                observation.host.address = AddressRule::X86Canonical48;
-                observation.host.stack = StackPolicy::ReturnWindow { below, above };
-                requirements.extend([Requirement::NonWrapping(window), Requirement::Mapped { range: window, write: true },
-                    Requirement::StackCongruent, Requirement::ValidReturnToken]);
-                if let Some(len) = std::num::NonZeroU64::new(below) {
-                    writes.push(ByteSpan { len, ..span });
-                }
-            }
+            c = i.contract.clone();
+            requirements.extend(interface::entry_guards(binary, &c)?);
+            let observation = interface::observation_for(&c, domain, binary, r.program.machine())?;
             c.loops.clone_from(&r.loops);
             if !links.is_empty() {
                 c.calls = Some(Arc::new(plan.calls(&r.program, &c)?));
@@ -298,6 +247,9 @@ impl<'a> Task<'a> {
         if r.interface.is_none() && !links.is_empty() {
             c.calls = Some(Arc::new(plan.calls(&r.program, &c)?));
         }
+        if r.interface.is_none() && r.program.machine_body().is_some() {
+            c.machine = Some(r.program.clone());
+        }
         c.validate(binary, &model)?;
         let mut own = BTreeSet::new();
         for axiom in &r.premises {
@@ -312,16 +264,43 @@ impl<'a> Task<'a> {
             links,
             &premises.iter().map(|p| p.key()).collect::<Vec<_>>(),
         )?;
-        // Completion under `spec` proves each transfer fits entirely within one
-        // permitted region. Advertise the full permitted union, never a smaller
-        // payload-derived bound or unproved no-escape/lifetime/control property.
+        // These proposed bounds become evidence only after Task::check proves
+        // every original access, cut and return against them. Fixed targets
+        // alone are not authentic machine-return theorems.
+        let mut control = ControlEffect::Open;
+        if r.interface.is_some() && r.method != ExactMethod::ExactExhaustive {
+            let bounds = spec::producer_bounds(binary, &c)?;
+            reads = bounds.reads;
+            writes = bounds.writes;
+            for &reg in &c.preserved { entries.insert(reg, RegisterEffect::Preserve); }
+            if !matches!(c.binary_exit, spec::BinaryExit::Indirect(_))
+                && r.loops.iter().all(|l| l.variant.is_some())
+                && !c.calls.as_ref().is_some_and(|p| p.partial()) && premises.is_empty()
+                && c.regions.iter().all(|r| matches!(r.kind, spec::RegionKind::Ram | spec::RegionKind::ReadOnly))
+            {
+                let mut visited = BTreeSet::new();
+                let programs = c.calls.iter().flat_map(|p| p.bodies.programs().values());
+                for p in std::iter::once(&r.program).chain(programs) {
+                    visited.insert(p.entry());
+                    if let Origin::Machine(m) = p.origin() {
+                        for extent in &m.extents {
+                            for i in 0..extent.bytes.get() {
+                                let pc = extent.start.pc.checked_add(i).ok_or(Refusal::MappingMismatch)?;
+                                visited.insert(Address { pc, ..extent.start });
+                            }
+                        }
+                    }
+                }
+                control = ControlEffect::Closed(visited.into_iter().collect());
+            }
+        }
         let effects = Effects {
             reads: ByteFootprint::bounded(reads)?,
             writes: ByteFootprint::bounded(writes)?.into(),
             registers: RegisterEffects { entries },
             escape: EscapeEffect::MayCapture,
             lifetime: LifetimeEffect::MayRetire,
-            control: ControlEffect::Open,
+            control,
         };
         effects.validate(true)?;
         let termination =
@@ -334,7 +313,7 @@ impl<'a> Task<'a> {
             boundary: r.program.boundary(),
             finite: [match c.binary_exit {
                 spec::BinaryExit::Indirect(_) => FiniteExit::Indirect,
-                spec::BinaryExit::Return => FiniteExit::Return,
+                spec::BinaryExit::Return | spec::BinaryExit::MachineReturn => FiniteExit::Return,
             }]
             .into(),
             termination,
@@ -479,6 +458,14 @@ impl<'a> Task<'a> {
             multiply(1u128 << free.count_ones())?;
         }
         let cases = cases as u64;
+        // The byte enumerator skips inconsistent assignments to aliases.
+        // First prove that no admissible layout mixes backing policies;
+        // those are invalid contracts, not individual rejected samples.
+        if self.contract.dynamic_layout()
+            || self.contract.address_rule() == spec::AddressRule::MipsSignExtended32
+        {
+            spec::check_entry(&self.contract, &spec::solver_config(ExactLimits::default()))?;
+        }
         let mut case = spec::Case {
             registers: BTreeMap::new(),
             memory: domain.regions.iter().map(|r| vec![0; r.bytes.len()]).collect(),
@@ -509,7 +496,7 @@ impl<'a> Task<'a> {
                     }
                 }
             }
-            if !spec::entry_requires_hold(&self.contract, &case)? {
+            if self.contract.validate_case(&case).is_err() || !spec::entry_requires_hold(&self.contract, &case)? {
                 continue;
             }
             let (left, right) = spec::replay(
@@ -546,6 +533,9 @@ impl<'a> Task<'a> {
             obligation(ObligationKind::Frame, None, None),
             obligation(ObligationKind::Trace, None, None),
         ];
+        if matches!(self.statement.claim().effects.control, ControlEffect::Closed(_)) {
+            obligations.push(obligation(ObligationKind::Control, None, None));
+        }
         for link in &dependencies {
             for kind in [ObligationKind::Guard, ObligationKind::Projection] {
                 obligations.push(Obligation {
@@ -644,6 +634,7 @@ impl<'a> Task<'a> {
                         let mut segment = |case| {
                             for kind in [
                                 ObligationKind::Consecution,
+                                ObligationKind::Frame,
                                 ObligationKind::Postcondition,
                                 ObligationKind::Fault,
                                 ObligationKind::UncutCycle,
@@ -725,8 +716,8 @@ fn cut_value(value: spec::CutValue) -> Result<wire::CutValue, Refusal> {
         Entry(r) => wire::CutValue::Entry(r),
         Register(r) => wire::CutValue::Register(r),
         Param(i) => wire::CutValue::Param(u32::try_from(i).map_err(|_| Refusal::UnsupportedOperation)?),
-        Memory(w) => wire::CutValue::Memory(wire::MemoryWord::absolute(w.address, w.width, w.endian)?),
-        EntryMemory(w) => wire::CutValue::EntryMemory(wire::MemoryWord::absolute(w.address, w.width, w.endian)?),
+        Memory(w) => wire::CutValue::Memory(w),
+        EntryMemory(w) => wire::CutValue::EntryMemory(w),
     })
 }
 fn annotations(loops: &[spec::LoopAnnotation], store: &mut Store<'_>) -> Result<Vec<wire::Cut>, Refusal> {

@@ -718,7 +718,7 @@ fn compare_with_axioms_cli(
     };
     let mut stack_bytes = vec![Byte::ANY; stack_size];
     stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
-    let mut regions = vec![Region { base: stack_base, bytes: stack_bytes, kind: RegionKind::Ram }];
+    let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
     for spec in &o.ram {
         let (addr_str, len_str) = spec.split_once(':').ok_or("expected ADDR:BYTES for --ram")?;
         let hex = addr_str.strip_prefix("0x").or_else(|| addr_str.strip_prefix("0X")).unwrap_or(addr_str);
@@ -731,7 +731,7 @@ fn compare_with_axioms_cli(
         if !canonical_half(base, end) {
             return Err(format!("--ram region {spec} crosses or lies in the noncanonical 48-bit hole"));
         }
-        regions.push(Region { base, bytes: vec![Byte::ANY; len], kind: RegionKind::ObservedRam });
+        regions.push(Region::absolute(base, vec![Byte::ANY; len], RegionKind::ObservedRam)?);
     }
     // Map matching immutable read-only spans individually (within an aggregate
     // byte budget so stack + `.rodata` stay inside default `max_bytes`), using
@@ -748,16 +748,13 @@ fn compare_with_axioms_cli(
             continue;
         }
         let overlaps = regions.iter().any(|r| {
-            let r_end = r.base.saturating_add(r.bytes.len() as u64 - 1);
-            base <= r_end && r.base <= end
+            let start = r.absolute_base().expect("absolute comparison region");
+            let r_end = start.saturating_add(r.bytes.len() as u64 - 1);
+            base <= r_end && start <= end
         });
         if !overlaps {
             auto_ro_used += bytes.len();
-            regions.push(Region {
-                base,
-                bytes: bytes.into_iter().map(Byte::fixed).collect(),
-                kind: RegionKind::ReadOnly,
-            });
+            regions.push(Region::absolute(base, bytes.into_iter().map(Byte::fixed).collect(), RegionKind::ReadOnly)?);
         }
     }
     let mut obs_regs = std::collections::BTreeSet::new();

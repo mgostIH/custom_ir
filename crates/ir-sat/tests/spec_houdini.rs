@@ -74,6 +74,23 @@ fn an_accumulator_loop_proves_with_no_hand_written_invariant() -> Result<(), Str
 }
 
 #[test]
+fn sampling_skips_underflow_and_conjoins_relative_alias_masks() -> Result<(), String> {
+    use ir_sat::spec::{Base, Byte, ByteSpan, Region, RegionKind};
+    let span = ByteSpan { base: Base::EntryReg(RegId(1)), displacement: -1, len: std::num::NonZeroU64::MIN };
+    let alias = |value, free| Region { span, bytes: vec![Byte { value, free }], kind: RegionKind::Ram };
+    let c = Contract {
+        registers: [(RegId(0), range(8)), (RegId(1), WordInit::Full(Width::B32))].into(),
+        regions: vec![alias(0xa0, 0x0f), alias(5, 0xf0)],
+        binary_args: vec![Source::Register(RegId(0))], spec_args: vec![Source::Register(RegId(0))],
+        outputs: vec![(Output::Return(0), Output::Return(0))], ..Default::default()
+    };
+    let found = synthesize(&parse(DOUBLE)?, &parse(TWICE)?, &c, Default::default(), Default::default())?;
+    assert!(found.stats.cut_states > 0);
+    assert!(proof(&found.verdict).0);
+    Ok(())
+}
+
+#[test]
 fn failed_exit_recovers_a_modular_slope_from_consecutive_visits() -> Result<(), String> {
     let binary = parse(&DOUBLE.replace("2:bv32", "5:bv32").replace("bv32", "bv8"))?;
     let spec = parse("fn @scale(%n: bv8) -> bv8 {

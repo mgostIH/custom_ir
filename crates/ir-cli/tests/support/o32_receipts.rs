@@ -31,18 +31,10 @@ fn word(x: u64) -> Bits {
     Bits::from_u64(Width::B64, x)
 }
 fn ram(base: u64, n: usize) -> Region {
-    Region {
-        base,
-        kind: RegionKind::Ram,
-        bytes: vec![Byte::ANY; n],
-    }
+    Region::absolute(base, vec![Byte::ANY; n], RegionKind::Ram).expect("valid region")
 }
 fn cell(address: u64, width: Width) -> Output {
-    Output::Memory(MemoryWord {
-        address,
-        width,
-        endian: Endian::Big,
-    })
+    Output::Memory(MemoryWord::absolute(address, width, Endian::Big).expect("valid word"))
 }
 fn contract(regs: &[(u16, u64)], regions: Vec<Region>, out: Output, token: u64) -> Contract {
     Contract {

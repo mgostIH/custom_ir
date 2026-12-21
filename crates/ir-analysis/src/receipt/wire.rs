@@ -312,6 +312,7 @@ impl TryFrom<&Declaration> for Axiom {
         Ok(axiom)
     }
 }
+impl Copy for MemoryWord {}
 impl MemoryWord {
     pub fn absolute(address: u64, width: Width, endian: Endian) -> Result<Self, String> {
         let bits = width.bits();

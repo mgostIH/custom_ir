@@ -122,6 +122,36 @@ fn request(pc: u64, src: &str, method: ExactMethod) -> Request {
     Request::new(program, parse(RET).expect("parse return"), d, method).expect("valid request")
 }
 #[test]
+fn exhaustive_cannot_skip_a_possible_incompatible_layout() -> Result<(), Refusal> {
+    use ir_core::ast::Bits;
+    use spec::{Byte, Contract, WordInit};
+    let reg = RegId(0);
+    let pointer = |v| Bits::from_u64(Width::B32, v);
+    let mut c = Contract {
+        registers: [(reg, WordInit::range(pointer(0x1000), pointer(0x1001))?)].into(),
+        preserved: vec![reg],
+        regions: vec![
+            spec::Region::absolute(0x1000, vec![Byte::fixed(0)], spec::RegionKind::Ram)?,
+            spec::Region {
+                span: ByteSpan { base: Base::EntryReg(reg), displacement: 0, len: std::num::NonZeroU64::MIN },
+                bytes: vec![Byte::fixed(1)], kind: spec::RegionKind::Ram,
+            },
+        ],
+        ..Default::default()
+    };
+    let build = |c| Request::verification(request(0, RET, ExactExhaustive).program, parse(RET)?, c, ExactExhaustive);
+    // An incompatible value excludes a register assignment, not the domain.
+    let _valid = Package::new(&[build(c.clone())?]);
+    c.regions[1].bytes[0] = Byte::fixed(0);
+    c.regions[1].kind = spec::RegionKind::ReadOnly;
+    let dir = Package(std::env::temp_dir().join(format!("bad-layout-{}", std::process::id())));
+    fs::create_dir(&dir.0)?;
+    let error = publish(&dir.0, &[build(c)?]).expect_err("backing conflict is not a skipped assignment");
+    assert!(error.to_string().contains("incompatible"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn noncanonical_and_malformed_wide_register_domains_are_refused() {
     let mut r = request(4, RET, ExactSmtUnsat);
     // Wrong byte length for 128-bit register (15 instead of 16 bytes).
@@ -609,14 +639,14 @@ fn admitted_arguments_bind_replay_and_normal_projection() -> Result<(), Refusal>
     let root = request(0,src,ExactSatDrat);
     let run = |n| -> Result<_,Refusal> {
         let args = vec![Source::Constant(Bits::from_u64(Width::B8,n)), Source::Register(RegId(0)),
-            Source::Memory(MemoryWord { address: 16, width: Width::B16, endian: Endian::Big })];
+            Source::Memory(MemoryWord::absolute(16, Width::B16, Endian::Big).expect("valid word"))];
         let predicate = Predicate::check(std::sync::Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(
             parse("fn @ok(%x:bv8) -> bv1 { entry: %y:bv1 = eq %x,3:bv8\n ret %y }")?).expect("predicate")),
             Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]), Moment::Exit,
             &[(RegId(0), Width::B8)].into(), &[])?;
         let c = Contract { registers: [(RegId(0),WordInit::Fixed(Bits::from_u64(Width::B8,3)))].into(),
             binary_args: args.clone(), spec_args: args, postcondition: Some(predicate),
-            regions: vec![spec::Region { base: 16, bytes: vec![Byte::fixed(1),Byte::fixed(2)],kind: spec::RegionKind::Ram }],
+            regions: vec![spec::Region::absolute(16, vec![Byte::fixed(1),Byte::fixed(2)], spec::RegionKind::Ram).expect("valid region")],
             outputs: (0..3).map(|i|(Output::Return(i),Output::Return(i))).collect(), ..Default::default() };
         let package = Package::new(&[Request::verification(root.program.clone(),parse(src)?,c,ExactSatDrat)?]);
         let plan = session(&package.0, |_| Ok(root.program.clone()))?;

@@ -216,24 +216,12 @@ impl Fixture {
             ]
             .into(),
             regions: vec![
-                Region {
-                    base: sp,
-                    kind: RegionKind::Ram,
-                    bytes: stack,
-                },
-                Region {
-                    base: OBJECT,
-                    kind: RegionKind::Ram,
-                    bytes: vec![Byte::ANY; 16],
-                },
+                Region::absolute(sp, stack, RegionKind::Ram).expect("valid region"),
+                Region::absolute(OBJECT, vec![Byte::ANY; 16], RegionKind::Ram).expect("valid region"),
             ],
             binary_exit: BinaryExit::Indirect(at(self.resume)),
             outputs: vec![(
-                Output::Memory(MemoryWord {
-                    address: self.arg,
-                    width: Width::B32,
-                    endian: Endian::Little,
-                }),
+                Output::Memory(MemoryWord::absolute(self.arg, Width::B32, Endian::Little).expect("valid word")),
                 Output::Return(0),
             )],
             ..Default::default()

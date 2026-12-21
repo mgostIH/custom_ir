@@ -131,7 +131,7 @@ struct Range { width: u16, lo: Number, hi: Number }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JsonRegion {
-    base: Number,
+    base: Coordinate,
     kind: JsonKind,
     #[serde(default, deserialize_with = "present")] bytes: Option<Vec<ByteRun>>,
     #[serde(default, deserialize_with = "present")] from_rom: Option<Number>,
@@ -173,7 +173,32 @@ enum JsonOutput { Return(usize), Register(u16), Memory(JsonWord) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JsonWord { address: Number, width: u16, endian: JsonEndian }
+struct JsonWord { address: Coordinate, width: u16, endian: JsonEndian }
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Coordinate {
+    Absolute(Number),
+    Register { entry_reg: u16, #[serde(default)] displacement: i64 },
+    Stack { entry_sp: i64 },
+}
+impl Coordinate {
+    fn span(self, abi: GuestAbi, len: u64) -> Result<ir_sat::spec::ByteSpan, String> {
+        use ir_sat::spec::{Base, ByteSpan};
+        let len = std::num::NonZeroU64::new(len).ok_or("empty or wrapping interface region")?;
+        let (base, displacement) = match self {
+            Self::Absolute(n) => {
+                let mut a = n.get("memory address")?;
+                a.checked_add(len.get()-1).ok_or("empty or wrapping interface region")?;
+                if let Some(abi) = abi { a = ir_index::GuestDataAddr::span(abi, a, len.get())?.get(); }
+                (Base::Absolute(a), 0)
+            }
+            Self::Register { entry_reg, displacement } => (Base::EntryReg(RegId(entry_reg)), displacement),
+            Self::Stack { entry_sp } => (Base::EntrySp, entry_sp),
+        };
+        Ok(ByteSpan { base, displacement, len })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,7 +206,7 @@ enum JsonEndian { Le, Be }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum JsonExit { Return, Indirect(Indirect) }
+enum JsonExit { Return, MachineReturn, Indirect(Indirect) }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -229,6 +254,7 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
     }
     let binary_exit = match input.binary_exit {
         JsonExit::Return => BinaryExit::Return,
+        JsonExit::MachineReturn => BinaryExit::MachineReturn,
         JsonExit::Indirect(exit) => {
             let target = match exit {
                 Indirect::Gba(GbaExit { address, mode }) => entry_address(address.get("exit address")?, gba_mode(&mode)?)?,
@@ -295,7 +321,7 @@ fn cut_value(value: JsonCutValue, abi: GuestAbi) -> Result<CutValue, String> {
 pub(super) fn failure_record(f: &InvariantFailure, c:&Contract) -> Value {
     let state = |s:&Case| json!({
         "registers":s.registers.iter().map(|(r,b)|json!({"id":r.0,"value":format_bits(b)})).collect::<Vec<_>>(),
-        "memory":s.memory.iter().zip(&c.regions).map(|(data,r)|json!({"base":r.base,"bytes":format_bytes(data)})).collect::<Vec<_>>()
+        "memory":s.memory.iter().zip(&c.regions).map(|(data,r)|json!({"base":c.resolve(&f.inputs.registers,r.span).ok(),"bytes":format_bytes(data)})).collect::<Vec<_>>()
     });
     let cut = |v:&ir_sat::spec::CutState|json!({"header":v.header,"state":state(&v.state),
         "params":v.params.iter().map(format_bits).collect::<Vec<_>>()});
@@ -374,12 +400,9 @@ fn endian(endian: Endian) -> &'static str {
 
 fn word(JsonWord { address, width, endian }: JsonWord, abi: GuestAbi) -> Result<MemoryWord, String> {
     let width = word_width(width)?;
-    let mut address = address.get("memory address")?;
-    if let Some(abi) = abi {
-        address = ir_index::GuestDataAddr::span(abi, address, u64::from(width.bits()).div_ceil(8))?.get();
-    }
+    if !width.bits().is_multiple_of(8) { return Err("non-byte memory word".into()); }
     Ok(MemoryWord {
-        address, width,
+        span: address.span(abi, u64::from(width.bits()/8))?,
         endian: match endian { JsonEndian::Le => Endian::Little, JsonEndian::Be => Endian::Big },
     })
 }
@@ -429,7 +452,6 @@ fn format_bytes(bytes: &[u8]) -> String {
 fn region(
     JsonRegion { base, kind, bytes, from_rom }: JsonRegion, rom: Option<RomSpans<'_>>, budget: &mut usize, max_bytes: usize, abi: GuestAbi,
 ) -> Result<Region, String> {
-    let base = base.get("region base")?;
     let kind = match kind {
         JsonKind::Ram => RegionKind::Ram, JsonKind::ReadOnly => RegionKind::ReadOnly,
         JsonKind::ObservedRam => RegionKind::ObservedRam, JsonKind::MmioWrite => RegionKind::MmioWrite,
@@ -456,20 +478,16 @@ fn region(
             total.checked_add(len).ok_or_else(|| "region byte count overflows".to_owned())
         })?,
     };
-    len.checked_sub(1).and_then(|last| u64::try_from(last).ok())
-        .and_then(|last| base.checked_add(last)).ok_or("empty or wrapping interface region")?;
-    let base = match abi {
-        Some(abi) => ir_index::GuestDataAddr::span(abi, base, len as u64)?.get(),
-        None => base,
-    };
+    let span = base.span(abi, len as u64)?;
     *budget = budget.checked_sub(len)
-        .ok_or_else(|| format!("contract regions exceed the {max_bytes}-byte budget (--max-bytes) at the region at {base:#x}"))?;
+        .ok_or_else(|| format!("contract regions exceed the {max_bytes}-byte budget (--max-bytes) at {span:?}"))?;
     let mut data = Vec::new();
     data.try_reserve_exact(len).map_err(|error| format!("region is too large: {error}"))?;
     if from_rom.is_some() {
         let spans = rom.ok_or("\"from_rom\" needs the paired --elf and --rom (raw --rom, --guest-ir and --fixture have no matched immutable bytes)")?;
+        let ir_sat::spec::Base::Absolute(base) = span.base else { return Err("from_rom needs an absolute base".into()); };
         data.extend(immutable(spans, base, len)?.iter().map(|&byte| Byte::fixed(byte)));
-        return Ok(Region { base, kind, bytes: data });
+        return Ok(Region { span, kind, bytes: data });
     }
     for run in bytes {
         match run {
@@ -484,7 +502,7 @@ fn region(
             }
         }
     }
-    Ok(Region { base, kind, bytes: data })
+    Ok(Region { span, kind, bytes: data })
 }
 
 /// `len` bytes at `base` from one span of the image's immutable matched bytes.
@@ -531,9 +549,9 @@ pub(super) fn encode_witness(
         seed: seed.map(|seed| Number::Text(format!("{seed:#x}"))), case: item.case,
         inputs: CaseInputs {
             registers: item.inputs.registers.iter().map(|(&id, value)| CaseRegister { id: id.0, value: format_bits(value) }).collect(),
-            memory: item.inputs.memory.iter().zip(&contract.regions).map(|(bytes, region)| CaseRegion {
-                base: Number::Text(format!("{:#x}", region.base)), bytes: format_bytes(bytes),
-            }).collect(),
+            memory: item.inputs.memory.iter().zip(&contract.regions).map(|(bytes, region)| Ok(CaseRegion {
+                base: Number::Text(format!("{:#x}", contract.resolve(&item.inputs.registers, region.span)?)), bytes: format_bytes(bytes),
+            })).collect::<Result<_, String>>()?,
         },
         binary: observations(&item.binary_outputs), spec: observations(&item.spec_outputs),
     };
@@ -564,19 +582,20 @@ fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<Cas
         return Err("witness uses a different load view; match the original --assume-aligned-loads setting".into());
     }
     if witness.inputs.memory.len() != contract.regions.len() { return Err("witness region count does not match the contract".into()); }
-    let mut memory = Vec::with_capacity(contract.regions.len());
-    for (saved, region) in witness.inputs.memory.into_iter().zip(&contract.regions) {
-        let base = saved.base.get("witness region base")?;
-        if base != region.base { return Err(format!("witness region at {base:#x} does not match contract region at {:#x}", region.base)); }
-        let bytes = hex_bytes(&saved.bytes)?;
-        if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has the wrong byte count")); }
-        memory.push(bytes.collect::<Result<_, _>>()?);
-    }
     let mut registers = BTreeMap::new();
     for CaseRegister { id, value } in witness.inputs.registers {
         if registers.insert(RegId(id), parse_bits(&value)?).is_some() {
             return Err(format!("duplicate witness register {id}"));
         }
+    }
+    let mut memory = Vec::with_capacity(contract.regions.len());
+    for (saved, region) in witness.inputs.memory.into_iter().zip(&contract.regions) {
+        let base = saved.base.get("witness region base")?;
+        let expected = contract.resolve(&registers, region.span)?;
+        if base != expected { return Err(format!("witness region at {base:#x} does not match contract region at {expected:#x}")); }
+        let bytes = hex_bytes(&saved.bytes)?;
+        if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has the wrong byte count")); }
+        memory.push(bytes.collect::<Result<_, _>>()?);
     }
     let case = Case { registers, memory };
     contract.validate_case(&case)?;
@@ -646,7 +665,7 @@ mod tests {
             with(&format!(r#""regions":[{{"base":"{base}","kind":"{kind}","from_rom":{count}}}]"#))
         };
         let contract = decode(region("read_only", "0x08000101", 4).as_bytes(), Some(spans), BUDGET, None).expect("inside the span");
-        assert_eq!(contract.regions[0].base, 0x0800_0101);
+        assert_eq!(contract.regions[0].absolute_base().expect("absolute ROM"), 0x0800_0101);
         assert_eq!(contract.regions[0].bytes, [0x11, 0x12, 0x13, 0x14].map(Byte::fixed));
         assert_eq!(contract.regions[0].kind, RegionKind::ReadOnly);
         for (json, rom, expected) in [

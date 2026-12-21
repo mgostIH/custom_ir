@@ -62,16 +62,8 @@ fn verify_observes_cpu_stores_but_reads_physical_final_bytes_and_raw_inputs() ->
     };
     let spec = model(stores)?;
     let base = 0x0200_0000;
-    let word = MemoryWord {
-        address: base,
-        width: Width::B32,
-        endian: Endian::Little,
-    };
-    let initial = Source::Memory(MemoryWord {
-        address: base + 1,
-        width: Width::B8,
-        ..word
-    });
+    let word = MemoryWord::absolute(base, Width::B32, Endian::Little).expect("valid word");
+    let initial = Source::Memory(MemoryWord::absolute(base + 1, Width::B8, word.endian)?);
     let mut c = spec::Contract {
         binary_args: vec![initial.clone()],
         spec_args: vec![initial],
@@ -81,11 +73,7 @@ fn verify_observes_cpu_stores_but_reads_physical_final_bytes_and_raw_inputs() ->
         }),
         binary_bus: Bus::Gba,
         spec_bus: Bus::Gba,
-        regions: vec![Region {
-            base,
-            bytes: [0x10, 0x20, 0x30, 0x40].map(Byte::fixed).into(),
-            kind: RegionKind::ObservedRam,
-        }],
+        regions: vec![Region::absolute(base, [0x10, 0x20, 0x30, 0x40].map(Byte::fixed).into(), RegionKind::ObservedRam).expect("valid region")],
         outputs: vec![(Output::Memory(word), Output::Memory(word))],
         ..Default::default()
     };
@@ -156,11 +144,7 @@ const CROSS: &str = "fn @cross() -> (bv8,bv8) { entry:
 fn verify_requires_mapped_writable_transfers_and_the_prescribed_exit() -> Result<(), String> {
     let f = parse(CROSS)?;
     let mut c = spec::Contract {
-        regions: vec![Region {
-            base: 0x2000,
-            bytes: vec![Byte::fixed(0); 2],
-            kind: RegionKind::Ram,
-        }],
+        regions: vec![Region::absolute(0x2000, vec![Byte::fixed(0); 2], RegionKind::Ram).expect("valid region")],
         outputs: vec![
             (Output::Return(0), Output::Return(0)),
             (Output::Return(1), Output::Return(1)),

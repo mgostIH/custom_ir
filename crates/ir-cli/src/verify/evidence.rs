@@ -197,8 +197,16 @@ fn bus(b: Bus) -> &'static str {
         Bus::Gba => "gba",
     }
 }
+fn coordinate(span: ir_sat::spec::ByteSpan) -> Value {
+    use ir_sat::spec::Base;
+    match span.base {
+        Base::Absolute(a) => json!(a.checked_add_signed(span.displacement)),
+        Base::EntryReg(r) => json!({"entry_reg":r.0,"displacement":span.displacement}),
+        Base::EntrySp => json!({"entry_sp":span.displacement}),
+    }
+}
 fn word(w: MemoryWord) -> Value {
-    json!({"address":w.address,"width":w.width.bits(),"endian":match w.endian { ir_core::ast::Endian::Little=>"le",ir_core::ast::Endian::Big=>"be" }})
+    json!({"address":coordinate(w.span),"width":w.span.len.get()*8,"endian":match w.endian { ir_core::ast::Endian::Little=>"le",ir_core::ast::Endian::Big=>"be" }})
 }
 fn output(o: Output) -> Value {
     match o {
@@ -264,12 +272,13 @@ pub(super) fn contract(c: &Contract) -> Value {
             }})
         })
         .collect::<Vec<_>>();
-    let regions = c.regions.iter().map(|r| json!({"base":r.base,"kind":match r.kind {
+    let regions = c.regions.iter().map(|r| json!({"base":coordinate(r.span),"kind":match r.kind {
         RegionKind::Ram=>"ram", RegionKind::ObservedRam=>"observed_ram", RegionKind::ReadOnly=>"read_only", RegionKind::MmioWrite=>"mmio_write",
     },"bytes":byte_runs(&r.bytes)})).collect::<Vec<_>>();
     let mut value = json!({"registers":registers,"regions":regions,"preserved":c.preserved.iter().map(|r| r.0).collect::<Vec<_>>(),
         "binary_bus":bus(c.binary_bus),"spec_bus":bus(c.spec_bus),"binary_exit":match c.binary_exit {
-            BinaryExit::Return=>json!("return"), BinaryExit::Indirect(a)=>json!({"indirect":{"address":a.pc,"context":a.context.0}}),
+            BinaryExit::Return=>json!("return"), BinaryExit::MachineReturn=>json!("machine_return"),
+            BinaryExit::Indirect(a)=>json!({"indirect":{"address":a.pc,"context":a.context.0}}),
         },"binary_args":c.binary_args.iter().map(source).collect::<Vec<_>>(),"spec_args":c.spec_args.iter().map(source).collect::<Vec<_>>(),
         "outputs":c.outputs.iter().map(|&(b,s)| json!({"binary":output(b),"spec":output(s)})).collect::<Vec<_>>(),
         "loops":c.loops.iter().map(|l| json!({"header":l.header,"invariant":predicate(&l.invariant),

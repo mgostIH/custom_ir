@@ -38,6 +38,30 @@ fn range(width: Width, lo: u64, hi: u64) -> WordInit {
 }
 
 #[test]
+fn returning_to_block_zero_does_not_restore_the_entry_pointer() -> Result<(), String> {
+    use ir_sat::spec::{Base, ByteSpan};
+    let binary = parse("fn @twice() -> () {
+        entry:
+            %p:bv32 = read_reg[0,bv32]
+            write_mem[bv8,le,align=1] %p, 42:bv8
+            %next:bv32 = add %p,1:bv32
+            write_reg[0,bv32] %next
+            %again:bv1 = eq %p,0x1000:bv32
+            br_if %again,entry,done
+        done: ret
+    }")?;
+    let spec = parse("fn @result() -> bv8 { entry: ret 42:bv8 }")?;
+    let span = ByteSpan { base: Base::EntryReg(RegId(0)), displacement: 0, len: 2.try_into().expect("two bytes") };
+    let second = MemoryWord { span: ByteSpan { displacement: 1, len: std::num::NonZeroU64::MIN, ..span }, endian: Endian::Little };
+    let c = Contract {
+        registers: [(RegId(0), WordInit::Fixed(Bits::from_u64(Width::B32, 0x1000)))].into(),
+        regions: vec![Region { span, bytes: vec![Byte::fixed(0); 2], kind: RegionKind::Ram }],
+        outputs: vec![(Output::Memory(second), Output::Return(0))], ..Default::default()
+    };
+    prove(&binary, &spec, &c, Default::default())
+}
+
+#[test]
 fn one_bit_equivalence_and_model() -> Result<(), String> {
     let spec_text = "fn @spec(%x: bv1, %y: bv1) -> bv1 { entry: ret %y }";
     let spec = parse(spec_text)?;
@@ -90,16 +114,12 @@ fn symbolic_aliases_use_updated_ram_but_parameters_use_initial_bytes() -> Result
             write_mem[bv8, le, align=1] %ptr, %high
             ret %low
     }")?;
-    let source = MemoryWord { address: 0x1000, width: Width::B16, endian: Endian::Little };
-    let output = Output::Memory(MemoryWord { address: 0x1001, endian: Endian::Big, ..source });
+    let source = MemoryWord::absolute(0x1000, Width::B16, Endian::Little).expect("valid word");
+    let output = Output::Memory(MemoryWord::absolute(0x1001, source.width()?, Endian::Big)?);
     let args = vec![Source::Register(RegId(0)), Source::Memory(source)];
     let mut contract = Contract {
         registers: [(RegId(0), range(Width::B32, 0x1000, 0x1001))].into(),
-        regions: vec![Region {
-            base: 0x1000,
-            bytes: vec![Byte { value: 0x10, free: 0x0f }, Byte::ANY, Byte::ANY],
-            kind: RegionKind::Ram,
-        }],
+        regions: vec![Region::absolute(0x1000, vec![Byte { value: 0x10, free: 0x0f }, Byte::ANY, Byte::ANY], RegionKind::Ram).expect("valid region")],
         binary_args: args.clone(),
         spec_args: args,
         outputs: vec![(Output::Return(0), Output::Return(0)), (output, output)],
@@ -142,8 +162,8 @@ fn symbolic_mmio_presence_and_order_are_observable() -> Result<(), String> {
     let contract = Contract {
         registers: [(RegId(0), range(Width::B32, 0x3000, 0x3001))].into(),
         regions: vec![
-            Region { base: 0x3000, bytes: vec![Byte::ANY], kind: RegionKind::Ram },
-            Region { base: 0x3001, bytes: vec![Byte::fixed(0)], kind: RegionKind::MmioWrite },
+            Region::absolute(0x3000, vec![Byte::ANY], RegionKind::Ram).expect("valid region"),
+            Region::absolute(0x3001, vec![Byte::fixed(0)], RegionKind::MmioWrite).expect("valid region"),
         ],
         binary_args: vec![Source::Register(RegId(0))],
         spec_args: vec![Source::Register(RegId(0))],
@@ -185,9 +205,7 @@ fn gba_stores_record_cpu_address_and_require_declared_alignment() -> Result<(), 
     }")?;
     let contract = Contract {
         registers: [(RegId(0), range(Width::B32, 0x0200_4000, 0x0200_4001))].into(),
-        regions: vec![Region {
-            base: 0x0200_4000, bytes: vec![Byte::ANY; 2], kind: RegionKind::ObservedRam,
-        }],
+        regions: vec![Region::absolute(0x0200_4000, vec![Byte::ANY; 2], RegionKind::ObservedRam).expect("valid region")],
         binary_args: vec![Source::Register(RegId(0))],
         binary_bus: Bus::Gba,
         ..Contract::default()
@@ -314,8 +332,8 @@ fn unreachable_faults_do_not_prove_over_reachable_faults() -> Result<(), String>
 fn rejected_memory_operations_cannot_count_as_successful_returns() -> Result<(), String> {
     let mut contract = Contract {
         regions: vec![
-            Region { base: 0x1000, bytes: vec![Byte::fixed(0)], kind: RegionKind::ReadOnly },
-            Region { base: 0x1001, bytes: vec![Byte::fixed(0)], kind: RegionKind::MmioWrite },
+            Region::absolute(0x1000, vec![Byte::fixed(0)], RegionKind::ReadOnly).expect("valid region"),
+            Region::absolute(0x1001, vec![Byte::fixed(0)], RegionKind::MmioWrite).expect("valid region"),
         ],
         outputs: vec![(Output::Return(0), Output::Return(0))],
         ..Contract::default()
@@ -578,11 +596,7 @@ fn arms_that_fold_on_each_path_fold_when_merged() -> Result<(), String> {
     }")?;
     let spec = parse("fn @spec(%x: bv1, %v: bv64, %u: bv64) -> bv8 { entry: ret 0:bv8 }")?;
     let mut contract = arms_contract(Width::B64);
-    contract.regions = vec![Region {
-        base: 0xffff_ffff_ffff_fffd,
-        bytes: vec![Byte { value: 0, free: 0 }, Byte { value: 0, free: 0 }, Byte { value: 1, free: 0 }],
-        kind: RegionKind::ReadOnly,
-    }];
+    contract.regions = vec![Region::absolute(0xffff_ffff_ffff_fffd, vec![Byte { value: 0, free: 0 }, Byte { value: 0, free: 0 }, Byte { value: 1, free: 0 }], RegionKind::ReadOnly).expect("valid region")];
     prove(&binary, &spec, &contract, ExactLimits::default())
 }
 
@@ -614,7 +628,7 @@ fn merged_arms_only_a_solver_rules_out_still_verify() -> Result<(), String> {
             %byte: bv8 = read_mem[bv8, le, align=1] %at
             ret %byte")?;
     let mut contract = arms_contract(Width::B64);
-    contract.regions = vec![Region { base: u64::MAX, bytes: vec![Byte { value: 1, free: 0 }], kind: RegionKind::ReadOnly }];
+    contract.regions = vec![Region::absolute(u64::MAX, vec![Byte { value: 1, free: 0 }], RegionKind::ReadOnly).expect("valid region")];
     prove(&rom, &spec(1)?, &contract, ExactLimits::default())
 }
 
@@ -702,7 +716,7 @@ fn reachability_queries_witness_calls_and_accesses_and_stay_open_at_cuts() -> Re
     }}"));
     let contract = |hi: u64| Contract {
         registers: [(RegId(0), range(Width::B32, 0, hi))].into(),
-        regions: vec![Region { base: 0, bytes: vec![Byte::ANY; 0x40], kind: RegionKind::Ram }],
+        regions: vec![Region::absolute(0, vec![Byte::ANY; 0x40], RegionKind::Ram).expect("valid region")],
         ..Contract::default()
     };
     let limits = ExactLimits::default();

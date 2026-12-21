@@ -30,11 +30,7 @@ fn telemetry_records_stores_terms_and_counterexample_or_abort() -> Result<(), St
         registers: [(RegId(0), WordInit::range(Bits::from_u64(Width::B32, 0), Bits::from_u64(Width::B32, 0xff))?)]
             .into_iter()
             .collect(),
-        regions: vec![Region {
-            base: 0x2000,
-            bytes: vec![Byte::ANY; 4],
-            kind: RegionKind::Ram,
-        }],
+        regions: vec![Region::absolute(0x2000, vec![Byte::ANY; 4], RegionKind::Ram).expect("valid region")],
         spec_args: vec![Source::Register(RegId(0))],
         outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
         ..Contract::default()

@@ -1,5 +1,4 @@
-//! Strict x86 preflight. The receipt checker regenerates the affine frame and
-//! payload obligations from immutable machine windows on every admission.
+//! SysV normal-return verification over the unmodified live lift.
 use super::{
     Outcome, Result,
     cli::{Check, Options, StackEntry},
@@ -9,7 +8,7 @@ use ir_image::elf;
 use crate::inspect::executable::elf_symbol;
 use ir_core::provenance::Address;
 use ir_sat::{
-    receipt::stack_obligation,
+    receipt::bind_machine,
     spec::{ExactLimits, Verdict, exact},
 };
 use std::{io::Write, path::Path};
@@ -58,31 +57,40 @@ pub(super) fn run(
             claim.divisor, claim.min, claim.result, claim.divisor
         )?;
     }
-    let mut payload = contract.clone();
-    let binary = stack_obligation(&prepared.program, &spec, &mut payload, limits.max_bytes)?;
+    bind_machine(&prepared.program, &mut contract, limits.max_bytes)?;
+    let live = prepared.program.shared_original();
+    let binary = live.function();
     if let Some(record) = record {
         record["contract"] = evidence::contract(&contract);
         record["stack_return_adjust"] = arch_common::abi::SYSV.call_return_stack_adjust.into();
     }
-    let certificate = match exact(&binary, &spec, &payload, ExactLimits { drat: true, ..limits })? {
+    let verdict = exact(binary, &spec, &contract, ExactLimits { drat: true, ..limits }).map_err(|why| {
+        // Refine a failure diagnostic only. Static frame recovery never
+        // discharges a return or replaces an instruction in the proof.
+        match ir_analysis::frame::check_stack_return(binary, &arch_common::abi::SYSV) {
+            Err(frame) => format!("{frame}: {why}"),
+            Ok(_) => why,
+        }
+    })?;
+    let certificate = match verdict {
         Verdict::ProvedEquivalent { certificate } => certificate,
         Verdict::Counterexample(item) => {
             writeln!(
                 out,
-                "AbstractCountermodel: guest {:?}, spec {:?}",
+                "Counterexample: guest {:?}, spec {:?}",
                 item.binary_outputs, item.spec_outputs
             )?;
             if let Some(record) = record {
-                record["witness_provenance"] = "Abstract".into();
-                record["reason"] = "abstract_stack_return_payload_mismatch".into();
+                record["witness_provenance"] = "Replayed".into();
+                record["reason"] = "stack_return_output_mismatch".into();
             }
             return Ok(Outcome::NotProved);
         }
         Verdict::ProvedPartial { .. } | Verdict::InvariantFailed(_) | Verdict::DifferentialPassed { .. } => {
-            return Err("stack-return payload not proved".into());
+            return Err("stack return not proved".into());
         }
     };
-    let requests = proofs::package(Some(prepared), &binary, &spec, &contract, &certificate)?;
+    let requests = proofs::package(Some(prepared), binary, &spec, &contract, &certificate)?;
     proofs::publish([options.export_summary, proof_dir], &requests, out, record)?;
     *decision = evidence::VerificationResult::Total((&certificate).into(), Box::default());
     writeln!(

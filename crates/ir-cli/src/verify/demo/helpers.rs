@@ -159,7 +159,7 @@ impl<'a> ItemTable<'a> {
 
     pub(super) fn contract_regions(&self, contract: &mut Contract) {
         for (base, bytes) in self.regions() {
-            contract.regions.push(Region { base, bytes: fixed_bytes(bytes), kind: RegionKind::ReadOnly });
+            contract.regions.push(Region::absolute(base, fixed_bytes(bytes), RegionKind::ReadOnly).expect("valid region"));
         }
     }
 

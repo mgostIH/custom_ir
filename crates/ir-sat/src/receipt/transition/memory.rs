@@ -37,7 +37,7 @@ fn region_hit(s: &mut Terms, region: &spec::Region, p: Term, n: u64) -> Term {
     let Some(last) = (region.bytes.len() as u64).checked_sub(n) else {
         return s.ff();
     };
-    let start = s.bv_u64(region.base, 64);
+    let start = s.bv_u64(region.absolute_base().expect("resolved physical map"), 64);
     inside(s, p, start, last + 1)
 }
 fn canonical(s: &mut Terms, x: Term) -> Term {
@@ -48,9 +48,7 @@ fn canonical(s: &mut Terms, x: Term) -> Term {
 fn mips(s: &mut Terms, x: Term) -> (Term, Term) {
     let word = s.extract(x, 31, 0);
     let p = s.sext(word, 32);
-    let zero = s.zext(word, 32);
-    let (a, b) = (s.eq(p, x), s.eq(zero, x));
-    (p, s.or2(a, b))
+    (p, s.eq(p, x))
 }
 
 /// The four guards partition the CPU request. Unsupported / outside the
@@ -116,7 +114,11 @@ impl Engine<'_> {
         let nowrap = fits(s, p, n);
         let last = add(s, p, n - 1);
         let valid = match h.address {
-            AddressRule::GbaPhysical | AddressRule::Flat64 => s.tt(),
+            AddressRule::Flat64 => s.tt(),
+            AddressRule::GbaPhysical => {
+                let top = s.bv_u64(u32::MAX.into(), 64);
+                s.bvule(a, top)
+            }
             AddressRule::X86Canonical48 => {
                 let (lo, hi) = (canonical(s, p), canonical(s, last));
                 s.and2(lo, hi)
@@ -135,23 +137,24 @@ impl Engine<'_> {
         let mut fault = s.not(ok);
         let invalid = s.not(valid);
         let mut outside = s.and2(ok, invalid);
-        let mut permitted = s.ff();
+        let mut permitted = s.tt();
         let mut mmio = s.ff();
         let mut observed = s.ff();
-        for r in &self.map.regions {
-            let hit = region_hit(s, r, p, n);
-            if matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite) {
-                observed = s.or2(observed, hit)
+        for i in 0..n {
+            let at = add(s, p, i);
+            let mut covered = s.ff();
+            for r in &self.map.regions {
+                let hit = region_hit(s, r, at, 1);
+                if matches!(r.kind, RegionKind::ObservedRam | RegionKind::MmioWrite) {
+                    observed = s.or2(observed, hit);
+                }
+                if r.kind == RegionKind::MmioWrite { mmio = s.or2(mmio, hit); }
+                if !matches!((write, r.kind), (true, RegionKind::ReadOnly) | (false, RegionKind::MmioWrite)) {
+                    let pair = region_hit(s, r, at, 1 + u64::from(i + 1 < n));
+                    covered = s.or2(covered, pair);
+                }
             }
-            if r.kind == RegionKind::MmioWrite {
-                mmio = s.or2(mmio, hit)
-            }
-            if !matches!(
-                (write, r.kind),
-                (true, RegionKind::ReadOnly) | (false, RegionKind::MmioWrite)
-            ) {
-                permitted = s.or2(permitted, hit)
-            }
+            permitted = s.and2(permitted, covered);
         }
         if h.immutable_write == ImmutableWrite::RejectContractViolation {
             let rejected = s.not(permitted);
@@ -192,7 +195,9 @@ impl Engine<'_> {
         out: &mut Vec<Outcome>,
     ) -> Result<(Option<Term>, Option<Term>), Refusal> {
         let h = &self.plan.bodies.observation.host;
-        let a = low(&mut self.s, raw, 64);
+        let a = if h.address == AddressRule::MipsSignExtended32 && self.s.width(raw) == 32 {
+            self.s.sext(raw, 32)
+        } else { low(&mut self.s, raw, 64) };
         let write = value.is_some();
         let d = self.dispatch(a, access, write)?;
         let unsupported = self.s.and2(st.path, d.unsupported);

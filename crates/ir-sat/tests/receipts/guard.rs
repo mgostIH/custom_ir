@@ -135,7 +135,7 @@ fn binary_queries_use_the_live_owner_and_aggregate_invocation_limits() -> Result
     let checked = plan(&[leaf]);
     let mut c = Contract {
         registers: [(RegId(0),WordInit::Fixed(Bits::from_u64(Width::B8, 0)))].into(),
-        regions: vec![spec::Region { base: 16, kind: spec::RegionKind::Ram, bytes: vec![Byte::fixed(3)] }],
+        regions: vec![spec::Region::absolute(16, vec![Byte::fixed(3)], spec::RegionKind::Ram).expect("valid region")],
         outputs: vec![(Output::Register(RegId(0)), Output::Register(RegId(0)))],
         ..Default::default()
     };
@@ -157,7 +157,7 @@ fn binary_queries_use_the_live_owner_and_aggregate_invocation_limits() -> Result
     assert!(spec::replay(f,&parse(RET)?,&c,&case,2).is_err());
     let (a,b) = spec::replay(f,&parse(RET)?,&c,&case,3)?;
     assert_eq!(a,b);
-    c.regions[0].base = 32;
+    c.regions[0].span.base = Base::Absolute(32);
     assert!(spec::reachable_call(f,&c,limits).is_err());
     Ok(())
 }
@@ -743,11 +743,7 @@ fn weakening_does_not_promote_a_final_byte_to_trace_preservation() {
 #[test]
 fn scalar_compilation_captures_parallel_inputs_without_havoc() {
     let scalar = body("fn @pair(%x:bv8,%y:bv8) -> (bv8,bv8) {entry: ret %y,%x }");
-    let word = spec::MemoryWord {
-        address: 16,
-        width: Width::B8,
-        endian: ir_core::ast::Endian::Little,
-    };
+    let word = spec::MemoryWord::absolute(16, Width::B8, ir_core::ast::Endian::Little).expect("valid word");
     let compiled = compile_scalar(
         &scalar,
         &[spec::Source::Register(RegId(0)), spec::Source::Memory(word)],

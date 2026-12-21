@@ -366,6 +366,28 @@ fn closed_pipe() -> std::io::PipeWriter {
 }
 
 #[test]
+fn fixed_arm_exit_can_use_entry_sp_without_export() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fixed-entry-sp-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let (rom, spec, contract) = (dir.join("raw.gba"), dir.join("spec.ir"), dir.join("contract.json"));
+    // ldrb r0,[sp]; bx lr
+    let mut image = vec![0; 0x100];
+    image.extend([0xe5dd0000u32, 0xe12fff1e].into_iter().flat_map(u32::to_le_bytes));
+    std::fs::write(&rom, image)?;
+    std::fs::write(&spec, "fn @result() -> bv32 { entry: ret 42:bv32 }")?;
+    std::fs::write(&contract, serde_json::json!({
+        "registers": [{"id":13,"init":{"fixed":"0x02000000:bv32"}}, {"id":14,"init":{"fixed":"0x08000200:bv32"}}],
+        "regions": [{"base":{"entry_sp":0},"kind":"ram","bytes":[{"hex":"2a"}]}],
+        "binary_args":[], "spec_args":[], "outputs":[{"binary":{"register":0},"spec":{"return":0}}],
+        "binary_exit":{"indirect":{"address":"0x08000200","mode":"arm"}}, "binary_bus":"gba", "spec_bus":"flat"
+    }).to_string())?;
+    let out = custom_ir(&["verify", "--rom", rom.to_str().ok_or("rom")?, "--entry", "0x08000100", "--mode", "arm",
+        "--spec", spec.to_str().ok_or("spec")?, "--contract", contract.to_str().ok_or("contract")?, "--require", "exact-total"]);
+    std::fs::remove_dir_all(dir)?;
+    assert!(out.status.success(), "{} {}", text(&out.stdout), text(&out.stderr));
+    Ok(())
+}
+#[test]
 fn verify_exit_status_is_the_verdict_even_when_stdout_closes() {
     let dir = std::env::temp_dir().join(format!("custom-ir-verify-pipe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temporary directory");

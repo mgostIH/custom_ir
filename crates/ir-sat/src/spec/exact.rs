@@ -1,7 +1,6 @@
 //! Bounded symbolic execution of both sides into one word-level miter over `sat-smt`.
-//! Each modeled region is a byte array over 64-bit physical addresses: fixed bytes are a
-//! ROM table, free bits an overlaid unconstrained array. A symbolic address therefore
-//! costs lazy read-over-write and ROM lemmas instead of a mux per mapped byte.
+//! One invocation-entry map over 64-bit physical addresses, with statically
+//! disjoint immutable tables. A store changes every alias simultaneously.
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
@@ -32,8 +31,10 @@ const MAX_SYMBOLIC_WORK: usize = 32_000_000;
 /// mode instantiates eagerly.
 const DRAT_ROM_LIMIT: u64 = 1 << 16;
 type Registers = BTreeMap<RegId, Term>;
-/// One byte-array term per region (unused for write-only MMIO).
-type Memory = Vec<Term>;
+type Memory = Term;
+mod physical;
+mod producer;
+pub(crate) use producer::producer_bounds;
 
 pub(super) mod inductive;
 pub use inductive::{HoudiniOptions, HoudiniStats, Synthesis};
@@ -120,6 +121,16 @@ fn large_table(region: &Region) -> bool {
     region.kind == RegionKind::ReadOnly && region.bytes.len() >= 4096
 }
 
+pub(crate) fn solver_config(limits: ExactLimits) -> Config {
+    Config {
+        tick_limit: Some(limits.max_ticks),
+        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
+        exhaustive_limit: limits.exhaustive_limit,
+        term_limit: limits.max_terms,
+        ..Config::default()
+    }
+}
+
 fn miter(
     binary: &Function,
     spec: &Function,
@@ -128,28 +139,14 @@ fn miter(
     universal_tables: bool,
     mut telemetry: Option<&mut super::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
-    let config = Config {
-        tick_limit: Some(limits.max_ticks),
-        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
-        exhaustive_limit: limits.exhaustive_limit,
-        term_limit: limits.max_terms,
-        ..Config::default()
-    };
-    if contract.requires.is_some() {
-        let mut check = Engine::new(Solver::with_config(config.clone()), contract, None, false);
-        let (_, entry_domain) = check.entry_with_tables(false)?;
-        check.s.assert(entry_domain);
-        match check.s.check_sat() {
-            SolveResult::Unsat(_) => return Err("unsatisfiable entry precondition".into()),
-            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
-            SolveResult::Sat(_) => {}
-        }
-    }
+    let config = solver_config(limits);
+    check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     let mut retry_concrete = false;
     let mut drat_stats = DratStats::default();
     let result = (|| -> Result<Verdict, String> {
         let (entry, domain) = engine.entry_with_tables(universal_tables)?;
+        engine.prepare_frame(binary, &entry)?;
         let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
         let spec_summary = engine.run(spec, &entry, Side::Spec, limits)?;
         let s = &mut engine.s;
@@ -332,23 +329,8 @@ pub(super) fn miter_with_axioms(
     if declarations.values().any(|a| matches!(a, Axiom::External(_))) {
         return Err("ExternalTransition call-site binding is not supported in miter_with_axioms".into());
     }
-    let config = Config {
-        tick_limit: Some(limits.max_ticks),
-        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
-        exhaustive_limit: limits.exhaustive_limit,
-        term_limit: limits.max_terms,
-        ..Config::default()
-    };
-    if contract.requires.is_some() {
-        let mut check = Engine::new(Solver::with_config(config.clone()), contract, None, false);
-        let (_, entry_domain) = check.entry_with_tables(false)?;
-        check.s.assert(entry_domain);
-        match check.s.check_sat() {
-            SolveResult::Unsat(_) => return Err("unsatisfiable entry precondition".into()),
-            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
-            SolveResult::Sat(_) => {}
-        }
-    }
+    let config = solver_config(limits);
+    check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     engine.compare_mode = compare_mode;
     for (index, (&id, ax)) in declarations.iter().enumerate() {
@@ -377,6 +359,7 @@ pub(super) fn miter_with_axioms(
         }
     }
     let (entry, domain) = engine.entry_with_tables(false)?;
+    engine.prepare_frame(left, &entry)?;
     engine.active_axioms = contract.site_axioms.as_deref();
     engine.run_id = 0;
     let left_summary = engine.run(left, &entry, Side::Binary, limits)?;
@@ -590,13 +573,8 @@ fn query_binary<'a>(
     {
         return Err("exact mapped byte budget exhausted".into());
     }
-    let config = Config {
-        tick_limit: Some(limits.max_ticks),
-        gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
-        exhaustive_limit: limits.exhaustive_limit,
-        term_limit: limits.max_terms,
-        ..Config::default()
-    };
+    let config = solver_config(limits);
+    check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, watch, true);
     let (entry, domain) = engine.entry()?;
     let summary = engine.run(binary, &entry, Side::Binary, limits)?;
@@ -629,8 +607,9 @@ fn inconclusive(reason: Reason) -> String {
 struct Entry {
     registers: Registers,
     memory: Memory,
-    /// The unconstrained array behind each region's free bits.
-    free: Vec<Option<Term>>,
+    origin: Option<Term>,
+    /// The exact entry return token; never recovered from the mutated state.
+    token: Option<Term>,
 }
 
 impl Entry {
@@ -644,30 +623,50 @@ impl Entry {
             })
             .collect::<Result<_, String>>()?;
         // Unread free bytes take the array model's default, as in the model's own evaluation.
+        let origin = self.origin.map(|p| model.eval_bv(s, p).map(|v| v.low_u64()).ok_or("missing RAM origin"))
+            .transpose()?.unwrap_or(0);
+        let frozen_bytes = if contract.regions.len() > 1 {
+            contract
+                .frozen(&registers)
+                .ok()
+                .and_then(|f| f.physical_layout().ok())
+                .map(|(_, map)| map)
+        } else {
+            None
+        };
         let memory = contract
             .regions
             .iter()
-            .zip(&self.free)
-            .map(|(region, base)| {
-                let base = base.and_then(|b| model.array(b));
+            .map(|region| {
+                let start = contract.resolve(&registers, region.span)?;
+                let base = model.array(self.memory);
                 region
                     .bytes
                     .iter()
                     .enumerate()
                     .map(|(offset, byte)| {
-                        let fresh = base.map_or(0, |m| {
-                            let index = BvVal::from_u64(region.base + offset as u64, 64);
+                        let fallback = start
+                            .checked_add(offset as u64)
+                            .and_then(|addr| frozen_bytes.as_ref()?.get(&addr))
+                            .map_or(0, |(merged, _)| merged.value);
+                        let fresh = base.map_or(fallback, |m| {
+                            let index = BvVal::from_u64((start + offset as u64).wrapping_sub(origin), 64);
                             m.entries
                                 .get(&index)
                                 .or(m.default.as_ref())
-                                .map_or(0, |v| v.low_u64() as u8)
+                                .map_or(fallback, |v| v.low_u64() as u8)
                         });
-                        byte.value | (fresh & byte.free)
+                        Ok::<_, String>(byte.value | (fresh & byte.free))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, _>>()
             })
-            .collect();
-        Ok(Case { registers, memory })
+            .collect::<Result<Vec<_>, _>>()?;
+        let case = Case { registers, memory };
+        contract.validate_case(&case)?;
+        if !super::entry_requires_hold(contract, &case)? {
+            return Err("symbolic entry is not concretely realizable".into());
+        }
+        Ok(case)
     }
 }
 
@@ -705,7 +704,7 @@ impl State {
     }
 
     fn size(&self) -> usize {
-        self.values.len() + self.registers.len() + self.memory.len() + self.stores.len() + self.undef_flags.len()
+        self.values.len() + self.registers.len() + 1 + self.stores.len() + self.undef_flags.len()
     }
 
     /// Folds in `other`, which reached the same point along a disjoint path: each
@@ -724,10 +723,8 @@ impl State {
         for (id, ours) in &mut self.registers {
             merge(s, path, ours, other.registers[id]);
         }
-        for (ours, theirs) in self.memory.iter_mut().zip(other.memory) {
-            if *ours != theirs {
-                *ours = s.ite(path, theirs, *ours);
-            }
+        if self.memory != other.memory {
+            self.memory = s.ite(path, other.memory, self.memory);
         }
         for (ours, theirs) in self.stores.iter_mut().zip(other.stores) {
             merge(s, path, &mut ours.address, theirs.address);
@@ -890,8 +887,6 @@ struct Event {
 }
 
 struct Transfer {
-    access: Access,
-    write: Option<Term>,
     valid: Term,
     observed: Term,
     read: Option<Term>,
@@ -933,11 +928,31 @@ fn read_bytes(s: &mut Terms, array: Term, address: Term, len: usize, endian: End
     value.unwrap_or_else(|| s.bv_zero(8))
 }
 
-fn raw_word(s: &mut Terms, contract: &Contract, memory: &Memory, word: MemoryWord) -> Term {
-    let len = usize::from(word.width.bits() / 8);
-    let (region, _) = contract.locate(word.address, len).expect("validated raw location");
-    let address = s.bv_u64(word.address, 64);
-    read_bytes(s, memory[region], address, len, word.endian)
+/// Domain existence is independent of the bad formula (and of any stronger
+/// universal-ROM retry). A model must decode to one coherent concrete entry.
+pub(crate) fn check_entry(contract: &Contract, config: &Config) -> Result<(), String> {
+    if contract.requires.is_none() && !contract.dynamic_layout() && !contract.has_overlaps()
+        && contract.binary_exit != BinaryExit::MachineReturn && contract.address_rule() != super::AddressRule::MipsSignExtended32 {
+        // Independent, validated ranges and masked bytes have a constructive
+        // representative: all lower endpoints and all free bits clear.
+        return Ok(());
+    }
+    let mut check = Engine::new(Solver::with_config(config.clone()), contract, None, false);
+    let (entry, domain) = check.entry()?;
+    if !check.incompatible.is_empty() {
+        let overlap = check.s.or(&check.incompatible);
+        match check.s.check_sat_assuming(&[domain, overlap]) {
+            SolveResult::Sat(_) => return Err("incompatible overlapping physical policies".into()),
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Unsat(_) => {}
+        }
+    }
+    check.s.assert(domain);
+    match check.s.check_sat() {
+        SolveResult::Unsat(_) => Err("unsatisfiable entry precondition or physical layout".into()),
+        SolveResult::Unknown(reason) => Err(inconclusive(reason)),
+        SolveResult::Sat(model) => entry.decode(&check.s, &model, contract).map(drop),
+    }
 }
 
 fn equals_u64(s: &mut Terms, word: Term, value: u64) -> Term {
@@ -953,8 +968,13 @@ struct Engine<'a> {
     s: Solver,
     contract: &'a Contract,
     work: usize,
-    /// Regions whose array reads go through ROM tables.
-    tables: Vec<bool>,
+    windows: Vec<physical::Window>,
+    frozen: BTreeMap<super::ByteSpan, Term>,
+    entry_ram: Option<Term>,
+    coordinates: physical::Coordinates,
+    incompatible: Vec<Term>,
+    protected: Vec<Term>,
+    frame: Option<producer::Frame>,
     watch: Option<Watch>,
     /// A binary-only query: record the paths an unmodeled operation cuts, which it treats
     /// as open. A proof never succeeds on them and reads nothing more about them.
@@ -979,7 +999,13 @@ impl<'a> Engine<'a> {
             s,
             contract,
             work: MAX_SYMBOLIC_WORK,
-            tables: Vec::new(),
+            windows: Vec::new(),
+            frozen: BTreeMap::new(),
+            entry_ram: None,
+            coordinates: physical::Coordinates::default(),
+            incompatible: Vec::new(),
+            protected: Vec::new(),
+            frame: None,
             watch,
             open,
             undef_counter: 0,
@@ -1020,9 +1046,6 @@ impl<'a> Engine<'a> {
     }
 
     fn entry_with_tables(&mut self, universal: bool) -> Result<(Entry, Term), String> {
-        if self.contract.has_overlaps() {
-            return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
-        }
         let mut registers = Registers::new();
         let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
@@ -1043,35 +1066,8 @@ impl<'a> Engine<'a> {
             };
             registers.insert(reg, value);
         }
-        let (mut memory, mut free) = (Vec::new(), Vec::new());
-        for (i, region) in self.contract.regions.iter().enumerate() {
-            self.spend(region.bytes.len())?;
-            if universal && large_table(region) {
-                let a = self.s.declare_array(&format!("table{i}"), 64, 8);
-                memory.push(a);
-                free.push(None);
-                self.tables.push(false);
-                continue;
-            }
-            let values: Vec<u8> = region.bytes.iter().map(|b| b.value).collect();
-            let masks: Vec<u8> = region.bytes.iter().map(|b| b.free).collect();
-            let (array, base) = if masks.iter().all(|&m| m == 0) {
-                let values = self.s.add_rom(RomTable::new(region.base, values));
-                (self.s.rom_array(values, 64, None), None)
-            } else {
-                let base = self.s.declare_array(&format!("m{i}"), 64, 8);
-                if values.iter().all(|&v| v == 0) && masks.iter().all(|&m| m == 255) {
-                    (base, Some(base))
-                } else {
-                    let values = self.s.add_rom(RomTable::new(region.base, values));
-                    let masks = self.s.add_rom(RomTable::new(region.base, masks));
-                    (self.s.rom_array(values, 64, Some((masks, base))), Some(base))
-                }
-            };
-            self.tables.push(Some(array) != base);
-            memory.push(array);
-            free.push(base);
-        }
+        let memory = self.init_memory(&registers, &mut domain, universal)?;
+        let token = self.capture_return(&registers, memory, &mut domain)?;
         if let Some(requires) = &self.contract.requires {
             use crate::receipt::{Moment, Requirement, ValueSource};
             let one = self.s.bv_u64(1, 1);
@@ -1084,38 +1080,7 @@ impl<'a> Engine<'a> {
                                 *registers.get(reg).ok_or_else(|| format!("missing entry register r{} for precondition", reg.0))?
                             }
                             ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                                if let ir_analysis::receipt::Base::EntryReg(r) = range.base
-                                    && !matches!(self.contract.registers.get(&r), Some(super::WordInit::Fixed(_)))
-                                {
-                                    return Err(format!("non-fixed/symbolic entry base register r{} in exact precondition", r.0));
-                                }
-                                let fixed: BTreeMap<_, _> = self.contract.registers.iter().filter_map(|(&r, init)| {
-                                    match init {
-                                        super::WordInit::Fixed(b) => Some((r, b.clone())),
-                                        super::WordInit::Full(_) | super::WordInit::Range { .. } => None,
-                                    }
-                                }).collect();
-                                let rule = match self.contract.binary_bus {
-                                    super::Bus::Gba => ir_analysis::receipt::AddressRule::GbaPhysical,
-                                    super::Bus::Flat => ir_analysis::receipt::AddressRule::Flat64,
-                                };
-                                let base = Contract::resolve_frozen_span(&fixed, *range, rule)?;
-                                let width = range
-                                    .len
-                                    .get()
-                                    .checked_mul(8)
-                                    .and_then(|n| u16::try_from(n).ok())
-                                    .and_then(ast::Width::new)
-                                    .ok_or("invalid precondition byte span width")?;
-                                let len = usize::try_from(range.len.get()).map_err(|_| "precondition span too large")?;
-                                let (region_idx, _) = self
-                                    .contract
-                                    .locate(base, len)
-                                    .ok_or("unmapped precondition byte span")?;
-                                if self.contract.regions[region_idx].kind == RegionKind::MmioWrite {
-                                    return Err("precondition reads write-only MMIO region".into());
-                                }
-                                raw_word(&mut self.s, self.contract, &memory, super::MemoryWord { address: base, width, endian: *endian })
+                                self.raw_word(&registers, memory, MemoryWord { span: *range, endian: *endian })?
                             }
                             ValueSource::Constant(bits) => word::constant(&mut self.s, bits),
                             ValueSource::Register { when: Moment::Exit, .. }
@@ -1140,21 +1105,22 @@ impl<'a> Engine<'a> {
             Entry {
                 registers,
                 memory,
-                free,
+                origin: self.coordinates.origin,
+                token,
             },
             domain,
         ))
     }
 
     fn run(&mut self, function: &Function, entry: &Entry, side: Side, limits: ExactLimits) -> Result<Summary, String> {
-        let state = self.start(function, entry, side);
+        let state = self.start(function, entry, side)?;
         Ok(self
             .explore(function, 0, state, entry, side, limits, &[], &Default::default())?
             .0)
     }
 
     /// The state at `function`'s entry: its parameters bound to the contract sources.
-    fn start(&mut self, function: &Function, entry: &Entry, side: Side) -> State {
+    fn start(&mut self, function: &Function, entry: &Entry, side: Side) -> Result<State, String> {
         let c = self.contract;
         let args = match side {
             Side::Binary => &c.binary_args,
@@ -1168,21 +1134,21 @@ impl<'a> Engine<'a> {
                 let value = match source {
                     Source::Constant(bits) => word::constant(&mut self.s, bits),
                     Source::Register(id) => entry.registers[id],
-                    Source::Memory(word) => raw_word(&mut self.s, self.contract, &entry.memory, *word),
+                    Source::Memory(word) => self.raw_word(&entry.registers, entry.memory, *word)?,
                 };
-                (param.id, value)
+                Ok::<_, String>((param.id, value))
             })
-            .collect();
-        State {
+            .collect::<Result<_, _>>()?;
+        Ok(State {
             path: self.s.tt(),
             values,
             registers: entry.registers.clone(),
-            memory: entry.memory.clone(),
+            memory: entry.memory,
             stores: Vec::new(),
             undef_flags: Vec::new(),
             entropy_ordinals: BTreeMap::new(),
             dispatched: Vec::new(),
-        }
+        })
     }
 
     /// Explores `function` from the start of `block` in `state`: the exits' summary and
@@ -1317,7 +1283,13 @@ impl<'a> Engine<'a> {
                     Op::ReadMem(access) => {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let watched = self.watched(owner, (block, index));
-                        let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched)?;
+                        // Only the projected arm executes the synthetic scalar
+                        // prologue. Its reads must be mapped but are not reads
+                        // of the original producer (including the complement).
+                        let proof_read = block == 0 && invocation.as_ref().is_some_and(|inv|
+                            inv.projected != 0 && index < inv.binding.prologue_len);
+                        let producer = matches!(side, Side::Binary) && !proof_read;
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, None, watched, producer)?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         let value = transfer
@@ -1329,7 +1301,7 @@ impl<'a> Engine<'a> {
                         let address = state.operand(&mut self.s, &inst.args[0]);
                         let value = state.operand(&mut self.s, &inst.args[1]);
                         let watched = self.watched(owner, (block, index));
-                        let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched)?;
+                        let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched, matches!(side, Side::Binary))?;
                         state.path = self.s.and2(state.path, transfer.valid);
                         self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         let taken = self.s.and2(state.path, transfer.observed);
@@ -1351,6 +1323,9 @@ impl<'a> Engine<'a> {
                                 self.spend(work)?;
                             }
                             state.path = taken;
+                            let address = if c.address_rule() == super::AddressRule::MipsSignExtended32 && self.s.width(address) == 32 {
+                                self.s.sext(address, 32)
+                            } else { address };
                             state.stores.push(Event {
                                 access: *access,
                                 address,
@@ -1431,6 +1406,11 @@ impl<'a> Engine<'a> {
                         // Like floating point, an operation without a lowering ends the path
                         // unsuccessfully (an arm no input reaches, on a merged state); a
                         // binary-only query treats it as open.
+                        if let Op::Binary(op @ (Binary::Add | Binary::Sub)) = pure
+                            && let Some(value) = self.coordinates.affine(&mut self.s, *op, args[0], args[1]) {
+                            state.values.insert(inst.results[0].id, value);
+                            continue;
+                        }
                         let Ok(values) = word::lower(&mut self.s, pure, &args) else {
                             self.cut(&mut result, state.path);
                             continue 'path;
@@ -1476,6 +1456,11 @@ impl<'a> Engine<'a> {
                         self.finish(&mut result, state, returns, entry, side)?;
                     }
                 }
+                (ast::Term::IndirectJump { context, target }, BinaryExit::MachineReturn) => {
+                    let valid = self.machine_return(entry, &state, BlockId(block as u32), context, target)?;
+                    self.require_boundary(&mut result, &mut state, valid);
+                    self.finish(&mut result, state, &[], entry, side)?;
+                }
                 (ast::Term::IndirectJump { context, target }, BinaryExit::Indirect(expected)) => {
                     let context = state.operand(&mut self.s, context);
                     let target = state.operand(&mut self.s, target);
@@ -1487,7 +1472,7 @@ impl<'a> Engine<'a> {
                         if let Some((sp, entry_sp)) = inv.sp {
                             let after = state.registers.get(&sp).ok_or("missing return SP")?;
                             let after = *after;
-                            let Some(raw) = inv.binding.return_operand(BlockId(block as u32)) else {
+                            let Some(raw) = crate::receipt::return_operand(&inv.binding.program, BlockId(block as u32)) else {
                                 self.cut(&mut result, state.path);
                                 continue;
                             };
@@ -1546,7 +1531,7 @@ impl<'a> Engine<'a> {
                 (ast::Term::IndirectJump { .. }, BinaryExit::Return) if invocation.is_some() => {
                     self.cut(&mut result, state.path);
                 }
-                (ast::Term::Return(_), BinaryExit::Indirect(_))
+                (ast::Term::Return(_), BinaryExit::Indirect(_) | BinaryExit::MachineReturn)
                 | (ast::Term::IndirectJump { .. }, BinaryExit::Return)
                 | (ast::Term::TrapExit(_), _) => {}
                 (ast::Term::Call { context, target, continuation }, _) => {
@@ -1854,6 +1839,9 @@ impl<'a> Engine<'a> {
                         let mut child = self.fork(&state)?;
                         child.path = path;
                         let inv = Invocation { binding, sp, projected };
+                        let protect = matches!(boundary.return_boundary.map(|b| b.storage()),
+                            Some(arch_common::call::ReturnStorage::Stack { .. }));
+                        if protect { self.protected.push(sp.ok_or("missing call stack")?.1); }
                         let mut child_depths = depths.clone();
                         child_depths.step();
                         let (nested, _) = self.explore_invocation(
@@ -1869,6 +1857,7 @@ impl<'a> Engine<'a> {
                             child_depths,
                             remaining,
                         )?;
+                        if protect { self.protected.pop(); }
                         paths.clipped = self.s.or2(paths.clipped, nested.clipped);
                         result.unsupported = self.s.or2(result.unsupported, nested.unsupported);
                         result.calls.extend(nested.calls);
@@ -1890,7 +1879,7 @@ impl<'a> Engine<'a> {
     // Boundary probes are not machine accesses: never emit stores or watch hits.
     fn stack_token(&mut self, memory: &mut Memory, sp: Term, token: u64) -> Result<Term,String> {
         let slot = Access { width: ast::Width::B64, endian: Endian::Little, align: 1 };
-        let probe = self.transfer(memory,Bus::Flat,slot,sp,None,false)?;
+        let probe = self.transfer(memory,Bus::Flat,slot,sp,None,false,false)?;
         let Some(value) = probe.read else { return Ok(self.s.ff()) };
         let valid = equals_u64(&mut self.s,value,token);
         Ok(self.s.and2(probe.valid,valid))
@@ -1898,15 +1887,16 @@ impl<'a> Engine<'a> {
 
     fn stack_mapped(&mut self, sp: Term, size: u32) -> Result<Term,String> {
         self.spend(self.contract.regions.len() * size as usize)?;
+        let sp = self.coordinates.index(&mut self.s, sp);
         let s = &mut self.s;
         let mut mapped = s.tt();
         for offset in 0..size {
             let delta = s.bv_u64(u64::from(offset),64);
             let at = s.bvadd(sp,delta);
             let mut covered = s.ff();
-            for region in &self.contract.regions {
+            for (region, window) in self.contract.regions.iter().zip(&self.windows) {
                 if !matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) { continue; }
-                let base = s.bv_u64(region.base,64);
+                let base = window.index;
                 let len = s.bv_u64(region.bytes.len() as u64,64);
                 let index = s.bvsub(at,base);
                 let in_range = s.bvult(index,len);
@@ -1944,197 +1934,22 @@ impl<'a> Engine<'a> {
     }
 
     fn fork(&mut self, state: &State) -> Result<State, String> {
-        self.spend(state.values.len() + state.registers.len() + state.memory.len() + state.stores.len())?;
+        self.spend(state.values.len() + state.registers.len() + 1 + state.stores.len())?;
         Ok(state.clone())
-    }
-
-    fn transfer(
-        &mut self,
-        memory: &mut Memory,
-        bus: Bus,
-        access: Access,
-        address: Term,
-        write: Option<Term>,
-        watched: bool,
-    ) -> Result<Transfer, String> {
-        let len = usize::from(access.width.bits() / 8);
-        if write.is_some() {
-            self.telemetry.physical_store_bytes = self.telemetry.physical_store_bytes.saturating_add(len as u64);
-        }
-        self.spend(self.contract.regions.len() + len * 8)?;
-        let permits = |kind: RegionKind| match kind {
-            RegionKind::Ram | RegionKind::ObservedRam => true,
-            RegionKind::ReadOnly => write.is_none(),
-            RegionKind::MmioWrite => write.is_some(),
-        };
-        let none = self.s.ff();
-        let mut transfer = Transfer {
-            access,
-            write,
-            valid: none,
-            observed: none,
-            read: None,
-            touched: none,
-        };
-        if let Some(constant) = self.s.bv_value(address).cloned() {
-            let wide = constant.width() > 64 && !constant.extract(constant.width() - 1, 64).is_zero();
-            let constant = constant.low_u64();
-            if !wide
-                && let Ok(physical) = bus.physical(constant, access)
-                && let Some((region, _)) = self.contract.locate(physical, len)
-                && permits(self.contract.regions[region].kind)
-            {
-                transfer.valid = self.s.tt();
-                let end = physical.saturating_add(len as u64);
-                if watched && let Some(ranges) = self.watch.as_ref().map(|watch| watch.ranges.len()) {
-                    self.spend(ranges)?;
-                }
-                if watched
-                    && self
-                        .watch
-                        .as_ref()
-                        .is_some_and(|watch| watch.ranges.iter().any(|r| physical < r.end && end > r.start))
-                {
-                    transfer.touched = transfer.valid;
-                }
-                let at = self.s.bv_u64(physical, 64);
-                self.at(&mut transfer, memory, region, at, None);
-            }
-            return Ok(transfer);
-        }
-        if bus.physical(0, access).is_err() {
-            return Ok(transfer);
-        }
-        let s = &mut self.s;
-        let width = s.width(address);
-        let (address64, fits) = if width <= 64 {
-            (s.zext(address, 64 - width), s.tt())
-        } else {
-            let high = s.extract(address, width - 1, 64);
-            let zero = s.bv_zero(width - 64);
-            (s.extract(address, 63, 0), s.eq(high, zero))
-        };
-        // Flat transfers start at the (aligned) address. GBA also checks the CPU address,
-        // then transfers from the naturally aligned-down physical address.
-        let aligned = s.aligned(address, u64::from(access.align));
-        let physical = match bus {
-            Bus::Flat => address64,
-            Bus::Gba => {
-                let mask = s.bv_u64(!(len as u64 - 1), 64);
-                s.bvand(address64, mask)
-            }
-        };
-        let ok = s.and2(fits, aligned);
-        let candidates: Vec<(usize, u64, u64)> = self
-            .contract
-            .regions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                let last = r
-                    .base
-                    .checked_add(u64::try_from(r.bytes.len().checked_sub(len)?).ok()?)?;
-                permits(r.kind).then_some((i, r.base, last))
-            })
-            .collect();
-        // With a single candidate region, a transfer outside it kills the path anyway.
-        let single = candidates.len() == 1;
-        for (region, base, last) in candidates {
-            self.spend(1)?;
-            let s = &mut self.s;
-            let (lo, hi) = (s.bv_u64(base, 64), s.bv_u64(last, 64));
-            let above = s.bvule(lo, physical);
-            let below = s.bvule(physical, hi);
-            let hit = s.and(&[ok, above, below]);
-            if is_false(s, hit) {
-                continue;
-            }
-            transfer.valid = s.or2(transfer.valid, hit);
-            let guard = if single { None } else { Some(hit) };
-            self.at(&mut transfer, memory, region, physical, guard);
-        }
-        if watched && let Some(ranges) = self.watch.as_ref().map(|watch| watch.ranges.len()) {
-            self.spend(ranges.saturating_mul(4))?;
-        }
-        if watched && let Some(watch) = &self.watch {
-            // [p, p + len) meets [start, end) iff start - (len - 1) <= p <= end - 1.
-            let s = &mut self.s;
-            let mut overlaps = Vec::with_capacity(watch.ranges.len());
-            for r in &watch.ranges {
-                // No answer stands past the term limit: stop building there.
-                if s.terms().over_limit() {
-                    return Err(inconclusive(Reason::TermLimit));
-                }
-                let first = s.bv_u64(r.start.saturating_sub(len as u64 - 1), 64);
-                let last = s.bv_u64(r.end - 1, 64);
-                let above = s.bvule(first, physical);
-                let below = s.bvule(physical, last);
-                overlaps.push(s.and2(above, below));
-            }
-            let any = s.or(&overlaps);
-            transfer.touched = s.and2(transfer.valid, any);
-        }
-        Ok(transfer)
-    }
-
-    /// The transfer's effect on one region, conditional on `guard` (`None`: whenever the
-    /// transfer is valid).
-    fn at(&mut self, transfer: &mut Transfer, memory: &mut Memory, region: usize, physical: Term, guard: Option<Term>) {
-        let s = &mut self.s;
-        let (access, write) = (transfer.access, transfer.write);
-        let Region { base, bytes, kind } = &self.contract.regions[region];
-        let len = usize::from(access.width.bits() / 8);
-        let span = 64 - (bytes.len() as u64 - 1).leading_zeros();
-        let physical = if self.tables[region] && span < 64 {
-            // A valid transfer lies within the region, so only the offset's low bits
-            // matter. Keeping them alone gives ROM reads a small address domain.
-            let base = s.bv_u64(*base, 64);
-            let offset = s.bvsub(physical, base);
-            let offset = s.extract(offset, span.max(1) - 1, 0);
-            let offset = s.zext(offset, 64 - span.max(1));
-            s.bvadd(base, offset)
-        } else {
-            physical
-        };
-        let kind = *kind;
-        let Some(value) = write else {
-            let read = read_bytes(s, memory[region], physical, len, access.endian);
-            transfer.read = Some(match (transfer.read, guard) {
-                (Some(other), Some(hit)) => s.ite(hit, read, other),
-                (None, _) | (Some(_), None) => read,
-            });
-            return;
-        };
-        if matches!(kind, RegionKind::ObservedRam | RegionKind::MmioWrite) {
-            let hit = guard.unwrap_or_else(|| s.tt());
-            transfer.observed = s.or2(transfer.observed, hit);
-        }
-        if kind == RegionKind::MmioWrite {
-            return;
-        }
-        let mut array = memory[region];
-        for i in 0..len {
-            let shift = byte_shift(access.endian, len, i);
-            let byte = s.extract(value, shift + 7, shift);
-            let offset = s.bv_u64(i as u64, 64);
-            let at = s.bvadd(physical, offset);
-            array = s.store(array, at, byte);
-            self.telemetry.array_stores += 1;
-        }
-        memory[region] = match guard {
-            Some(hit) => s.ite(hit, array, memory[region]),
-            None => array,
-        };
     }
 
     fn finish(
         &mut self,
         summary: &mut Summary,
-        state: State,
+        mut state: State,
         returns: &[Operand],
         entry: &Entry,
         side: Side,
     ) -> Result<(), String> {
+        if matches!(side, Side::Binary) {
+            let frame = self.frame_holds(entry, state.memory);
+            state.path = self.s.and2(state.path, frame);
+        }
         if is_false(&self.s, state.path) {
             return Ok(());
         }
@@ -2152,7 +1967,7 @@ impl<'a> Engine<'a> {
                     Some(&value) => value,
                     None => return Ok(()),
                 },
-                Output::Memory(word) => raw_word(&mut self.s, self.contract, &state.memory, *word),
+                Output::Memory(word) => self.raw_word(&entry.registers, state.memory, *word)?,
             };
             values.push(value);
         }

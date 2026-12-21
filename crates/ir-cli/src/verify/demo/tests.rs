@@ -20,7 +20,7 @@ fn fixture_case(contract: &Contract) -> Case {
 }
 
 fn region_at<'a>(case: &'a mut Case, contract: &Contract, base: u64) -> &'a mut [u8] {
-    let index = contract.regions.iter().position(|region| region.base == base).expect("region base");
+    let index = contract.regions.iter().position(|region| region.absolute_base().ok() == Some(base)).expect("region base");
     &mut case.memory[index]
 }
 

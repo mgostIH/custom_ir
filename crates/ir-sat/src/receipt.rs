@@ -101,10 +101,10 @@ mod admit;
 mod bind;
 mod interface;
 mod stack;
-pub use stack::stack_obligation;
+pub use stack::bind_machine;
 pub mod frame;
 mod transition;
-pub(crate) use bind::{SiteBinding, stack_range_valid};
+pub(crate) use bind::{SiteBinding, return_operand, stack_range_valid};
 pub use bind::{BindingDecision, CallPlan, ControlClosure, PathPlan, PathSite, RamHost, RamPlan, Transition};
 pub(crate) use bind::RamActivation;
 pub(crate) use bind::PathState;
@@ -194,7 +194,7 @@ fn region(r: &wire::Region) -> Result<crate::spec::Region, Refusal> {
     use crate::spec;
     r.validate().map_err(Refusal::Invalid)?;
     Ok(spec::Region {
-        base: r.absolute_base()?,
+        span: r.span,
         bytes: r
             .bytes
             .iter()

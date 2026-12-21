@@ -34,6 +34,14 @@ pub enum Outcome {
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
+fn needs_live_gba(c: &ir_sat::spec::Contract) -> bool {
+    use ir_sat::spec::{Base, BinaryExit, Output, Source};
+    c.binary_exit == BinaryExit::MachineReturn
+        || c.regions.iter().any(|r| r.span.base == Base::EntrySp)
+        || c.binary_args.iter().chain(&c.spec_args).any(|s| matches!(s, Source::Memory(w) if w.span.base == Base::EntrySp))
+        || c.outputs.iter().flat_map(|(a, b)| [a, b]).any(|o| matches!(o, Output::Memory(w) if w.span.base == Base::EntrySp))
+}
+
 /// Run `custom-ir verify` with its arguments (after the subcommand name).
 pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome> {
     if args.iter().any(|arg| arg.as_ref() == "--scaffold-contract") {
@@ -113,9 +121,8 @@ fn execute(
         contract: contract_path,
     } = &options.input
     {
-        // Route x86-64 ELF64 normal-return contracts through the affine
-        // return-slot obligation checker regardless of output/diagnostic flags
-        // (`--export-summary`, `--proof-dir`, `--counterexample`, etc.).
+        // Retain the scalar ELF proof-reporting path; both routes use the
+        // same live return contract and physical memory semantics.
         let use_stack_return = matches!(options.check, Check::Exact { .. })
             && options.callee_summary.is_none()
             && options.axioms.is_none()
@@ -183,9 +190,13 @@ fn execute(
                     )?;
                     writeln!(out, "View: {layer}{view}")?;
                     let at = load::elf_entry(&cartridge, entry, mode)?;
-                    let prepared = package
+                    let machine = needs_live_gba(&contract);
+                    let prepared = package.or_else(|| machine.then_some(None))
                         .map(|dir| export::prepare(&cartridge, at, dir, options.lift_budget))
                         .transpose()?;
+                    if aligned && (machine || prepared.is_some()) {
+                        return Err("machine return requires the lossless lift".into());
+                    }
                     let binary = match &prepared {
                         Some(p) => p.program.original().function().clone(),
                         None => load::elf_guest(&load::executable_map(&cartridge)?, at, aligned, options.lift_budget)?,
@@ -216,9 +227,7 @@ fn execute(
                     let raw = load::read_elf(pe)?;
                     let image = ir_image::pe::Executable::load(&raw, None)?;
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::WIN64))?;
-                    if contract.binary_exit == ir_sat::spec::BinaryExit::Return {
-                        return Err("PE32+ normal stack return requires BinaryExit::MachineReturn (Phase 56.4); use an explicit indirect exit target for now".into());
-                    }
+
                     let at = match entry {
                         cli::StackEntry::Symbol(name) => crate::inspect::executable::pe_symbol(&image, name)?,
                         cli::StackEntry::Pc(pc) => {
@@ -263,7 +272,14 @@ fn execute(
                     };
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;
-                    (contract, load::guest(guest, aligned, options.lift_budget)?, None, None)
+                    if abi.is_some() && needs_live_gba(&contract) {
+                        if aligned { return Err("machine return requires the lossless lift".into()); }
+                        let program = load::raw_program(guest, options.lift_budget)?;
+                        let binary = program.original().function().clone();
+                        (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None)
+                    } else {
+                        (contract, load::guest(guest, aligned, options.lift_budget)?, None, None)
+                    }
                 }
             };
             (binary, spec, contract, demo::SamplePlan::Default, summary, axiom_ctx)
@@ -376,7 +392,8 @@ fn execute(
         )?;
     }
     if let Some(prepared) = &summary {
-        contract.regions.sort_by_key(|r| r.base);
+        receipt::bind_machine(&prepared.program, &mut contract, options.max_bytes)?;
+        contract.regions.sort_by_key(|r| r.span);
         if let Some(plan) = &prepared.admitted {
             let calls = plan.calls(&prepared.program, &contract)?;
             if calls.decisions().next().is_none() {
@@ -412,7 +429,7 @@ fn execute(
                     ir_sat::spec::WordInit::Fixed(x) => contract
                         .regions
                         .iter()
-                        .find(|r| r.base.checked_add(r.bytes.len() as u64) == Some(x.low_u64())),
+                        .find(|r| r.absolute_base().ok().and_then(|b| b.checked_add(r.bytes.len() as u64)) == Some(x.low_u64())),
                     ir_sat::spec::WordInit::Full(_) | ir_sat::spec::WordInit::Range { .. } => None,
                 })
                 .map_or(0, |r| r.bytes.len() as u64);

@@ -242,7 +242,7 @@ fn helper_state(contract: &mut Contract, entry: u64, stack: usize, clobbers: &[R
     fixed(contract, PC, entry);
     contract.registers.insert(T, WordInit::Fixed(Bits::from_u64(Width::B1, 1)));
     contract.preserved.extend((1..=12).map(RegId).chain([LR, T]).filter(|r| !clobbers.contains(r)));
-    contract.regions.push(Region { base: STACK_TOP - stack as u64, bytes: vec![Byte::ANY; stack], kind: RegionKind::Ram });
+    contract.regions.push(Region::absolute(STACK_TOP - stack as u64, vec![Byte::ANY; stack], RegionKind::Ram).expect("valid region"));
 }
 
 pub(super) fn fixture_rom(elf: &Elf<'_>) -> Result<Vec<u8>, String> {
@@ -273,7 +273,7 @@ fn range(contract: &mut Contract, register: RegId, hi: u64) {
 }
 
 fn memory(address: u64, width: Width) -> MemoryWord {
-    MemoryWord { address, width, endian: Endian::Little }
+    MemoryWord::absolute(address, width, Endian::Little).expect("valid word")
 }
 
 fn fixed_bytes(bytes: &[u8]) -> Vec<Byte> {
@@ -282,7 +282,7 @@ fn fixed_bytes(bytes: &[u8]) -> Vec<Byte> {
 
 fn private_stack(contract: &mut Contract, callee_saved: &[RegId]) {
     let bytes = (callee_saved.len() + 1) * 4; // Callee-saved spills and the saved Thumb link.
-    contract.regions.push(Region { base: STACK_TOP - bytes as u64, bytes: vec![Byte::ANY; bytes], kind: RegionKind::Ram });
+    contract.regions.push(Region::absolute(STACK_TOP - bytes as u64, vec![Byte::ANY; bytes], RegionKind::Ram).expect("valid region"));
     for &register in callee_saved {
         range(contract, register, u64::from(u32::MAX));
         contract.preserved.push(register);
@@ -322,15 +322,15 @@ fn camera(
         return Err(format!("{name} literal does not name a four-byte aligned GBA RAM gSaveBlock1Ptr cell"));
     }
     contract.regions.extend([
-        Region { base: literal, bytes: fixed_bytes(bytes), kind: RegionKind::ReadOnly },
-        Region { base: cell_address, bytes: fixed_bytes(&(SAVE as u32).to_le_bytes()), kind: RegionKind::ReadOnly },
+        Region::absolute(literal, fixed_bytes(bytes), RegionKind::ReadOnly).expect("valid region"),
+        Region::absolute(cell_address, fixed_bytes(&(SAVE as u32).to_le_bytes()), RegionKind::ReadOnly).expect("valid region"),
     ]);
     let output_addresses = if matches!(demo, Demo::GetCamera) {
         fixed(contract, RegId(0), OUT_X);
         fixed(contract, RegId(1), OUT_Y);
-        contract.regions.push(Region { base: SAVE, bytes: vec![Byte::ANY; 4], kind: RegionKind::ReadOnly });
+        contract.regions.push(Region::absolute(SAVE, vec![Byte::ANY; 4], RegionKind::ReadOnly).expect("valid region"));
         for base in [OUT_X, OUT_Y] {
-            contract.regions.push(Region { base, bytes: vec![Byte::ANY; 2], kind: RegionKind::ObservedRam });
+            contract.regions.push(Region::absolute(base, vec![Byte::ANY; 2], RegionKind::ObservedRam).expect("valid region"));
         }
         contract.spec_args = vec![
             Source::Register(RegId(0)), Source::Register(RegId(1)),
@@ -340,7 +340,7 @@ fn camera(
     } else {
         range(contract, RegId(0), u64::from(u16::MAX));
         range(contract, RegId(1), u64::from(u16::MAX));
-        contract.regions.push(Region { base: SAVE, bytes: vec![Byte::ANY; 4], kind: RegionKind::ObservedRam });
+        contract.regions.push(Region::absolute(SAVE, vec![Byte::ANY; 4], RegionKind::ObservedRam).expect("valid region"));
         contract.spec_args = vec![Source::Constant(word(SAVE)), Source::Register(RegId(0)), Source::Register(RegId(1))];
         [SAVE, SAVE + 2]
     };
@@ -355,7 +355,7 @@ fn checksum(contract: &mut Contract, entry: u64) {
     helper_state(contract, entry, 8, CHECKSUM_CLOBBERS);
     fixed(contract, R0, BUFFER);
     range(contract, R1, MAX_LENGTH as u64);
-    contract.regions.push(Region { base: BUFFER, bytes: vec![Byte::ANY; MAX_LENGTH], kind: RegionKind::ReadOnly });
+    contract.regions.push(Region::absolute(BUFFER, vec![Byte::ANY; MAX_LENGTH], RegionKind::ReadOnly).expect("valid region"));
     contract.spec_args = vec![Source::Register(RegId(0)), Source::Register(RegId(1))];
     contract.outputs.push((Output::Register(RegId(0)), Output::Return(0)));
 }
@@ -370,7 +370,7 @@ fn search(contract: &mut Contract, aligned: bool) {
         for row in bytes.as_chunks_mut::<ROW_SIZE>().0 {
             row[..5].fill(Byte::ANY);
         }
-        contract.regions.push(Region { base: TABLE, bytes, kind: RegionKind::ReadOnly });
+        contract.regions.push(Region::absolute(TABLE, bytes, RegionKind::ReadOnly).expect("valid region"));
         TABLE
     } else {
         fixed(contract, X, 0x1234);
@@ -380,7 +380,7 @@ fn search(contract: &mut Contract, aligned: bool) {
         // then rotates it by 8 in bv32. The sequential spec reads 0x1234.
         let mut bytes = vec![Byte::fixed(0); 1 + ROW_SIZE];
         bytes[..5].copy_from_slice(&[0x9a, 0x34, 0x12, 0x78, 0x56].map(Byte::fixed));
-        contract.regions.push(Region { base: TABLE, bytes, kind: RegionKind::ReadOnly });
+        contract.regions.push(Region::absolute(TABLE, bytes, RegionKind::ReadOnly).expect("valid region"));
         TABLE + 1
     };
     let mut events = [Byte::fixed(0); 20];
@@ -389,8 +389,8 @@ fn search(contract: &mut Contract, aligned: bool) {
     let mut map = [Byte::fixed(0); 8];
     map[4..8].copy_from_slice(&(EVENTS as u32).to_le_bytes().map(Byte::fixed));
     contract.regions.extend([
-        Region { base: MAP, bytes: map.to_vec(), kind: RegionKind::ReadOnly },
-        Region { base: EVENTS, bytes: events.to_vec(), kind: RegionKind::ReadOnly },
+        Region::absolute(MAP, map.to_vec(), RegionKind::ReadOnly).expect("valid region"),
+        Region::absolute(EVENTS, events.to_vec(), RegionKind::ReadOnly).expect("valid region"),
     ]);
     private_stack(contract, &[RegId(4), RegId(5), RegId(6), RegId(7)]);
     contract.spec_args = vec![
