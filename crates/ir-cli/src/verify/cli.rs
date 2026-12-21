@@ -16,6 +16,8 @@ Choose one source:\n\
   --elf GAME.elf --rom GAME.gba (--symbol NAME | --entry ADDRESS) [--mode arm|thumb]\n\
                                            independently checked ELF/ROM pair\n\
   --elf FILE --symbol NAME                 x86-64 ELF leaf receipt; requires --export-summary\n\
+  --pe FILE (--symbol NAME | --entry ADDR) Win64 PE32+ receipt target\n\
+  --n64 FILE --entry ADDRESS               N64 O32 ROM receipt target\n\
   --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
                                            raw GBA ROM, absolute Game Pak address\n\
   --fixture                                built-in Thumb adds r0,#1; bx lr\n\
@@ -75,6 +77,8 @@ pub(super) enum Guest<'a> {
     Ir(&'a Path),
     Elf { elf: &'a Path, rom: &'a Path, entry: ElfEntry<'a>, mode: Option<ContextId> },
     StackElf { elf: &'a Path, entry: StackEntry<'a> },
+    Pe { pe: &'a Path, entry: StackEntry<'a> },
+    N64 { n64: &'a Path, entry: u64 },
     Raw { rom: &'a Path, entry: ir_index::GuestCodePc },
     Fixture,
 }
@@ -123,7 +127,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if matches!(args, [only] if matches!(only.as_ref(), "--help" | "-h")) { return Ok(None); }
     let mut args = args.iter().map(AsRef::as_ref).peekable();
     let mut seen = BTreeSet::new();
-    let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
+    let (mut guest_ir, mut spec, mut contract, mut elf, mut rom, mut pe, mut n64) = (None, None, None, None, None, None, None);
     let mut real_dir = None;
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
@@ -154,6 +158,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--spec" => spec = Some(Path::new(value()?)),
             "--contract" => contract = Some(Path::new(value()?)),
             "--elf" => elf = Some(Path::new(value()?)),
+            "--pe" => pe = Some(Path::new(value()?)),
+            "--n64" => n64 = Some(Path::new(value()?)),
             "--rom" => rom = Some(Path::new(value()?)),
             "--entry" => entry = Some(guest_entry(value()?)?),
             "--mode" => mode = Some(gba_mode(value()?)?),
@@ -205,7 +211,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
     let real = seen.contains("--real").then_some(crate::image_bytes::real_dir(real_dir, checkout)?);
     let input = if let Some(name) = demo {
-        if guest_ir.is_some() || spec.is_some() || contract.is_some() || elf.is_some() || rom.is_some()
+        if guest_ir.is_some() || spec.is_some() || contract.is_some() || elf.is_some() || pe.is_some() || n64.is_some() || rom.is_some()
             || entry.is_some() || symbol.is_some() || mode.is_some() || fixture
         {
             return Err("--demo supplies its own guest, spec, and contract".into());
@@ -215,32 +221,40 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         if real.is_some() || mutant || inductive || entry_range.is_some() || seen.contains("--extra-results") {
             return Err("--real, --mutant, --inductive, --entry-range and --extra-results require --demo".into());
         }
-        let (entry, mode) = match (&elf, &rom, entry, mode) {
-            (Some(_), None, Some(sel), None) => (Some(sel), None),
+        let (entry, mode) = match (&elf, &pe, &n64, &rom, entry, mode) {
+            (Some(_), None, None, None, Some(sel), None)
+            | (None, Some(_), None, None, Some(sel), None)
+            | (None, None, Some(_), None, Some(sel), None) => (Some(sel), None),
             _ => {
                 let (site, resolved_mode) = resolve_entry(entry, mode)?;
                 (site.map(|s| s.selector()), resolved_mode)
             }
         };
-        let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
-            (Some(path), None, None, None, None, None, false) => {
+        let guest = match (guest_ir, elf, pe, n64, rom, entry, symbol, mode, fixture) {
+            (Some(path), None, None, None, None, None, None, None, false) => {
                 if aligned || seen.contains("--lift-budget") {
                     return Err("lift options cannot change a supplied --guest-ir".into());
                 }
                 Guest::Ir(path)
             }
-            (None, Some(elf), Some(rom), None, Some(name), mode, false) =>
+            (None, Some(elf), None, None, Some(rom), None, Some(name), mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Symbol(name), mode },
-            (None, Some(elf), Some(rom), Some(sel), None, mode, false) =>
+            (None, Some(elf), None, None, Some(rom), Some(sel), None, mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Address(ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?), mode },
-            (None, Some(elf), None, None, Some(symbol), None, false) =>
+            (None, Some(elf), None, None, None, None, Some(symbol), None, false) =>
                 Guest::StackElf { elf, entry: StackEntry::Symbol(symbol) },
-            (None, Some(elf), None, Some(sel), None, None, false) =>
+            (None, Some(elf), None, None, None, Some(sel), None, None, false) =>
                 Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) },
-            (None, None, Some(rom), Some(sel), None, Some(_), false) =>
+            (None, None, Some(pe), None, None, None, Some(symbol), None, false) =>
+                Guest::Pe { pe, entry: StackEntry::Symbol(symbol) },
+            (None, None, Some(pe), None, None, Some(sel), None, None, false) =>
+                Guest::Pe { pe, entry: StackEntry::Pc(sel.pc) },
+            (None, None, None, Some(n64), None, Some(sel), None, None, false) =>
+                Guest::N64 { n64, entry: sel.pc },
+            (None, None, None, None, Some(rom), Some(sel), None, Some(_), false) =>
                 Guest::Raw { rom, entry: ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?.code() },
-            (None, None, None, None, None, None, true) => Guest::Fixture,
-            _ => return Err("choose --guest-ir, --elf with --rom and one --symbol/--entry, x86-64 --elf with one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
+            (None, None, None, None, None, None, None, None, true) => Guest::Fixture,
+            _ => return Err("choose --guest-ir, --elf with --rom and one --symbol/--entry, x86-64 --elf with one --symbol/--entry, --pe with one --symbol/--entry, --n64 with --entry, raw --rom with --entry and --mode, or --fixture".into()),
         };
         let spec = spec.ok_or("--spec is required")?;
         let contract = contract.ok_or("--contract is required; input state is never implicit")?;
@@ -283,14 +297,14 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if (houdini || trace_obligations) && !matches!(check, Check::Exact { .. }) {
         return Err("--houdini and --trace-obligations require --sat".into());
     }
-    let stack_elf = matches!(input, Input::Files { guest: Guest::StackElf { .. }, .. });
+    let stack_elf = matches!(input, Input::Files { guest: Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. }, .. });
     if stack_elf && aligned {
-        return Err("x86-64 ELF verification does not accept --assume-aligned-loads".into());
+        return Err("ELF/PE/N64 verification does not accept --assume-aligned-loads".into());
     }
     if export_summary.is_some() {
         if aligned { return Err("--export-summary requires the lossless lift".into()); }
-        if !matches!(input,Input::Demo { real:Some(_),mutant:false,.. } | Input::Files { guest:Guest::Elf { entry:ElfEntry::Symbol(_),.. } | Guest::StackElf { .. },.. }) || matches!(check, Check::Replay { .. }) {
-            return Err("--export-summary requires a real demo, paired GBA ELF symbol, or x86-64 ELF entry and a new verification run".into());
+        if !matches!(input,Input::Demo { real:Some(_),mutant:false,.. } | Input::Files { guest:Guest::Elf { entry:ElfEntry::Symbol(_),.. } | Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. },.. }) || matches!(check, Check::Replay { .. }) {
+            return Err("--export-summary requires a real demo, paired GBA ELF symbol, x86-64 ELF entry, PE entry, or N64 entry and a new verification run".into());
         }
     }
     if guarded_return.is_some() && (export_summary.is_none()
@@ -303,7 +317,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         let supported = match &input {
             Input::Demo { real, inductive, .. } => real.is_some() && !inductive,
             Input::Files { guest: Guest::Elf { entry, .. }, .. } => matches!(entry, ElfEntry::Symbol(_)),
-            Input::Files { guest: Guest::StackElf { .. }, .. } => true,
+            Input::Files { guest: Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. }, .. } => true,
             Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
         if !supported || houdini || aligned {

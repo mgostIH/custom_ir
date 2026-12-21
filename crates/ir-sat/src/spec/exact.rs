@@ -128,6 +128,9 @@ fn miter(
     universal_tables: bool,
     mut telemetry: Option<&mut super::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
+    if contract.has_overlaps() {
+        return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
+    }
     let config = Config {
         tick_limit: Some(limits.max_ticks),
         gate_limit: u64::try_from(limits.max_gates).unwrap_or(u64::MAX),
@@ -331,6 +334,9 @@ pub(super) fn miter_with_axioms(
     let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
     if declarations.values().any(|a| matches!(a, Axiom::External(_))) {
         return Err("ExternalTransition call-site binding is not supported in miter_with_axioms".into());
+    }
+    if contract.has_overlaps() {
+        return Err("overlapping regions require unified symbolic physical RAM (Phase 56.4)".into());
     }
     let config = Config {
         tick_limit: Some(limits.max_ticks),
@@ -1070,7 +1076,7 @@ impl<'a> Engine<'a> {
             free.push(base);
         }
         if let Some(requires) = &self.contract.requires {
-            use crate::receipt::{Base, Moment, Requirement, ValueSource};
+            use crate::receipt::{Moment, Requirement, ValueSource};
             let one = self.s.bv_u64(1, 1);
             for req in &requires.conjuncts {
                 if let Requirement::Predicate(pred) = req {
@@ -1081,14 +1087,12 @@ impl<'a> Engine<'a> {
                                 *registers.get(reg).ok_or_else(|| format!("missing entry register r{} for precondition", reg.0))?
                             }
                             ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                                let base = match range.base {
-                                    Base::Absolute(a) => a
-                                        .checked_add_signed(range.displacement)
-                                        .ok_or("wrapping precondition byte span")?,
-                                    Base::EntryReg(_) | Base::EntrySp => {
-                                        return Err("symbolic relative precondition byte spans are not yet supported in exact lowering".into());
+                                let base = Contract::resolve_frozen_span(&self.contract.registers.iter().filter_map(|(&r, init)| {
+                                    match init {
+                                        super::WordInit::Fixed(b) => Some((r, b.clone())),
+                                        super::WordInit::Full(_) | super::WordInit::Range { .. } => None,
                                     }
-                                };
+                                }).collect(), *range)?;
                                 let width = range
                                     .len
                                     .get()

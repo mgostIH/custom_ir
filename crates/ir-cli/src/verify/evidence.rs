@@ -166,6 +166,11 @@ pub(super) fn header(options: &Options<'_>) -> Value {
                     super::cli::StackEntry::Symbol(name) => json!(name),
                     super::cli::StackEntry::Pc(pc) => json!(pc),
                 }}), "x86_64_elf"),
+                Guest::Pe { pe, entry } => (json!({"pe":pe,"entry":match entry {
+                    super::cli::StackEntry::Symbol(name) => json!(name),
+                    super::cli::StackEntry::Pc(pc) => json!(pc),
+                }}), "win64_pe"),
+                Guest::N64 { n64, entry } => (json!({"n64":n64,"entry":entry}), "n64_o32"),
                 Guest::Elf { elf, rom, entry, mode } => (
                     json!({"elf":elf,"rom":rom,"entry":match entry {
                     ElfEntry::Symbol(name) => json!(name), ElfEntry::Address(addr) => json!(addr.code().address().pc),

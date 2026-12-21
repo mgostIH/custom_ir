@@ -12,6 +12,17 @@ pub(super) struct Interface {
     pub stack_return: bool,
 }
 
+pub(super) fn to_word_init(entry: &wire::RegisterDomain) -> Result<WordInit, Refusal> {
+    match &entry.init {
+        wire::RegisterInit::Full => Ok(WordInit::Full(entry.width)),
+        wire::RegisterInit::Fixed { bytes } => Ok(WordInit::Fixed(wire::decode_bits_le(entry.width, bytes)?)),
+        wire::RegisterInit::Range { lo, hi } => Ok(WordInit::range(
+            wire::decode_bits_le(entry.width, lo)?,
+            wire::decode_bits_le(entry.width, hi)?,
+        )?),
+    }
+}
+
 pub(super) fn validate_registers(d: &wire::Domain) -> Result<(), Refusal> {
     for reg in &d.registers {
         reg.validate().map_err(Refusal::Invalid)?;
@@ -469,19 +480,7 @@ pub(super) fn decode(
     let registers = d
         .registers
         .iter()
-        .map(|entry| {
-            let init = match &entry.init {
-                wire::RegisterInit::Full => WordInit::Full(entry.width),
-                wire::RegisterInit::Fixed { bytes } => {
-                    WordInit::Fixed(wire::decode_bits_le(entry.width, bytes)?)
-                }
-                wire::RegisterInit::Range { lo, hi } => WordInit::range(
-                    wire::decode_bits_le(entry.width, lo)?,
-                    wire::decode_bits_le(entry.width, hi)?,
-                )?,
-            };
-            Ok::<_, Refusal>((entry.reg, init))
-        })
+        .map(|entry| Ok::<_, Refusal>((entry.reg, to_word_init(entry)?)))
         .collect::<Result<_, _>>()?;
     let postcondition = if let Some(expr) = &i.predicate {
         let mut widths: BTreeMap<RegId, Width> = d.registers.iter().map(|r| (r.reg, r.width)).collect();

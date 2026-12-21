@@ -22,7 +22,7 @@ pub(super) struct Prepared {
     pub admitted: Option<Plan>,
 }
 
-pub use ir_workbench::claim::receipts::{gba_program, windows, x86_program};
+pub use ir_workbench::claim::receipts::{gba_program, n64_program, pe_program, windows, x86_program};
 
 pub(super) fn prepare(
     cart: &ExecutableRom<'_, '_>,
@@ -98,6 +98,52 @@ pub(super) fn prepare_x86(
     budget: usize,
 ) -> Result<Prepared, Refusal> {
     let lift = |at| x86_program(image, raw, at, budget);
+    let program = lift(entry)?;
+    let (dependencies, admitted) = if let Some(dir) = dir {
+        let requests = receipt::proposals(dir, &program, lift)?;
+        let plan = receipt::admit(dir, &requests)?;
+        (requests, Some(plan))
+    } else {
+        (vec![], None)
+    };
+    Ok(Prepared {
+        program,
+        dependencies,
+        admitted,
+    })
+}
+
+pub(super) fn prepare_pe(
+    image: &ir_image::pe::Executable,
+    raw: &[u8],
+    entry: Address,
+    dir: Option<&Path>,
+    budget: usize,
+) -> Result<Prepared, Refusal> {
+    let lift = |at| pe_program(image, raw, at, false, budget);
+    let program = lift(entry)?;
+    let (dependencies, admitted) = if let Some(dir) = dir {
+        let requests = receipt::proposals(dir, &program, lift)?;
+        let plan = receipt::admit(dir, &requests)?;
+        (requests, Some(plan))
+    } else {
+        (vec![], None)
+    };
+    Ok(Prepared {
+        program,
+        dependencies,
+        admitted,
+    })
+}
+
+pub(super) fn prepare_n64(
+    image: &ir_image::n64::Image,
+    entry: Address,
+    dir: Option<&Path>,
+    budget: usize,
+) -> Result<Prepared, Refusal> {
+    let end = image.kernel_range().end;
+    let lift = |at| n64_program(image, at, |_| Some(end), budget);
     let program = lift(entry)?;
     let (dependencies, admitted) = if let Some(dir) = dir {
         let requests = receipt::proposals(dir, &program, lift)?;

@@ -15,7 +15,7 @@ use ir_eval::{Executable, Exit, Step};
 
 use self::{
     cases::Cases,
-    host::{Backing, Host, raw_word},
+    host::{Host, PhysicalMemory, raw_word},
 };
 use super::{
     BinaryExit, Bus, Case, Contract, Counterexample, CutState, DifferentialOptions, Observations, Output, RegionKind,
@@ -66,8 +66,8 @@ pub(super) fn step(
         .prepare_resume(block_id, &bindings)
         .map_err(|error| error.to_string())?;
     let mut machine = Executable::resume_prepared(prepared);
-    let mut memory = Backing::all(c);
-    Backing::reset_all(&mut memory, state);
+    let mut memory = PhysicalMemory::all(c);
+    memory.reset_all(c, state);
     let mut registers = state.registers.clone();
     let mut stores = Vec::new();
     let mut end = None;
@@ -114,7 +114,7 @@ pub(super) fn step(
                 .iter()
                 .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
                 .collect::<Result<_, _>>()?;
-            let memory = memory.iter().map(Backing::bytes).collect();
+            let memory = memory.all_bytes(c);
             Ok(StepEnd::Cut {
                 block: cut,
                 params,
@@ -172,8 +172,8 @@ pub(super) fn cut_trace(
     block_budget: u64,
 ) -> Result<CutTrace, String> {
     let executable = Executable::new(binary)?;
-    let mut memory = Backing::all(c);
-    Backing::reset_all(&mut memory, case);
+    let mut memory = PhysicalMemory::all(c);
+    memory.reset_all(c, case);
     let args = Side::Binary
         .arguments(c)
         .iter()
@@ -231,7 +231,7 @@ pub(super) fn cut_trace(
                         .collect::<Result<_, _>>()?;
                     let state = Case {
                         registers: host.registers().clone(),
-                        memory: memory.iter().map(Backing::bytes).collect(),
+                        memory: memory.all_bytes(c),
                     };
                     visits.push(CutState { header, state, params });
                 }
@@ -278,7 +278,7 @@ fn observe(
     expected_exit: BinaryExit,
     exit: Exit,
     registers: &BTreeMap<RegId, Bits>,
-    memory: &[Backing],
+    memory: &PhysicalMemory,
     entry: &BTreeMap<RegId, Bits>,
     out: &mut Observations,
 ) -> Result<(), String> {
@@ -346,7 +346,7 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
     let Some(requires) = &c.requires else {
         return Ok(true);
     };
-    use crate::receipt::{Base, Moment, Requirement, ValueSource};
+    use crate::receipt::{Moment, Requirement, ValueSource};
     for req in &requires.conjuncts {
         if let Requirement::Predicate(pred) = req {
             let mut args = Vec::with_capacity(pred.arguments().len());
@@ -354,23 +354,7 @@ pub(crate) fn entry_requires_hold(c: &Contract, case: &Case) -> Result<bool, Str
                 let value = match arg {
                     ValueSource::Register { when: Moment::Entry, reg } => register(&case.registers, *reg)?,
                     ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                        let base = match range.base {
-                            Base::Absolute(a) => a
-                                .checked_add_signed(range.displacement)
-                                .ok_or("wrapping precondition byte span")?,
-                            Base::EntryReg(r) => {
-                                let raw = register(&case.registers, r)?;
-                                if raw.width().bits() > 64 {
-                                    return Err("precondition base register wider than 64 bits".into());
-                                }
-                                raw.low_u64()
-                                    .checked_add_signed(range.displacement)
-                                    .ok_or("wrapping relative precondition byte span")?
-                            }
-                            Base::EntrySp => {
-                                return Err("symbolic EntrySp precondition byte span is unsupported".into());
-                            }
-                        };
+                        let base = Contract::resolve_frozen_span(&case.registers, *range)?;
                         let width = range
                             .len
                             .get()
@@ -443,7 +427,7 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
     let originals = (binary, spec);
     // Native lowering has no nested activation host. In that case run the
     // original bodies directly. No sampled candidate can authorize a claim.
-    let native = if c.calls.is_none() {
+    let native = if c.calls.is_none() && !c.has_overlaps() {
         let binary = Native::compile_with(
             binary,
             CompileOptions {
@@ -602,21 +586,13 @@ pub(super) fn replay_with_undef_flags(
                 })
                 .map_err(|error| format!("original-body replay: {error}"))?;
         } else {
-            let mut memory = Backing::all(c);
-            Backing::reset_all(&mut memory, case);
+            let mut memory = PhysicalMemory::all(c);
+            memory.reset_all(c, case);
             let run = plan.bodies.replay_blocks(original_witness(plan, c, case), None, block_budget)
                 .map_err(|e| format!("original-body replay: {e}"))?;
             let observed = run.observation();
-            for (r, backing) in c.regions.iter().zip(&mut memory) {
-                if let Backing::Ram(bytes) = backing {
-                    for (&a, &b) in observed
-                        .memory
-                        .range(r.base..)
-                        .take_while(|(a, _)| **a - r.base < r.bytes.len() as u64)
-                    {
-                        bytes[(a - r.base) as usize].set(b);
-                    }
-                }
+            for (&a, &b) in observed.memory.iter() {
+                memory.write_physical_byte(c, a, b);
             }
             actual.stores = observed.stores.to_vec();
             let exit = match &observed.exit {
@@ -765,10 +741,13 @@ fn run_callee_frame(
                         }
                         arch_common::call::ReturnStorage::Link { .. } => None,
                     };
-                    // Keep the caller's queued SMT undefined-flag choices strictly isolated
-                    // from axiom-abstracted callee bodies (never consume caller values).
-                    let saved_undef = (depth == 0 && allow_callee_undef_default)
-                        .then(|| host.swap_undef_mode(None, true));
+                    // Isolate nested callee undefined-flag choices from the caller's
+                    // choice stream at every nesting depth (never shift caller ordinals).
+                    let call_block = match site {
+                        Some(Site::Term(b)) => b,
+                        _ => return Err(format!("missing call-site block for {target:#x?}")),
+                    };
+                    host.enter_call(call_block, target, allow_callee_undef_default);
                     let callee_res = run_callee_frame(
                         Some(target),
                         callee_fn,
@@ -779,9 +758,7 @@ fn run_callee_frame(
                         remaining,
                         depth + 1,
                     );
-                    if let Some((prev_q, prev_def)) = saved_undef {
-                        host.swap_undef_mode(prev_q, prev_def);
-                    }
+                    host.leave_call();
                     let Some(callee_exit) = callee_res? else {
                         return Ok(None);
                     };
@@ -845,8 +822,8 @@ pub(super) fn replay_binary(
             .map(drop).map_err(|e| format!("original-body call replay: {e}"));
     }
     let binary = Executable::new(binary)?;
-    let mut memory = Backing::all(c);
-    Backing::reset_all(&mut memory, case);
+    let mut memory = PhysicalMemory::all(c);
+    memory.reset_all(c, case);
     let mut regs = case.registers.clone();
     let mut stores = Vec::new();
     let args = c
@@ -941,7 +918,7 @@ fn window_count(function: &Function, bus: Bus, c: &Contract) -> usize {
         .count()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Side {
     Binary,
     Spec,
@@ -986,7 +963,7 @@ fn register(bank: &BTreeMap<RegId, Bits>, reg: RegId) -> Result<Bits, String> {
 
 struct State<'a> {
     contract: &'a Contract,
-    memory: Vec<Backing>,
+    memory: PhysicalMemory,
     registers: BTreeMap<RegId, Bits>,
     args: Vec<Bits>,
 }
@@ -995,7 +972,7 @@ impl<'a> State<'a> {
     fn new(contract: &'a Contract) -> Self {
         Self {
             contract,
-            memory: Backing::all(contract),
+            memory: PhysicalMemory::all(contract),
             registers: BTreeMap::new(),
             args: Vec::with_capacity(contract.binary_args.len().max(contract.spec_args.len())),
         }
@@ -1040,7 +1017,7 @@ impl<'a> State<'a> {
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
         let c = self.contract;
-        Backing::reset_all(&mut self.memory, case);
+        self.memory.reset_all(c, case);
         self.registers.retain(|reg, value| {
             if let Some(input) = case.registers.get(reg) {
                 value.clone_from(input);
@@ -1107,6 +1084,177 @@ mod tests {
         assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::Finished, 1));
         let trace = cut_trace(&returning, &c, &case, &[false], 0, 1)?;
         assert_eq!((trace.end, trace.visits.len()), (CutTraceEnd::Finished, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn coherent_overlapping_windows_share_physical_bytes_and_reject_conflicts() -> Result<(), String> {
+        use crate::spec::{Byte, ExactLimits, Region, exact};
+        use ir_core::ast::{Endian, Width};
+
+        let bin = parse(
+            "fn @alias() -> () {
+                entry:
+                    write_mem[bv8, le, align=1] 0x1001:bv64, 0x5a:bv8
+                    %v: bv8 = read_mem[bv8, le, align=1] 0x1001:bv64
+                    write_reg[0, bv8] %v
+                    ret
+            }",
+        )?;
+        let spec_fn = parse("fn @alias() -> bv8 { entry: ret 0x5a:bv8 }")?;
+        let c = Contract {
+            registers: [(RegId(0), crate::spec::WordInit::Full(Width::B8))].into(),
+            regions: vec![
+                Region {
+                    base: 0x1000,
+                    bytes: vec![Byte::fixed(0x11), Byte { value: 0x02, free: 0xfd }],
+                    kind: RegionKind::Ram,
+                },
+                Region {
+                    base: 0x1001,
+                    bytes: vec![Byte { value: 0x04, free: 0xfb }, Byte::ANY],
+                    kind: RegionKind::ObservedRam,
+                },
+            ],
+            outputs: vec![
+                (Output::Register(RegId(0)), Output::Return(0)),
+                (
+                    Output::Memory(crate::spec::MemoryWord {
+                        address: 0x1001,
+                        width: Width::B8,
+                        endian: Endian::Little,
+                    }),
+                    Output::Return(0),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(c.has_overlaps());
+        // Conjunctive sampling realizes identical bytes across both windows.
+        let mut cases = Cases::new(&c, 42);
+        cases.fill(0);
+        c.validate_case(&cases.input)?;
+        assert_eq!(cases.input.memory[0][1], cases.input.memory[1][0]);
+        assert_eq!(cases.input.memory[0][1] & 0x06, 0x06);
+
+        // Write through alias is immediately visible and ObservedRam dominates Ram.
+        let (actual, expected) = replay(&bin, &spec_fn, &c, &cases.input, 16)?;
+        assert_eq!(actual.outputs, expected.outputs);
+        assert_eq!(actual.stores.len(), 1, "ObservedRam must dominate overlapping Ram");
+
+        // Inconsistent case bytes across overlapping regions fail validation.
+        let mut bad_case = cases.input.clone();
+        bad_case.memory[1][0] ^= 0x80;
+        assert!(c.validate_case(&bad_case).is_err());
+
+        // Contradictory fixed bits reject immediately.
+        let mut conflict = c.clone();
+        conflict.regions[1].bytes[0] = Byte::fixed(0x01);
+        assert!(conflict.validate_domain().is_err());
+
+        // ReadOnly overlapping Ram rejects immediately.
+        let mut mismatch = c.clone();
+        mismatch.regions[1].kind = RegionKind::ReadOnly;
+        assert!(mismatch.validate_domain().is_err());
+
+        // Symbolic exact backend fails closed until Phase 56.4 unified symbolic RAM.
+        assert!(exact(&bin, &spec_fn, &c, ExactLimits::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_entry_span_resolves_negative_displacement_without_mutating() -> Result<(), String> {
+        use crate::spec::{Byte, Region};
+        use ir_analysis::receipt::{Base, ByteSpan, Moment, Predicate, Precondition, Requirement, ValueSource};
+        use ir_core::ast::{Endian, Width};
+        use std::sync::Arc;
+
+        let span = ByteSpan {
+            base: Base::EntryReg(RegId(0)),
+            displacement: -4,
+            len: std::num::NonZeroU64::new(4).ok_or("len")?,
+        };
+        let regs = [(RegId(0), Bits::from_u64(Width::B64, 0x2004))].into();
+        assert_eq!(Contract::resolve_frozen_span(&regs, span)?, 0x2000);
+        // Underflow displacement rejects cleanly without wrapping.
+        let zero_regs = [(RegId(0), Bits::from_u64(Width::B64, 2))].into();
+        assert!(Contract::resolve_frozen_span(&zero_regs, span).is_err());
+
+        // Mutating r0 inside body must NOT shift entry precondition check.
+        let bin = parse(
+            "fn @mutate_base() -> () {
+                entry:
+                    write_reg[0, bv64] 0x9999:bv64
+                    ret
+            }",
+        )?;
+        let pred_fn = parse("fn @eq7(%w: bv32) -> bv1 { entry: %ok: bv1 = eq %w, 7:bv32\n ret %ok }")?;
+        let pred = Predicate::check_mapped(
+            Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(pred_fn).map_err(|e| e.to_string())?),
+            Box::new([ValueSource::Bytes {
+                when: Moment::Entry,
+                range: span,
+                endian: Endian::Little,
+            }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B64)].into(),
+            &[],
+            &[span],
+        )?;
+        let c = Contract {
+            registers: [(RegId(0), crate::spec::WordInit::Fixed(Bits::from_u64(Width::B64, 0x2004)))].into(),
+            regions: vec![Region {
+                base: 0x2000,
+                bytes: vec![Byte::fixed(7), Byte::fixed(0), Byte::fixed(0), Byte::fixed(0)],
+                kind: RegionKind::Ram,
+            }],
+            requires: Some(Precondition {
+                conjuncts: Box::new([Requirement::Predicate(pred)]),
+            }),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            ..Default::default()
+        };
+        let case = Case {
+            registers: regs,
+            memory: vec![vec![7, 0, 0, 0]],
+        };
+        assert!(entry_requires_hold(&c, &case)?);
+        let mut bad_case = case;
+        bad_case.memory[0][0] = 8;
+        assert!(!entry_requires_hold(&c, &bad_case)?);
+        let _ = bin;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_call_isolates_dynamic_choice_stream() -> Result<(), String> {
+        use ir_core::ast::Width;
+        use ir_eval::{Event, MachineEnv};
+
+        let c = Contract::default();
+        let mem = PhysicalMemory::all(&c);
+        let mut regs = BTreeMap::new();
+        let mut stores = Vec::new();
+        let mut host = Host::with_undef_flags(&c, Bus::Flat, &mem, &mut regs, &mut stores, 0, &[0x1111, 0x2222]);
+        let first = host.event(Event::ReadInput(0, Width::B16))?.ok_or("first")?;
+        assert_eq!(first.low_u64(), 0x1111);
+        let target = ir_core::provenance::Address {
+            context: ir_core::ast::ContextId(0),
+            pc: 0x4000,
+        };
+        host.enter_call(BlockId(3), target, true);
+        let nested = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested")?;
+        assert_eq!(nested.low_u64(), 0);
+        host.leave_call();
+        let second = host.event(Event::ReadInput(0, Width::B16))?.ok_or("second")?;
+        assert_eq!(second.low_u64(), 0x2222, "caller choice stream must not shift across nested call");
+        let recorded = host.recorded_choices();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].0.call_path.is_empty());
+        assert_eq!(recorded[1].0.call_path, vec![(BlockId(3), 1)]);
+        assert_eq!(recorded[1].0.root, target);
+        assert!(recorded[2].0.call_path.is_empty());
+        assert_ne!(recorded[0].0, recorded[2].0);
         Ok(())
     }
 }

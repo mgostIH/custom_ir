@@ -117,27 +117,17 @@ impl<'a> Environment<'a> {
             {
                 return Err(invalid("invalid register range or bank"));
             }
-            let default_val = match &reg.init {
-                wire::RegisterInit::Full => Bits::from_u64(reg.width, 0),
-                wire::RegisterInit::Fixed { bytes } => wire::decode_bits_le(reg.width, bytes)?,
-                wire::RegisterInit::Range { lo, .. } => wire::decode_bits_le(reg.width, lo)?,
+            let init = interface::to_word_init(reg)?;
+            let default_val = match &init {
+                spec::WordInit::Full(w) => Bits::from_u64(*w, 0),
+                spec::WordInit::Fixed(b) => b.clone(),
+                spec::WordInit::Range { lo, .. } => lo.clone(),
             };
             let value = initial.registers.entry(reg.reg).or_insert(default_val);
             if value.width() != reg.width {
                 return Err(invalid("entry register wrong width"));
             }
-            let allowed = match &reg.init {
-                wire::RegisterInit::Full => true,
-                wire::RegisterInit::Fixed { bytes } => {
-                    *value == wire::decode_bits_le(reg.width, bytes)?
-                }
-                wire::RegisterInit::Range { lo, hi } => {
-                    let lo = wire::decode_bits_le(reg.width, lo)?;
-                    let hi = wire::decode_bits_le(reg.width, hi)?;
-                    spec::WordInit::Range { lo, hi }.contains(value)
-                }
-            };
-            if !allowed {
+            if !init.contains(value) {
                 return Err(invalid("entry register outside domain"));
             }
         }

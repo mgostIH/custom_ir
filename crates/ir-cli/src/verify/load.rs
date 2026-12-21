@@ -61,6 +61,8 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
         Guest::Fixture => raw_guest(&FIXTURE_ROM, ir_index::GuestCodePc::resolve(&arch_common::abi::AAPCS,
             ir_index::overlay::PcSelector { pc: FIXTURE_ENTRY, context: Some(THUMB.0) })?, aligned, budget),
         Guest::StackElf { .. } => Err("x86-64 ELF leaf receipt requires the stack-return verifier".into()),
+        Guest::Pe { .. } => Err("PE32+ verification uses the original-program builder".into()),
+        Guest::N64 { .. } => Err("N64 verification uses the original-program builder".into()),
     }
 }
 
@@ -118,7 +120,9 @@ pub(super) fn raw_program(guest: Guest<'_>, budget: usize) -> Result<ir_sat::rec
             (raw.as_slice(), entry.address())
         }
         Guest::Fixture => (&FIXTURE_ROM[..], Address { context: THUMB, pc: FIXTURE_ENTRY }),
-        Guest::Elf { .. } | Guest::StackElf { .. } | Guest::Ir(_) => return Err("expected raw ROM".into()),
+        Guest::Elf { .. } | Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. } | Guest::Ir(_) => {
+            return Err("expected raw ROM".into());
+        }
     };
     let window = raw_windows(bytes, entry)?;
     let sites = super::export::windows(entry, budget, Width::B32, |at| window(at).map(|w| Gba.lift(w)).transpose())?;

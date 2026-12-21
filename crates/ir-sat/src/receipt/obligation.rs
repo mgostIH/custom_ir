@@ -159,16 +159,7 @@ impl<'a> Task<'a> {
         };
         let mut entries = BTreeMap::new();
         for entry in &domain.registers {
-            let init = match &entry.init {
-                wire::RegisterInit::Full => spec::WordInit::Full(entry.width),
-                wire::RegisterInit::Fixed { bytes } => {
-                    spec::WordInit::Fixed(wire::decode_bits_le(entry.width, bytes)?)
-                }
-                wire::RegisterInit::Range { lo, hi } => spec::WordInit::range(
-                    wire::decode_bits_le(entry.width, lo)?,
-                    wire::decode_bits_le(entry.width, hi)?,
-                )?,
-            };
+            let init = interface::to_word_init(entry)?;
             c.registers.insert(entry.reg, init);
             c.outputs.push((Output::Register(entry.reg), Output::Register(entry.reg)));
             entries.insert(entry.reg, RegisterEffect::Defined);

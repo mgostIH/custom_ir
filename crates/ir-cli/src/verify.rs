@@ -212,11 +212,51 @@ fn execute(
                     let ctx = options.axioms.map(|_| (raw, image));
                     (contract, binary, Some(prepared), ctx)
                 }
+                Guest::Pe { pe, entry } => {
+                    let raw = load::read_elf(pe)?;
+                    let image = ir_image::pe::Executable::load(&raw, None)?;
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::WIN64))?;
+                    let at = match entry {
+                        cli::StackEntry::Symbol(name) => crate::inspect::executable::pe_symbol(&image, name)?,
+                        cli::StackEntry::Pc(pc) => {
+                            let addr = ir_core::provenance::Address {
+                                context: arch_common::registers::x86::LONG,
+                                pc,
+                            };
+                            if image.extent(addr).is_none() {
+                                return Err(format!("PE32+ entry {pc:#x} has no executable function extent").into());
+                            }
+                            addr
+                        }
+                    };
+                    writeln!(out, "View: {layer}Win64 PE32+")?;
+                    let prepared = export::prepare_pe(&image, &raw, at, options.callee_summary, options.lift_budget)?;
+                    let binary = prepared.program.original().function().clone();
+                    let mut contract = contract;
+                    contract.symbolic_undefined_flags = true;
+                    (contract, binary, Some(prepared), None)
+                }
+                Guest::N64 { n64, entry } => {
+                    let rom = ir_core::io::read_file(n64, ir_image::n64::MAX_ROM_BYTES)
+                        .map_err(|e| format!("{}: {e}", n64.display()))?;
+                    let image = ir_image::n64::Image::parse(rom)?;
+                    let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::O32))?;
+                    let at = ir_core::provenance::Address {
+                        context: arch_common::registers::mips::MIPS,
+                        pc: entry,
+                    };
+                    writeln!(out, "View: {layer}N64 O32")?;
+                    let prepared = export::prepare_n64(&image, at, options.callee_summary, options.lift_budget)?;
+                    let binary = prepared.program.original().function().clone();
+                    (contract, binary, Some(prepared), None)
+                }
                 guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {
                         Guest::Ir(_) => None,
                         Guest::Raw { .. } | Guest::Fixture => Some(&arch_common::abi::AAPCS),
-                        Guest::Elf { .. } | Guest::StackElf { .. } => unreachable!("paired ELF handled above"),
+                        Guest::Elf { .. } | Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. } => {
+                            unreachable!("binary image handled above")
+                        }
                     };
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;

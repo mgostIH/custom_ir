@@ -242,6 +242,55 @@ fn admit_program(program: Program, project: Option<&Project>) -> Result<Program,
     Ok(program)
 }
 
+/// Resolve a Win64 PE32+ proof subject from the immutable binary map, preserving
+/// raw-backed extents, provenance, ABI, and the selected lifter (`mxcsr` mode).
+pub fn pe_program(
+    image: &pe::Executable,
+    raw: &[u8],
+    entry: Address,
+    mxcsr: bool,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
+    let bytes = pe_body_bytes(image, raw, &image.mappings(), entry, len)?;
+    let lifter = ir_image::pe::analysis_lifter(mxcsr);
+    let windows = windows(entry, budget, Width::B64, |at| image.decode_scoped(entry, at, &lifter))?;
+    Ok(Program::mapped(
+        MachineKind::X86Win64Pe32Plus,
+        &arch_common::abi::WIN64,
+        &lifter,
+        entry.pc,
+        (raw, image.base(), bytes),
+        entry,
+        &windows,
+    )?)
+}
+
+/// Resolve an N64 O32 proof subject from the normalized ROM payload, preserving
+/// provenance, ABI, and the strict Vr4300 lifter.
+pub fn n64_program(
+    n64: &ir_image::n64::Image,
+    entry: Address,
+    mut code_end: impl FnMut(Address) -> Option<u64>,
+    budget: usize,
+) -> Result<Program, Refusal> {
+    let span = n64.kernel_range();
+    let bytes = n64.payload();
+    let windows = windows(entry, budget, Width::B64, |at| match code_end(at) {
+        Some(end) => n64.decode(at, Some(end)),
+        None => Ok(None),
+    })?;
+    Ok(Program::mapped(
+        MachineKind::MipsO32N64,
+        &O32,
+        &Vr4300,
+        span.start,
+        (&n64.normalized, span.start, bytes),
+        entry,
+        &windows,
+    )?)
+}
+
 fn program(
     image: &AdmittedImage,
     cart: Option<&ExecutableRom<'_, '_>>,
@@ -286,39 +335,10 @@ fn program(
                 &windows,
             )
         }
-        ImageBytes::Pe(image) => {
-            let raw = raw()?;
-            let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
-            let bytes = pe_body_bytes(image, raw, &image.mappings(), entry, len)?;
-            let lifter = ir_image::pe::analysis_lifter(mxcsr);
-            let windows = windows(entry, budget, Width::B64, |at| image.decode_scoped(entry, at, &lifter))?;
-            Program::mapped(
-                MachineKind::X86Win64Pe32Plus,
-                &arch_common::abi::WIN64,
-                &lifter,
-                entry.pc,
-                (raw, image.base(), bytes),
-                entry,
-                &windows,
-            )
-        }
+        ImageBytes::Pe(image) => return pe_program(image, raw()?, entry, mxcsr, budget),
         ImageBytes::N64(n64) => {
-            let span = n64.kernel_range();
-            let bytes = n64.payload();
             let code = prepare::effective_code(image, project);
-            let windows = windows(entry, budget, Width::B64, |at| match prepare::code_end(&code, at) {
-                Some(end) => n64.decode(at, Some(end)),
-                None => Ok(None),
-            })?;
-            Program::mapped(
-                MachineKind::MipsO32N64,
-                &O32,
-                &Vr4300,
-                span.start,
-                (&n64.normalized, span.start, bytes),
-                entry,
-                &windows,
-            )
+            return n64_program(n64, entry, |at| prepare::code_end(&code, at), budget);
         }
     };
     Ok(result?)

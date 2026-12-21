@@ -153,11 +153,44 @@ impl<'a> Cases<'a> {
         }
         const BYTE_EDGES: [u8; 8] = [0, 0xff, 1, 2, 0x7f, 0x80, 0x55, 0xaa];
         let byte_edge = edge.and_then(|i| BYTE_EDGES.get(i).copied());
-        for &i in &self.variable_regions {
-            for (dst, byte) in self.input.memory[i].iter_mut().zip(&self.contract.regions[i].bytes) {
-                if byte.free != 0 {
+        if self.contract.has_overlaps() {
+            // Conjunctive sampling: realize each physical byte once so overlapping
+            // aliases always receive identical concrete bytes.
+            let mut constraints: std::collections::BTreeMap<u64, (u8, u8)> = std::collections::BTreeMap::new();
+            for r in &self.contract.regions {
+                for (off, b) in r.bytes.iter().enumerate() {
+                    let addr = r.base + off as u64;
+                    constraints
+                        .entry(addr)
+                        .and_modify(|(v, f)| {
+                            *v |= b.value;
+                            *f &= b.free;
+                        })
+                        .or_insert((b.value, b.free));
+                }
+            }
+            let mut realized = std::collections::BTreeMap::new();
+            for (addr, (val, free)) in constraints {
+                let b = if free != 0 {
                     let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
-                    *dst = byte.value | (fresh & byte.free);
+                    val | (fresh & free)
+                } else {
+                    val
+                };
+                realized.insert(addr, b);
+            }
+            for (i, r) in self.contract.regions.iter().enumerate() {
+                for (off, dst) in self.input.memory[i].iter_mut().enumerate() {
+                    *dst = realized[&(r.base + off as u64)];
+                }
+            }
+        } else {
+            for &i in &self.variable_regions {
+                for (dst, byte) in self.input.memory[i].iter_mut().zip(&self.contract.regions[i].bytes) {
+                    if byte.free != 0 {
+                        let fresh = byte_edge.unwrap_or_else(|| (self.random.next() >> 56) as u8);
+                        *dst = byte.value | (fresh & byte.free);
+                    }
                 }
             }
         }

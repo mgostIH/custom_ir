@@ -93,6 +93,51 @@ impl Bus {
 }
 
 impl Contract {
+    /// True if any two declared regions share at least one physical byte.
+    pub(crate) fn has_overlaps(&self) -> bool {
+        let mut spans: Vec<_> = self
+            .regions
+            .iter()
+            .filter_map(|r| {
+                let last = r.bytes.len().checked_sub(1)? as u64;
+                Some((r.base, r.base.checked_add(last)?))
+            })
+            .collect();
+        spans.sort_unstable();
+        spans.windows(2).any(|p| p[0].1 >= p[1].0)
+    }
+
+    /// Resolve an entry-relative byte span against frozen invocation-entry registers
+    /// without machine-width wrapping.
+    pub(crate) fn resolve_frozen_span(
+        regs: &BTreeMap<RegId, Bits>,
+        span: ir_analysis::receipt::ByteSpan,
+    ) -> Result<u64, String> {
+        use ir_analysis::receipt::Base;
+        let base = match span.base {
+            Base::Absolute(a) => a
+                .checked_add_signed(span.displacement)
+                .ok_or("wrapping precondition byte span")?,
+            Base::EntryReg(r) => {
+                let raw = regs
+                    .get(&r)
+                    .ok_or_else(|| format!("missing entry base register r{}", r.0))?;
+                if raw.width().bits() > 64 {
+                    return Err("precondition base register wider than 64 bits".into());
+                }
+                raw.low_u64()
+                    .checked_add_signed(span.displacement)
+                    .ok_or("wrapping relative precondition byte span")?
+            }
+            Base::EntrySp => {
+                return Err("symbolic EntrySp byte span requires an explicit machine SP binding".into());
+            }
+        };
+        base.checked_add(span.len.get() - 1)
+            .ok_or("wrapping resolved byte span end")?;
+        Ok(base)
+    }
+
     /// Look up a nonempty raw byte range, requiring it to fit entirely in one
     /// declared region. The index is also its index in `Case::memory`.
     pub fn locate(&self, address: u64, len: usize) -> Option<(usize, usize)> {
@@ -243,7 +288,35 @@ impl Contract {
             spans.push((r.base, end));
         }
         spans.sort_unstable();
-        if spans.windows(2).any(|p| p[0].1 >= p[1].0) { return Err("overlapping interface regions".into()) }
+        if spans.windows(2).any(|p| p[0].1 >= p[1].0) {
+            // Check compatibility and conjunctive initializer consistency for overlapping windows.
+            let mut seen: BTreeMap<u64, (RegionKind, Byte)> = BTreeMap::new();
+            for r in &self.regions {
+                for (i, &byte) in r.bytes.iter().enumerate() {
+                    let addr = r.base.checked_add(i as u64).ok_or("wrapping interface region")?;
+                    if let Some((prev_kind, prev_byte)) = seen.get_mut(&addr) {
+                        let compatible = matches!(
+                            (*prev_kind, r.kind),
+                            (RegionKind::Ram | RegionKind::ObservedRam, RegionKind::Ram | RegionKind::ObservedRam)
+                                | (RegionKind::ReadOnly, RegionKind::ReadOnly)
+                        );
+                        if !compatible {
+                            return Err(format!("incompatible overlapping regions at {addr:#x}"));
+                        }
+                        if (prev_byte.value ^ byte.value) & !(prev_byte.free | byte.free) != 0 {
+                            return Err(format!("contradictory overlapping region initializers at {addr:#x}"));
+                        }
+                        if r.kind == RegionKind::ObservedRam {
+                            *prev_kind = RegionKind::ObservedRam;
+                        }
+                        prev_byte.value |= byte.value;
+                        prev_byte.free &= byte.free;
+                    } else {
+                        seen.insert(addr, (r.kind, byte));
+                    }
+                }
+            }
+        }
         let mut saved = BTreeSet::new();
         for &r in &self.preserved {
             if !self.registers.contains_key(&r) || !saved.insert(r) {
@@ -266,6 +339,20 @@ impl Contract {
         for (region, input) in self.regions.iter().zip(&case.memory) {
             if input.len() != region.bytes.len() || input.iter().zip(&region.bytes).any(|(&n, byte)| n & !byte.free != byte.value) {
                 return Err(format!("invalid initial bytes for region {:#x}", region.base));
+            }
+        }
+        if self.has_overlaps() {
+            let mut physical: BTreeMap<u64, u8> = BTreeMap::new();
+            for (region, input) in self.regions.iter().zip(&case.memory) {
+                for (i, &value) in input.iter().enumerate() {
+                    let addr = region.base + i as u64;
+                    if let Some(&prev) = physical.get(&addr)
+                        && prev != value
+                    {
+                        return Err(format!("inconsistent overlapping alias byte at {addr:#x}: {prev:#x} != {value:#x}"));
+                    }
+                    physical.insert(addr, value);
+                }
             }
         }
         Ok(())

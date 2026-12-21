@@ -191,7 +191,7 @@ impl HostContract {
                 self.memory
             ),
             (
-                Flat64 | GbaPhysical,
+                Flat64 | GbaPhysical | MipsSignExtended32,
                 RejectContractViolation,
                 RequireCompletion,
                 Flat,
