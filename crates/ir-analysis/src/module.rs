@@ -529,6 +529,17 @@ fn require_canonical_bodies<'a>(bodies: impl IntoIterator<Item = &'a CanonicalBo
     Ok(())
 }
 
+/// Prepared/report views may carry non-default memory or bus policies, but
+/// returning-path analysis cannot model replay carrier writes (`WriteStatus`).
+fn require_no_replay_layout<'a>(bodies: impl IntoIterator<Item = &'a CanonicalBody>) -> Result<(), AnalysisError> {
+    for body in bodies {
+        if body.observation().layout().is_some() {
+            return Err(AnalysisError::Internal("module analysis rejects replay observation layout".into()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
     bodies: &BTreeMap<Address, B>,
     abi: &Abi<'_>,
@@ -536,7 +547,7 @@ pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    require_canonical_bodies(bodies.values().map(AsRef::as_ref))?;
+    require_no_replay_layout(bodies.values().map(AsRef::as_ref))?;
     let refs: BTreeMap<_, _> = bodies
         .iter()
         .map(|(&addr, body)| (addr, (body.as_ref().function(), Some(body.as_ref().provenance()))))
@@ -551,7 +562,7 @@ pub(super) fn analyze_for_report(
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
-    require_canonical_bodies(fs.values().map(AsRef::as_ref))?;
+    require_no_replay_layout(fs.values().map(AsRef::as_ref))?;
     let bodies = fs.iter().map(|(&a, b)| (a, (b.function(), Some(b.provenance())))).collect();
     let mut times = AnalysisTimes::default();
     let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };

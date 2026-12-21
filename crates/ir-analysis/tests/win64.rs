@@ -102,7 +102,7 @@ fn positional_calls_do_not_infer_unused_fp_parameters() -> Result<(), String> {
     assert!(!WIN64.callee_saved.contains(&XMM4));
     assert!(WIN64.callee_saved.contains(&XMM6));
 
-    discovery.bodies.remove(&CALLEE);
+    let mut discovery = ir_analysis::discover::Discovery::default();
     discovery.insert_standalone(CALLER, lift(view, CALLER, "e8 fb 0f 00 00 c3")?, Default::default())?;
     let opaque = analyze(&discovery, &WIN64)?;
     let sig = &opaque.signatures[&CALLER];
