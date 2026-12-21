@@ -935,7 +935,16 @@ fn bus_case(lifted: bool, addressing: Addressing, io: IoPolicy, base: u64, offse
     let events = machine.drain_events().expect("observations");
     let mut accesses = events.iter().filter_map(|event| match event.payload {
         EventPayload::MemAccess { addr, width, kind, .. } => Some((addr, width, kind)),
-        _ => None,
+        EventPayload::Hit { .. }
+        | EventPayload::RegCapture { .. }
+        | EventPayload::Transfer { .. }
+        | EventPayload::WatchHit { .. }
+        | EventPayload::CallSample { .. }
+        | EventPayload::VptrSample { .. }
+        | EventPayload::Snapshot { .. }
+        | EventPayload::Stop { .. }
+        | EventPayload::ProjectionOmitted { .. }
+        | EventPayload::ObjectMapped { .. } => None,
     });
     let state = machine.snapshot(&StateQuery { regs: vec![RegId(0)], mem_spans: vec![MemSpanQuery::Absolute(span)] }).expect("snapshot");
     if base == 0x0400_0000 && io == IoPolicy::ExternalBoundary {

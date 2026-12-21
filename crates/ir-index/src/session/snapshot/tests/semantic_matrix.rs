@@ -353,7 +353,7 @@ fn static_only_mutations(index: &Index) -> Result {
         let mut forged = serde_json::to_value(&index.functions[0])?;
         let result = &mut forged["component"]["result"];
         if field == "out_writes" { result[field] = value; } else { result["transfers"][field] = value; }
-        assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("unknown field"));
+        assert!(serde_json::from_value::<PublishedSummary>(forged).expect_err("unknown field").to_string().contains("unknown field"));
     }
     matrix(index, &[
         ("synthetic argument", |i| i.functions[0].edit_joined().calls[0].args.push(crate::CallSiteArg {

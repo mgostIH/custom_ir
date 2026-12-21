@@ -80,7 +80,7 @@ fn admit(words: &[u32]) -> Result<AdmittedImage, String> {
     let mut rom = vec![0; 0x1040];
     rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
     rom[8..12].copy_from_slice(&0x80000400u32.to_be_bytes());
-    for (bytes, word) in rom[0x1000..].chunks_exact_mut(4).zip(words) {
+    for (bytes, word) in rom[0x1000..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
         bytes.copy_from_slice(&word.to_be_bytes());
     }
     ir_image::admit(

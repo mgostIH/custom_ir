@@ -427,8 +427,8 @@ pub(super) fn record(decision: &Decision, reach: &ReachabilityResult, machine: b
 pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool) -> Value {
     let scope = match decision {
         Decision::Witnessed(w) => w.scope(),
-        _ if machine => "machine",
-        _ => "lifted_cfg",
+        Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Unknown(_) if machine => "machine",
+        Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Unknown(_) => "lifted_cfg",
     };
     let mut row =
         json!({"status":decision.status(),"scope":scope,"reasons":[],"lifted_cfg":null,"reachability":reach});

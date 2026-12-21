@@ -271,10 +271,10 @@ pub(super) fn prepare<'i>(
         let mut discovery = match image.bytes() {
             ImageBytes::Gba { .. } => unreachable!("matched cartridge"),
             ImageBytes::N64(n64) => {
-                if let Some(p) = project {
-                    if p.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
-                        return Err("check --n64 does not model an immutable boot-RAM contract".into());
-                    }
+                if let Some(p) = project
+                    && p.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges")
+                {
+                    return Err("check --n64 does not model an immutable boot-RAM contract".into());
                 }
                 let code = effective_code(image, project);
                 if code_end(&code, entry).is_none() {
@@ -288,7 +288,7 @@ pub(super) fn prepare<'i>(
             ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
                 let lifter = ir_image::elf::analysis_lifter(r.mxcsr);
                 let restricted = project.filter(|p| !p.manifest.code.is_empty());
-                discover_body(r, audit.as_deref_mut(), |root, at| {
+                discover_body(r, audit, |root, at| {
                     if restricted.is_some_and(|p| !p.admits_code(at, 1)) {
                         return Ok(None);
                     }
@@ -297,7 +297,7 @@ pub(super) fn prepare<'i>(
                         || match image.bytes() {
                             ImageBytes::Elf(elf) => receipts::elf_decode(elf, root, at, &lifter),
                             ImageBytes::Pe(pe) => pe.decode_scoped(root, at, &lifter),
-                            _ => unreachable!("x86 image"),
+                            ImageBytes::N64(_) | ImageBytes::Gba { .. } => unreachable!("x86 image"),
                         },
                         |_| Err("instruction overlaps unverified loader bytes".into()),
                     )?;
@@ -330,7 +330,7 @@ pub(super) fn prepare<'i>(
                     }),
                 )
             }
-            _ => {
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::Gba { .. } => {
                 let kind = if matches!(image.bytes(), ImageBytes::Elf(_)) {
                     "ELF"
                 } else {
@@ -423,11 +423,13 @@ fn discover_body(
     Ok(discovered)
 }
 
+pub type BootRanges<'i> = Vec<(u64, &'i [u8])>;
+
 /// Verify boot RAM against the current payload, not a caller-supplied slice.
 pub fn audit_boot_ranges<'i>(
     admitted: &'i AdmittedImage,
     header: &ir_index::Header,
-) -> Result<Option<Vec<(u64, &'i [u8])>>, String> {
+) -> Result<Option<BootRanges<'i>>, String> {
     let ImageBytes::N64(image) = admitted.bytes() else {
         return Ok(None);
     };

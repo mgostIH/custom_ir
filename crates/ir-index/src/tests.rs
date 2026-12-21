@@ -77,7 +77,7 @@ fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), 
     let mut invalid = serde_json::to_value(&index.functions[0]).expect("row");
     invalid["component"]["result"]["kind"] = "failed".into();
     invalid["component"]["result"]["failure"] = "unavailable".into();
-    assert!(serde_json::from_value::<PublishedSummary>(invalid).unwrap_err().to_string().contains("unknown field"));
+    assert!(serde_json::from_value::<PublishedSummary>(invalid).expect_err("failed row").to_string().contains("unknown field"));
     Ok(())
 }
 
@@ -1003,12 +1003,12 @@ fn semantic_header_requires_the_normalized_observation_descriptor() {
     let mut contract = make_index().header.semantic_contract;
     for bus in [MemoryBusPolicy::PlainRam, MemoryBusPolicy::GenericBus] {
         contract.assumptions.memory_bus = bus;
-        let mut wire = serde_json::to_value(&contract).unwrap();
+        let mut wire = serde_json::to_value(&contract).expect("encode contract");
         assert_eq!(wire["observation_descriptor"], serde_json::json!(contract.assumptions.observation_descriptor()));
-        assert_eq!(serde_json::from_value::<SemanticContract>(wire.clone()).unwrap(), contract);
+        assert_eq!(serde_json::from_value::<SemanticContract>(wire.clone()).expect("decode contract"), contract);
         wire["observation_descriptor"] = serde_json::json!([]);
         assert!(serde_json::from_value::<SemanticContract>(wire.clone()).is_err());
-        wire.as_object_mut().unwrap().remove("observation_descriptor");
+        wire.as_object_mut().expect("contract object").remove("observation_descriptor");
         assert!(serde_json::from_value::<SemanticContract>(wire).is_err());
     }
 }
@@ -1997,7 +1997,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let end = text.lines().last().expect("trailer");
     assert!(!end.contains("delegation_truncated"), "{end}");
     let forged = text.replace("\"functions\":2}", "\"functions\":2,\"delegation_truncated\":[]}");
-    assert!(Index::read(forged.as_bytes()).unwrap_err().contains("unknown field"));
+    assert!(Index::read(forged.as_bytes()).expect_err("trailer field").contains("unknown field"));
     let row = published(summary)?;
     assert!(row.local().delegated_accesses.is_empty() && row.diagnostics().is_empty());
     assert!(row.delegation_truncated());
@@ -3111,7 +3111,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     }, "an unmodeled instruction leaves no proved return");
     let mut forged = serde_json::to_value(&index.functions[0]).expect("row");
     forged["component"]["result"]["failure"] = "budget".into();
-    assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("unknown field `failure`"));
+    assert!(serde_json::from_value::<PublishedSummary>(forged).expect_err("failure field").to_string().contains("unknown field `failure`"));
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places.reverse(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");
     rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places[2].through = None, "inconsistent return origin");

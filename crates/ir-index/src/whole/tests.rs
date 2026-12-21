@@ -370,7 +370,7 @@ fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
     assert!(record.members[0].export.is_none());
     record.members[0].export = Some(semantic);
     record.summary_digest = record.summary_digest();
-    assert!(record.validate(&arch_common::abi::WIN64).unwrap_err().contains("semantic results"));
+    assert!(record.validate(&arch_common::abi::WIN64).expect_err("semantic results").contains("semantic results"));
     Ok(())
 }
 
@@ -394,11 +394,11 @@ fn replay_requires_exact_fresh_authority_even_with_valid_keys_and_digest() -> Re
     let mut table = crate::ReuseTable { fingerprint: "test".into(), schedule: products.schedule,
         components: products.components, ..Default::default() };
     let record = &mut table.components[0];
-    let mut encoded = serde_json::to_value(&*record).unwrap();
+    let mut encoded = serde_json::to_value(&*record).expect("encode record");
     let component = &mut encoded["members"][0]["row"]["component"];
     component["read_authority"] = "unbound_static_only".into();
     component["result"]["kind"] = "unbound_static".into();
-    *record = serde_json::from_value(encoded).unwrap();
+    *record = serde_json::from_value(encoded).expect("decode record");
     assert_ne!(record.summary_digest, record.summary_digest());
     record.summary_digest = record.summary_digest();
     record.validate(&arch_common::abi::WIN64)?;
@@ -589,7 +589,7 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     forged["members"][0]["row"]["component"]["result"]["sites"]["calls"] = serde_json::json!(crate::trace::CallFacts {
         direct: vec![(0, target, None)], ..Default::default()
     });
-    assert!(serde_json::from_value::<SccRecord>(forged).unwrap_err().to_string().contains("unknown field `sites`"));
+    assert!(serde_json::from_value::<SccRecord>(forged).expect_err("unknown field `sites`").to_string().contains("unknown field `sites`"));
     Ok(())
 }
 
@@ -665,7 +665,7 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
         }
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
-        assert!(serde_json::to_value(crate::summary::WireComponentRef(row)).unwrap().get("indirect_sites").is_none());
+        assert!(serde_json::to_value(crate::summary::WireComponentRef(row)).expect("encode component").get("indirect_sites").is_none());
         let leaf = table.leaf.expect("leaf reuse table");
         assert_eq!(leaf.components, table.components);
         assert!(leaf.evaluations_refused);

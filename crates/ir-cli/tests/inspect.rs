@@ -1674,22 +1674,13 @@ use ir_analysis::Pc;
     }
 
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
+    // `fixture_failure` replaces the component with `Failed`, clearing local/transfer fields.
     callee.fixture_failure("unavailable body".into());
     callee.edit_joined().calls.clear();
-    // A failed row may not carry register or field inventories.
-    callee.edit_transfers().return_range = None;
     callee.edit_joined().caller_ranges = None;
-    callee.edit_local().field_deps.clear();
-    callee.edit_local().field_payload_incomplete = false;
-    callee.edit_local().accesses.clear();
-    callee.edit_local().direct_inputs.clear();
-    callee.edit_local().param_fields.clear();
     callee.edit_joined().method_slots.clear();
-    callee.edit_local().delegated_accesses.clear();
-    (callee.edit_local().param_fields_truncated, callee.edit_joined().method_slots_truncated) = (false, false);
-    (callee.edit_transfers().returns, callee.edit_transfers().returns_mode) = (vec![], None);
+    callee.edit_joined().method_slots_truncated = false;
     (callee.edit_joined().caller_arguments, callee.edit_joined().caller_arguments_incomplete) = (vec![], false);
-    callee.edit_local().unlisted = Default::default();
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("summary failed") && after.contains("caller-dead outputs unknown"), "{after}");

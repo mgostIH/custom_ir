@@ -180,7 +180,7 @@ impl ControlAssessment<'_> {
     pub fn issue(&self) -> Option<ControlIssue> {
         match self {
             Self::Open(issue) => Some(*issue),
-            _ => None,
+            Self::Standalone | Self::Closed(_) | Self::Conditional(..) => None,
         }
     }
 }

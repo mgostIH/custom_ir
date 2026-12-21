@@ -524,7 +524,7 @@ pub fn discover_scoped_observed(
     discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), &[], Declared::NONE, tails, observation, None)
 }
 
-type ValidateLinked = fn(Function) -> Result<(), String>;
+type ValidateLinked = fn(Function, &Provenance) -> Result<(), String>;
 
 /// Validate the stabilized, unoptimized graph with all admitted dispatch,
 /// call and continuation rewrites before releasing the canonical body.
@@ -679,9 +679,9 @@ fn discover_inner(
             continue;
         };
         if let Some(validate) = validate {
-            let (raw, _, _) = cfg::link_with_phase_sources(entry, &local.units, |at, block|
+            let (raw, provenance, _) = cfg::link_with_phase_sources(entry, &local.units, |at, block|
                 !local.external_static.contains(&(at, block)))?;
-            validate(raw)?;
+            validate(raw, &provenance)?;
         }
         if limits.max_functions > 1 && !input.image.is_empty() {
             input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));

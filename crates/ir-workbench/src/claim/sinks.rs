@@ -170,11 +170,11 @@ pub(super) fn run(
                 }
                 Outcome::Unknown
             }
-            _ if property == Property::Unreachable => {
+            Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Witnessed(_) if property == Property::Unreachable => {
                 line.push_str("UNREACHABLE (proved)");
                 Outcome::Refuted
             }
-            _ => Outcome::Holds,
+            Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Witnessed(_) => Outcome::Holds,
         };
         line += &solve::reach_text(&reach, false);
         if property == Property::SinkOperands

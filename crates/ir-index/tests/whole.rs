@@ -1499,10 +1499,10 @@ fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() ->
             assert!(cut.local().delegated_accesses.iter().all(|w| full.local().delegated_accesses.contains(w)));
             let primary = |f: &PublishedSummary| {
                 let mut row = serde_json::to_value(f).expect("row");
-                row.as_object_mut().unwrap().remove("publication_diagnostics");
+                row.as_object_mut().expect("row object").remove("publication_diagnostics");
                 let component = &mut row["component"];
-                component["result"]["body"]["local"].as_object_mut().unwrap().remove("delegated_accesses");
-                for field in ["delegation_truncated", "diagnostics"] { component.as_object_mut().unwrap().remove(field); }
+                component["result"]["body"]["local"].as_object_mut().expect("local object").remove("delegated_accesses");
+                for field in ["delegation_truncated", "diagnostics"] { component.as_object_mut().expect("component object").remove(field); }
                 row
             };
             assert!(cut.delegation_truncated() && !full.delegation_truncated(), "{limits:?}");

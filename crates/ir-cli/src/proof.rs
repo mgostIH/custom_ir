@@ -895,7 +895,7 @@ pub(crate) fn load_site_axioms(
         .map_err(|e| format!("{}: {e}", path.display()))?;
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Input { Proposal(ProposeRequest), Explicit(AxiomFile) }
+    enum Input { Proposal(Box<ProposeRequest>), Explicit(AxiomFile) }
     let file = match serde_json::from_slice(&raw_text)
         .map_err(|e| format!("{}: invalid axiom binding file: {e}", path.display()))? {
         Input::Proposal(p) => p.bindings(program, image)?,

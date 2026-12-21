@@ -382,7 +382,10 @@ impl ComponentSummary {
     pub fn failure(&self) -> Option<&str> {
         match &self.result {
             ComponentResult::Failed(f) => Some(&f.failure.0),
-            _ => None,
+            ComponentResult::Complete(_)
+            | ComponentResult::Opaque(_)
+            | ComponentResult::BoundDispatch(_)
+            | ComponentResult::UnboundStatic(_) => None,
         }
     }
 
@@ -421,7 +424,9 @@ impl ComponentSummary {
         match &self.result {
             ComponentResult::Complete(f) => &f.transfers,
             ComponentResult::Opaque(f) => &f.transfers,
-            _ => &EMPTY,
+            ComponentResult::BoundDispatch(_)
+            | ComponentResult::UnboundStatic(_)
+            | ComponentResult::Failed(_) => &EMPTY,
         }
     }
 
@@ -447,7 +452,10 @@ impl ComponentSummary {
     pub(crate) fn refresh_machine(&mut self, limits: &mut Vec<Pc>, stub: bool) {
         let machine = match &mut self.result {
             ComponentResult::Failed(f) => &mut f.retained,
-            _ => &mut self.body_mut().expect("successful analysis").machine,
+            ComponentResult::Complete(f) => &mut f.body.machine,
+            ComponentResult::Opaque(f) => &mut f.body.machine,
+            ComponentResult::BoundDispatch(f) => &mut f.body.machine,
+            ComponentResult::UnboundStatic(f) => &mut f.body.machine,
         };
         machine.linkage_stub = stub;
         machine.indirect_analysis_limits.append(limits);
@@ -753,8 +761,8 @@ mod tests {
                 assert_eq!(row.authority(), authority);
                 assert_eq!(row.failure().is_some(), failed);
                 assert!(!row.delegation_truncated());
-                let encoded = serde_json::to_vec(&wire::WireComponentRef(&row)).unwrap();
-                let decoded: wire::WireComponent = serde_json::from_slice(&encoded).unwrap();
+                let encoded = serde_json::to_vec(&wire::WireComponentRef(&row)).expect("encode component");
+                let decoded: wire::WireComponent = serde_json::from_slice(&encoded).expect("decode component");
                 assert_eq!(decoded.0, row);
                 if failed {
                     assert!(row.machine().effects.unknown_call && row.machine().effects.unknown_read
@@ -771,11 +779,11 @@ mod tests {
         for authority in AUTHORITIES {
             let component = ComponentSummary::success(draft(1), authority)?;
             let row = publish(PublishedSummary::begin_join(Arc::new(component)))?;
-            let encoded = serde_json::to_value(row).unwrap();
+            let encoded = serde_json::to_value(row).expect("encode published");
             for key in ["read_authority", "delegation_truncated"] {
                 let mut missing = encoded.clone();
-                missing["component"].as_object_mut().unwrap().remove(key);
-                assert!(serde_json::from_value::<PublishedSummary>(missing).unwrap_err().to_string().contains(key));
+                missing["component"].as_object_mut().expect("component object").remove(key);
+                assert!(serde_json::from_value::<PublishedSummary>(missing).expect_err("missing key").to_string().contains(key));
             }
             for other in AUTHORITIES {
                 let mut wrong = encoded.clone();
@@ -793,9 +801,9 @@ mod tests {
                     "load-bound dispatch only: register transfers and semantic exports withheld",
                     "via_call evidence truncated"
                 ]);
-                let decoded: PublishedSummary = serde_json::from_value(swapped.clone()).unwrap();
+                let decoded: PublishedSummary = serde_json::from_value(swapped.clone()).expect("decode swapped");
                 assert_eq!((decoded.authority(), decoded.delegation_truncated()), (authority, truncated));
-                assert_eq!(serde_json::to_value(decoded).unwrap(), swapped);
+                assert_eq!(serde_json::to_value(decoded).expect("re-encode"), swapped);
             }
         }
         Ok(())
@@ -805,18 +813,18 @@ mod tests {
     fn failed_wire_requires_every_conservative_flag_and_no_success_fields() {
         let mut row = PublishedSummary::fixture();
         row.fixture_failure("limit".into());
-        let encoded = serde_json::to_value(row).unwrap();
+        let encoded = serde_json::to_value(row).expect("encode failed");
         for field in ["local_unresolved", "unknown_call", "unknown_read", "unknown_write", "host_observer", "arch_host_observer"] {
             let mut bad = encoded.clone();
             let retained = &mut bad["component"]["result"]["retained"];
             if field == "local_unresolved" { retained[field] = false.into(); }
             else { retained["effects"][field] = (field == "arch_host_observer").into(); }
-            assert!(serde_json::from_value::<PublishedSummary>(bad).unwrap_err().to_string().contains("conservative"), "{field}");
+            assert!(serde_json::from_value::<PublishedSummary>(bad).expect_err("nonconservative").to_string().contains("conservative"), "{field}");
         }
         for field in ["body", "sites", "transfers", "out_writes"] {
             let mut bad = encoded.clone();
             bad["component"]["result"][field] = serde_json::json!({});
-            assert!(serde_json::from_value::<PublishedSummary>(bad).unwrap_err().to_string().contains("unknown field"), "{field}");
+            assert!(serde_json::from_value::<PublishedSummary>(bad).expect_err("success field").to_string().contains("unknown field"), "{field}");
         }
     }
 
@@ -847,9 +855,9 @@ mod tests {
         row.joined.evidence.calls.push(edge);
         assert!(publish(row.clone()).is_err());
         row.joined.evidence.calls[0].kind = EdgeKind::Direct;
-        let row = publish(row).unwrap();
+        let row = publish(row).expect("publish with direct edge");
         assert!(row.validate_static_closure(|_| false).is_err());
-        row.validate_static_closure(|pc| pc == Pc(0, 2)).unwrap();
+        row.validate_static_closure(|pc| pc == Pc(0, 2)).expect("valid static closure");
     }
 
     #[test]
@@ -861,8 +869,8 @@ mod tests {
         let row = publish(PublishedSummary::begin_join(Arc::clone(&local)))?;
         assert!(row.call_facts().computed.is_empty());
         assert_eq!(local.call_facts().computed, [(0, vec![(1, 42)])]);
-        let wire = serde_json::to_vec(&row).unwrap();
-        let decoded: PublishedSummary = serde_json::from_slice(&wire).unwrap();
+        let wire = serde_json::to_vec(&row).expect("encode published");
+        let decoded: PublishedSummary = serde_json::from_slice(&wire).expect("decode published");
         assert_eq!(decoded.component(), local.as_ref());
         assert_eq!(decoded.call_facts(), row.call_facts());
         Ok(())

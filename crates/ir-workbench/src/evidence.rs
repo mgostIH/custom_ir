@@ -199,7 +199,15 @@ pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> R
         let (site, dst, owner, kind) = match e.payload {
             EventPayload::Transfer { src, dst, owner, kind, .. } => (src, dst, owner, Some(kind)),
             EventPayload::CallSample { site, callee, owner, .. } => (site, callee, owner, None),
-            _ => return None,
+            EventPayload::Hit { .. }
+            | EventPayload::RegCapture { .. }
+            | EventPayload::MemAccess { .. }
+            | EventPayload::WatchHit { .. }
+            | EventPayload::VptrSample { .. }
+            | EventPayload::Snapshot { .. }
+            | EventPayload::Stop { .. }
+            | EventPayload::ProjectionOmitted { .. }
+            | EventPayload::ObjectMapped { .. } => return None,
         };
         Some((o.cursor, e.probe_id, site, dst, owner, kind))
     }));

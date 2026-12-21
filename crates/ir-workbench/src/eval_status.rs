@@ -320,27 +320,36 @@ impl ProofStatus {
     }
 }
 
-pub(crate) fn check_discovered(body: ir_core::ast::Function) -> Result<(), String> {
-    let mut graph = Lifted::new(body, Default::default(), 0);
+pub(crate) fn check_discovered(body: ir_core::ast::Function, provenance: &ir_core::provenance::Provenance) -> Result<(), String> {
+    let mut graph = Lifted::new(body, provenance.clone(), 0);
     guard(&mut graph)?;
-    check_reads(&graph.function)
+    check_reads_at(&graph.function, Some(&graph.provenance))
 }
 
 /// Stronger check when the original executable CFG is available. Track
 /// possible invalidity along all edges; only a definite write kills it.
 pub fn check_reads(body: &ir_core::ast::Function) -> Result<(), String> {
+    check_reads_at(body, None)
+}
+
+fn check_reads_at(body: &ir_core::ast::Function, provenance: Option<&ir_core::provenance::Provenance>) -> Result<(), String> {
     let mut inputs = vec![None; body.blocks.len()];
     let mut work = vec![0];
     inputs[0] = Some(0u16);
     while let Some(index) = work.pop() {
         let block = &body.blocks[index];
         let mut invalid = inputs[index].expect("reachable block");
-        for inst in &block.insts {
+        for (offset, inst) in block.insts.iter().enumerate() {
             if let Op::Observe(op) = inst.op {
                 match op {
                     ObservationOp::RequireConcrete(_) => (),
                     ObservationOp::RequireValid(slot) => {
-                        if invalid & (1 << slot.index()) != 0 { return Err("possibly undefined status read".into()); }
+                        if invalid & (1 << slot.index()) != 0 {
+                            if let Some(inst) = provenance.and_then(|p| p.get(&Site::Inst(BlockId(index as u32), offset))).and_then(|bundle| bundle.first()) {
+                                return Err(format!("possibly undefined status read at {:#x}", inst.address.pc));
+                            }
+                            return Err("possibly undefined status read".into());
+                        }
                     }
                     ObservationOp::Invalidate(slot) => invalid |= 1 << slot.index(),
                     ObservationOp::WriteStatus(slot) => {
@@ -461,6 +470,22 @@ pub fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> bool {
     }))
 }
 
+use ir_passes::{ReadOnlyImage, canonicalize};
+/// Normalize reads of one machine instruction before linking. A zeroing
+/// XOR has no input; an earlier instruction reading that register still
+/// must fault if it is unbound. Every output site has the same source PC.
+pub fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
+    let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
+    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
+    unit.provenance.clear();
+    for (id, block) in unit.function.blocks.iter().enumerate() {
+        let id = BlockId(id as u32);
+        unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
+        unit.provenance.insert(Site::Term(id), bundle.clone());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,21 +562,5 @@ mod tests {
             .any(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16)));
         Ok(())
     }
-}
-
-use ir_passes::{ReadOnlyImage, canonicalize};
-/// Normalize reads of one machine instruction before linking. A zeroing
-/// XOR has no input; an earlier instruction reading that register still
-/// must fault if it is unbound. Every output site has the same source PC.
-pub fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
-    let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
-    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
-    unit.provenance.clear();
-    for (id, block) in unit.function.blocks.iter().enumerate() {
-        let id = BlockId(id as u32);
-        unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
-        unit.provenance.insert(Site::Term(id), bundle.clone());
-    }
-    Ok(())
 }
 

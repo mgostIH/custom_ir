@@ -245,8 +245,10 @@ impl JoinedEntry {
     #[cfg(test)]
     pub(super) fn fixture(entry: Address, name: String) -> Self {
         let mut item = CatalogEntry::new(entry, name.clone());
-        let mut analysis = summary::Analysis::default();
-        analysis.identity = summary::FunctionIdentity { entry: entry.into(), name, ..Default::default() };
+        let analysis = summary::Analysis {
+            identity: summary::FunctionIdentity { entry: entry.into(), name, ..Default::default() },
+            ..Default::default()
+        };
         item.analysis.ready = Some(Arc::new(ComponentSummary::success(analysis, ReadAuthority::Numeric).expect("test row")));
         item.into_join()
     }

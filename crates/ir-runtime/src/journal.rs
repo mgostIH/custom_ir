@@ -195,7 +195,14 @@ impl EventJournal {
                 EventPayload::Stop { reason, .. } => check_stop(*reason, completeness)?,
                 EventPayload::Snapshot { state, .. } if state.epoch != epoch =>
                     return Err(RuntimeError::Trace("snapshot epoch differs from occurrence".into())),
-                _ => {}
+                EventPayload::Hit { .. }
+                | EventPayload::RegCapture { .. }
+                | EventPayload::Transfer { .. }
+                | EventPayload::MemAccess { .. }
+                | EventPayload::WatchHit { .. }
+                | EventPayload::CallSample { .. }
+                | EventPayload::VptrSample { .. }
+                | EventPayload::Snapshot { .. } => {}
             }
         }
         if let Some(report) = stop {

@@ -549,7 +549,7 @@ pub fn branches(
                 let conditional = match decision {
                     Decision::Conditional(_) => true,
                     Decision::Machine(_) => false,
-                    _ => continue,
+                    Decision::Lifted(_) | Decision::Witnessed(_) | Decision::Unknown(_) => continue,
                 };
                 if conditional {
                     report.conditional_edge_count += 1;

@@ -237,12 +237,15 @@ fn program(
         ImageBytes::Gba { .. } => {
             let root = gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget)?;
             let scopes = image.executable().scopes();
-            if let Ok(i) = scopes.binary_search_by_key(&entry.into(), |s| s.0) {
-                let (_, start, end) = scopes[i];
+            if scopes.binary_search_by_key(&entry.into(), |s| s.0).is_ok() {
                 let ir_analysis::receipt::Origin::Machine(body) = root.origin() else {
                     return Err(Refusal::BodyMismatch);
                 };
-                if body.extents.iter().any(|e| e.start.pc < start || e.start.pc.checked_add(e.bytes.get()).is_none_or(|past| past > end)) {
+                if body.extents.iter().any(|e| {
+                    let Some(past) = e.start.pc.checked_add(e.bytes.get()) else { return true };
+                    // Each extent must lie within an authenticated symbol scope of the ELF.
+                    !scopes.iter().any(|&(_, start, end)| e.start.pc >= start && past <= end)
+                }) {
                     return Err(Refusal::MappingMismatch);
                 }
             }

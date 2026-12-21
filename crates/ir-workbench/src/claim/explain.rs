@@ -170,7 +170,7 @@ pub fn explain_bounds(
         Decision::Unknown(_) if decision.issue().is_some() => ("open_cfg", "inconclusive_open_cfg"),
         Decision::Unknown(_) if status == Status::Partial => ("partial", "inconclusive"),
         Decision::Unknown(_) => ("not_projected", "inconclusive"),
-        _ => (
+        Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Witnessed(_) => (
             match report.status {
                 Status::Complete if report.projection_exact => "complete_bounds",
                 Status::Complete | Status::OuterOnly | Status::Partial => "sound_outer_bounds",

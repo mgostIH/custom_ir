@@ -22,8 +22,8 @@ impl MachineSubject<'_> {
         match self.observation.commits() {
             CommitPoint::Instruction => Ok(()),
             CommitPoint::Terminator if !before_effect => Ok(()),
-            _ if before_effect => Err("pre-effect register assertions require instruction observation".into()),
-            _ => Err("register proofs require discovery with terminator observation enabled".into()),
+            CommitPoint::Exit | CommitPoint::Terminator if before_effect => Err("pre-effect register assertions require instruction observation".into()),
+            CommitPoint::Exit | CommitPoint::Terminator => Err("register proofs require discovery with terminator observation enabled".into()),
         }
     }
 }

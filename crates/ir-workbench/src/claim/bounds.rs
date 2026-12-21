@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn completion(report: &symabs::Report) -> Status {
     match report.status {
         Status::OuterOnly | Status::Complete if report.stopped.is_some() => Status::Partial,
-        status => status,
+        status @ (Status::Unreachable | Status::NotProjected | Status::Partial | Status::Complete | Status::OuterOnly) => status,
     }
 }
 

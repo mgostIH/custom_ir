@@ -1448,8 +1448,9 @@ fn symbolic_import_pruning_does_not_prove_volatile_buffer_preservation() {
     let mut archive = ir_index::Index::read(fs::read(&fixture.index).expect("archive").as_slice()).expect("read");
     let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
     assert!(leaf.transfers().preserved.is_empty());
-    leaf.edit_transfers().preserved.extend([6, 7]);
-    assert!(archive.write(Vec::new()).is_err());
+    let mut forged = serde_json::to_value(&*leaf).expect("row");
+    forged["component"]["result"]["transfers"] = json!({"preserved": [6, 7]});
+    assert!(serde_json::from_value::<ir_index::PublishedSummary>(forged).is_err());
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
     assert_eq!(run["call_sites"][0]["inputs"], json!([]), "{run}");
     assert_eq!(run["call_sites"][0]["verdict"]["kind"], "Skipped", "{run}");
