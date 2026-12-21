@@ -114,6 +114,7 @@ pub enum DiagnosticKind {
     IndirectLimit,
     IndirectAnalysisLimit,
     ReadOnlyBytesUnavailable,
+    ValueBudgetExceeded,
     ValueAnalysisFailed(String),
     ResolverFailed(String),
     ResolverStopped(ResolverStop),
@@ -298,6 +299,9 @@ impl Discovery {
 
     /// Admit standalone IR without granting authority over machine bytes.
     pub fn insert_standalone(&mut self, entry: Address, function: Function, source: Provenance) -> Result<(), String> {
+        if self.bodies.contains_key(&entry) {
+            return Err(format!("discovery already contains a body at {entry:?}"));
+        }
         let body = CanonicalBody::new(entry, function, source).map_err(|e| e.to_string())?;
         self.bodies.insert(entry, Arc::new(body));
         Ok(())
@@ -777,7 +781,12 @@ fn discover_inner(
                     let found = match facts {
                         Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, &sections)),
                         Err(message) => {
-                            local.report(source, None, DiagnosticKind::ValueAnalysisFailed(message.clone()));
+                            let kind = if message == crate::value::WORK_BUDGET_EXHAUSTED {
+                                DiagnosticKind::ValueBudgetExceeded
+                            } else {
+                                DiagnosticKind::ValueAnalysisFailed(message.clone())
+                            };
+                            local.report(source, None, kind);
                             None
                         }
                     };
@@ -1606,7 +1615,12 @@ impl Local {
                         }
                     }
                     Err(message) => {
-                        round.issues.push((source, None, DiagnosticKind::ValueAnalysisFailed(message.clone())));
+                        let kind = if message == crate::value::WORK_BUDGET_EXHAUSTED {
+                            DiagnosticKind::ValueBudgetExceeded
+                        } else {
+                            DiagnosticKind::ValueAnalysisFailed(message.clone())
+                        };
+                        round.issues.push((source, None, kind));
                     }
                 }
                 if !exhaustive && let Some(resolver) = input.resolver.as_deref_mut() {

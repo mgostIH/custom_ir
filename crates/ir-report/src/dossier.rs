@@ -435,6 +435,7 @@ fn write_diagnostic(out: &mut impl Write, diagnostic: &Diagnostic) -> io::Result
         DiagnosticKind::IndirectLimit => ("indirect_limit", None, "unknown"),
         DiagnosticKind::IndirectAnalysisLimit => ("indirect_analysis_limit", None, "unknown"),
         DiagnosticKind::ReadOnlyBytesUnavailable => ("readonly_bytes_unavailable", None, "unknown"),
+        DiagnosticKind::ValueBudgetExceeded => ("value_budget_exceeded", None, "unknown"),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value_analysis_failed", Some(msg), "unknown"),
         DiagnosticKind::ResolverFailed(msg) => ("resolver_failed", Some(msg), "unknown"),
         DiagnosticKind::ResolverStopped(stop) => ("resolver_stopped", Some(stop.reason()), "unknown"),

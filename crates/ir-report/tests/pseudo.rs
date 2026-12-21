@@ -2551,6 +2551,7 @@ done:
 }").pc(term(1), 0x1010);
     // SMT pruning removes `skipped`, remapping the computed call to block 1.
     let bundle = &fixture.provenance[&ENTRY][&term(1)];
+    fixture.discovery = Discovery::default();
     fixture.discovery.insert_standalone(ENTRY, parse("fn @caller(%p: bv1, %target: bv64) -> () {
 entry:
     br_if %p, taken, skipped
@@ -2601,6 +2602,7 @@ done:
     live.set_origin(term(1), origin, Some(ExitRole::Call));
     let mut canonical = Provenance::new();
     canonical.copy_site(live, term(1), term(2));
+    fixture.discovery = Discovery::default();
     fixture.discovery.insert_standalone(ENTRY, parse("fn @caller(%p: bv1) -> () {
 entry:
     br_if %p, taken, skipped

@@ -109,6 +109,7 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
         DiagnosticKind::IndirectLimit => ("indirect target limit", None),
         DiagnosticKind::IndirectAnalysisLimit => ("indirect analysis limit", None),
         DiagnosticKind::ReadOnlyBytesUnavailable => ("read-only bytes unavailable", None),
+        DiagnosticKind::ValueBudgetExceeded => ("value analysis budget exceeded", None),
         DiagnosticKind::ValueAnalysisFailed(msg) => ("value analysis failed", Some(msg)),
         DiagnosticKind::ResolverFailed(msg) => ("resolver failed", Some(msg)),
         DiagnosticKind::ResolverStopped(stop) => ("resolver stopped", Some(stop.reason())),

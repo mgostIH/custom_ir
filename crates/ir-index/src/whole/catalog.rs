@@ -274,6 +274,7 @@ pub(super) fn diagnostic_message(d: Diagnostic) -> String {
         IndirectLimit => ("IndirectLimit", None),
         IndirectAnalysisLimit => ("IndirectAnalysisLimit", None),
         ReadOnlyBytesUnavailable => ("ReadOnlyBytesUnavailable", None),
+        ValueBudgetExceeded => ("ValueBudgetExceeded", None),
         ValueAnalysisFailed(s) => ("ValueAnalysisFailed", Some(s)),
         ResolverFailed(s) => ("ResolverFailed", Some(s)),
         ResolverStopped(ResolverStop::Unsupported) => ("ResolverStopped(Unsupported)", None),
@@ -330,7 +331,7 @@ fn catalog_entry(
     let mut encoded = None;
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
-        item.static_only_reads = found.graph.static_only_reads;
+        item.static_only_reads = found.graph.static_only_reads || found.bodies.values().any(|b| b.static_only_reads());
         if item.analysis.failure.is_none() {
             let redirects = &mut item.analysis.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
@@ -774,6 +775,7 @@ fn catalog_loop(
                 DiagnosticKind::BlockLimit
                     | DiagnosticKind::IndirectLimit
                     | DiagnosticKind::IndirectAnalysisLimit
+                    | DiagnosticKind::ValueBudgetExceeded
                     | DiagnosticKind::ResolverStopped(
                         ir_analysis::discover::ResolverStop::BudgetExhausted
                             | ir_analysis::discover::ResolverStop::TargetLimit

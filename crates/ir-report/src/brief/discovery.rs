@@ -39,6 +39,7 @@ impl fmt::Display for Evidence<'_> {
                 DiagnosticKind::IndirectLimit => "indirect target limit",
                 DiagnosticKind::IndirectAnalysisLimit => "indirect analysis limit",
                 DiagnosticKind::ReadOnlyBytesUnavailable => "immutable bytes unavailable",
+                DiagnosticKind::ValueBudgetExceeded => "value analysis budget exceeded",
                 DiagnosticKind::ValueAnalysisFailed(msg) => return write!(out, "value analysis failed {msg:?}"),
                 DiagnosticKind::ResolverFailed(msg) => return write!(out, "resolver failed {msg:?}"),
                 DiagnosticKind::ResolverStopped(stop) => return write!(out, "resolver stopped: {}", stop.reason()),

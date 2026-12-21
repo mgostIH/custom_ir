@@ -215,7 +215,7 @@ impl ValidatedQuery {
     pub fn into_options(self) -> IndexOptions { self.options }
 }
 
-pub(crate) fn is_query_value(text: &str) -> bool { !text.starts_with("--") }
+pub(crate) fn is_query_value(text: &str) -> bool { !text.is_empty() && !text.starts_with("--") }
 
 pub(crate) fn query_value<'a>(flag: &str, text: &'a str) -> Result<&'a str, String> {
     if is_query_value(text) { Ok(text) } else { Err(format!("{flag} requires a value")) }

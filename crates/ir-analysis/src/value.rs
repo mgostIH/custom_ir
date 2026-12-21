@@ -14,6 +14,7 @@ mod returns;
 mod tests;
 
 pub use analysis::ValueAnalysis;
+pub(crate) use driver::WORK_BUDGET_EXHAUSTED;
 pub(crate) use analysis::stored_value;
 pub use inputs::{analyze, analyze_owned, analyze_call_registers, analyze_with_entry_stack_alignment, analyze_with_plain_ram_cell, PlainRamCell};
 pub(crate) use inputs::{

@@ -17,12 +17,14 @@ const NARROW_PASSES: usize = 2;
 
 pub(super) struct Budget(pub(super) usize);
 
+pub(crate) const WORK_BUDGET_EXHAUSTED: &str = "value analysis exceeds work budget";
+
 impl Budget {
     pub(super) fn spend(&mut self, work: usize) -> Result<(), String> {
         self.0 = self
             .0
             .checked_sub(work)
-            .ok_or("value analysis exceeds work budget")?;
+            .ok_or(WORK_BUDGET_EXHAUSTED)?;
         Ok(())
     }
 }

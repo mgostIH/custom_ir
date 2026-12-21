@@ -520,6 +520,15 @@ pub fn analyze_observed(
     analyze_impl(Bodies(&bodies), abi, limit, frame, None, Context::default())
 }
 
+fn require_canonical_bodies<'a>(bodies: impl IntoIterator<Item = &'a CanonicalBody>) -> Result<(), AnalysisError> {
+    for body in bodies {
+        if body.observation() != &ir_passes::CANONICAL {
+            return Err(AnalysisError::Internal("region requires canonical observation".into()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
     bodies: &BTreeMap<Address, B>,
     abi: &Abi<'_>,
@@ -527,6 +536,7 @@ pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
+    require_canonical_bodies(bodies.values().map(AsRef::as_ref))?;
     let refs: BTreeMap<_, _> = bodies
         .iter()
         .map(|(&addr, body)| (addr, (body.as_ref().function(), Some(body.as_ref().provenance()))))
@@ -541,6 +551,7 @@ pub(super) fn analyze_for_report(
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
+    require_canonical_bodies(fs.values().map(AsRef::as_ref))?;
     let bodies = fs.iter().map(|(&a, b)| (a, (b.function(), Some(b.provenance())))).collect();
     let mut times = AnalysisTimes::default();
     let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
@@ -584,13 +595,10 @@ pub fn analyze_body_region(
     resident: &crate::body::BodyRegion, abi: &Abi<'_>, limit: usize,
     image: Option<&ReadOnlyImage<'_>>, region: Region<'_>,
 ) -> Result<Analysis, AnalysisError> {
-    let mut bodies = BTreeMap::new();
-    for (&at, body) in &resident.bodies {
-        if body.observation() != &ir_passes::CANONICAL {
-            return Err(AnalysisError::Internal("region requires canonical observation".into()));
-        }
-        bodies.insert(at, (body.function(), Some(body.provenance())));
-    }
+    require_canonical_bodies(resident.bodies.values().map(AsRef::as_ref))?;
+    let bodies = resident.bodies.iter()
+        .map(|(&at, body)| (at, (body.function(), Some(body.provenance()))))
+        .collect();
     run_region(Bodies(&bodies), abi, limit, image, region)
 }
 

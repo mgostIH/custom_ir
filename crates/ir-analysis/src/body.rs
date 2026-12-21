@@ -202,6 +202,7 @@ fn identity_map(f: &Function, map: &BTreeMap<ValueId, ValueId>) -> bool {
 pub enum BodyError {
     Verify(VerifyError),
     InvalidProvenanceSite { address: Address, site: Site },
+    InvalidProvenanceRole { address: Address, site: Site },
     InvalidCanonicalMap { address: Address, value: ValueId },
     DuplicateBody { address: Address },
     BodyMismatch { expected: BodyId, actual: BodyId },
@@ -216,6 +217,9 @@ impl fmt::Display for BodyError {
             Self::Verify(err) => write!(out, "invalid IR: {err}"),
             Self::InvalidProvenanceSite { address, site } => {
                 write!(out, "invalid provenance site {site:?} in body at {address:?}")
+            }
+            Self::InvalidProvenanceRole { address, site } => {
+                write!(out, "exit role is only valid on terminators, not {site:?} in body at {address:?}")
             }
             Self::InvalidCanonicalMap { address, value } => {
                 write!(out, "undefined or duplicate canonical value {value:?} in body at {address:?}")
@@ -239,6 +243,7 @@ impl std::error::Error for BodyError {
             Self::Verify(err) => Some(err),
             Self::Analysis(err) => Some(err),
             Self::InvalidProvenanceSite { .. }
+            | Self::InvalidProvenanceRole { .. }
             | Self::InvalidCanonicalMap { .. }
             | Self::DuplicateBody { .. }
             | Self::BodyMismatch { .. }
@@ -490,9 +495,13 @@ impl CanonicalBody {
     }
 
     pub fn standalone(address: Address, body: ir_passes::VerifiedBody) -> Self {
+        Self::standalone_with_authority(address, body, false)
+    }
+
+    pub fn standalone_with_authority(address: Address, body: ir_passes::VerifiedBody, static_only_reads: bool) -> Self {
         let (verified, provenance, observation) = body.into_verified();
         let metadata = BodyMetadata { origin: BodyOrigin::Standalone, observation,
-            windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
+            windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads };
         Self::assemble(address, verified, provenance, metadata, None).expect("verified standalone body")
     }
 
@@ -500,6 +509,11 @@ impl CanonicalBody {
         metadata: impl Into<Arc<BodyMetadata>>, canonical_map: Option<CanonicalMap>) -> Result<Self, BodyError> {
         let metadata = metadata.into();
         let function = verified.function();
+        for (site, _, role) in provenance.records() {
+            if matches!(site, Site::Inst(..)) && role.is_some() {
+                return Err(BodyError::InvalidProvenanceRole { address, site });
+            }
+        }
         for site in provenance.keys().copied().chain(provenance.records().map(|(site, ..)| site)) {
             let valid = match site {
                 Site::Inst(block, idx) => function.blocks.get(block.0 as usize).is_some_and(|b| idx < b.insts.len()),

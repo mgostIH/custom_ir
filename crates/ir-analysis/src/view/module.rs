@@ -261,7 +261,7 @@ pub fn prepare_module<'a>(
         let input = ir_passes::VerifiedBody::new(canonical.function().clone(), canonical.provenance().clone(), canonical.observation())?;
         let prepared = super::prepare_verified(input, abi, frame, view)
             .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
-        bodies.insert(entry, Arc::new(CanonicalBody::standalone(entry, prepared)));
+        bodies.insert(entry, Arc::new(CanonicalBody::standalone_with_authority(entry, prepared, canonical.static_only_reads())));
     }
     Ok(PreparedModule { bodies: Cow::Owned(bodies) })
 }

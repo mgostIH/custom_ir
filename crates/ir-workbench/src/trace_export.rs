@@ -88,7 +88,7 @@ fn named<V, R>(arch: MachineTarget, regs: &BTreeMap<RegId, V>, encode: impl Fn(&
 
 fn serialize<'a>(
     contract: &ImageContract,
-    events: impl Iterator<Item = (u64, &'a RuntimeEvent)> + Clone,
+    events: impl Iterator<Item = (ir_runtime::journal::BranchId, u64, &'a RuntimeEvent)> + Clone,
     completeness: Completeness,
     branch_count: usize,
     selected_branch: Option<ir_runtime::journal::BranchId>,
@@ -98,16 +98,17 @@ fn serialize<'a>(
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
     let mut records = Vec::new();
     let mut represented_events = 0;
+    let mut contributing_branches = BTreeSet::new();
     let mut occurrences = BTreeSet::new();
     let mut edges = BTreeMap::<Edge, u64>::new();
     let mut hits = BTreeSet::new();
-    let samples: BTreeSet<_> = events.clone().filter_map(|(occurrence, event)| {
+    let samples: BTreeSet<_> = events.clone().filter_map(|(_, occurrence, event)| {
         if let EventPayload::VptrSample { site, vptr: ObservedVptr::External(raw), vptr_offset, owner, .. } = event.payload {
             Some((occurrence, site, raw, vptr_offset, owner))
         } else { None }
     }).collect();
     let mut input_events = 0;
-    for (occurrence, event) in events {
+    for (branch, occurrence, event) in events {
         input_events += 1;
         let record = match &event.payload {
             EventPayload::Hit { coord, .. } => {
@@ -132,6 +133,7 @@ fn serialize<'a>(
                     let count = edges.entry(edge).or_default();
                     *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
                     represented_events += 1;
+                    contributing_branches.insert(branch);
                 }
                 continue;
             }
@@ -172,6 +174,7 @@ fn serialize<'a>(
         };
         records.push(record);
         represented_events += 1;
+        contributing_branches.insert(branch);
     }
     records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
     let report = TraceProjectionReport {
@@ -179,7 +182,7 @@ fn serialize<'a>(
         projected_records: records.len(),
         dropped_events: input_events - represented_events,
         branch_count,
-        branches_flattened: selected_branch.is_none() && branch_count > 1,
+        branches_flattened: selected_branch.is_none() && contributing_branches.len() > 1,
         selected_branch,
     };
     let text = serde_json::to_string(&Document { trace_version: 2, truncated: completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.target.profile().isa().as_str(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))?;
@@ -193,18 +196,14 @@ fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
 
 /// Preserve journal truncation and disclose projection omissions and multi-branch flattening.
 /// `branch_count` reports total source branches; `branches_flattened` is true only when
-/// more than one branch actually contributed occurrences to the flattened output.
+/// more than one branch actually contributed a retained record or edge occurrence.
 pub fn to_ir_trace_v2_with_report(journal: &ir_runtime::EventJournal) -> Result<(String, TraceProjectionReport), RuntimeError> {
     let branch_count = journal.branches().len();
-    let contributing: BTreeSet<_> = journal.occurrences().iter()
-        .filter(|o| !o.projections.is_empty())
-        .map(|o| o.cursor.branch)
-        .collect();
-    let events = journal.occurrences().iter().flat_map(|o| o.projections.iter().map(|e| (o.cursor.sequence.get(), e)));
-    let (text, mut report) = serialize(journal.contract(), events, journal.completeness(), branch_count, None)?;
-    report.branches_flattened = contributing.len() > 1;
-    parse(journal.contract(), &text)?;
-    Ok((text, report))
+    let events = journal.occurrences().iter()
+        .flat_map(|o| o.projections.iter().map(|e| (o.cursor.branch, o.cursor.sequence.get(), e)));
+    let result = serialize(journal.contract(), events, journal.completeness(), branch_count, None)?;
+    parse(journal.contract(), &result.0)?;
+    Ok(result)
 }
 
 /// Project strictly one branch's inclusive root-to-tip ancestry into IR trace v2.
@@ -230,14 +229,14 @@ pub fn to_ir_trace_v2_branch_with_report(
         .unwrap_or(Completeness::Complete);
     let events = journal.occurrences().iter()
         .filter(|o| on_path(o.cursor))
-        .flat_map(|o| o.projections.iter().map(|e| (o.cursor.sequence.get(), e)));
+        .flat_map(|o| o.projections.iter().map(|e| (o.cursor.branch, o.cursor.sequence.get(), e)));
     let result = serialize(journal.contract(), events, completeness, branches.len(), Some(branch))?;
     parse(journal.contract(), &result.0)?;
     Ok(result)
 }
 
 fn recording_text(recording: &Recording) -> Result<String, RuntimeError> {
-    let events = recording.events.iter().map(|e| (e.epoch.0, e));
+    let events = recording.events.iter().map(|e| (ir_runtime::journal::BranchId::FIRST, e.epoch.0, e));
     serialize(&recording.contract, events, recording.completeness, 1, None).map(|(text, _)| text)
 }
 

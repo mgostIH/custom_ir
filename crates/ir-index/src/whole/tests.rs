@@ -1152,7 +1152,6 @@ fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(
     let build = |selector, reuse| {
         build_exporting(&entries, &AAPCS, &[], Limits::default(),
             BuildOptions { reusable: Some("test"), reuse, ..Default::default() }, |entry| {
-                let mut found = root(entry)?;
                 if entry == CALLER {
                     let body = format!("fn @caller() -> () {{
                         entry:
@@ -1161,9 +1160,11 @@ fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(
                         done:
                             ret
                     }}");
+                    let mut found = Discovery::default();
                     found.insert_standalone(entry, parse(&body)?, Default::default())?;
+                    return Ok(found);
                 }
-                Ok(found)
+                root(entry)
             })
     };
     let (_, _, old) = build(0, None)?;

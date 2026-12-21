@@ -61,6 +61,7 @@ impl CalleeInputs {
                 }
                 DiagnosticKind::UnsupportedInstruction | DiagnosticKind::IndirectLimit
                 | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ReadOnlyBytesUnavailable
+                | DiagnosticKind::ValueBudgetExceeded
                 | DiagnosticKind::ValueAnalysisFailed(_) | DiagnosticKind::ResolverFailed(_)
                 | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry => true,
             }

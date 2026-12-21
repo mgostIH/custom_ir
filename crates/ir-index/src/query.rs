@@ -2032,6 +2032,7 @@ impl StatsSummary {
         let mut s = Self { functions: index.functions.len(), object_labels: index.objects.len(), ..Default::default() };
         let mut delegated = Counts::default();
         let mut legacy_sites = BTreeSet::new();
+        let mut legacy_site_pcs = BTreeSet::new();
         for function in &index.functions {
             s.mxcsr_functions += usize::from(function.local().mxcsr_guard_sites != 0);
             s.partial_types += usize::from(function.local().partial_types);
@@ -2105,6 +2106,7 @@ impl StatsSummary {
                     s.initial_abi_edges += usize::from(edge.kind == EdgeKind::IndirectInitialData && edge_abi(function, edge).abi());
                     if function.joined().indirect_sites.is_none() {
                         legacy_sites.insert((function.entry, edge.source, edge.kind));
+                        legacy_site_pcs.insert((function.entry, edge.source));
                     }
                 }
             }
@@ -2122,7 +2124,7 @@ impl StatsSummary {
             }
         }
         s.initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
-        s.legacy_sites = legacy_sites.len();
+        s.legacy_sites = legacy_site_pcs.len();
         for (_, _, kind) in &legacy_sites { *s.legacy_sites_by_kind.entry(*kind).or_default() += 1; }
         let census = globals::counts(layouts);
         s.delegated_reads = delegated.reads;

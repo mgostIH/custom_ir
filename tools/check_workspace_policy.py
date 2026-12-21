@@ -695,6 +695,7 @@ def check_dependency_allowlist(metadata: dict) -> None:
 def check_query_only_graphs(root: Path, present: set[str]) -> None:
     """Resolve the exact isolated normal/build Cargo graph for each query-only root."""
     checks = (
+        ("ir-index", []),
         ("ir-index", ["--no-default-features"]),
         ("ir-report", []),
     )
