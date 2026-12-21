@@ -599,15 +599,45 @@ pub fn analyze_region(
     run_region(Bodies(&bodies), abi, limit, image, region)
 }
 
-/// A whole-image worker already holds verified bodies. Require their exact
-/// canonical contract before projecting to raw IR: returning-path analysis
-/// cannot account for replay effects such as a status carrier write.
+/// Borrowed module region whose bodies have all been verified against the exact
+/// canonical observation contract (no replay layout or non-default policies).
+///
+/// ```compile_fail,E0308
+/// use ir_analysis::{body::BodyRegion, module::{analyze_body_region, Region}};
+/// fn unchecked(replay: &BodyRegion, abi: &arch_common::Abi<'_>, region: Region<'_>) {
+///     let _ = analyze_body_region(replay, abi, 1, None, region);
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use ir_analysis::{body::BodyRegion, module::CanonicalBodies};
+/// fn forge(region: &BodyRegion) -> CanonicalBodies<'_> {
+///     CanonicalBodies(region)
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct CanonicalBodies<'a>(&'a crate::body::BodyRegion);
+
+impl<'a> CanonicalBodies<'a> {
+    pub fn try_from_region(resident: &'a crate::body::BodyRegion) -> Result<Self, AnalysisError> {
+        require_canonical_bodies(resident.bodies.values().map(AsRef::as_ref))?;
+        Ok(Self(resident))
+    }
+
+    pub fn region(self) -> &'a crate::body::BodyRegion {
+        self.0
+    }
+}
+
+/// A whole-image worker already holds verified bodies. Require a borrowed
+/// [`CanonicalBodies`] witness minted against the exact canonical contract
+/// before projecting to raw IR: returning-path analysis cannot account for
+/// replay effects such as a status carrier write.
 pub fn analyze_body_region(
-    resident: &crate::body::BodyRegion, abi: &Abi<'_>, limit: usize,
+    resident: CanonicalBodies<'_>, abi: &Abi<'_>, limit: usize,
     image: Option<&ReadOnlyImage<'_>>, region: Region<'_>,
 ) -> Result<Analysis, AnalysisError> {
-    require_canonical_bodies(resident.bodies.values().map(AsRef::as_ref))?;
-    let bodies = resident.bodies.iter()
+    let bodies = resident.0.bodies.iter()
         .map(|(&at, body)| (at, (body.function(), Some(body.provenance()))))
         .collect();
     run_region(Bodies(&bodies), abi, limit, image, region)
@@ -1366,10 +1396,12 @@ mod tests {
         ]) };
         for footprint_only in [false, true] {
             let mut exports = BTreeMap::new();
-            let result = analyze_body_region(&resident, &arch_common::abi::AAPCS, 100_000, None, Region {
-                imports: &BTreeMap::new(), wanted: &BTreeSet::from([caller, callee]), exports: &mut exports,
-                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
-                guard: None, counts: &mut Counts::default(), code: None, footprint_only,
+            let result = CanonicalBodies::try_from_region(&resident).and_then(|canonical| {
+                analyze_body_region(canonical, &arch_common::abi::AAPCS, 100_000, None, Region {
+                    imports: &BTreeMap::new(), wanted: &BTreeSet::from([caller, callee]), exports: &mut exports,
+                    times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
+                    guard: None, counts: &mut Counts::default(), code: None, footprint_only,
+                })
             });
             assert!(matches!(result, Err(AnalysisError::Internal(reason)) if reason.contains("canonical observation")));
             assert!(exports.is_empty());

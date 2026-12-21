@@ -427,7 +427,7 @@ mod tests {
         let site = |i| Site::Inst(BlockId(0), i);
         let mut source = Provenance::from([(site(10), vec![SourceInst { address, bytes: [1].into() }].into())]);
         let origin = |i| SiteOrigin::Original(MachineOrigin { window_address: address, original_local_site: site(i), phase: 0 });
-        for i in [10, 11] { source.set_origin(site(i), origin(i), None); }
+        for i in [10, 11] { source.set_inst_origin(BlockId(0), i, origin(i)); }
         let stats = simplify(&mut f, &mut source, &ir_passes::CANONICAL)?;
         let write = f.blocks[0].insts.iter().position(|i| matches!(i.op, Op::WriteMem(_))).ok_or("lost store")?;
         assert!(write > 10);

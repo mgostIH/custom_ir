@@ -487,7 +487,7 @@ mod tests {
             let mut s = dispatch(0);
             s.source = Some(Pc(0, 0x1050-i as u64));
             let mut loss = crate::FlowLoss::limited(&s, owner, tag);
-            loss.receiver = Some(receiver.into());
+            loss.receiver = Some(receiver.parse().expect("valid receiver"));
             if i == 1 {
                 loss.coordinate = Some(0x4300);
                 loss.publications = 3;

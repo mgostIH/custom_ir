@@ -267,8 +267,10 @@ fn emit_validity_binding(
 fn guard_source(output: &mut Provenance, input: &Provenance, from: Site, to: Site) {
     if let Some(bundle) = input.get(&from) { output.insert(to, bundle.clone()); }
     if let Some(machine) = input.origin(from).machine() {
-        let role = matches!(to, Site::Term(_)).then_some(ExitRole::Internal);
-        output.set_origin(to, SiteOrigin::Derived(machine), role);
+        match to {
+            Site::Inst(block, index) => output.set_inst_origin(block, index, SiteOrigin::Derived(machine)),
+            Site::Term(block) => output.set_term_origin(block, SiteOrigin::Derived(machine), Some(ExitRole::Internal)),
+        }
     }
 }
 
@@ -536,7 +538,8 @@ mod tests {
                 let mut graph = Lifted::new(body.clone(), source.clone(), 0);
                 guard(&mut graph)?;
                 let resume = Address { pc: 0x1005, context: arch_common::registers::x86::LONG };
-                assert!(graph.provenance.records().any(|(site, origin, _)| {
+                assert!(graph.provenance.records().any(|(site, record)| {
+                    let origin = record.origin();
                     let Site::Inst(block, i) = site else { return false };
                     matches!(origin, SiteOrigin::Derived(m) if m.window_address == resume)
                         && matches!(graph.function.blocks[block.0 as usize].insts[i].op, Op::Observe(ObservationOp::RequireValid(_)))

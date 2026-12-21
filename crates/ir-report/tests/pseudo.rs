@@ -2599,7 +2599,7 @@ done:
     use ir_core::provenance::{ExitRole, MachineOrigin, SiteOrigin as Origin};
     let origin = Origin::Original(MachineOrigin { window_address: address(0x1010), original_local_site: term(2), phase: 0 });
     let live = fixture.provenance.get_mut(&ENTRY).unwrap();
-    live.set_origin(term(1), origin, Some(ExitRole::Call));
+    live.set_term_origin(BlockId(1), origin, Some(ExitRole::Call));
     let mut canonical = Provenance::new();
     canonical.copy_site(live, term(1), term(2));
     fixture.discovery = Discovery::default();

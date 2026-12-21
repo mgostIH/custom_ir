@@ -321,4 +321,107 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn all_26_query_requests_match_between_archive_and_qidx() -> Result<(), String> {
+        let mut caller = PublishedSummary::fixture();
+        caller.edit_identity().entry = Pc(0, 0x1000);
+        caller.edit_identity().name = "caller".into();
+        let mut callee = PublishedSummary::fixture();
+        callee.edit_identity().entry = Pc(0, 0x2000);
+        callee.edit_identity().name = "callee".into();
+        let index = Index {
+            header: Header {
+                semantic_contract: SemanticContract {
+                    sha1: "0".repeat(40), isa: "gba".into(), abi: "aapcs".into(), ..Default::default()
+                },
+                ..Default::default()
+            },
+            functions: vec![caller, callee],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let archive = dir.path().join("parity.index");
+        let cache = dir.path().join("parity.qidx");
+        index.write(std::fs::File::create(&archive).map_err(|e| e.to_string())?)?;
+        WorkspaceSession::write_query_cache(&archive, &cache)?;
+        let mut arch_session = WorkspaceSession::open(&archive)?;
+        let mut qidx_session = WorkspaceSession::open_with_cache(&archive, &cache)?;
+
+        // Every variant is enumerated with a non-wildcard match so adding a
+        // 27th variant forces an update to this parity matrix.
+        let requests = [
+            QueryRequest::Stats { top_globals: Some(1) },
+            QueryRequest::Find { pattern: "cal".into() },
+            QueryRequest::Function { selector: "caller".into() },
+            QueryRequest::FieldDeps { selector: "caller".into(), offset: None, direction: None, effect: None, hops: None },
+            QueryRequest::FieldAccesses { selector: "caller".into(), offset: None, reads_only: false, writes_only: false },
+            QueryRequest::Layout { selector: "caller".into() },
+            QueryRequest::Touches { landmarks: vec!["caller".into()], hops: None },
+            QueryRequest::Callers { selector: "callee".into(), include_possible: false, witness_limit: None },
+            QueryRequest::Callees { selector: "caller".into(), include_local: false, include_possible: false, witness_limit: None },
+            QueryRequest::CallSites { selector: "caller".into() },
+            QueryRequest::CallPaths { from: "caller".into(), to: "callee".into(), max_depth: Some(4), witness_limit: Some(4) },
+            QueryRequest::IndirectSites { selector: None, open_only: false, witness_limit: Some(4) },
+            QueryRequest::IndirectTables { selector: None, witness_limit: Some(4) },
+            QueryRequest::OpenBreakdown { by_loss: true, witness_limit: Some(4) },
+            QueryRequest::WhoTouches { selector: "0x4000".into(), reads_only: false, writes_only: false, offset: None, include_possible: false, selector_breakdown: false, witness_limit: Some(4) },
+            QueryRequest::GlobalStruct { selector: "0x4000".into(), reads_only: false, writes_only: false, offset: None, include_possible: false, selector_breakdown: false, witness_limit: Some(4) },
+            QueryRequest::TopGlobals { count: Some(2) },
+            QueryRequest::Address { selector: "0x1000".into() },
+            QueryRequest::Symbol { selector: "caller".into() },
+            QueryRequest::UnknownCauses,
+            QueryRequest::ExplainUnknown { selector: "caller".into(), witness_limit: None },
+            QueryRequest::TransitiveEffects { selector: "caller".into(), max_depth: Some(2), witness_limit: Some(4) },
+            QueryRequest::Failures,
+            QueryRequest::Xrefs { selector: "0x4000".into(), witness_limit: Some(4) },
+            QueryRequest::RefsFrom { selector: "caller".into(), witness_limit: None },
+            QueryRequest::ListFunctions,
+        ];
+        assert_eq!(requests.len(), 26);
+        let mut seen = std::collections::BTreeSet::new();
+        for req in requests {
+            let tag = match &req {
+                QueryRequest::Stats { .. } => 0,
+                QueryRequest::Find { .. } => 1,
+                QueryRequest::Function { .. } => 2,
+                QueryRequest::FieldDeps { .. } => 3,
+                QueryRequest::FieldAccesses { .. } => 4,
+                QueryRequest::Layout { .. } => 5,
+                QueryRequest::Touches { .. } => 6,
+                QueryRequest::Callers { .. } => 7,
+                QueryRequest::Callees { .. } => 8,
+                QueryRequest::CallSites { .. } => 9,
+                QueryRequest::CallPaths { .. } => 10,
+                QueryRequest::IndirectSites { .. } => 11,
+                QueryRequest::IndirectTables { .. } => 12,
+                QueryRequest::OpenBreakdown { .. } => 13,
+                QueryRequest::WhoTouches { .. } => 14,
+                QueryRequest::GlobalStruct { .. } => 15,
+                QueryRequest::TopGlobals { .. } => 16,
+                QueryRequest::Address { .. } => 17,
+                QueryRequest::Symbol { .. } => 18,
+                QueryRequest::UnknownCauses => 19,
+                QueryRequest::ExplainUnknown { .. } => 20,
+                QueryRequest::TransitiveEffects { .. } => 21,
+                QueryRequest::Failures => 22,
+                QueryRequest::Xrefs { .. } => 23,
+                QueryRequest::RefsFrom { .. } => 24,
+                QueryRequest::ListFunctions => 25,
+            };
+            assert!(seen.insert(tag), "duplicate QueryRequest tag {tag}");
+            let flag = req.flag();
+            let validated = req.validate()?;
+            for json in [false, true] {
+                if json && !validated.supports_json() { continue; }
+                let (mut a, mut q) = (Vec::new(), Vec::new());
+                let ra = arch_session.execute(&validated, json, &mut a);
+                let rq = qidx_session.execute(&validated, json, &mut q);
+                assert_eq!(ra, rq, "status mismatch on {flag} json={json}");
+                assert_eq!(a, q, "payload mismatch on {flag} json={json}");
+            }
+        }
+        assert_eq!(seen.len(), 26);
+        Ok(())
+    }
 }

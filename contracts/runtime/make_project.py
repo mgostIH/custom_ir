@@ -9,11 +9,14 @@ import re
 import struct
 import subprocess
 import tempfile
+import tomllib
 from itertools import chain
 from os import environ
 from pathlib import Path
 
-INDEX_VERSION = 31
+INDEX_VERSION = tomllib.loads(
+    (Path(__file__).resolve().parents[2] / "versions.toml").read_text(encoding="utf-8")
+)["schema"]["index_version"]
 
 
 def unique_object(pairs):

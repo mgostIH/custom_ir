@@ -6,9 +6,20 @@ pub struct TacticCost {
     pub ticks: u64,
 }
 
+fn ser_goal<S: serde::Serializer>(v: &check::GoalKind, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.as_str())
+}
+fn ser_tactic<S: serde::Serializer>(v: &check::TacticKind, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.as_str())
+}
+fn ser_outcome<S: serde::Serializer>(v: &check::TacticOutcome, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.as_str())
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TacticGoal {
-    pub kind: &'static str,
+    #[serde(serialize_with = "ser_goal")]
+    pub kind: check::GoalKind,
     pub block: u32,
     pub operands: usize,
 }
@@ -16,10 +27,12 @@ pub struct TacticGoal {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TacticStep {
     pub goal: TacticGoal,
-    pub tactic: &'static str,
+    #[serde(serialize_with = "ser_tactic")]
+    pub tactic: check::TacticKind,
     pub budget: TacticCost,
     pub cost: TacticCost,
-    pub outcome: &'static str,
+    #[serde(serialize_with = "ser_outcome")]
+    pub outcome: check::TacticOutcome,
     pub contributed: bool,
     pub invariants: Vec<String>,
 }
@@ -34,7 +47,7 @@ pub fn tactic_steps(trace: &check::Synthesis, open: bool) -> Vec<TacticStep> {
             budget: TacticCost { calls: s.budget.0, ticks: s.budget.1 },
             cost: TacticCost { calls: s.cost.0, ticks: s.cost.1 },
             outcome: s.outcome,
-            contributed: s.contributed && (!open || s.outcome == "witnessed"),
+            contributed: s.contributed && (!open || s.outcome == check::TacticOutcome::Witnessed),
             invariants: s.invariants,
         })
         .collect()

@@ -146,7 +146,8 @@ impl BodyId {
         }
         // Resolve local ordinals, including origins with no corresponding bytes.
         e.len(provenance.records().count());
-        for (site, origin, role) in provenance.records() {
+        for (site, record) in provenance.records() {
+            let (origin, role) = (record.origin(), record.role());
             e.site(site);
             e.tag(match origin {
                 SiteOrigin::Original(_) => 0, SiteOrigin::Derived(_) => 1, SiteOrigin::Synthetic => 2,
@@ -509,8 +510,8 @@ impl CanonicalBody {
         metadata: impl Into<Arc<BodyMetadata>>, canonical_map: Option<CanonicalMap>) -> Result<Self, BodyError> {
         let metadata = metadata.into();
         let function = verified.function();
-        for (site, _, role) in provenance.records() {
-            if matches!(site, Site::Inst(..)) && role.is_some() {
+        for (site, record) in provenance.records() {
+            if matches!((site, record), (Site::Inst(..), ir_core::provenance::OriginRecord::Term { .. })) {
                 return Err(BodyError::InvalidProvenanceRole { address, site });
             }
         }

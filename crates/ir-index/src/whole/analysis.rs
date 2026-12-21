@@ -188,7 +188,8 @@ impl Context<'_, '_, '_, '_> {
             let fs: &dyn BodyTable<Function> = resident;
             let sources: &dyn BodyTable<Provenance> = resident;
             let analyze_types = |footprint_only, times: &mut AnalysisTimes, counts: &mut specialization::Counts, exports: &mut BTreeMap<Address, Scheme>| {
-                module::analyze_body_region(resident, abi, max_region_nodes, numeric_image,
+                let canonical = module::CanonicalBodies::try_from_region(resident)?;
+                module::analyze_body_region(canonical, abi, max_region_nodes, numeric_image,
                     module::Region {
                         imports: schemes, wanted: &wanted, exports, times,
                         frame_contract, guard: None, counts, code: Some(&code_facts), footprint_only,

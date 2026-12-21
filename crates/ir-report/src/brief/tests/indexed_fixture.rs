@@ -544,10 +544,10 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
     let original = |block| Origin::Original(MachineOrigin {
         window_address: at(0x10), original_local_site: Site::Term(block), phase: 0,
     });
-    provenance.set_origin(Site::Term(taken), original(taken), Some(ExitRole::Call));
+    provenance.set_term_origin(taken, original(taken), Some(ExitRole::Call));
     if fallthrough {
         provenance.insert(Site::Term(skip), bundle);
-        provenance.set_origin(Site::Term(skip), original(skip), Some(ExitRole::Fallthrough));
+        provenance.set_term_origin(skip, original(skip), Some(ExitRole::Fallthrough));
     }
     discovery.insert_standalone(ENTRY, parse(function)?, provenance)?;
     let canonical = discovery.bodies[&ENTRY].function();

@@ -77,7 +77,7 @@ pub fn call_guard(scope: &Scope<'_, '_>, block: BlockId) -> Result<CallGuard,Str
 pub(crate) mod induction;
 pub use induction::LoopProof;
 mod tactic;
-pub use tactic::{Step as TacticStep, Synthesis};
+pub use tactic::{GoalKind, Step as TacticStep, Synthesis, TacticKind, TacticOutcome};
 
 /// A comparison of two words of one width: equality, unsigned, or signed (two's
 /// complement at that width).
@@ -785,14 +785,14 @@ fn search(
         let goal = tactic::Goal { at, outputs: selected, kind };
         let before = tactic::Start::snapshot(scope);
         if let Some(w) = sample(true, evidence) {
-            goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
+            goal.record(scope, tactic::Tactic::Replay, before, TacticOutcome::Witnessed, true, vec![]);
             return Ok(Verdict::Witnessed(ReplayedWitness(w)));
         }
         let mut first_failure = None;
         if checked == 0 && let Some(hint) = first_visit_witness(scope, point, outputs.operands)? {
             match hint {
                 Verdict::Witnessed(w) => {
-                    goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
+                    goal.record(scope, tactic::Tactic::Replay, before, TacticOutcome::Witnessed, true, vec![]);
                     return Ok(Verdict::Witnessed(w));
                 }
                 Verdict::Unknown(why @ (Unknown::Budget(_) | Unknown::Replay(_))) => first_failure = Some(why),

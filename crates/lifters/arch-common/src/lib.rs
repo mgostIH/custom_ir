@@ -112,7 +112,10 @@ impl Lifted {
                     .and_then(|i| i.address.pc.checked_sub(window_address.pc))
                     .and_then(|offset| u32::try_from(offset).ok()).unwrap_or_default();
                 let origin = MachineOrigin { window_address, original_local_site: site, phase };
-                self.provenance.set_origin(site, SiteOrigin::Original(origin), matches!(site, Site::Term(_)).then_some(role));
+                match site {
+                    Site::Inst(block, index) => self.provenance.set_inst_origin(block, index, SiteOrigin::Original(origin)),
+                    Site::Term(block) => self.provenance.set_term_origin(block, SiteOrigin::Original(origin), Some(role)),
+                }
             }
         }
     }

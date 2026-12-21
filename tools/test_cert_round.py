@@ -4,13 +4,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cert_round import b1_waves, inventory, left_jobs_for, soundness
+from cert_round import INDEX_VERSION, b1_waves, inventory, left_jobs_for, soundness
 
 
 class SiteSoundness(unittest.TestCase):
     @staticmethod
-    def archive(path, sites, version=29, *, entry=100, count=0, returns=(), kind='complete',
-                truncated=False, trailer_truncated=()):
+    def archive(path, sites, version=INDEX_VERSION, *, entry=100, count=0, returns=(), kind='complete',
+                truncated=False):
         data = {'entry': [0, entry]}
         local = {'machine_returns': count, 'machine_return_sites': returns}
         joined = {'indirect_sites': [
@@ -18,20 +18,13 @@ class SiteSoundness(unittest.TestCase):
              'completeness': 'exhaustive' if targets else 'open', 'targets': targets}
             for block, targets in sites]}
         end = {'kind': 'end', 'functions': 1}
-        if version == 29:
-            data.update({'failure': 'limit'} if kind == 'failed' else {**local, **joined})
-            if truncated:
-                data['delegation_truncated'] = True
-            if trailer_truncated:
-                end['delegation_truncated'] = list(trailer_truncated)
+        result = {'kind': kind}
+        if kind == 'failed':
+            result.update(failure='limit', retained={})
+            joined = {}
         else:
-            result = {'kind': kind}
-            if kind == 'failed':
-                result.update(failure='limit', retained={})
-                joined = {}
-            else:
-                result.update(body={'local': local, 'machine': {}})
-            data.update(component={'result': result, 'delegation_truncated': truncated}, joined=joined)
+            result.update(body={'local': local, 'machine': {}})
+        data.update(component={'result': result, 'delegation_truncated': truncated}, joined=joined)
         rows = [
             {'kind': 'header', 'version': version, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
             {'kind': 'function', 'data': data},
@@ -44,50 +37,51 @@ class SiteSoundness(unittest.TestCase):
 
     def compare(self, before, after):
         with tempfile.TemporaryDirectory() as folder:
-            return soundness(self.archive(Path(folder) / 'before', before), self.archive(Path(folder) / 'after', after, 30))
+            return soundness(
+                self.archive(Path(folder) / 'before', before),
+                self.archive(Path(folder) / 'after', after),
+            )
 
-    def test_v29_and_v30_have_identical_canonical_inventories(self):
+    def test_current_schema_has_identical_canonical_inventories(self):
         with tempfile.TemporaryDirectory() as folder:
             for kind in ('complete', 'opaque', 'bound_dispatch', 'unbound_static', 'failed'):
                 with self.subTest(kind=kind):
                     kwargs = dict(count=3, returns=[[1, 120], [1, 120]], kind=kind)
                     sites = [(4, [[1, 200]]), (7, [])]
-                    old = self.archive(Path(folder) / 'old', sites, 29, **kwargs)
-                    new = self.archive(Path(folder) / 'new', sites, 30, **kwargs)
-                    self.assertEqual(inventory(old)[1:], inventory(new)[1:])
-                    current = self.archive(Path(folder) / 'current', sites, 31, **kwargs)
-                    self.assertEqual(inventory(new)[1:], inventory(current)[1:])
-                    self.assertEqual(soundness(new, current)['candidate']['version'], 31)
-                    result = soundness(old, new)
+                    old = self.archive(Path(folder) / 'old', sites, INDEX_VERSION, **kwargs)
+                    current = self.archive(Path(folder) / 'current', sites, INDEX_VERSION, **kwargs)
+                    self.assertEqual(inventory(old)[1:], inventory(current)[1:])
+                    result = soundness(old, current)
+                    self.assertEqual(result['candidate']['version'], INDEX_VERSION)
                     self.assertEqual(result['candidate']['machine_returns'], 0 if kind == 'failed' else 3)
 
     def test_inventory_additions_are_not_silent(self):
         with tempfile.TemporaryDirectory() as folder:
-            old = self.archive(Path(folder) / 'old', [], 29)
+            old = self.archive(Path(folder) / 'old', [])
             for label, kwargs in [('function entries', dict(entry=101)), ('machine_returns', dict(count=1)),
                                   ('machine_return_sites', dict(returns=[[1, 120]])), ('indirect_sites', dict(sites=[(3, [])]))]:
                 with self.subTest(label=label), self.assertRaisesRegex(ValueError, label):
-                    soundness(old, self.archive(Path(folder) / 'new', kwargs.pop('sites', []), 30, **kwargs))
+                    soundness(old, self.archive(Path(folder) / 'new', kwargs.pop('sites', []), **kwargs))
 
-    def test_v29_trailer_truncation_matches_v30_component_flag(self):
+    def test_delegation_truncation_change_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
-            old = self.archive(Path(folder) / 'old', [], 29, trailer_truncated=[[0, 100]])
-            new = self.archive(Path(folder) / 'new', [], 30, truncated=True)
+            old = self.archive(Path(folder) / 'old', [], truncated=True)
+            new = self.archive(Path(folder) / 'new', [], truncated=True)
             self.assertEqual(inventory(old)[1:], inventory(new)[1:])
             soundness(old, new)
             with self.assertRaisesRegex(ValueError, 'changed delegation_truncated'):
-                soundness(old, self.archive(Path(folder) / 'untrunc', [], 30, truncated=False))
+                soundness(old, self.archive(Path(folder) / 'untrunc', [], truncated=False))
 
     def test_failure_flip_on_empty_function_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
-            old = self.archive(Path(folder) / 'old', [], 29, kind='complete')
-            new = self.archive(Path(folder) / 'new', [], 30, kind='failed')
+            old = self.archive(Path(folder) / 'old', [], kind='complete')
+            new = self.archive(Path(folder) / 'new', [], kind='failed')
             with self.assertRaisesRegex(ValueError, 'changed failed entries'):
                 soundness(old, new)
 
-    def test_rejects_unknown_schemas(self):
+    def test_rejects_unknown_and_historical_schemas(self):
         with tempfile.TemporaryDirectory() as folder:
-            for version in (28, 32):
+            for version in (28, 29, 30, INDEX_VERSION - 1, INDEX_VERSION + 1):
                 with self.assertRaisesRegex(ValueError, 'invalid header'):
                     inventory(self.archive(Path(folder) / 'bad', [], version))
 

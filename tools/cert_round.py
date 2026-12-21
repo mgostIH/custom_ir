@@ -13,9 +13,14 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 
 sys.dont_write_bytecode = True
 from profile_index import write_jal_roots
+
+INDEX_VERSION = tomllib.loads(
+    (Path(__file__).resolve().parents[1] / 'versions.toml').read_text(encoding='utf-8')
+)['schema']['index_version']
 
 ELFS = ('c_sys_easy', 'c_sys_medium', 'c_sys_hard', 'cpp_hard', 'abi_hard',
         'obf_easy', 'obf_medium', 'obf_hard', 'rust_hard')
@@ -146,22 +151,18 @@ def inventory(path):
     with gzip.open(path, 'rb') as stream:
         header = json.loads(stream.readline())
         version = header['version']
-        require(header['kind'] == 'header' and type(version) is int and version in (29, 30, 31), f'{path}: invalid header')
+        require(header['kind'] == 'header' and type(version) is int and version == INDEX_VERSION,
+                f'{path}: invalid header (expected schema V{INDEX_VERSION}, got {version!r})')
         image = header['header']['semantic_contract']['sha1']
         require(len(bytes.fromhex(image)) == 20, f'{path}: invalid image identity')
         end = None
-        trailer_truncated = set()
         failed_entries = set()
         truncated_entries = set()
         for line in stream:
             record = json.loads(line)
             if record['kind'] == 'end':
                 end = record['functions']
-                if version == 29:
-                    for entry in record.get('delegation_truncated', ()):
-                        trailer_truncated.add(tuple(entry))
-                else:
-                    require('delegation_truncated' not in record, f'{path}: unexpected V{version} end delegation_truncated')
+                require('delegation_truncated' not in record, f'{path}: unexpected V{version} end delegation_truncated')
                 break
             if record['kind'] != 'function':
                 continue
@@ -169,16 +170,12 @@ def inventory(path):
             row = record['data']
             owner = tuple(row['entry'])
             require(owner not in counts, f'{path}: duplicate function entry {owner}')
-            if version == 29:
-                local, joined, failed = row, row, row.get('failure') is not None
-                trunc = bool(row.get('delegation_truncated', False))
-            else:
-                result = row['component']['result']
-                failed = result['kind'] == 'failed'
-                local = {} if failed else result['body']['local']
-                joined = row['joined']
-                trunc = row['component'].get('delegation_truncated')
-                require(type(trunc) is bool, f'{path}: missing V{version} bool delegation_truncated for {owner}')
+            result = row['component']['result']
+            failed = result['kind'] == 'failed'
+            local = {} if failed else result['body']['local']
+            joined = row['joined']
+            trunc = row['component'].get('delegation_truncated')
+            require(type(trunc) is bool, f'{path}: missing V{version} bool delegation_truncated for {owner}')
             if failed:
                 failed_entries.add(owner)
             if trunc:
@@ -202,8 +199,6 @@ def inventory(path):
                            if k not in ('block', 'kind', 'source', 'targets', 'completeness')}
                 transfers[key] = state, targets, json.dumps(details, sort_keys=True, separators=(',', ':'))
         require(end == functions and functions > 0 and not stream.read(1), f'{path}: invalid end record')
-    if version == 29:
-        truncated_entries |= trailer_truncated
     states.update(machine_returns=counts.total(), functions=functions, failures=len(failed_entries),
                   delegation_truncated=len(truncated_entries), version=header['version'], image_sha1=image)
     return states, transfers, returns, counts, frozenset(failed_entries), frozenset(truncated_entries)

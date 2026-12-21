@@ -1,0 +1,20 @@
+# Single source of truth for format versions and wire tags across Rust and Python.
+# Update here and in the corresponding Rust constants together; check_workspace_policy.py
+# asserts exact agreement.
+
+[schema]
+index_version = 31
+
+[qidx]
+version = 14
+magic_prefix = "IRQIDX"
+
+[receipt]
+wire_version = 3
+receipts_tag = "custom-ir-receipts-v3"
+proof_dag_tag = "custom-ir-proof-dag-v3"
+verify_tag = "custom-ir-verify-v3"
+propose_tag = "custom-ir-proof-propose-v2"
+
+[trace]
+version = 2

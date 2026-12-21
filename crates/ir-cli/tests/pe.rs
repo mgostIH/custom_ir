@@ -152,7 +152,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
             let index = transfer_index(&dir,bytes.clone(),&setup,CFG_SLOT_RVA,true)?;
             let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
             let loss = row.joined().flow_losses.iter().find(|l| l.source.is_some_and(|p| p.1 == row.entry.1+10)).expect("R9 call");
-            assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
+            assert_eq!(loss.receiver,Some(ir_index::LossReceiver::Entry(1)),"{loss:?}");
             assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
         }
         for tail in [false,true] {
@@ -184,7 +184,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
                     assert_eq!(site.completeness,Completeness::Open,"{site:?}");
                     if valid {
                         let loss = row.joined().flow_losses.iter().find(|l| l.source == site.source).expect("register frontier");
-                        assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
+                        assert_eq!(loss.receiver,Some(ir_index::LossReceiver::Entry(1)),"{loss:?}");
                         assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
                     } else { assert_eq!(site.location,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA))); }
                 }

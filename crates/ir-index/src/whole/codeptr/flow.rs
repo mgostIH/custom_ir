@@ -1416,11 +1416,11 @@ fn classify_unmapped(loss: &mut FlowLoss, origin: Option<&Origin>, kind: crate::
         }
         Some(Origin::Parameter(reg)) => {
             loss.blocker = Blocker::MissingCallerBinding;
-            loss.receiver = Some(format!("entry:r{}",reg.0));
+            loss.receiver = Some(crate::LossReceiver::Entry(reg.0));
         }
         Some(Origin::ParameterTable(table)) => {
             loss.blocker = Blocker::MissingCallerBinding;
-            loss.receiver = Some(format!("entry:r{}",table.register.0));
+            loss.receiver = Some(crate::LossReceiver::Entry(table.register.0));
             loss.field = Some(table.offset);
         }
         _ if kind == crate::SiteOrigin::Table => loss.blocker = Blocker::UnvalidatedTablePrefix,

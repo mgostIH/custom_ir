@@ -53,6 +53,29 @@ impl SiteOrigin {
     }
 }
 
+/// Provenance identity record distinguishing instructions from terminators so
+/// only terminator sites can carry an [`ExitRole`].
+///
+/// ```compile_fail,E0559
+/// use ir_core::provenance::{OriginRecord, SiteOrigin};
+/// let _bad = OriginRecord::Inst { origin: SiteOrigin::Synthetic, role: None };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum OriginRecord {
+    Inst { origin: SiteOrigin },
+    Term { origin: SiteOrigin, role: Option<ExitRole> },
+}
+
+impl OriginRecord {
+    pub fn origin(self) -> SiteOrigin {
+        match self { Self::Inst { origin } | Self::Term { origin, .. } => origin }
+    }
+
+    pub fn role(self) -> Option<ExitRole> {
+        match self { Self::Inst { .. } => None, Self::Term { role, .. } => role }
+    }
+}
+
 /// The ordinals are local to this table, never compared across bodies. Only
 /// resolved records participate in equality and persistence. Unsourced IR and
 /// byte-only annotations have no machine identity.
@@ -60,19 +83,19 @@ impl SiteOrigin {
 pub struct Provenance {
     bytes: BTreeMap<Site, Bundle>,
     ordinals: BTreeMap<Site, u32>,
-    origins: Vec<(SiteOrigin, Option<ExitRole>)>,
+    origins: Vec<OriginRecord>,
 }
 
 impl Provenance {
     pub fn new() -> Self { Self::default() }
 
     pub fn origin(&self, site: Site) -> SiteOrigin {
-        self.ordinals.get(&site).map_or(SiteOrigin::Synthetic, |&i| self.origins[i as usize].0)
+        self.ordinals.get(&site).map_or(SiteOrigin::Synthetic, |&i| self.origins[i as usize].origin())
     }
 
     pub fn transfer(&self, block: BlockId) -> Option<TransferOrigin> {
-        let &(origin, role) = self.origins.get(*self.ordinals.get(&Site::Term(block))? as usize)?;
-        Some(TransferOrigin { machine: origin.machine()?, exit_role: role? })
+        let record = *self.origins.get(*self.ordinals.get(&Site::Term(block))? as usize)?;
+        Some(TransferOrigin { machine: record.origin().machine()?, exit_role: record.role()? })
     }
 
     pub fn phase(&self, site: Site) -> Option<(Address, u32)> {
@@ -80,39 +103,47 @@ impl Provenance {
         Some((m.window_address, m.phase))
     }
 
-    pub fn records(&self) -> impl Iterator<Item = (Site, SiteOrigin, Option<ExitRole>)> + '_ {
-        self.ordinals.iter().map(|(&site, &i)| {
-            let (origin, role) = self.origins[i as usize];
-            (site, origin, role)
-        })
+    pub fn records(&self) -> impl Iterator<Item = (Site, OriginRecord)> + '_ {
+        self.ordinals.iter().map(|(&site, &i)| (site, self.origins[i as usize]))
     }
 
-    pub fn set_origin(&mut self, site: Site, origin: SiteOrigin, role: Option<ExitRole>) {
-        if origin == SiteOrigin::Synthetic {
+    fn insert_record(&mut self, site: Site, record: OriginRecord) {
+        if record.origin() == SiteOrigin::Synthetic {
             self.ordinals.remove(&site);
             return;
         }
         if let Some(&i) = self.ordinals.get(&site) {
-            self.origins[i as usize] = (origin, role);
+            self.origins[i as usize] = record;
         } else {
             let i = u32::try_from(self.origins.len()).expect("machine origin table exceeds u32");
-            self.origins.push((origin, role));
+            self.origins.push(record);
             self.ordinals.insert(site, i);
         }
+    }
+
+    pub fn set_inst_origin(&mut self, block: BlockId, index: usize, origin: SiteOrigin) {
+        self.insert_record(Site::Inst(block, index), OriginRecord::Inst { origin });
+    }
+
+    pub fn set_term_origin(&mut self, block: BlockId, origin: SiteOrigin, role: Option<ExitRole>) {
+        self.insert_record(Site::Term(block), OriginRecord::Term { origin, role });
     }
 
     pub fn copy_within(&mut self, from: Site, to: Site) {
         if let Some(bytes) = self.get(&from).cloned() { self.insert(to, bytes); }
         if let Some(&i) = self.ordinals.get(&from) {
-            let (origin, role) = self.origins[i as usize];
-            self.set_origin(to, origin, role);
+            let record = self.origins[i as usize];
+            match to {
+                Site::Inst(block, index) => self.set_inst_origin(block, index, record.origin()),
+                Site::Term(block) => self.set_term_origin(block, record.origin(), record.role()),
+            }
         }
     }
 
     pub fn derive_exit(&mut self, from: BlockId, to: BlockId, role: Option<ExitRole>) {
         if let Some(bytes) = self.get(&Site::Term(from)).cloned() { self.insert(Site::Term(to), bytes); }
         if let Some(t) = self.transfer(from) {
-            self.set_origin(Site::Term(to), SiteOrigin::Derived(t.machine), role.or(Some(t.exit_role)));
+            self.set_term_origin(to, SiteOrigin::Derived(t.machine), role.or(Some(t.exit_role)));
         }
     }
 
@@ -121,8 +152,11 @@ impl Provenance {
         if let Some(bytes) = source.get(&from) { self.bytes.insert(to, bytes.clone()); }
         else { self.bytes.remove(&to); }
         if let Some(&i) = source.ordinals.get(&from) {
-            let (origin, role) = source.origins[i as usize];
-            self.set_origin(to, origin, role);
+            let record = source.origins[i as usize];
+            match to {
+                Site::Inst(block, index) => self.set_inst_origin(block, index, record.origin()),
+                Site::Term(block) => self.set_term_origin(block, record.origin(), record.role()),
+            }
         } else {
             self.ordinals.remove(&to);
         }
@@ -148,7 +182,14 @@ impl Provenance {
     }
 
     pub fn merge(&mut self, other: Self) {
-        for (site, origin, role) in other.records() { self.set_origin(site, origin, role); }
+        for (site, record) in other.records() {
+            match (site, record) {
+                (Site::Inst(block, index), OriginRecord::Inst { origin }) => self.set_inst_origin(block, index, origin),
+                (Site::Term(block), OriginRecord::Term { origin, role }) => self.set_term_origin(block, origin, role),
+                (Site::Inst(block, index), OriginRecord::Term { origin, .. }) => self.set_inst_origin(block, index, origin),
+                (Site::Term(block), OriginRecord::Inst { origin }) => self.set_term_origin(block, origin, None),
+            }
+        }
         self.bytes.extend(other.bytes);
     }
 

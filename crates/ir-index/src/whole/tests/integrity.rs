@@ -60,7 +60,7 @@ fn fixture(change: Change, changed: bool) -> Result<Discovery, String> {
     let role = if change == Dispatch { ExitRole::Dispatch(BlockId(u32::from(changed))) }
         else if is(Role) { ExitRole::Fallthrough }
         else { ExitRole::Taken };
-    source.set_origin(site, SiteOrigin::Original(MachineOrigin {
+    source.set_term_origin(BlockId(0), SiteOrigin::Original(MachineOrigin {
         window_address: GETTER, original_local_site: site, phase: u32::from(is(Phase)),
     }), Some(role));
     let contract = if change == Layout {
@@ -267,5 +267,114 @@ fn verified_mismatch_is_sticky_even_if_the_next_read_would_recover() -> Result<(
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn body_id_excludes_function_name() -> Result<(), String> {
+    let a = CanonicalBody::new(GETTER, parse("fn @alpha(%x: bv32) -> bv32 { entry: ret %x }")?, Provenance::new()).map_err(|e| e.to_string())?;
+    let b = CanonicalBody::new(GETTER, parse("fn @beta(%x: bv32) -> bv32 { entry: ret %x }")?, Provenance::new()).map_err(|e| e.to_string())?;
+    assert_eq!(a.id(), b.id());
+    Ok(())
+}
+
+#[test]
+fn scc_record_and_query_digest_perturb_on_every_field() -> Result<(), String> {
+    use super::super::reuse::{InputDigests, SccRecord};
+    let base_inputs = InputDigests {
+        body: [1; 32],
+        contract: [2; 32],
+        declaration: [3; 32],
+        callee: [4; 32],
+        specialization: [5; 32],
+        evidence: [6; 32],
+    };
+    let base_digest = base_inputs.digest();
+    for field in 0..6 {
+        let mut mutated = base_inputs.clone();
+        match field {
+            0 => mutated.body[0] ^= 1,
+            1 => mutated.contract[0] ^= 1,
+            2 => mutated.declaration[0] ^= 1,
+            3 => mutated.callee[0] ^= 1,
+            4 => mutated.specialization[0] ^= 1,
+            _ => mutated.evidence[0] ^= 1,
+        }
+        assert_ne!(mutated.digest(), base_digest, "InputDigests field {field} did not perturb digest");
+    }
+
+    let base_rec = SccRecord {
+        digest: base_digest,
+        inputs: base_inputs,
+        members: Vec::new(),
+        uses: BTreeMap::new(),
+        passed: Vec::new(),
+        summary_digest: [0; 32],
+        variant_nodes: 0,
+        trampoline_lookups: 0,
+    };
+    let base_summary = base_rec.summary_digest();
+    let mut rec = base_rec.clone();
+    rec.digest[0] ^= 1;
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.digest");
+    let mut rec = base_rec.clone();
+    rec.variant_nodes = 1;
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.variant_nodes");
+    let mut rec = base_rec.clone();
+    rec.trampoline_lookups = 1;
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.trampoline_lookups");
+    let mut rec = base_rec;
+    rec.uses.insert(GETTER, Default::default());
+    assert_ne!(rec.summary_digest(), base_summary, "SccRecord.uses");
+
+    // Index::query_digest single-field perturbation matrix.
+    let mut row = crate::PublishedSummary::fixture();
+    row.edit_identity().entry = crate::Pc(0, 0x1000);
+    row.edit_identity().name = "worker".into();
+    let base_index = crate::Index {
+        header: crate::Header {
+            semantic_contract: crate::SemanticContract {
+                sha1: "0".repeat(40),
+                isa: "gba".into(),
+                abi: "aapcs".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        functions: vec![row],
+        ..Default::default()
+    };
+    let base_q = base_index.query_digest(1)?;
+    let mut changed = base_index.clone();
+    changed.header.semantic_contract.sha1 = "1".repeat(40);
+    assert_ne!(changed.query_digest(1)?, base_q, "header.semantic_contract.sha1");
+    let mut changed = base_index.clone();
+    changed.header.contracts.push("contract".into());
+    assert_ne!(changed.query_digest(1)?, base_q, "header.contracts");
+    let mut changed = base_index.clone();
+    changed.annotations.functions.push(ir_analysis::project::FunctionAnnotation {
+        address: crate::Pc(0, 0x1000),
+        name: "renamed".into(),
+    });
+    assert_ne!(changed.query_digest(1)?, base_q, "annotations.functions");
+    let mut changed = base_index.clone();
+    changed.objects.push(crate::ObjectName {
+        base: 0x2000,
+        size: 4,
+        name: "obj".into(),
+        provenance: None,
+    });
+    assert_ne!(changed.query_digest(1)?, base_q, "objects");
+    let mut changed = base_index.clone();
+    changed.function_aliases.push(("alias".into(), crate::Pc(0, 0x1000)));
+    assert_ne!(changed.query_digest(1)?, base_q, "function_aliases");
+    let mut changed = base_index;
+    changed.exports = Some(crate::ExportTable {
+        image: (0x1000, 0x2000),
+        summaries_included: false,
+        symbols: vec![],
+        tables: vec![],
+    });
+    assert_ne!(changed.query_digest(1)?, base_q, "exports");
     Ok(())
 }

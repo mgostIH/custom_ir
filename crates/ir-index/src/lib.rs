@@ -13,7 +13,7 @@ mod edge;
 pub use edge::EdgeKind;
 pub mod driver;
 mod flow_loss;
-pub use flow_loss::FlowLoss;
+pub use flow_loss::{FlowLoss, LossReceiver, ReceiverKind};
 mod globals;
 pub use globals::{FieldCoordinate, MatchKind};
 pub use semantic::{AdmissionCapabilities, AdmissionRejection, AdmittedNumeric, Capability, IdentityMismatch, NumericAdmission, NumericRejection, RegisterContext};

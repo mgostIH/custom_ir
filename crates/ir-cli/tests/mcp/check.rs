@@ -284,7 +284,7 @@ fn why_machine_return_keeps_frontier_without_fallback_and_escapes_receiver() {
             completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default() }]);
         fixture.edit_joined().flow_losses = vec![FlowLoss { source: Some(pc), block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
             blocker: ir_analysis::codeptr::flow::Blocker::UnresolvedReceiver, coordinate: None,
-            receiver: Some(receiver.into()), field: None, publications: 0, callee: None, store: None,
+            receiver: Some(receiver.parse().expect("valid receiver")), field: None, publications: 0, callee: None, store: None,
             stack_interval: None, budget: None }];
         fixture
     }], ..Default::default() };

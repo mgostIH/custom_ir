@@ -140,8 +140,8 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
     let result = test_world(&catalog, &image, &BTreeMap::new()).providers(query.start, &mut work);
     assert!(result.is_none());
     let loss = work.failure(&row, &query, result.is_none());
-    assert_eq!((loss.owner, loss.at_block, loss.instruction, loss.receiver.as_deref(), loss.field),
-        (at(1).into(), Some(0), None, Some("entry:r1"), Some(query.offset)));
+    assert_eq!((loss.owner, loss.at_block, loss.instruction, loss.receiver, loss.field),
+        (at(1).into(), Some(0), None, Some(crate::LossReceiver::Entry(1)), Some(query.offset)));
     assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget, Some(BudgetKind::Work));
     let catalog = [local(at(2), "call 0:bv32, 3:bv64, out\nout: ret", &image)?, local(at(3), "ret", &image)?];
     let prefixes = BTreeMap::new();
@@ -160,8 +160,8 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
         };
         assert!(exhausted.is_none());
         let loss = work.failure(&row, &query, true);
-        assert_eq!((loss.owner, loss.budget, loss.receiver.as_deref(), loss.field),
-            (at(2).into(), Some(tag), Some("result:bb0:r0"), Some(16)));
+        assert_eq!((loss.owner, loss.budget, loss.receiver, loss.field),
+            (at(2).into(), Some(tag), Some(crate::LossReceiver::Result { block: 0, reg: 0 }), Some(16)));
         assert_eq!((loss.at_block, loss.instruction), (Some(expected.block.0), (expected.index != usize::MAX).then_some(expected.index)));
     }
     for (edges, writers, leaves, site, expected) in [
@@ -367,8 +367,8 @@ fn work_frontiers_follow_callee_demands_and_distinguish_shared_fuel() -> Result<
     for (mut work, tag) in [(Work::new(5), BudgetKind::Work), (Work::for_site(5), BudgetKind::ImageWork)] {
         assert!(world.providers(start, &mut work).is_none());
         let loss = work.failure(&row, &query, true);
-        assert_eq!((loss.owner, loss.at_block, loss.receiver.as_deref(), loss.field, loss.budget),
-            (at(2).into(), Some(1), Some("entry:r1"), Some(16), Some(tag)));
+        assert_eq!((loss.owner, loss.at_block, loss.receiver, loss.field, loss.budget),
+            (at(2).into(), Some(1), Some(crate::LossReceiver::Entry(1)), Some(16), Some(tag)));
     }
     Ok(())
 }

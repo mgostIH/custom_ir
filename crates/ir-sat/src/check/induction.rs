@@ -7,7 +7,7 @@ use ir_analysis::stride;
 use ir_core::ast::{Access, Binary, BlockId, Endian, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
 use sat_smt::{Config, Solver, Term, Terms};
 
-use super::{Budget, Cmp, Scope, Unknown, Witness, entry_witness, replay, tactic::{Goal, Kind, Premise, Search, Start, Tactic, Word}};
+use super::{Budget, Cmp, Scope, TacticOutcome, Unknown, Witness, entry_witness, replay, tactic::{Goal, Kind, Premise, Search, Start, Tactic, Word}};
 use crate::{
     path::query::{Answer, Queries, QueryBudget},
     word,
@@ -264,7 +264,7 @@ pub(crate) fn project_scalar<'a>(
     let CheckedClaim { mut query, observations, invariants, .. } = match build(scope, goal, tactic, None)? {
         Ok(projection) => projection,
         Err(stopped) => {
-            goal.record(scope, tactic, before, "unknown", false, vec![]);
+            goal.record(scope, tactic, before, TacticOutcome::Unknown, false, vec![]);
             return Ok(Err(stopped));
         }
     };
@@ -281,10 +281,10 @@ pub(crate) fn project_scalar<'a>(
         (guard, word)
     };
     if t.len() > scope.limits().max_gates {
-        goal.record(scope, tactic, before, "unknown", false, vec![]);
+        goal.record(scope, tactic, before, TacticOutcome::Unknown, false, vec![]);
         return Ok(Err((Unknown::Budget(Budget::Gates), query.calls())));
     }
-    goal.record(scope, tactic, before, "checked_projection", true, invariants);
+    goal.record(scope, tactic, before, TacticOutcome::CheckedProjection, true, invariants);
     Ok(Ok(ScalarProjection { query, guard, word }))
 }
 
@@ -317,7 +317,7 @@ pub(super) fn prove(
         let mut claim = match build(&remaining, goal, tactic, before_inst)? {
             Ok(projection) => projection,
             Err((why, _)) => {
-                goal.record(scope, tactic, before, "unknown", false, vec![]);
+                goal.record(scope, tactic, before, TacticOutcome::Unknown, false, vec![]);
                 return Ok(Decision::Unknown(why));
             }
         };
@@ -330,12 +330,12 @@ pub(super) fn prove(
                     site_unreachable &= fail == obs.guard || query.terms().bool_value(obs.guard) == Some(false);
                 }
                 Answer::Unknown(why) => {
-                    goal.record(scope, tactic, before, "unknown", false, vec![]);
+                    goal.record(scope, tactic, before, TacticOutcome::Unknown, false, vec![]);
                     return Ok(Decision::Unknown(why));
                 }
                 Answer::Sat(model) => {
                     if scope.synthesis.is_some() {
-                        goal.record(scope, tactic, before, "inductive_model", false, vec![]);
+                        goal.record(scope, tactic, before, TacticOutcome::InductiveModel, false, vec![]);
                         let replay_start = Start::snapshot(&remaining);
                         let inputs = entry_witness(query, &model, &obs.entry, &[], &BTreeMap::new(), &obs.params, &[])?;
                         let witness = replay::from_cut_model(scope, point, outputs, inputs, |values| {
@@ -344,10 +344,10 @@ pub(super) fn prove(
                             bad(&mut t, &words).is_none_or(|x| t.bool_value(x) == Some(true))
                         });
                         if let Some(w) = witness {
-                            goal.record(scope, Tactic::Replay, replay_start, "witnessed", true, vec![]);
+                            goal.record(scope, Tactic::Replay, replay_start, TacticOutcome::Witnessed, true, vec![]);
                             return Ok(Decision::Witnessed(w));
                         }
-                        goal.record(scope, Tactic::Replay, replay_start, "not_reproduced", false, vec![]);
+                        goal.record(scope, Tactic::Replay, replay_start, TacticOutcome::NotReproduced, false, vec![]);
                         if tactic == Tactic::Houdini {
                             // Restart from entry, not from assumptions or clauses
                             // of the failed attempt. Charge both encodings.
@@ -368,7 +368,7 @@ pub(super) fn prove(
         }
         let increasing = ranking(scope, query, claim.ranking)?;
         let calls = budget.work().0 - initial_calls;
-        goal.record(scope, tactic, before, "proved", true, vec![]);
+        goal.record(scope, tactic, before, TacticOutcome::Proved, true, vec![]);
         return Ok(Decision::Proved(LoopProof { invariants: claim.invariants, increasing, calls, site_unreachable }));
     }
 }

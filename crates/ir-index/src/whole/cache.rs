@@ -373,7 +373,8 @@ fn encode(bytes: &mut Vec<u8>, limit: usize, body: &CanonicalBody, binding: [u8;
         // Bundle IDs compress equal byte sequences only. Machine identity is
         // encoded independently, including original sites without bytes.
         out.write_all(&count(source.records().count())?.to_le_bytes())?;
-        for (site, origin, role) in source.records() {
+        for (site, record) in source.records() {
+            let (origin, role) = (record.origin(), record.role());
             let m = origin.machine().ok_or(io::ErrorKind::InvalidData)?;
             for site in [site, m.original_local_site] {
                 let (block, index) = match site {
@@ -498,8 +499,12 @@ fn decode(mut input: &[u8]) -> Option<Artifact> {
                 6 => Some(ExitRole::Dispatch(BlockId(take_u32(&mut input)?))),
                 _ => return None,
             };
-            if (role.is_some() && !matches!(at, Site::Term(_))) || source.origin(at) != SiteOrigin::Synthetic { return None; }
-            source.set_origin(at, origin, role);
+            if source.origin(at) != SiteOrigin::Synthetic { return None; }
+            match (at, role) {
+                (Site::Term(block), role) => source.set_term_origin(block, origin, role),
+                (Site::Inst(block, index), None) => source.set_inst_origin(block, index, origin),
+                (Site::Inst(..), Some(_)) => return None,
+            }
         }
         source
     };
@@ -523,7 +528,7 @@ mod tests {
         let entry = Address { context: ContextId(0), pc: 0 };
         let mut source = Provenance::new();
         let site = Site::Term(BlockId(0));
-        source.set_origin(site, SiteOrigin::Original(MachineOrigin {
+        source.set_term_origin(BlockId(0), SiteOrigin::Original(MachineOrigin {
             window_address: entry, original_local_site: site, phase: 0,
         }), Some(ExitRole::Taken));
         let body = unit(text::parse("fn @f() -> () { entry: ret }")?, source)?;
@@ -552,7 +557,7 @@ mod tests {
         let origin = SiteOrigin::Original(MachineOrigin {
             window_address: entry, original_local_site: term, phase: 0,
         });
-        source.set_origin(term, origin, None);
+        source.set_term_origin(BlockId(0), origin, None);
         let body = unit(text::parse("fn @f() -> () { entry: ret }")?, source)?;
         let mut buf = Vec::new();
         encode(&mut buf, MAX_ARTIFACT_BYTES, &body, [0u8; 32]).map_err(|e| e.to_string())?;
@@ -562,9 +567,9 @@ mod tests {
         // Instruction origins still reject any non-None role on decode.
         let mut inst_source = Provenance::new();
         let inst_site = Site::Inst(BlockId(0), 0);
-        inst_source.set_origin(inst_site, SiteOrigin::Original(MachineOrigin {
+        inst_source.set_inst_origin(BlockId(0), 0, SiteOrigin::Original(MachineOrigin {
             window_address: entry, original_local_site: inst_site, phase: 0,
-        }), None);
+        }));
         let inst_body = unit(text::parse("fn @g() -> bv32 { entry: %0: bv32 = read_reg[0, bv32]\n  ret %0 }")?, inst_source)?;
         let mut inst_buf = Vec::new();
         encode(&mut inst_buf, MAX_ARTIFACT_BYTES, &inst_body, [0u8; 32]).map_err(|e| e.to_string())?;
@@ -589,7 +594,7 @@ mod tests {
         ].into();
         let mut source = Provenance::from([(inst, Arc::clone(&bundle)), (term, bundle)]);
         let machine = MachineOrigin { window_address: source[&term][0].address, original_local_site: term, phase: 0 };
-        source.set_origin(term, SiteOrigin::Derived(machine), Some(ExitRole::Dispatch(BlockId(7))));
+        source.set_term_origin(BlockId(0), SiteOrigin::Derived(machine), Some(ExitRole::Dispatch(BlockId(7))));
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
         let admitted = unit(f.clone(), source.clone())?;
         let stored = cache.store(&admitted, [1; 32]).ok_or("expected spool record")?;
@@ -657,13 +662,13 @@ mod tests {
         let unit = arch_mips::Vr4300.lift(Window { address, bytes: &[0x10,0x85,0,1, 0x25,8,0,1] })?;
         let source = round_trip(&unit, address)?;
         for exit in [ExitRole::Taken, ExitRole::Fallthrough] {
-            assert!(source.records().any(|(_, _, role)| role == Some(exit)), "missing {exit:?}");
+            assert!(source.records().any(|(_, rec)| rec.role() == Some(exit)), "missing {exit:?}");
         }
         let address = Address { context: THUMB, pc: 0x0800_0000 };
         let unit = arch_gba::Gba.lift(Window { address, bytes: &[0,0xf0,8,0xf8] })?;
         let source = round_trip(&unit, address)?;
-        let (site, origin, _) = source.records().find(|(_, _, role)| *role == Some(ExitRole::Call)).ok_or("lost fused call")?;
-        assert_eq!(origin.machine().ok_or("missing call origin")?.window_address, address);
+        let (site, rec) = source.records().find(|(_, rec)| rec.role() == Some(ExitRole::Call)).ok_or("lost fused call")?;
+        assert_eq!(rec.origin().machine().ok_or("missing call origin")?.window_address, address);
         assert_eq!(source[&site].len(), 2);
         Ok(())
     }

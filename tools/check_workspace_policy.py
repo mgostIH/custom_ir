@@ -692,14 +692,47 @@ def check_dependency_allowlist(metadata: dict) -> None:
                     )
 
 
+def check_versions_manifest(root: Path) -> None:
+    manifest_path = root / "versions.toml"
+    if not manifest_path.is_file():
+        return
+    import tomllib
+    versions = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    idx_lib = root / "crates/ir-index/src/lib.rs"
+    if idx_lib.is_file():
+        expected = f"pub const CURRENT_SCHEMA_VERSION: u32 = {versions['schema']['index_version']};"
+        if expected not in idx_lib.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: schema.index_version disagrees with {idx_lib}")
+    snap = root / "crates/ir-index/src/session/snapshot.rs"
+    if snap.is_file():
+        qidx_ver = int(versions["qidx"]["version"])
+        prefix = versions["qidx"]["magic_prefix"]
+        expected = f'const MAGIC: [u8; 8] = *b"{prefix}\\x{qidx_ver:02x}\\0";'
+        if expected not in snap.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: qidx version/magic disagrees with {snap}")
+    wire = root / "crates/ir-analysis/src/receipt/wire.rs"
+    if wire.is_file():
+        text = wire.read_text(encoding="utf-8")
+        for key, const_name in (
+            ("receipts_tag", "PACKAGE"),
+            ("proof_dag_tag", "DAG"),
+            ("verify_tag", "REPORT"),
+        ):
+            expected = f'pub const {const_name}: &str = "{versions["receipt"][key]}";'
+            if expected not in text:
+                raise ValueError(f"versions.toml: receipt.{key} disagrees with {wire}")
+
+
 def check_query_only_graphs(root: Path, present: set[str]) -> None:
     """Resolve the exact isolated normal/build Cargo graph for each query-only root."""
+    check_versions_manifest(root)
     checks = (
-        ("ir-index", []),
-        ("ir-index", ["--no-default-features"]),
-        ("ir-report", []),
+        ("ir-index", [], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-index", ["--no-default-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-index", ["--features", "checked-frames"], frozenset(("ir-workbench", "ir-cli", "ir-report")), frozenset(("ir-sat",))),
+        ("ir-report", [], QUERY_ONLY_FORBIDDEN, frozenset()),
     )
-    for crate, extra in checks:
+    for crate, extra, forbidden_set, required_set in checks:
         if crate not in present:
             continue
         cmd = [
@@ -714,10 +747,16 @@ def check_query_only_graphs(root: Path, present: set[str]) -> None:
             parts = line.split()
             if parts:
                 deps.add(parts[0])
-        forbidden = sorted(deps & QUERY_ONLY_FORBIDDEN)
+        forbidden = sorted(deps & forbidden_set)
         if forbidden:
             raise ValueError(
                 f"crates/{crate}/Cargo.toml: forbidden active normal/build dependency {forbidden} "
+                f"(checked via `{' '.join(cmd)}`)"
+            )
+        missing = sorted(required_set - deps)
+        if missing:
+            raise ValueError(
+                f"crates/{crate}/Cargo.toml: expected active normal/build dependency {missing} "
                 f"(checked via `{' '.join(cmd)}`)"
             )
 

@@ -97,8 +97,8 @@ fn nonzero_initial_index_and_non_power_of_two_stride_include_zero_trip_and_wrap(
         assert!(facts.iter().any(|s| s.contains("& 0x1 == 0x0")), "{facts:?}");
         assert!(!facts.iter().any(|s| s.contains("without wrap")));
         let steps = trace.take();
-        assert!(steps.iter().any(|s| s.outcome == "not_reproduced" && !s.contributed));
-        assert!(steps.last().is_some_and(|s| s.contributed && s.tactic == "goal_recurrence"));
+        assert!(steps.iter().any(|s| s.outcome == check::TacticOutcome::NotReproduced && !s.contributed));
+        assert!(steps.last().is_some_and(|s| s.contributed && s.tactic == check::TacticKind::GoalRecurrence));
         Ok(())
     })
 }
@@ -181,7 +181,7 @@ fn cut_models_are_not_witnesses_but_later_visits_can_refute() -> Result<(), Stri
         assert!(!trace.take().iter().any(|s| s.contributed));
         let Verdict::Witnessed(w) = run(scope)? else { panic!("missed signed overflow") };
         assert_eq!(w.values[0].low_u64(), 128);
-        assert!(trace.take().iter().any(|s| s.outcome == "witnessed" && s.tactic == "entry_replay"));
+        assert!(trace.take().iter().any(|s| s.outcome == check::TacticOutcome::Witnessed && s.tactic == check::TacticKind::EntryReplay));
         Ok(())
     })
 }
@@ -269,8 +269,8 @@ fn model_guided_entry_replay_uses_the_parameter_not_just_fixed_samples() -> Resu
         assert_eq!(run.params[0].low_u64(), 13);
         assert_eq!(run.values, run.params);
         let steps = trace.take();
-        assert!(steps[0].outcome == "inductive_model" && !steps[0].contributed);
-        assert!(steps[1].outcome == "witnessed" && steps[1].contributed);
+        assert!(steps[0].outcome == check::TacticOutcome::InductiveModel && !steps[0].contributed);
+        assert!(steps[1].outcome == check::TacticOutcome::Witnessed && steps[1].contributed);
         Ok(())
     })
 }
@@ -303,12 +303,12 @@ fn entry_register_model_survives_overwrite_and_replays_at_the_instruction() -> R
         let Verdict::Witnessed(run) = verdict else { panic!("{verdict:?}") };
         assert_eq!(run.registers[&RegId(4)].low_u64(), 13);
         assert_eq!(run.values[0], run.registers[&RegId(4)]);
-        assert_eq!(trace.take()[0].outcome, "inductive_model");
+        assert_eq!(trace.take()[0].outcome, check::TacticOutcome::InductiveModel);
         let (verdict, _) = check::reach_site(&scope, Site::Inst(BlockId(4), 0))?;
         let Verdict::Witnessed(run) = verdict else { panic!("{verdict:?}") };
         assert_eq!(run.registers[&RegId(4)].low_u64(), 13);
         assert!(run.memory.is_empty());
-        assert!(trace.take().iter().any(|s| s.goal == "reach" && s.tactic == "entry_replay" && s.contributed));
+        assert!(trace.take().iter().any(|s| s.goal == check::GoalKind::Reach && s.tactic == check::TacticKind::EntryReplay && s.contributed));
         Ok(())
     })
 }

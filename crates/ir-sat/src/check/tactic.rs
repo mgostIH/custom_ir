@@ -15,15 +15,90 @@ impl Synthesis {
     pub fn take(&self) -> Vec<Step> { self.0.take() }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoalKind {
+    Reach,
+    Assert,
+    Bounds,
+}
+
+impl GoalKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reach => "reach",
+            Self::Assert => "assert",
+            Self::Bounds => "bounds",
+        }
+    }
+}
+
+impl std::fmt::Display for GoalKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TacticKind {
+    EntryReplay,
+    Houdini,
+    GoalRecurrence,
+}
+
+impl TacticKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EntryReplay => "entry_replay",
+            Self::Houdini => "houdini",
+            Self::GoalRecurrence => "goal_recurrence",
+        }
+    }
+}
+
+impl std::fmt::Display for TacticKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TacticOutcome {
+    Unknown,
+    CheckedProjection,
+    InductiveModel,
+    Witnessed,
+    NotReproduced,
+    Proved,
+}
+
+impl TacticOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::CheckedProjection => "checked_projection",
+            Self::InductiveModel => "inductive_model",
+            Self::Witnessed => "witnessed",
+            Self::NotReproduced => "not_reproduced",
+            Self::Proved => "proved",
+        }
+    }
+}
+
+impl std::fmt::Display for TacticOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Step {
     pub at: BlockId,
-    pub goal: &'static str,
+    pub goal: GoalKind,
     pub operands: usize,
-    pub tactic: &'static str,
+    pub tactic: TacticKind,
     pub budget: (usize, u64),
     pub cost: (usize, u64),
-    pub outcome: &'static str,
+    pub outcome: TacticOutcome,
     pub contributed: bool,
     pub invariants: Vec<String>,
 }
@@ -66,13 +141,13 @@ impl Start {
 
 impl Goal<'_> {
     pub(super) fn record(self, scope: &Scope<'_, '_>, tactic: Tactic, before: Start,
-        outcome: &'static str, contributed: bool, invariants: Vec<String>) {
+        outcome: TacticOutcome, contributed: bool, invariants: Vec<String>) {
         let Some(trace) = scope.synthesis else { return };
         let (calls, ticks) = scope.budget.map_or((0, 0), |b| b.work());
         trace.0.borrow_mut().push(Step {
             at: self.at, operands: self.outputs.len(),
-            goal: match self.kind { Kind::Reach => "reach", Kind::Assert(_) => "assert", Kind::Bounds => "bounds" },
-            tactic: match tactic { Tactic::Replay => "entry_replay", Tactic::Houdini => "houdini", Tactic::Recurrence => "goal_recurrence" },
+            goal: match self.kind { Kind::Reach => GoalKind::Reach, Kind::Assert(_) => GoalKind::Assert, Kind::Bounds => GoalKind::Bounds },
+            tactic: match tactic { Tactic::Replay => TacticKind::EntryReplay, Tactic::Houdini => TacticKind::Houdini, Tactic::Recurrence => TacticKind::GoalRecurrence },
             budget: before.allowance, cost: (calls - before.work.0, ticks - before.work.1), outcome, contributed, invariants,
         });
     }
