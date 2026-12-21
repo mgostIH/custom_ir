@@ -76,8 +76,7 @@ impl Kind {
         if mutant {
             let (good, bad) = match self {
                 Self::SignedDiv | Self::UnsignedDiv | Self::SignedRem => ("%zero, 0:bv32,", "%zero, 1:bv32,"),
-                Self::Sanitize => ("376:bv32", "375:bv32"),
-                Self::Item => ("%row, 18:bv32", "%row, 19:bv32"),
+                Self::Sanitize | Self::Item => ("376:bv32", "375:bv32"),
             };
             source = Cow::Owned(source.replace(good, bad));
         }

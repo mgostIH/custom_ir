@@ -1117,7 +1117,7 @@ entry:
             ("0x0e000000", "read_only", "save bus"),
             ("0x08000000", "ram", "read-only cartridge ROM"),
             ("0x04000000", "ram", "I/O MMIO"),
-            ("0x100000000", "read_only", "32-bit GBA address space"),
+            ("0x100000000", "read_only", "GBA address exceeds 32 bits"),
         ] {
             let contract = tmp.file("contract.json", format!(r#"{{
                 "registers": [],
