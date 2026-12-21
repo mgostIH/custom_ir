@@ -35,7 +35,7 @@ fn emit_with_abi(
     (isa, abi_name, abi): (&str, &str, &Abi<'_>),
 ) -> TestResult<Vec<u8>> {
     let analysis = analyze_with_readonly(
-        &discovery.functions, abi, 100_000, &discovery.provenance,
+        discovery, abi, 100_000, discovery,
         FrameContract::AbiPrivateLocals, readonly,
     )?;
     let mut out = Vec::new();
@@ -47,8 +47,8 @@ fn emit_with_abi(
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline test", digest: None, mappings: &[], readonly },
         discovery,
         view: IrView::Canonical,
-        functions: &discovery.functions,
-        provenance: &discovery.provenance,
+        functions: discovery,
+        provenance: discovery,
         analysis: &analysis,
         memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals,
@@ -74,7 +74,7 @@ fn items(sample: &Value) -> &[Value] {
 #[test]
 fn shapes_keep_recursion_interior_offsets_overlaps_and_directional_witnesses() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions = BTreeMap::from([
+    let mut functions = BTreeMap::from([
         (ENTRY, parse("fn @list(%head: bv32) -> () {
             entry:
                 jump loop(%head)
@@ -97,12 +97,15 @@ fn shapes_keep_recursion_interior_offsets_overlaps_and_directional_witnesses() -
                 ret %negative, %half
         }")?),
     ]);
-    // Distinct IR sites deliberately do not have a one-to-one mapping to sequential PCs.
-    discovery.provenance.insert(OTHER, [0x1110, 0x1128, 0x1134, 0x1150, 0x1150]
+    let body = functions.remove(&OTHER).expect("source owner");
+    discovery.insert_standalone(OTHER, body, [0x1110, 0x1128, 0x1134, 0x1150, 0x1150]
         .into_iter().enumerate().map(|(index, pc)| (
             Site::Inst(BlockId(0), index),
             vec![SourceInst { address: Address { pc, ..OTHER }, bytes: Box::new([]) }].into(),
-        )).collect());
+        )).collect())?;
+    for (address, function) in functions {
+        discovery.insert_standalone(address, function, Default::default())?;
+    }
     let rows = parse_lines(emit(&discovery, &[], None)?)?;
     let recursive = self::rows(&rows, "shape").find(|s| s["recursive"] == true).expect("list shape");
     let field = &items(&recursive["field_groups"])[0]["field"];
@@ -141,7 +144,7 @@ fn shapes_keep_recursion_interior_offsets_overlaps_and_directional_witnesses() -
 #[test]
 fn absolute_clusters_and_loaded_pointer_offsets_keep_distinct_site_bounds() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions = BTreeMap::from([
+    for (address, function) in [
         (ENTRY, parse("fn @absolute(%i: bv32) -> () {
             entry:
                 %base: bv32 = const 8192
@@ -186,8 +189,10 @@ fn absolute_clusters_and_loaded_pointer_offsets_keep_distinct_site_bounds() -> T
             outside:
                 ret
         }")?),
-    ]);
-    let bound_rhs = discovery.functions[&OTHER].params[1].id.0;
+    ] {
+        discovery.insert_standalone(address, function, Default::default()).expect("verified fixture");
+    }
+    let bound_rhs = discovery.bodies[&OTHER].function().params[1].id.0;
     let rows = parse_lines(emit(&discovery, &[], None)?)?;
     let cluster = self::rows(&rows, "global_cluster").find(|r| !items(&r["strided"]).is_empty())
         .expect("indexed constant base and its direct accesses share a cluster");
@@ -231,7 +236,7 @@ fn absolute_clusters_and_loaded_pointer_offsets_keep_distinct_site_bounds() -> T
 fn folded_table_fields_share_one_element_without_chaining_across_it() -> TestResult {
     let third = Address { pc: 0x1200, ..ENTRY };
     let mut discovery = Discovery::default();
-    discovery.functions = BTreeMap::from([
+    let mut functions = BTreeMap::from([
         (ENTRY, parse("fn @load_record(%i: bv32) -> () {
             entry:
                 %ok: bv1 = ult %i, 4:bv32
@@ -265,10 +270,14 @@ fn folded_table_fields_share_one_element_without_chaining_across_it() -> TestRes
                 ret
         }")?),
     ]);
-    discovery.provenance.insert(OTHER, [(
+    let body = functions.remove(&OTHER).expect("source owner");
+    discovery.insert_standalone(OTHER, body, [(
         Site::Inst(BlockId(1), 2),
         vec![SourceInst { address: Address { pc: 0x1128, ..OTHER }, bytes: Box::new([]) }].into(),
-    )].into());
+    )].into())?;
+    for (address, function) in functions {
+        discovery.insert_standalone(address, function, Default::default())?;
+    }
 
     let rows = parse_lines(emit(&discovery, &[], None)?)?;
     let tables: Vec<_> = self::rows(&rows, "global_cluster")
@@ -303,7 +312,7 @@ fn folded_table_fields_share_one_element_without_chaining_across_it() -> TestRes
 #[test]
 fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
+    discovery.insert_standalone(Address { context: MIPS, ..ENTRY }, parse(
         "fn @word_table(%index: bv32) -> () {
             entry:
                 %ok: bv1 = ult %index, 3:bv32
@@ -318,7 +327,7 @@ fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> T
             fallback:
                 ret
         }",
-    )?);
+    )?, Default::default())?;
     let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
     let region = self::rows(&rows, "strided_region").next().expect("signed-word array");
     assert_eq!(region["constant_base"], "0xffffffff80001234");
@@ -343,7 +352,7 @@ fn sign_extended_arrays_distinguish_the_word_and_effective_address_widths() -> T
 #[test]
 fn o32_pointer_cells_report_storage_and_referent_widths_separately() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
+    discovery.insert_standalone(Address { context: MIPS, ..ENTRY }, parse(
         "fn @word_cell(%index: bv64) -> () {
             entry:
                 %word: bv32 = read_mem[bv32, be, align=4] 8192:bv64
@@ -353,20 +362,20 @@ fn o32_pointer_cells_report_storage_and_referent_widths_separately() -> TestResu
                 %item: bv8 = read_mem[bv8, be, align=1] %address
                 ret
         }",
-    )?);
+    )?, Default::default())?;
     let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
     let cell = self::rows(&rows, "pointer_cell").next().expect("O32 pointer cell");
     assert_eq!(cell["width_bits"], 32);
     let field = &items(&items(&cell["referent_strided"])[0]["fields"])[0];
     assert_eq!(items(&field["reads"])[0]["evidence"]["address_width_bits"], 64);
 
-    let analysis = ir_analysis::analyze(&discovery.functions, &O32)?;
+    let analysis = ir_analysis::analyze(&discovery, &O32)?;
     let mut brief = Vec::new();
     ir_report::brief::write(&mut brief, &Input {
         module: "object-evidence", isa: "mips", abi_name: "o32", abi: &O32,
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline test", digest: None, mappings: &[], readonly: &[] },
-        discovery: &discovery, view: IrView::Canonical, functions: &discovery.functions,
-        provenance: &discovery.provenance, analysis: &analysis, memory: MemoryContract::Normal,
+        discovery: &discovery, view: IrView::Canonical, functions: &discovery,
+        provenance: &discovery, analysis: &analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(),
         supplements: Supplements::default(),
     })?;
@@ -380,7 +389,7 @@ fn o32_pointer_cells_report_storage_and_referent_widths_separately() -> TestResu
 #[test]
 fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(Address { context: MIPS, ..ENTRY }, parse(
+    discovery.insert_standalone(Address { context: MIPS, ..ENTRY }, parse(
         "fn @endpoints(%base: bv64) -> () {
             entry:
                 %head: bv8 = read_mem[bv8, be, align=1] %base
@@ -391,7 +400,7 @@ fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestR
                 %physical: bv8 = read_mem[bv8, be, align=1] 0xffffffffffffffff:bv64
                 ret
         }",
-    )?);
+    )?, Default::default())?;
     let rows = parse_lines(emit_with_abi(&discovery, &[], None, ("mips", "o32", &O32))?)?;
     let overlap = self::rows(&rows, "shape").flat_map(|shape| items(&shape["field_groups"]))
         .find(|group| group["kind"] == "overlap").expect("overlap at the last signed offset");
@@ -404,13 +413,13 @@ fn endpoints_are_exact_past_signed_offset_and_unsigned_address_limits() -> TestR
 #[test]
 fn narrow_address_does_not_truncate_a_physical_byte_span() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse(
+    discovery.insert_standalone(ENTRY, parse(
         "fn @narrow_span() -> () {
             entry:
                 %physical: bv16 = read_mem[bv16, le, align=1] 0xffffffff:bv32
                 ret
         }",
-    )?);
+    )?, Default::default())?;
     let rows = parse_lines(emit(&discovery, &[], None)?)?;
     let cluster = self::rows(&rows, "global_cluster").next().expect("physical bytes");
     assert_eq!(items(&cluster["direct_bytes_half_open"]), [json!(["0xffffffff", "0x100000001"])]);
@@ -429,7 +438,7 @@ fn omitted_object_rows_are_counted_after_mmio_mapping() -> TestResult {
     }
     source.push_str("ret\n}");
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse(&source)?);
+    discovery.insert_standalone(ENTRY, parse(&source)?, Default::default())?;
     let mapper = |address, width| {
         (address < 0x0400_0000 + mapped * 4 && width == Width::B8).then(|| "IO".to_owned())
     };
@@ -498,7 +507,7 @@ fn exact_mmio_touches_have_lifted_thumb_sites_and_machine_pcs() -> TestResult {
         let block = location["site"]["block"].as_u64().expect("block") as u32;
         let inst = location["site"]["inst"].as_u64().expect("instruction") as usize;
         let site = Site::Inst(BlockId(block), inst);
-        assert!(discovery.provenance[&ENTRY][&site].iter().any(|source| source.address.pc == pc));
+        assert!(discovery.bodies[&ENTRY].provenance()[&site].iter().any(|source| source.address.pc == pc));
         assert_eq!(location["pcs"], json!([{"context":THUMB.0,"pc":format!("0x{pc:x}")} ]));
     }
     Ok(())

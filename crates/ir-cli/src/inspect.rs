@@ -258,7 +258,7 @@ fn inspect_static_with_audit(
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
-    discovered.diagnostics.retain(|d| !lift.status_guard(d));
+    discovered.graph.diagnostics.retain(|d| !lift.status_guard(d));
     report_discovery(out, options, module, &discovered, declared, decode, aligned, &observation)
 }
 
@@ -337,9 +337,9 @@ fn report_discovery(
     };
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
-        let function = discovered.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+        let function = discovered.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
         if let Some(query) = &options.direction_slice {
-            let source = discovered.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let source = discovered.source(&entry).ok_or("lifted root has no provenance map")?;
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
                 selected = ir_analysis::view::prepare(function, source, abi, frame, view)?;
@@ -360,7 +360,7 @@ fn report_discovery(
         }
         let mut leaves = BTreeMap::new();
         let mut resolve = |block, target| {
-            let source = discovered.provenance.get(&entry)?.get(&ir_core::provenance::Site::Term(block))?.first()?;
+            let source = discovered.source(&entry)?.get(&ir_core::provenance::Site::Term(block))?.first()?;
             let unit = decode(entry, source.address).ok()??;
             let (_, resume) = unit.exits.call_site()?;
             if leaves.len() >= 16 && !leaves.contains_key(&target) { return None; }
@@ -370,18 +370,18 @@ fn report_discovery(
                 let limits = ir_analysis::discover::Limits { max_functions: 1,
                     max_blocks_per_function: options.limits.max_blocks_per_function.min(256), max_indirect_targets: 0 };
                 let mut lift = SpecializationLift::new(module, options);
-                let mut leaf = ir_analysis::discover::discover_scoped_observed(&[target], abi, &[], limits, |root, at| {
+                let leaf = ir_analysis::discover::discover_scoped_observed(&[target], abi, &[], limits, |root, at| {
                     if root != target { return Ok(None); }
                     let mut unit = decode(root, at)?;
                     if let Some(unit) = &mut unit { lift.prepare(at, unit)?; }
                     Ok(unit)
                 }, None, ir_analysis::discover::Tails::REFUSED, observation).ok()?;
-                if leaf.diagnostics.iter().any(|d| !lift.status_guard(d)
+                if leaf.graph.diagnostics.iter().any(|d| !lift.status_guard(d)
                     && !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn)) {
                     return None;
                 }
-                Some((std::sync::Arc::new(leaf.functions.remove(&target)?),
-                    std::sync::Arc::new(leaf.provenance.remove(&target)?)))
+                let body = leaf.bodies.get(&target)?;
+                Some((body.verified().shared_function(), body.shared_provenance()))
             }).clone()?;
             Some(ir_passes::specialize::Leaf { function, provenance, resume })
         };
@@ -400,7 +400,7 @@ fn report_discovery(
     }
     let proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
         options.root_only.then_some(roots), !declared.contracts.is_empty()
-            || discovered.functions.keys().any(|&entry| discovered.is_declared(entry)))).transpose()?;
+            || discovered.bodies.keys().any(|&entry| discovered.is_declared(entry)))).transpose()?;
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, declared_contracts: &declared.contracts,
         assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
@@ -430,8 +430,8 @@ fn report_discovery(
         image,
         discovery: discovered,
         view,
-        functions:&prepared.functions,
-        provenance:&prepared.provenance,
+        functions:&prepared,
+        provenance:&prepared,
         analysis: &analysis,
         memory: MemoryContract::Normal,
         frame,

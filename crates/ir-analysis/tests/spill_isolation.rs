@@ -84,7 +84,7 @@ fn a_lower_local_argument_keeps_prologue_spills_private() -> Result<(), String> 
     // Mem2Reg promotes the private spill webs (the saves and restores) but
     // leaves the escaping local's memory events in place.
     let mut promoted = f.clone();
-    mem2reg::promote(&mut promoted, &Provenance::new(), &AAPCS)?;
+    promoted = mem2reg::promote(ir_passes::VerifiedBody::canonical(promoted, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     let memory = |f: &Function| {
         f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))).count()
     };

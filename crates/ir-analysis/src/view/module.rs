@@ -1,5 +1,6 @@
 use crate::{
     Analysis,
+    body::{BodyMap, BodyOrigin, CanonicalBody},
     discover::{Discovery, IndirectResolver, Limits, discover_for_check},
     frame::{self, Frame, FrameContract},
     l3,
@@ -14,6 +15,7 @@ use ir_core::{
 use ir_passes::ReadOnlyImage;
 use std::{
     borrow::Cow,
+    sync::Arc,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -44,7 +46,7 @@ pub fn support_inputs(
     frame: FrameContract,
     scan: impl FnOnce(&[Address], Limits) -> Result<Discovery, String>,
 ) -> SupportInputs {
-    let roots: BTreeSet<_> = d.functions.values().flat_map(|f| &f.blocks)
+    let roots: BTreeSet<_> = d.bodies.values().flat_map(|body| &body.function().blocks)
         .filter_map(|b| crate::extract::destination(&b.term)).collect();
     let roots: Vec<_> = roots.into_iter().take(SUPPORT_LIMITS.max_functions).collect();
     if roots.is_empty() {
@@ -52,7 +54,7 @@ pub fn support_inputs(
     }
     let result = scan(&roots, SUPPORT_LIMITS)
     .and_then(|d| {
-        let scanned = d.functions.len();
+        let scanned = d.bodies.len();
         let inputs = l3::CalleeInputs::recover_for_frame(&d, abi, frame)?;
         let direct = roots
             .iter()
@@ -73,10 +75,15 @@ pub fn support_inputs(
     })
 }
 
+enum PreparedIr<'a> {
+    Standalone(Cow<'a, Function>),
+    Canonical(Arc<CanonicalBody>),
+}
+
 /// An immutable proof subject. Its facts and optional frame can only be derived
 /// from the body stored here, under the memory assumptions stored alongside it.
 pub struct PreparedFunction<'a, 'i> {
-    function: Cow<'a, Function>,
+    function: PreparedIr<'a>,
     facts: ValueAnalysis,
     frame: Option<Frame>,
     readonly: &'a ReadOnlyImage<'i>,
@@ -95,18 +102,39 @@ impl<'a, 'i> PreparedFunction<'a, 'i> {
     ) -> Result<Self, String> {
         let facts = value::analyze(&function)?;
         let frame = private_stack.map(|abi| frame::recover(&function, abi)).transpose()?;
-        Ok(Self { function, facts, frame, readonly, ordinary_ram, owner: Default::default() })
+        Ok(Self { function: PreparedIr::Standalone(function), facts, frame, readonly, ordinary_ram, owner: Default::default() })
+    }
+
+    pub fn from_body(body: Arc<CanonicalBody>, readonly: &'a ReadOnlyImage<'i>, private_stack: Option<&Abi<'_>>,
+        ordinary_ram: bool) -> Result<Self, String> {
+        let facts = value::analyze_owned(body.verified())?;
+        let frame = private_stack.map(|abi| {
+            if let Some(layout) = body.verified().layout() {
+                frame::validate_observe_layout(body.function(), abi, layout)?;
+            }
+            // The owned verifier already checked the exact replay layout.
+            frame::recover_verified(body.function(), abi, FrameContract::AbiPrivateLocals, None)
+        }).transpose()?;
+        Ok(Self { function: PreparedIr::Canonical(body), facts, frame, readonly, ordinary_ram, owner: Default::default() })
+    }
+
+    pub fn canonical_body(&self) -> Option<&CanonicalBody> {
+        match &self.function { PreparedIr::Standalone(_) => None, PreparedIr::Canonical(body) => Some(body) }
     }
 
     pub fn owner(&self) -> &std::sync::Arc<()> { &self.owner }
-    pub fn function(&self) -> &Function { &self.function }
+    pub fn function(&self) -> &Function {
+        match &self.function { PreparedIr::Standalone(f) => f, PreparedIr::Canonical(body) => body.function() }
+    }
     pub fn facts(&self) -> &ValueAnalysis { &self.facts }
     pub fn frame(&self) -> Option<&Frame> { self.frame.as_ref() }
     pub fn readonly(&self) -> &'a ReadOnlyImage<'i> { self.readonly }
     pub fn ordinary_ram(&self) -> bool { self.ordinary_ram }
 
     /// Consume the preparation before changing the body.
-    pub fn into_function(self) -> Function { self.function.into_owned() }
+    pub fn into_function(self) -> Function {
+        match self.function { PreparedIr::Standalone(f) => f.into_owned(), PreparedIr::Canonical(body) => CanonicalBody::unwrap_parts(body).0 }
+    }
 }
 
 /// An immutable map from executable addresses and modes to bytes in one image.
@@ -197,26 +225,24 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
 
     /// Prepare the unmodified discovery body; proof consumers bind applications separately.
     pub fn proof_function(&self, entry: Address, limit: usize, contract: CheckContract)
-        -> Result<(PreparedFunction<'a,'i>, Provenance), String> {
+        -> Result<PreparedFunction<'a,'i>, String> {
         let CheckContract { frame, ordinary_ram, registers } = contract;
         if registers && self.commits == ir_core::observation::CommitPoint::Exit {
             return Err("register proofs require discovery with terminator observation enabled".into());
         }
-        let source = self.body.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
-        let proof = if frame == FrameContract::AbiPrivateLocals {
+        let body = self.body.bodies.get(&entry).filter(|b| b.origin() == BodyOrigin::Decoded)
+            .ok_or("missing decoded proof body")?;
+        if frame == FrameContract::AbiPrivateLocals {
             prepare_module(&self.body, self.abi, frame, IrView::Canonical)?
-                .into_check_function(entry, self.abi, limit, self.image)?
+                .into_check_function(entry, self.abi, limit, self.image)
         } else {
-            let function = self.body.functions.get(&entry).ok_or("missing proof function")?;
-            PreparedFunction::new(Cow::Owned(function.clone()), self.image, None, ordinary_ram)?
-        };
-        Ok((proof, source))
+            PreparedFunction::from_body(body.clone(), self.image, None, ordinary_ram)
+        }
     }
 }
 
 pub struct PreparedModule<'a> {
-    pub functions: Cow<'a, BTreeMap<Address, Function>>,
-    pub provenance: Cow<'a, BTreeMap<Address, Provenance>>,
+    pub bodies: Cow<'a, BodyMap>,
 }
 
 pub fn prepare_module<'a>(
@@ -225,40 +251,27 @@ pub fn prepare_module<'a>(
     frame: FrameContract,
     view: IrView,
 ) -> Result<PreparedModule<'a>, String> {
-    if view == IrView::Canonical {
-        if let Some(entry) = d.functions.keys().find(|e| !d.provenance.contains_key(e)) {
-            return Err(format!("missing provenance for {entry:?}"));
-        }
-        return Ok(PreparedModule {
-            functions: Cow::Borrowed(&d.functions),
-            provenance: Cow::Borrowed(&d.provenance),
-        });
-    }
-    let mut functions = BTreeMap::new();
-    let mut provenance = BTreeMap::new();
-    for (&entry, canonical) in &d.functions {
-        // A declared body is the project's statement, every read in it on
-        // purpose: no view rewrites it, and no receipt stands in for it.
-        if d.is_declared(entry) {
-            functions.insert(entry, canonical.clone());
-            provenance.insert(entry, Provenance::default());
+    if view == IrView::Canonical { return Ok(PreparedModule { bodies: Cow::Borrowed(&d.bodies) }); }
+    let mut bodies = BodyMap::new();
+    for (&entry, canonical) in &d.bodies {
+        if canonical.origin() == BodyOrigin::Declared {
+            bodies.insert(entry, canonical.clone());
             continue;
         }
-        let canonical_source = d.provenance.get(&entry)
-            .ok_or_else(|| format!("missing provenance for {entry:?}"))?;
-        let (body, source) =
-            super::prepare(canonical, canonical_source, abi, frame, view)
-                .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
-        functions.insert(entry, body);
-        provenance.insert(entry, source);
+        let input = ir_passes::VerifiedBody::new(canonical.function().clone(), canonical.provenance().clone(), canonical.observation())?;
+        let prepared = super::prepare_verified(input, abi, frame, view)
+            .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
+        bodies.insert(entry, Arc::new(CanonicalBody::standalone(entry, prepared)));
     }
-    Ok(PreparedModule {
-        functions: Cow::Owned(functions),
-        provenance: Cow::Owned(provenance),
-    })
+    Ok(PreparedModule { bodies: Cow::Owned(bodies) })
 }
 
-impl<'m> PreparedModule<'m> {
+impl PreparedModule<'_> {
+    pub fn single(address: Address, function: Function, source: Provenance) -> Result<Self, String> {
+        let body = CanonicalBody::new(address, function, source).map_err(|e| e.to_string())?;
+        Ok(Self { bodies: Cow::Owned(BTreeMap::from([(address, Arc::new(body))])) })
+    }
+
     pub fn analyze(
         &self,
         abi: &Abi<'_>,
@@ -275,7 +288,7 @@ impl<'m> PreparedModule<'m> {
         &self, abi: &Abi<'_>, limit: usize, frame: FrameContract, readonly: &[(u64, &[u8])],
     ) -> Result<(Analysis, crate::module::AnalysisTimes), String> {
         let image = ReadOnlyImage::new(readonly)?;
-        crate::module::analyze_for_report(&self.functions, abi, limit, &self.provenance, frame,
+        crate::module::analyze_for_report(&self.bodies, abi, limit, frame,
             (!image.is_empty()).then_some(&image))
             .map_err(|error| error.to_string())
     }
@@ -287,11 +300,10 @@ impl<'m> PreparedModule<'m> {
         frame: FrameContract,
         image: &ReadOnlyImage<'_>,
     ) -> Result<Analysis, String> {
-        crate::module::analyze_with_error(
-            &self.functions,
+        crate::module::analyze_canonical(
+            &self.bodies,
             abi,
             limit,
-            &self.provenance,
             frame,
             (!image.is_empty()).then_some(image),
         )
@@ -310,11 +322,8 @@ impl<'m> PreparedModule<'m> {
         let mut analysis = self.analyze_with_image(abi, limit, FrameContract::AbiPrivateLocals, readonly)?;
         let frame = analysis.frames.remove(&entry).ok_or("no private stack frame was proved for the function")?;
         let facts = analysis.ranges.remove(&entry).ok_or("missing value analysis")?;
-        let function = match self.functions {
-            Cow::Borrowed(functions) => functions.get(&entry).cloned(),
-            Cow::Owned(mut functions) => functions.remove(&entry),
-        }.ok_or("prepared module lost the function")?;
-        Ok(PreparedFunction { function: Cow::Owned(function), facts, frame: Some(frame), readonly, ordinary_ram: true, owner: Default::default() })
+        let function = self.bodies.get(&entry).cloned().ok_or("prepared module lost the function")?;
+        Ok(PreparedFunction { function: PreparedIr::Canonical(function), facts, frame: Some(frame), readonly, ordinary_ram: true, owner: Default::default() })
     }
 }
 
@@ -323,13 +332,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_provenance_rejects_borrowed_and_rewritten_views() -> Result<(), String> {
-        let mut d = Discovery::default();
+    fn private_stack_preserves_replay_layout() -> Result<(), String> {
+        use ir_core::{MemoryContract, ast::{Inst, ObservationOp, Op, RegId}, observation::*};
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
+        let slot = StatusSlot::new(0).expect("first status slot");
+        let layout = ReplayLayout::new([StatusBinding::new(slot, RegId(11))], []).map_err(|e| e.to_string())?;
+        let observation = ObservationContract::replay(ExecutionPolicy::new(MemoryContract::PreciseFaults,
+            ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::PlainRam), layout.clone())
+            .map_err(|e| e.to_string())?;
+        let mut f = ir_core::text::parse("fn @status() -> () { entry: ret }")?;
+        f.blocks[0].insts.push(Inst { results: vec![], op: Op::Observe(ObservationOp::RequireValid(slot)), args: vec![] });
+        assert!(ir_core::verify::verify(&f).is_err());
+        let input = ir_passes::VerifiedBody::new(f, Provenance::new(), &observation)?;
+        let body = Arc::new(CanonicalBody::standalone(entry, input));
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::from_body(body, &image, Some(&arch_common::abi::SYSV), false)?;
+        assert!(prepared.frame().is_some());
+        assert_eq!(prepared.canonical_body().ok_or("missing verified body")?.verified().layout(), Some(&layout));
+        Ok(())
+    }
+
+    #[test]
+    fn declarations_stay_unsourced_across_views() -> Result<(), String> {
         let entry = Address { context: arch_common::registers::gba::THUMB, pc: 0x1000 };
-        d.functions.insert(entry, ir_core::text::parse("fn @leaf() -> () { entry: ret }")?);
+        let d = Discovery::declared(entry, ir_core::text::parse("fn @leaf() -> () { entry: ret }")?)?;
         for view in [IrView::Canonical, IrView::FactGuided] {
-            let err = prepare_module(&d, &arch_common::abi::AAPCS, FrameContract::default(), view).err().ok_or("accepted missing provenance")?;
-            assert_eq!(err, format!("missing provenance for {entry:?}"));
+            let m = prepare_module(&d, &arch_common::abi::AAPCS, FrameContract::default(), view)?;
+            assert_eq!(m.bodies[&entry].origin(), BodyOrigin::Declared);
+            assert!(m.bodies[&entry].provenance().is_empty());
         }
         Ok(())
     }

@@ -2,8 +2,9 @@
 use std::collections::{HashMap, HashSet};
 
 use arch_common::Abi;
-use ir_core::{ast::*, provenance::{Provenance, Site}, verify::verify};
+use ir_core::{ast::*, provenance::{Provenance, Site}};
 
+use ir_passes::{SiteMap, SiteStatus, TransformedBody, VerifiedBody};
 use crate::frame::{self, FrameContract, ScopedSlot};
 
 const MAX_WORK: usize = 1 << 22;
@@ -17,9 +18,7 @@ impl Budget {
     }
 }
 
-/// Promote proved local spills in place and remap their surviving event/exit sources.
-/// `source` must index this exact function; a partial (including empty) map is permitted.
-///
+/// Promote proved local spills, retaining the original observation contract.
 /// This opts into [`FrameContract::AbiPrivateLocals`] **and** the
 /// [`crate::view::PRIVATE_STACK_CONTRACT`]: the removed accesses touch mapped, nonfaulting
 /// private plain RAM, unobserved by the caller, host, or any unrelated access, **including
@@ -28,16 +27,13 @@ impl Budget {
 ///
 /// No entry loads are invented: a web reached by entry memory is left intact. The original
 /// function is unchanged if planning or verification fails.
-pub fn promote(f: &mut Function, source: &Provenance, abi: &Abi<'_>) -> Result<Provenance, String> {
-    promote_bounded(f, source, abi, Budget(MAX_WORK))
+pub fn promote(input: VerifiedBody, abi: &Abi<'_>) -> Result<TransformedBody, String> {
+    promote_bounded(input, abi, Budget(MAX_WORK))
 }
 
-fn promote_bounded(
-    f: &mut Function,
-    source: &Provenance,
-    abi: &Abi<'_>,
-    mut budget: Budget,
-) -> Result<Provenance, String> {
+fn promote_bounded(input: VerifiedBody, abi: &Abi<'_>, mut budget: Budget) -> Result<TransformedBody, String> {
+    let f = input.function();
+    let source = input.provenance();
     budget.spend(f.blocks.len())?;
     budget.spend(f.params.len())?;
     budget.spend(f.returns.len())?;
@@ -56,20 +52,13 @@ fn promote_bounded(
             budget.spend(args.len())?;
         }
     }
-    verify(f)?;
-    for &site in source.keys() {
-        let valid = match site {
-            Site::Inst(block, index) => f.blocks.get(block.0 as usize).is_some_and(|b| index < b.insts.len()),
-            Site::Term(block) => (block.0 as usize) < f.blocks.len(),
-        };
-        if !valid {
-            return Err(format!("stack promotion source site {site:?} is out of bounds"));
-        }
+    if input.observation().commits() == ir_core::observation::CommitPoint::Instruction {
+        return Ok(TransformedBody { sites: SiteMap::identity(f), body: input });
     }
     let frame = frame::recover_verified(f, abi, FrameContract::AbiPrivateLocals, None)?;
     // Frame webs deliberately permit terminal traps, which can still observe the stores.
     if f.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(_))) {
-        return Ok(source.clone());
+        return Ok(TransformedBody { sites: SiteMap::identity(f), body: input });
     }
     let mut candidates = frame.scoped.iter().filter(|web| {
         let slot = frame.slot_for_web(web);
@@ -78,7 +67,7 @@ fn promote_bounded(
             && eligible(f, web, abi.stack_alignment)
     }).peekable();
     if candidates.peek().is_none() {
-        return Ok(source.clone());
+        return Ok(TransformedBody { sites: SiteMap::identity(f), body: input });
     }
 
     let cfg = Cfg::new(f, &mut budget)?;
@@ -92,10 +81,11 @@ fn promote_bounded(
         plan.web(f, &cfg, web, &mut states, &mut work, &mut budget)?;
     }
     plan.resolve_aliases(&mut budget)?;
-    let (mut result, map) = plan.apply(f, source);
-    let map = ir_passes::cleanup_with_sources(&mut result, &map, &ir_passes::CANONICAL)?.provenance;
-    *f = result;
-    Ok(map)
+    let (result, map, sites) = plan.apply(f, source);
+    let changed = VerifiedBody::new(result, map, input.observation())?;
+    let mut cleaned = ir_passes::cleanup_with_sources(changed)?.transformed;
+    cleaned.sites = sites.compose(&cleaned.sites);
+    Ok(cleaned)
 }
 fn eligible(f: &Function, web: &ScopedSlot, sp_align: u16) -> bool {
     let bits = web.width.bits();
@@ -391,33 +381,31 @@ impl Plan {
         Ok(())
     }
 
-    fn apply(self, f: &Function, source: &Provenance) -> (Function, Provenance) {
+    fn apply(self, f: &Function, source: &Provenance) -> (Function, Provenance, SiteMap) {
         let Plan { params, args, remove, aliases, .. } = self;
         let replace = |arg: &Operand| match arg {
             Operand::Value(id) => aliases.get(id).unwrap_or(arg).clone(),
             Operand::Imm(_) => arg.clone(),
         };
         let mut provenance = Provenance::new();
+        let mut sites = SiteMap::default();
         let blocks = f.blocks.iter().zip(params).zip(args).zip(remove).enumerate()
             .map(|(block, (((body, params), args), mut remove))| {
                 let id = BlockId(block as u32);
-                let mut sites = source.range(Site::Inst(id, 0)..Site::Inst(id, body.insts.len())).peekable();
                 remove.sort_unstable();
                 let mut insts = Vec::with_capacity(body.insts.len() - remove.len());
                 let mut remove = remove.into_iter().peekable();
                 for (index, inst) in body.insts.iter().enumerate() {
                     let site = Site::Inst(id, index);
-                    let origin = sites.next_if(|&(&old, _)| old == site).map(|(_, origin)| origin);
                     if remove.next_if_eq(&index).is_some() {
+                        sites.record(site, SiteStatus::Elided);
                         continue;
                     }
-                    if let Some(origin) = origin && !inst.op.is_total_pure() {
-                        provenance.insert(Site::Inst(id, insts.len()), origin.clone());
-                    }
-                    insts.push(Inst {
-                        results: inst.results.clone(), op: inst.op.clone(),
-                        args: inst.args.iter().map(replace).collect(),
-                    });
+                    let to = Site::Inst(id, insts.len());
+                    let args = inst.args.iter().map(replace).collect();
+                    sites.record(site, SiteStatus::retained(to, inst.args == args));
+                    provenance.copy_site(source, site, to);
+                    insts.push(Inst { results: inst.results.clone(), op: inst.op.clone(), args });
                 }
                 let mut term = body.term.clone();
                 for (edge, args) in term.edges_mut().zip(args) {
@@ -428,12 +416,11 @@ impl Plan {
                         *arg = alias.clone();
                     }
                 });
-                if let Some(origin) = source.get(&Site::Term(id)) {
-                    provenance.insert(Site::Term(id), origin.clone());
-                }
+                sites.record(Site::Term(id), SiteStatus::retained(Site::Term(id), term == body.term));
+                provenance.copy_site(source, Site::Term(id), Site::Term(id));
                 Block { params: body.params.iter().copied().chain(params).collect(), insts, term }
             }).collect();
-        (Function { name: f.name.clone(), params: f.params.clone(), returns: f.returns.clone(), blocks }, provenance)
+        (Function { name: f.name.clone(), params: f.params.clone(), returns: f.returns.clone(), blocks }, provenance, sites)
     }
 }
 
@@ -464,14 +451,12 @@ mod tests {
                 %value: bv32 = read_mem[bv32, le, align=4] %slot
                 ret %value
         }")?;
-        let mut f = original.clone();
-        let map = Provenance::new();
+        let subject = || VerifiedBody::canonical(original.clone(), Provenance::new());
         // Exactly enough to index and verify this input, not enough to build its SSA plan.
-        let error = promote_bounded(&mut f, &map, &arch_common::abi::AAPCS, Budget(15)).expect_err("insufficient work budget");
+        let error = promote_bounded(subject()?, &arch_common::abi::AAPCS, Budget(15)).expect_err("insufficient work budget");
         assert!(error.contains("work budget"));
-        assert_eq!(f, original);
-        promote(&mut f, &map, &arch_common::abi::AAPCS)?;
-        assert_ne!(f, original);
+        let pass = promote(subject()?, &arch_common::abi::AAPCS)?;
+        assert_ne!(pass.body.function(), &original);
         Ok(())
     }
 }

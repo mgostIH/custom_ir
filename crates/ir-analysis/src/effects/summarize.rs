@@ -315,7 +315,7 @@ fn transfer_self(
 /// register may-effects; a rejected call stays unknown.
 /// Register values across calls follow the ABI's callee-saved and stack-return conventions.
 pub fn summarize(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
 ) -> Result<BTreeMap<Address, Effects>, String> {
@@ -324,7 +324,7 @@ pub fn summarize(
 
 /// As [`summarize`], with an explicit fault-register observation contract.
 pub fn summarize_with_memory(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
     memory: MemoryContract,
@@ -336,7 +336,7 @@ pub fn summarize_with_memory(
 /// Summarize a report view whose detached body is an observation root, never a
 /// machine callee. The original, callable entry remains a separate body.
 pub fn summarize_detached(
-    functions: &BTreeMap<Address, Function>, analysis: &Analysis, abi: &Abi<'_>, memory: MemoryContract, detached: Address,
+    functions: &dyn crate::body::BodyTable<Function>, analysis: &Analysis, abi: &Abi<'_>, memory: MemoryContract, detached: Address,
 ) -> Result<BTreeMap<Address, Effects>, String> {
     summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, Some(detached)))
         .map(|run| run.effects)
@@ -350,7 +350,7 @@ pub(super) struct Run<'a> {
 }
 
 pub(super) fn summarize_impl<'a>(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     imports: Option<Imports<'_>>,
@@ -362,7 +362,7 @@ pub(super) fn summarize_impl<'a>(
 }
 
 fn summarize_bodies<'a>(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     analysis: &'a Analysis,
     abi: &Abi<'_>,
     imports: Option<Imports<'_>>,

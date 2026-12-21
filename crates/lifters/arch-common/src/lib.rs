@@ -98,6 +98,25 @@ impl Lifted {
         self
     }
 
+    /// Capture architectural roles before discovery inserts continuations or guards.
+    pub fn bind_origins(&mut self, window_address: Address) {
+        use ir_core::provenance::{ExitRole, MachineOrigin, SiteOrigin};
+        for (i, block) in self.function.blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            let role = if self.exits.is_fallthrough(id) { ExitRole::Fallthrough }
+                else if self.exits.call_site().is_some_and(|(at, _)| at == id) { ExitRole::Call }
+                else if matches!(block.term, Term::IndirectJump { .. }) { ExitRole::Taken }
+                else { ExitRole::Internal };
+            for site in (0..block.insts.len()).map(|j| Site::Inst(id, j)).chain([Site::Term(id)]) {
+                let phase = self.provenance.get(&site).and_then(|b| b.first())
+                    .and_then(|i| i.address.pc.checked_sub(window_address.pc))
+                    .and_then(|offset| u32::try_from(offset).ok()).unwrap_or_default();
+                let origin = MachineOrigin { window_address, original_local_site: site, phase };
+                self.provenance.set_origin(site, SiteOrigin::Original(origin), matches!(site, Site::Term(_)).then_some(role));
+            }
+        }
+    }
+
     pub fn with_exits(mut self, exits: Exits) -> Self {
         self.exits = exits;
         self
@@ -151,17 +170,18 @@ impl Exits {
         }
     }
 
-    /// Remap original terminators, including the taken arm of a guarded call.
-    pub fn remap_blocks(&mut self, map: impl Fn(BlockId) -> BlockId) {
+    /// Remap original terminators, dropping exits eliminated by CFG cleanup.
+    pub fn remap_blocks(&mut self, map: impl Fn(BlockId) -> Option<BlockId>) {
         let Self { transfer, sequential } = self;
-        match transfer {
-            Transfer::DirectCall(call) => call.block = map(call.block),
-            Transfer::ComputedCall(call) => call.block = map(call.block),
-            Transfer::Jump | Transfer::Other => {}
+        let call_block = match transfer {
+            Transfer::DirectCall(call) => Some(&mut call.block),
+            Transfer::ComputedCall(call) => Some(&mut call.block),
+            Transfer::Jump | Transfer::Other => None,
+        };
+        if let Some(block) = call_block {
+            if let Some(new) = map(*block) { *block = new; } else { *transfer = Transfer::Other; }
         }
-        for block in sequential.iter_mut().flatten() {
-            *block = map(*block);
-        }
+        for block in sequential { *block = block.and_then(&map); }
     }
 }
 

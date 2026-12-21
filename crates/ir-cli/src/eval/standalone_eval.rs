@@ -129,8 +129,8 @@ fn resolved_tails(guest: &Guest<'_, '_>, entry: Address, spans: &[(u64,&[u8])]) 
             if root != entry { return Ok(None); }
             guard_loader_bytes(guest.image, at, || guest.decode_machine(root, at), |_, _| Ok(None))
         }, None, Tails { starts: &starts, ..Tails::REFUSED })?;
-    let body = found.functions.get(&entry).ok_or("missing machine entry")?;
-    let sources = found.provenance.get(&entry).ok_or("missing machine provenance")?;
+    let body = found.function(&entry).ok_or("missing machine entry")?;
+    let sources = found.source(&entry).ok_or("missing machine provenance")?;
     Ok(body.blocks.iter().enumerate().filter_map(|(i,b)| {
         let dest = ir_analysis::extract::destination(&b.term)?;
         let at = sources.get(&IrSite::Term(BlockId(i as u32)))?.first()?.address;
@@ -148,7 +148,8 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
         .filter(|&dest| unit.exits.is_jump() && valid_address(guest, dest)).ok_or(invalid)?;
     // Prune constant branches and resolve local targets on the decoded
     // window, never on supplied IR. Only surviving exits can justify a tail.
-    unit.provenance = ir_passes::canonicalize(&mut unit.function, &unit.provenance, image, &ir_passes::CANONICAL)?.provenance;
+    let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
+    (unit.function, unit.provenance) = ir_passes::canonicalize(input, image)?.transformed.body.into_parts();
     let matches = |operand: &Operand, expected: u64| match operand {
         Operand::Imm(bits) => bits.low_u64() == expected,
         Operand::Value(_) => resolved(dest),
@@ -184,14 +185,15 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let Some(term @ Term::Call { continuation, .. }) = function.blocks.get(block.0 as usize).map(|b| &b.term)
             else { return Err("invalid call-site block".into()) };
         if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
-        let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
+        let unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
             |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
         let bundle = if let Some((site, resume)) = unit.exits.call_site() {
             let parts = call_fallthrough(&unit, site, at, resume, matches!(guest.image.bytes(), ImageBytes::N64(_)))?;
             // Metadata describes the taken exit even for a statically
             // false conditional link. Check its original terminator survives.
             if unit.function.blocks.len() > 1 {
-                let view = ir_passes::canonicalize(&mut unit.function, &unit.provenance, image.as_ref().map_err(Clone::clone)?, &ir_passes::CANONICAL)?;
+                let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
+                let view = ir_passes::canonicalize(input, image.as_ref().map_err(Clone::clone)?)?;
                 if !view.terminators.contains(&site) { return Err("infeasible machine call exit".into()); }
             }
             parts
@@ -205,7 +207,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             {
                 return Err("call-site PC is neither a machine call nor a matching tail jump".into());
             }
-            if provenance.entry(IrSite::Term(continuation.block)).or_insert_with(|| bundle.clone()) != &bundle {
+            if provenance.insert(IrSite::Term(continuation.block), bundle.clone()).is_some_and(|prior| prior != bundle) {
                 return Err("ambiguous tail continuation".into());
             }
             bundle

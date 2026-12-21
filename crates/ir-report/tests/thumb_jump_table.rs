@@ -27,7 +27,7 @@ fn arm(pc: u64) -> Address {
 
 fn aggregate_aapcs(
     analysis: &Analysis,
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn ir_analysis::body::BodyTable<Function>,
 ) -> Result<Globals, String> {
     let effects = summarize(functions, analysis, &AAPCS)?;
     Ok(aggregate(analysis, functions, &effects))
@@ -95,10 +95,12 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
             ret
     }")?;
     let mut discovery = Discovery::default();
-    discovery.functions = BTreeMap::from([(entry, f), (zero, identity)]);
+    for (address, function) in [(entry, f), (zero, identity)] {
+        discovery.insert_standalone(address, function, Default::default()).expect("verified fixture");
+    }
     let frame = FrameContract::AbiPrivateLocals;
     let analysis = analyze_with_readonly(
-        &discovery.functions, &AAPCS, 100_000, &discovery.provenance, frame, readonly,
+        &discovery, &AAPCS, 100_000, &discovery, frame, readonly,
     )?;
     let access = analysis.strided[&site];
     assert_eq!((access.constant_base, access.offset, access.stride), (Some(TABLE.into()), 0, 4));
@@ -113,7 +115,7 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
         assert!(!ty.tags.contains(&Tag::Pointer));
     }
 
-    let globals = aggregate_aapcs(&analysis, &discovery.functions)?;
+    let globals = aggregate_aapcs(&analysis, &discovery)?;
     let key = StrideKey { base: TABLE.into(), stride: 4 };
     let table = globals.clusters.iter().find_map(|cluster| cluster.strided.get(&key)).expect("true Thumb table origin");
     let read = &table[&(0, Width::B32)].reads[&site];
@@ -129,8 +131,8 @@ fn thumb_jump_table_keeps_the_bounded_biased_selector_and_true_origin() -> Resul
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline fixture", digest: None, mappings: &[], readonly },
         discovery: &discovery,
         view: IrView::Canonical,
-        functions: &discovery.functions,
-        provenance: &discovery.provenance,
+        functions: &discovery,
+        provenance: &discovery,
         analysis: &analysis,
         memory: MemoryContract::Normal,
         frame,

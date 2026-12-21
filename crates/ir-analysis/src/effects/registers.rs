@@ -487,7 +487,7 @@ impl<'a> Graph<'a> {
                 let reachable = if let Some(ranges) = ranges {
                     let metered = remaining.checked_sub(1).and_then(|left| {
                         remaining = left;
-                        ranges.reachable_edge_metered(f, id, which, &mut remaining)
+                        ranges.reachable_edge_metered(id, which, &mut remaining)
                     });
                     let Some(reachable) = metered else {
                         // The partial graph must never be used to prove an overwrite.

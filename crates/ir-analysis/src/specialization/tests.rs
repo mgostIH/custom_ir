@@ -107,7 +107,7 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
     let table = table();
     let readonly = [(TABLE, table.as_slice())];
     let getter = root(GETTER, &readonly)?;
-    let f = &getter.functions[&GETTER];
+    let f = getter.bodies[&GETTER].function();
     let image = ReadOnlyImage::new(&readonly)?;
     let context = RegisterContext { abi: &AAPCS, image: Some(&image) };
     let base = context.analyze(f, None, None)?;
@@ -116,7 +116,7 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
         let key = Key::constant(SELECTOR, Width::B32, selector);
         let guarded = context.analyze(f, Some(key), None)?;
         assert!(discriminates(f, &base, &guarded));
-        let sliced = slice(f, &guarded, &getter.provenance[&GETTER]).ok_or("guarded CFG not reachable")?;
+        let sliced = slice(f, &guarded, getter.bodies[&GETTER].provenance()).ok_or("guarded CFG not reachable")?;
         let mut generic_ram = ram(&table, selector);
         let mut guarded_ram = generic_ram.clone();
         let original = unsliced.start(&[])?.run(&mut generic_ram, 300)?;
@@ -136,12 +136,12 @@ fn selected_and_missing_arms_agree_with_concrete_ir() -> Result<(), String> {
                 && bundle.iter().any(|inst| inst.address == at(arm.pc + 2))).expect("field load source");
             let Site::Inst(block, i) = *new_site else { unreachable!() };
             let canonical_site = Site::Inst(sliced.canonical_blocks[block.0 as usize], i);
-            assert_eq!(getter.provenance[&GETTER][&canonical_site], sliced.provenance[new_site]);
+            assert_eq!(getter.bodies[&GETTER].provenance()[&canonical_site], sliced.provenance[new_site]);
         }
     }
     // Unknown selector deliberately retains both recovered branches and the
     // residual. Varying the runtime value proves why no site may assume one.
-    let generic = slice(f, &base, &getter.provenance[&GETTER]).ok_or("generic CFG not reachable")?;
+    let generic = slice(f, &base, getter.bodies[&GETTER].provenance()).ok_or("generic CFG not reachable")?;
     assert!(generic.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })));
     assert!(generic.function.blocks.iter().filter(|b| matches!(b.term, Term::BranchIf { .. })).count() >= 2);
     for selector in 0..4 {
@@ -314,10 +314,10 @@ no:
         let frame = frame::recover_verified(&f, &AAPCS, FrameContract::AbiPrivateLocals, Some(ARM))?;
         let key = Key::constant(SELECTOR, Width::B32, 1);
         let unguarded_spill = context.analyze(&f, Some(key), None)?;
-        assert!(unguarded_spill.reachable_edge(&f, BlockId(0), 0));
-        assert!(unguarded_spill.reachable_edge(&f, BlockId(0), 1));
+        assert!(unguarded_spill.reachable_edge(BlockId(0), 0));
+        assert!(unguarded_spill.reachable_edge(BlockId(0), 1));
         let guarded_spill = context.analyze(&f, Some(key), Some(&frame))?;
-        assert_eq!(!guarded_spill.reachable_edge(&f, BlockId(0), 1), admit);
+        assert_eq!(!guarded_spill.reachable_edge(BlockId(0), 1), admit);
         if admit {
             let mut original = ram(&[], 1);
             original.regs.insert(RegId(13), Bits::from_u64(Width::B32, 0x300));

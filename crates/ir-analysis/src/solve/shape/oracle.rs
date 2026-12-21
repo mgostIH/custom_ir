@@ -407,7 +407,7 @@ fn projected_calls_preserve_all_labels_and_rebase_fresh_payloads() -> Result<(),
         &AAPCS,
         &BTreeMap::from([(
             at(8192),
-            BTreeMap::from([(
+            ir_core::provenance::Provenance::from([(
                 origin(2).site,
                 vec![SourceInst {
                     address: source,

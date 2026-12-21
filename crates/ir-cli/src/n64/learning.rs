@@ -90,7 +90,7 @@ pub(crate) fn load(
             decode,
             None,
         )?;
-        let Some(f) = d.functions.remove(&root) else {
+        let Some(f) = d.bodies.remove(&root).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0) else {
             if p.handlers.contains(&pc) {
                 return Err(format!("missing handler {pc:#x}"));
             }

@@ -90,7 +90,7 @@ impl<'f> Query<'_, 'f, '_> {
                         pairs.truncate();
                         return false;
                     }
-                    match self.facts.reachable_edge_metered(self.defs.function, edge.from, edge.index, &mut self.budget) {
+                    match self.facts.reachable_edge_metered(edge.from, edge.index, &mut self.budget) {
                         Some(false) => continue,
                         Some(true) => {}
                         None => {

@@ -454,8 +454,8 @@ fn symbolic_call_remainder_eliminates_only_the_discharged_out_of_bounds_edge() -
         let result = f[&at(CALLER)].blocks[2].insts[0].results[0].id;
         assert_eq!(ranges.remainder_uses().len(), usize::from(proves));
         assert_eq!(ranges.relation(BlockId(2), result, ValueId(0), Relation::Ult), proves);
-        assert_eq!(ranges.reachable_edge(&f[&at(CALLER)], BlockId(2), 1), !proves);
-        assert!(ranges.reachable_edge(&f[&at(CALLER)], BlockId(2), 0));
+        assert_eq!(ranges.reachable_edge(BlockId(2), 1), !proves);
+        assert!(ranges.reachable_edge(BlockId(2), 0));
     }
     Ok(())
 }

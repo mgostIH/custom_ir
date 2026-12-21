@@ -344,20 +344,36 @@ fn cfg(function: &Function) -> Result<Cfg, String> {
     })
 }
 
-fn intersect(mut a: usize, mut b: usize, idom: &[usize], rank: &[usize]) -> usize {
+fn intersect(mut a: usize, mut b: usize, idom: &[usize], rank: &[usize],
+    charge: &mut impl FnMut(usize) -> Result<(), String>,
+) -> Result<usize, String> {
     while a != b {
+        charge(1)?;
         if rank[a] > rank[b] {
             a = idom[a];
         } else {
             b = idom[b];
         }
     }
-    a
+    Ok(a)
 }
 
-fn dominator_intervals(cfg: &Cfg) -> (Vec<Range<usize>>, Vec<usize>) {
+struct Dominators {
+    intervals: Vec<Range<usize>>,
+    depth: Vec<usize>,
+    work: usize,
+}
+
+fn dominator_intervals(cfg: &Cfg, mut spend: impl FnMut(usize) -> Result<(), String>) -> Result<Dominators, String> {
+    let mut work = 0;
+    let mut charge = |units| {
+        spend(units)?;
+        work += units;
+        Ok(())
+    };
     let order = &cfg.reverse_postorder;
     let n = order.len();
+    charge(n)?;
     let mut rank = vec![0; n];
     for (index, &block) in order.iter().enumerate() {
         rank[block.0 as usize] = index;
@@ -369,14 +385,16 @@ fn dominator_intervals(cfg: &Cfg) -> (Vec<Range<usize>>, Vec<usize>) {
     idom[0] = 0;
     loop {
         let mut changed = false;
+        charge(n - 1)?;
         for &id in &order[1..] {
             let block = id.0 as usize;
+            charge(cfg.pred_offsets[block + 1] - cfg.pred_offsets[block])?;
             let mut known = cfg
                 .predecessors(id)
                 .map(|p| p.0 as usize)
                 .filter(|&p| idom[p] != n);
             if let Some(first) = known.next() {
-                let parent = known.fold(first, |a, b| intersect(a, b, &idom, &rank));
+                let parent = known.try_fold(first, |a, b| intersect(a, b, &idom, &rank, &mut charge))?;
                 changed |= idom[block] != parent;
                 idom[block] = parent;
             }
@@ -414,7 +432,7 @@ fn dominator_intervals(cfg: &Cfg) -> (Vec<Range<usize>>, Vec<usize>) {
                 break;
             }
             if block == 0 {
-                return (intervals, depth);
+                return Ok(Dominators { intervals, depth, work });
             }
             block = idom[block];
         }
@@ -537,7 +555,7 @@ fn verify_term(
 pub fn width_at_terminator(function: &Function, operand: &Operand, block: BlockId) -> Result<Option<Width>, String> {
     let index = block.0 as usize;
     let body = function.blocks.get(index).ok_or_else(|| format!("block {} does not exist", block.0))?;
-    let (dominance, _) = dominator_intervals(&cfg(function)?);
+    let dominance = dominator_intervals(&cfg(function)?, |_| Ok(()))?.intervals;
     let defs = definitions(function)?;
     Ok(operand_width(operand, &defs, &dominance, index, body.insts.len()).ok())
 }
@@ -550,7 +568,7 @@ pub fn width_at_inst(function: &Function, operand: &Operand, block: BlockId, ins
     if inst >= body.insts.len() {
         return Err(format!("instruction {inst} does not exist in bb{}", block.0));
     }
-    let (dominance, _) = dominator_intervals(&cfg(function)?);
+    let dominance = dominator_intervals(&cfg(function)?, |_| Ok(()))?.intervals;
     let defs = definitions(function)?;
     Ok(operand_width(operand, &defs, &dominance, index, inst).ok())
 }
@@ -573,13 +591,25 @@ pub(crate) fn verify_facts(function: &Function) -> Result<VerifiedFacts, String>
 }
 
 pub(crate) fn bound_facts(function: &Function, layout: Option<&ReplayLayout>) -> Result<VerifiedFacts, String> {
-    check_function(function, Validation::Executable(layout))
+    check_function(function, Validation::Executable(layout), |_| Ok(()))
 }
 
 /// Intermediate CFG/SSA validation only. Does not confer an executable or
 /// verified handle; the assembled program still needs its caller's layout.
 pub fn check_structure(function: &Function) -> Result<(), String> {
-    check_function(function, Validation::Structure).map(drop)
+    check_function(function, Validation::Structure, |_| Ok(())).map(drop)
+}
+
+/// Borrow verifier CFG facts for an intermediate SSA body, without admitting it
+/// as executable (in particular, without inventing a replay layout).
+/// Charge the same meter before every dominator sweep and ancestor walk,
+/// then lend the remaining budget to the consumer.
+pub fn with_structural_cfg<M, T>(function: &Function, meter: &mut M,
+    spend: impl Fn(&mut M, usize) -> Result<(), String>,
+    use_cfg: impl FnOnce(crate::verified::VerifiedCfg<'_>, &mut M) -> T,
+) -> Result<T, String> {
+    let facts = check_function(function, Validation::Structure, |units| spend(meter, units))?;
+    Ok(use_cfg(crate::verified::VerifiedCfg { facts: &facts }, meter))
 }
 
 #[derive(Clone, Copy)]
@@ -588,7 +618,8 @@ enum Validation<'a> {
     Executable(Option<&'a ReplayLayout>),
 }
 
-fn check_function(function: &Function, validation: Validation<'_>) -> Result<VerifiedFacts, String> {
+fn check_function(function: &Function, validation: Validation<'_>, spend: impl FnMut(usize) -> Result<(), String>)
+    -> Result<VerifiedFacts, String> {
     let entry = function
         .blocks
         .first()
@@ -597,7 +628,7 @@ fn check_function(function: &Function, validation: Validation<'_>) -> Result<Ver
         return Err("entry block cannot have block parameters; use function parameters".to_owned());
     }
     let cfg = cfg(function)?;
-    let (dominance, dom_depth) = dominator_intervals(&cfg);
+    let Dominators { intervals: dominance, depth: dom_depth, work } = dominator_intervals(&cfg, spend)?;
     let defs = definitions(function)?;
     let mut reg_widths = BTreeMap::new();
     let mut guarded = BTreeSet::new();
@@ -663,5 +694,5 @@ fn check_function(function: &Function, validation: Validation<'_>) -> Result<Ver
         })
         .map_err(|error| format!("bb{block} terminator: {error}"))?;
     }
-    Ok(VerifiedFacts::new(cfg, dominance, dom_depth, defs, reg_widths))
+    Ok(VerifiedFacts::new(cfg, dominance, work, dom_depth, defs, reg_widths))
 }

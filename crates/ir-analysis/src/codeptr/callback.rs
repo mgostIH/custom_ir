@@ -237,7 +237,7 @@ impl Trace<'_, '_, '_> {
                 for &pred in &self.pred[at.0 as usize] {
                     for (n, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
                         budget = budget.checked_sub(1)?;
-                        if edge.block == at && self.ranges.reachable_edge_metered(self.f, pred, n, &mut budget)? {
+                        if edge.block == at && self.ranges.reachable_edge_metered(pred, n, &mut budget)? {
                             add_parent(&edge.args[i], pred, None, Conditions::default())?;
                         }
                     }
@@ -396,7 +396,7 @@ impl Trace<'_, '_, '_> {
             for (index, edge) in self.f.blocks[pred.0 as usize].term.edges().enumerate() {
                 let Some(left) = budget.checked_sub(1) else { return };
                 *budget = left;
-                if edge.block != at || !self.ranges.reachable_edge(self.f, pred, index) { continue; }
+                if edge.block != at || !self.ranges.reachable_edge(pred, index) { continue; }
                 if let Some(incoming) = edge.args.get(i) {
                     self.callback_values(pred, incoming, shift, width, budget, emit);
                 }

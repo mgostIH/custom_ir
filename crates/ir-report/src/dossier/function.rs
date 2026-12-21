@@ -21,7 +21,7 @@ pub(super) fn write(
         let frame = input.analysis.frames.get(&function);
         let counts = input.supplements.saturation.and_then(|m| m.get(&function));
         let canonical = counts.map(|counts| counts.canonical).or_else(|| {
-            input.discovery.functions.get(&function).map(|body| {
+            input.discovery.function(&function).map(|body| {
                 body.blocks.iter().map(|block| block.insts.len()).sum::<usize>()
             })
         });

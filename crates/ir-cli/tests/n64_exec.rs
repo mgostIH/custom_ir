@@ -439,11 +439,11 @@ fn offline_fixture_runs_from_entry_through_real_returns_on_both_backends() -> Re
         None,
     )?;
     assert_eq!(
-        recovered.functions.keys().copied().collect::<Vec<_>>(),
+        recovered.bodies.keys().copied().collect::<Vec<_>>(),
         [ENTRY, HELPER]
     );
     assert_eq!(
-        recovered.diagnostics,
+        recovered.graph.diagnostics,
         [
             Diagnostic {
                 function: ENTRY,
@@ -460,14 +460,14 @@ fn offline_fixture_runs_from_entry_through_real_returns_on_both_backends() -> Re
         ],
         "only the genuine returns should remain indirect; no region may be truncated"
     );
+    let mut saturated: BTreeMap<_, _> = recovered.bodies.into_iter().map(|(a, b)| (a, ir_analysis::CanonicalBody::unwrap_parts(b).0)).collect();
     assert_eq!(
-        compare_backends(&recovered.functions, Linkage::Recovered, &rom)?,
+        compare_backends(&saturated, Linkage::Recovered, &rom)?,
         expected,
         "canonical L1 final registers"
     );
 
     // Saturate entire recovered functions, not just the constituent windows.
-    let mut saturated = recovered.functions;
     for function in saturated.values_mut() {
         ir_passes::saturate::saturate(function)?;
         ir_passes::simplify::simplify(function)?;

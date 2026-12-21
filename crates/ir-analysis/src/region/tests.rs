@@ -445,9 +445,8 @@ fn real_emerald_regions() -> Result<(), String> {
             None,
         )?;
         let function = discovery
-            .functions
-            .get(&entry)
-            .ok_or_else(|| format!("could not recover {name}: {:?}", discovery.diagnostics))?;
+            .function(&entry)
+            .ok_or_else(|| format!("could not recover {name}: {:?}", discovery.graph.diagnostics))?;
         let start = Instant::now();
         let tree = region_tree(function);
         let elapsed = start.elapsed();

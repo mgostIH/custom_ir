@@ -21,11 +21,11 @@ fn at(context: ContextId, pc: u64) -> Address {
 }
 
 fn source(result: &Discovery, entry: Address, site: Site) -> Option<Address> {
-    result.provenance[&entry].get(&site)?.last().map(|instruction| instruction.address)
+    result.bodies[&entry].provenance().get(&site)?.last().map(|instruction| instruction.address)
 }
 
 fn exit_at(result: &Discovery, entry: Address, address: Address, test: impl Fn(&Term) -> bool) -> bool {
-    result.functions[&entry].blocks.iter().enumerate().any(|(i, b)| {
+    result.bodies[&entry].function().blocks.iter().enumerate().any(|(i, b)| {
         test(&b.term) && source(result, entry, Site::Term(BlockId(i as u32))) == Some(address)
     })
 }
@@ -67,8 +67,8 @@ fn arm_call_and_readonly_pool_resolve_without_linear_sweeping() -> Result<(), St
         Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
     }, None)?;
     assert_eq!(decoded, BTreeSet::from([entry, at(ARM, ARM_BASE + 4), at(ARM, ARM_BASE + 8), jump_target, callee]));
-    assert_eq!(result.functions.keys().copied().collect::<Vec<_>>(), [entry, callee]);
-    let function = &result.functions[&entry];
+    assert_eq!(result.bodies.keys().copied().collect::<Vec<_>>(), [entry, callee]);
+    let function = result.bodies[&entry].function();
     verify(function)?;
     assert!(exit_at(&result, entry, entry, |term| matches!(term, Term::Call { .. })));
     assert!(result.edges().iter().any(|edge| {
@@ -100,13 +100,13 @@ fn thumb_bundle_calls_external_code_without_decoding_past_the_return() -> Result
         Gba.lift(Window { address, bytes }).map(Some)
     }, None)?;
     assert_eq!(decoded, [entry, resume, external]);
-    assert_eq!(result.functions.len(), 1);
+    assert_eq!(result.bodies.len(), 1);
     assert!(exit_at(&result, entry, resume, |term| matches!(term, Term::IndirectJump { .. })));
-    let (b, _) = result.functions[&entry].blocks.iter().enumerate()
+    let (b, _) = result.bodies[&entry].function().blocks.iter().enumerate()
         .find(|(_, b)| matches!(b.term, Term::Call { .. })).ok_or("missing Thumb call")?;
-    let bundle = &result.provenance[&entry][&Site::Term(BlockId(b as u32))];
+    let bundle = &result.bodies[&entry].provenance()[&Site::Term(BlockId(b as u32))];
     assert_eq!(bundle.iter().map(|i| i.address).collect::<Vec<_>>(), [entry, at(THUMB, ARM_BASE + 2)]);
-    assert!(result.diagnostics.iter().any(|d| d.source == bundle[1].address && d.target == Some(external) && d.kind == DiagnosticKind::Unavailable));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == bundle[1].address && d.target == Some(external) && d.kind == DiagnosticKind::Unavailable));
     Ok(())
 }
 
@@ -143,9 +143,9 @@ fn full_multiblock_table_integrates_cases_not_callees() -> Result<(), String> {
         assert!(address.pc < 0x2000, "read-only data passed to decode");
         decode_switch(address)
     }, None)?;
-    assert_eq!(result.functions.len(), 1);
-    verify(&result.functions[&X86])?;
-    assert!(!residual(&result), "{:#?}", result.diagnostics);
+    assert_eq!(result.bodies.len(), 1);
+    verify(result.bodies[&X86].function())?;
+    assert!(!residual(&result), "{:#?}", result.graph.diagnostics);
     assert!(exit_at(&result, X86, DISPATCH, |term| matches!(term, Term::BranchIf { .. })));
     for pc in CASES {
         assert!(decoded.contains(&at(LONG, pc)), "undecoded switch case {pc:#x}");
@@ -156,8 +156,8 @@ fn full_multiblock_table_integrates_cases_not_callees() -> Result<(), String> {
             .map(|edge| (edge.target, edge.evidence)).collect::<Vec<_>>(),
         CASES.map(|pc| (at(LONG, pc), EdgeEvidence::RomStatic { exhaustive: true })),
     );
-    assert!(!result.functions[&X86].blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
-    assert!(!result.diagnostics.iter().any(|d| d.source == DISPATCH));
+    assert!(!result.bodies[&X86].function().blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+    assert!(!result.graph.diagnostics.iter().any(|d| d.source == DISPATCH));
     Ok(())
 }
 
@@ -186,15 +186,15 @@ fn partial_table_and_hook_preserve_the_original_residual() -> Result<(), String>
     assert!(decoded.contains(&at(LONG, CASES[1])));
     assert!(!decoded.contains(&at(LONG, CASES[2])));
     for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::ResidualIndirect] {
-        assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == kind), "{:#?}", result.diagnostics);
+        assert!(result.graph.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == kind), "{:#?}", result.graph.diagnostics);
     }
-    assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.target == Some(unavailable) && d.kind == DiagnosticKind::Unavailable));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == DISPATCH && d.target == Some(unavailable) && d.kind == DiagnosticKind::Unavailable));
     assert!(result.edges().iter().any(|edge| {
         edge.function == X86 && edge.source == DISPATCH && edge.target == at(LONG, CASES[1])
             && edge.evidence == EdgeEvidence::ExternallyResolved { exhaustive: false }
     }));
-    assert_eq!(result.functions.len(), 1);
-    verify(&result.functions[&X86])?;
+    assert_eq!(result.bodies.len(), 1);
+    verify(result.bodies[&X86].function())?;
     Ok(())
 }
 
@@ -204,7 +204,7 @@ fn per_site_limit_and_block_limit_keep_still_unknown_exits() -> Result<(), Strin
     let limits = Limits { max_indirect_targets: 1, ..Limits::default() };
     let result = discover(&[X86], &SYSV, &[(0x2000, &table)], limits, decode_switch, None)?;
     assert!(residual(&result));
-    assert!(result.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == DiagnosticKind::IndirectLimit));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == DISPATCH && d.kind == DiagnosticKind::IndirectLimit));
     let limits = Limits { max_blocks_per_function: 1, ..Limits::default() };
     let mut decoded = Vec::new();
     let result = discover(&[X86], &SYSV, &[], limits, |address| {
@@ -212,8 +212,8 @@ fn per_site_limit_and_block_limit_keep_still_unknown_exits() -> Result<(), Strin
         decode_switch(address)
     }, None)?;
     assert_eq!(decoded, [X86]);
-    assert_eq!(result.functions[&X86].blocks.len(), 1);
-    assert!(result.diagnostics.iter().any(|d| d.source == X86 && d.kind == DiagnosticKind::BlockLimit));
+    assert_eq!(result.bodies[&X86].function().blocks.len(), 1);
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == X86 && d.kind == DiagnosticKind::BlockLimit));
     Ok(())
 }
 
@@ -289,7 +289,7 @@ fn run_bx(result: &Discovery, raw_pc: u64) -> Result<Exit, String> {
         regs: BTreeMap::from([(RegId(0), bits(raw_pc)), (LR, bits(STOP.pc | 1))]),
         ..Ram::default()
     };
-    Executable::new(&result.functions[&BX])?.start(&[])?.run(&mut ram, 32)
+    Executable::new(result.bodies[&BX].function())?.start(&[])?.run(&mut ram, 32)
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn witnessed_local_target_guards_both_pc_and_mode_without_closing_the_residual()
         decode_bx(address)
     }, None, &observed)?;
     assert_eq!(decoded, [BX, LOCAL]);
-    assert_eq!(result.functions.keys().copied().collect::<Vec<_>>(), [BX]);
+    assert_eq!(result.bodies.keys().copied().collect::<Vec<_>>(), [BX]);
 
     let edge = result.edges().iter().find(|edge| edge.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction))
         .ok_or("missing guarded edge evidence")?;
@@ -311,8 +311,8 @@ fn witnessed_local_target_guards_both_pc_and_mode_without_closing_the_residual()
     let site = edge.analysis_site.ok_or("missing guard site")?;
     assert_eq!(source(&result, BX, site), Some(BX));
     assert!(exit_at(&result, BX, BX, |term| matches!(term, Term::BranchIf { .. })));
-    assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(LOCAL) && d.kind == DiagnosticKind::ObservedGuard));
-    assert!(result.diagnostics.iter().any(|d| d.source == BX && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.target == Some(LOCAL) && d.kind == DiagnosticKind::ObservedGuard));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.kind == DiagnosticKind::ResidualIndirect));
 
     assert_eq!(run_bx(&result, LOCAL.pc | 1)?, Exit::IndirectJump(STOP));
     assert_eq!(run_bx(&result, LOCAL.pc)?, Exit::IndirectJump(at(ARM, LOCAL.pc)));
@@ -326,24 +326,24 @@ fn independently_witnessed_callbacks_are_bounded_roots_not_invented_calls() -> R
     observed.insert(BX, CALLBACK, ObservedTargetKind::ExternalEntry);
     observed.insert(BX, CALLBACK, ObservedTargetKind::SameFunction);
     let result = discover_with_observed(&[BX], &AAPCS, &[], Limits::default(), decode_bx, None, &observed)?;
-    assert_eq!(result.functions.keys().copied().collect::<Vec<_>>(), [BX, CALLBACK]);
-    assert!(!result.functions[&BX].blocks.iter().any(|b| matches!(b.term, Term::Call { .. } | Term::BranchIf { .. })));
+    assert_eq!(result.bodies.keys().copied().collect::<Vec<_>>(), [BX, CALLBACK]);
+    assert!(!result.bodies[&BX].function().blocks.iter().any(|b| matches!(b.term, Term::Call { .. } | Term::BranchIf { .. })));
     assert!(result.edges().iter().any(|edge| {
         edge.function == BX && edge.source == BX && edge.target == CALLBACK
             && edge.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)
     }));
-    assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(CALLBACK) && d.kind == DiagnosticKind::ObservedExternalEntry));
-    assert!(result.diagnostics.iter().any(|d| d.source == BX && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.target == Some(CALLBACK) && d.kind == DiagnosticKind::ObservedExternalEntry));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.kind == DiagnosticKind::ResidualIndirect));
     assert_eq!(run_bx(&result, CALLBACK.pc | 1)?, Exit::IndirectJump(CALLBACK));
 
     let limits = Limits { max_functions: 1, ..Limits::default() };
     let result = discover_with_observed(&[BX], &AAPCS, &[], limits, decode_bx, None, &observed)?;
-    assert_eq!(result.functions.len(), 1);
+    assert_eq!(result.bodies.len(), 1);
     assert!(result.edges().iter().any(|edge| {
         edge.function == BX && edge.source == BX && edge.target == CALLBACK
             && edge.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)
     }));
-    assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(CALLBACK) && d.kind == DiagnosticKind::FunctionLimit));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.target == Some(CALLBACK) && d.kind == DiagnosticKind::FunctionLimit));
     Ok(())
 }
 
@@ -367,9 +367,9 @@ fn observed_targets_share_the_per_site_cap_and_the_decoder_can_reject_either_kin
         } else {
             assert!(result.edges().is_empty());
         }
-        assert!(result.diagnostics.iter().any(|d| d.source == BX && d.target == Some(MISSING) && d.kind == DiagnosticKind::Unavailable));
+        assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.target == Some(MISSING) && d.kind == DiagnosticKind::Unavailable));
         for kind in [DiagnosticKind::IndirectLimit, DiagnosticKind::ResidualIndirect] {
-            assert!(result.diagnostics.iter().any(|d| d.source == BX && d.kind == kind));
+            assert!(result.graph.diagnostics.iter().any(|d| d.source == BX && d.kind == kind));
         }
         assert_eq!(run_bx(&result, MISSING.pc | 1)?, Exit::IndirectJump(MISSING));
     }
@@ -387,7 +387,7 @@ const COMPUTED_DISPATCH: &str = "fn @dispatch() -> () {
 }";
 
 fn text_unit(text: &str) -> Result<Option<Lifted>, String> {
-    Ok(Some(Lifted::new(ir_core::text::parse(text)?, BTreeMap::new(), 4)))
+    Ok(Some(Lifted::new(ir_core::text::parse(text)?, Default::default(), 4)))
 }
 
 #[test]
@@ -451,8 +451,8 @@ fn correlated_dispatch_only_explores_matching_context_and_pc() -> Result<(), Str
             .map(|e| (e.target, e.evidence)).collect::<Vec<_>>(),
             expected.iter().map(|&target| (target, EdgeEvidence::RomStatic { exhaustive })).collect::<Vec<_>>());
         for kind in [DiagnosticKind::ReadOnlyBytesUnavailable, DiagnosticKind::ResidualIndirect] {
-            assert_eq!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == kind), !exhaustive,
-                "{:#?}", result.diagnostics);
+            assert_eq!(result.graph.diagnostics.iter().any(|d| d.source == entry && d.kind == kind), !exhaustive,
+                "{:#?}", result.graph.diagnostics);
         }
     }
     Ok(())
@@ -488,7 +488,7 @@ fn backed_target_precedes_speculative_targets_under_the_discovery_cap() -> Resul
             result.edges().iter().filter(|e| e.source == entry).map(|e| (e.target, e.evidence)).collect::<Vec<_>>(),
             [(backed, EdgeEvidence::RomStatic { exhaustive: false })],
         );
-        assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
+        assert!(result.graph.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
     }
     Ok(())
 }
@@ -517,13 +517,13 @@ fn a_computed_calls_static_targets_and_hints_share_one_budget() -> Result<(), St
     let result = project.discover(&[entry], &AAPCS, &[], limits, computed_decode, None)?;
     for pc in [0x2000, 0x3000] {
         assert!(result.edges().iter().any(|e| e.target == at(ARM, pc) && e.evidence == EdgeEvidence::RomStatic { exhaustive: true }));
-        assert!(result.functions.contains_key(&at(ARM, pc)));
+        assert!(result.bodies.contains_key(&at(ARM, pc)));
     }
     assert!(!result.edges().iter().any(|e| [0x1800, 0x4000].contains(&e.target.pc)), "{:?}", result.edges());
     assert!(result.edges().iter().any(|e| e.target == at(ARM, 0x2000)
         && e.evidence == EdgeEvidence::ProjectHint { origin: TargetOrigin::Human, kind: TargetKind::Call }), "{:?}", result.edges());
-    assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
-    assert!(!result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::IndirectLimit));
+    assert!(!result.graph.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
     Ok(())
 }
 
@@ -540,10 +540,10 @@ fn a_computed_calls_observed_callee_is_explored() -> Result<(), String> {
         _ => computed_decode(address),
     };
     let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), unknown, None, &observed)?;
-    assert!(result.functions.contains_key(&callee));
+    assert!(result.bodies.contains_key(&callee));
     assert!(result.edges().iter().any(|e| e.source == entry && e.target == callee
         && e.evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry)), "{:?}", result.edges());
-    assert!(result.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(result.graph.diagnostics.iter().any(|d| d.source == entry && d.kind == DiagnosticKind::ResidualIndirect));
     Ok(())
 }
 
@@ -565,7 +565,7 @@ fn an_out_of_width_observation_does_not_spend_the_budget() -> Result<(), String>
     let result = discover_with_observed(&[entry], &AAPCS, &[], limits, unknown, None, &observed)?;
     assert!(result.edges().iter().any(|e| e.target == valid), "{:?}", result.edges());
     assert!(!result.edges().iter().any(|e| e.target == wide));
-    assert!(result.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
+    assert!(result.graph.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
     Ok(())
 }
 
@@ -591,7 +591,7 @@ fn an_observation_wider_than_the_target_operand_is_rejected() -> Result<(), Stri
     };
     let result = discover_with_observed(&[entry], &AAPCS, &[], Limits::default(), narrow, None, &observed)?;
     assert!(!result.edges().iter().any(|e| e.target == wide), "{:?}", result.edges());
-    assert!(result.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
+    assert!(result.graph.diagnostics.iter().any(|d| d.target == Some(wide) && d.kind == DiagnosticKind::InvalidTarget));
     Ok(())
 }
 
@@ -613,7 +613,7 @@ fn lifted_continuations_keep_observations_and_hints_fit_the_operand() -> Result<
     call 0:bv32, %x, after
   after:
     indirect_jump 0:bv32, 0x3000:bv32
-}")?, BTreeMap::from([(Site::Term(BlockId(0)), bundle(0x1000)), (Site::Term(BlockId(1)), bundle(0x1004))]), 8))),
+}")?, ir_core::provenance::Provenance::from([(Site::Term(BlockId(0)), bundle(0x1000)), (Site::Term(BlockId(1)), bundle(0x1004))]), 8))),
             0x3000 => text_unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
             _ => Ok(None),
         }
@@ -680,7 +680,7 @@ fn witnessed_static_entry_stays_external_when_another_site_links_it_locally() ->
         };
         Gba.lift(Window { address, bytes: &word.to_le_bytes() }).map(Some)
     }, None, &observed)?;
-    assert!(result.functions.contains_key(&target));
+    assert!(result.bodies.contains_key(&target));
     assert!(exit_at(&result, entry, target, |term| matches!(term, Term::IndirectJump { .. })));
     assert!(!exit_at(&result, entry, local_site, |term| matches!(term, Term::IndirectJump { .. })));
     assert!(result.edges().iter().any(|e| e.source == entry && e.target == target
@@ -724,11 +724,11 @@ fn computed_link_leaf_dispatches_into_its_caller_without_decoding_inline_data() 
     assert_eq!(closed.residual, None);
     for roots in [[entry, leaf], [leaf, entry]] {
         let found = discover(&roots, ROM, &[(ARM_BASE, ROM)])?;
-        assert!(found.functions.contains_key(&leaf));
+        assert!(found.bodies.contains_key(&leaf));
         assert_eq!(found.indirect_jumps(entry)[jump(&found)?].exhaustive_targets, closed.exhaustive_targets);
     }
-    assert!(!found.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::DecodeFailed(_))));
-    let body = &found.functions[&entry];
+    assert!(!found.graph.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::DecodeFailed(_))));
+    let body = found.bodies[&entry].function();
     assert!(!body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
     for (offset, allowed) in [(0x8d8, true), (0x8e0, false), (0x8e6, false)] {
         assert!(body.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, inst)| {
@@ -747,7 +747,7 @@ fn computed_link_leaf_dispatches_into_its_caller_without_decoding_inline_data() 
     let mut unbalanced = ROM.to_vec();
     unbalanced[0x8e6..0x8e8].copy_from_slice(&0x46c0u16.to_le_bytes());
     let unbalanced = discover(&[entry], &unbalanced, &[(ARM_BASE, &unbalanced)])?;
-    assert!(unbalanced.functions[&entry].blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
+    assert!(unbalanced.bodies[&entry].function().blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
     assert!(jump(&unbalanced).is_err());
     Ok(())
 }
@@ -781,7 +781,7 @@ fn a_declared_leaf_is_never_expanded_into_its_caller() -> Result<(), String> {
                 else { return Ok(None) };
             Gba.lift(Window { address, bytes: &ROM[offset..last] }).map(Some)
         }, None, ir_analysis::discover::Tails::REFUSED)?;
-    let body = &found.functions[&entry];
+    let body = found.bodies[&entry].function();
     assert!(body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })), "the call to the declared leaf stays a call");
     assert!(!body.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().enumerate().any(|(i, _)| {
         source(&found, entry, Site::Inst(BlockId(b as u32), i)).is_some_and(|at| (0x8d8..0x8ea).contains(&(at.pc - ARM_BASE)))

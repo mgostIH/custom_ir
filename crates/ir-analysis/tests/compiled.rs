@@ -251,16 +251,16 @@ fn compiled_arm_and_thumb_promote_private_spill_without_touching_list_reads() ->
         (THUMB, include_str!("fixtures/recover-thumb.hex")),
     ] {
         let (entry, units) = lift_fixture(Gba, mode, hex)?;
-        let (mut original, source) = link_with_provenance(entry, &units)?;
-        let source = ir_passes::canonicalize(&mut original, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?.provenance;
+        let (original, source) = link_with_provenance(entry, &units)?;
+        let (original, source) = ir_passes::canonicalize(ir_passes::VerifiedBody::canonical(original, source)?, &ReadOnlyImage::new(&[])?)?.transformed.body.into_parts();
         let frame = recover(&original, &AAPCS)?;
         let spill = &frame.slots[&(-4, Width::B32)];
         let kept: Vec<_> = memory_sites(&original)
             .filter(|(site, _)| !spill.reads.contains(site) && !spill.writes.contains(site))
             .map(|(site, _)| &source[&site])
             .collect();
-        let mut promoted = original.clone();
-        let promoted_source = ir_analysis::mem2reg::promote(&mut promoted, &source, &AAPCS)?;
+        let promoted = original.clone();
+        let (promoted, promoted_source) = ir_analysis::mem2reg::promote(ir_passes::VerifiedBody::canonical(promoted, source.clone())?, &AAPCS)?.body.into_parts();
         let remaining: Vec<_> = memory_sites(&promoted).map(|(site, _)| &promoted_source[&site]).collect();
         assert_eq!(remaining.len(), 4);
         assert_eq!(memory_sites(&original).count(), remaining.len() + 2);

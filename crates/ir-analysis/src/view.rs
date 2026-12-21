@@ -44,27 +44,30 @@ impl IrView {
 pub fn prepare(
     canonical: &Function, source: &Provenance, abi: &Abi<'_>, frame: FrameContract, view: IrView,
 ) -> Result<(Function, Provenance), String> {
-    let mut f = canonical.clone();
-    let sources = match view {
-        IrView::Canonical => source.clone(),
-        IrView::Unconditional => ir_passes::saturate_with_fact_sources(&mut f, source, &Default::default())?.provenance,
-        IrView::FactGuided => crate::value::optimize_with_fact_sources(&mut f, source)?,
+    let input = ir_passes::VerifiedBody::canonical(canonical.clone(), source.clone())?;
+    Ok(prepare_verified(input, abi, frame, view)?.into_parts())
+}
+
+fn prepare_verified(input: ir_passes::VerifiedBody, abi: &Abi<'_>, frame: FrameContract, view: IrView)
+    -> Result<ir_passes::VerifiedBody, String> {
+    Ok(match view {
+        IrView::Canonical => input,
+        IrView::Unconditional => ir_passes::saturate_with_fact_sources(input, &Default::default())?.transformed.body,
+        IrView::FactGuided => crate::value::optimize_with_fact_sources(input)?.body,
         IrView::Clean { packs, private_stack } => {
             if private_stack && frame != FrameContract::AbiPrivateLocals {
                 return Err("private-stack mem2reg requires AbiPrivateLocals".into());
             }
-            let clean = crate::value::clean_with_fact_sources(&mut f, source, abi, frame, packs)?;
-            if private_stack { crate::mem2reg::promote(&mut f, &clean, abi)? } else { clean }
+            let clean = crate::value::clean_with_fact_sources(input, abi, frame, packs)?.body;
+            if private_stack { crate::mem2reg::promote(clean, abi)?.body } else { clean }
         }
-    };
-    Ok((f, sources))
+    })
 }
 
 pub(crate) type Location = (Address, BlockId);
 
 pub(crate) struct Linked {
-    pub function: Function,
-    pub provenance: Provenance,
+    pub body: ir_passes::VerifiedBody,
     pub terminators: Vec<Location>,
     pub readonly_transfers: std::collections::HashSet<BlockId>,
     pub folded_writes: BTreeMap<Site, ValueId>,
@@ -85,16 +88,16 @@ pub(crate) fn with_sources(
     link_static: impl Fn(Address, BlockId) -> bool,
     observation: &ObservationContract,
 ) -> Result<Linked, String> {
-    let (mut function, source, locations) = if observation.commits() == CommitPoint::Instruction
+    let (function, source, locations) = if observation.commits() == CommitPoint::Instruction
         || observation.reads() == ReadPolicy::Fallible {
         ir_passes::cfg::link_with_phase_sources(entry, units, link_static)?
     } else {
         ir_passes::cfg::link_with_sources(entry, units, link_static)?
     };
-    let view = ir_passes::canonicalize(&mut function, &source, image, observation)?;
+    let input = ir_passes::VerifiedBody::new(function, source, observation)?;
+    let view = ir_passes::canonicalize(input, image)?;
     Ok(Linked {
-        function,
-        provenance: view.provenance,
+        body: view.transformed.body,
         readonly_transfers: view.readonly_transfers,
         folded_writes: view.folded_writes,
         terminators: view.terminators.into_iter().map(|id| locations[id.0 as usize]).collect(),
@@ -154,8 +157,6 @@ pub fn attach_call(unit: &mut Lifted, width: Width) -> Result<Option<BlockId>, S
         insts: vec![],
         term: Term::IndirectJump { context: resume_ctx, target: resume_pc },
     });
-    if let Some(bundle) = unit.provenance.get(&Site::Term(block)).cloned() {
-        unit.provenance.insert(Site::Term(next), bundle);
-    }
+    unit.provenance.derive_exit(block, next, Some(ir_core::provenance::ExitRole::Resume));
     Ok(Some(next))
 }

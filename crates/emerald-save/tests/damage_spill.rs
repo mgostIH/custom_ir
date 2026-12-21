@@ -91,10 +91,10 @@ fn calculate_base_damage_spill_slice_native_differential() -> Result<(), String>
         units.insert(address, unit);
     }
     assert_eq!(offset, 0x4e, "cut must end on a real Thumb boundary");
-    let (mut original, source) = link_with_provenance(entry, &units)?;
-    let source = ir_passes::canonicalize(&mut original, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?.provenance;
-    let mut promoted = original.clone();
-    let remapped = promote(&mut promoted, &source, &AAPCS)?;
+    let (original, source) = link_with_provenance(entry, &units)?;
+    let (original, source) = ir_passes::canonicalize(ir_passes::VerifiedBody::canonical(original, source)?, &ReadOnlyImage::new(&[])?)?.transformed.body.into_parts();
+    let promoted = original.clone();
+    let (promoted, remapped) = promote(ir_passes::VerifiedBody::canonical(promoted, source.clone())?, &AAPCS)?.body.into_parts();
     let before = memory_sources(&original, &source);
     let after = memory_sources(&promoted, &remapped);
     assert_eq!(before.difference(&after).copied().collect::<Vec<_>>(), [addr(0x10), addr(0x3e)]);

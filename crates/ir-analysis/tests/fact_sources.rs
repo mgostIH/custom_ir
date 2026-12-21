@@ -7,7 +7,7 @@ fn at(pc: u64) -> Bundle {
 
 #[test]
 fn a_removed_pure_expression_does_not_move_its_pc_onto_a_memory_observation() -> Result<(), String> {
-    let mut f = parse("fn @tracked(%addr: bv32, %v: bv8) -> (bv32) {
+    let f = parse("fn @tracked(%addr: bv32, %v: bv8) -> (bv32) {
         start:
           %extended: bv32 = zext[bv32] %v
           %masked: bv32 = and %extended, 65535:bv32
@@ -24,7 +24,7 @@ fn a_removed_pure_expression_does_not_move_its_pc_onto_a_memory_observation() ->
         (Site::Term(a), at(0x18)), (Site::Inst(b, 0), at(0x1c)), (Site::Term(b), at(0x20))
     ]);
     let expected = optimize_with_facts(f.clone())?;
-    let origins = optimize_with_fact_sources(&mut f, &provenance)?;
+    let (f, origins) = optimize_with_fact_sources(ir_passes::VerifiedBody::canonical(f, provenance)?)?.body.into_parts();
     assert_eq!(f, expected);
     assert_eq!(f.blocks.len(), 1);
     for (i, inst) in f.blocks[0].insts.iter().enumerate() {

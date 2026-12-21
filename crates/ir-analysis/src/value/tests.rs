@@ -562,6 +562,35 @@ fn exhaustion_returns_an_error_instead_of_partial_facts() -> Result<(), String> 
 }
 
 #[test]
+fn dominance_and_final_guards_share_the_value_budget() -> Result<(), String> {
+    let f = parse("fn @guard(%x: bv8) -> bv32 {
+        entry:
+            %small: bv1 = ult %x, 8:bv8
+            %wide: bv32 = zext[bv32] %x
+            br_if %small, yes, no
+        yes: ret %wide
+        no: ret 0:bv32
+    }")?;
+    // Enough to rank the CFG, but not enough for its first predecessor sweep.
+    let mut budget = Budget(f.blocks.len());
+    let err = super::driver::analyze_metered(&f, &mut budget, Assumptions::default(), &[]).expect_err("dominance exceeds budget");
+    assert_eq!(err, "value analysis exceeds work budget");
+    assert_eq!(budget.0, 0, "ranking must be charged before solving dominators");
+
+    let verified = ir_core::verified::VerifiedFunction::verify(&f).map_err(|e| e.to_string())?;
+    let mut values = analyze(&f)?;
+    let cast = f.blocks[0].insts[1].results[0].id;
+    assert_eq!(values.local_guard_upper(BlockId(1), cast), Some(7));
+    assert_eq!(values.local_guard_upper(BlockId(2), cast), None);
+    // Both arms fit, but the refinements also visit users of the compared value.
+    values.edges.clear();
+    values.guards.clear();
+    assert_eq!(values.bind_edges(&f, verified.cfg(), &mut Budget(2)).expect_err("guard work exceeds budget"),
+        "value analysis exceeds work budget");
+    Ok(())
+}
+
+#[test]
 fn narrowing_uses_the_same_work_budget() -> Result<(), String> {
     let f = parse(
         "fn @budget() -> () {

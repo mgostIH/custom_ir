@@ -320,13 +320,13 @@ fn inspect(
     } else { scan.discover(roots, limits, &mut decode)? };
     let view = output.view;
     if transform {
-        let function = d.functions.get(&entry).ok_or("no lifted root function")?;
+        let function = d.function(&entry).ok_or("no lifted root function")?;
         let names = scan.project.map(|p| &p.entries);
         if let Some(query) = &output.direction_slice {
             if d.is_declared(entry) {
                 return Err("directional slicing requires a lifted L1 body, not a declared replacement".into());
             }
-            let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+            let source = d.source(&entry).ok_or("lifted root has no provenance map")?;
             let selected;
             let (function, source) = if view == IrView::Canonical { (function, source) } else {
                 selected = ir_analysis::view::prepare(function, source, &O32, frame, view)?;
@@ -353,7 +353,7 @@ fn inspect(
     }
     let proofs = output.smt_prune.then(|| crate::inspect::smt_prune::prepare(&mut prepared, &O32, view, frame,
         scan.image.readonly, output.root_only.then_some(roots), !declared_contracts.is_empty()
-            || d.functions.keys().any(|&entry| d.is_declared(entry)))).transpose()?;
+            || d.bodies.keys().any(|&entry| d.is_declared(entry)))).transpose()?;
     let supplements = ir_report::dossier::Supplements {
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
@@ -373,7 +373,7 @@ fn inspect(
     };
     let base = dossier::input(&d, &analysis, limits, scan.image);
     let mut input = Input {
-        functions:&prepared.functions, provenance:&prepared.provenance, view, frame,
+        functions:&prepared, provenance:&prepared, view, frame,
         supplements: ir_report::dossier::Supplements { reg_names: base.supplements.reg_names, ..supplements },
         ..base
     };
@@ -882,7 +882,7 @@ pub fn run(
             } else {
                 scan.discover(&[root], single, decoder)?
             };
-            canonical_us.fetch_add(micros(d.canonical_time), Ordering::Relaxed);
+            canonical_us.fetch_add(micros(d.graph.canonical_time), Ordering::Relaxed);
             Ok(d)
         };
         build.discover = (index.jobs() > 1).then_some(whole::Discoverer(&discover));

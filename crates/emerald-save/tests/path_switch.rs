@@ -119,8 +119,8 @@ impl Switch<'_> {
             &mut decode,
             Some(&mut hook),
         )?;
-        assert_eq!(discovery.functions.len(), 1);
-        verify(&discovery.functions[&self.entry])?;
+        assert_eq!(discovery.bodies.len(), 1);
+        verify(discovery.bodies[&self.entry].function())?;
         Ok(Observation {
             discovery,
             decoded,
@@ -136,7 +136,7 @@ impl Switch<'_> {
                 result.decoded.contains(&self.at(target)),
                 "missing target {target:#x}; SAT replies: {:?}; diagnostics: {:#?}",
                 result.replies,
-                result.discovery.diagnostics
+                result.discovery.graph.diagnostics
             );
         }
         if sat {
@@ -148,16 +148,16 @@ impl Switch<'_> {
             assert!(result.replies.is_empty(), "the value analysis left a request: {:?}", result.replies);
         }
         let source = self.at(self.dispatch);
-        assert!(!self.has_residual(result), "{:#?}", result.discovery.diagnostics);
+        assert!(!self.has_residual(result), "{:#?}", result.discovery.graph.diagnostics);
         assert!(
-            result.discovery.provenance[&self.entry]
+            result.discovery.bodies[&self.entry].provenance()
                 .values()
                 .any(|bundle| bundle.iter().any(|item| item.address == source))
         );
     }
 
     fn assert_unknown(&self, result: &Observation, reasons: &[Resolution]) {
-        assert!(self.has_residual(result), "{:#?}", result.discovery.diagnostics);
+        assert!(self.has_residual(result), "{:#?}", result.discovery.graph.diagnostics);
         assert!(!result.replies.is_empty(), "the resolver was not invoked");
         assert!(
             result
@@ -172,17 +172,17 @@ impl Switch<'_> {
     fn has_residual(&self, result: &Observation) -> bool {
         let source = self.at(self.dispatch);
         let discovery = &result.discovery;
-        let term = discovery.provenance[&self.entry].iter().any(|(&site, bundle)| {
+        let term = discovery.bodies[&self.entry].provenance().iter().any(|(&site, bundle)| {
             let Site::Term(block) = site else {
                 return false;
             };
             bundle.iter().any(|item| item.address == source)
                 && matches!(
-                    discovery.functions[&self.entry].blocks[block.0 as usize].term,
+                    discovery.bodies[&self.entry].function().blocks[block.0 as usize].term,
                     Term::IndirectJump { .. }
                 )
         });
-        let diagnostic = discovery.diagnostics.iter().any(|entry| {
+        let diagnostic = discovery.graph.diagnostics.iter().any(|entry| {
             entry.source == source && entry.kind == DiagnosticKind::ResidualIndirect
         });
         assert_eq!(term, diagnostic, "dispatch diagnostics and IR disagree");

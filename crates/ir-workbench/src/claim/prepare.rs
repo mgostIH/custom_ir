@@ -305,19 +305,18 @@ pub(super) fn prepare<'i>(
                 })?
             }
         };
+        let canonical = discovery.bodies.remove(&entry)
+            .filter(|body| body.origin() == ir_analysis::BodyOrigin::Decoded)
+            .ok_or("no lifted root function")?;
         let control = ControlInventory::new(
             discovery.reentry_call(entry),
             discovery.take_redirected_calls(entry),
-            discovery.take_admitted_windows(entry),
+            canonical.admitted_windows().to_vec(),
         );
-        let function = discovery.functions.remove(&entry).ok_or("no lifted root function")?;
-        let prepared = PreparedFunction::new(
-            Cow::Owned(function),
-            &memory.readonly,
-            r.private_stack.then_some(abi),
-            r.ordinary_ram,
+        let provenance = canonical.shared_provenance();
+        let prepared = PreparedFunction::from_body(
+            canonical, &memory.readonly, r.private_stack.then_some(abi), r.ordinary_ram,
         )?;
-        let provenance = discovery.provenance.remove(&entry).unwrap_or_default();
         let digest = image.digest();
         let (label, boot_mapping) = match image.bytes() {
             ImageBytes::N64(n64) => {

@@ -100,6 +100,25 @@ fn root(entry: Address) -> Result<Discovery, String> {
 }
 
 #[test]
+fn unregistered_loader_declarations_never_publish_facts() -> Result<(), String> {
+    let entries = BTreeMap::from([(CALLER, "declared".into())]);
+    let body = parse("fn @declared() -> () { entry: write_reg[0, bv32] 7:bv32
+ ret }")?;
+    let load = |at| Discovery::declared(at, body.clone());
+    let replacements = BTreeMap::from([(CALLER, body.clone())]);
+    for jobs in [1, 2] {
+        let options = BuildOptions { jobs, discover: Some(Discoverer(&load)), ..Default::default() };
+        let (rows, _) = build_with_options(&entries, &AAPCS, &[], Limits::default(), options, load)?;
+        assert!(rows[0].failure().is_some_and(|e| e.contains("unregistered declaration")));
+        assert!(rows[0].transfers().returns.is_empty());
+        let registered = BuildOptions { declared: Some(&replacements), ..options };
+        let (rows, _) = build_with_options(&entries, &AAPCS, &[], Limits::default(), registered, load)?;
+        assert!(rows[0].failure().is_none() && rows[0].machine().declared);
+    }
+    Ok(())
+}
+
+#[test]
 fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> Result<(),String> {
     let abi = &arch_common::abi::O32;
     let owner = Address { context:ARM,pc:0x100 };
@@ -350,12 +369,11 @@ fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
         pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
     let build = |restricted| build_exporting(&entries, &arch_common::abi::WIN64, &image, Limits::default(), options, |entry| {
         let mut found = Discovery::default();
-        found.static_only_reads = restricted;
-        found.functions.insert(entry, parse("fn @store() -> () { entry:
+        found.graph.static_only_reads = restricted;
+        found.insert_standalone(entry, parse("fn @store() -> () { entry:
             %p: bv64 = read_reg[1, bv64]
             write_mem[bv64, le, align=1] %p, 0x5000:bv64
-            ret }")?);
-        found.provenance.insert(entry, Provenance::new());
+            ret }")?, Provenance::new())?;
         Ok(found)
     });
     let (concrete, _, mut ordinary) = build(false)?;
@@ -383,9 +401,8 @@ fn replay_requires_exact_fresh_authority_even_with_valid_keys_and_digest() -> Re
             pe_loader: Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
         build_exporting(&entries, &arch_common::abi::WIN64, &[(0x4000, &[1; 8])], Limits::default(), options, |entry| {
             let mut found = Discovery::default();
-            found.static_only_reads = true;
-            found.functions.insert(entry, parse("fn @reader() -> () { entry: ret }")?);
-            found.provenance.insert(entry, Provenance::new());
+            found.graph.static_only_reads = true;
+            found.insert_standalone(entry, parse("fn @reader() -> () { entry: ret }")?, Provenance::new())?;
             Ok(found)
         })
     };
@@ -420,15 +437,14 @@ fn one_restricted_member_taints_the_cycle_and_withholds_caller_evidence() -> Res
         let (rows, _, products) = build_exporting(&entries, &arch_common::abi::WIN64, &[(0x4000, &[1;8])],
             Limits::default(), options, |entry| {
                 let mut found = Discovery::default();
-                found.static_only_reads = entry == b;
-                found.functions.insert(entry, parse(if entry == a {
+                found.graph.static_only_reads = entry == b;
+                found.insert_standalone(entry, parse(if entry == a {
                     "fn @a() -> () { entry: call 0:bv32, 0x3000:bv64, exit
  exit: ret }"
                 } else {
                     "fn @b() -> () { entry: call 0:bv32, 0x2000:bv64, exit
  exit: ret }"
-                })?);
-                found.provenance.insert(entry, Provenance::new());
+                })?, Provenance::new())?;
                 Ok(found)
             })?;
         let [record] = products.components.as_slice() else { panic!("expected one SCC") };
@@ -459,9 +475,8 @@ fn structural_pe_boundary_survives_pruning_and_failure() -> Result<(), String> {
                  exit: ret }"
             } else { "fn @target() -> () { entry: ret }" };
             let mut found = Discovery::default();
-            found.static_only_reads = entry == target;
-            found.functions.insert(entry, parse(body)?);
-            found.provenance.insert(entry, Provenance::new());
+            found.graph.static_only_reads = entry == target;
+            found.insert_standalone(entry, parse(body)?, Provenance::new())?;
             Ok(found)
         })?;
         let row = rows.iter().find(|r| r.entry == owner.into()).expect("caller");
@@ -493,9 +508,8 @@ fn failed_reload_drops_unsourced_boundaries_before_replay() -> Result<(), String
  exit: ret }"
             } else { "fn @target() -> () { entry: ret }" };
             let mut found = Discovery::default();
-            found.static_only_reads = entry == target;
-            found.functions.insert(entry, parse(body)?);
-            found.provenance.insert(entry, Provenance::new());
+            found.graph.static_only_reads = entry == target;
+            found.insert_standalone(entry, parse(body)?, Provenance::new())?;
             Ok(found)
         })
     };
@@ -1074,8 +1088,7 @@ fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
                 for j in 0..block.insts.len() { source.insert(Site::Inst(id, j), bundle.clone()); }
             }
             let mut found = Discovery::default();
-            found.functions.insert(entry, f);
-            found.provenance.insert(entry, source);
+            found.insert_standalone(entry, f, source)?;
             Ok(found)
         })?;
     let site = &rows[0].joined().indirect_sites.as_ref().expect("indirect inventory")[0];
@@ -1136,7 +1149,7 @@ fn reuse_attributes_a_changed_specialization_request_to_its_callee() -> Result<(
                         done:
                             ret
                     }}");
-                    found.functions.insert(entry, parse(&body)?);
+                    found.insert_standalone(entry, parse(&body)?, Default::default())?;
                 }
                 Ok(found)
             })
@@ -1225,7 +1238,7 @@ fn declared_sink_excludes_only_its_cold_normal_return_paths() -> Result<(), Stri
     }, |entry| {
         let mut d = Discovery::default();
         if let Some(body) = bodies.get(&entry.pc) {
-            d.functions.insert(entry, body.clone());
+            d.insert_standalone(entry, body.clone(), Default::default())?;
         }
         Ok(d)
     }).map(|(rows, _)| rows.into_iter().map(|f| (f.entry.1, f)).collect::<BTreeMap<_, _>>());

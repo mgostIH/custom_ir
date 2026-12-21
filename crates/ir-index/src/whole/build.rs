@@ -37,23 +37,18 @@ pub(super) fn build_once(
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
     let track_sizes = declared_allocators.is_some_and(|ops| ops.values().any(|op| op.exclusive()));
-    // Replacement entries are never lifted and have no machine provenance.
-    let mut load = |entry: Address| match declared_body(&entry) {
-        Some(body) => {
-            let mut found = Discovery::default();
-            found.functions.insert(entry, body.clone());
-            Ok(found)
+    // All loaders, including uncached reloads and speculative parallel loads,
+    // must use the same declaration set as dependency tracking and publication.
+    let admit = |entry: Address, fetch: &mut dyn FnMut(Address) -> Result<Discovery, String>| {
+        if let Some(body) = declared_body(&entry) { return Discovery::declared(entry, body.clone()); }
+        let found = fetch(entry)?;
+        if found.is_declared(entry) {
+            return Err(format!("unregistered declaration at {}", address(entry)));
         }
-        None => load(entry),
+        Ok(found)
     };
-    let replaced = discover.map(|Discoverer(discover)| move |entry: Address| match declared_body(&entry) {
-        Some(body) => {
-            let mut found = Discovery::default();
-            found.functions.insert(entry, body.clone());
-            Ok(found)
-        }
-        None => discover(entry),
-    });
+    let mut load = |entry| admit(entry, &mut load);
+    let replaced = discover.map(|Discoverer(discover)| move |entry| admit(entry, &mut |at| discover(at)));
     let parallel = replaced.as_ref().filter(|_| jobs > 1).map(|discover| (discover as &Discover<'_>, jobs));
     if private_stack_values && frame_contract != FrameContract::AbiPrivateLocals {
         return Err("guarded private stack values require the ABI-private frame contract".into());

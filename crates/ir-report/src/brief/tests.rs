@@ -25,8 +25,8 @@ fn input<'a>(discovery: &'a Discovery, analysis: &'a Analysis) -> Input<'a> {
     Input {
         module: "fixture", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
-        discovery, view: IrView::Canonical, functions: &discovery.functions,
-        provenance: &discovery.provenance, analysis, memory: MemoryContract::Normal,
+        discovery, view: IrView::Canonical, functions: discovery,
+        provenance: discovery, analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(), supplements: Supplements::default(),
     }
 }
@@ -46,7 +46,7 @@ fn rendering_rechecks_index_identity_after_binding() -> TestResult {
     source.write(&mut bytes)?;
     let index = CalleeIndex::read(bytes.as_slice(), sha1, "gba", "aapcs")?;
     let discovery = Discovery::default();
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let mut live = input(&discovery, &analysis);
     live.image.digest = Some(sha1);
     live.supplements.index = Some(&index);
@@ -93,9 +93,8 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let optimized_pure = Site::Inst(BlockId(0), 9);
     let term = Site::Term(BlockId(1));
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, body);
-    discovery.provenance.insert(ENTRY, [(optimized_pure, vec![source(0x99)].into())].into());
-    let exact = BTreeMap::from([(ENTRY, BTreeMap::from([
+    discovery.insert_standalone(ENTRY, body, [(optimized_pure, vec![source(0x99)].into())].into())?;
+    let exact = BTreeMap::from([(ENTRY, ir_core::provenance::Provenance::from([
         (literal_site, vec![source(0x40)].into()),
         (indexed, vec![source(0x6a), source(0x7e)].into()),
         (term, vec![source(0x80)].into()),
@@ -103,7 +102,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let bytes = 0x1234_5678u32.to_le_bytes();
     let readonly: &[(u64, &[u8])] = &[(8192, &bytes)];
     let analysis = ir_analysis::analyze_with_readonly(
-        &discovery.functions, &AAPCS, 100_000, &exact, FrameContract::AbiPrivateLocals, readonly,
+        &discovery, &AAPCS, 100_000, &exact, FrameContract::AbiPrivateLocals, readonly,
     )?;
     let baseline = analysis.ranges[&ENTRY].operand(BlockId(1), &Operand::Value(idx));
     let sat = [SatSample {
@@ -176,7 +175,7 @@ fn clean_hides_only_proved_dead_pre_call_writes_in_the_rendering() -> TestResult
     use ir_passes::saturate::RulePacks;
 
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @caller() -> () {
         entry:
             write_reg[16, bv1] 1:bv1
             write_reg[17, bv1] 1:bv1
@@ -191,15 +190,15 @@ fn clean_hides_only_proved_dead_pre_call_writes_in_the_rendering() -> TestResult
             write_reg[15, bv32] 2:bv32
             call 1:bv32, 0x8000030:bv32, done
         done: ret
-    }")?);
-    discovery.functions.insert(at(0x24), parse("fn @known() -> () {
+    }")?, Default::default())?;
+    discovery.insert_standalone(at(0x24), parse("fn @known() -> () {
         entry:
             %z: bv1 = read_reg[17, bv1]
             %result: bv32 = zext[bv32] %z
             write_reg[0, bv32] %result
             ret
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let architecture_names = |reg| Gba.register(reg).map(|desc| desc.name);
     let mut live = input(&discovery, &analysis);
     live.supplements.reg_names = Some(&architecture_names);
@@ -232,7 +231,7 @@ fn clean_hides_only_proved_dead_pre_call_writes_in_the_rendering() -> TestResult
 #[test]
 fn clean_preserves_carry_observable_at_a_callers_continuation() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @Outer() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @Outer() -> () {
         entry: call 1:bv32, 0x8000024:bv32, continuation
         continuation:
             %carry: bv1 = read_reg[18, bv1]
@@ -240,15 +239,15 @@ fn clean_preserves_carry_observable_at_a_callers_continuation() -> TestResult {
         yes: write_reg[0, bv32] 1:bv32
             ret
         no: ret
-    }")?);
-    discovery.functions.insert(at(0x24), parse("fn @Middle() -> () {
+    }")?, Default::default())?;
+    discovery.insert_standalone(at(0x24), parse("fn @Middle() -> () {
         entry:
             write_reg[18, bv1] 1:bv1
             call 1:bv32, 0x8000030:bv32, done
         done: ret
-    }")?);
-    discovery.functions.insert(at(0x30), parse("fn @Leaf() -> () { entry: ret }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    discovery.insert_standalone(at(0x30), parse("fn @Leaf() -> () { entry: ret }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let names = |reg| Gba.register(reg).map(|desc| desc.name);
     let mut live = input(&discovery, &analysis);
     live.view = IrView::Clean { private_stack: false, packs: ir_passes::saturate::RulePacks::for_gba() };
@@ -266,13 +265,13 @@ fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
 
     let target = at(0x24);
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @caller() -> () {
         entry:
             write_reg[19, bv1] 1:bv1
             call 1:bv32, 0x8000024:bv32, done
         done: ret
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
     let snapshot = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
@@ -311,11 +310,11 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
     use crate::pseudo::{PseudoOptions, render_pseudo_to_string};
     let target = at(0x24);
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @caller() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @caller() -> () {
         entry: call 1:bv32, 0x8000024:bv32, done
         done: ret
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
     for (linked, unmodeled, failure) in [
         (true, true, None), (true, false, Some("unavailable".into())), (true, false, None), (false, false, None),
@@ -373,8 +372,8 @@ fn term_relations_show_new_guarantees_and_local_uses_not_unrelated_inheritance()
     }")?;
     let (i, n) = (body.params[0].id, body.params[1].id);
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, body);
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    discovery.insert_standalone(ENTRY, body, Default::default())?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let input = input(&discovery, &analysis);
     let mut bytes = Vec::new();
     write_ir(&mut bytes, &input, ENTRY)?;
@@ -410,8 +409,8 @@ fn slice_only_keeps_loop_phi_uses_but_not_the_disjoint_return_arm() -> TestResul
             ret %different
     }")?;
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, body);
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    discovery.insert_standalone(ENTRY, body, Default::default())?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let render = |seed, slice_only| -> Result<String, Box<dyn std::error::Error>> {
         let focus = [Focus { function: ENTRY, seed, label: "return arm", direction: SliceDirection::Backward,
             policy: MemoryPolicy::Generic }];
@@ -448,7 +447,7 @@ fn slice_only_keeps_loop_phi_uses_but_not_the_disjoint_return_arm() -> TestResul
 #[test]
 fn shape_witnesses_and_parallel_phi_bindings_are_not_flattened() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions = BTreeMap::from([
+    let mut functions = BTreeMap::from([
         (ENTRY, parse("fn @list(%head: bv32, %value: bv32) -> bv32 {
             entry:
                 jump loop(%head, %value)
@@ -472,12 +471,16 @@ fn shape_witnesses_and_parallel_phi_bindings_are_not_flattened() -> TestResult {
                 ret %negative, %half
         }")?),
     ]);
-    discovery.provenance.insert(at(0x100), BTreeMap::from([
+    let body = functions.remove(&at(0x100)).expect("source owner");
+    discovery.insert_standalone(at(0x100), body, ir_core::provenance::Provenance::from([
         (Site::Inst(BlockId(0), 3), vec![source(0x102)].into()),
         (Site::Inst(BlockId(0), 4), vec![source(0x104)].into()),
         (Site::Inst(BlockId(0), 5), vec![source(0x106)].into()),
-    ]));
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    ]))?;
+    for (address, function) in functions {
+        discovery.insert_standalone(address, function, Default::default())?;
+    }
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let input = input(&discovery, &analysis);
     let mut brief = Vec::new();
     write(&mut brief, &input)?;
@@ -517,7 +520,7 @@ fn discovery_distinguishes_direct_calls_observed_exits_and_residuals() -> TestRe
             Gba.lift(Window { address, bytes }).map(Some)
         }, None, &observed,
     )?;
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let mut brief = Vec::new();
     write(&mut brief, &input(&discovery, &analysis))?;
     let brief = String::from_utf8(brief)?;
@@ -548,7 +551,7 @@ fn root_only_keeps_unavailable_requested_entries_and_root_owned_diagnostics() ->
             };
             Gba.lift(Window { address, bytes }).map(Some)
         }, None)?;
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let mut input = input(&discovery, &analysis);
     input.supplements.report_roots = Some(&roots);
     let mut brief = Vec::new();
@@ -587,8 +590,8 @@ fn o32_leaf_effects_ending(fault: &str, exit: &str) -> Result<String, Box<dyn st
             {exit}
     }}"))?;
     let mut discovery = Discovery::default();
-    discovery.functions.insert(entry, body);
-    let analysis = ir_analysis::analyze(&discovery.functions, &arch_common::abi::O32)?;
+    discovery.insert_standalone(entry, body, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &arch_common::abi::O32)?;
     let input = Input { isa: "mips", abi_name: "o32", abi: &arch_common::abi::O32, ..input(&discovery, &analysis) };
     let mut brief = Vec::new();
     write(&mut brief, &input)?;
@@ -636,7 +639,7 @@ fn brief_marks_the_repeated_link_in_a_pointer_path() -> TestResult {
     use ir_core::ast::Width;
 
     let discovery = Discovery::default();
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let link = Link { offset: 4, arithmetic: AddressArithmetic::Native, address: Width::B32, width: Width::B32, step: 0, repeated: true };
     let slot = Slot::new(SlotBase::Global(0x1000), &[link, Link { offset: 8, repeated: false, ..link }]).expect("two path segments");
     let mut out = Vec::new();

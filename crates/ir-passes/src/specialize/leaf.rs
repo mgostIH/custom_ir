@@ -159,9 +159,7 @@ impl Builder<'_, '_, '_> {
                 // Keep surviving observer effects and their source in the splice.
                 if *splice && !path.safe_to_splice(inst, &mut opaque, abi, call) { *splice = false; }
                 if let Some(output) = output && *splice {
-                    if let Some(bundle) = leaf.provenance.get(&Site::Inst(origin, point)) {
-                        tree.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
-                    }
+                    tree.provenance.copy_site(&leaf.provenance, Site::Inst(origin, point), Site::Inst(id, insts.len()));
                     insts.push(output);
                 }
             }
@@ -210,9 +208,7 @@ impl Builder<'_, '_, '_> {
                 Term::Call { .. } | Term::Return(_) => return None,
             }
             if *splice {
-                if let Some(bundle) = leaf.provenance.get(&Site::Term(origin)) {
-                    tree.provenance.insert(Site::Term(id), bundle.clone());
-                }
+                tree.provenance.copy_site(&leaf.provenance, Site::Term(origin), Site::Term(id));
                 tree.blocks.push(Block { params: Vec::new(), insts, term });
             }
         }
@@ -247,7 +243,7 @@ impl Builder<'_, '_, '_> {
             self.stats.specialized_blocks += tree.blocks.len();
             self.ops += tree.ops;
             let base = self.blocks.len();
-            self.provenance.extend(tree.provenance);
+            self.provenance.merge(tree.provenance);
             self.blocks.extend(tree.blocks.into_iter().map(|b| (origin, Some(b))));
             for (index, state) in tree.exits {
                 let mut edge = continuation.clone();

@@ -95,7 +95,7 @@ fn receiver_forwarding_requires_the_entire_return_push_below_entry_sp() -> Resul
     let instruction: Bundle = vec![SourceInst {
         address: Address { pc: 0x1000, ..target }, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]),
     }].into();
-    let source = BTreeMap::from([(store, instruction.clone()), (Site::Term(block), instruction)]);
+    let source = ir_core::provenance::Provenance::from([(store, instruction.clone()), (Site::Term(block), instruction)]);
     let trampolines = BTreeMap::new();
     let evaluations = Evaluations::new(&trampolines, 0);
 
@@ -163,7 +163,7 @@ fn entry_receiver_shape_does_not_assume_frame_disjointness() -> Result<(), Strin
             trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
             returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
+        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &Default::default(), preserves_entry_vptr: &|_| false });
         assert_eq!(facts.dispatch_receivers.first().map(|&(_, receiver, _)| receiver), expected);
         assert!(facts.dispatch_receivers.iter().all(|&(_, _, conditions)| conditions.is_empty()));
     }
@@ -220,7 +220,7 @@ fn win64_entry_receiver_dispatch_uses_owned_home_even_when_a_slot_escapes() -> R
             trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(),
             returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
+        let facts = collect_dispatch(&body, &ranges, &cx, DispatchContext { source: &Default::default(), preserves_entry_vptr: &|_| false });
         assert_eq!(facts.dispatch_receivers, [(BlockId(0), DispatchReceiver::Entry, Conditions {
             stack_frame: true, ..Default::default()
         })]);
@@ -276,7 +276,7 @@ fn entry_shape_joins_and_captured_vptr_needs_only_register_preservation() -> Res
             indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
         let found = collect_dispatch(&body, &ranges, &cx, DispatchContext {
-            source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+            source: &Default::default(), preserves_entry_vptr: &|_| false,
         });
         assert_eq!(found.dispatch_receivers.iter().map(|&(b, r, c)| (b, r, c.open_call_preservation)).collect::<Vec<_>>(),
             [(BlockId(4), expected, register_only)]);
@@ -339,7 +339,7 @@ fn win64_dispatch(f: &Function, closed_writes: &BTreeMap<Address, BTreeSet<RegId
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
     Ok(collect_dispatch(f, &ranges, &cx, DispatchContext {
-        source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+        source: &Default::default(), preserves_entry_vptr: &|_| false,
     }))
 }
 
@@ -1315,7 +1315,8 @@ fn hoisted_got_candidate_needs_the_exact_external_binding_and_register_premise()
     let bytes = target.pc.to_le_bytes();
     let spans = [(0x3000,bytes.as_slice())];
     let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
-    let view = ir_passes::canonicalize(&mut body, &Default::default(), &image, &ir_passes::CANONICAL)?;
+    let view = ir_passes::canonicalize(ir_passes::VerifiedBody::canonical(body, Default::default())?, &image)?;
+    body = view.transformed.body.into_parts().0;
     let abi = &arch_common::abi::SYSV;
     let ranges = analyze_verified_with_image(&body,Some(&image))?;
     let frame = frame::recover(&body,abi)?;
@@ -1362,7 +1363,8 @@ fn elf_import_requires_an_unadjusted_bound_word_even_after_a_spill() -> Result<(
             call 0:bv32, %saved, done
           done: ret
         }}"))?;
-        let view = ir_passes::canonicalize(&mut body, &Default::default(), &image, &ir_passes::CANONICAL)?;
+        let view = ir_passes::canonicalize(ir_passes::VerifiedBody::canonical(body, Default::default())?, &image)?;
+        body = view.transformed.body.into_parts().0;
         let ranges = analyze_verified_with_image(&body,Some(&image))?;
         let frame = frame::recover(&body,abi)?;
         let empty = BTreeMap::new();

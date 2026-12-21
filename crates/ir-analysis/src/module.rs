@@ -485,8 +485,8 @@ impl std::ops::Index<&Address> for Bodies<'_> {
 }
 
 fn verify_borrowed_bodies<'a>(
-    fs: &'a BTreeMap<Address, Function>,
-    provenance: &'a BTreeMap<Address, Provenance>,
+    fs: &'a dyn crate::body::BodyTable<Function>,
+    provenance: &'a dyn crate::body::BodyTable<Provenance>,
     observation: &ir_passes::ObservationContract,
 ) -> Result<BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>, AnalysisError> {
     let mut out = BTreeMap::new();
@@ -499,10 +499,10 @@ fn verify_borrowed_bodies<'a>(
 
 /// Analyze raw functions, retaining verification and budget failures as typed errors.
 pub fn analyze_with_error(
-    fs: &BTreeMap<Address, Function>,
+    fs: &dyn crate::body::BodyTable<Function>,
     abi: &Abi<'_>,
     limit: usize,
-    provenance: &BTreeMap<Address, Provenance>,
+    provenance: &dyn crate::body::BodyTable<Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
@@ -512,16 +512,16 @@ pub fn analyze_with_error(
 
 /// Analyze executable residuals only against the layout they were built for.
 pub fn analyze_observed(
-    fs: &BTreeMap<Address, Function>, abi: &Abi<'_>, limit: usize,
-    provenance: &BTreeMap<Address, Provenance>, frame: frame::FrameContract,
+    fs: &dyn crate::body::BodyTable<Function>, abi: &Abi<'_>, limit: usize,
+    provenance: &dyn crate::body::BodyTable<Provenance>, frame: frame::FrameContract,
     observation: &ir_passes::ObservationContract,
 ) -> Result<Analysis, AnalysisError> {
     let bodies = verify_borrowed_bodies(fs, provenance, observation)?;
     analyze_impl(Bodies(&bodies), abi, limit, frame, None, Context::default())
 }
 
-pub(super) fn analyze_canonical(
-    bodies: &BTreeMap<Address, CanonicalBody>,
+pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
+    bodies: &BTreeMap<Address, B>,
     abi: &Abi<'_>,
     limit: usize,
     frame_contract: frame::FrameContract,
@@ -529,20 +529,19 @@ pub(super) fn analyze_canonical(
 ) -> Result<Analysis, AnalysisError> {
     let refs: BTreeMap<_, _> = bodies
         .iter()
-        .map(|(&addr, body)| (addr, (body.function(), Some(body.provenance()))))
+        .map(|(&addr, body)| (addr, (body.as_ref().function(), Some(body.as_ref().provenance()))))
         .collect();
     analyze_impl(Bodies(&refs), abi, limit, frame_contract, image, Context::default())
 }
 
 pub(super) fn analyze_for_report(
-    fs: &BTreeMap<Address, Function>,
+    fs: &crate::body::BodyMap,
     abi: &Abi<'_>,
     limit: usize,
-    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    let bodies = fs.iter().map(|(&a, b)| (a, (b.function(), Some(b.provenance())))).collect();
     let mut times = AnalysisTimes::default();
     let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;

@@ -969,7 +969,7 @@ fn slice_impl(
         let id = BlockId(i as u32);
         if !values.reachable(id) { return None; }
         for (k, edge) in f.blocks[i].term.edges().enumerate() {
-            if !values.reachable_edge(f, id, k) { continue; }
+            if !values.reachable_edge(id, k) { continue; }
             reachable[i][k] = true;
             let to = edge.block.0 as usize;
             if mapped[to].is_none() {
@@ -1067,14 +1067,10 @@ fn slice_impl(
     for (new, &old) in pending.iter().enumerate() {
         let new_id = BlockId(new as u32);
         let old_id = BlockId(old as u32);
-        if let Some(bundle) = source.get(&Site::Term(old_id)) {
-            provenance.insert(Site::Term(new_id), bundle.clone());
-        }
+        provenance.copy_site(source, Site::Term(old_id), Site::Term(new_id));
         for at in 0..blocks[new].insts.len() {
             let canonical = canonical_insts.as_ref().map_or(at, |insts| insts[new][at]);
-            if let Some(bundle) = source.get(&Site::Inst(old_id, canonical)) {
-                provenance.insert(Site::Inst(new_id, at), bundle.clone());
-            }
+            provenance.copy_site(source, Site::Inst(old_id, canonical), Site::Inst(new_id, at));
         }
     }
     let function = Function { name: f.name.clone(), params: f.params.clone(), returns: f.returns.clone(), blocks };
@@ -1194,7 +1190,7 @@ pub fn discriminates(f: &Function, base: &ValueAnalysis, guarded: &ValueAnalysis
     f.blocks.iter().enumerate().any(|(i, block)| {
         let id = BlockId(i as u32);
         matches!(block.term, Term::BranchIf { .. }) && guarded.reachable(id)
-            && (0..2).any(|k| base.reachable_edge(f, id, k) && !guarded.reachable_edge(f, id, k))
+            && (0..2).any(|k| base.reachable_edge(id, k) && !guarded.reachable_edge(id, k))
     })
 }
 

@@ -102,7 +102,7 @@ fn recursive_return_through_defining_base_case_does_not_forward_entry() -> Resul
         after: %used: bv32 = read_reg[0,bv32]
             ret
     }")?;
-    let r = analyze(&[(at(4096),rec), (at(8192),caller)].into(), &AAPCS)?;
+    let r = analyze(&BTreeMap::from([(at(4096),rec), (at(8192),caller)]), &AAPCS)?;
     assert!(!r.signatures[&at(8192)].inputs.contains_key(&RegId(0)));
     Ok(())
 }

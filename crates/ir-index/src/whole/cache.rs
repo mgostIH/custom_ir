@@ -3,7 +3,7 @@
 
 use ir_core::{
     ast::{BlockId, ContextId, Function},
-    provenance::{Address, Bundle, Provenance, Site, SourceInst},
+    provenance::{Address, Bundle, ExitRole, MachineOrigin, Provenance, Site, SiteOrigin, SourceInst},
     text,
 };
 use serde::Serialize;
@@ -359,7 +359,7 @@ fn encode(bytes: &mut Vec<u8>, limit: usize, f: &Function, source: Option<&Prove
                 out.write_all(&u64::try_from(idx).map_err(|_| io::ErrorKind::FileTooLarge)?.to_le_bytes())?;
             }
             let id = count(bundles.len())?;
-            let assigned = *bundles.entry(Arc::as_ptr(bundle)).or_insert(id);
+            let assigned = *bundles.entry(bundle.as_ref()).or_insert(id);
             out.write_all(&assigned.to_le_bytes())?;
             if assigned == id {
                 out.write_all(&count(bundle.len())?.to_le_bytes())?;
@@ -370,6 +370,30 @@ fn encode(bytes: &mut Vec<u8>, limit: usize, f: &Function, source: Option<&Prove
                     out.write_all(&inst.bytes)?;
                 }
             }
+        }
+        // Bundle IDs compress equal byte sequences only. Machine identity is
+        // encoded independently, including original sites without bytes.
+        out.write_all(&count(source.records().count())?.to_le_bytes())?;
+        for (site, origin, role) in source.records() {
+            let m = origin.machine().ok_or(io::ErrorKind::InvalidData)?;
+            for site in [site, m.original_local_site] {
+                let (block, index) = match site {
+                    Site::Inst(block, i) => (block, count(i)?),
+                    Site::Term(block) => (block, u32::MAX),
+                };
+                out.write_all(&block.0.to_le_bytes())?;
+                out.write_all(&index.to_le_bytes())?;
+            }
+            out.write_all(&m.window_address.context.0.to_le_bytes())?;
+            out.write_all(&m.window_address.pc.to_le_bytes())?;
+            out.write_all(&m.phase.to_le_bytes())?;
+            let tag = match role {
+                None => 0, Some(ExitRole::Taken) => 1, Some(ExitRole::Fallthrough) => 2,
+                Some(ExitRole::Call) => 3, Some(ExitRole::Resume) => 4, Some(ExitRole::Internal) => 5,
+                Some(ExitRole::Dispatch(_)) => 6,
+            };
+            out.write_all(&[u8::from(matches!(origin, SiteOrigin::Derived(_))), tag])?;
+            if let Some(ExitRole::Dispatch(id)) = role { out.write_all(&id.0.to_le_bytes())?; }
         }
     } else {
         out.write_all(&u32::MAX.to_le_bytes())?;
@@ -448,6 +472,32 @@ fn decode(mut input: &[u8]) -> Option<(Function, Option<Provenance>)> {
                 return None;
             }
         }
+        let records = take_u32(&mut input)? as usize;
+        if records > input.len() / 34 { return None; }
+        for _ in 0..records {
+            let mut site = || {
+                let block = BlockId(take_u32(&mut input)?);
+                Some(match take_u32(&mut input)? {
+                    u32::MAX => Site::Term(block), i => Site::Inst(block, i as usize),
+                })
+            };
+            let at = site()?;
+            let original_local_site = site()?;
+            let window_address = Address { context: ContextId(take_u32(&mut input)?), pc: take_u64(&mut input)? };
+            let machine = MachineOrigin { window_address, original_local_site, phase: take_u32(&mut input)? };
+            let [derived, role] = take_array(&mut input)?;
+            let origin = match derived {
+                0 => SiteOrigin::Original(machine), 1 => SiteOrigin::Derived(machine), _ => return None,
+            };
+            let role = match role {
+                0 => None, 1 => Some(ExitRole::Taken), 2 => Some(ExitRole::Fallthrough),
+                3 => Some(ExitRole::Call), 4 => Some(ExitRole::Resume), 5 => Some(ExitRole::Internal),
+                6 => Some(ExitRole::Dispatch(BlockId(take_u32(&mut input)?))),
+                _ => return None,
+            };
+            if role.is_some() != matches!(at, Site::Term(_)) || source.origin(at) != SiteOrigin::Synthetic { return None; }
+            source.set_origin(at, origin, role);
+        }
         Some(source)
     };
     if !input.is_empty() {
@@ -473,7 +523,9 @@ mod tests {
             SourceInst { address: Address { context: ContextId(3), pc: 0xffff_0000_0000_1234 }, bytes: [0, 0xff].into() },
             SourceInst { address: Address { context: ContextId(1), pc: 0x4321 }, bytes: [4, 3, 2, 1].into() },
         ].into();
-        let source = Provenance::from([(inst, Arc::clone(&bundle)), (term, bundle)]);
+        let mut source = Provenance::from([(inst, Arc::clone(&bundle)), (term, bundle)]);
+        let machine = MachineOrigin { window_address: source[&term][0].address, original_local_site: term, phase: 0 };
+        source.set_origin(term, SiteOrigin::Derived(machine), Some(ExitRole::Dispatch(BlockId(7))));
         let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
         let stored = cache.store(&f, Some(&source)).ok_or("expected spool record")?;
         assert_eq!(cache.body(&stored).as_ref(), Some(&f));
@@ -484,8 +536,67 @@ mod tests {
         let restored = restored.ok_or("expected source map")?;
         assert_eq!(body, f);
         assert_eq!(restored, source);
-        assert!(Arc::ptr_eq(&restored[&inst], &restored[&term]));
+        assert_eq!(restored[&inst], restored[&term]);
         assert_eq!(super::super::schedule::lock(&cache).profile.spool_hits, 1);
+        Ok(())
+    }
+
+    fn round_trip(unit: &arch_common::Lifted, window: Address) -> Result<Provenance, String> {
+        let mut unit = unit.clone();
+        unit.bind_origins(window);
+        let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
+        let product = ir_passes::canonicalize(input, &ir_passes::ReadOnlyImage::new(&[])?)?;
+        let (f, source) = product.transformed.body.into_parts();
+        let mut detached = source.clone();
+        for (&site, bytes) in &source {
+            detached.insert(site, Arc::from(bytes.to_vec()));
+        }
+        assert_eq!(source, detached);
+        let mut cache = Cache::new(CacheLimits { memory_bytes: 0, spool_bytes: MAX_ARTIFACT_BYTES });
+        let stored = cache.store(&f, Some(&detached)).ok_or("expected spool record")?;
+        let (_, restored) = Cache::take(&Mutex::new(cache), stored).ok_or("expected cached artifact")?;
+        let restored = restored.ok_or("lost transfer origins")?;
+        assert_eq!(restored, source);
+        Ok(restored)
+    }
+
+    #[test]
+    fn byte_identical_siblings_keep_distinct_transfers_through_compaction_and_spooling() -> Result<(), String> {
+        use arch_common::{Exits, Lifted, Transfer};
+        let address = Address { context: ContextId(3), pc: 0x1000 };
+        let f = text::parse("fn @siblings(%p: bv1, %target: bv64) -> () {
+            entry: br_if %p, taken, skipped
+            taken: indirect_jump 3:bv32, %target
+            skipped: indirect_jump 3:bv32, 0x1008:bv64
+        }")?;
+        let bytes: Bundle = vec![SourceInst { address, bytes: [0; 4].into() }].into();
+        let source = Provenance::from([(Site::Term(BlockId(1)), bytes.clone()), (Site::Term(BlockId(2)), bytes)]);
+        let unit = Lifted::new(f, source, 4).with_exits(Exits::new(Transfer::Jump, [Some(BlockId(2)), None]));
+        let restored = round_trip(&unit, address)?;
+        let taken = restored.transfer(BlockId(1)).ok_or("lost computed exit")?;
+        let skipped = restored.transfer(BlockId(2)).ok_or("lost fallthrough exit")?;
+        assert_eq!(taken.exit_role, ExitRole::Taken);
+        assert_eq!(skipped.exit_role, ExitRole::Fallthrough);
+        assert_ne!(taken.machine.original_local_site, skipped.machine.original_local_site);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_branch_to_resume_and_fused_thumb_call_retain_machine_roles() -> Result<(), String> {
+        use arch_common::{Lifter, Window, registers::{gba::THUMB, mips::MIPS}};
+        let address = Address { context: MIPS, pc: 0x1000 };
+        // beq a0,a1,+1 targets the sequential PC; addiu t0,t0,1 in its delay slot.
+        let unit = arch_mips::Vr4300.lift(Window { address, bytes: &[0x10,0x85,0,1, 0x25,8,0,1] })?;
+        let source = round_trip(&unit, address)?;
+        for exit in [ExitRole::Taken, ExitRole::Fallthrough] {
+            assert!(source.records().any(|(_, _, role)| role == Some(exit)), "missing {exit:?}");
+        }
+        let address = Address { context: THUMB, pc: 0x0800_0000 };
+        let unit = arch_gba::Gba.lift(Window { address, bytes: &[0,0xf0,8,0xf8] })?;
+        let source = round_trip(&unit, address)?;
+        let (site, origin, _) = source.records().find(|(_, _, role)| *role == Some(ExitRole::Call)).ok_or("lost fused call")?;
+        assert_eq!(origin.machine().ok_or("missing call origin")?.window_address, address);
+        assert_eq!(source[&site].len(), 2);
         Ok(())
     }
 

@@ -580,16 +580,16 @@ fn computed_call_table_targets_are_discovered_as_callees() -> Result<(), String>
     let found = discover(&[entry], &O32, &image, Limits::default(), decode, None)?;
     for &callee in &callees {
         let callee = Address { context: MIPS, pc: callee };
-        assert!(found.functions.contains_key(&callee), "callee {callee:?} discovered");
+        assert!(found.bodies.contains_key(&callee), "callee {callee:?} discovered");
         assert!(found.edges().iter().any(|e| e.function == entry && e.target == callee
             && e.evidence == EdgeEvidence::RomStatic { exhaustive: true }), "{:?}", found.edges());
     }
-    let caller_body = &found.functions[&entry];
+    let caller_body = found.bodies[&entry].function();
     assert!(!caller_body.blocks.iter().any(|b| matches!(b.term, ir_core::ast::Term::IndirectJump { target: ir_core::ast::Operand::Imm(ref t), .. } if callees.contains(&t.low_u64()))), "no local branch to a callee");
     // The call (at +0x14) is closed; the caller's own `jr ra` after it is not a proved
     // return, since the link overwrote `ra`.
     let call = Address { pc: entry.pc + 0x14, ..entry };
-    assert!(!found.diagnostics.iter().any(|d| d.source == call && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.diagnostics);
+    assert!(!found.graph.diagnostics.iter().any(|d| d.source == call && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.graph.diagnostics);
     // M5 review regression: an observed callee at the resume address (the call's own
     // source PC also labels the synthetic resume) does not unlink the resume.
     let source = found.edges().iter().find(|e| e.evidence == EdgeEvidence::RomStatic { exhaustive: true })
@@ -598,8 +598,8 @@ fn computed_call_table_targets_are_discovered_as_callees() -> Result<(), String>
     let mut observed = ir_analysis::discover::ObservedTargets::default();
     observed.insert(source, resume, ir_analysis::discover::ObservedTargetKind::ExternalEntry);
     let found = ir_analysis::discover::discover_with_observed(&[entry], &O32, &image, Limits::default(), decode, None, &observed)?;
-    assert!(!found.diagnostics.iter().any(|d| d.source == source && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.diagnostics);
-    let unlinked = found.functions[&entry].blocks.iter().any(|b| matches!(&b.term,
+    assert!(!found.graph.diagnostics.iter().any(|d| d.source == source && d.kind == DiagnosticKind::ResidualIndirect), "{:?}", found.graph.diagnostics);
+    let unlinked = found.bodies[&entry].function().blocks.iter().any(|b| matches!(&b.term,
         ir_core::ast::Term::IndirectJump { target: ir_core::ast::Operand::Imm(t), .. } if t.low_u64() == resume.pc));
     assert!(!unlinked, "the resume stays linked locally");
     Ok(())

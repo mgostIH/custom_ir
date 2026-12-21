@@ -269,6 +269,7 @@ pub fn simplify(f: &mut Function, source: &mut Provenance, observation: &ir_core
     let shared = SolverBudget::new(CALLS, TICKS);
     let mut stats = Stats::default();
     let mut remaining = MAX_NODES;
+    let mut shifts = Vec::new();
     let mut replacements = HashMap::new();
     let replace = |arg: &mut Operand, map: &HashMap<ValueId, Operand>| {
         if let Operand::Value(id) = arg && let Some(value) = map.get(id) { *arg = value.clone(); }
@@ -304,16 +305,29 @@ pub fn simplify(f: &mut Function, source: &mut Provenance, observation: &ir_core
         if !inserts.is_empty() {
             let id = BlockId(i as u32);
             let mut inserts = inserts.into_iter().peekable();
-            let mut moved = Vec::new();
             let mut out = Vec::with_capacity(block.insts.len());
             for (at, inst) in block.insts.drain(..).enumerate() {
-                if let Some(bundle) = source.remove(&Site::Inst(id, at)) { moved.push((Site::Inst(id, out.len()), bundle)); }
                 out.push(inst);
-                if let Some((_, steps)) = inserts.next_if(|(p, _)| *p == at) { out.extend(steps); }
+                if let Some((_, steps)) = inserts.next_if(|(p, _)| *p == at) {
+                    out.extend(steps);
+                    shifts.push((Site::Inst(id, at), out.len() - at - 1));
+                }
             }
-            source.extend(moved);
             block.insts = out;
         }
+    }
+    if !shifts.is_empty() {
+        // Insertions follow their producer. Relocate all old witnesses once,
+        // leaving the freshly synthesized pure instructions unsourced.
+        let mut shifts = shifts.into_iter().peekable();
+        let mut prior = None;
+        *source = source.remap(|site| {
+            while let Some(shift) = shifts.next_if(|(at, _)| *at < site) { prior = Some(shift); }
+            Some(match (site, prior) {
+                (Site::Inst(block, i), Some((Site::Inst(at, _), n))) if block == at => Site::Inst(block, i + n),
+                _ => site,
+            })
+        });
     }
     if !replacements.is_empty() {
         for block in &mut f.blocks {
@@ -408,7 +422,19 @@ mod tests {
               ret %diff
         }")?;
         let before = f.clone();
-        let stats = simplify(&mut f, &mut Provenance::new(), &ir_passes::CANONICAL)?;
+        use ir_core::provenance::{Address, MachineOrigin, SiteOrigin, SourceInst};
+        let address = Address { context: ContextId(0), pc: 0x1000 };
+        let site = |i| Site::Inst(BlockId(0), i);
+        let mut source = Provenance::from([(site(10), vec![SourceInst { address, bytes: [1].into() }].into())]);
+        let origin = |i| SiteOrigin::Original(MachineOrigin { window_address: address, original_local_site: site(i), phase: 0 });
+        for i in [10, 11] { source.set_origin(site(i), origin(i), None); }
+        let stats = simplify(&mut f, &mut source, &ir_passes::CANONICAL)?;
+        let write = f.blocks[0].insts.iter().position(|i| matches!(i.op, Op::WriteMem(_))).ok_or("lost store")?;
+        assert!(write > 10);
+        assert_eq!(source[&site(write)][0].address, address);
+        assert_eq!(source.origin(site(write)), origin(10));
+        assert_eq!(source.origin(site(write + 1)), origin(11));
+        assert!(!source.contains_key(&site(write + 1)));
         ir_passes::simplify::simplify(&mut f)?;
         assert!(stats.proved >= 3, "{stats:?}\n{f}");
         let b = &f.blocks[0];

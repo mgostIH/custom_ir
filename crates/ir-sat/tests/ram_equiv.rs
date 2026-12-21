@@ -23,7 +23,7 @@ fn memory_count(f: &Function) -> usize {
 fn promoted(text: &str) -> Result<(Function, Function), String> {
     let before = parse(text)?;
     let mut after = before.clone();
-    promote(&mut after, &Provenance::new(), &AAPCS)?;
+    after = promote(ir_passes::VerifiedBody::canonical(after, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     assert!(memory_count(&after) < memory_count(&before), "mem2reg should remove accesses");
     Ok((before, after))
 }
@@ -224,7 +224,7 @@ fn unsound_promotion_of_an_escaping_slot_is_refuted() -> Result<(), String> {
             ret %x
     }")?;
     let mut sound = before.clone();
-    promote(&mut sound, &Provenance::new(), &AAPCS)?;
+    sound = promote(ir_passes::VerifiedBody::canonical(sound, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     equivalent(&before, &sound, &PRIVATE)?;
     let buggy = parse("fn @escape(%a: bv32, %b: bv32) -> bv32 {
         entry:

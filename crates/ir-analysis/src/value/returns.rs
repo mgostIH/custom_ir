@@ -123,7 +123,7 @@ pub(crate) fn return_values(
                 continue;
             }
             Term::Call { .. } => {
-                called |= ranges.reachable_edge(f, block, 0);
+                called |= ranges.reachable_edge(block, 0);
                 continue;
             }
             Term::Jump(_) | Term::BranchIf { .. } => continue,

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
-use ir_core::{MemoryContract, ast::*, provenance::Address, verify::verify};
+use ir_core::{MemoryContract, ast::*, provenance::Address};
 
 use crate::{
     discover::{DiagnosticKind, Discovery, EdgeEvidence},
@@ -47,7 +47,7 @@ impl CalleeInputs {
     ) -> Result<Self, String> {
         let direct_calls: BTreeSet<_> = discovery.edges().iter().filter(|e| e.evidence == EdgeEvidence::Direct)
             .map(|e| (e.function, e.source, e.target)).collect();
-        let mut incomplete: BTreeSet<_> = discovery.diagnostics.iter().filter(|d| {
+        let mut incomplete: BTreeSet<_> = discovery.graph.diagnostics.iter().filter(|d| {
             match d.kind {
                 // A resolver stop is diagnostic only; the residual transfer itself
                 // is handled as opaque at its actual site by the register graph.
@@ -68,13 +68,12 @@ impl CalleeInputs {
         incomplete.extend(discovery.edges().iter().filter(|e| !matches!(e.evidence,
             EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. }
         )).map(|e| e.function));
-        let complete: Vec<_> = discovery.functions.iter().filter(|(a, _)| !incomplete.contains(a)).collect();
+        let complete: Vec<_> = discovery.bodies.iter().map(|(a, body)| (a, body.function())).filter(|(a, _)| !incomplete.contains(a)).collect();
         let indices: BTreeMap<_, _> = complete.iter().enumerate().map(|(i, (a, _))| (**a, i)).collect();
         let mut graph = Graph::default();
         graph.track(abi.all_arg_registers());
         let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for (&address, f) in complete.iter().copied() {
-            verify(f)?;
             let recovered = if f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) {
                 Some(frame::recover_verified(f, abi, frame_contract, Some(address.context))?)
             } else { None };
@@ -168,11 +167,11 @@ mod tests {
         let abi = &arch_common::abi::O32;
         let entry = Address { context: arch_common::registers::mips::MIPS, pc: 0x1000 };
         let mut discovery = Discovery::default();
-        discovery.functions.insert(entry, ir_core::text::parse("fn @leading_fp() -> () {
+        discovery.insert_standalone(entry, ir_core::text::parse("fn @leading_fp() -> () {
             entry: %arg: bv64 = read_reg[47, bv64]
             write_reg[35, bv64] %arg
             ret
-        }")?);
+        }")?, Default::default())?;
         let recovered = CalleeInputs::recover(&discovery, abi)?;
         assert_eq!(recovered.for_abi(&entry, abi).0, Some(&BTreeSet::from([abi.fp_args[0]])));
         let uncoupled = Abi { arg_banks: ArgBankLayout::Independent, ..*abi };
@@ -190,7 +189,7 @@ mod tests {
             args: vec![Operand::Imm(Bits::from_u64(Width::B8, 0))],
         }));
         let mut discovery = Discovery::default();
-        discovery.functions.insert(Address { context: ContextId(0), pc: 0 }, f);
+        discovery.insert_standalone(Address { context: ContextId(0), pc: 0 }, f, Default::default())?;
         match CalleeInputs::recover(&discovery, &arch_common::abi::AAPCS) {
             Err(error) => assert!(error.contains("register-transfer work budget"), "{error}"),
             Ok(_) => panic!("register-transfer work exhaustion must be reported"),

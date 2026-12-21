@@ -34,8 +34,8 @@ fn make_input<'a>(discovery: &'a Discovery, analysis: &'a Analysis, abi: &'a Abi
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
         discovery,
         view: IrView::Canonical,
-        functions: &discovery.functions,
-        provenance: &discovery.provenance,
+        functions: discovery,
+        provenance: discovery,
         analysis,
         memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals,
@@ -61,11 +61,13 @@ fn transfer_rows_distinguish_window_view_and_witness() -> TestResult {
             Gba.lift(Window { address, bytes }).map(Some)
         }, None, &observed,
     )?;
-    let mut optimized = discovery.functions.clone();
+    let mut optimized: BTreeMap<_, _> = discovery.bodies.iter().map(|(&a, b)| (a, b.function().clone())).collect();
     let mut provenance = BTreeMap::new();
     for (&function, body) in &mut optimized {
         // The analyzed view deliberately makes no guest-source claims.
-        let source = ir_analysis::value::optimize_with_fact_sources(body, &Provenance::new())?;
+        let input = ir_passes::VerifiedBody::canonical(body.clone(), Provenance::new())?;
+        let (function_body, source) = ir_analysis::value::optimize_with_fact_sources(input)?.body.into_parts();
+        *body = function_body;
         provenance.insert(function, source);
     }
     let analysis = ir_analysis::analyze_with_provenance(&optimized, &AAPCS, &provenance)?;
@@ -171,16 +173,15 @@ fn webs_relations_slices_and_sat_samples_keep_their_own_sites() -> TestResult {
             ret %reload
     }")?;
     let (idx, len) = (f.params[0].id, f.params[1].id);
-    discovery.functions.insert(ENTRY, f);
     let store = Site::Inst(BlockId(0), 3);
     let reload = Site::Inst(BlockId(0), 4);
     let indexed = Site::Inst(BlockId(1), 2);
     let small_exit = Site::Term(BlockId(1));
-    discovery.provenance.insert(ENTRY, [store, reload, indexed, small_exit].into_iter().enumerate().map(|(i, site)| {
+    discovery.insert_standalone(ENTRY, f, [store, reload, indexed, small_exit].into_iter().enumerate().map(|(i, site)| {
         let address = Address { pc: ENTRY.pc + 2 * i as u64, ..ENTRY };
         (site, vec![SourceInst { address, bytes: Box::new([0, 0]) }].into())
-    }).collect());
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    }).collect())?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let ranges = &analysis.ranges[&ENTRY];
     assert!(!ranges.reachable(BlockId(3)));
     let index = Operand::Value(idx);
@@ -269,7 +270,7 @@ fn webs_relations_slices_and_sat_samples_keep_their_own_sites() -> TestResult {
 fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
     let mut discovery = Discovery::default();
     let entry = Address { context: MIPS, pc: 0xffff_ffff_8000_1000 };
-    discovery.functions.insert(entry, parse("fn @o32() -> () {
+    discovery.insert_standalone(entry, parse("fn @o32() -> () {
         entry:
             %base: bv64 = read_reg[4, bv64]
             %word: bv32 = trunc[bv32] %base
@@ -278,11 +279,11 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
             %addr: bv64 = add %extend, 4:bv64
             %load: bv32 = read_mem[bv32, be, align=4] %addr
             ret
-    }")?);
+    }")?, Default::default())?;
     let bytes = [0; 4];
     let readonly = [(entry.pc, bytes.as_slice())];
     let analysis = ir_analysis::analyze_with_readonly(
-        &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &readonly,
+        &discovery, &O32, 100_000, &discovery, FrameContract::default(), &readonly,
     )?;
     let input = Input {
         isa: "mips",
@@ -319,17 +320,17 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
 fn rendered_call_entry_reads_use_the_selected_fault_register_contract() -> TestResult {
     let callee = Address { pc: 0x0800_0100, ..ENTRY };
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @caller() -> bv32 {
+    discovery.insert_standalone(ENTRY, parse("fn @caller() -> bv32 {
         entry: call 1:bv32, 0x08000100:bv32, done
         done: %v: bv32 = read_reg[1, bv32]
             ret %v
-    }")?);
-    discovery.functions.insert(callee, parse("fn @callee() -> () {
+    }")?, Default::default())?;
+    discovery.insert_standalone(callee, parse("fn @callee() -> () {
         entry: %v: bv32 = read_mem[bv32, le, align=4] 4096:bv32
             write_reg[1, bv32] %v
             ret
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let mut input = make_input(&discovery, &analysis, &AAPCS);
     for (memory, reads) in [(MemoryContract::Normal, json!([])), (MemoryContract::PreciseFaults, json!([1]))] {
         input.memory = memory;
@@ -349,7 +350,7 @@ fn rendered_call_entry_reads_use_the_selected_fault_register_contract() -> TestR
 #[test]
 fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @sample() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @sample() -> () {
         entry:
             write_reg[0, bv32] 42:bv32
             %keys: bv16 = read_mem[bv16, le, align=2] 0x04000130:bv32
@@ -362,8 +363,8 @@ fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() 
             %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
             %target: bv32 = and %lr, %mask
             indirect_jump %ctx, %target
-        }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+        }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let mut input = make_input(&discovery, &analysis, &AAPCS);
     input.supplements.reg_names = Some(&|reg| Gba.register(reg).map(|d| d.name));
     input.supplements.hardware = Some(&|addr, _| match addr {
@@ -394,7 +395,7 @@ fn query_seeds_distinguish_reaching_results_from_killed_writes_and_io_sources() 
 fn static_computed_call_targets_are_call_edges() -> TestResult {
     let entry = Address { context: arch_common::registers::gba::ARM, pc: 0x1000 };
     let unit = |text: &str| -> Result<Option<arch_common::Lifted>, String> {
-        Ok(Some(arch_common::Lifted::new(parse(text)?, BTreeMap::new(), 4)))
+        Ok(Some(arch_common::Lifted::new(parse(text)?, Default::default(), 4)))
     };
     let discovery = ir_analysis::discover::discover(&[entry], &AAPCS, &[], Limits::default(), |address| match address.pc {
         0x1000 => unit("fn @dispatch() -> () {
@@ -409,7 +410,7 @@ fn static_computed_call_targets_are_call_edges() -> TestResult {
         0x2000 | 0x3000 => unit("fn @leaf() -> () {\n  entry:\n    ret\n}"),
         _ => Ok(None),
     }, None)?;
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let all = emit(&make_input(&discovery, &analysis, &AAPCS))?;
     for pc in [0x2000, 0x3000] {
         let row = rows(&all, "edge").find(|row| row["target"] == address(Address { pc, ..entry })).ok_or("missing edge")?;

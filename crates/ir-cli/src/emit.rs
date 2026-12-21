@@ -7,10 +7,10 @@ use std::{io::Write, path::Path};
 pub(crate) fn functions(out: &mut impl Write, prepared: &PreparedModule<'_>, discovery: &ir_analysis::discover::Discovery,
     supplements: &Supplements<'_>) -> Result<(), String> {
     supplements.write_declared_contracts(out, "// Contract: ").map_err(|e| e.to_string())?;
-    for d in &discovery.diagnostics {
+    for d in &discovery.graph.diagnostics {
         writeln!(out, "// {:?} at {:#x}/ctx{} (owner {:#x})", d.kind, d.source.pc, d.source.context.0, d.function.pc).map_err(|e| e.to_string())?;
     }
-    for (address, body) in prepared.functions.iter() {
+    for (address, body) in prepared.bodies.iter().map(|(a, body)| (a, body.function())) {
         write!(out, "// entry {:#x}/ctx{}", address.pc, address.context.0).map_err(|e|e.to_string())?;
         if let Some(name) = supplements.names.and_then(|m| m.get(address)) { write!(out, " {name:?}").map_err(|e| e.to_string())?; }
         if let Some(evidence) = supplements.declared_evidence(discovery, *address) {
@@ -29,7 +29,7 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
         let mut row = |v| ir_report::dossier::write_row(out,&v).map_err(|e|e.to_string());
         row(serde_json::json!({"kind":"analysis_unavailable","reason":reason,
             "declared_callee_bodies":supplements.declared_contracts, "proved_receipt_bodies":[]}))?;
-        for (at,f) in prepared.functions.iter() {
+        for (at,f) in prepared.bodies.iter().map(|(a, body)| (a, body.function())) {
             row(serde_json::json!({"kind":"raw_ir","entry":format!("{:#x}",at.pc),"context":at.context.0,"ir":f.to_string(),
                 "declared_contract_evidence":supplements.declared_evidence(discovery, *at),
                 "proved_receipt_sha1":null}))?;
@@ -91,10 +91,9 @@ pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &P
 }
 
 pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
-    let body = prepared.functions.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
-    if let Some(source) = prepared.provenance.get(&root) {
-        replay_sites(&mut out, body, source).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
+    replay_sites(&mut out, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let body = body.function();
     write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))
 }

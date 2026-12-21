@@ -205,7 +205,7 @@ fn window(blocks: Vec<Block>, returns: Vec<Width>) -> Lifted {
             params: Vec::new(),
             returns,
             blocks,
-        }, BTreeMap::new(), 1)
+        }, Default::default(), 1)
 }
 
 fn block(insts: Vec<Inst>, term: Term) -> Block {
@@ -358,7 +358,7 @@ fn constant_block_arguments_and_dead_fragments_are_resolved_locally() -> Result<
     assert_eq!(function, mapped);
     assert_eq!(
         provenance,
-        BTreeMap::from([
+        ir_core::provenance::Provenance::from([
             (Site::Inst(BlockId(0), 0), tag(8)),
             (Site::Term(BlockId(0)), tag(0)),
             (Site::Inst(BlockId(1), 0), tag(24)),

@@ -14,7 +14,7 @@ fn limited_target_groups_sites_but_preserves_each_caller_and_raw_witness() -> Te
         };
         Gba.lift(Window { address, bytes }).map(Some)
     }, None)?;
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let names = BTreeMap::from([(ENTRY, "first".into()), (at(0x10), "second".into()), (at(0x24), "callee".into())]);
     let input = Input {
         limits,
@@ -78,7 +78,7 @@ fn compact_target_keeps_static_sat_and_dynamic_evidence_separate() -> TestResult
             Gba.lift(Window { address, bytes }).map(Some)
         }, Some(&mut Sat), &observed,
     )?;
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let mut brief = Vec::new();
     discovery::write(&mut brief, &input(&discovery, &analysis))?;
     let brief = String::from_utf8(brief)?;
@@ -97,13 +97,13 @@ fn compact_target_keeps_static_sat_and_dynamic_evidence_separate() -> TestResult
 #[test]
 fn hardware_names_apply_to_observed_absolute_widths_and_overlap_is_hex() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @key_registers() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @key_registers() -> () {
         entry:
             %keys: bv16 = read_mem[bv16, le, align=2] 0x04000130:bv32
             write_mem[bv32, le, align=4] 0x04000130:bv32, 0:bv32
             ret
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let hardware = |addr, width: Width| {
         (addr == 0x04000130).then(|| arch_gba::hardware::Label(addr as u32, width.bits().div_ceil(8)).to_string())
     };

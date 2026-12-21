@@ -535,11 +535,11 @@ pub(super) fn build(
         // Inspect canonical calls, not just decoder redirects. A literal,
         // propagated operand or project resolution can also name a synthetic
         // binding and thereby import a modeled transfer.
-        if !d.static_only_reads && let Some((pe, _)) = &pe_calls && let Some(body) = d.functions.get(&root) {
-            d.static_only_reads = body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term))
+        if !d.graph.static_only_reads && let Some((pe, _)) = &pe_calls && let Some(body) = d.function(&root) {
+            d.graph.static_only_reads = body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term))
                 .any(|target| pe.synthetic_import(target.pc) && modeled(target));
         }
-        canonical_time.fetch_add(nanos(d.canonical_time), Ordering::Relaxed);
+        canonical_time.fetch_add(nanos(d.graph.canonical_time), Ordering::Relaxed);
         Ok(d)
     };
     let discover = |root| discover_scoped_root(root, None);
@@ -567,7 +567,7 @@ pub(super) fn build(
             .map(|row| Address::from(row.entry)).collect();
         let discover = |root| {
             let mut found = discover_scoped_root(root, Some(leaves[&root].end))?;
-            found.static_only_reads |= !static_targets.is_empty() && found.functions.get(&root).is_some_and(|body|
+            found.graph.static_only_reads |= !static_targets.is_empty() && found.function(&root).is_some_and(|body|
                 body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term)).any(|a| static_targets.contains(&a)));
             Ok(found)
         };

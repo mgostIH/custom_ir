@@ -313,8 +313,8 @@ fn trace_refutation_replays_and_keeps_the_selected_record() -> Result<(), String
         offset.and_then(|offset| code.get(offset..)).filter(|bytes| !bytes.is_empty())
             .map(|bytes| arch_x86::X86.lift(Window { address, bytes })).transpose()
     }, None, Tails::REFUSED, &ir_analysis::view::INSTRUCTION)?;
-    let f = &discovery.functions[&entry];
-    assert_eq!(discovery.provenance[&entry][&target][0].address.pc, 0x401152);
+    let f = discovery.bodies[&entry].function();
+    assert_eq!(discovery.bodies[&entry].provenance()[&target][0].address.pc, 0x401152);
     let mut host = Registers::default();
     let witness = &result["counterexample"];
     assert_eq!(witness["value_registers"], json!([0]));

@@ -65,7 +65,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         input.write_declared_dependencies(out, function, &effects[&function])?;
         function_summary(out, input, &layout, function, &effects[&function])?;
         if input.supplements.report_roots.is_some() {
-            let unsupported = input.discovery.diagnostics.iter().filter(|d| d.function == function
+            let unsupported = input.discovery.graph.diagnostics.iter().filter(|d| d.function == function
                 && d.kind == ir_analysis::discover::DiagnosticKind::UnsupportedInstruction).count();
             if unsupported != 0 { writeln!(out, "  Unsupported instruction sites: {unsupported}")?; }
             indexed::write_root_callees(out, input, function)?;
@@ -232,7 +232,7 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
         FrameContract::StrictFlatMemory => "no private frame isolation; native-width affine recovery only",
     };
     writeln!(out, "Brief {:?} — {view}; {} analyzed / {} discovered functions", input.module,
-        input.functions.len(), input.discovery.functions.len())?;
+        input.functions.len(), input.discovery.bodies.len())?;
     if !verbose {
         write!(out, "ABI {:?}; memory={memory}; frame={}; assume-aligned-loads={}",
             input.abi_name, frame_name(input.frame), input.supplements.assume_aligned_loads)?;
@@ -291,7 +291,7 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
     // A symbol query may admit a whole ELF's code extents. Show the ranges
     // containing analyzed entries, not thousands of unrelated literal pools.
     let mut relevant: Vec<_> = mappings.iter().filter(|map| {
-        input.functions.range(map.guest..).next().is_some_and(|(entry, _)| {
+        input.functions.first_at_or_after(map.guest).is_some_and(|entry| {
             entry.context == map.guest.context && entry.pc - map.guest.pc < map.len
         })
     }).collect();

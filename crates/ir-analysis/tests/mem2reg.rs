@@ -55,8 +55,18 @@ fn diamond_phi_preserves_surviving_source_identity() -> Result<(), String> {
             ret %result
     }")?;
     let map = sources(&before);
-    let mut after = before.clone();
-    let promoted = promote(&mut after, &map, &AAPCS)?;
+    let after = before.clone();
+    let product = promote(ir_passes::VerifiedBody::canonical(after, map.clone())?, &AAPCS)?;
+    use ir_passes::SiteStatus::{Elided, Preserved, Rewritten};
+    let slot = Site::Inst(BlockId(0), 1);
+    assert_eq!(product.sites.get(slot), Some(Preserved(slot)));
+    assert_eq!(product.sites.get(Site::Inst(BlockId(3), 0)), Some(Elided));
+    let result = Site::Inst(BlockId(3), 2);
+    let Some(Rewritten(Site::Inst(block, i))) = product.sites.get(result) else {
+        return Err("lost aliased pure result during cleanup".into());
+    };
+    assert_eq!(product.body.function().blocks[block.0 as usize].insts[i].op, Op::Binary(Binary::Add));
+    let (after, promoted) = product.body.into_parts();
     assert_eq!(memory_count(&after), 1);
     assert!(after.blocks.iter().any(|b| b.params.len() == 2 && b.params[0] == before.blocks[3].params[0]));
     let edges: Vec<_> = after.blocks.iter().flat_map(|b| b.term.edges()).map(|e| &e.args).collect();
@@ -102,8 +112,9 @@ fn loop_phis_and_existing_arguments_advance_in_parallel() -> Result<(), String> 
         exit:
             ret %x, %y, %left, %right
     }")?;
-    let mut after = before.clone();
-    assert!(promote(&mut after, &Provenance::new(), &AAPCS)?.is_empty());
+    let after = before.clone();
+    let (after, sources) = promote(ir_passes::VerifiedBody::canonical(after, Provenance::new())?, &AAPCS)?.body.into_parts();
+    assert!(sources.is_empty());
     assert_eq!(memory_count(&after), 0);
     let header = BlockId(after.blocks.iter().position(|b| b.params.len() == 5).ok_or("missing promoted loop phis")? as u32);
     let carried: Vec<_> = after.blocks.iter().find_map(|block| {
@@ -137,7 +148,7 @@ fn calls_capture_private_phi_arguments_before_resumption() -> Result<(), String>
             ret %result
     }")?;
     let mut after = before.clone();
-    promote(&mut after, &Provenance::new(), &AAPCS)?;
+    after = promote(ir_passes::VerifiedBody::canonical(after, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     assert_eq!(memory_count(&after), 0);
     let call = Exit::Call(Address { context: ContextId(0), pc: 0x2000 });
     for f in [&before, &after] {
@@ -165,8 +176,8 @@ fn retains_real_entry_read_but_promotes_a_disjoint_later_web() -> Result<(), Str
             ret %incoming, %after
     }")?;
     let map = sources(&before);
-    let mut after = before.clone();
-    let renumbered = promote(&mut after, &map, &AAPCS)?;
+    let after = before.clone();
+    let (after, renumbered) = promote(ir_passes::VerifiedBody::canonical(after, map.clone())?, &AAPCS)?.body.into_parts();
     assert_eq!(memory_count(&after), 1);
     let observed = renumbered.iter().find(|&(&site, _)| match site {
         Site::Inst(b, i) => matches!(after.blocks[b.0 as usize].insts[i].op, Op::ReadMem(_)),
@@ -188,7 +199,7 @@ fn refuses_ineligible_memory_webs() -> Result<(), String> {
         ("16", "write_mem[bv32, le, align=4] 0x1000:bv32, %slot", "read_mem[bv32, le, align=4]", "ret %reload"),
         ("16", "", "read_mem[bv32, le, align=4]", "trap[unimplemented]\n trap_exit[unimplemented]"),
     ] {
-        let mut f = parse(&format!("fn @untouched(%value: bv32) -> bv32 {{
+        let f = parse(&format!("fn @untouched(%value: bv32) -> bv32 {{
             entry:
                 %sp: bv32 = read_reg[13, bv32]
                 %slot: bv32 = sub %sp, {offset}:bv32
@@ -200,7 +211,8 @@ fn refuses_ineligible_memory_webs() -> Result<(), String> {
         }}"))?;
         let original = f.clone();
         let map = sources(&f);
-        assert_eq!(promote(&mut f, &map, &AAPCS)?, map);
+        let (f, result) = promote(ir_passes::VerifiedBody::canonical(f, map.clone())?, &AAPCS)?.body.into_parts();
+        assert_eq!(result, map);
         assert_eq!(f, original);
     }
     let mut f = parse("fn @partial(%set: bv1) -> bv32 {
@@ -216,7 +228,7 @@ fn refuses_ineligible_memory_webs() -> Result<(), String> {
             ret %reload
     }")?;
     let original = f.clone();
-    promote(&mut f, &Provenance::new(), &AAPCS)?;
+    f = promote(ir_passes::VerifiedBody::canonical(f, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     assert_eq!(f, original, "do not invent an entry value along an uninitialized edge");
     Ok(())
 }
@@ -236,7 +248,7 @@ fn strict_flat_view_cannot_drop_a_store_observed_by_an_unrelated_read() -> Resul
     let private = IrView::Clean { packs: Default::default(), private_stack: true };
     assert!(view::prepare(&f, &Provenance::new(), &AAPCS, FrameContract::StrictFlatMemory, private).is_err());
     let mut promoted = f.clone();
-    promote(&mut promoted, &Provenance::new(), &AAPCS)?;
+    promoted = promote(ir_passes::VerifiedBody::canonical(promoted, Provenance::new())?, &AAPCS)?.body.into_parts().0;
     assert_eq!(memory_count(&promoted), 1);
     assert_eq!(run(&f, &[word(0x1000)])?, run(&promoted, &[word(0x1000)])?);
     // The strict-flat execution observes the spill through a function input, which is
@@ -249,12 +261,12 @@ fn strict_flat_view_cannot_drop_a_store_observed_by_an_unrelated_read() -> Resul
 
 #[test]
 fn rejects_stale_source_indices_without_mutating_the_function() -> Result<(), String> {
-    let mut f = parse("fn @source() -> () { entry: ret }")?;
+    let f = parse("fn @source() -> () { entry: ret }")?;
     let original = f.clone();
     let mut map = sources(&f);
     let bundle = map[&Site::Term(BlockId(0))].clone();
     map.insert(Site::Inst(BlockId(0), 0), bundle);
-    assert!(promote(&mut f, &map, &AAPCS).expect_err("invalid provenance site").contains("out of bounds"));
+    assert!(ir_passes::VerifiedBody::canonical(f.clone(), map).expect_err("invalid provenance site").contains("out of bounds"));
     assert_eq!(f, original);
     Ok(())
 }

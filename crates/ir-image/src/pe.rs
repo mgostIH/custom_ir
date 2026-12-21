@@ -1574,11 +1574,11 @@ mod tests {
             image.decode_scoped(scope, at, &lifter)
         }, None, Tails::REFUSED)?;
         assert_eq!(decoded, [root, site(0x13)]);
-        assert_eq!(discovery.diagnostics, [Diagnostic {
+        assert_eq!(discovery.graph.diagnostics, [Diagnostic {
             function: root, source: site(0x13), target: None, kind: DiagnosticKind::ResidualIndirect,
         }]);
-        assert_eq!(discovery.functions.len(), 1);
-        let body = &discovery.functions[&root];
+        assert_eq!(discovery.bodies.len(), 1);
+        let body = discovery.bodies[&root].function();
         assert_eq!(body.blocks.len(), 1);
         assert!(matches!(body.blocks[0].term, Term::IndirectJump { .. }));
         let [jump] = discovery.indirect_jumps(root) else { return Err("expected one virtual tail".into()); };

@@ -200,7 +200,7 @@ pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: 
         // requires a matching, unchanged canonical block.
         matches && (!records_at(input, entry, block).any(|s| s.kind == r.kind && !std::ptr::eq(s, *r))
             || r.block == Some(block.0) && input.view == ir_analysis::view::IrView::Canonical
-                && input.discovery.functions.get(&entry)
+                && input.discovery.function(&entry)
                     .is_none_or(|f| f.blocks.len() == input.functions[&entry].blocks.len()))
     })
 }
@@ -231,7 +231,7 @@ fn indexed_call_matches(input: &Input<'_>, entry: Address, block: BlockId, tramp
 
     let discovery = input.discovery;
     let canonical_view = input.view == ir_analysis::view::IrView::Canonical;
-    let (canonical, sources) = match discovery.functions.get(&entry).zip(discovery.provenance.get(&entry)) {
+    let (canonical, sources) = match discovery.function(&entry).zip(discovery.source(&entry)) {
         Some(pair) => pair,
         None if canonical_view => (live, provenance),
         None => return false,
@@ -247,7 +247,7 @@ fn indexed_call_matches(input: &Input<'_>, entry: Address, block: BlockId, tramp
     let unchanged = canonical_view && canonical.blocks.len() == live.blocks.len() && origin == block;
     let uniquely_matched = || unique(live, provenance, source, &all_calls) == Some(block)
         && unique(canonical, sources, source, &all_calls) == Some(origin)
-        && sources.get(&Site::Term(origin)).is_some_and(|original| original.as_ptr() == bundle.as_ptr());
+        && sources.transfer(origin).is_some_and(|original| provenance.transfer(block) == Some(original));
     if !trampoline {
         return (unchanged && folded(origin) == direct) || uniquely_matched();
     }
@@ -576,7 +576,7 @@ fn preparations(
                 let term = &body.blocks[p].term;
                 let from = BlockId(p as u32);
                 if ranges.is_none_or(|r| r.reachable(from)
-                    && term.edges().enumerate().any(|(i, e)| index(e.block) == k && r.reachable_edge(body, from, i)))
+                    && term.edges().enumerate().any(|(i, e)| index(e.block) == k && r.reachable_edge(from, i)))
                 {
                     has_pred = true;
                     if matches!(term, Term::Call { .. }) && !call_preserves(input, entry, from, term, reg) {
@@ -717,7 +717,7 @@ impl<'a> Listing<'a, '_, '_> {
         let mut queued = vec![false; len];
         let mut work = VecDeque::new();
         let ranges = self.input.analysis.ranges.get(&self.entry);
-        let feasible = |n, edge| ranges.is_none_or(|r| r.reachable_edge(self.body, BlockId(n as u32), edge));
+        let feasible = |n, edge| ranges.is_none_or(|r| r.reachable_edge(BlockId(n as u32), edge));
         for reg in regs {
             let observed = observations.registers.and_then(|regs| regs.get(&reg)).copied().unwrap_or_default();
             live.fill(0);

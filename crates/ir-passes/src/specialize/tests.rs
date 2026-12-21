@@ -314,7 +314,8 @@ fn rolling_bytecode_is_static_but_accumulator_and_fallback_are_executable() -> R
         Budget { max_steps: 1, ..Default::default() }]
     {
         let mut r = crate::specialize(crate::SpecializationInput { function: &f, source: &Provenance::new(), bindings: &BTreeMap::new(), image: &image, budget, calls: None }, &crate::ObservationContract::canonical(MemoryContract::Normal, crate::HostBus::GenericBus))?;
-        crate::cleanup_with_sources(&mut r.function, &r.provenance, &r.observation)?;
+        let input = crate::VerifiedBody::new(r.function, r.provenance, &r.observation)?;
+        (r.function, r.provenance) = crate::cleanup_with_sources(input)?.transformed.body.into_parts();
         if budget.max_blocks == Budget::default().max_blocks && budget.max_ops == Budget::default().max_ops
             && budget.max_visits_per_block > 1 && budget.max_steps > 1
         {

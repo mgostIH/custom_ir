@@ -911,8 +911,8 @@ impl DivisionAudit {
             Tails::REFUSED,
             &ir_analysis::view::INSTRUCTION,
         )?;
-        if let Some(function) = phase.functions.remove(&root) {
-            self.phase = Some((function, phase.provenance.remove(&root).unwrap_or_default()));
+        if let Some(body) = phase.bodies.remove(&root) {
+            self.phase = Some(ir_analysis::CanonicalBody::unwrap_parts(body));
         }
         Ok(())
     }
@@ -1593,8 +1593,8 @@ fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(),
     checks.retain_phase(address, abi, &[], limits, &canonical, decode)?;
     assert!(!canonical.admitted_windows(address).is_empty());
     let sites = ordered_divisions(
-        &canonical.functions[&address],
-        &canonical.provenance[&address],
+        canonical.bodies[&address].function(),
+        canonical.bodies[&address].provenance(),
         &checks,
         16,
         &mut BranchReport::default(),
@@ -1646,15 +1646,16 @@ fn literal_mips_zero_tracks_the_real_fault_after_the_guard_folds() -> Result<(),
     })?;
     let mut checks = DivisionAudit::default();
     checks.collect(&mut unit, address);
-    let pass = ir_passes::TransformedBody::simplify(&unit.function, &unit.provenance)?;
+    let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
+    let pass = ir_passes::TransformedBody::simplify(&input)?;
     assert!(
-        !pass
-            .function
+        !pass.body
+            .function()
             .blocks
             .iter()
             .any(|b| matches!(b.term, Term::BranchIf { .. }))
     );
-    checks.phase = Some((pass.function, pass.provenance));
+    checks.phase = Some(pass.body.into_parts());
     let (function, source) = checks.phase.as_ref().expect("phase proof body");
     let sites = ordered_divisions(function, source, &checks, 16, &mut BranchReport::default());
     let [

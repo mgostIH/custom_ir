@@ -70,7 +70,7 @@ fn lift() -> Result<Function, String> {
     ))?;
     units.insert(
         POSTLUDE,
-        Lifted::new(function, BTreeMap::new(), 4),
+        Lifted::new(function, Default::default(), 4),
     );
     ir_passes::cfg::link(ENTRY, &units)
 }

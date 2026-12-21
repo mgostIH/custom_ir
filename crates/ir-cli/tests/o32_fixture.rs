@@ -38,7 +38,7 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
             };
             Vr4300.lift(Window { address: at, bytes }).map(Some)
         }, None)?;
-        let f = decoded.functions.get(&root).ok_or("missing dispatcher")?;
+        let f = decoded.function(&root).ok_or("missing dispatcher")?;
         let target = f.blocks.iter().find_map(|block| {
             if let Term::Call { target: Operand::Value(id), .. } = &block.term { Some(*id) } else { None }
         }).ok_or("compiler-generated jalr did not lift as a computed call")?;
@@ -48,16 +48,16 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
         // jalr. -O2 loads it directly into t9 (only the return link spills).
         assert_eq!(frame.slots.get(&(-12, Width::B32)).is_some_and(|s| !s.reads.is_empty() && !s.writes.is_empty()), spilled, "{f}");
 
-        let analysis = ir_analysis::analyze(&decoded.functions, &O32)?;
+        let analysis = ir_analysis::analyze(&decoded, &O32)?;
         let trampolines = BTreeMap::new();
         let trampolines = Evaluations::new(&trampolines, 16);
-        let known = |at| decoded.functions.contains_key(&at);
+        let known = |at| decoded.bodies.contains_key(&at);
         let check = |entry| {
             let context = Context { abi: &O32, image: None, entry: &known, entry_pc: &|pc| known(Address { context: MIPS, pc }),
                 trampolines: &trampolines, frame: analysis.frames.get(&entry), closed_writes: &analysis.closed_writes, returns: &|_| None,
                 indexed: &|_| None, constant: &|site| analysis.constant_accesses.get(&(entry, site)).map(|a| a.address),
                 dispatch_loads: None };
-            collect(&decoded.functions[&entry], &analysis.ranges[&entry], &context)
+            collect(decoded.bodies[&entry].function(), &analysis.ranges[&entry], &context)
         };
         let slot = Location::cell(address(symbol("slot").address()).pc, 4, true);
         let dispatcher = check(root);
@@ -69,7 +69,7 @@ fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box
         assert!(matches!(writer.site, Site::Inst(..)));
         assert_eq!((writer.location, writer.register, writer.conditions.stack_frame), (slot, RegId(4), spilled));
 
-        let setter = decoded.functions.get(&setter).ok_or("missing callback setter")?;
+        let setter = decoded.function(&setter).ok_or("missing callback setter")?;
         let mut narrow = setter.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.op == Op::Trunc(Width::B32));
         assert!(narrow.any(|truncate| setter.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(i.op, Op::WriteMem(access) if access.width == Width::B32) && i.args[1] == Operand::Value(truncate.results[0].id)

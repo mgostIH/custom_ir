@@ -141,13 +141,13 @@ impl Proofs<'_, '_> {
             }
             keep
         });
-        *provenance = std::mem::take(provenance).into_iter().filter_map(|(site, bundle)| {
+        *provenance = provenance.remap(|site| {
             let site = match site {
                 Site::Inst(at, i) => Site::Inst(ids.get(at.0 as usize).copied().flatten()?, i),
                 Site::Term(at) => Site::Term(ids.get(at.0 as usize).copied().flatten()?),
             };
-            Some((site, bundle))
-        }).collect();
+            Some(site)
+        });
         notes.retain(|note| live[note.original_block.0 as usize]);
         Ok(AppliedProofs { branches: notes, constants: self.constants })
     }
@@ -447,7 +447,9 @@ mod tests {
         let wrong_memory = Contract { ordinary_ram: true, ..contract };
         assert!(proof()?.apply(&mut matching, &mut applied_src, wrong_memory).is_err());
         let mut stale = src.clone();
-        Arc::make_mut(stale.get_mut(&site).ok_or("missing source site")?)[0].bytes[0] = 0x11;
+        let mut bytes = stale[&site].to_vec();
+        bytes[0].bytes[0] = 0x11;
+        stale.insert(site, Arc::from(bytes));
         let stale_before = stale.clone();
         assert_eq!(proof()?.apply(&mut matching, &mut stale, contract).err().as_deref(),
             Some("proof subject does not match the provenance"));

@@ -274,7 +274,7 @@ fn report_edges(out: &mut impl Write, discovery: &Discovery, names: &BTreeMap<Ad
     rows(out, omitted, ROWS, "    ", |out, (&(source, target), hits)| {
         writeln!(out, "    {} -> {}: {}", pc(source), pc(target), preview(hits, WITNESSES, |hit| hit.label(names)))
     })?;
-    let mut residuals: Vec<_> = discovery.diagnostics.iter()
+    let mut residuals: Vec<_> = discovery.graph.diagnostics.iter()
         .filter(|d| d.kind == DiagnosticKind::ResidualIndirect).collect();
     let dynamic_sources: BTreeSet<_> = admitted.into_iter().map(|(source, _)| source).collect();
     residuals.sort_by_key(|d| !dynamic_sources.contains(&d.source));
@@ -608,7 +608,7 @@ pub(super) fn run(
     )?;
     // Recorded evidence always refers to this exact, unprojected discovery
     // with its own PC provenance, regardless of report options or frame assumptions.
-    let module = Module { names: &program.names, functions: &discovered.functions, provenance: &discovered.provenance, diagnostics: &discovered.diagnostics };
+    let module = Module { names: &program.names, functions: &discovered, provenance: &discovered, diagnostics: &discovered.graph.diagnostics };
     let memory = MemoryReport::collect(&captures, &module, |address| program.entry_containing(address).is_some());
     let mappings = program.mappings();
     let image = Image {
@@ -693,8 +693,8 @@ use ir_report::{dossier::Input, dossier::Supplements};
             }
             Gba.lift(Window { address, bytes: &code[offset..] }).map(Some)
         }, None)?;
-        let module = Module { names: &BTreeMap::new(), functions: &discovered.functions,
-            provenance: &discovered.provenance, diagnostics: &[] };
+        let module = Module { names: &BTreeMap::new(), functions: &discovered,
+            provenance: &discovered, diagnostics: &[] };
         let mut index = memory_index(&module);
         let bus = Bus { write: true, bytes: 2, address: 0x0400_0016, value: 0 };
         let mut step = Step { address: Address { pc: ROM + 2, ..entry }, opcode: 0x8001,
@@ -781,12 +781,13 @@ use ir_report::{dossier::Input, dossier::Supplements};
             }
             Gba.lift(Window { address, bytes: &code[(address.pc - ROM) as usize..] }).map(Some)
         }, None, &observations.targets)?;
-        let Discovery { ref functions, ref provenance, .. } = discovery;
+        let functions = &discovery;
+        let provenance = &discovery;
         let frame = FrameContract::StrictFlatMemory;
         let analysis = analyze_with_readonly(functions, &AAPCS, 100_000, provenance, frame, &[])?;
         assert!(analysis.constant_accesses.is_empty(), "capture addresses must not become static facts");
         assert!(analysis.immutable_literals.is_empty(), "capture bytes are not a readonly declaration");
-        let module = Module { names: &names, functions, provenance, diagnostics: &discovery.diagnostics };
+        let module = Module { names: &names, functions, provenance, diagnostics: &discovery.graph.diagnostics };
         let memory = MemoryReport::collect(&captures, &module, |addr| entry_containing(addr).is_some());
         let digest = hex_digest(digest);
         let generate = || -> Result<Vec<u8>, String> {

@@ -43,7 +43,7 @@ pub mod specialization;
 pub mod timing;
 pub mod value;
 pub mod view;
-pub use body::{AnalysisContext, AnalyzedBody, AnalyzedModule, BodyError, BodyId, BodyView, CanonicalBody, CanonicalMap};
+pub use body::{AnalysisContext, AnalysisKey, BodyOrigin, LiftedBody, AnalyzedBody, AnalyzedModule, BodyError, BodyId, BodyView, CanonicalBody, CanonicalMap};
 pub use error::{AnalysisBudget, AnalysisError};
 pub use literal::ImmutableLiteral;
 pub use model::{
@@ -185,14 +185,14 @@ impl Analysis {
 /// constraint region; calls from outside that region get independent register-interface
 /// summaries, including observable field witnesses and address displacements. Each
 /// function's original SSA metadata and explicit parameter/result nodes are kept once.
-pub fn analyze(functions: &BTreeMap<Address, Function>, abi: &Abi<'_>) -> Result<Analysis, String> {
+pub fn analyze(functions: &dyn crate::body::BodyTable<Function>, abi: &Abi<'_>) -> Result<Analysis, String> {
     analyze_bounded(functions, abi, 100_000)
 }
 
 /// Bound the total nodes in the analysis graph, including local nodes and fresh call
 /// interface nodes. Exceeding the limit returns an error, not partial or conflated types.
 pub fn analyze_bounded(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     abi: &Abi<'_>,
     max_nodes: usize,
 ) -> Result<Analysis, String> {
@@ -208,9 +208,9 @@ pub fn analyze_bounded(
 /// Resolve evidence to guest addresses only when the caller provides provenance for
 /// these exact functions and instruction sites. Never reuse an L0 map for optimized L1.
 pub fn analyze_with_provenance(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     abi: &Abi<'_>,
-    provenance: &BTreeMap<Address, Provenance>,
+    provenance: &dyn crate::body::BodyTable<Provenance>,
 ) -> Result<Analysis, String> {
     analyze_with_options(
         functions,
@@ -223,10 +223,10 @@ pub fn analyze_with_provenance(
 
 /// Configure the stack-isolation assumption independently of provenance and graph budget.
 pub fn analyze_with_options(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     abi: &Abi<'_>,
     max_nodes: usize,
-    provenance: &BTreeMap<Address, Provenance>,
+    provenance: &dyn crate::body::BodyTable<Provenance>,
     frame_contract: frame::FrameContract,
 ) -> Result<Analysis, String> {
     analyze_with_readonly(functions, abi, max_nodes, provenance, frame_contract, &[])
@@ -236,10 +236,10 @@ pub fn analyze_with_options(
 /// naturally aligned reads that satisfy IR alignment and fit within a single declared
 /// immutable slice have a literal value. See [`ReadOnlyImage`] for range validation.
 pub fn analyze_with_readonly(
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     abi: &Abi<'_>,
     max_nodes: usize,
-    provenance: &BTreeMap<Address, Provenance>,
+    provenance: &dyn crate::body::BodyTable<Provenance>,
     frame_contract: frame::FrameContract,
     readonly: &[(u64, &[u8])],
 ) -> Result<Analysis, String> {

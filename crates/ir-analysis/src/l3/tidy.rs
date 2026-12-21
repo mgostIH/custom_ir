@@ -28,8 +28,8 @@ pub(super) fn retain_insts(
     block.insts.retain(|inst| {
         let keep = keep(old, inst);
         if !keep || old != new {
-            let bundle = sources.remove(&Site::Inst(id, old));
-            if keep && let Some(bundle) = bundle { sources.insert(Site::Inst(id, new), bundle); }
+            if keep { sources.copy_within(Site::Inst(id, old), Site::Inst(id, new)); }
+            sources.remove(&Site::Inst(id, old));
         }
         old += 1;
         new += usize::from(keep);
@@ -61,8 +61,8 @@ pub(super) fn clean(
 ) -> Result<(), String> {
     identities(f);
     loop {
-        let cleaned = ir_passes::cleanup_with_sources(f, source, &ir_passes::CANONICAL)?;
-        *source = cleaned.provenance;
+        let input = ir_passes::VerifiedBody::canonical(f.clone(), source.clone())?;
+        (*f, *source) = ir_passes::cleanup_with_sources(input)?.transformed.body.into_parts();
         if !identities(f) {
             prune_dead_reads(f, source);
             return Ok(());

@@ -118,15 +118,15 @@ fn explain_view(d: &Discovery, spec: &Source<'_>, frame: FrameContract,
     support: SupportInputs,
 ) -> Result<Explanation, String> {
     let Source { entry, abi, view, readonly, .. } = *spec;
-    let canonical = d.functions.get(&entry).ok_or("no lifted root function")?;
+    let canonical = d.function(&entry).ok_or("no lifted root function")?;
     let (function, source) = if d.is_declared(entry) {
         (canonical.clone(), Provenance::new())
     } else {
-        let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+        let source = d.source(&entry).ok_or("lifted root has no provenance map")?;
         view::prepare(canonical, source, abi, frame, view)?
     };
     let continuations = l3::continuations(&function, abi, frame, &support.inputs)?;
-    let discovery_limited = d.diagnostics.iter().any(|row| matches!(row.kind,
+    let discovery_limited = d.graph.diagnostics.iter().any(|row| matches!(row.kind,
         DiagnosticKind::BlockLimit | DiagnosticKind::FunctionLimit | DiagnosticKind::IndirectLimit
         | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted | ResolverStop::TargetLimit)));
     Ok(Explanation { entry, function, source, continuations, support, immutable_image_reads: !readonly.is_empty(), discovery_limited })

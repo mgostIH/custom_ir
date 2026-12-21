@@ -96,7 +96,10 @@ impl Users {
 #[derive(Debug)]
 pub struct ValueAnalysis {
     pub(super) definitions: FxHashMap<ValueId, (Width, Site)>,
-    pub(super) dominance: Vec<Range<usize>>,
+    pub(super) dominance: std::sync::Arc<[Range<usize>]>,
+    pub(super) edges: Vec<[super::branches::Arm; 2]>,
+    pub(super) casts: FxHashMap<ValueId, ValueId>,
+    pub(super) guards: Vec<super::branches::LocalGuard>,
     pub(super) order: Vec<usize>,
     pub(super) exits: Vec<Option<State>>,
     /// Call blocks whose callee never comes back: their continuation edge
@@ -124,11 +127,9 @@ impl ValueAnalysis {
         self.exits.get(block.0 as usize).is_some_and(Option::is_some)
     }
 
-    pub fn reachable_edge(&self, f: &Function, from: BlockId, index: usize) -> bool {
-        let block = from.0 as usize;
-        !self.ended[block] && self.exits[block].as_ref().is_some_and(|env| {
-            self.outgoing(f, block, env).nth(index).is_some_and(|(_, guard)| guard.is_some())
-        })
+    /// Arm index is in this body's original edge order, even for parallel edges.
+    pub fn reachable_edge(&self, from: BlockId, index: usize) -> bool {
+        self.edges.get(from.0 as usize).and_then(|row| row.get(index)).is_some_and(|edge| edge.feasible)
     }
 
     /// Whether `block` calls code that never comes back, so that its

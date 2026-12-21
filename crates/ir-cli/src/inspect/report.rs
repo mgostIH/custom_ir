@@ -121,8 +121,8 @@ fn diagnostic_kind(kind: &DiagnosticKind) -> (&'static str, Option<&str>) {
 
 pub(super) struct Module<'a> {
     pub names: &'a BTreeMap<Address, String>,
-    pub functions: &'a BTreeMap<Address, Function>,
-    pub provenance: &'a BTreeMap<Address, Provenance>,
+    pub functions: &'a dyn ir_analysis::body::BodyTable<Function>,
+    pub provenance: &'a dyn ir_analysis::body::BodyTable<Provenance>,
     pub diagnostics: &'a [Diagnostic],
 }
 
@@ -946,7 +946,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Machine
         let count = |body: &Function| body.blocks.iter().map(|block| block.insts.len()).sum::<usize>();
         for (&entry, body) in input.functions {
             writeln!(out, "  {} L1 ops: canonical {}, reported {}", pc(entry),
-                count(&input.discovery.functions[&entry]), count(body)).map_err(|error| error.to_string())?;
+                count(input.discovery.bodies[&entry].function()), count(body)).map_err(|error| error.to_string())?;
         }
     }
     let empty_names = BTreeMap::new();
@@ -958,7 +958,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Machine
             names: input.supplements.names.unwrap_or(&empty_names),
             functions: input.functions,
             provenance: input.provenance,
-            diagnostics: &input.discovery.diagnostics,
+            diagnostics: &input.discovery.graph.diagnostics,
         },
         input,
         target,

@@ -170,7 +170,7 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             observed_vptr_stability, initial_thunk: initial_thunk.map(|t| t.0), evaluations: Some(evaluations),
             products: products.filter(|_| exports.is_some()), ..Default::default() };
         let mut reload = |entry| {
-            let f = load(entry).ok()?.functions.remove(&entry)?;
+            let f = load(entry).ok()?.bodies.remove(&entry).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0)?;
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
         };

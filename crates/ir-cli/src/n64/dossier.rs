@@ -44,8 +44,8 @@ pub fn input<'a>(
         abi: &O32,
         image,
         discovery,
-        functions: &discovery.functions,
-        provenance: &discovery.provenance,
+        functions: discovery,
+        provenance: discovery,
         analysis,
         memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals,
@@ -103,7 +103,7 @@ pub fn write(
             .map(|(&entry, body)| Ok((entry, compare_saturation(body)?)))
             .collect::<Result<BTreeMap<_, _>, String>>()?),
         IrView::FactGuided => Some(input.functions.iter().map(|(&entry, body)| {
-            let canonical = &input.discovery.functions[&entry];
+            let canonical = input.discovery.bodies[&entry].function();
             let mut unconditional = canonical.clone();
             saturate(&mut unconditional)?;
             simplify(&mut unconditional)?;

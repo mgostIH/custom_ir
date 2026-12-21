@@ -1,6 +1,5 @@
 //! Loader byte admission shared by evaluation, inspection and checking.
 use ir_image::ImageBytes;
-use std::collections::BTreeMap;
 
 use crate::image_bytes::Image;
 use arch_common::Lifted;
@@ -57,7 +56,7 @@ pub(crate) fn unverified_instruction(bundle: ir_core::provenance::Bundle, len: u
                 term: Term::TrapExit(TrapReason::Unimplemented),
             }],
         },
-        BTreeMap::from([(IrSite::Inst(BlockId(0), 0), bundle.clone()), (IrSite::Term(BlockId(0)), bundle)]),
+        ir_core::provenance::Provenance::from([(IrSite::Inst(BlockId(0), 0), bundle.clone()), (IrSite::Term(BlockId(0)), bundle)]),
         len,
     )
 }

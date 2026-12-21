@@ -51,8 +51,8 @@ fn thumb_clean_uses_post_call_alignment_for_a_promoted_defender_spill() -> Resul
         };
         Gba.lift(Window { address, bytes }).map(Some)
     }, None)?;
-    let canonical = &discovered.functions[&ENTRY];
-    let origin = &discovered.provenance[&ENTRY];
+    let canonical = discovered.bodies[&ENTRY].function();
+    let origin = discovered.bodies[&ENTRY].provenance();
     let clean = |f, frame, private_stack| prepare(f, origin, &AAPCS, frame, IrView::Clean {
         packs: RulePacks::for_gba(), private_stack,
     });

@@ -69,10 +69,10 @@ fn project_edges_keep_the_fallback_and_annotations_only_label_evidence() -> Resu
         let end = (range.end - ROM) as usize;
         Gba.lift(Window { address, bytes: &IMAGE[start..end] }).map(Some)
     }, None)?;
-    assert!(!discovery.functions.contains_key(&external));
-    assert!(discovery.functions[&ENTRY].blocks.iter().any(|block| matches!(block.term, Term::BranchIf { .. })));
-    assert!(!discovery.functions[&ENTRY].blocks.iter().any(|block| matches!(block.term, Term::Call { .. })));
-    assert!(discovery.diagnostics.iter().any(|diag| diag.source == branch && diag.kind == DiagnosticKind::ResidualIndirect));
+    assert!(!discovery.bodies.contains_key(&external));
+    assert!(discovery.bodies[&ENTRY].function().blocks.iter().any(|block| matches!(block.term, Term::BranchIf { .. })));
+    assert!(!discovery.bodies[&ENTRY].function().blocks.iter().any(|block| matches!(block.term, Term::Call { .. })));
+    assert!(discovery.graph.diagnostics.iter().any(|diag| diag.source == branch && diag.kind == DiagnosticKind::ResidualIndirect));
     for (target, origin, kind) in [
         (local, TargetOrigin::Human, TargetKind::Branch),
         (external, TargetOrigin::Observed, TargetKind::Entry),
@@ -85,11 +85,11 @@ fn project_edges_keep_the_fallback_and_annotations_only_label_evidence() -> Resu
     }
 
     let frame = FrameContract::AbiPrivateLocals;
-    let analysis = analyze_with_readonly(&discovery.functions, &AAPCS, 100_000, &discovery.provenance, frame, &readonly)?;
+    let analysis = analyze_with_readonly(&discovery, &AAPCS, 100_000, &discovery, frame, &readonly)?;
     let input = Input {
         module: "offline project", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
         image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline cartridge", digest: Some(&project.manifest.sha1), mappings: &[], readonly: &readonly },
-        discovery: &discovery, view: IrView::Canonical, functions: &discovery.functions, provenance: &discovery.provenance,
+        discovery: &discovery, view: IrView::Canonical, functions: &discovery, provenance: &discovery,
         analysis: &analysis, memory: MemoryContract::Normal, frame, limits,
         supplements: Supplements { project: Some(&project), ..Supplements::default() },
     };

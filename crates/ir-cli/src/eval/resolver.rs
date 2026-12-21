@@ -65,8 +65,8 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             Tails::REFUSED,
         )
         .ok()
-        .and_then(|mut found| {
-            if found.diagnostics.iter().any(|d| {
+        .and_then(|found| {
+            if found.graph.diagnostics.iter().any(|d| {
                 d.function == entry
                     && !matches!(
                         d.kind,
@@ -77,8 +77,9 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             }) {
                 return None;
             }
-            let function = found.functions.remove(&entry)?;
-            let provenance = found.provenance.remove(&entry)?;
+            let body = found.bodies.get(&entry)?;
+            let function = body.verified().shared_function();
+            let provenance = body.shared_provenance();
             if function.blocks.iter().enumerate().any(|(id, block)| {
                 matches!(block.term, Term::Call { .. })
                     && (ir_analysis::extract::destination(&block.term).is_none()
@@ -88,7 +89,7 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             }) {
                 return None;
             }
-            Some(ResolvedFunction { function: Arc::new(function), provenance: Arc::new(provenance) })
+            Some(ResolvedFunction { function, provenance })
         });
         self.analysis.insert(entry, body.clone());
         body

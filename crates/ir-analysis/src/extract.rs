@@ -1659,7 +1659,7 @@ mod tests {
             }].into()),
             (signed_site, vec![SourceInst { address: source, bytes: Box::new([0; 4]) }].into()),
         ]);
-        let sliced = crate::specialization::slice(&f, &crate::value::analyze_verified(&f)?, &provenance)
+        let sliced = crate::specialization::slice(&f, &crate::value::analyze(&f)?, &provenance)
             .expect("reachable guarded slice");
         assert_eq!(sliced.canonical_blocks, [BlockId(0), BlockId(2)]);
 
@@ -1671,7 +1671,7 @@ mod tests {
             &Frame::default(),
             ExtractContext {
                 indexed: Vec::new(),
-                ranges: &crate::value::analyze_verified(&sliced.function)?,
+                ranges: &crate::value::analyze(&sliced.function)?,
                 immutable_literals: &BTreeMap::new(),
                 call_tokens: &CallTokens::default(),
                 canonical_blocks: Some(&sliced.canonical_blocks),

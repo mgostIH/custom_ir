@@ -196,7 +196,7 @@ pub fn overlapping_fields<O: Copy + Into<i128>, P>(fields: &Fields<O, P>) -> Vec
 
 fn collect<'a>(
     analysis: &'a Analysis,
-    functions: &'a BTreeMap<Address, Function>,
+    functions: &'a dyn crate::body::BodyTable<Function>,
     effects: &BTreeMap<Address, Effects>,
     seeds: &mut Vec<CellSeed>,
 ) -> (Vec<Memory<'a>>, BTreeSet<Node>, Vec<Affine>) {
@@ -730,7 +730,7 @@ fn clusters(memory: &[Memory<'_>]) -> Vec<Cluster> {
 /// a further absolute access.
 pub fn aggregate(
     analysis: &Analysis,
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     effects: &BTreeMap<Address, Effects>,
 ) -> Globals {
     aggregate_with_call_cells(analysis, functions, effects, None).0
@@ -740,7 +740,7 @@ pub fn aggregate(
 /// given. That grounding is optional evidence: `None` once the budget is exhausted.
 pub(crate) fn aggregate_with_call_cells(
     analysis: &Analysis,
-    functions: &BTreeMap<Address, Function>,
+    functions: &dyn crate::body::BodyTable<Function>,
     effects: &BTreeMap<Address, Effects>,
     call_budget: Option<&mut Budget>,
 ) -> (Globals, Option<CellGround>) {

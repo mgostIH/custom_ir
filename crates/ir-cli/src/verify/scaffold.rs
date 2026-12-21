@@ -83,8 +83,8 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
     let [entry] = selected.roots.as_slice() else { return Err("ambiguous scaffold entry".into()); };
     let discovered = ir_analysis::discover::discover(&[*entry], &arch_common::abi::AAPCS, cart.readonly(),
         ir_analysis::discover::Limits { max_functions: 1, ..Default::default() }, |a| cart.decode(a, &arch_gba::Gba), None)?;
-    let analysis = ir_analysis::analyze_with_readonly(&discovered.functions, &arch_common::abi::AAPCS, 100_000,
-        &discovered.provenance, ir_analysis::frame::FrameContract::AbiPrivateLocals, cart.readonly())?;
+    let analysis = ir_analysis::analyze_with_readonly(&discovered, &arch_common::abi::AAPCS, 100_000,
+        &discovered, ir_analysis::frame::FrameContract::AbiPrivateLocals, cart.readonly())?;
     let mut regions = Vec::new();
     let frame = analysis.frames.get(entry).ok_or("scaffold entry not decoded")?;
     let sp = 0x0300_7f00_u64;

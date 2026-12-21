@@ -562,7 +562,7 @@ mod tests {
                 indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
             };
             let mut facts = collect_dispatch(&body, &ranges, &cx, DispatchContext {
-                source: &BTreeMap::new(), preserves_entry_vptr: &|_| false,
+                source: &Default::default(), preserves_entry_vptr: &|_| false,
             });
             // The first table has a separate, ordinary constructor store. The
             // frame store is the only evidence for the unrelated table.
@@ -617,7 +617,7 @@ mod tests {
         let (owner, helper) = (at(0x4000), at(0x5000));
         let call_block = BlockId(0);
         let event = [SourceInst { address: owner, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]) }].into();
-        let source = BTreeMap::from([(owner, BTreeMap::from([
+        let source = BTreeMap::from([(owner, ir_core::provenance::Provenance::from([
             (Site::Inst(call_block, 7), event),
             (Site::Term(call_block), [SourceInst { address: owner, bytes: Box::new([0xe8, 0xfb, 0x0f, 0, 0]) }].into()),
         ]))]);

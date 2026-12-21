@@ -32,9 +32,9 @@ fn return_witnesses_survive_without_solver_queries_or_guards() -> Result<(), Str
         assert_eq!(address, source, "return witnesses are not independent roots");
         Gba.lift(Window { address, bytes: &[0x70, 0x47] }).map(Some) // bx lr
     }, Some(&mut resolver), &observed)?;
-    assert_eq!(found.functions.len(), 1);
-    assert!(matches!(found.functions[&source].blocks[0].term, Term::IndirectJump { .. }));
-    let [diag] = found.diagnostics.as_slice() else { panic!("{:?}", found.diagnostics) };
+    assert_eq!(found.bodies.len(), 1);
+    assert!(matches!(found.bodies[&source].function().blocks[0].term, Term::IndirectJump { .. }));
+    let [diag] = found.graph.diagnostics.as_slice() else { panic!("{:?}", found.graph.diagnostics) };
     assert_eq!((diag.source, diag.target, &diag.kind), (source, None, &DiagnosticKind::MachineReturn));
     assert_eq!(found.edges().len(), 2);
     for edge in found.edges() {
@@ -42,10 +42,10 @@ fn return_witnesses_survive_without_solver_queries_or_guards() -> Result<(), Str
         assert_eq!(edge.evidence, EdgeEvidence::ObservedReturn);
         assert!([arm_target, thumb_target].contains(&edge.target));
         let site = edge.analysis_site.expect("the original indirect jump survives");
-        assert_eq!(found.provenance[&source][&site][0].address, source);
+        assert_eq!(found.bodies[&source].provenance()[&site][0].address, source);
     }
-    let analysis = analyze(&found.functions, &AAPCS)?;
-    let effects = summarize(&found.functions, &analysis, &AAPCS)?;
+    let analysis = analyze(&found, &AAPCS)?;
+    let effects = summarize(&found, &analysis, &AAPCS)?;
     assert!(!effects[&source].unresolved_indirect);
     assert!(effects[&source].direct_callees.is_empty());
     Ok(())
@@ -69,8 +69,8 @@ fn linked_bx_from_modified_lr_still_reaches_the_resolver() -> Result<(), String>
         Gba.lift(Window { address, bytes: &halfword.to_le_bytes() }).map(Some)
     }, Some(&mut resolver), &ObservedTargets::default())?;
     assert_eq!(queries, [bx]);
-    assert!(found.diagnostics.iter().any(|d| d.source == bx && d.kind == DiagnosticKind::ResidualIndirect));
-    assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::MachineReturn));
+    assert!(found.graph.diagnostics.iter().any(|d| d.source == bx && d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(!found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::MachineReturn));
     Ok(())
 }
 
@@ -103,7 +103,7 @@ fn interwork_requires_preserved_link_payload_and_the_matching_mode_mask() -> Res
     let caller = parse("fn @parent() -> () { entry: call 1:bv32, 4096:bv32, next
         next: %after: bv32 = read_reg[1, bv32]
         ret }")?;
-    let analysis = analyze(&[(leaf,f.clone()), (parent,caller)].into(), &AAPCS)?;
+    let analysis = analyze(&BTreeMap::from([(leaf,f.clone()), (parent,caller)]), &AAPCS)?;
     assert!(!analysis.signatures[&leaf].outputs.contains_key(&RegId(1)));
     assert!(!analysis.signatures[&parent].inputs.contains_key(&RegId(1)));
     assert!(recover(&f, &Abi { return_address: ReturnAddress::None, ..AAPCS })?.machine_returns.is_empty());

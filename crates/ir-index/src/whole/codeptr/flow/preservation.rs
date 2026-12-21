@@ -100,14 +100,8 @@ pub fn resolve_frames(
         |entry| {
             let p = programs.get(&entry).ok_or("not a checked original")?;
             let mut d = Discovery::default();
-            d.functions.insert(entry, p.original().function().clone());
-            d.provenance.insert(
-                entry,
-                p.machine_body()
-                    .ok_or("missing machine source")?
-                    .provenance
-                    .clone(),
-            );
+            let source = p.machine_body().ok_or("missing machine source")?;
+            d.insert_standalone(entry, p.original().function().clone(), source.provenance.clone())?;
             Ok(d)
         },
     )?;

@@ -507,7 +507,7 @@ fn per_way_in(
         }
         let known = |arg: &Operand| ranges.operand(at, arg);
         let feasible = f.blocks[from].term.edges().enumerate()
-            .filter(|&(which, edge)| edge.block.0 as usize == block && ranges.reachable_edge(f, at, which));
+            .filter(|&(which, edge)| edge.block.0 as usize == block && ranges.reachable_edge(at, which));
         for (_, edge) in feasible {
             let mut taken = inst.clone();
             for arg in &mut taken.args {

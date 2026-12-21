@@ -145,7 +145,8 @@ impl Fixture {
                 arch_common::Lifted::new(body, provenance, 1)
             }))
         }, None).unwrap();
-        Self { functions: discovery.functions.clone(), provenance: discovery.provenance.clone(), discovery,
+        Self { functions: discovery.bodies.iter().map(|(&a, b)| (a, b.function().clone())).collect(),
+            provenance: discovery.bodies.iter().map(|(&a, b)| (a, b.provenance().clone())).collect(), discovery,
             view: self.view, placement: self.placement, readonly_contract: self.readonly_contract }
     }
 
@@ -1363,11 +1364,14 @@ fn remapped_computed_spill(source: &str, call_pc: Option<u64>, event: &str) -> F
     // Model substitution of the first call by a no-op summary, then fuse its continuation.
     caller.blocks[0].term = Term::Jump(continuation.clone());
     let image = ir_passes::ReadOnlyImage::new(&[]).unwrap();
-    let view = ir_passes::canonicalize(caller, &live.provenance[&ENTRY], &image, &ir_passes::CANONICAL).unwrap();
+    let input = ir_passes::VerifiedBody::canonical(caller.clone(), live.provenance[&ENTRY].clone()).unwrap();
+    let view = ir_passes::canonicalize(input, &image).unwrap();
     assert_eq!(view.terminators[0], BlockId(1));
-    let pc = view.provenance.get(&term(0)).and_then(|b| b.first()).map(|inst| inst.address);
+    let (body, source) = view.transformed.body.into_parts();
+    *caller = body;
+    let pc = source.get(&term(0)).and_then(|b| b.first()).map(|inst| inst.address);
     assert_eq!(pc, call_pc.map(address));
-    live.provenance.insert(ENTRY, view.provenance);
+    live.provenance.insert(ENTRY, source);
     live
 }
 
@@ -2135,7 +2139,7 @@ fn resident_candidate_reads_cross_wrappers_but_not_overwrites() {
             f.functions.insert(leaf, parse(&format!("fn @reader() -> bv{width} {{
                 entry: %f: bv{width} = read_reg[{reg}, bv{width}]\nret %f
             }}")).unwrap());
-            f.provenance.insert(CALLEE, BTreeMap::from([(term(0), Arc::from([SourceInst {
+            f.provenance.insert(CALLEE, ir_core::provenance::Provenance::from([(term(0), Arc::from([SourceInst {
                 address: CALLEE, bytes: Box::new([]),
             }]))]));
             let index = graph_index(abi, vec![{
@@ -2545,7 +2549,9 @@ taken:
 done:
     ret
 }").pc(term(1), 0x1010);
-    fixture.discovery.functions.insert(ENTRY, parse("fn @caller(%p: bv1, %target: bv64) -> () {
+    // SMT pruning removes `skipped`, remapping the computed call to block 1.
+    let bundle = &fixture.provenance[&ENTRY][&term(1)];
+    fixture.discovery.insert_standalone(ENTRY, parse("fn @caller(%p: bv1, %target: bv64) -> () {
 entry:
     br_if %p, taken, skipped
 skipped:
@@ -2554,10 +2560,7 @@ taken:
     call 0:bv32, %target, done
 done:
     ret
-}").unwrap());
-    // SMT pruning removes `skipped`, remapping the computed call to block 1.
-    let bundle = &fixture.provenance[&ENTRY][&term(1)];
-    fixture.discovery.provenance.insert(ENTRY, [(term(1), bundle.clone()), (term(2), bundle.clone())].into());
+}").unwrap(), [(term(1), bundle.clone()), (term(2), bundle.clone())].into()).expect("verified fixture");
     let index = observer_index(vec![
         {
             let mut fixture = PublishedSummary::fixture();
@@ -2592,7 +2595,13 @@ taken:
 done:
     ret
 }").pc(term(1), 0x1010);
-    fixture.discovery.functions.insert(ENTRY, parse("fn @caller(%p: bv1) -> () {
+    use ir_core::provenance::{ExitRole, MachineOrigin, SiteOrigin as Origin};
+    let origin = Origin::Original(MachineOrigin { window_address: address(0x1010), original_local_site: term(2), phase: 0 });
+    let live = fixture.provenance.get_mut(&ENTRY).unwrap();
+    live.set_origin(term(1), origin, Some(ExitRole::Call));
+    let mut canonical = Provenance::new();
+    canonical.copy_site(live, term(1), term(2));
+    fixture.discovery.insert_standalone(ENTRY, parse("fn @caller(%p: bv1) -> () {
 entry:
     br_if %p, taken, skipped
 skipped:
@@ -2601,9 +2610,7 @@ taken:
     call 0:bv32, 0x3000:bv64, done
 done:
     ret
-}").unwrap());
-    let bundle = fixture.provenance[&ENTRY][&term(1)].clone();
-    fixture.discovery.provenance.insert(ENTRY, [(term(2), bundle)].into());
+}").unwrap(), canonical).expect("verified fixture");
     let index = observer_index(vec![
         {
             let mut fixture = PublishedSummary::fixture();
@@ -3501,7 +3508,7 @@ next:
         address: address(0x3000),
         bytes: Box::from([0xeb, 0]),
     }]);
-    fixture.provenance.insert(address(0x3000), BTreeMap::from([(term(0), bundle.clone()), (term(1), bundle)]));
+    fixture.provenance.insert(address(0x3000), ir_core::provenance::Provenance::from([(term(0), bundle.clone()), (term(1), bundle)]));
     fixture.functions.insert(CALLEE, parse(
         "fn @leaf() -> () {\nentry:\nwrite_reg[17, bv1] 1:bv1\nwrite_reg[20, bv1] 0:bv1\nret\n}",
     ).unwrap());

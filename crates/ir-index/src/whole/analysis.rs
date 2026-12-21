@@ -135,8 +135,8 @@ pub(super) fn reload_uncached(
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Function, Option<Provenance>), String> {
     let mut found = load(entry).map_err(|e| format!("reloading {}: {e}", address(entry)))?;
-    let Some(f) = found.functions.remove(&entry) else {
-        for d in found.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
+    let Some(body) = found.bodies.remove(&entry) else {
+        for d in found.graph.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
             if d.kind == DiagnosticKind::IndirectAnalysisLimit {
                 item.analysis.machine.indirect_analysis_limits.push(d.source.into());
                 item.analysis.machine.indirect_analysis_limits.sort_unstable();
@@ -146,12 +146,14 @@ pub(super) fn reload_uncached(
         }
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
-    if found.static_only_reads != item.static_only_reads
-        || found.folded_writes.remove(&entry).unwrap_or_default() != item.folded_writes
-        || Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {
+    let f = body.function();
+    if found.graph.static_only_reads != item.static_only_reads
+        || body.folded_writes() != &item.folded_writes
+        || Footprint::of(f) != item.size || !direct_calls(f).eq(item.direct.iter().copied()) {
         return Err(format!("canonical discovery changed at {} between passes", address(entry)));
     }
-    Ok((f, found.provenance.remove(&entry)))
+    let (function, source) = ir_analysis::CanonicalBody::unwrap_parts(body);
+    Ok((function, Some(source)))
 }
 
 

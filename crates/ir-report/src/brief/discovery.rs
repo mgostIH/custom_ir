@@ -89,10 +89,10 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             | EdgeEvidence::ProjectHint { kind: TargetKind::Call | TargetKind::Entry, .. });
         target.record(edge.function, edge.source, Evidence::Transfer(edge.evidence));
     }
-    let mut diagnostics: Vec<_> = discovery.diagnostics.iter().filter(|diag| {
+    let mut diagnostics: Vec<_> = discovery.graph.diagnostics.iter().filter(|diag| {
         if let Some(roots) = roots {
             roots.contains(&diag.function) || diag.target.is_some_and(|target| {
-                roots.contains(&target) && !discovery.functions.contains_key(&target)
+                roots.contains(&target) && !discovery.bodies.contains_key(&target)
             })
         } else {
             // These diagnostics already have their own edge witnesses.
@@ -113,7 +113,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     writeln!(out, "\nDiscovery (observed = individual witnesses; exhaustiveness applies only to the resolver round; \
         repeated sites summarized, exact witnesses: --format dossier):")?;
     for (address, target) in targets {
-        let unavailable = target.entry_requested && !discovery.functions.contains_key(&address);
+        let unavailable = target.entry_requested && !discovery.bodies.contains_key(&address);
         write!(out, "  target ")?;
         named(out, input, address)?;
         if unavailable { write!(out, " (body unavailable)")?; }

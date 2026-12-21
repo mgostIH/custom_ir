@@ -342,7 +342,7 @@ fn record_globals(
                     if obs.index_kind == IndexKind::Value && !access.write
                         && access.stride > 0 && matches!(access.width, 32 | 64) && let (owner, Site::Inst(block, _)) = at {
                         access.index_register = fields::index_lane(&fs[&owner], block, obs.index);
-                        access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(&fs[&owner], block, obs.index)
+                        access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(block, obs.index)
                             .filter(|&bound| access.bounds.is_some_and(|(_, hi)| hi <= bound));
                     }
                     add(at, access);

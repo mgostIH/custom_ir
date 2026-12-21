@@ -219,17 +219,17 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         .filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
     if let Some(provenance) = input.provenance.get(&owner) {
-        let computed: BTreeSet<_> = input.discovery.provenance.get(&owner).into_iter().flat_map(|canonical| {
+        let computed: BTreeSet<_> = input.discovery.source(&owner).into_iter().flat_map(|canonical| {
             input.discovery.indirect_jumps(owner).iter()
                 .flat_map(|jump| jump.block.into_iter().chain(jump.residual))
-                .filter_map(|block| canonical.get(&Site::Term(block)).map(|bundle| bundle.as_ptr()))
+                .filter_map(|block| canonical.transfer(block))
         }).collect();
         for (site, bundle) in provenance {
             if let Site::Term(block) = site && let Some(first) = bundle.first()
                 && let Some(body) = input.functions.get(&owner).and_then(|f| f.blocks.get(block.0 as usize)) {
                 let call = match body.term {
                     Term::Call { .. } => true,
-                    Term::IndirectJump { .. } if computed.contains(&bundle.as_ptr()) => false,
+                    Term::IndirectJump { .. } if provenance.transfer(*block).is_some_and(|t| computed.contains(&t)) => false,
                     // A fixed fallthrough is not an indirect jump just because its
                     // destination was not linked into this function.
                     Term::IndirectJump { context: ir_core::ast::Operand::Imm(_), target: ir_core::ast::Operand::Imm(_) } => continue,

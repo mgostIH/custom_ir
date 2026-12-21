@@ -279,7 +279,7 @@ pub fn render_pseudo(
         (reads, registers)
     };
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
-    for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)
+    for diagnostic in input.discovery.graph.diagnostics.iter().filter(|d| selected(d.function)
         && (detailed || !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn | ir_analysis::discover::DiagnosticKind::MxcsrControlGuard))) {
         write!(out, "// {:?} at {} (function {}", diagnostic.kind,
             ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;

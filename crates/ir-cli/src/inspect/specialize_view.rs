@@ -91,8 +91,8 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     if discovery.is_declared(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared replacement".into());
     }
-    let f = discovery.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
-    let source = discovery.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
+    let f = discovery.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+    let source = discovery.source(&entry).ok_or("lifted root has no provenance map")?;
     let bindings = query.bindings(lifter)?;
     let merged;
     let ranges = if query.include_initial_data {
@@ -121,25 +121,26 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     // Both tracked transformations include dominator CSE and verified cleanup.
     for saturate in [false, true] {
         if saturate && !query.saturate { break; }
+        let input = ir_passes::VerifiedBody::new(residual.function, residual.provenance, &residual.observation)?;
         let cleanup = if saturate {
-            ir_passes::saturate_with_pack_sources(&mut residual.function, &residual.provenance,
-                &Default::default(), ir_passes::saturate::RulePacks::IDIOMS, &residual.observation)?
+            ir_passes::saturate_with_pack_sources(input, &Default::default(), ir_passes::saturate::RulePacks::IDIOMS)?
         } else if query.closed_image {
             // Eliminate stale commits at removed immutable reads and linked
             // call boundaries. Do not introduce any new image assumptions.
-            ir_passes::canonicalize(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?, &residual.observation)?
+            ir_passes::canonicalize(input, &ReadOnlyImage::new(&[])?)?
         } else {
-            ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance, &residual.observation)?
+            ir_passes::cleanup_with_sources(input)?
         };
-        residual.provenance = cleanup.provenance;
+        (residual.function, residual.provenance) = cleanup.transformed.body.into_parts();
         residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
     }
     let mut probe = ir_sat::probe::Stats::default();
     if query.probe || query.saturate {
         probe = ir_sat::probe::simplify(&mut residual.function, &mut residual.provenance, &residual.observation)?;
         if probe.proved != 0 {
-            let cleanup = ir_passes::cleanup_with_sources(&mut residual.function, &residual.provenance, &residual.observation)?;
-            residual.provenance = cleanup.provenance;
+            let input = ir_passes::VerifiedBody::new(residual.function, residual.provenance, &residual.observation)?;
+            let cleanup = ir_passes::cleanup_with_sources(input)?;
+            (residual.function, residual.provenance) = cleanup.transformed.body.into_parts();
             residual.blocks = cleanup.terminators.into_iter().map(|origin| residual.blocks[origin.0 as usize]).collect();
         }
     }
@@ -173,7 +174,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         writeln!(out, "// inline_leaves={}; inlined_calls={}; pruned_reads={}; forwarded_slots={}",
             query.inline_leaves, stats.inlined_calls, stats.pruned_reads, stats.forwarded_slots).map_err(io_error)?;
         if query.probe || query.saturate { crate::opt::write_probe(out, probe).map_err(io_error)?; }
-        for issue in discovery.diagnostics.iter().filter(|d| d.function == entry) {
+        for issue in discovery.graph.diagnostics.iter().filter(|d| d.function == entry) {
             writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
         }
         if matches!(format, Format::Text | Format::Ir) {
@@ -186,15 +187,14 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     // for specialization, strict pseudo or executable export.
     let display = format == Format::Pseudo && !strict && frame == FrameContract::AbiPrivateLocals;
     if display {
-        let normal = ir_passes::canonicalize(&mut residual.function, &residual.provenance, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
-        residual.provenance = normal.provenance;
+        let input = ir_passes::VerifiedBody::canonical(residual.function, residual.provenance)?;
+        (residual.function, residual.provenance) = ir_passes::canonicalize(input, &ReadOnlyImage::new(&[])?)?.transformed.body.into_parts();
     }
     let direct_calls = |body: &ir_core::ast::Function| -> std::collections::BTreeSet<_> {
         body.blocks.iter().filter_map(|block| ir_analysis::extract::destination(&block.term)).collect()
     };
     let calls = direct_calls(&residual.function);
-    let mut functions = BTreeMap::new();
-    let mut provenance = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
     let separate_names;
     let possible_self_call = calls.contains(&entry) || residual.function.blocks.iter().any(|b| {
         matches!(b.term, ir_core::ast::Term::Call { .. }) && ir_analysis::extract::destination(&b.term).is_none()
@@ -208,20 +208,19 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
             key != entry && !calls.contains(&key) && !generic_calls.contains(&key)
         }).expect("finite L1 leaves an unused analysis key");
         let key = Address { pc, ..entry };
-        functions.insert(entry, f.clone());
-        provenance.insert(entry, source.clone());
+        bodies.insert(entry, discovery.bodies[&entry].clone());
         separate_names = names.cloned().unwrap_or_default().into_iter()
             .chain([(key, name.clone()), (entry, name.clone())]).collect();
         (key, Some(&separate_names), Some((key, entry)))
     } else { (entry, names, None) };
-    functions.insert(render_entry, residual.function);
-    provenance.insert(render_entry, residual.provenance);
+    let product = ir_passes::VerifiedBody::new(residual.function, residual.provenance, &residual.observation)?;
+    bodies.insert(render_entry, std::sync::Arc::new(ir_analysis::CanonicalBody::standalone(render_entry, product)));
     let report_roots = [render_entry];
-    let mut module_view = PreparedModule { functions: Cow::Owned(functions), provenance: Cow::Owned(provenance) };
+    let mut module_view = PreparedModule { bodies: Cow::Owned(bodies) };
     let proofs = smt_prune.then(|| super::smt_prune::prepare(&mut module_view, abi, IrView::Canonical,
         FrameContract::StrictFlatMemory, &[], Some(&report_roots), false)).transpose()?;
-    let functions = module_view.functions.as_ref();
-    let provenance = module_view.provenance.as_ref();
+    let functions = &module_view;
+    let provenance = &module_view;
     // Do not feed entry-only bytes or the original CFG's computed-transfer
     // evidence back into render-time analyses of the residual site IDs.
     let analysis = ir_analysis::module::analyze_observed(functions, abi, 100_000, provenance, frame, &residual.observation)
@@ -255,7 +254,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         "pruned_reads":stats.pruned_reads, "forwarded_slots":stats.forwarded_slots,
         "probe":(query.probe || query.saturate).then(|| crate::opt::probe_json(probe)),
         "block_origins":residual.blocks,
-        "discovery_diagnostics":discovery.diagnostics.iter().filter(|d| d.function == entry).map(|d| json!({
+        "discovery_diagnostics":discovery.graph.diagnostics.iter().filter(|d| d.function == entry).map(|d| json!({
             "kind":format!("{:?}",d.kind),"source":format!("{:#x}",d.source.pc),"context":d.source.context.0,
         })).collect::<Vec<_>>(),
     });

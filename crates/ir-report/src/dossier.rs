@@ -152,8 +152,8 @@ pub struct Input<'a> {
     pub image: Image<'a>,
     pub discovery: &'a Discovery,
     pub view: IrView,
-    pub functions: &'a BTreeMap<Address, Function>,
-    pub provenance: &'a BTreeMap<Address, Provenance>,
+    pub functions: &'a dyn ir_analysis::body::BodyTable<Function>,
+    pub provenance: &'a dyn ir_analysis::body::BodyTable<Provenance>,
     pub analysis: &'a Analysis,
     pub memory: MemoryContract,
     pub frame: FrameContract,
@@ -166,7 +166,7 @@ impl Input<'_> {
     pub fn write_mxcsr_guards(&self, out: &mut impl Write) -> io::Result<()> {
         let mut functions = std::collections::BTreeSet::new();
         let mut sites = 0;
-        for d in &self.discovery.diagnostics {
+        for d in &self.discovery.graph.diagnostics {
             if d.kind == DiagnosticKind::MxcsrControlGuard
                 && self.supplements.report_roots.is_none_or(|roots| roots.contains(&d.function))
             {
@@ -255,7 +255,7 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     for edge in input.discovery.edges() {
         write_edge(out, input, edge)?;
     }
-    let mut diagnostics: Vec<_> = input.discovery.diagnostics.iter().collect();
+    let mut diagnostics: Vec<_> = input.discovery.graph.diagnostics.iter().collect();
     diagnostics.sort_unstable();
     for diagnostic in diagnostics {
         write_diagnostic(out, diagnostic)?;
@@ -355,9 +355,9 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             "indirect_targets_per_exit": input.limits.max_indirect_targets,
         },
         "discovery_counts": {
-            "functions": input.discovery.functions.len(),
+            "functions": input.discovery.bodies.len(),
             "edges": input.discovery.edges().len(),
-            "diagnostics": input.discovery.diagnostics.len(),
+            "diagnostics": input.discovery.graph.diagnostics.len(),
         },
         "analyzed_functions": input.functions.len(),
         "supplements": {
@@ -371,8 +371,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
 
 fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) -> io::Result<()> {
     // Static targets of a canonical computed call are independent callees, not local jumps.
-    let computed_call = matches!(edge.analysis_site, Some(Site::Term(block)) if input.discovery.functions
-        .get(&edge.function).and_then(|f| f.blocks.get(block.0 as usize))
+    let computed_call = matches!(edge.analysis_site, Some(Site::Term(block)) if input.discovery.function(&edge.function).and_then(|f| f.blocks.get(block.0 as usize))
         .is_some_and(|b| matches!(b.term, Term::Call { .. })));
     let (evidence, transfer, certainty, scope, exhaustive) = match edge.evidence {
         EdgeEvidence::Direct => ("direct", "call", "static_target", "original_transfer", None),
@@ -407,10 +406,10 @@ fn write_edge(out: &mut impl Write, input: &Input<'_>, edge: &DiscoveredEdge) ->
         "window": address(edge.window),
         "window_site": site(edge.site),
         "canonical_site": edge.analysis_site.map(|where_| {
-            sited(input.discovery.provenance.get(&edge.function), where_)
+            sited(input.discovery.source(&edge.function), where_)
         }),
         "target": address(edge.target),
-        "target_is_discovered_function_entry": input.discovery.functions.contains_key(&edge.target),
+        "target_is_discovered_function_entry": input.discovery.bodies.contains_key(&edge.target),
         "transfer": transfer,
         "evidence": evidence,
         "certainty": certainty,

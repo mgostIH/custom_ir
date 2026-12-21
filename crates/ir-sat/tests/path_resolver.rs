@@ -290,11 +290,11 @@ fn guarded_rom_window_closes_a_switch_after_static_analysis_gives_up() -> Result
         }, solver.then_some(&mut resolver as &mut dyn IndirectResolver))?;
         let sat_targets: Vec<_> = found.edges().iter().filter(|edge| edge.evidence == EdgeEvidence::SatExhaustive)
             .map(|edge| edge.target).collect();
-        let residual = found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
+        let residual = found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
         if solver && !missing_case {
-            assert!(!residual, "{:?}", found.diagnostics);
+            assert!(!residual, "{:?}", found.graph.diagnostics);
             assert_eq!(sat_targets, SWITCH_CASES);
-            assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectAnalysisLimit));
+            assert!(!found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectAnalysisLimit));
         } else {
             assert!(residual);
             assert!(sat_targets.is_empty(), "an incomplete or invalid table must not add edges");
@@ -315,9 +315,9 @@ fn discovery_reports_a_solver_stop_without_claiming_completeness() -> Result<(),
             Ok(None)
         }
     }, Some(&mut resolver))?;
-    assert!(found.diagnostics.iter().any(|d| d.function == ENTRY
-        && d.kind == DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted)), "{:?}", found.diagnostics);
-    assert!(found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect));
+    assert!(found.graph.diagnostics.iter().any(|d| d.function == ENTRY
+        && d.kind == DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted)), "{:?}", found.graph.diagnostics);
+    assert!(found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect));
     assert!(!found.edges().iter().any(|edge| edge.evidence == EdgeEvidence::SatExhaustive));
     Ok(())
 }
@@ -380,12 +380,12 @@ fn sat_closure_rechecks_targets_the_static_pass_admitted() -> Result<(), String>
         assert!(static_first, "the partial static lookup must admit the first entry: {:?}", found.edges());
         let sat_targets: Vec<_> = found.edges().iter().filter(|e| e.evidence == EdgeEvidence::SatExhaustive)
             .map(|e| e.target).collect();
-        let residual = found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
+        let residual = found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect);
         if unsupported {
-            assert!(residual, "{:?}", found.diagnostics);
+            assert!(residual, "{:?}", found.graph.diagnostics);
             assert!(sat_targets.is_empty(), "{sat_targets:?}");
         } else {
-            assert!(!residual, "{:?}", found.diagnostics);
+            assert!(!residual, "{:?}", found.graph.diagnostics);
             assert_eq!(sat_targets, SWITCH_CASES);
         }
     }
@@ -434,26 +434,29 @@ fn a_transfer_on_an_infeasible_path_counts_as_resolved() -> Result<(), String> {
         )?;
         Ok(Some(Lifted::new(function, Default::default(), 2)))
     }, Some(&mut resolver as &mut dyn IndirectResolver))?;
-    assert!(!found.diagnostics.iter().any(|d| matches!(d.kind,
+    assert!(!found.graph.diagnostics.iter().any(|d| matches!(d.kind,
         DiagnosticKind::ResidualIndirect | DiagnosticKind::ReadOnlyBytesUnavailable | DiagnosticKind::IndirectAnalysisLimit)),
-        "the fast query's failure is not an incomplete edge once SAT proves the transfer dead: {:?}", found.diagnostics);
-    let dead: Vec<_> = found.dead_transfers.iter().copied().collect();
+        "the fast query's failure is not an incomplete edge once SAT proves the transfer dead: {:?}", found.graph.diagnostics);
+    let dead: Vec<_> = found.graph.dead_transfers.iter().copied().collect();
     let [(function, block)] = dead[..] else {
         return Err(format!("expected one dead transfer, got {dead:?}"));
     };
     assert_eq!(function, ENTRY);
-    assert!(matches!(found.functions[&ENTRY].blocks[block.0 as usize].term, Term::IndirectJump { .. }));
+    assert!(matches!(found.bodies[&ENTRY].function().blocks[block.0 as usize].term, Term::IndirectJump { .. }));
 
-    let analysis = ir_analysis::analyze(&found.functions, &AAPCS)?;
+    let analysis = ir_analysis::analyze(&found, &AAPCS)?;
+    let (function, source) = ir_analysis::CanonicalBody::unwrap_parts(found.bodies[&ENTRY].clone());
+    let functions = BTreeMap::from([(ENTRY, function)]);
+    let sources = BTreeMap::from([(ENTRY, source)]);
     let unresolved = |dead| -> Result<(bool, bool), String> {
         let transfers = effects::Transfers { incomplete: BTreeSet::new(), dead, ..Default::default() };
         let region = effects::summarize_region(
-            &found.functions, &analysis, &AAPCS, &BTreeMap::new(), &transfers, &found.provenance, Default::default(),
+            &functions, &analysis, &AAPCS, &BTreeMap::new(), &transfers, &sources, Default::default(),
         )?;
         let effects = &region.effects[&ENTRY];
         Ok((effects.unresolved_indirect, effects.register_observer))
     };
-    assert_eq!(unresolved(found.dead_transfers.clone())?, (false, false));
+    assert_eq!(unresolved(found.graph.dead_transfers.clone())?, (false, false));
     assert_eq!(unresolved(BTreeSet::new())?, (true, true), "without the proof the exit stays unresolved and opaque");
     Ok(())
 }

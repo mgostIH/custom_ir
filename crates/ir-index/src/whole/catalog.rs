@@ -167,9 +167,9 @@ impl CatalogEntry {
     fn failed(&mut self, why: String) { self.analysis.failure = Some(why); }
 
     fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, abi: &Abi<'_>) {
-        self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
-        self.dead = found.dead_transfers.range((entry, BlockId(0))..=(entry, BlockId(u32::MAX))).map(|&(_, b)| b).collect();
-        let Some(f) = found.functions.get(&entry) else {
+        self.diagnostics.extend(found.graph.diagnostics.iter().filter(|d| d.function == entry).cloned());
+        self.dead = found.graph.dead_transfers.range((entry, BlockId(0))..=(entry, BlockId(u32::MAX))).map(|&(_, b)| b).collect();
+        let Some(f) = found.function(&entry) else {
             self.failed("no canonical function body".into());
             return;
         };
@@ -287,7 +287,6 @@ const DISCOVERY_AHEAD_BYTES: usize = 256 << 20;
 /// in-order steps (cache, admission) take it.
 struct Prefetched {
     found: Result<Discovery, String>,
-    body: Option<Arc<Function>>,
     item: CatalogEntry,
     /// The body's cache artifact, encoded off the in-order loop.
     encoded: Option<cache::Encoded>,
@@ -303,25 +302,26 @@ fn catalog_entry(
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
     let mut found = load(entry);
-    let mut body = None;
     let mut encoded = None;
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
-        item.static_only_reads = found.static_only_reads;
-        if let Some(writes) = found.folded_writes.remove(&entry) { item.folded_writes = writes; }
+        item.static_only_reads = found.graph.static_only_reads;
+        if let Some(body) = found.bodies.get(&entry) { item.folded_writes.clone_from(body.folded_writes()); }
         if item.analysis.failure.is_none() {
-            item.admitted_windows = found.take_admitted_windows(entry);
+            item.admitted_windows = found.admitted_windows(entry).to_vec();
             let redirects = &mut item.analysis.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
                 (call.source.into(), call.linked_target.into(), call.original_target.into())));
             redirects.sort_unstable();
             redirects.dedup();
         }
-        if item.analysis.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+        if item.analysis.failure.is_none() && let Some(body) = found.bodies.get(&entry) {
+            let f = body.function();
             if guarded.image.is_some() {
                 item.data_literals = crate::numeric::data_literals(f,guarded.abi);
             }
-            if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
+            if guarded.image.is_some() && !found.is_declared(entry) {
+                let source = body.provenance();
                 let start = Instant::now();
                 item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(f, guarded.abi, contract, source, &|_, _| None, guard_dispatch));
                 if let Some(body) = &mut item.flow && !body.extents.is_empty()
@@ -340,19 +340,17 @@ fn catalog_entry(
                     (matches!(b.term,Term::Call { .. }) &&
                         (destination(&b.term).is_none() || item.code_discovery.folded_call(block))).then_some(block.0)
                 }).collect();
-                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}\n{:?}", found.provenance.get(&entry),item.folded_writes).as_bytes()));
+                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}\n{:?}", found.source(&entry),item.folded_writes).as_bytes()));
             }
             if let Some(limit) = encode {
-                encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry), limit));
+                encoded = Some(cache::Encoded::new(f, found.source(&entry), limit));
             }
             let start = Instant::now();
-            let f = Arc::new(found.functions.remove(&entry).expect("body used to build the catalog"));
-            item.guarded = specialization::Catalog::inspect_shared(&f, guarded.abi);
-            body = Some(f);
+            item.guarded = specialization::Catalog::inspect_shared(&body.verified().shared_function(), guarded.abi);
             item.times.abstract_analysis += start.elapsed();
         }
     }
-    Prefetched { found, body, item, encoded, elapsed: start.elapsed() }
+    Prefetched { found, item, encoded, elapsed: start.elapsed() }
 }
 
 /// Discovery on worker threads ahead of the in-order catalog loop: the loop
@@ -593,7 +591,7 @@ fn catalog_loop(
                     if item.analysis.failure.is_some() || (item.direct.is_empty() && !item.analysis.machine.local_unresolved) { continue; }
                     let start = Instant::now();
                     let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
-                        .or_else(|| load(a).ok()?.functions.remove(&a));
+                        .or_else(|| load(a).ok()?.bodies.remove(&a).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0));
                     item.times.lift += start.elapsed();
                     let Some(body) = body else { continue };
                     let start = Instant::now();
@@ -616,14 +614,14 @@ fn catalog_loop(
             },
             None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, guard_dispatch, digests, None),
         };
-        let Prefetched { found, body, mut item, encoded, elapsed } = prefetched;
+        let Prefetched { found, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
         match found {
             // A callee the image holds no bytes for (an import bound outside it, a
             // constant that is no code address) is an external target of its
             // callers' edges, not a function whose analysis failed.
-            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && body.is_none() && !found.functions.contains_key(&entry)
-                && found.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
+            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && !found.bodies.contains_key(&entry)
+                && found.graph.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
             {
                 external += 1;
                 while admitted.len() - external < limits.max_functions && let Some(callee) = refused.pop_front() {
@@ -635,7 +633,7 @@ fn catalog_loop(
                 continue;
             }
             Ok(found) => {
-                if let Some(f) = body.as_deref() {
+                if item.analysis.failure.is_none() && let Some(f) = found.function(&entry) {
                     if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
                         && !item.static_only_reads
                         && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn
@@ -644,7 +642,7 @@ fn catalog_loop(
                     }
                     item.canonical = match encoded {
                         Some(encoded) => cache.store_encoded(encoded),
-                        None => cache.store(f, found.provenance.get(&entry)),
+                        None => cache.store(f, found.source(&entry)),
                     };
                     if item.canonical.is_none() {
                         let start = Instant::now();
@@ -700,7 +698,7 @@ fn catalog_loop(
                 || !item.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect) { continue; }
             let start = Instant::now();
             let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
-                .or_else(|| load(entry).ok()?.functions.remove(&entry));
+                .or_else(|| load(entry).ok()?.bodies.remove(&entry).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0));
             item.times.lift += start.elapsed();
             let Some(f) = body else { continue };
             let start = Instant::now();

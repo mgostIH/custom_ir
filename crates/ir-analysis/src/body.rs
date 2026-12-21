@@ -1,4 +1,39 @@
 //! Verified bodies, analysis contexts, and owner-scoped views of module analysis facts.
+//!
+//! Only module analysis can lend facts, and only for the life of its owner.
+//! ```compile_fail
+//! use ir_analysis::body::{AnalyzedBody, CanonicalBody};
+//! fn skip_analysis(body: CanonicalBody) -> AnalyzedBody<'static> { body.into() }
+//! ```
+//! ```compile_fail
+//! use ir_analysis::body::AnalyzedBody;
+//! fn leak<'a>(body: AnalyzedBody<'a>) -> AnalyzedBody<'static> { body }
+//! ```
+//! ```compile_fail
+//! use ir_analysis::body::CanonicalBody;
+//! use ir_core::provenance::Provenance;
+//! fn replace(body: &mut CanonicalBody, p: Provenance) { body.provenance = p; }
+//! ```
+//! ```compile_fail
+//! use ir_analysis::body::{CanonicalBody, LiftedBody};
+//! fn promote(declared: CanonicalBody) -> LiftedBody { declared.into() }
+//! ```
+//! ```compile_fail
+//! use ir_analysis::body::LiftedBody;
+//! fn bypass(raw: ir_core::ast::Function) -> LiftedBody { raw.into() }
+//! ```
+//! ```
+//! use ir_analysis::body::{AnalyzedBody, AnalyzedModule, BodyOrigin, CanonicalBody, LiftedBody};
+//! use ir_core::{ast::Function, provenance::{Address, Provenance}};
+//! fn borrow(m: &AnalyzedModule, at: Address) -> Option<AnalyzedBody<'_>> { m.analyzed_body(at) }
+//! fn retain<'a>(view: AnalyzedBody<'a>) -> AnalyzedBody<'a> { view }
+//! fn source(body: &CanonicalBody) -> &Provenance { body.provenance() }
+//! fn declared(at: Address, f: Function) -> Result<(), ir_analysis::BodyError> {
+//!     assert_eq!(CanonicalBody::declared(at, f)?.origin(), BodyOrigin::Declared);
+//!     Ok(())
+//! }
+//! fn lift(decoded: LiftedBody) -> CanonicalBody { decoded.into_canonical() }
+//! ```
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
@@ -198,6 +233,7 @@ impl BodyId {
         address: Address,
         function: &Function,
         provenance: &Provenance,
+        metadata: &BodyMetadata,
         explicit_map: Option<&BTreeMap<ValueId, ValueId>>,
     ) -> ([u8; 20], Self) {
         let mut h = Sha1::new();
@@ -206,6 +242,13 @@ impl BodyId {
         {
             let mut hasher = Sha1Hasher(h);
             function.hash(&mut hasher);
+            metadata.origin.hash(&mut hasher);
+            metadata.windows.hash(&mut hasher);
+            metadata.folded_writes.hash(&mut hasher);
+            metadata.static_only_reads.hash(&mut hasher);
+            metadata.observation.descriptor().hash(&mut hasher);
+            provenance.records().count().hash(&mut hasher);
+            for record in provenance.records() { record.hash(&mut hasher); }
             h = hasher.0;
         }
         h.update_u64(provenance.len() as u64);
@@ -371,14 +414,123 @@ impl CanonicalMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum BodyOrigin { Decoded, Declared, Standalone }
+
+#[derive(Debug, Eq, PartialEq)]
+struct BodyMetadata {
+    origin: BodyOrigin,
+    observation: ObservationContract,
+    windows: Vec<(Address, u64)>,
+    folded_writes: BTreeMap<Site, ValueId>,
+    static_only_reads: bool,
+}
+
+/// The verified output of machine discovery. There is deliberately no public
+/// constructor from IR, site annotations, or a declaration.
+pub struct LiftedBody {
+    address: Address,
+    verified: OwnedVerifiedFunction,
+    provenance: Provenance,
+    metadata: BodyMetadata,
+}
+
+impl LiftedBody {
+    pub(crate) fn decoded(address: Address, body: ir_passes::VerifiedBody, windows: Vec<(Address, u64)>,
+        folded_writes: BTreeMap<Site, ValueId>, static_only_reads: bool) -> Self {
+        let (verified, provenance, observation) = body.into_verified();
+        Self { address, verified, provenance, metadata: BodyMetadata {
+            origin: BodyOrigin::Decoded, observation, windows, folded_writes, static_only_reads,
+        } }
+    }
+
+    pub fn into_canonical(self) -> CanonicalBody {
+        CanonicalBody::assemble(self.address, self.verified, self.provenance, self.metadata, None)
+            .expect("an identity map cannot mismatch its own verified body")
+    }
+}
+
+pub type BodyMap = BTreeMap<Address, std::sync::Arc<CanonicalBody>>;
+
+/// Read-only, zero-copy projections used by generic IR consumers. Raw IR
+/// maps remain valid inputs; a body map never projects mutable references.
+pub trait BodyTable<T> {
+    fn get(&self, address: &Address) -> Option<&T>;
+    fn iter(&self) -> TableIter<'_, T>;
+    fn first_at_or_after(&self, address: Address) -> Option<&Address>;
+}
+
+pub enum TableIter<'a, T> {
+    Raw(std::collections::btree_map::Iter<'a, Address, T>),
+    Bodies(std::collections::btree_map::Iter<'a, Address, std::sync::Arc<CanonicalBody>>, fn(&CanonicalBody) -> &T),
+}
+
+impl<'a, T> Iterator for TableIter<'a, T> {
+    type Item = (&'a Address, &'a T);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Raw(iter) => iter.next(),
+            Self::Bodies(iter, project) => iter.next().map(|(a, body)| (a, project(body))),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self { Self::Raw(iter) => iter.size_hint(), Self::Bodies(iter, _) => iter.size_hint() }
+    }
+}
+impl<T> ExactSizeIterator for TableIter<'_, T> {}
+
+impl<T> BodyTable<T> for BTreeMap<Address, T> {
+    fn get(&self, a: &Address) -> Option<&T> { self.get(a) }
+    fn iter(&self) -> TableIter<'_, T> { TableIter::Raw(self.iter()) }
+    fn first_at_or_after(&self, address: Address) -> Option<&Address> { self.range(address..).next().map(|(a, _)| a) }
+}
+
+macro_rules! projection {
+    ($owner:ty, $value:ty, $project:ident) => {
+        impl BodyTable<$value> for $owner {
+            fn get(&self, a: &Address) -> Option<&$value> { self.bodies.get(a).map(|body| body.$project()) }
+            fn iter(&self) -> TableIter<'_, $value> { TableIter::Bodies(self.bodies.iter(), CanonicalBody::$project) }
+            fn first_at_or_after(&self, address: Address) -> Option<&Address> {
+                self.bodies.range(address..).next().map(|(a, _)| a)
+            }
+        }
+    };
+}
+projection!(crate::discover::Discovery, Function, function);
+projection!(crate::discover::Discovery, Provenance, provenance);
+projection!(crate::view::PreparedModule<'_>, Function, function);
+projection!(crate::view::PreparedModule<'_>, Provenance, provenance);
+
+impl<T> dyn BodyTable<T> + '_ {
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &Address> { self.iter().map(|(a, _)| a) }
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &T> { self.iter().map(|(_, v)| v) }
+    pub fn len(&self) -> usize { self.iter().len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn contains_key(&self, a: &Address) -> bool { self.get(a).is_some() }
+}
+impl<T> std::ops::Index<&Address> for dyn BodyTable<T> + '_ {
+    type Output = T;
+    fn index(&self, a: &Address) -> &T { self.get(a).expect("body table entry") }
+}
+impl<'a, T: 'a> IntoIterator for &'a (dyn BodyTable<T> + '_) {
+    type Item = (&'a Address, &'a T);
+    type IntoIter = TableIter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
 /// Verified IR and its site-indexed provenance. Site validation checks that each
 /// key exists in the IR; the caller must still supply the correct source bytes.
 #[derive(Debug)]
 pub struct CanonicalBody {
     id: BodyId,
     verified: OwnedVerifiedFunction,
-    provenance: Provenance,
+    provenance: std::sync::Arc<Provenance>,
+    metadata: BodyMetadata,
     canonical_map: CanonicalMap,
+}
+
+impl AsRef<CanonicalBody> for CanonicalBody {
+    fn as_ref(&self) -> &Self { self }
 }
 
 impl CanonicalBody {
@@ -406,53 +558,56 @@ impl CanonicalBody {
         canonical_map: Option<CanonicalMap>,
     ) -> Result<Self, BodyError> {
         let verified = OwnedVerifiedFunction::verify(function).map_err(BodyError::Verify)?;
+        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, observation: ir_passes::CANONICAL.clone(),
+            windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
+        Self::assemble(address, verified, provenance, metadata, canonical_map)
+    }
+
+    pub fn declared(address: Address, function: Function) -> Result<Self, BodyError> {
+        let verified = OwnedVerifiedFunction::verify(function).map_err(BodyError::Verify)?;
+        let metadata = BodyMetadata { origin: BodyOrigin::Declared, observation: ir_passes::CANONICAL.clone(),
+            windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
+        Self::assemble(address, verified, Provenance::new(), metadata, None)
+    }
+
+    pub fn standalone(address: Address, body: ir_passes::VerifiedBody) -> Self {
+        let (verified, provenance, observation) = body.into_verified();
+        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, observation,
+            windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
+        Self::assemble(address, verified, provenance, metadata, None).expect("verified standalone body")
+    }
+
+    fn assemble(address: Address, verified: OwnedVerifiedFunction, provenance: Provenance,
+        metadata: BodyMetadata, canonical_map: Option<CanonicalMap>) -> Result<Self, BodyError> {
         let function = verified.function();
-        for &site in provenance.keys() {
-            let (block, inst) = match site {
-                Site::Inst(block, idx) => (block, Some(idx)),
-                Site::Term(block) => (block, None),
+        for site in provenance.keys().copied().chain(provenance.records().map(|(site, ..)| site)) {
+            let valid = match site {
+                Site::Inst(block, idx) => function.blocks.get(block.0 as usize).is_some_and(|b| idx < b.insts.len()),
+                Site::Term(block) => (block.0 as usize) < function.blocks.len(),
             };
-            if !function
-                .blocks
-                .get(block.0 as usize)
-                .is_some_and(|b| inst.is_none_or(|i| i < b.insts.len()))
-            {
-                return Err(BodyError::InvalidProvenanceSite { address, site });
-            }
+            if !valid { return Err(BodyError::InvalidProvenanceSite { address, site }); }
         }
-        let (source_digest, id) = match canonical_map {
-            None => BodyId::compute(address, function, &provenance, None),
-            Some(map) => {
-                let (source_digest, computed_id) =
-                    BodyId::compute(address, function, &provenance, map.entries.as_ref());
-                if map.owner.address != address || map.source_digest != source_digest {
-                    return Err(BodyError::BodyMismatch {
-                        expected: computed_id,
-                        actual: map.owner,
-                    });
-                }
-                return Ok(Self {
-                    id: computed_id,
-                    verified,
-                    provenance,
-                    canonical_map: CanonicalMap {
-                        owner: computed_id,
-                        source_digest,
-                        entries: map.entries,
-                    },
-                });
-            }
-        };
-        Ok(Self {
-            id,
-            verified,
-            provenance,
-            canonical_map: CanonicalMap {
-                owner: id,
-                source_digest,
-                entries: None,
-            },
-        })
+        let entries = canonical_map.as_ref().and_then(|map| map.entries.as_ref());
+        let (source_digest, id) = BodyId::compute(address, function, &provenance, &metadata, entries);
+        if let Some(map) = &canonical_map && (map.owner.address != address || map.source_digest != source_digest) {
+            return Err(BodyError::BodyMismatch { expected: id, actual: map.owner });
+        }
+        Ok(Self { id, verified, provenance: std::sync::Arc::new(provenance), metadata,
+            canonical_map: CanonicalMap { owner: id, source_digest, entries: canonical_map.and_then(|m| m.entries) } })
+    }
+
+    pub fn origin(&self) -> BodyOrigin { self.metadata.origin }
+    pub fn observation(&self) -> &ObservationContract { &self.metadata.observation }
+    pub fn admitted_windows(&self) -> &[(Address, u64)] { &self.metadata.windows }
+    pub fn static_only_reads(&self) -> bool { self.metadata.static_only_reads }
+    pub fn folded_writes(&self) -> &BTreeMap<Site, ValueId> { &self.metadata.folded_writes }
+    pub fn shared_provenance(&self) -> std::sync::Arc<Provenance> { self.provenance.clone() }
+
+    pub fn unwrap_parts(body: std::sync::Arc<Self>) -> (Function, Provenance) {
+        match std::sync::Arc::try_unwrap(body) {
+            Ok(body) => body.into_parts(),
+            Err(body) => (body.function().clone(), body.provenance().clone()),
+        }
     }
 
     pub fn id(&self) -> BodyId {
@@ -472,7 +627,7 @@ impl CanonicalBody {
     }
 
     pub fn into_parts(self) -> (Function, Provenance) {
-        (self.verified.into_function(), self.provenance)
+        (self.verified.into_function(), std::sync::Arc::unwrap_or_clone(self.provenance))
     }
 
     pub fn provenance(&self) -> &Provenance {
@@ -495,21 +650,33 @@ impl CanonicalBody {
     }
 }
 
+/// Module analysis identity, not a proof owner or a persistent cache key.
+/// AnalyzedModule has no external imports or invocation specializations.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AnalysisKey {
+    pub body: BodyId,
+    pub context: AnalysisContext,
+    peers: [u8; 20],
+    max_nodes: usize,
+}
+
 /// A zero-copy view of the facts produced for this module's exact canonical body
 /// and analysis context.
 pub struct AnalyzedBody<'m> {
     body: &'m CanonicalBody,
-    context: AnalysisContext,
+    key: AnalysisKey,
     analysis: &'m Analysis,
 }
 
 impl<'m> AnalyzedBody<'m> {
+    pub fn key(&self) -> AnalysisKey { self.key }
+
     pub fn body(&self) -> &'m CanonicalBody {
         self.body
     }
 
     pub fn context(&self) -> AnalysisContext {
-        self.context
+        self.key.context
     }
 
     pub fn address(&self) -> Address {
@@ -603,6 +770,7 @@ impl<'m> AnalyzedBody<'m> {
             }
         };
         if expected.function() == actual.function()
+            && expected.metadata == actual.metadata
             && expected.provenance == actual.provenance
             && same_map
         {
@@ -616,12 +784,12 @@ impl<'m> AnalyzedBody<'m> {
     }
 
     pub fn verify_context(&self, expected: AnalysisContext) -> Result<(), BodyError> {
-        if self.context == expected {
+        if self.key.context == expected {
             Ok(())
         } else {
             Err(BodyError::ContextMismatch {
                 expected,
-                actual: self.context,
+                actual: self.key.context,
             })
         }
     }
@@ -641,6 +809,8 @@ impl<'m> AnalyzedBody<'m> {
 /// Analyzed facts, their contract context, and the canonical bodies they were derived from.
 pub struct AnalyzedModule {
     bodies: BTreeMap<Address, CanonicalBody>,
+    peers: [u8; 20],
+    max_nodes: usize,
     context: AnalysisContext,
     analysis: Analysis,
 }
@@ -707,7 +877,10 @@ impl AnalyzedModule {
         let analysis =
             module::analyze_canonical(&by_address, abi, max_nodes, frame_contract, image)
                 .map_err(BodyError::Analysis)?;
+        let mut peers = Sha1::new();
+        for body in by_address.values() { peers.update_bytes(&body.id().digest); }
         Ok(Self {
+            peers: peers.finish(), max_nodes,
             bodies: by_address,
             context,
             analysis,
@@ -729,7 +902,7 @@ impl AnalyzedModule {
     pub fn analyzed_body(&self, addr: Address) -> Option<AnalyzedBody<'_>> {
         self.body(addr).map(|body| AnalyzedBody {
             body,
-            context: self.context,
+            key: AnalysisKey { body: body.id(), context: self.context, peers: self.peers, max_nodes: self.max_nodes },
             analysis: &self.analysis,
         })
     }

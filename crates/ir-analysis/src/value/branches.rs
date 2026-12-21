@@ -43,6 +43,17 @@ fn width_mask(width: Width) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Arm { pub(super) feasible: bool, strict: bool, work: usize }
+
+#[derive(Debug)]
+pub(super) struct LocalGuard {
+    from: usize,
+    successor: usize,
+    index: ValueId,
+    upper: u64,
+}
+
 impl ValueAnalysis {
     /// An exact machine-flag idiom: `eq/ne (zext bv1), 0/1`.
     fn widened_test<'a>(
@@ -80,56 +91,71 @@ impl ValueAnalysis {
     fn branch(&self, f: &Function, from: usize, env: &State, cond: &Operand, truth: bool, args: &[Operand]) -> Option<Guard> {
         let mut guard = self.tested(f, env, cond, truth)?;
         if guard.values.iter().any(Option::is_some) {
-            self.derive(f, from, &env.values, &mut guard.values, args, None)?;
+            self.derive(f, from, &env.values, &mut guard.values, args, || true)?;
         }
         Some(guard)
     }
 
     /// Upper bound actually tightened by a local branch on every path to
     /// this use. A mask, input range or incidental branch is not a guard.
-    pub fn local_guard_upper(&self, f: &Function, use_block: ir_core::ast::BlockId, mut index: ValueId) -> Option<u64> {
-        // Zero-extension preserves the unsigned value. Truncation can only
-        // decrease it (e.g. a word-sized offset after a wide range test).
-        while let Some(inst) = self.instruction(f, &Operand::Value(index))
-            && let (Op::ZExt(_) | Op::Trunc(_), [Operand::Value(source)]) = (&inst.op, inst.args.as_slice()) {
-            index = *source;
-        }
-        let mut upper = None;
+    pub fn local_guard_upper(&self, use_block: ir_core::ast::BlockId, mut index: ValueId) -> Option<u64> {
         let at = use_block.0 as usize;
-        for (from, body) in f.blocks.iter().enumerate() {
-            let Term::BranchIf { cond, yes, no } = &body.term else { continue };
-            if from == at || !self.dominates(from, at) || yes.block == no.block { continue; }
-            let Some(state) = &self.exits[from] else { continue };
-            let Some((_, prior)) = self.operand(ir_core::ast::BlockId(from as u32), &Operand::Value(index)).and_then(AbsVal::unsigned) else { continue };
-            for (edge, truth) in [(yes, true), (no, false)] {
-                // Dominance of the successor alone is insufficient at joins.
-                if edge.block.0 == 0 || !self.dominates(edge.block.0 as usize, at) { continue; }
-                let Some(guard) = self.branch(f, from, state, cond, truth, &edge.args) else { continue };
-                let Some((_, hi)) = overridden(index, &guard.values).and_then(AbsVal::unsigned) else { continue };
-                if hi < prior && !f.blocks.iter().enumerate().any(|(i, b)| i != from && b.term.edges().any(|e| e.block == edge.block)) {
-                    upper = Some(upper.map_or(hi, |old: u64| old.min(hi)));
-                }
-            }
-        }
-        upper
+        self.dominance.get(at)?;
+        // Extension preserves the unsigned value; truncation can only decrease it.
+        while let Some(&source) = self.casts.get(&index) { index = source; }
+        self.guards.iter().filter(|guard| guard.index == index && guard.from != at
+            && self.dominates(guard.from, at) && self.dominates(guard.successor, at))
+            .map(|guard| guard.upper).min()
     }
 
-    /// Like the ordinary reachability check, but charge edge argument and use-list visits.
-    /// Exhaustion is distinct from an infeasible edge.
+    pub(super) fn bind_edges(&mut self, f: &Function, cfg: ir_core::verified::VerifiedCfg<'_>,
+        budget: &mut super::driver::Budget,
+    ) -> Result<(), String> {
+        self.edges.reserve(f.blocks.len());
+        for (from, block) in f.blocks.iter().enumerate() {
+            let mut row = [Arm::default(); 2];
+            for (index, edge) in block.term.edges().enumerate() {
+                // Debit each arm and its arguments before traversing any use list.
+                budget.spend(1 + edge.args.len())?;
+                let arm = &mut row[index];
+                arm.work = edge.args.len();
+                if self.ended[from] { continue; }
+                let Some(env) = &self.exits[from] else { continue };
+                let Term::BranchIf { cond, .. } = &block.term else { arm.feasible = true; continue };
+                let Some(mut guard) = self.tested(f, env, cond, index == 0) else { continue };
+                arm.strict = true;
+                let mut charged = Ok(());
+                arm.feasible = !guard.values.iter().any(Option::is_some)
+                    || self.derive(f, from, &env.values, &mut guard.values, &edge.args, || {
+                        charged = budget.spend(1);
+                        arm.work += 1;
+                        charged.is_ok()
+                    }).is_some();
+                charged?;
+                // A successor with another incoming edge does not establish a guard,
+                // even if the successor itself dominates a later use.
+                if !arm.feasible || edge.block.0 == 0 || !cfg.has_single_predecessor(edge.block) { continue; }
+                for &(id, value) in guard.values.iter().flatten() {
+                    let Some((_, upper)) = value.unsigned() else { continue };
+                    let Some((_, prior)) = self.operand(ir_core::ast::BlockId(from as u32), &Operand::Value(id))
+                        .and_then(AbsVal::unsigned) else { continue };
+                    if upper < prior {
+                        self.guards.push(LocalGuard { from, successor: edge.block.0 as usize, index: id, upper });
+                    }
+                }
+            }
+            self.edges.push(row);
+        }
+        Ok(())
+    }
+
+    /// Charge the same argument and use-list visits as the original query.
     pub(crate) fn reachable_edge_metered(
-        &self, f: &Function, from: ir_core::ast::BlockId, index: usize, steps: &mut usize,
+        &self, from: ir_core::ast::BlockId, index: usize, steps: &mut usize,
     ) -> Option<bool> {
-        let from = from.0 as usize;
-        let term = &f.blocks[from].term;
-        let edge = term.edges().nth(index)?;
-        *steps = steps.checked_sub(edge.args.len())?;
-        if self.ended[from] { return Some(false); }
-        let Some(env) = &self.exits[from] else { return Some(false) };
-        let Term::BranchIf { cond, .. } = term else { return Some(true) };
-        let Some(mut guard) = self.tested(f, env, cond, index == 0) else { return Some(false) };
-        let reachable = !guard.values.iter().any(Option::is_some)
-            || self.derive(f, from, &env.values, &mut guard.values, &edge.args, Some(steps)).is_some();
-        (*steps != 0).then_some(reachable)
+        let arm = self.edges.get(from.0 as usize)?.get(index)?;
+        *steps = steps.checked_sub(arm.work)?;
+        (!arm.strict || *steps != 0).then_some(arm.feasible)
     }
 
     /// Facts implied by an edge's tested facts. A masked, extended or
@@ -142,7 +168,7 @@ impl ValueAnalysis {
     /// infeasible: `None`. Facts are visited once in order; a later
     /// tightening of a visited one is kept but not propagated again.
     fn derive(&self, f: &Function, from: usize, env: &Env, facts: &mut Refinements, edge: &[Operand],
-        mut scan: Option<&mut usize>,
+        mut visit: impl FnMut() -> bool,
     ) -> Option<()> {
         let current = |facts: &Refinements, arg: &Operand| self.refined(env, arg, facts);
         // Tested facts can leave holes; new facts fill the first free slot, after every visited one.
@@ -189,7 +215,7 @@ impl ValueAnalysis {
                 if steps == 0 {
                     break 'facts;
                 }
-                if let Some(scan) = scan.as_deref_mut() { *scan = scan.checked_sub(1)?; }
+                if !visit() { return None; }
                 if !self.dominates(block, from) {
                     continue;
                 }

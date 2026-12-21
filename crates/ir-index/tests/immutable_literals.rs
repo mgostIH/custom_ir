@@ -41,8 +41,7 @@ fn indexed_who_touches_excludes_pc_relative_pool_loads() -> Result<(), String> {
     let (functions, profile) = whole::build(&BTreeMap::from([(entry, "consumer".into())]), &AAPCS,
         &readonly, Limits::default(), |_| {
             let mut d = Discovery::default();
-            d.functions.clone_from(&fns);
-            d.provenance.clone_from(&provenance);
+            d.insert_standalone(entry, fns[&entry].clone(), provenance[&entry].clone())?;
             Ok(d)
         })?;
     assert_eq!(profile.failed_functions, 0);

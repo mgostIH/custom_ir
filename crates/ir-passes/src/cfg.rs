@@ -101,14 +101,10 @@ fn record_provenance(
         let old = BlockId(local as u32);
         let new = BlockId((start + index) as u32);
         let instructions = &window.unit.function.blocks[local].insts;
-        for (&site, bundle) in source.range(Site::Inst(old, 0)..Site::Inst(old, instructions.len())) {
-            if let Site::Inst(_, j) = site && keep(&instructions[j].op) {
-                provenance.insert(Site::Inst(new, j), bundle.clone());
-            }
+        for (j, inst) in instructions.iter().enumerate() {
+            if keep(&inst.op) { provenance.copy_site(source, Site::Inst(old, j), Site::Inst(new, j)); }
         }
-        if let Some(bundle) = source.get(&Site::Term(old)) {
-            provenance.insert(Site::Term(new), bundle.clone());
-        }
+        provenance.copy_site(source, Site::Term(old), Site::Term(new));
     }
 }
 

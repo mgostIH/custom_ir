@@ -2,7 +2,7 @@
 use super::{ValueAnalysis, analyze, inputs::analyze_verified_with_abi_stack};
 use crate::frame::FrameContract;
 use arch_common::Abi;
-use ir_core::{ast::{Function, ValueId}, provenance::Provenance, verify::verify};
+use ir_core::{ast::{Function, ValueId}, verify::verify};
 use ir_passes::{saturate::{self, KnownBits, RulePacks}, simplify::simplify};
 use std::{collections::HashMap, fmt};
 
@@ -37,31 +37,20 @@ pub fn optimize_with_rule_packs(mut canonical: Function, packs: RulePacks) -> Re
     Ok(canonical)
 }
 
-/// Optimize the caller's independent L1 copy, retaining exact origins for the
-/// surviving memory/opaque events and terminators only. Used for static slices
-/// anchored at an observed hardware transaction.
-pub fn optimize_with_fact_sources(
-    f: &mut Function,
-    source: &ir_core::provenance::Provenance,
-) -> Result<ir_core::provenance::Provenance, String> {
-    let facts = analyze(f)?.definition_known_bits();
-    Ok(ir_passes::saturate_with_fact_sources(f, source, &facts)?.provenance)
+/// Optimize one verified L1 artifact with its own definition facts.
+pub fn optimize_with_fact_sources(input: ir_passes::VerifiedBody) -> Result<ir_passes::TransformedBody, String> {
+    let facts = super::analyze_owned(input.verified())?.definition_known_bits();
+    Ok(ir_passes::saturate_with_fact_sources(input, &facts)?.transformed)
 }
 
-/// Clean an independent presentation copy under its selected frame contract.
 pub(crate) fn clean_with_fact_sources(
-    f: &mut Function,
-    source: &Provenance,
-    abi: &Abi<'_>,
-    frame: FrameContract,
-    packs: RulePacks,
-) -> Result<Provenance, String> {
-    verify(f)?;
+    input: ir_passes::VerifiedBody, abi: &Abi<'_>, frame: FrameContract, packs: RulePacks,
+) -> Result<ir_passes::TransformedBody, String> {
     let facts = match frame {
-        FrameContract::AbiPrivateLocals => analyze_verified_with_abi_stack(f, abi)?,
-        FrameContract::StrictFlatMemory => super::analyze_verified(f)?,
+        FrameContract::AbiPrivateLocals => analyze_verified_with_abi_stack(input.function(), abi)?,
+        FrameContract::StrictFlatMemory => super::analyze_owned(input.verified())?,
     }.definition_known_bits();
-    Ok(ir_passes::clean_with_pack_sources(f, source, &facts, packs)?.provenance)
+    Ok(ir_passes::saturate_with_pack_sources(input, &facts, packs)?.transformed)
 }
 
 /// Counts exclude terminators. Both alternatives start from the *same* canonical IR;

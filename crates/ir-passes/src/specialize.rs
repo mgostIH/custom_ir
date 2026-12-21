@@ -479,9 +479,7 @@ impl Builder<'_, '_, '_> {
         let mut insts = Vec::with_capacity(block.insts.len());
         for (point, inst) in block.insts.iter().enumerate() {
             let Some(output) = self.instruction(inst, &mut scope, state.as_mut())? else { continue };
-            if let Some(bundle) = self.source.get(&Site::Inst(origin, point)) {
-                self.provenance.insert(Site::Inst(id, insts.len()), bundle.clone());
-            }
+            self.provenance.copy_site(self.source, Site::Inst(origin, point), Site::Inst(id, insts.len()));
             if track_choices { choices.record(&output, &mut self.scratch)?; }
             insts.push(output);
         }
@@ -549,9 +547,7 @@ impl Builder<'_, '_, '_> {
                 self.edge(edge, &scope, next, forks)?;
             }
         }
-        if let Some(bundle) = self.source.get(&Site::Term(origin)) {
-            self.provenance.insert(Site::Term(id), bundle.clone());
-        }
+        self.provenance.copy_site(self.source, Site::Term(origin), Site::Term(id));
         self.blocks[id.0 as usize].1 = Some(Block { params, insts, term });
         Ok(())
     }

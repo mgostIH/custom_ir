@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use arch_common::Lifted;
-use ir_core::{ast::*, provenance::{Address, Site}};
+use ir_core::{ast::*, provenance::{Address, ExitRole}};
 
 use crate::view::address_operands;
 
@@ -86,9 +86,8 @@ pub(super) fn guard(
     });
     blocks.push(Block { params: vec![], insts: vec![], term: Term::IndirectJump { context: ctx, target: dst } });
     blocks.push(Block { params: vec![], insts: vec![], term: residual });
-    if let Some(bundle) = unit.provenance.get(&Site::Term(exit)).cloned() {
-        unit.provenance.insert(Site::Term(yes), bundle.clone());
-        unit.provenance.insert(Site::Term(no), bundle);
+    for arm in [yes, no] {
+        unit.provenance.derive_exit(exit, arm, Some(ExitRole::Dispatch(arm)));
     }
     Ok(no)
 }
@@ -100,4 +99,37 @@ pub(super) fn close(unit: &mut Lifted, guard: BlockId) -> Result<(), String> {
     };
     *term = Term::Jump(yes.clone());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intermediate_dispatch_guard_is_not_a_selected_jump_after_cleanup() -> Result<(), String> {
+        let entry = Address { context: ContextId(0), pc: 0x1000 };
+        let f = ir_core::text::parse("fn @dispatch(%target: bv32) -> () {
+            entry: indirect_jump 0:bv32, %target
+        }")?;
+        let mut ids = ValueIds::new(&f);
+        let mut unit = Lifted::new(f, Default::default(), 4);
+        unit.bind_origins(entry);
+        let first = BlockId(0);
+        let middle = guard(&mut unit, first, Address { pc: 0x2000, ..entry }, Width::B32, &mut ids)?;
+        let residual = guard(&mut unit, middle, Address { pc: 0x3000, ..entry }, Width::B32, &mut ids)?;
+        let original = unit.provenance.transfer(first).ok_or("missing initial dispatch")?;
+        let last = unit.provenance.transfer(residual).ok_or("missing residual jump")?;
+        let skipped = unit.provenance.transfer(middle).ok_or("missing intermediate guard")?;
+        assert_eq!(original.machine, skipped.machine);
+        assert_eq!(original.machine, last.machine);
+        let selected = [original, last];
+        let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
+        let output = ir_passes::cleanup_with_sources(input)?.transformed.body;
+        let live: Vec<_> = output.function().blocks.iter().enumerate()
+            .filter_map(|(i, _)| output.provenance().transfer(BlockId(i as u32))).collect();
+        assert!(live.contains(&skipped));
+        assert_eq!(live.iter().filter(|t| selected.contains(t)).count(), 2);
+        assert!(!selected.contains(&skipped));
+        Ok(())
+    }
 }

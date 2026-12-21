@@ -458,8 +458,7 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
             sites.insert(Site::Term(id), [SourceInst { address: at(pc+48), bytes: Box::new([if entry.pc < 0x2000 { 0xc3 } else { 0 }]) }].into());
         }
         let mut found = Discovery::default();
-        found.functions.insert(entry, f);
-        found.provenance.insert(entry, sites);
+        found.insert_standalone(entry, f, sites)?;
         Ok(found)
     };
     let declared = BTreeMap::from([(at(0x5000), parse("fn @allocate() -> () { entry:

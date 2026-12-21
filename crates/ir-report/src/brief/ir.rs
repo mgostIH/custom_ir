@@ -195,7 +195,7 @@ pub(super) fn body(
                     let predecessors = predecessors.get_or_insert_with(|| cfg_predecessors(body));
                     live_predecessors.clear();
                     live_predecessors.extend(predecessors[index].iter().filter_map(|&(from, edge)| {
-                        ranges.reachable_edge(body, from, edge).then_some(from)
+                        ranges.reachable_edge(from, edge).then_some(from)
                     }));
                     have_live_predecessors = true;
                 }

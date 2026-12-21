@@ -42,8 +42,8 @@ fn calculate_base_damage_unifies_defender_across_calls() -> Result<(), String> {
         &[entry], &AAPCS, cartridge.readonly(), Limits { max_functions: 1, ..Limits::default() },
         |address| cartridge.decode(address, &Gba), None,
     )?;
-    let original = &discovery.functions[&entry];
-    let source = &discovery.provenance[&entry];
+    let original = discovery.bodies[&entry].function();
+    let source = discovery.bodies[&entry].provenance();
     assert!(original.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })));
     let frame = FrameContract::AbiPrivateLocals;
     let clean = |private_stack| prepare(original, source, &AAPCS, frame, IrView::Clean {

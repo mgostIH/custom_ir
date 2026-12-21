@@ -18,7 +18,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
         };
         Gba.lift(Window { address, bytes }).map(Some)
     }, None)?;
-    let analysis = ir_analysis::analyze_with_provenance(&found.functions, &AAPCS, &found.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&found, &AAPCS, &found)?;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ir-analysis/tests/fixtures/project");
     let mut project = Project::load(&path)?;
     project.annotations.functions = vec![FunctionAnnotation { address: target.into(), name: "ProjectCallee".into() }];
@@ -113,7 +113,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
 #[test]
 fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResult {
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @CallCallbacks() -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @CallCallbacks() -> () {
         entry:
             %ptr: bv32 = read_mem[bv32, le, align=4] 0x3005d90:bv32
             %field: bv32 = add %ptr, 0xac:bv32
@@ -123,20 +123,19 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
         computed:
             call 1:bv32, %ptr, done
         done: ret
-    }")?);
-    discovery.provenance.insert(ENTRY, [
+    }")?, [
         (Site::Term(BlockId(0)), vec![
             SourceInst { address: at(0x10), bytes: Box::new([0x00, 0xf0]) },
             SourceInst { address: at(0x12), bytes: Box::new([0x08, 0xf8]) },
         ].into()),
         (Site::Term(BlockId(1)), vec![source(0x14)].into()),
-    ].into());
-    discovery.functions.insert(at(0x24), parse("fn @_call_via_r0() -> () {
+    ].into())?;
+    discovery.insert_standalone(at(0x24), parse("fn @_call_via_r0() -> () {
         entry:
             %target: bv32 = read_reg[0, bv32]
             indirect_jump 1:bv32, %target
-    }")?);
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    }")?, Default::default())?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let digest = "1234567890abcdef1234567890abcdef12345678";
     let calls = [
         (0x10, ir_index::EdgeKind::IndirectField, Some(0x300_22c4)),
@@ -217,7 +216,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
         };
         Gba.lift(Window { address, bytes }).map(Some)
     }, None)?;
-    let analysis = ir_analysis::analyze_with_provenance(&found.functions, &AAPCS, &found.provenance)?;
+    let analysis = ir_analysis::analyze_with_provenance(&found, &AAPCS, &found)?;
     let cell = |offset, write| Access {
         base: CELL, offset, width: 32, address_bits: 32, write, cell: true,
         cell_width: Some(32), ..Access::default()
@@ -334,18 +333,17 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     use ir_index::{Completeness, EdgeKind, IndirectRecord, SiteKind, SiteOrigin};
 
     let mut discovery = Discovery::default();
-    discovery.functions.insert(ENTRY, parse("fn @fixture(%p: bv1, %dest: bv32) -> () {
+    discovery.insert_standalone(ENTRY, parse("fn @fixture(%p: bv1, %dest: bv32) -> () {
         entry: call 1:bv32, 7:bv32, predicate
         predicate: br_if %p, taken, skipped
         taken: indirect_jump 1:bv32, %dest
-        skipped: indirect_jump 1:bv32, 0x08000018:bv32 }")?);
-    discovery.provenance.insert(ENTRY, [
+        skipped: indirect_jump 1:bv32, 0x08000018:bv32 }")?, [
         (Site::Term(BlockId(0)), vec![source(0x10), source(0x12)].into()),
         (Site::Term(BlockId(1)), vec![source(0x14)].into()),
         (Site::Term(BlockId(2)), vec![source(0x14)].into()),
         (Site::Term(BlockId(3)), vec![source(0x14)].into()),
-    ].into());
-    let analysis = ir_analysis::analyze_with_provenance(&discovery.functions, &AAPCS, &discovery.provenance)?;
+    ].into())?;
+    let analysis = ir_analysis::analyze_with_provenance(&discovery, &AAPCS, &discovery)?;
     let sha1 = "34".repeat(20);
     let index = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
@@ -439,7 +437,7 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
             let mut fixture = PublishedSummary::fixture();
             fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
             fixture.edit_identity().entry = entry.into();
-            fixture.edit_identity().blocks = discovery.functions[&entry].blocks.len() as u32;
+            fixture.edit_identity().blocks = discovery.bodies[&entry].function().blocks.len() as u32;
             fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                 block: jump.block.map(|b| b.0), source: Some(bx.into()),
                 kind: SiteKind::IndirectJump, origin: SiteOrigin::Constant, completeness: Completeness::Open,
@@ -454,7 +452,7 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
     let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
     for view in [IrView::Canonical, IrView::Unconditional] {
         let (function, provenance) = ir_analysis::view::prepare(
-            &discovery.functions[&entry], &discovery.provenance[&entry],
+            discovery.bodies[&entry].function(), discovery.bodies[&entry].provenance(),
             &AAPCS, FrameContract::AbiPrivateLocals, view,
         )?;
         let mut fixed_exits = BTreeMap::new();
@@ -538,14 +536,21 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
                 call 1:bv32, %target, done
             done: ret }"
     };
-    discovery.functions.insert(ENTRY, parse(function)?);
     let taken = BlockId(u32::from(fallthrough));
     let skip = BlockId(2);
     let bundle: ir_core::provenance::Bundle = vec![source(0x10), source(0x12)].into();
-    let mut provenance = BTreeMap::from([(Site::Term(taken), bundle.clone())]);
-    if fallthrough { provenance.insert(Site::Term(skip), bundle); }
-    discovery.provenance.insert(ENTRY, provenance);
-    let canonical = &discovery.functions[&ENTRY];
+    let mut provenance = ir_core::provenance::Provenance::from([(Site::Term(taken), bundle.clone())]);
+    use ir_core::provenance::{ExitRole, MachineOrigin, SiteOrigin as Origin};
+    let original = |block| Origin::Original(MachineOrigin {
+        window_address: at(0x10), original_local_site: Site::Term(block), phase: 0,
+    });
+    provenance.set_origin(Site::Term(taken), original(taken), Some(ExitRole::Call));
+    if fallthrough {
+        provenance.insert(Site::Term(skip), bundle);
+        provenance.set_origin(Site::Term(skip), original(skip), Some(ExitRole::Fallthrough));
+    }
+    discovery.insert_standalone(ENTRY, parse(function)?, provenance)?;
+    let canonical = discovery.bodies[&ENTRY].function();
     assert!(destination(&canonical.blocks[taken.0 as usize].term).is_none());
     assert!(discovery.folded_computed_calls(ENTRY).is_empty());
 
@@ -571,15 +576,15 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
     for view in [IrView::Canonical, IrView::FactGuided] {
         let prepared = ir_analysis::view::prepare_module(&discovery, &AAPCS, FrameContract::AbiPrivateLocals, view)?;
         if view == IrView::FactGuided {
-            assert!(prepared.functions[&ENTRY].blocks.iter().any(|b| destination(&b.term) == Some(at(0x40))));
+            assert!(prepared.bodies[&ENTRY].function().blocks.iter().any(|b| destination(&b.term) == Some(at(0x40))));
         }
-        let analysis = ir_analysis::analyze_with_provenance(&prepared.functions, &AAPCS, &prepared.provenance)?;
+        let analysis = ir_analysis::analyze_with_provenance(&prepared, &AAPCS, &prepared)?;
         let mut input = input(&discovery, &analysis);
         input.view = view;
         input.image.digest = Some(&sha1);
         input.supplements.index = Some(&index);
-        input.functions = &prepared.functions;
-        input.provenance = &prepared.provenance;
+        input.functions = &prepared;
+        input.provenance = &prepared;
         let mut json = Vec::new();
         crate::ir_json::write(&mut json, &input)?;
         let report: serde_json::Value = serde_json::from_slice(&json)?;

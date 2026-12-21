@@ -378,7 +378,7 @@ mod tests {
         let callees = vec![BTreeSet::new(); 4];
         let mut served = 0;
         let task = |_: usize, reloader: &super::Reloader, _: &super::Permits<'_>| reloader.load(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 4 })
-            .map(|found| found.functions.len());
+            .map(|found| found.bodies.len());
         let mut out = Vec::new();
         run(2, &callees, None, &task, &mut |value| out.push(value), &mut |_| { served += 1; Ok(Default::default()) })?;
         assert_eq!((out, served), (vec![0; 4], 4));

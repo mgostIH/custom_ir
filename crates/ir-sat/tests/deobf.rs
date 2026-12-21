@@ -156,7 +156,7 @@ after:
         pc: 0x1040,
         ..ENTRY
     };
-    let p = BTreeMap::from([(
+    let p = ir_core::provenance::Provenance::from([(
         Site::Term(BlockId(0)),
         Arc::from([SourceInst {
             address: call,
@@ -435,7 +435,7 @@ entry:
         address: slot,
         bytes: Box::from([0; 4]),
     }]);
-    let p = BTreeMap::from([
+    let p = ir_core::provenance::Provenance::from([
         (Site::Inst(BlockId(0), 2), bundle.clone()),
         (Site::Inst(BlockId(0), 3), bundle),
     ]);
@@ -502,7 +502,7 @@ fn replay_rejects_altered_symbolic_fixed_input() -> Result<(), String> {
 }
 
 fn source(site: Site, at: Address) -> Provenance {
-    BTreeMap::from([(
+    ir_core::provenance::Provenance::from([(
         site,
         Arc::from([SourceInst {
             address: at,
@@ -551,7 +551,7 @@ fn branch_pc_does_not_observe_state_after_its_delay_slot() -> Result<(), String>
             ..ENTRY
         },
     );
-    p.extend(source(Site::Term(BlockId(0)), ENTRY));
+    p.merge(source(Site::Term(BlockId(0)), ENTRY));
     let sandbox = SandboxConfig {
         stop_at: Some(ENTRY),
         has_delay_slots: true,
@@ -722,7 +722,7 @@ branch:
             ..ENTRY
         },
     );
-    p.extend(source(Site::Term(BlockId(2)), ENTRY));
+    p.merge(source(Site::Term(BlockId(2)), ENTRY));
     for take in [0, 1] {
         let sandbox = SandboxConfig {
             stop_at: Some(ENTRY),
@@ -763,7 +763,7 @@ fn stop_detects_delay_slot_wrapping_in_the_address_width() -> Result<(), String>
     for (width, pc) in [(32, 0xffff_fffc), (64, 0xffff_ffff_ffff_fffc)] {
         let jump = Address { pc, ..ENTRY };
         let mut p = source(Site::Inst(BlockId(0), 0), Address { pc: 0, ..ENTRY });
-        p.extend(source(Site::Term(BlockId(0)), jump));
+        p.merge(source(Site::Term(BlockId(0)), jump));
         let sandbox = SandboxConfig {
             stop_at: Some(jump),
             has_delay_slots: true,

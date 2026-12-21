@@ -88,8 +88,8 @@ pub fn solve(trace: &Trace) -> Result<Solution<'_>, String> {
 
     // Both destinations of the last conditional remain real machine exits.
     let (l0, source, _) = link_with_sources(trace.initial.address(), &units, |_, _| true)?;
-    let mut l1 = l0.clone();
-    let canonical = ir_passes::canonicalize(&mut l1, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
+    let canonical = ir_passes::canonicalize(ir_passes::VerifiedBody::canonical(l0.clone(), source)?, &ReadOnlyImage::new(&[])?)?;
+    let (l1, sources) = canonical.transformed.body.into_parts();
     let fuel = 1024 * steps.len();
     let concolic = Concolic::new(&l1, Config { ram: window.ram_ranges(), ..Config::default() })?
         .with_ordered_read(KEYINPUT.into(), KEY_ACCESS, Bits::from_u64(Width::B16, KEY_BITS.into()))?;
@@ -106,7 +106,7 @@ pub fn solve(trace: &Trace) -> Result<Solution<'_>, String> {
     let (decision, earlier) = baseline.execution().branches().split_last()
         .ok_or("missing final conditional decision")?;
     if !matches!(decision.site, Site::Term(_))
-        || !canonical.provenance.get(&decision.site)
+        || !sources.get(&decision.site)
             .is_some_and(|bundle| bundle.iter().any(|origin| origin.address == last.address))
     {
         return Err("canonical path has no decision for the last observed conditional".into());

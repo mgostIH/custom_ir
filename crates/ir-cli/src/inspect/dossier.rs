@@ -56,7 +56,7 @@ pub(super) fn write(out: &mut impl Write, input: Input<'_>) -> Result<(), String
     for (&function, body) in input.functions {
         let counts = match input.view {
             IrView::Canonical => Some(compare_saturation(body)?),
-            IrView::FactGuided => Some(fact_guided_counts(&input.discovery.functions[&function], body)?),
+            IrView::FactGuided => Some(fact_guided_counts(input.discovery.bodies[&function].function(), body)?),
             IrView::Clean { .. } | IrView::Unconditional => None,
         };
         if let Some(counts) = counts {
@@ -112,7 +112,7 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
             lifter.lift(Window { address, bytes }).map(Some)
         }, None)?;
         let analysis = analyze_with_readonly(
-            &discovery.functions, abi, 100_000, &discovery.provenance,
+            &discovery, abi, 100_000, &discovery,
             FrameContract::AbiPrivateLocals, readonly,
         )?;
         assert!(analysis.constant_accesses.values().any(|access| access.address == 0x0400_0130));
@@ -132,8 +132,8 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
             },
             discovery: &discovery,
             view: IrView::Canonical,
-            functions: &discovery.functions,
-            provenance: &discovery.provenance,
+            functions: &discovery,
+            provenance: &discovery,
             analysis: &analysis,
             memory: MemoryContract::Normal,
             frame: FrameContract::AbiPrivateLocals,

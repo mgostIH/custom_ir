@@ -1090,7 +1090,7 @@ fn interwork_result_escape_does_not_restore_an_unrelated_pop() -> Result<(), Str
         assert!(frame.scoped.is_empty() && frame.preserved_registers.is_empty() && frame.tail_ready.is_empty());
         assert_eq!(frame.slots[&(-4, Width::B32)].lifetime, SlotLifetime::Escaping);
         let mut promoted = f.clone();
-        crate::mem2reg::promote(&mut promoted, &Default::default(), abi)?;
+        promoted = crate::mem2reg::promote(ir_passes::VerifiedBody::canonical(promoted, Default::default())?, abi)?.body.into_parts().0;
         assert!(promoted.blocks[0].insts.iter().any(|i| matches!(i.op, Op::ReadMem(_))));
     }
     Ok(())

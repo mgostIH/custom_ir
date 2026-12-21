@@ -99,16 +99,16 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
         // Discovery retains the original sites even when a switch became
         // branches or a register call folded to an immediate.
         let jump_sites: BTreeSet<_> = jumps.iter().map(|jump| (jump.window, jump.site)).collect();
-        let canonical = input.discovery.functions.get(&entry);
+        let canonical = input.discovery.function(&entry);
         let folded_call = |block| folded.binary_search_by_key(&block, |&(site, _)| site).is_ok();
         let computed_call = |block: BlockId| {
             folded_call(block) || canonical.and_then(|f| f.blocks.get(block.0 as usize)).is_some_and(|b|
                 matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none())
         };
-        let canonical_source = input.discovery.provenance.get(&entry);
+        let canonical_source = input.discovery.source(&entry);
         let transfer_sources = |blocks: &mut dyn Iterator<Item = BlockId>| -> BTreeSet<_> {
             if sites_by_source.is_empty() { return BTreeSet::new(); }
-            blocks.filter_map(|block| canonical_source?.get(&Site::Term(block)).map(|bundle| bundle.as_ptr())).collect()
+            blocks.filter_map(|block| canonical_source?.transfer(block)).collect()
         };
         let jump_blocks: BTreeSet<_> = jumps.iter().flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
         let jump_sources = transfer_sources(&mut jump_blocks.iter().copied());
@@ -206,8 +206,8 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
                         computed_origin == Some(block)
                     } else {
                         unique_rewrite && computed_origin.is_some() && computed_origin == canonical_call
-                            && computed_origin.and_then(|origin| canonical_source?.get(&Site::Term(origin)))
-                                .is_some_and(|original| original.as_ptr() == bundle.as_ptr())
+                            && computed_origin.and_then(|origin| canonical_source?.transfer(origin))
+                                .is_some_and(|original| source.and_then(|p| p.transfer(block)) == Some(original))
                     };
                     let unique_call = canonical_call.is_some_and(|origin| {
                         (if canonical_sites { origin == block } else { unique_rewrite })
@@ -225,7 +225,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
                             destinations.next() == Some(target) && destinations.all(|at| at == target)
                         });
                     let recovered_jump = if canonical_sites { jump_blocks.contains(&block) }
-                        else { jump_sources.contains(&bundle.as_ptr()) };
+                        else { source.and_then(|p| p.transfer(block)).is_some_and(|t| jump_sources.contains(&t)) };
                     let jump = match &b.term {
                         Term::IndirectJump { context, target } =>
                             !matches!((context, target), (Operand::Imm(_), Operand::Imm(_))) || recovered_jump,

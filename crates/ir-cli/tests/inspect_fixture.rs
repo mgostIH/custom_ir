@@ -95,28 +95,28 @@ fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
         None,
     )?;
     assert_eq!(
-        result.functions.keys().copied().collect::<BTreeSet<_>>(),
+        result.bodies.keys().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from([root, scan, reuse, read, write, dispatch]),
         "{label}: {:#?}",
-        result.diagnostics,
+        result.graph.diagnostics,
     );
     assert!(
-        result.diagnostics.iter().all(|d| !matches!(
+        result.graph.diagnostics.iter().all(|d| !matches!(
             d.kind,
             DiagnosticKind::UnsupportedInstruction
                 | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::DecodeFailed(_)
         )),
         "{label}: {:#?}",
-        result.diagnostics
+        result.graph.diagnostics
     );
 
     let analysis = analyze_with_readonly(
-        &result.functions, abi, 100_000, &result.provenance, FrameContract::default(), readonly,
+        &result, abi, 100_000, &result, FrameContract::default(), readonly,
     )?;
     for function in [scan, read] {
-        assert!(result.diagnostics.iter().any(|d| d.function == function
-            && d.kind == DiagnosticKind::MachineReturn), "{label}: {:?}", result.diagnostics);
+        assert!(result.graph.diagnostics.iter().any(|d| d.function == function
+            && d.kind == DiagnosticKind::MachineReturn), "{label}: {:?}", result.graph.diagnostics);
         assert!(!analysis.frames[&function].machine_returns.is_empty());
     }
     if label == "thumb" {
@@ -149,7 +149,7 @@ fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
                     analysis.strided
                 )
             });
-        assert!(result.provenance[&scan].contains_key(&access.0));
+        assert!(result.bodies[&scan].provenance().contains_key(&access.0));
         if offset == 0 {
             assert!(
                 analysis.types[access.1.payload.0]
@@ -160,9 +160,9 @@ fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {
     }
     assert_reuse(&analysis, abi, reuse, &result);
 
-    let effects = ir_analysis::effects::summarize(&result.functions, &analysis, abi)?;
+    let effects = ir_analysis::effects::summarize(&result, &analysis, abi)?;
     assert!(!effects[&read].unresolved_indirect);
-    let globals = aggregate(&analysis, &result.functions, &effects);
+    let globals = aggregate(&analysis, &result, &effects);
     let shared_cluster = globals
         .clusters
         .iter()
@@ -227,7 +227,7 @@ fn assert_reuse(analysis: &Analysis, abi: &Abi<'_>, reuse: Address, result: &Dis
         .collect();
     assert_eq!(webs.len(), 2, "{frame:?}");
     let machine_pc = |site| {
-        result.provenance[&reuse][&site]
+        result.bodies[&reuse].provenance()[&site]
             .last()
             .expect("reuse origin")
             .address
@@ -268,19 +268,19 @@ fn assert_switch(
     assert!(
         missing.is_empty(),
         "{label}: missing cases {missing:?}; {:#?}",
-        result.diagnostics
+        result.graph.diagnostics
     );
     let jump = *dynamic
         .range(dispatch..*cases.first().expect("case zero"))
         .next()
         .expect("bounded control switch machine transfer");
     assert!(
-        result.diagnostics.iter().all(|item| item.source != jump),
+        result.graph.diagnostics.iter().all(|item| item.source != jump),
         "{label}: unresolved table transfer at {jump:?}: {:#?}",
-        result.diagnostics
+        result.graph.diagnostics
     );
     assert!(
-        result.provenance[&dispatch]
+        result.bodies[&dispatch].provenance()
             .values()
             .any(|bundle| { bundle.iter().any(|source| source.address == jump) }),
         "{label}: table transfer lost machine provenance"

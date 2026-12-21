@@ -149,7 +149,6 @@ impl Sections {
 }
 
 pub(super) struct Definitions<'a> {
-    function: &'a Function,
     values: HashMap<ValueId, Definition<'a>>,
     incoming: Vec<Vec<Incoming<'a>>>,
 }
@@ -181,7 +180,7 @@ impl<'a> Definitions<'a> {
                 incoming[edge.block.0 as usize].push(Incoming { from, index, edge, condition });
             }
         }
-        Self { function: f, values, incoming }
+        Self { values, incoming }
     }
 
     pub(super) fn width(&self, operand: &Operand) -> Width {

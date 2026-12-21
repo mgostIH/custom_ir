@@ -240,28 +240,51 @@ impl Leaf {
             return false;
         }
         let Ok(inlined) = inline_call(&unit.function, site, &self.function, CalleeReturn::Ret) else { return false };
-        let call_bundle = unit.provenance.get(&Site::Term(site)).cloned();
-        let mut provenance = Provenance::new();
-        let mut copy = |sources: &Provenance, block: &dyn Fn(BlockId) -> Option<BlockId>| {
-            for (site, bundle) in sources {
-                let mapped = match *site {
-                    Site::Inst(id, i) => block(id).map(|id| Site::Inst(id, i)),
-                    Site::Term(id) => block(id).map(Site::Term),
-                };
-                if let Some(mapped) = mapped {
-                    provenance.insert(mapped, bundle.clone());
-                }
-            }
+        let call_site = Site::Term(site);
+        let relocate = |site, block: &dyn Fn(BlockId) -> Option<BlockId>| match site {
+            Site::Inst(id, i) => block(id).map(|id| Site::Inst(id, i)),
+            Site::Term(id) => block(id).map(Site::Term),
         };
-        copy(&unit.provenance, &|id| inlined.caller.get(id.0 as usize).copied().flatten());
-        copy(&self.provenance, &|id| inlined.callee.get(id.0 as usize).copied());
-        if let Some(bundle) = call_bundle {
+        let mut provenance = unit.provenance.remap(|site| relocate(site, &|id| inlined.caller.get(id.0 as usize).copied().flatten()));
+        provenance.merge(self.provenance.remap(|site| relocate(site, &|id| inlined.callee.get(id.0 as usize).copied())));
+        if (unit.provenance.contains_key(&call_site) || unit.provenance.transfer(site).is_some())
+            && let Some(&exit) = inlined.callee.get(self.exit.0 as usize)
+        {
             // Identify the contextual dispatch by the call site, not a shared
             // BX in the leaf. Its memory events retain their own source PCs.
-            provenance.insert(Site::Term(inlined.callee[self.exit.0 as usize]), bundle);
+            provenance.copy_site(&unit.provenance, call_site, Site::Term(exit));
         }
         unit.function = inlined.function;
         unit.provenance = provenance;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_keeps_unsourced_caller_and_leaf_origins() -> Result<(), String> {
+        let entry = Address { context: ContextId(0), pc: 0x1000 };
+        let target = Address { pc: 0x2000, ..entry };
+        let mut caller = Lifted::new(ir_core::text::parse("fn @caller() -> () {
+            entry: call 0:bv32, 8192:bv32, resume
+            resume: ret
+        }")?, Provenance::new(), 4);
+        let mut callee = Lifted::new(ir_core::text::parse("fn @leaf() -> () {
+            entry: %target: bv32 = read_reg[0, bv32]
+            indirect_jump 0:bv32, %target
+        }")?, Provenance::new(), 4);
+        caller.bind_origins(entry);
+        callee.bind_origins(target);
+        let leaf = Leaf { function: callee.function, provenance: callee.provenance, exit: BlockId(0) };
+        assert!(leaf.expand(&mut caller, BlockId(0), 8));
+        let exit = BlockId(caller.function.blocks.iter().position(|b| matches!(b.term, Term::IndirectJump { .. }))
+            .ok_or("missing inlined jump")? as u32);
+        assert_eq!(caller.provenance.phase(Site::Inst(exit, 0)), Some((target, 0)));
+        assert_eq!(caller.provenance.phase(Site::Term(exit)), Some((entry, 0)));
+        assert!(caller.provenance.is_empty());
+        Ok(())
     }
 }

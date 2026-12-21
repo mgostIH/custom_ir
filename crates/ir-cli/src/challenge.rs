@@ -1,6 +1,6 @@
 //! Challenge observed register claims without making the observation a premise.
 use ir_image::ImageBytes;
-use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifter};
 use ir_core::{ast::{BlockId, Function, Op}, provenance::{Address, Provenance, Site}};
@@ -249,10 +249,9 @@ fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenan
     if origin.len() != 1 { return Err(format!("PC {} is in a fused instruction bundle with no separate pre-effect phase", pc.selector())); }
     let source = &origin[0];
     let mut spans = BTreeMap::from([(block(first), (first, first))]);
-    for (&site, bundle) in sites {
-        // Discovery may make a distinct copy of a computed terminator's source
-        // bundle. The connecting machine phase still needs to be demonstrated.
-        if !Arc::ptr_eq(bundle, origin) && !(matches!(site, Site::Term(_)) && bundle == origin) {
+    let phase = provenance.phase(first).ok_or_else(ambiguous)?;
+    for (&site, _) in sites {
+        if provenance.phase(site) != Some(phase) {
             return Err(ambiguous());
         }
         spans.entry(block(site)).and_modify(|span| span.1 = site).or_insert((site, site));
@@ -285,7 +284,7 @@ fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenan
         let lo = if at == root { first } else { 0 };
         let hi = position(f, last);
         if body.insts[lo..hi].iter().enumerate().any(|(i, inst)| {
-            !inst.op.is_total_pure() && !provenance.get(&Site::Inst(at, lo + i)).is_some_and(|b| Arc::ptr_eq(b, origin))
+            !inst.op.is_total_pure() && provenance.phase(Site::Inst(at, lo + i)) != Some(phase)
         }) {
             return Err(ambiguous());
         }

@@ -1,12 +1,12 @@
 //! Preserve defined x86 status bits without choosing architecturally undefined ones.
-use std::{collections::{BTreeMap, BTreeSet}, mem, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, mem};
 
 use arch_common::Lifted;
 use arch_common::registers::x86::{AF, CF, OF, PF, SF, ZF};
 use arch_x86::UNDEFINED_FLAGS;
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, Edge, Inst, ObservationOp, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
-    provenance::{Provenance, Site, SourceInst},
+    provenance::{ExitRole, Provenance, Site, SiteOrigin},
     observation::{Addressing, ExecutionPolicy, HostBus, IoPolicy, ObservationContract, ReadPolicy, ReplayLayout, StatusBinding, StatusSlot},
     MemoryContract,
 };
@@ -262,12 +262,23 @@ fn emit_validity_binding(
     Ok(())
 }
 
+// The new guard observes the originating instruction but never acquires
+// the identity of the machine's taken or sequential transfer.
+fn guard_source(output: &mut Provenance, input: &Provenance, from: Site, to: Site) {
+    if let Some(bundle) = input.get(&from) { output.insert(to, bundle.clone()); }
+    if let Some(machine) = input.origin(from).machine() {
+        let role = matches!(to, Site::Term(_)).then_some(ExitRole::Internal);
+        output.set_origin(to, SiteOrigin::Derived(machine), role);
+    }
+}
+
 fn emit_guard(
     blocks: &mut Vec<Block>,
     provenance: &mut Provenance,
     current: BlockId,
     cond: Operand,
-    bundle: &Option<Arc<[SourceInst]>>,
+    source: &Provenance,
+    from: Site,
 ) -> BlockId {
     let after = BlockId(blocks.len() as u32);
     let trap = BlockId(after.0 + 1);
@@ -277,7 +288,7 @@ fn emit_guard(
         no: Edge { block: trap, args: Vec::new() },
     };
     for block in [current, trap] {
-        if let Some(bundle) = bundle { provenance.insert(Site::Term(block), bundle.clone()); }
+        guard_source(provenance, source, from, Site::Term(block));
     }
     for id in [after, trap] {
         debug_assert_eq!(id.0 as usize, blocks.len());
@@ -376,7 +387,7 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
     if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return Ok(()); }
     let mut alloc = Alloc::new(&unit.function);
     let tracking = plan_tracking(unit, &mut alloc)?;
-    let mut source = mem::take(&mut unit.provenance);
+    let source = mem::take(&mut unit.provenance);
     for ordinal in 0..unit.function.blocks.len() {
         let blocks = &mut unit.function.blocks;
         let first = BlockId(ordinal as u32);
@@ -384,7 +395,7 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
         let instructions = mem::take(&mut blocks[ordinal].insts);
         let mut term = mem::replace(&mut blocks[ordinal].term, Term::TrapExit(TrapReason::Unimplemented));
         for (index, mut inst) in instructions.into_iter().enumerate() {
-            let bundle = source.remove(&Site::Inst(first, index));
+            let original = Site::Inst(first, index);
             let mut valid_target = None;
             match inst.op {
                 Op::ReadInput(UNDEFINED_FLAGS, Width::B16) if tracking.roots.contains(&inst.results[0].id) => {
@@ -411,9 +422,7 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
                         let check = Op::Observe(ObservationOp::RequireValid(slot));
                         let out = &mut blocks[current.0 as usize].insts;
                         if out.last().is_none_or(|i| i.op != check) {
-                            if let Some(source) = &bundle {
-                                unit.provenance.insert(Site::Inst(current, out.len()), source.clone());
-                            }
+                            guard_source(&mut unit.provenance, &source, original, Site::Inst(current, out.len()));
                             out.push(Inst { results: vec![], op: check, args: vec![] });
                         }
                     }
@@ -424,12 +433,12 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
                     } else if !inst.op.is_total_pure()
                         && let Some(cond) = combine_valid(&inst.args, &tracking.shadows, &mut blocks[current.0 as usize].insts, &mut alloc)?
                     {
-                        current = emit_guard(blocks, &mut unit.provenance, current, cond, &bundle);
+                        current = emit_guard(blocks, &mut unit.provenance, current, cond, &source, original);
                     }
                 }
             }
             let body = &mut blocks[current.0 as usize];
-            if let Some(bundle) = bundle { unit.provenance.insert(Site::Inst(current, body.insts.len()), bundle); }
+            unit.provenance.copy_site(&source, original, Site::Inst(current, body.insts.len()));
             if let Some(vid) = valid_target {
                 let mut valid_insts = Vec::new();
                 emit_validity_binding(&inst, vid, &tracking.shadows, &mut valid_insts, &mut alloc)?;
@@ -439,7 +448,6 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
                 body.insts.push(inst);
             }
         }
-        let term_bundle = source.remove(&Site::Term(first));
         let term_args: Vec<Operand> = match &term {
             Term::BranchIf { cond, .. } => vec![cond.clone()],
             Term::Return(values) => values.clone(),
@@ -447,7 +455,7 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
             Term::Jump(_) | Term::TrapExit(_) => Vec::new(),
         };
         if let Some(cond) = combine_valid(&term_args, &tracking.shadows, &mut blocks[current.0 as usize].insts, &mut alloc)? {
-            current = emit_guard(blocks, &mut unit.provenance, current, cond, &term_bundle);
+            current = emit_guard(blocks, &mut unit.provenance, current, cond, &source, Site::Term(first));
         }
         for edge in term.edges_mut() {
             if let Some(indices) = tracking.param_slots.get(&edge.block) {
@@ -455,9 +463,9 @@ fn lower(unit: &mut Lifted, mut proof: Option<(&mut ProofStatus, ir_core::proven
             }
         }
         blocks[current.0 as usize].term = term;
-        if let Some(bundle) = term_bundle { unit.provenance.insert(Site::Term(current), bundle); }
+        unit.provenance.copy_site(&source, Site::Term(first), Site::Term(current));
         if current != first {
-            unit.exits.remap_blocks(|id| if id == first { current } else { id });
+            unit.exits.remap_blocks(|id| Some(if id == first { current } else { id }));
         }
     }
     Ok(())
@@ -476,8 +484,10 @@ use ir_passes::{ReadOnlyImage, canonicalize};
 /// must fault if it is unbound. Every output site has the same source PC.
 pub fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationContract) -> Result<(), String> {
     let bundle = unit.provenance.values().next().cloned().ok_or("x86 instruction has no provenance")?;
-    canonicalize(&mut unit.function, &unit.provenance, &ReadOnlyImage::new(&[])?, observation)?;
-    unit.provenance.clear();
+    let input = ir_passes::VerifiedBody::new(unit.function.clone(), unit.provenance.clone(), observation)?;
+    let result = canonicalize(input, &ReadOnlyImage::new(&[])?)?;
+    unit.exits.remap_blocks(|id| result.terminators.iter().position(|&old| old == id).map(|i| BlockId(i as u32)));
+    (unit.function, unit.provenance) = result.transformed.body.into_parts();
     for (id, block) in unit.function.blocks.iter().enumerate() {
         let id = BlockId(id as u32);
         unit.provenance.extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
@@ -489,6 +499,25 @@ pub fn normalize_x86(unit: &mut Lifted, observation: &ir_passes::ObservationCont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_cmpxchg_preserves_the_surviving_sequential_exit() -> Result<(), String> {
+        use arch_common::{Lifter, Window};
+        use ir_core::provenance::Address;
+        let address = Address { context: arch_common::registers::x86::LONG, pc: 0x1000 };
+        // cmpxchg eax, ecx always compares eax to itself.
+        let mut unit = arch_x86::X86.lift(Window { address, bytes: &[0x0f, 0xb1, 0xc8] })?;
+        let before = unit.function.blocks.len();
+        normalize_x86(&mut unit, &ir_passes::CANONICAL)?;
+        assert!(unit.function.blocks.len() < before);
+        unit.bind_origins(address);
+        let exit = unit.function.blocks.iter().position(|b| matches!(b.term, Term::IndirectJump { .. }))
+            .ok_or("missing sequential exit")?;
+        let exit = BlockId(exit as u32);
+        assert!(unit.exits.is_fallthrough(exit));
+        assert_eq!(unit.provenance.transfer(exit).ok_or("missing transfer")?.exit_role, ExitRole::Fallthrough);
+        Ok(())
+    }
 
     #[test]
     fn admitted_call_invalidates_status_at_the_resume() -> Result<(), String> {
@@ -503,9 +532,19 @@ mod tests {
                 let Some(bytes) = bytes.get(address.pc.wrapping_sub(entry.pc) as usize..).filter(|b| !b.is_empty())
                     else { return Ok(None) };
                 arch_x86::X86.lift(Window { address, bytes }).map(Some)
-            }, &ir_passes::CANONICAL, check_discovered,
+            }, &ir_passes::CANONICAL, |body, source| {
+                let mut graph = Lifted::new(body.clone(), source.clone(), 0);
+                guard(&mut graph)?;
+                let resume = Address { pc: 0x1005, context: arch_common::registers::x86::LONG };
+                assert!(graph.provenance.records().any(|(site, origin, _)| {
+                    let Site::Inst(block, i) = site else { return false };
+                    matches!(origin, SiteOrigin::Derived(m) if m.window_address == resume)
+                        && matches!(graph.function.blocks[block.0 as usize].insts[i].op, Op::Observe(ObservationOp::RequireValid(_)))
+                }));
+                check_discovered(body, source)
+            },
         );
-        assert_eq!(result.err().as_deref(), Some("possibly undefined status read"));
+        assert_eq!(result.err().as_deref(), Some("possibly undefined status read at 0x1005"));
         Ok(())
     }
 

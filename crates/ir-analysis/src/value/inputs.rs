@@ -72,8 +72,12 @@ impl<'a> Assumptions<'a, '_> {
 /// and then recovering facts in bounded descending passes.
 /// A budget failure reports an error, not a partially converged result.
 pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
-    verify(f)?;
-    analyze_verified(f)
+    let verified = ir_core::verified::VerifiedFunction::verify(f).map_err(|e| e.to_string())?;
+    super::driver::analyze_bound(verified.function(), verified.cfg(), Assumptions::default())
+}
+
+pub fn analyze_owned(body: &ir_core::verified::OwnedVerifiedFunction) -> Result<ValueAnalysis, String> {
+    super::driver::analyze_bound(body.function(), body.cfg(), Assumptions::default())
 }
 
 /// Register values before control transfers, using only the supplied immutable
@@ -141,11 +145,6 @@ pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result
             .expect("a validated stack residue has a witness"),
     });
     analyze_verified_with(f, Assumptions { entry_sp: entry_sp.as_ref(), ..Assumptions::default() })
-}
-
-/// Analyze a function already checked by the IR verifier.
-pub(crate) fn analyze_verified(f: &Function) -> Result<ValueAnalysis, String> {
-    analyze_verified_with_image(f, None)
 }
 
 pub(crate) fn analyze_verified_with_image(

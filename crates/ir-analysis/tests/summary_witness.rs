@@ -66,7 +66,7 @@ fn repeated_calls_preserve_field_sites_without_sharing_caller_stores() -> Result
          }",
     )?;
     let source = at(8196);
-    let provenance: Provenance = BTreeMap::from([(
+    let provenance = Provenance::from([(
         site(0, 2),
         vec![SourceInst {
             address: source,

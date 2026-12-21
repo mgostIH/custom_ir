@@ -181,7 +181,7 @@ fn normal_scope(f: &Function, key: Address, analysis: &Analysis) -> Scope {
         saw_return |= returns(id, &block.term);
         saw_call |= matches!(block.term, Term::Call { .. });
     }
-    let edge = |id, i| ranges.reachable_edge(f, id, i);
+    let edge = |id, i| ranges.reachable_edge(id, i);
     let exit = |id, b: &ir_core::ast::Block| {
         if !ranges.reachable(id) { Some(false) }
         else if sink(id, &b.term) { Some(true) }
@@ -776,7 +776,7 @@ pub(super) fn local<'a, 'r>(
                         // Its return is conditional; later calls must not be crossed.
                         returning_scope: scope.returning.as_ref().is_some_and(|returning| {
                             !crate::extract::may_trap_before_term(body)
-                                && (returning[n] || (ranges.reachable_edge(f, block, 0)
+                                && (returning[n] || (ranges.reachable_edge(block, 0)
                                     && returning[continuation.block.0 as usize]))
                         }),
                         through,

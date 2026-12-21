@@ -91,7 +91,7 @@ fn residual_call_only_removes_writes_when_the_canonical_body_proves_a_kill() -> 
     ] {
         let body = parse(&format!("fn @callee() -> () {{ entry: {body} }}"))?;
         let mut support = crate::discover::Discovery::default();
-        support.functions.insert(target, body);
+        support.insert_standalone(target, body, Default::default()).expect("verified fixture");
         let inputs = CalleeInputs::recover(&support, abi)?;
         let mut projected = original.clone();
         cleanup_private(&mut projected, &mut Provenance::new(), abi, &inputs)?;

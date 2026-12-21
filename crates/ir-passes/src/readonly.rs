@@ -4,8 +4,10 @@ use ir_core::{
     observation::{Addressing, CommitPoint, IoPolicy, ObservationContract, ReadPolicy},
     ast::*,
     provenance::{Provenance, Site},
-    verify::{verify, verify_observed},
+    verify::verify,
 };
+
+use crate::{SiteMap, SiteStatus, TransformedBody, VerifiedBody};
 
 /// Produce an independent L1 view specialized to caller-supplied immutable bytes.
 /// Every successful read in a supplied range must agree with the byte image for
@@ -151,10 +153,10 @@ impl<'a> ReadOnlyImage<'a> {
     }
 }
 
-/// Source locations for unchanged events and terminators in the canonicalized
-/// output. Synthetic and rewritten pure operations are unmapped.
+/// Canonicalization and correspondence of surviving definitions, events and
+/// terminators. A site need not have machine bytes to have a correspondence.
 pub struct Canonicalization {
-    pub provenance: Provenance,
+    pub transformed: TransformedBody,
     pub terminators: Vec<BlockId>,
     /// Canonical transfers depending on immutable substitutions, including
     /// control flow that may have selected a particular reaching definition.
@@ -177,58 +179,29 @@ pub(super) fn tracked_event(op: &Op) -> bool {
 
 /// Promote registers and specialize immutable reads, remapping source sites.
 /// Instruction stepping keeps every architectural effect at its original phase.
-pub fn canonicalize(
-    f: &mut Function,
-    source: &Provenance,
-    image: &ReadOnlyImage<'_>,
-    observation: &ObservationContract,
-) -> Result<Canonicalization, super::PassError> {
-    transform_with_sources(
-        f, source, observation, Some(observation),
-        |f| super::promote::registers(f, observation),
-        (!image.is_empty() && observation.addressing() == Addressing::Flat
-            && observation.io() == IoPolicy::Ordinary).then_some(image),
-    )
+pub fn canonicalize(input: VerifiedBody, image: &ReadOnlyImage<'_>) -> Result<Canonicalization, super::PassError> {
+    let immutable = !image.is_empty() && input.observation().addressing() == Addressing::Flat
+        && input.observation().io() == IoPolicy::Ordinary;
+    transform_with_sources(input, true, super::promote::registers, immutable.then_some(image))
 }
 
 /// Saturation changes the number and order of pure instructions, but not the
-/// block, order or identity of host events. Keep those witnesses through the
-/// subsequent cleanup. Never transfer an old instruction index to a new DAG.
+/// identity of host events. Keep those witnesses through the subsequent cleanup.
 pub fn saturate_with_fact_sources(
-    f: &mut Function,
-    source: &Provenance,
-    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
+    input: VerifiedBody, facts: &HashMap<ValueId, super::KnownBits>,
 ) -> Result<Canonicalization, String> {
-    saturate_with_pack_sources(f, source, facts, super::saturate::RulePacks::CORE, &super::CANONICAL)
+    saturate_with_pack_sources(input, facts, super::saturate::RulePacks::CORE)
 }
 
-/// Preserve the same event/exit witnesses when using an opt-in rewrite pack.
 pub fn saturate_with_pack_sources(
-    f: &mut Function,
-    source: &Provenance,
-    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
-    packs: super::saturate::RulePacks,
-    observation: &ObservationContract,
+    input: VerifiedBody, facts: &HashMap<ValueId, super::KnownBits>, packs: super::saturate::RulePacks,
 ) -> Result<Canonicalization, String> {
-    transform_with_sources(f, source, observation, None,
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
+    transform_with_sources(input, false,
+        |f, _| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
 }
 
-/// Opt-in compiler/ISA presentation pass. The cleanup's dominator-scoped value
-/// numbering also shares identical total expressions separated by an event or region limit.
-pub fn clean_with_pack_sources(
-    f: &mut Function,
-    source: &Provenance,
-    facts: &std::collections::HashMap<ValueId, super::KnownBits>,
-    packs: super::saturate::RulePacks,
-) -> Result<Canonicalization, String> {
-    saturate_with_pack_sources(f, source, facts, packs, &super::CANONICAL)
-}
-
-/// Clean up dead address computations and unused phis after a promotion whose
-/// caller already remapped the surviving events. No further axioms or rewrites.
-pub fn cleanup_with_sources(f: &mut Function, source: &Provenance, observation: &ObservationContract) -> Result<Canonicalization, String> {
-    transform_with_sources(f, source, observation, None, |_| Ok(()), None)
+pub fn cleanup_with_sources(input: VerifiedBody) -> Result<Canonicalization, String> {
+    transform_with_sources(input, false, |_, _| Ok(()), None)
 }
 
 /// Capture def-use arcs *after* register promotion, before any substitution
@@ -333,36 +306,48 @@ fn pointer_commit(op: &Op) -> bool {
 /// surviving reads by their stable SSA result, not by event order: an
 /// unbound register or invalid status bit faults at the original read PC.
 fn transform_with_sources(
-    f: &mut Function,
-    source: &Provenance,
-    observation: &ObservationContract,
-    promotion: Option<&ObservationContract>,
-    transform: impl FnOnce(&mut Function) -> Result<(), String>,
+    input: VerifiedBody,
+    promotion: bool,
+    transform: impl FnOnce(&mut Function, &ObservationContract) -> Result<(), String>,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Canonicalization, String> {
-    verify_observed(f, observation)?;
-    if observation.commits() == CommitPoint::Instruction {
-        // Even a pure window's terminator may be a stop or a delay-slot
-        // phase. Do not fuse its block or discard its original site map.
+    if input.observation().commits() == CommitPoint::Instruction {
+        let sites = SiteMap::identity(input.function());
+        let terminators = (0..input.verified().block_count()).map(|i| BlockId(i as u32)).collect();
         return Ok(Canonicalization {
-            provenance: source.clone(),
-            terminators: (0..f.blocks.len()).map(|i| BlockId(i as u32)).collect(),
-            readonly_transfers: HashSet::new(),
-            folded_writes: BTreeMap::new(),
+            transformed: TransformedBody { body: input, sites }, terminators,
+            readonly_transfers: HashSet::new(), folded_writes: BTreeMap::new(),
         });
     }
-    let keep = |op: &Op| match promotion {
-        Some(_) => tracked_event(op),
-        None => !op.is_total_pure(),
-    };
-    let precise_read = |op: &Op| promotion.is_some_and(|c| c.reads() == ReadPolicy::Fallible) && matches!(op, Op::ReadReg(..));
-    let mut reads = HashMap::new();
+    transform_borrowed(&input, promotion, transform, image)
+}
+
+pub(super) fn transform_borrowed(
+    input: &VerifiedBody,
+    promotion: bool,
+    transform: impl FnOnce(&mut Function, &ObservationContract) -> Result<(), String>,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<Canonicalization, String> {
+    let original = input.function();
+    let observation = input.observation();
+    let source = input.provenance();
+    // Compare the final definitions and edges against the input, not against
+    // their position or the presence of a machine-byte witness.
+    let mut function = original.clone();
+    let f = &mut function;
+    let keep = |op: &Op| if promotion { tracked_event(op) } else { !op.is_total_pure() };
+    let precise_read = |op: &Op| promotion && observation.reads() == ReadPolicy::Fallible && matches!(op, Op::ReadReg(..));
+    let mut definitions = HashMap::new();
+    let reserved = original.params.iter().chain(original.blocks.iter().flat_map(|b| {
+        b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
+    })).map(|r| r.id).collect();
+    let mut sites = SiteMap::elided(original);
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
         let events = block.insts.iter().enumerate()
             .filter(|&(index, inst)| {
-                if precise_read(&inst.op) && let Some(bundle) = source.get(&Site::Inst(term, index)) {
-                    reads.insert(inst.results[0].id, bundle);
+                if inst.op.is_total_pure() || precise_read(&inst.op) {
+                    definitions.extend(inst.results.iter().map(|r| (r.id, Site::Inst(term, index))));
                 }
                 keep(&inst.op)
             })
@@ -370,7 +355,7 @@ fn transform_with_sources(
             .collect();
         BlockOrigin { entry: term, term, events, writes: Vec::new() }
     }).collect();
-    transform(f)?;
+    transform(f, observation)?;
     let mut uses = image.map_or_else(TransferUses::default, |_| TransferUses::capture(f));
     // Capture only direct payload uses, after register promotion but
     // before arithmetic and equal-valued immediates become inseparable.
@@ -381,21 +366,26 @@ fn transform_with_sources(
     super::simplify::simplify_tracked(
         f,
         |addr, access| image?.read(addr, access),
-        |id| if uses.reads.remove(&id) { substituted.push(id); },
+        |id| {
+            if uses.reads.remove(&id) { substituted.push(id); }
+            if let Some(&site) = definitions.get(&id) { sites.record(site, SiteStatus::Folded); }
+        },
         Some(&mut origins),
-        None,
+        Some(&reserved),
     )?;
     let affected = uses.affected(substituted);
     let mut readonly_transfers = HashSet::new();
-    if let Some(contract) = promotion {
-        super::promote::drop_unused_reads(f, contract);
-    }
-    verify_observed(f, observation)?;
+    if promotion { super::promote::drop_unused_reads(f, observation); }
     if origins.len() != f.blocks.len() {
         return Err("analysis view lost block origins".into());
     }
 
     let mut provenance = Provenance::new();
+    let new_to_old: Vec<_> = origins.iter().map(|o| o.entry).collect();
+    let mut record = |from, to, unchanged| {
+        sites.record(from, SiteStatus::retained(to, unchanged));
+        provenance.copy_site(source, from, to);
+    };
     let mut terminators = Vec::with_capacity(origins.len());
     let mut folded_writes = BTreeMap::new();
     for (index, (block, origin)) in f.blocks.iter().zip(origins).enumerate() {
@@ -408,22 +398,24 @@ fn transform_with_sources(
                 && matches!(inst.args.last(), Some(Operand::Imm(_))) {
                 folded_writes.insert(Site::Inst(id,index),read);
             }
-            if keep(&inst.op)
-                && let Some(bundle) = source.get(&events.next().ok_or("analysis view lost an event origin")?)
-            {
-                provenance.insert(Site::Inst(id, index), bundle.clone());
-            } else if precise_read(&inst.op) && let Some(&bundle) = reads.get(&inst.results[0].id) {
-                provenance.insert(Site::Inst(id, index), bundle.clone());
+            let from = if keep(&inst.op) {
+                Some(events.next().ok_or("analysis view lost an event origin")?)
+            } else {
+                // A reduced multi-result operation can keep any one of its original IDs.
+                inst.results.iter().find_map(|r| definitions.get(&r.id).copied())
+            };
+            if let Some(from) = from {
+                record(from, Site::Inst(id, index), super::correspondence::instruction(original, from) == inst);
             }
         }
         if events.next().is_some() {
             return Err("analysis view retained a stale event origin".into());
         }
-        if let Some(bundle) = source.get(&Site::Term(origin.term)) {
-            provenance.insert(Site::Term(id), bundle.clone());
-        }
+        let old = &original.blocks[origin.term.0 as usize].term;
+        record(Site::Term(origin.term), Site::Term(id), super::correspondence::same_terminator(old, &block.term, &new_to_old));
         if affected.contains(&origin.term) { readonly_transfers.insert(id); }
         terminators.push(origin.term);
     }
-    Ok(Canonicalization { provenance, terminators, readonly_transfers, folded_writes })
+    let body = VerifiedBody::new(function, provenance, observation)?;
+    Ok(Canonicalization { transformed: TransformedBody { body, sites }, terminators, readonly_transfers, folded_writes })
 }

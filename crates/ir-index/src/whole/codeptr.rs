@@ -332,7 +332,7 @@ impl Discovered {
                 *exhaustive |= proved;
             }
         }
-        let inactive = found.inactive_transfers.range((owner, BlockId(0))..=(owner, BlockId(u32::MAX)))
+        let inactive = found.graph.inactive_transfers.range((owner, BlockId(0))..=(owner, BlockId(u32::MAX)))
             .map(|&(_, block)| block).collect();
         Self { jumps, folded_calls, calls, static_calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive }
     }

@@ -440,8 +440,7 @@ fn retry_uses_untouched_saved_lanes_on_cold_and_replayed_components() -> Result<
                     sources.insert(site, vec![SourceInst { address: entry, bytes: Box::new([0]) }].into());
                 }
             }
-            found.functions.insert(entry, f);
-            found.provenance.insert(entry, sources);
+            found.insert_standalone(entry, f, sources)?;
             Ok(found)
         };
         let options = BuildOptions { reusable: Some("fixture"), declared: Some(&declared), declared_allocators: Some(&allocators),

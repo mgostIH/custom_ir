@@ -5,7 +5,8 @@ mod dispatch;
 mod targets;
 mod thunk;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
+use crate::body::{BodyMap, BodyOrigin, CanonicalBody, LiftedBody};
 
 use arch_common::{Abi, InteriorFacts, Lifted};
 use ir_core::{ast::*, observation::ObservationContract, provenance::{Address, Provenance, Site}};
@@ -254,17 +255,18 @@ pub struct DirectCallSite {
 
 #[derive(Default)]
 pub struct Discovery {
-    pub functions: BTreeMap<Address, Function>,
+    pub bodies: BodyMap,
+    pub graph: DiscoveryGraph,
+}
+
+#[derive(Default)]
+pub struct DiscoveryGraph {
     /// At least one successful substitution in this discovery (including
     /// earlier recovery rounds) used a word outside the numeric image.
     pub static_only_reads: bool,
-    /// Direct read-to-write provenance for the final canonical view.
-    pub folded_writes: BTreeMap<Address, BTreeMap<Site, ValueId>>,
     /// Time spent linking and canonicalizing all recovery rounds. Not serialized
     /// in reproducible artifacts and not a property of the guest program.
     pub canonical_time: std::time::Duration,
-    /// Exact surviving analysis sites only, never raw window block/instruction indices.
-    pub provenance: BTreeMap<Address, Provenance>,
     pub diagnostics: Vec<Diagnostic>,
     /// Residual indirect transfers `(function, canonical terminator block)` that a
     /// SAT projection proved have no feasible target: under the projection's
@@ -277,30 +279,48 @@ pub struct Discovery {
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
     call_proofs: BTreeMap<Address, BTreeMap<BlockId, TransferProof>>,
     reentry_calls: BTreeMap<Address, DirectCallSite>,
-    admitted_windows: BTreeMap<Address, Vec<(Address, u64)>>,
     redirected_calls: BTreeMap<Address, Vec<DirectCallSite>>,
     edges: BTreeSet<DiscoveredEdge>,
-    /// Entries admitted as a declared body, never decoded.
-    declared: BTreeSet<Address>,
 }
 
 impl Discovery {
+    pub fn declared(entry: Address, function: Function) -> Result<Self, String> {
+        let body = CanonicalBody::declared(entry, function).map_err(|e| e.to_string())?;
+        Ok(Self { bodies: BTreeMap::from([(entry, Arc::new(body))]), graph: DiscoveryGraph::default() })
+    }
+
+    /// Admit standalone IR without granting authority over machine bytes.
+    pub fn insert_standalone(&mut self, entry: Address, function: Function, source: Provenance) -> Result<(), String> {
+        let body = CanonicalBody::new(entry, function, source).map_err(|e| e.to_string())?;
+        self.bodies.insert(entry, Arc::new(body));
+        Ok(())
+    }
+
+    pub fn function(&self, address: &Address) -> Option<&Function> {
+        self.bodies.get(address).map(|body| body.function())
+    }
+
+    pub fn source(&self, address: &Address) -> Option<&Provenance> {
+        self.bodies.get(address).map(|body| body.provenance())
+    }
+
+
     /// Machine edges can have multiple, independent evidence kinds.
     pub fn edges(&self) -> &BTreeSet<DiscoveredEdge> {
-        &self.edges
+        &self.graph.edges
     }
 
     pub fn indirect_jumps(&self, function: Address) -> &[DiscoveredJump] {
-        self.indirect_jumps.get(&function).map_or(&[], Vec::as_slice)
+        self.graph.indirect_jumps.get(&function).map_or(&[], Vec::as_slice)
     }
 
     pub fn call_proofs(&self, function: Address) -> Option<&BTreeMap<BlockId, TransferProof>> {
-        self.call_proofs.get(&function)
+        self.graph.call_proofs.get(&function)
     }
 
     /// Canonical call blocks whose original transfer used a computed operand.
     pub fn folded_computed_calls(&self, function: Address) -> &[(BlockId, Address)] {
-        self.folded_calls.get(&function).map_or(&[], Vec::as_slice)
+        self.graph.folded_calls.get(&function).map_or(&[], Vec::as_slice)
     }
 
     /// First direct call into an admitted window of its own function. Window
@@ -308,28 +328,24 @@ impl Discovery {
     /// Absence rules out only this direct case: callees may still visit any
     /// retained window transitively before resuming the normal continuation.
     pub fn reentry_call(&self, function: Address) -> Option<DirectCallSite> {
-        self.reentry_calls.get(&function).copied()
+        self.graph.reentry_calls.get(&function).copied()
     }
 
     /// Sorted, disjoint local machine windows (inclusive last PC). These
     /// include fallthroughs and windows erased during canonicalization,
     /// unlike the surviving instruction and terminator provenance.
     pub fn admitted_windows(&self, function: Address) -> &[(Address, u64)] {
-        self.admitted_windows.get(&function).map_or(&[], Vec::as_slice)
-    }
-
-    pub fn take_admitted_windows(&mut self, function: Address) -> Vec<(Address, u64)> {
-        self.admitted_windows.remove(&function).unwrap_or_default()
+        self.bodies.get(&function).map_or(&[], |body| body.admitted_windows())
     }
 
     pub fn take_redirected_calls(&mut self, function: Address) -> Vec<DirectCallSite> {
-        self.redirected_calls.remove(&function).unwrap_or_default()
+        self.graph.redirected_calls.remove(&function).unwrap_or_default()
     }
 
     /// Whether `entry`'s function is a body the project declares, admitted
     /// in place of what the image holds there.
     pub fn is_declared(&self, entry: Address) -> bool {
-        self.declared.contains(&entry)
+        self.bodies.get(&entry).is_some_and(|body| body.origin() == BodyOrigin::Declared)
     }
 }
 
@@ -632,9 +648,9 @@ fn discover_inner(
         let site = |kind| Diagnostic { function, source, target: Some(entry), kind };
         // A witness exists independently of whether we can admit the target body.
         if let Some(edge) = observed {
-            result.edges.insert(edge);
+            result.graph.edges.insert(edge);
         }
-        if result.functions.contains_key(&entry) {
+        if result.bodies.contains_key(&entry) {
             if observed.is_some() {
                 diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
             }
@@ -644,16 +660,17 @@ fn discover_inner(
             diagnostics.insert(site(kind.clone()));
             continue;
         }
-        if result.functions.len() >= limits.max_functions {
+        if result.bodies.len() >= limits.max_functions {
             diagnostics.insert(site(DiagnosticKind::FunctionLimit));
             continue;
         }
         if let Some(body) = declared.bodies.and_then(|bodies| bodies.get(&entry)) {
-            result.functions.insert(entry, body.clone());
-            result.provenance.insert(entry, Provenance::default());
-            result.declared.insert(entry);
+            let body = CanonicalBody::declared(entry, body.clone()).map_err(|e| e.to_string())?;
+            result.bodies.insert(entry, Arc::new(body));
             continue;
         }
+        // A refused root can still have consulted static-only bytes.
+        result.graph.static_only_reads |= static_only.swap(false, std::sync::atomic::Ordering::Relaxed);
         let mut refused_interior = BTreeSet::new();
         let Some((mut local, Recovered { linked, mut analysis })) = ('attempt: loop {
             let mut local = Local::new(entry);
@@ -686,7 +703,7 @@ fn discover_inner(
         if limits.max_functions > 1 && !input.image.is_empty() {
             input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));
         }
-        result.canonical_time += local.canonical_time;
+        result.graph.canonical_time += local.canonical_time;
         let mut definitions = None;
         let mut windows: Vec<(Address, u64)> = Vec::new();
         for (&at, unit) in &local.units {
@@ -703,19 +720,19 @@ fn discover_inner(
             n != 0 && windows[n-1].0.context == target.context && target.pc <= windows[n-1].1
         };
         let mut reentry = None;
-        for (index, block) in linked.function.blocks.iter().enumerate() {
+        for (index, block) in linked.body.function().blocks.iter().enumerate() {
             if let Term::Call { context, target, .. } = &block.term {
                 let location = linked.terminators[index];
                 let site = Site::Term(BlockId(index as u32));
-                let source = view::source_address(&linked.provenance, site, location.0);
+                let source = view::source_address(linked.body.provenance(), site, location.0);
                 let direct = immediate_address(context, target);
                 if let Some(target) = direct {
                     let unit = &local.units[&location.0];
                     let original_target = local.redirects.get(&location).copied().unwrap_or(target);
-                    let call_source = linked.provenance.get(&site).and_then(|bundle| bundle.first()).map_or(location.0, |inst| inst.address);
+                    let call_source = linked.body.provenance().get(&site).and_then(|bundle| bundle.first()).map_or(location.0, |inst| inst.address);
                     let call = DirectCallSite { source: call_source, original_target, linked_target: target };
                     if original_target != target {
-                        result.redirected_calls.entry(entry).or_default().push(call);
+                        result.graph.redirected_calls.entry(entry).or_default().push(call);
                     }
                     if reentry.is_none() && (admits(target) || original_target != target && admits(original_target)) {
                         reentry = Some(call);
@@ -724,9 +741,9 @@ fn discover_inner(
                     if matches!(original, Term::Call { context: Operand::Value(_), .. }
                         | Term::Call { target: Operand::Value(_), .. })
                     {
-                        result.folded_calls.entry(entry).or_default().push((BlockId(index as u32), target));
+                        result.graph.folded_calls.entry(entry).or_default().push((BlockId(index as u32), target));
                         if linked.readonly_transfers.contains(&BlockId(index as u32)) {
-                            result.call_proofs.entry(entry).or_default().insert(BlockId(index as u32),
+                            result.graph.call_proofs.entry(entry).or_default().insert(BlockId(index as u32),
                                 TransferProof { immutable_read: true, ..Default::default() });
                         }
                     }
@@ -741,14 +758,14 @@ fn discover_inner(
                 // both the ABI and the call's own target operand.
                 let mut counted = BTreeSet::new();
                 let width = direct.is_none()
-                    .then(|| definitions.get_or_insert_with(|| Definitions::new(&linked.function)).width(target));
+                    .then(|| definitions.get_or_insert_with(|| Definitions::new(linked.body.function())).width(target));
                 let fits = |pc: u64| view::fits(abi.pointer_width, pc) && width.is_none_or(|width| view::fits(width, pc));
                 if direct.is_none() {
                     // A computed call's statically recovered targets (a constant, or words
                     // of a read-only table the value analysis bounds) are independent
                     // callees, discovered as entries, never local branches.
-                    let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
-                    let defs = definitions.get_or_insert_with(|| Definitions::new(&linked.function));
+                    let facts = analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified()));
+                    let defs = definitions.get_or_insert_with(|| Definitions::new(linked.body.function()));
                     let sections = defs.sections(input.tails.local_tables, context, target, defs.local_table(context, target, abi.pointer_width).as_ref());
                     let found = match facts {
                         Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, &sections)),
@@ -760,9 +777,9 @@ fn discover_inner(
                     let block = BlockId(index as u32);
                     let proof = TransferProof { immutable_read: found.as_ref().is_some_and(|f| f.immutable_read)
                         || linked.readonly_transfers.contains(&block), table_section: sections.common(),
-                        load: defs.transfer_load(target, &linked.provenance) };
+                        load: defs.transfer_load(target, linked.body.provenance()) };
                     if proof != TransferProof::default() {
-                        result.call_proofs.entry(entry).or_default().insert(block, proof);
+                        result.graph.call_proofs.entry(entry).or_default().insert(block, proof);
                     }
                     let mut complete = false;
                     if let Some(found) = found {
@@ -826,8 +843,7 @@ fn discover_inner(
                 }
             }
         }
-        result.admitted_windows.insert(entry, windows);
-        if let Some(call) = reentry { result.reentry_calls.insert(entry, call); }
+        if let Some(call) = reentry { result.graph.reentry_calls.insert(entry, call); }
         let sites = linked.terminators.iter().enumerate()
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();
@@ -835,17 +851,15 @@ fn discover_inner(
         // The serialized activity mask is an input to replay, never an
         // analysis output trusted to suppress freshly discovered transfers.
         for block in jumps.iter().filter_map(|j| j.residual)
-            .chain(result.folded_calls.get(&entry).into_iter().flatten().map(|&(b, _)| b))
+            .chain(result.graph.folded_calls.get(&entry).into_iter().flatten().map(|&(b, _)| b))
         {
-            if analysis.get_or_insert_with(|| value::analyze_verified(&linked.function)).as_ref()
+            if analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified())).as_ref()
                 .is_ok_and(|facts| !facts.reachable(block)) {
-                result.inactive_transfers.insert((entry, block));
+                result.graph.inactive_transfers.insert((entry, block));
             }
         }
-        let mut provenance = linked.provenance;
         if !jumps.is_empty() {
-            preserve_jump_sources(&mut provenance, &jumps);
-            result.indirect_jumps.insert(entry, jumps);
+            result.graph.indirect_jumps.insert(entry, jumps);
         }
         for ((location, source, target), evidence) in local.edges {
             if !evidence.contains(&EdgeEvidence::Direct) && evidence.iter().any(|evidence| {
@@ -861,42 +875,25 @@ fn discover_inner(
                 if evidence == EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) {
                     pending.push_back(EntryRequest::observed(edge));
                 } else {
-                    result.edges.insert(edge);
+                    result.graph.edges.insert(edge);
                 }
             }
         }
         diagnostics.extend(local.diagnostics);
-        result.dead_transfers.extend(local.dead.iter().filter_map(|location| match sites.get(location)? {
+        result.graph.dead_transfers.extend(local.dead.iter().filter_map(|location| match sites.get(location)? {
             &Site::Term(block) => Some((entry, block)),
             Site::Inst(..) => None,
         }));
-        if !linked.folded_writes.is_empty() { result.folded_writes.insert(entry,linked.folded_writes); }
-        result.functions.insert(entry, linked.function);
-        result.provenance.insert(entry, provenance);
+        let tainted = static_only.load(std::sync::atomic::Ordering::Relaxed);
+        let body = LiftedBody::decoded(entry, linked.body, windows, linked.folded_writes, tainted);
+        result.bodies.insert(entry, Arc::new(body.into_canonical()));
         if observed.is_some() {
             diagnostics.insert(site(DiagnosticKind::ObservedExternalEntry));
         }
     }
-    result.diagnostics.extend(diagnostics);
-    result.static_only_reads = static_only.load(std::sync::atomic::Ordering::Relaxed);
+    result.graph.diagnostics.extend(diagnostics);
+    result.graph.static_only_reads |= static_only.load(std::sync::atomic::Ordering::Relaxed);
     Ok(result)
-}
-
-/// Keep computed jumps distinct from other terminators of the same
-/// machine instruction, including across views that renumber blocks.
-fn preserve_jump_sources(provenance: &mut Provenance, jumps: &[DiscoveredJump]) {
-    let computed: BTreeSet<_> = jumps.iter().flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
-    let other: BTreeSet<_> = provenance.iter().filter_map(|(&site, bundle)| {
-        let Site::Term(block) = site else { return None };
-        (!computed.contains(&block)).then(|| bundle.as_ptr())
-    }).collect();
-    for block in computed {
-        if let Some(bundle) = provenance.get_mut(&Site::Term(block))
-            && other.contains(&bundle.as_ptr())
-        {
-            *bundle = bundle.as_ref().into();
-        }
-    }
 }
 
 fn immediate_address(context: &Operand, target: &Operand) -> Option<Address> {
@@ -1016,7 +1013,7 @@ fn decode_raw(
     if !view::fits(pointer_width, address.pc) {
         return Err(DiagnosticKind::InvalidTarget);
     }
-    let unit = decode(entry, address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
+    let mut unit = decode(entry, address).map_err(DiagnosticKind::DecodeFailed)?.ok_or(DiagnosticKind::Unavailable)?;
     let end = u64::try_from(unit.len).ok().and_then(|n| n.checked_sub(1)).and_then(|last| address.pc.checked_add(last));
     if end.is_none_or(|end| !view::fits(pointer_width, end)) {
         return Err(DiagnosticKind::InvalidLift("empty or wrapping instruction window".into()));
@@ -1024,6 +1021,7 @@ fn decode_raw(
     if address != entry && !unit.function.params.is_empty() {
         return Err(DiagnosticKind::InvalidLift("local destination declares function parameters".into()));
     }
+    unit.bind_origins(address);
     Ok(unit)
 }
 
@@ -1213,9 +1211,7 @@ impl Local {
         let call = Term::Call { context: context.clone(), target: target.clone(), continuation: Edge { block: resume, args: Vec::new() } };
         let original = std::mem::replace(&mut f.blocks[block.0 as usize].term, call);
         f.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::Return(Vec::new()) });
-        if let Some(bundle) = unit.provenance.get(&Site::Term(block)).cloned() {
-            unit.provenance.insert(Site::Term(resume), bundle);
-        }
+        unit.provenance.derive_exit(block, resume, Some(ir_core::provenance::ExitRole::Resume));
         self.blocks += 1;
         let site = (window, block);
         let untail = Untail { term: original, deferred: self.deferred.remove(&site), blocked: self.blocked_static.remove(&site) };
@@ -1426,11 +1422,11 @@ impl Local {
             let mut tail_frame = None;
             let (abi, contract, mode, enabled) = (input.abi, input.tails.contract, self.entry.context, input.tails.enabled);
             let mut tail_ready = |linked: &Linked, id: BlockId| enabled && abi.return_address != arch_common::ReturnAddress::None
-                && tail_frame.get_or_insert_with(|| frame::recover_verified(&linked.function, &abi, contract, Some(mode)).ok())
+                && tail_frame.get_or_insert_with(|| frame::recover_verified(linked.body.function(), &abi, contract, Some(mode)).ok())
                     .as_ref().is_some_and(|frame| frame.tail_ready.contains(&id));
             // Tail calls made in earlier rounds must still be ones in this graph:
             // undo those that are not before anything else is admitted.
-            let stale: Vec<_> = linked.function.blocks.iter().enumerate().filter(|(index, block)| {
+            let stale: Vec<_> = linked.body.function().blocks.iter().enumerate().filter(|(index, block)| {
                 matches!(block.term, Term::Call { .. }) && self.tails.contains_key(&linked.terminators[*index])
                     && !tail_ready(&linked, BlockId(*index as u32))
             }).map(|(index, _)| linked.terminators[index]).collect();
@@ -1440,13 +1436,13 @@ impl Local {
             }
             if !self.interior_branches.is_empty() {
                 let frame = (abi.return_address != arch_common::ReturnAddress::None)
-                    .then(|| returns.get_or_insert_with(|| frame::recover_verified(&linked.function, &abi, contract, Some(mode)).ok()).as_ref())
+                    .then(|| returns.get_or_insert_with(|| frame::recover_verified(linked.body.function(), &abi, contract, Some(mode)).ok()).as_ref())
                     .flatten();
                 let proved_returns: BTreeSet<Address> = frame.map(|frame| {
                     frame.machine_returns.keys()
                         .filter_map(|&id| {
                             let site = linked.terminators.get(id.0 as usize)?;
-                            Some(view::source_address(&linked.provenance, Site::Term(id), site.0))
+                            Some(view::source_address(linked.body.provenance(), Site::Term(id), site.0))
                         })
                         .collect()
                 }).unwrap_or_default();
@@ -1459,10 +1455,10 @@ impl Local {
                 }
             }
             let mut table_bases = None;
-            for (index, block) in linked.function.blocks.iter().enumerate() {
+            for (index, block) in linked.body.function().blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
-                let source = view::source_address(&linked.provenance, Site::Term(id), site.0);
+                let source = view::source_address(linked.body.provenance(), Site::Term(id), site.0);
                 let (context, target) = match &block.term {
                     Term::IndirectJump { context, target } => (context, target),
                     Term::TrapExit(TrapReason::Unimplemented) => {
@@ -1521,15 +1517,15 @@ impl Local {
                 }
                 if input.abi.return_address != arch_common::ReturnAddress::None
                     && returns.get_or_insert_with(|| frame::recover_verified(
-                        &linked.function, &input.abi, input.tails.contract, Some(self.entry.context),
+                        linked.body.function(), &input.abi, input.tails.contract, Some(self.entry.context),
                     ).ok()).as_ref().is_some_and(|frame| frame.machine_returns.contains_key(&id))
                 {
                     round.issues.push((source, None, DiagnosticKind::MachineReturn));
                     round.returns.push((site, source));
                     continue;
                 }
-                let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
-                let defs = definitions.get_or_insert_with(|| Definitions::new(&linked.function));
+                let facts = analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified()));
+                let defs = definitions.get_or_insert_with(|| Definitions::new(linked.body.function()));
                 let mut exit = Exit {
                     location: site,
                     source,
@@ -1549,7 +1545,7 @@ impl Local {
                         let mut found = defs.targets(facts, id, &input.image, context, target, &sections);
                         let proof = self.proofs.entry(origin).or_default();
                         proof.immutable_read |= found.immutable_read;
-                        proof.load = proof.load.or_else(|| defs.transfer_load(target, &linked.provenance));
+                        proof.load = proof.load.or_else(|| defs.transfer_load(target, linked.body.provenance()));
                         if found.missing_memory {
                             self.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
                         }
@@ -1576,7 +1572,7 @@ impl Local {
                             self.candidates(input, &mut round, &mut exit, found.targets, false,
                                 EdgeEvidence::RomStatic { exhaustive: false })?;
                             let others = table_bases.get_or_insert_with(|| {
-                                linked.function.blocks.iter().filter_map(|block| {
+                                linked.body.function().blocks.iter().filter_map(|block| {
                                     let Term::IndirectJump { context, target } = &block.term else { return None };
                                     Some(defs.local_table(context, target, input.abi.pointer_width)?.base)
                                 }).collect::<BTreeSet<_>>()
@@ -1610,7 +1606,7 @@ impl Local {
                     let proof_kind = resolver.proof_kind();
                     let readonly = resolver_ranges(input.tails.numeric_readonly.unwrap_or(input.image.ranges()), sections.common());
                     match resolver.resolve(IndirectRequest {
-                        function: &linked.function, block: id, source, context, target,
+                        function: linked.body.function(), block: id, source, context, target,
                         readonly: &readonly, max_targets: input.limits.max_indirect_targets,
                     }) {
                         Ok(mut found) => {
@@ -1988,7 +1984,7 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
         assert_eq!(jump.exhaustive_targets.as_ref(), closed.then_some(&targets));
         assert_eq!(jump.residual.is_some(), !closed);
         if closed {
-            assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
+            assert_eq!(found.bodies[&entry].function().blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
         }
     }
     // call [rip + 0xffa] reads one aligned word from the same contiguous
@@ -2181,14 +2177,14 @@ mod interior_thumb_bl_tests {
 
         // With symbol extent: interior bl is rewritten to a jump, and epilogue proves MachineReturn.
         let found = run_thumb(entry, &code, end, Some(callee), true)?;
-        let f = found.functions.get(&entry).expect("discovered function");
+        let f = found.function(&entry).expect("discovered function");
         assert!(!f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
         assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == callee.pc)));
-        assert!(found.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x14 && d.kind == DiagnosticKind::MachineReturn));
+        assert!(found.graph.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x14 && d.kind == DiagnosticKind::MachineReturn));
 
         // Without symbol extent (raw ROM): must stay a direct call.
         let raw = run_thumb(entry, &code, end, Some(callee), false)?;
-        let f_raw = raw.functions.get(&entry).expect("raw discovered function");
+        let f_raw = raw.function(&entry).expect("raw discovered function");
         assert!(f_raw.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
         Ok(())
     }
@@ -2204,7 +2200,7 @@ mod interior_thumb_bl_tests {
         emit_u16(&mut bx_lr, 0x4770); // bx lr
         let end = entry.pc + bx_lr.len() as u64;
         let found = run_thumb(entry, &bx_lr, end, None, true)?;
-        let f = found.functions.get(&entry).expect("bx lr helper");
+        let f = found.function(&entry).expect("bx lr helper");
         assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
 
         // Case 2: sneaky `pop {r0}; bx r0` NOT restoring entry SP / entry LR!
@@ -2218,9 +2214,9 @@ mod interior_thumb_bl_tests {
         emit_u16(&mut sneaky, 0x4700); // bx r0
         let end = entry.pc + sneaky.len() as u64;
         let found = run_thumb(entry, &sneaky, end, None, true)?;
-        let f = found.functions.get(&entry).expect("sneaky pop bx");
+        let f = found.function(&entry).expect("sneaky pop bx");
         assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
-        assert!(!found.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x0a && d.kind == DiagnosticKind::MachineReturn));
+        assert!(!found.graph.diagnostics.iter().any(|d| d.source.pc == entry.pc + 0x0a && d.kind == DiagnosticKind::MachineReturn));
         Ok(())
     }
 
@@ -2242,7 +2238,7 @@ mod interior_thumb_bl_tests {
         emit_u16(&mut code, 0xe001); // pc=0x100a, pc+4+2=0x1010
         let end = entry.pc + code.len() as u64;
         let found = run_thumb(entry, &code, end, Some(wrapper), true)?;
-        let f = found.functions.get(&entry).expect("mov lr helper");
+        let f = found.function(&entry).expect("mov lr helper");
         assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 8)));
         Ok(())
     }
@@ -2281,9 +2277,9 @@ mod interior_thumb_bl_tests {
                 ..Tails::REFUSED
             },
         )?;
-        let f = found.functions.get(&entry).expect("rebuilt function");
+        let f = found.function(&entry).expect("rebuilt function");
         assert!(f.blocks.iter().any(|b| matches!(&b.term, Term::Call { target: Operand::Imm(bits), .. } if bits.low_u64() == entry.pc + 6)));
-        assert!(!found.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BlockLimit));
+        assert!(!found.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BlockLimit));
         Ok(())
     }
 }

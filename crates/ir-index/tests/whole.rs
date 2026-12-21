@@ -65,7 +65,7 @@ fn decode(a: Address, programs: &[(u64, &str)]) -> Result<Option<Lifted>, String
     let Some((_, text)) = programs.iter().find(|(pc, _)| a == at(*pc)) else {
         return Ok(None);
     };
-    Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
+    Ok(Some(Lifted::new(parse(text)?, Default::default(), 4)))
 }
 
 fn root(entry: Address, programs: &[(u64, &str)]) -> Result<Discovery, String> {
@@ -1930,9 +1930,9 @@ fn a_dead_transfer_does_not_type_its_target_as_code() -> Result<(), String> {
         let (functions, profile) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
             let mut found = root(entry, &programs)?;
             if marked {
-                let f = &found.functions[&entry];
+                let f = found.bodies[&entry].function();
                 let jump = f.blocks.iter().position(|b| matches!(b.term, ir_core::ast::Term::IndirectJump { .. })).ok_or("no jump")?;
-                found.dead_transfers.insert((entry, BlockId(jump as u32)));
+                found.graph.dead_transfers.insert((entry, BlockId(jump as u32)));
             }
             Ok(found)
         })?;
@@ -2106,7 +2106,7 @@ fn site_inventory_o32_cell_has_word_storage_and_full_width_address_geometry() ->
     let (functions, _) = whole::build(&BTreeMap::from([(main, "caller".into())]), &arch_common::abi::O32, &[], Limits::default(), |entry| {
         discover(&[entry], &arch_common::abi::O32, &[], limits, |a| {
             let text = if a == main { &caller } else if a == callee { body } else { return Ok(None); };
-            Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
+            Ok(Some(Lifted::new(parse(text)?, Default::default(), 4)))
         }, None)
     })?;
     let (index, _) = snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
@@ -2411,7 +2411,7 @@ fn o32_word_chain(inner: u32) -> Result<Vec<PublishedSummary>, String> {
     let (functions, profile) = whole::build(&entries, &arch_common::abi::O32, &[], Limits::default(), |entry| {
         discover(&[entry], &arch_common::abi::O32, &[], limits, |a| {
             let Some((_, text)) = texts.iter().find(|(at, _)| *at == a) else { return Ok(None) };
-            Ok(Some(Lifted::new(parse(text)?, BTreeMap::new(), 4)))
+            Ok(Some(Lifted::new(parse(text)?, Default::default(), 4)))
         }, None)
     })?;
     assert_eq!(profile.failed_functions, 0);

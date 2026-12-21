@@ -1,8 +1,8 @@
 //! Opt-in presentation proofs over the selected L1, before any report analysis.
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use ir_analysis::{frame::FrameContract, view::{IrView, PreparedFunction, PreparedModule}};
-use ir_core::{provenance::{Address, Provenance}, verify::verify};
+use ir_core::provenance::Address;
 use ir_passes::ReadOnlyImage;
 use ir_report::pseudo::FunctionProofs;
 use ir_sat::{check::Scope, prune::{self, Budget}};
@@ -20,14 +20,14 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
     // Plan against the same original CFG. Apply only after releasing its borrow;
     // in the common no-change case the prepared module can stay borrowed.
     let mut patches = Vec::new();
-    let mut empty_provenance = Provenance::new();
-    for (&entry, f) in module.functions.iter() {
+    for (&entry, body) in module.bodies.iter() {
+        let f = body.function();
         if roots.is_some_and(|roots| !roots.contains(&entry)) || f.blocks.len() > 256
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 4096
         { continue; }
-        let prepared = PreparedFunction::new(Cow::Borrowed(f), &readonly, private, false)?;
+        let prepared = PreparedFunction::from_body(body.clone(), &readonly, private, false)?;
         let scope = Scope::new(&prepared, budget.per_site);
-        let provenance = module.provenance.get(&entry).unwrap_or(&empty_provenance);
+        let provenance = body.provenance();
         let contract = proof_contract(entry.context);
         let proof = prune::plan(&scope, provenance, contract.abi, budget.sites, contract.context)?;
         if proof.changes_cfg() { patches.push((entry, proof)); }
@@ -37,20 +37,21 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
         }
     }
     if !patches.is_empty() {
-        let functions = module.functions.to_mut();
-        let provenance = module.provenance.to_mut();
+        let bodies = module.bodies.to_mut();
         let contract = format!("{view:?}, {frame:?}, admitted immutable image ranges");
         for (entry, proof) in patches {
-            let f = functions.get_mut(&entry).ok_or("prune plan lost its function")?;
-            let src = provenance.get_mut(&entry).unwrap_or(&mut empty_provenance);
-            let applied = proof.apply(f, src, proof_contract(entry.context))?;
+            let body = bodies.get_mut(&entry).ok_or("prune plan lost its function")?;
+            let mut f = body.function().clone();
+            let mut src = body.provenance().clone();
+            let applied = proof.apply(&mut f, &mut src, proof_contract(entry.context))?;
             let branches = applied.branches.into_iter().map(|branch| {
                 let from = branch.source.map_or_else(|| format!("pre-prune bb{}", branch.original_block.0), |at| format!("@{:#x}", at.pc));
                 let mut target = format!("pre-prune bb{}", branch.original_dead_target.0);
                 if let Some(at) = branch.dead_target_source { target.push_str(&format!(" @{:#x}", at.pc)); }
                 format!("sat-smt pruned: branch {from} -> {target} unreachable (UNSAT under {contract})")
             }).collect();
-            verify(f)?;
+            let product = ir_passes::VerifiedBody::new(f, src, body.observation())?;
+            *body = std::sync::Arc::new(ir_analysis::CanonicalBody::standalone(entry, product));
             notes.insert(entry, FunctionProofs { branches, constants: applied.constants });
         }
     }
@@ -61,7 +62,8 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
 mod tests {
     use super::*;
     use ir_analysis::discover::{Discovery, Limits};
-    use ir_core::{ast::{BlockId, ContextId, Term}, provenance::{Site, SourceInst}, text::parse};
+    use std::borrow::Cow;
+    use ir_core::{ast::{BlockId, ContextId, Term}, provenance::{Provenance, Site, SourceInst}, text::parse};
     use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{PseudoOptions, render_pseudo_to_string}};
 
     const ENTRY: Address = Address { context: ContextId(0), pc: 0x1000 };
@@ -82,8 +84,7 @@ mod tests {
         let bundle = |pc| std::sync::Arc::from([SourceInst { address: Address { pc, ..ENTRY }, bytes: Box::new([0x90]) }]);
         let f = parse(text)?;
         let p: Provenance = f.blocks.iter().enumerate().map(|(n, _)| (Site::Term(BlockId(n as u32)), bundle(ENTRY.pc + n as u64))).collect();
-        Ok(PreparedModule { functions: Cow::Owned(BTreeMap::from([(ENTRY, f)])),
-            provenance: Cow::Owned(BTreeMap::from([(ENTRY, p)])) })
+        PreparedModule::single(ENTRY, f, p)
     }
 
     fn render(module: &PreparedModule<'_>, proofs: Option<&BTreeMap<Address, FunctionProofs>>) -> Result<String, String> {
@@ -91,8 +92,8 @@ mod tests {
         let names = BTreeMap::from([(Address { pc: 0x3000, ..ENTRY }, "dead_call".into())]);
         let input = Input { module: "test", isa: "x86", abi_name: "sysv", abi: ABI,
             image: Image { origin: "test", digest: None, mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped, readonly_contract: Default::default() },
-            discovery: &Discovery::default(), view: IrView::Canonical, functions: &module.functions,
-            provenance: &module.provenance, analysis: &analysis, memory: ir_passes::MemoryContract::Normal,
+            discovery: &Discovery::default(), view: IrView::Canonical, functions: module,
+            provenance: module, analysis: &analysis, memory: ir_passes::MemoryContract::Normal,
             frame: FRAME, limits: Limits::default(), supplements: Supplements { names: Some(&names), ..Default::default() } };
         render_pseudo_to_string(&input, &PseudoOptions { proofs, ..Default::default() }, None).map_err(|e| e.to_string())
     }
@@ -106,7 +107,7 @@ mod tests {
         let output = render(&module, Some(&proofs))?;
         assert!(output.contains("sat-smt pruned: branch @0x1000 -> pre-prune bb1 @0x1001 unreachable (UNSAT")
             && !output.contains("dead_call("), "{output}");
-        assert_eq!(module.provenance[&ENTRY][&Site::Term(BlockId(1))][0].address.pc, 0x1002);
+        assert_eq!(module.bodies[&ENTRY].provenance()[&Site::Term(BlockId(1))][0].address.pc, 0x1002);
         Ok(())
     }
 
@@ -124,7 +125,7 @@ mod tests {
             ret %ret
         }")?;
         let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
-        let f = &module.functions[&ENTRY];
+        let f = module.bodies[&ENTRY].function();
         assert_eq!(f.blocks.len(), 3);
         assert!(matches!(f.blocks[0].term, Term::BranchIf { .. }));
         assert!(matches!(&f.blocks[1].term, Term::Jump(edge) if edge.block == BlockId(2) && edge.args.len() == 1));
@@ -203,10 +204,10 @@ mod tests {
             ret 0:bv32
         }";
         let mut open = fixture(text)?;
-        let before = open.functions[&ENTRY].clone();
+        let before = open.bodies[&ENTRY].function().clone();
         let proofs = prepare(&mut open, ABI, IrView::Canonical, FRAME, &[], None, false)?;
         assert!(proofs.is_empty());
-        assert_eq!(open.functions[&ENTRY], before);
+        assert_eq!(open.bodies[&ENTRY].function(), &before);
         let mut closed = fixture(&text.replace("indirect_jump 0:bv32, %rdi", "ret 1:bv32"))?;
         let proofs = prepare(&mut closed, ABI, IrView::Canonical, FRAME, &[], None, false)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
@@ -232,9 +233,9 @@ mod tests {
         for reason in ["unimplemented", "fp_control_state", "fp_subnormal", "fp_rounding_mode"] {
             for trap in [format!("trap_exit[{reason}]"), format!("trap[{reason}]\nret 7:bv32")] {
                 let mut module = fixture(&text.replace("TRAP", &trap))?;
-                let before = module.functions[&ENTRY].clone();
+                let before = module.bodies[&ENTRY].function().clone();
                 let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
-                assert!(proofs.is_empty() && module.functions[&ENTRY] == before, "{trap}");
+                assert!(proofs.is_empty() && module.bodies[&ENTRY].function() == &before, "{trap}");
             }
         }
         let mut closed = fixture(&text.replace("TRAP", "trap_exit[42]"))?;
@@ -263,18 +264,18 @@ mod tests {
         let proofs = prepare(&mut module, &arch_common::abi::AAPCS, IrView::Canonical, FrameContract::StrictFlatMemory,
             &[], None, false)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
-        assert!(matches!(module.functions[&ENTRY].blocks[1].term, Term::IndirectJump { .. }));
+        assert!(matches!(module.bodies[&ENTRY].function().blocks[1].term, Term::IndirectJump { .. }));
         Ok(())
     }
 
     #[test]
     fn smt_prune_rejects_declared_bodies() -> Result<(), String> {
         let mut declared = fixture(OPAQUE)?;
-        let before = declared.functions[&ENTRY].clone();
+        let before = declared.bodies[&ENTRY].function().clone();
         let proofs = prepare(&mut declared, ABI, IrView::Canonical, FRAME, &[], None,
             true)?;
         assert!(proofs.is_empty());
-        assert_eq!(declared.functions[&ENTRY], before);
+        assert_eq!(declared.bodies[&ENTRY].function(), &before);
         Ok(())
     }
 }

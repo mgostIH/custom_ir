@@ -88,10 +88,12 @@ fn positional_calls_do_not_infer_unused_fp_parameters() -> Result<(), String> {
     let callee = lift(view, CALLEE, "8d 04 11 c3")?; // lea eax, [rcx+rdx]; ret
     let caller = lift(view, CALLER, "0f 28 c4 e8 f8 0f 00 00 c3")?; // movaps xmm0, xmm4; call; ret
     let mut discovery = ir_analysis::discover::Discovery::default();
-    discovery.functions = BTreeMap::from([(CALLER, caller), (CALLEE, callee)]);
+    for (address, function) in [(CALLER, caller), (CALLEE, callee)] {
+        discovery.insert_standalone(address, function, Default::default()).expect("verified fixture");
+    }
     let inputs = ir_analysis::l3::CalleeInputs::recover(&discovery, &WIN64)?;
     assert_eq!(inputs.get(&CALLEE), Some(&BTreeSet::from([RCX, RDX])));
-    let known = analyze(&discovery.functions, &WIN64)?;
+    let known = analyze(&discovery, &WIN64)?;
     let call = known.calls.values().find(|call| call.target == Some(CALLEE)).ok_or("missing test call")?;
     assert_eq!(call.signature.inputs.keys().copied().collect::<Vec<_>>(), [RCX, RDX]);
     let sig = &known.signatures[&CALLER];
@@ -100,9 +102,9 @@ fn positional_calls_do_not_infer_unused_fp_parameters() -> Result<(), String> {
     assert!(!WIN64.callee_saved.contains(&XMM4));
     assert!(WIN64.callee_saved.contains(&XMM6));
 
-    discovery.functions.remove(&CALLEE);
-    discovery.functions.insert(CALLER, lift(view, CALLER, "e8 fb 0f 00 00 c3")?);
-    let opaque = analyze(&discovery.functions, &WIN64)?;
+    discovery.bodies.remove(&CALLEE);
+    discovery.insert_standalone(CALLER, lift(view, CALLER, "e8 fb 0f 00 00 c3")?, Default::default())?;
+    let opaque = analyze(&discovery, &WIN64)?;
     let sig = &opaque.signatures[&CALLER];
     assert!(!sig.inputs.keys().any(|&r| WIN64.is_fp_arg(r)), "{:?}", sig.inputs);
     assert!(!sig.outputs.keys().any(|&r| WIN64.is_fp_result(r)), "{:?}", sig.outputs);
@@ -309,7 +311,9 @@ fn win64_call_home_is_not_a_private_caller_spill() -> Result<(), String> {
         // Turning the def-use claim into a register value exposes the wrong
         // answer with zero home bytes: promotion reuses 0x11 across the call.
         let mut promoted = fs.clone();
-        mem2reg::promote(promoted.get_mut(&CALLER).expect("caller"), &Provenance::new(), abi)?;
+        let caller = promoted.remove(&CALLER).expect("caller");
+        let input = ir_passes::VerifiedBody::canonical(caller, Provenance::new())?;
+        promoted.insert(CALLER, mem2reg::promote(input, abi)?.body.into_parts().0);
         let mut ram = stack_ram();
         run_call(&promoted, 0x101b, &mut ram)?;
         assert_eq!(ram.regs[&RAX].low_u64(), home_value);
@@ -343,7 +347,7 @@ fn win64_incoming_home_survives_a_call_that_clobbers_outgoing_home() -> Result<(
     assert_eq!(frame.slots[&(-40, Width::B64)].lifetime, SlotLifetime::Escaping);
     assert!(!frame.scoped.iter().any(|web| web.offset == -40));
 
-    mem2reg::promote(&mut caller, &Provenance::new(), &WIN64)?;
+    caller = mem2reg::promote(ir_passes::VerifiedBody::canonical(caller, Provenance::new())?, &WIN64)?.body.into_parts().0;
     let promoted = recover_with_contract(&caller, &WIN64, FrameContract::AbiPrivateLocals)?;
     assert!(!promoted.slots.contains_key(&(8, Width::B64)));
     let callee = lift(view, CALLEE, concat!(
@@ -373,7 +377,7 @@ fn win64_home_entry_load_is_not_replaced_by_a_later_store() -> Result<(), String
     assert_eq!(home.kind, SlotKind::Local);
     assert!(frame.scoped.iter().any(|web| web.offset == 8 && web.has_entry && web.reads == home.reads[..1]));
     assert!(frame.scoped.iter().any(|web| web.offset == 8 && !web.has_entry && web.reads == home.reads[1..]));
-    mem2reg::promote(&mut body, &Provenance::new(), &WIN64)?;
+    body = mem2reg::promote(ir_passes::VerifiedBody::canonical(body, Provenance::new())?, &WIN64)?.body.into_parts().0;
     let mut ram = stack_ram();
     ram.bytes[0x90..0x98].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
     ram.regs.insert(RCX, Bits::from_u64(Width::B64, 0x1234));
@@ -429,7 +433,7 @@ fn win64_home_spill_cannot_survive_published_aliases() -> Result<(), String> {
         assert!(!frame.scoped.iter().any(|web| web.offset == 16), "{interference}");
         assert!(!frame.preserved_registers.contains(&RBX), "{interference}");
         let original = body.clone();
-        mem2reg::promote(&mut body, &Provenance::new(), &WIN64)?;
+        body = mem2reg::promote(ir_passes::VerifiedBody::canonical(body, Provenance::new())?, &WIN64)?.body.into_parts().0;
         assert_eq!(body, original, "{interference}");
     }
     Ok(())

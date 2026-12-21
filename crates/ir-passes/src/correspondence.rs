@@ -1,9 +1,7 @@
 //! Correspondence between site indices in independent IR bodies.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use ir_core::{ast::{BlockId, Edge, Function, Inst, Term}, provenance::{Provenance, Site}};
-
-use crate::readonly::BlockOrigin;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SiteStatus {
@@ -13,12 +11,22 @@ pub enum SiteStatus {
     Elided,
 }
 
+impl SiteStatus {
+    pub fn retained(to: Site, unchanged: bool) -> Self {
+        if unchanged { Self::Preserved(to) } else { Self::Rewritten(to) }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SiteMap(BTreeMap<Site, SiteStatus>);
 
 impl SiteMap {
     pub fn identity(function: &Function) -> Self {
         Self(sites(function).map(|site| (site, SiteStatus::Preserved(site))).collect())
+    }
+
+    pub(super) fn elided(function: &Function) -> Self {
+        Self(sites(function).map(|site| (site, SiteStatus::Elided)).collect())
     }
 
     pub fn record(&mut self, origin: Site, status: SiteStatus) {
@@ -52,75 +60,63 @@ impl SiteMap {
     }
 }
 
+/// One admitted function with the observation contract and site namespace
+/// that travel through a transformation together.
+#[derive(Debug)]
+pub struct VerifiedBody {
+    verified: ir_core::verified::OwnedVerifiedFunction,
+    provenance: Provenance,
+    observation: crate::ObservationContract,
+}
+
+impl VerifiedBody {
+    pub fn new(function: Function, provenance: Provenance, observation: &crate::ObservationContract) -> Result<Self, String> {
+        let verified = ir_core::verified::OwnedVerifiedFunction::bind(function, observation.layout().cloned())
+            .map_err(|e| e.to_string())?;
+        for site in provenance.keys().copied().chain(provenance.records().map(|(site, ..)| site)) {
+            let valid = match site {
+                Site::Inst(block, i) => verified.function().blocks.get(block.0 as usize).is_some_and(|b| i < b.insts.len()),
+                Site::Term(block) => (block.0 as usize) < verified.block_count(),
+            };
+            if !valid { return Err(format!("source site {site:?} is out of bounds")); }
+        }
+        Ok(Self { verified, provenance, observation: observation.clone() })
+    }
+
+    pub fn canonical(function: Function, provenance: Provenance) -> Result<Self, String> {
+        Self::new(function, provenance, &crate::CANONICAL)
+    }
+    pub fn verified(&self) -> &ir_core::verified::OwnedVerifiedFunction { &self.verified }
+    pub fn function(&self) -> &Function { self.verified.function() }
+    pub fn provenance(&self) -> &Provenance { &self.provenance }
+    pub fn observation(&self) -> &crate::ObservationContract { &self.observation }
+    pub fn into_verified(self) -> (ir_core::verified::OwnedVerifiedFunction, Provenance, crate::ObservationContract) {
+        (self.verified, self.provenance, self.observation)
+    }
+    pub fn into_parts(self) -> (Function, Provenance) { (self.verified.into_function(), self.provenance) }
+}
+
+#[derive(Debug)]
 pub struct TransformedBody {
-    pub function: Function,
+    pub body: VerifiedBody,
     pub sites: SiteMap,
-    pub provenance: Provenance,
 }
 
 impl TransformedBody {
     /// Track effects by their original position, pure definitions by surviving
     /// result IDs, and terminators by block origin. A removed definition with
     /// a substituted use was folded; a removed site with no witness was elided.
-    pub fn simplify(input: &Function, source: &Provenance) -> Result<Self, String> {
-        ir_core::verify::verify(input)?;
-        let mut function = input.clone();
-        let mut definitions = HashMap::new();
-        let mut origins: Vec<_> = input.blocks.iter().enumerate().map(|(i, block)| {
-            let term = BlockId(i as u32);
-            let mut events = Vec::new();
-            for (index, inst) in block.insts.iter().enumerate() {
-                let site = Site::Inst(term, index);
-                if inst.op.is_total_pure() {
-                    definitions.extend(inst.results.iter().map(|r| (r.id, site)));
-                } else {
-                    events.push(site);
-                }
-            }
-            BlockOrigin { entry: term, term, events, writes: Vec::new() }
-        }).collect();
-        let reserved = input.params.iter().chain(input.blocks.iter().flat_map(|b| {
-            b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
-        })).map(|r| r.id).collect();
-        let mut folded = HashSet::new();
-        crate::simplify::simplify_tracked(&mut function, |_, _| None, |id| {
-            if let Some(&site) = definitions.get(&id) { folded.insert(site); }
-        }, Some(&mut origins), Some(&reserved))?;
-        ir_core::verify::verify(&function)?;
-
-        let mut sites = SiteMap(sites(input).map(|site| {
-            let status = if folded.contains(&site) { SiteStatus::Folded } else { SiteStatus::Elided };
-            (site, status)
-        }).collect());
-        let mut provenance = Provenance::new();
-        let mut record = |origin, to, unchanged| {
-            sites.record(origin, if unchanged { SiteStatus::Preserved(to) } else { SiteStatus::Rewritten(to) });
-            if let Some(bundle) = source.get(&origin) { provenance.insert(to, bundle.clone()); }
-        };
-        let new_to_old: Vec<_> = origins.iter().map(|origin| origin.entry).collect();
-        for (i, (block, origin)) in function.blocks.iter().zip(origins).enumerate() {
-            let at = BlockId(i as u32);
-            let unchanged = same_terminator(&input.blocks[origin.term.0 as usize].term, &block.term, &new_to_old);
-            record(Site::Term(origin.term), Site::Term(at), unchanged);
-            let mut events = origin.events.into_iter();
-            for (j, inst) in block.insts.iter().enumerate() {
-                let before = if inst.op.is_total_pure() {
-                    // A reduced multi-result operation can keep any one of its old IDs.
-                    inst.results.iter().find_map(|r| definitions.get(&r.id).copied())
-                } else {
-                    Some(events.next().ok_or("simplification lost an effect origin")?)
-                };
-                if let Some(before) = before {
-                    record(before, Site::Inst(at, j), instruction(input, before) == inst);
-                }
-            }
-            if events.next().is_some() { return Err("simplification retained a stale effect origin".into()); }
+    pub fn simplify(subject: &VerifiedBody) -> Result<Self, String> {
+        let input = subject.function();
+        let source = subject.provenance();
+        if subject.observation().commits() == ir_core::observation::CommitPoint::Instruction {
+            return Ok(Self { body: VerifiedBody::new(input.clone(), source.clone(), subject.observation())?, sites: SiteMap::identity(input) });
         }
-        Ok(Self { function, sites, provenance })
+        Ok(crate::readonly::transform_borrowed(subject, false, |_, _| Ok(()), None)?.transformed)
     }
 }
 
-fn same_terminator(old: &Term, new: &Term, new_to_old: &[BlockId]) -> bool {
+pub(super) fn same_terminator(old: &Term, new: &Term, new_to_old: &[BlockId]) -> bool {
     let edge = |old: &Edge, new: &Edge| old.block == new_to_old[new.block.0 as usize] && old.args == new.args;
     match (old, new) {
         (Term::Jump(a), Term::Jump(b)) => edge(a, b),
@@ -136,7 +132,7 @@ fn same_terminator(old: &Term, new: &Term, new_to_old: &[BlockId]) -> bool {
     }
 }
 
-fn instruction(function: &Function, site: Site) -> &Inst {
+pub(super) fn instruction(function: &Function, site: Site) -> &Inst {
     let Site::Inst(block, index) = site else { unreachable!("instruction origin") };
     &function.blocks[block.0 as usize].insts[index]
 }
@@ -155,17 +151,35 @@ mod tests {
     use SiteStatus::*;
 
     #[test]
+    fn cleanup_preserves_surviving_pure_sites_without_byte_witnesses() -> Result<(), String> {
+        let input = ir_core::text::parse("fn @keep(%x:bv32) -> bv32 {
+            entry: %dead:bv32 = sub %x, 2:bv32
+            %live:bv32 = add %x, 1:bv32
+            ret %live }")?;
+        let product = crate::cleanup_with_sources(VerifiedBody::canonical(input, Provenance::new())?)?.transformed;
+        let inst = |i| Site::Inst(BlockId(0), i);
+        let term = Site::Term(BlockId(0));
+        assert_eq!(product.sites.get(inst(0)), Some(Elided));
+        assert_eq!(product.sites.get(inst(1)), Some(Preserved(inst(0))));
+        assert_eq!(product.sites.get(term), Some(Preserved(term)));
+        let empty = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+        let result = crate::canonicalize(VerifiedBody::canonical(empty, Provenance::new())?, &crate::ReadOnlyImage::new(&[])?)?;
+        assert_eq!(result.transformed.sites.get(term), Some(Preserved(term)));
+        Ok(())
+    }
+
+    #[test]
     fn substituted_cse_result_is_folded() -> Result<(), String> {
         let input = ir_core::text::parse("fn @f(%x:bv8) -> (bv8) {
             entry: %a:bv8 = add %x, 1:bv8
             %b:bv8 = add %x, 1:bv8
             ret %b }")?;
-        let transformed = TransformedBody::simplify(&input, &Provenance::new())?;
+        let transformed = TransformedBody::simplify(&VerifiedBody::canonical(input.clone(), Provenance::new())?)?;
         let a = Site::Inst(BlockId(0), 0);
         let b = Site::Inst(BlockId(0), 1);
         assert_eq!(transformed.sites.get(a), Some(Preserved(a)));
         assert_eq!(transformed.sites.get(b), Some(Folded));
-        assert_eq!(transformed.function.blocks[0].term,
+        assert_eq!(transformed.body.function().blocks[0].term,
             Term::Return(vec![ir_core::ast::Operand::Value(input.blocks[0].insts[0].results[0].id)]));
         Ok(())
     }
@@ -177,7 +191,7 @@ mod tests {
             head: jump tail
             tail: ret 1:bv8
             other: ret 2:bv8 }")?;
-        let transformed = TransformedBody::simplify(&input, &Provenance::new())?;
+        let transformed = TransformedBody::simplify(&VerifiedBody::canonical(input.clone(), Provenance::new())?)?;
         assert_eq!(transformed.sites.get(Site::Term(BlockId(0))), Some(Preserved(Site::Term(BlockId(0)))));
         assert_eq!(transformed.sites.get(Site::Term(BlockId(1))), Some(Elided));
         assert_eq!(transformed.sites.get(Site::Term(BlockId(2))), Some(Preserved(Site::Term(BlockId(1)))));
@@ -193,8 +207,8 @@ mod tests {
             via: jump join
             join: ret 1:bv8
             other: ret 2:bv8 }")?;
-        let transformed = TransformedBody::simplify(&input, &Provenance::new())?;
-        assert_eq!(input.blocks[0].term, transformed.function.blocks[0].term);
+        let transformed = TransformedBody::simplify(&VerifiedBody::canonical(input.clone(), Provenance::new())?)?;
+        assert_eq!(input.blocks[0].term, transformed.body.function().blocks[0].term);
         assert_eq!(transformed.sites.get(Site::Term(BlockId(0))), Some(Rewritten(Site::Term(BlockId(0)))));
         assert_eq!(transformed.sites.get(Site::Term(BlockId(1))), Some(Preserved(Site::Term(BlockId(1)))));
         assert_eq!(transformed.sites.get(Site::Term(BlockId(3))), Some(Preserved(Site::Term(BlockId(2)))));
@@ -208,8 +222,8 @@ mod tests {
         let input = ir_core::text::parse("fn @f(%4294967295:bv8, %c:bv1) -> (bv8) {
             entry: %r:bv8, %carry:bv1, %overflow:bv1 = adc %4294967295, 2:bv8, %c
             ret %r }")?;
-        let transformed = TransformedBody::simplify(&input, &Provenance::new())?;
-        let output = &transformed.function;
+        let transformed = TransformedBody::simplify(&VerifiedBody::canonical(input.clone(), Provenance::new())?)?;
+        let output = transformed.body.function();
         let original = Site::Inst(BlockId(0), 0);
         let Some(Rewritten(Site::Inst(BlockId(0), replacement))) = transformed.sites.get(original)
             else { return Err("missing correspondence for lowered adc".into()); };
@@ -237,18 +251,18 @@ mod tests {
         let b1 = BlockId(1);
         let event = Site::Inst(b1, 0);
         let moved = Site::Inst(b0, 1);
-        let source = [(event, [SourceInst {
+        let source: Provenance = [(event, [SourceInst {
             address: Address { context: ir_core::ast::ContextId(0), pc: 0x20 }, bytes: Box::default(),
         }].into())].into();
-        let transformed = TransformedBody::simplify(&input, &source)?;
+        let transformed = TransformedBody::simplify(&VerifiedBody::canonical(input.clone(), source.clone())?)?;
         let map = SiteMap::identity(&input).compose(&transformed.sites);
         assert_eq!(map.get(Site::Inst(b0, 0)), Some(Elided));
         assert_eq!(map.get(Site::Inst(b0, 1)), Some(Folded));
         assert_eq!(map.get(Site::Inst(b0, 2)), Some(Rewritten(Site::Inst(b0, 0))));
         assert_eq!(map.get(event), Some(Preserved(moved)));
         assert_eq!(map.get(Site::Term(b1)), Some(Preserved(Site::Term(b0))));
-        assert_eq!(transformed.provenance[&moved], source[&event]);
-        let mut next = SiteMap::identity(&transformed.function);
+        assert_eq!(transformed.body.provenance()[&moved], source[&event]);
+        let mut next = SiteMap::identity(transformed.body.function());
         next.record(moved, Elided);
         let twice = map.compose(&next);
         let entries = [(event, "write"), (Site::Inst(b0, 1), "constant"), (Site::Inst(b0, 2), "use")].into();

@@ -46,7 +46,7 @@ fn inspect(
         },
         None,
     )?;
-    for function in result.functions.values() {
+    for function in result.bodies.values().map(|b| b.function()) {
         verify(function)?;
     }
     Ok((result, decoded))
@@ -57,7 +57,7 @@ fn analyzed_fixture() -> Result<(Discovery, Analysis), String> {
     let readonly = [(CODE, bytes.as_slice())];
     let (result, _) = inspect(&bytes, &readonly)?;
     let analysis = analyze_with_readonly(
-        &result.functions, &O32, 100_000, &result.provenance, FrameContract::default(), &readonly,
+        &result, &O32, 100_000, &result, FrameContract::default(), &readonly,
     )?;
     Ok((result, analysis))
 }
@@ -70,8 +70,8 @@ fn sources(provenance: &Provenance, sites: &[Site]) -> BTreeSet<Address> {
 }
 
 fn mem_site(result: &Discovery, entry: Address, address: Address, op: Op) -> Site {
-    let function = &result.functions[&entry];
-    result.provenance[&entry]
+    let function = result.bodies[&entry].function();
+    result.bodies[&entry].provenance()
         .iter()
         .find_map(|(&site, bundle)| {
             let Site::Inst(block, i) = site else {
@@ -164,19 +164,19 @@ fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
 
     let (full, decoded) = inspect(&bytes, &readonly)?;
     assert_eq!(
-        full.functions.keys().copied().collect::<Vec<_>>(),
+        full.bodies.keys().copied().collect::<Vec<_>>(),
         [ENTRY, HELPER]
     );
     for address in CASES.into_iter().chain([DEFAULT]) {
         assert!(
             decoded.contains(&address),
             "undiscovered case {address:?}: {:?}\n{}",
-            full.diagnostics,
-            full.functions[&ENTRY]
+            full.graph.diagnostics,
+            full.bodies[&ENTRY].function()
         );
     }
-    let p = &full.provenance[&ENTRY];
-    let terms = full.functions[&ENTRY]
+    let p = full.bodies[&ENTRY].provenance();
+    let terms = full.bodies[&ENTRY].function()
         .blocks
         .iter()
         .enumerate()
@@ -197,18 +197,18 @@ fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
             .any(|term| matches!(term, Term::IndirectJump { .. }))
     );
     assert!(
-        !full.diagnostics.iter().any(|diag| diag.source == DISPATCH),
+        !full.graph.diagnostics.iter().any(|diag| diag.source == DISPATCH),
         "{:?}",
-        full.diagnostics
+        full.graph.diagnostics
     );
     for (function, source) in [(ENTRY, at(0x9c)), (HELPER, at(0x110))] {
         assert!(
-            full.diagnostics.iter().any(|d| {
+            full.graph.diagnostics.iter().any(|d| {
                 (d.function, d.source, &d.kind)
                     == (function, source, &DiagnosticKind::MachineReturn)
             }),
             "{:?}",
-            full.diagnostics
+            full.graph.diagnostics
         );
     }
 
@@ -225,12 +225,12 @@ fn readonly_bytes_bound_discovered_switch_cases() -> Result<(), String> {
             DiagnosticKind::ResidualIndirect,
         ] {
             assert!(
-                result
+                result.graph
                     .diagnostics
                     .iter()
                     .any(|d| d.source == DISPATCH && d.kind == kind),
                 "{:?}",
-                result.diagnostics
+                result.graph.diagnostics
             );
         }
     }
@@ -243,7 +243,7 @@ fn fixture_analysis_recovers_calls_fields_and_private_webs() -> Result<(), Strin
     assert_eq!(a.calls.len(), 1);
     let (&(caller, block), call) = a.calls.first_key_value().expect("direct call");
     assert_eq!((caller, call.target), (ENTRY, Some(HELPER)));
-    let p = &result.provenance[&ENTRY];
+    let p = result.bodies[&ENTRY].provenance();
     assert_eq!(sources(p, &[Site::Term(block)]), BTreeSet::from([JAL]));
     assert!(
         a.types[call.signature.inputs[&A0].0]
@@ -376,7 +376,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
             access.index_bound,
             Some((0, 2)),
             "{region:?}\n{}",
-            result.functions[&ENTRY]
+            result.bodies[&ENTRY].function()
         );
     }
     for (node, ty) in a.types.iter().enumerate() {
@@ -393,7 +393,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         }
     }
 
-    let effects = summarize(&result.functions, &a, &O32)?;
+    let effects = summarize(&result, &a, &O32)?;
     let e = &effects[&ENTRY];
     assert_eq!(e.direct_callees, BTreeSet::from([HELPER]));
     assert_eq!(e.transitive_callees, BTreeSet::from([HELPER]));
@@ -441,7 +441,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         assert!(e.memory_writes.contains(&stack), "{:?}", e.memory_writes);
     }
 
-    let globals = aggregate(&a, &result.functions, &effects);
+    let globals = aggregate(&a, &result, &effects);
     let key = StrideKey {
         base: TABLE,
         stride: 4,
@@ -459,7 +459,7 @@ fn fixture_analysis_recovers_arrays_globals_effects_and_slices() -> Result<(), S
         Some(u128::from(TABLE)..u128::from(TABLE + 12))
     );
 
-    let f = &result.functions[&ENTRY];
+    let f = result.bodies[&ENTRY].function();
     let graph = SliceGraph::with_policy(
         f,
         MemoryPolicy::PlainRam {
@@ -495,7 +495,7 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
     let emit = || {
         let (discovery, _) = inspect(&bytes, &ro)?;
         let analysis = analyze_with_readonly(
-            &discovery.functions, &O32, 100_000, &discovery.provenance, FrameContract::default(), &ro,
+            &discovery, &O32, 100_000, &discovery, FrameContract::default(), &ro,
         )?;
         let mut output = Vec::new();
         let input = dossier::input(
@@ -542,7 +542,7 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
         .find(|r| r["function"] == pc(ENTRY))
         .expect("canonical root L1 statistics");
     let counts = &function["l1_ops"];
-    let canonical = discovery.functions[&ENTRY]
+    let canonical = discovery.bodies[&ENTRY].function()
         .blocks
         .iter()
         .map(|b| b.insts.len())

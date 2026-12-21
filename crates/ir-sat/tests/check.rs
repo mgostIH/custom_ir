@@ -147,7 +147,8 @@ fn register_observation_at_a_loop_header_includes_the_backedge() -> Result<(), S
             ret
     }")?;
     let image = ReadOnlyImage::new(&[])?;
-    ir_passes::canonicalize(&mut f, &Provenance::default(), &image, &ir_passes::ObservationContract::observing_terminators(ir_core::MemoryContract::Normal, ir_passes::HostBus::GenericBus))?;
+    let input = ir_passes::VerifiedBody::new(f, Provenance::default(), &ir_passes::ObservationContract::observing_terminators(ir_core::MemoryContract::Normal, ir_passes::HostBus::GenericBus))?;
+    f = ir_passes::canonicalize(input, &image)?.transformed.body.into_parts().0;
     let at = BlockId(f.blocks.iter().position(|b| matches!(b.term, Term::BranchIf { .. }))
         .ok_or("missing loop header")? as u32);
     let r2 = register_at_terminator(&f, at, RegId(2))?;

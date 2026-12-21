@@ -1568,6 +1568,41 @@ fn affine(
     Ok(Affine { values, inputs, has_realigned_value })
 }
 
+pub(crate) fn validate_observe_layout(
+    f: &Function,
+    abi: &Abi<'_>,
+    layout: &ir_core::observation::ReplayLayout,
+) -> Result<(), String> {
+    let link_reg = match abi.return_address {
+        ReturnAddress::Link { reg, .. } | ReturnAddress::Interwork { reg } => Some(reg),
+        ReturnAddress::None | ReturnAddress::Stack { .. } => None,
+    };
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::Observe(ir_core::ast::ObservationOp::WriteStatus(slot)) = inst.op {
+            let carrier = layout
+                .carrier(slot)
+                .ok_or_else(|| format!("replay layout missing status slot {}", slot.index()))?;
+            let tracked = carrier == abi.stack_pointer
+                || abi.program_counter == Some(carrier)
+                || link_reg == Some(carrier)
+                || abi.args.contains(&carrier)
+                || abi.callee_saved.contains(&carrier)
+                || abi.open_call_flags.contains(&carrier)
+                || f.blocks.iter().flat_map(|b| &b.insts).any(|other| {
+                    matches!(other.op, Op::ReadReg(reg, _) | Op::WriteReg(reg, _) if reg == carrier)
+                });
+            if tracked {
+                return Err(format!(
+                    "replay-bound private-stack recovery cannot ignore WriteStatus({}) bound to tracked register r{}",
+                    slot.index(),
+                    carrier.0
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn recover_verified(
     f: &Function,
     abi: &Abi<'_>,
@@ -2353,6 +2388,36 @@ mod tests {
         for offset in [0, 12] {
             assert_eq!(frame.slots[&(offset, Width::B32)].kind, SlotKind::Incoming);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_write_status_rejects_tracked_abi_carrier() -> Result<(), String> {
+        use ir_core::ast::{Block, Inst, ObservationOp, Operand};
+        use ir_core::observation::{ReplayLayout, StatusBinding, StatusSlot};
+        let slot = StatusSlot::new(0).map_err(|e| e.to_string())?;
+        let f = Function {
+            name: "status_sp".into(),
+            params: vec![],
+            returns: vec![],
+            blocks: vec![Block {
+                params: vec![],
+                insts: vec![Inst {
+                    results: vec![],
+                    op: Op::Observe(ObservationOp::WriteStatus(slot)),
+                    args: vec![Operand::Imm(ir_core::ast::Bits::from_u64(Width::B1, 1))],
+                }],
+                term: Term::Return(vec![]),
+            }],
+        };
+        let bad_layout = ReplayLayout::new([StatusBinding::new(slot, arch_common::abi::SYSV.stack_pointer)], [])
+            .map_err(|e| e.to_string())?;
+        let err = validate_observe_layout(&f, &arch_common::abi::SYSV, &bad_layout)
+            .expect_err("WriteStatus on SP must be rejected");
+        assert!(err.contains("WriteStatus(0)"), "unexpected error: {err}");
+        let ok_layout = ReplayLayout::new([StatusBinding::new(slot, RegId(200))], [])
+            .map_err(|e| e.to_string())?;
+        validate_observe_layout(&f, &arch_common::abi::SYSV, &ok_layout)?;
         Ok(())
     }
 }

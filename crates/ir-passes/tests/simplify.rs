@@ -218,8 +218,9 @@ fn forwarding_composes_parallel_edges_and_call_resume_with_exact_sources() -> Re
             pc += 2;
         }
     }
-    let mut tracked = before.clone();
-    let origins = ir_passes::canonicalize(&mut tracked, &source, &ReadOnlyImage::new(&[])?, &ir_passes::CANONICAL)?;
+    let input = ir_passes::VerifiedBody::canonical(before.clone(), source.clone())?;
+    let origins = ir_passes::canonicalize(input, &ReadOnlyImage::new(&[])?)?;
+    let (tracked, provenance) = origins.transformed.body.into_parts();
     assert_eq!(tracked, after);
     assert_eq!(origins.terminators, [0, 1, 3, 5, 6].map(BlockId));
     let mut expected = Provenance::new();
@@ -235,7 +236,7 @@ fn forwarding_composes_parallel_edges_and_call_resume_with_exact_sources() -> Re
             source[&Site::Inst(BlockId(origin_b), origin_i)].clone(),
         );
     }
-    assert_eq!(origins.provenance, expected);
+    assert_eq!(provenance, expected);
 
     let original = Executable::new(&before)?;
     let forwarded = Executable::new(&after)?;

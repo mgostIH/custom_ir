@@ -8,7 +8,7 @@ use crate::fx::FxHashMap;
 use ir_core::ast::{BlockId, Function};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::ops::Range;
+use ir_core::verified::VerifiedCfg;
 
 const MIN_WORK: usize = 2_000_000;
 const MAX_WORK: usize = 32_000_000;
@@ -27,119 +27,20 @@ impl Budget {
     }
 }
 
-struct Cfg {
-    order: Vec<usize>,
-    rank: Vec<usize>,
-    dominance: Vec<Range<usize>>,
-}
-
-fn cfg(f: &Function, budget: &mut Budget) -> Result<Cfg, String> {
-    let n = f.blocks.len();
-    budget.spend(n)?;
-    let mut order = Vec::with_capacity(n);
-    let mut seen = vec![false; n];
-    let mut heads = vec![None; n];
-    let mut incoming = Vec::with_capacity(n - 1);
-    let mut stack = vec![(0, f.blocks[0].term.edges())];
-    seen[0] = true;
-    while let Some((from, successors)) = stack.last_mut() {
-        if let Some(edge) = successors.next() {
-            let to = edge.block.0 as usize;
-            incoming.push((*from, heads[to]));
-            heads[to] = Some(incoming.len() - 1);
-            if !seen[to] {
-                seen[to] = true;
-                stack.push((to, f.blocks[to].term.edges()));
-            }
-        } else {
-            order.push(*from);
-            stack.pop();
-        }
-    }
-    order.reverse();
-    let mut rank = vec![0; n];
-    for (index, &block) in order.iter().enumerate() {
-        rank[block] = index;
-    }
-
-    // Immediate dominators, indexed by reverse postorder rank. Every parent has
-    // a lower rank, so predecessor-chain intersections converge by walking up.
-    let mut idom = vec![n; n];
-    idom[0] = 0;
-    loop {
-        let mut changed = false;
-        budget.spend(n - 1)?;
-        for (index, &block) in order.iter().enumerate().skip(1) {
-            let mut parent = n;
-            let mut pred = heads[block];
-            while let Some(i) = pred {
-                budget.spend(1)?;
-                let (from, next) = incoming[i];
-                pred = next;
-                let mut from = rank[from];
-                if idom[from] == n {
-                    continue;
-                }
-                if parent == n {
-                    parent = from;
-                    continue;
-                }
-                while parent != from {
-                    budget.spend(1)?;
-                    if parent > from {
-                        parent = idom[parent];
-                    } else {
-                        from = idom[from];
-                    }
-                }
-            }
-            changed |= parent != idom[index];
-            idom[index] = parent;
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut links = vec![[n; 2]; n]; // first child, next sibling
-    for (child, &parent) in idom.iter().enumerate().skip(1) {
-        links[child][1] = links[parent][0];
-        links[parent][0] = child;
-    }
-    let mut dominance = vec![0..0; n];
-    let (mut current, mut next_index) = (0, 0);
-    'walk: loop {
-        dominance[order[current]].start = next_index;
-        next_index += 1;
-        let child = links[current][0];
-        if child != n {
-            current = child;
-            continue;
-        }
-        loop {
-            dominance[order[current]].end = next_index;
-            if current == 0 {
-                break 'walk;
-            }
-            let sibling = links[current][1];
-            if sibling != n {
-                current = sibling;
-                break;
-            }
-            current = idom[current];
-        }
-    }
-    Ok(Cfg {
-        order,
-        rank,
-        dominance,
-    })
+pub(super) fn analyze_bound(f: &Function, cfg: VerifiedCfg<'_>, assumptions: Assumptions<'_, '_>) -> Result<ValueAnalysis, String> {
+    let mut budget = work_budget(f);
+    budget.spend(cfg.dominance_work())?;
+    run(f, cfg, &mut budget, assumptions, &[])
 }
 
 pub(super) fn analyze_verified_with(
     f: &Function,
     assumptions: Assumptions<'_, '_>,
 ) -> Result<ValueAnalysis, String> {
+    analyze_metered(f, &mut work_budget(f), assumptions, &[])
+}
+
+fn work_budget(f: &Function) -> Budget {
     // Each sweep copies a state per block and may scan another one per edge.
     // Scale with both; branch-heavy loops need more work than a straight line
     // with the same number of definitions. Keep the absolute cap.
@@ -149,9 +50,10 @@ pub(super) fn analyze_verified_with(
     });
     let work = f.blocks.len().saturating_add(edges)
         .saturating_mul(size).saturating_mul(12).clamp(MIN_WORK, MAX_WORK);
-    analyze_with_budget(f, Budget(work), assumptions)
+    Budget(work)
 }
 
+#[cfg(test)]
 pub(super) fn analyze_with_budget(
     f: &Function,
     mut budget: Budget,
@@ -166,12 +68,19 @@ pub(super) fn analyze_metered(
     assumptions: Assumptions<'_, '_>,
     blocked: &[bool],
 ) -> Result<ValueAnalysis, String> {
-    let Cfg {
-        order,
-        rank,
-        dominance,
-    } = cfg(f, budget)?;
+    ir_core::verify::with_structural_cfg(f, budget, Budget::spend, |cfg, budget| run(f, cfg, budget, assumptions, blocked))?
+}
+
+fn run(
+    f: &Function, cfg: VerifiedCfg<'_>, budget: &mut Budget,
+    assumptions: Assumptions<'_, '_>, blocked: &[bool],
+) -> Result<ValueAnalysis, String> {
+    let order: Vec<_> = cfg.reverse_postorder().iter().map(|id| id.0 as usize).collect();
+    let mut rank = vec![0; order.len()];
+    for (i, &id) in order.iter().enumerate() { rank[id] = i; }
+    let dominance = cfg.dominance().clone();
     let mut definitions = FxHashMap::default();
+    let mut casts = FxHashMap::default();
     budget.spend(f.params.len())?;
     for param in &f.params {
         definitions.insert(param.id, (param.width, Site::Function));
@@ -183,6 +92,9 @@ pub(super) fn analyze_metered(
         }
         for (index, inst) in body.insts.iter().enumerate() {
             budget.spend(inst.results.len())?;
+            if let (ir_core::ast::Op::ZExt(_) | ir_core::ast::Op::Trunc(_), [ir_core::ast::Operand::Value(id)]) = (&inst.op, inst.args.as_slice()) {
+                casts.insert(inst.results[0].id, *id);
+            }
             for result in &inst.results {
                 definitions.insert(result.id, (result.width, Site::Instruction(block, index)));
             }
@@ -201,6 +113,9 @@ pub(super) fn analyze_metered(
     let mut analysis = ValueAnalysis {
         definitions,
         dominance,
+        edges: Vec::new(),
+        casts,
+        guards: Vec::new(),
         order: Vec::new(),
         exits: vec![None; n],
         ended,
@@ -297,6 +212,8 @@ pub(super) fn analyze_metered(
         }
         analysis.remainder_uses[begin..].sort_unstable_by_key(|site| site.claim.register);
     }
+    // Freeze the exact post-narrowing arm decisions, not just destinations.
+    analysis.bind_edges(f, cfg, budget)?;
     analysis.order = order;
     Ok(analysis)
 }

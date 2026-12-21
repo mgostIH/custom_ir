@@ -32,7 +32,7 @@ impl MachineEnv for Probe {
 }
 
 fn provenance(site: Site, at: Address) -> Provenance {
-    BTreeMap::from([(site, vec![SourceInst { address: at, bytes: Box::from([0, 0]) }].into())])
+    Provenance::from([(site, vec![SourceInst { address: at, bytes: Box::from([0, 0]) }].into())])
 }
 
 #[test]
@@ -45,10 +45,10 @@ fn actual_native_leaf_can_narrow_call_inputs_unless_discovery_is_incomplete() ->
         (next, arch_gba::Gba.lift(Window { address: next, bytes: &[0x70, 0x47] })?), // bx lr
     ]);
     let mut support = crate::discover::Discovery::default();
-    support.functions.insert(external, crate::view::link_calls(external, units, abi)?);
+    support.insert_standalone(external, crate::view::link_calls(external, units, abi)?, Default::default()).expect("verified fixture");
     let inputs = CalleeInputs::recover(&support, abi)?;
     assert_eq!(inputs.get(&external), Some(&BTreeSet::new()));
-    support.diagnostics.push(crate::discover::Diagnostic {
+    support.graph.diagnostics.push(crate::discover::Diagnostic {
         function: external, source: external, target: None, kind: crate::discover::DiagnosticKind::BlockLimit,
     });
     assert!(CalleeInputs::recover(&support, abi)?.get(&external).is_none());
@@ -67,7 +67,7 @@ fn support_inputs_follow_forwarded_arguments_and_fail_closed_at_opaque_boundarie
         (0x08000170, "barrier[fence]\n ret"),
         (0x08000180, "call 1:bv32, 0x08000190:bv32, done\n done:\n ret"),
     ] {
-        support.functions.insert(at(pc), parse(&format!("fn @support() -> () {{\n entry:\n {body}\n}}"))?);
+        support.insert_standalone(at(pc), parse(&format!("fn @support() -> () {{\n entry:\n {body}\n}}"))?, Default::default()).expect("verified fixture");
     }
     let inputs = CalleeInputs::recover(&support, abi)?;
     assert_eq!(inputs.get(&at(0x08000140)), Some(&BTreeSet::from([RegId(2)])));
@@ -96,7 +96,7 @@ fn an_unavailable_nested_call_does_not_hide_preceding_overwrites() -> Result<(),
                 arch_gba::Gba.lift(Window { address, bytes: &code[offset as usize..] }).map(Some)
             }, None,
         )?;
-        assert!(found.diagnostics.iter().any(|d| d.function == wrapper && d.target == Some(child)));
+        assert!(found.graph.diagnostics.iter().any(|d| d.function == wrapper && d.target == Some(child)));
         let inputs = CalleeInputs::recover(&found, abi)?;
         assert_eq!(inputs.get(&wrapper), Some(&BTreeSet::from([RegId(0), RegId(1)])));
         assert_eq!(inputs.get(&child), None);
@@ -147,7 +147,7 @@ fn wide_switch_tables_close_in_the_auxiliary_scan() -> Result<(), String> {
         assert!(CalleeInputs::recover(&found, abi)?.get(&switch).is_none(), "{arms} arms");
         // The current bound closes the table and proves only r0 is consumed.
         let mut caller = crate::discover::Discovery::default();
-        caller.functions.insert(GBA_CALLER, parse(&format!("fn @caller() -> () {{
+        caller.insert_standalone(GBA_CALLER, parse(&format!("fn @caller() -> () {{
             entry:
                 call 1:bv32, 0x08000120:bv32, second
             second:
@@ -155,7 +155,7 @@ fn wide_switch_tables_close_in_the_auxiliary_scan() -> Result<(), String> {
                 call 1:bv32, {:#x}:bv32, after
             after:
                 ret
-        }}", switch.pc))?);
+        }}", switch.pc))?, Default::default()).expect("verified fixture");
         let support = crate::view::support_inputs(&caller, abi, crate::frame::FrameContract::AbiPrivateLocals,
             |roots, limits| crate::discover::discover(roots, abi, readonly, limits, decode, None));
         assert_eq!(support.diagnostic, None);

@@ -85,7 +85,7 @@ fn discover_one<'a, 'i>(
     observation: &ir_core::observation::ObservationContract,
     budget: Option<&mut DiscoveryBudget<'_>>,
     bounded: bool,
-) -> Result<(CheckDiscovery<'a, 'i>, Function, Provenance), String> {
+) -> Result<(CheckDiscovery<'a, 'i>, std::sync::Arc<ir_analysis::CanonicalBody>), String> {
     let limits = discovery_limits(bounded);
     let mut default = PathSatResolver::default();
     let resolver: &mut dyn discover::IndirectResolver = if let Some(budget) = budget {
@@ -98,19 +98,10 @@ fn discover_one<'a, 'i>(
         &mut default
     };
     let discovered = CheckDiscovery::new(entry, &AAPCS, readonly, code, limits, &Gba, Some(resolver), observation)?;
-    let function = discovered
-        .discovery()
-        .functions
-        .get(&entry)
-        .ok_or("discovery did not lift the function")?
-        .clone();
-    let provenance = discovered
-        .discovery()
-        .provenance
-        .get(&entry)
-        .cloned()
-        .unwrap_or_default();
-    Ok((discovered, function, provenance))
+    let body = discovered.discovery().bodies.get(&entry)
+        .filter(|body| body.origin() == ir_analysis::BodyOrigin::Decoded)
+        .ok_or("discovery did not lift the function")?.clone();
+    Ok((discovered, body))
 }
 
 /// For each direct call: block, callee, return PC and first instruction PC.
@@ -172,26 +163,27 @@ pub(super) fn lift_original<'i>(
     let observation = request.observation();
     let mut discover = |at| discover_one(code, at, readonly, observation, budget.as_mut(), true);
     let symbol = names.get(&root).map_or("entry", String::as_str);
-    let (discovered, mut function, mut provenance) = discover(root)?;
+    let (discovered, canonical) = discover(root)?;
     let mut windows = discovered.discovery().admitted_windows(root).to_vec();
     let mut reentry = discovered.discovery().reentry_call(root);
-    let expanded = expand_calls(
-        &mut function,
-        &mut provenance,
+    let mut expansion = (inline_depth != 0).then(|| (canonical.function().clone(), canonical.provenance().clone()));
+    let expanded = if let Some((function, provenance)) = &mut expansion { expand_calls(
+        function,
+        provenance,
         names,
         inline_depth,
         |callee| {
-            let (body, f, p) = discover(callee).ok()?;
+            let (body, callee_body) = discover(callee).ok()?;
             Some((
-                f,
-                p,
+                callee_body.function().clone(),
+                callee_body.provenance().clone(),
                 body.discovery().admitted_windows(callee).to_vec(),
                 body.discovery().reentry_call(callee),
             ))
         },
         &mut windows,
         &mut reentry,
-    )?;
+    )? } else { InlineExpansion { callees: Default::default(), names: Vec::new(), retained: Vec::new() } };
     let InlineExpansion {
         callees,
         names: inlined,
@@ -220,19 +212,22 @@ pub(super) fn lift_original<'i>(
             ordinary_ram,
             registers: request.observe != CommitPoint::Exit,
         };
-        discovered.proof_function(root, 100_000, contract)?
-    } else {
+        (discovered.proof_function(root, 100_000, contract)?, canonical.shared_provenance())
+    } else if let Some((function, provenance)) = expansion && !inlined.is_empty() {
         let prepared = PreparedFunction::new(
             Cow::Owned(function),
             readonly,
             private_stack.then_some(&AAPCS),
             ordinary_ram,
         )?;
-        (prepared, provenance)
+        (prepared, std::sync::Arc::new(provenance))
+    } else {
+        let source = canonical.shared_provenance();
+        (PreparedFunction::from_body(canonical, readonly, None, ordinary_ram)?, source)
     };
     let recognized = if trampolines {
         recognize_trampolines(prepared.function(), names, &callees, |callee| {
-            discover(callee).ok().map(|(_, body, _)| body)
+            discover(callee).ok().map(|(_, body)| body.function().clone())
         })
     } else {
         BTreeMap::new()
@@ -328,13 +323,8 @@ fn expand_calls(
                 Site::Term(at) => Site::Term(remap(at)?),
             })
         }
-        *provenance = std::mem::take(provenance)
-            .into_iter()
-            .filter_map(|(site, bundle)| Some((move_site(site, |at| next.caller[at.0 as usize])?, bundle)))
-            .chain(body_provenance.iter().filter_map(|(&site, bundle)| {
-                Some((move_site(site, |at| Some(next.callee[at.0 as usize]))?, bundle.clone()))
-            }))
-            .collect();
+        *provenance = provenance.remap(|site| move_site(site, |at| next.caller[at.0 as usize]));
+        provenance.merge(body_provenance.remap(|site| move_site(site, |at| Some(next.callee[at.0 as usize]))));
         windows.append(admitted);
         *reentry = reentry.or(*local_reentry);
         *function = next.function;

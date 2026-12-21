@@ -339,7 +339,7 @@ fn unused_fallible_read_stays_on_its_path_and_observes_committed_state() -> Resu
 fn instruction_stepping_retains_even_pure_window_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     use ir_core::{MemoryContract, observation::*, provenance::{Address, Provenance, Site, SourceInst}};
     use ir_passes::{ReadOnlyImage, canonicalize};
-    let mut body = parse("fn @phases() -> () {
+    let body = parse("fn @phases() -> () {
         entry:
             jump next
         next:
@@ -352,8 +352,9 @@ fn instruction_stepping_retains_even_pure_window_boundaries() -> Result<(), Box<
     }]))]);
     let contract = ObservationContract::instruction(ExecutionPolicy::new(MemoryContract::PreciseFaults,
         ReadPolicy::Fallible, Addressing::Flat, IoPolicy::Ordinary, HostBus::GenericBus))?;
-    let sites = canonicalize(&mut body, &phases, &ReadOnlyImage::new(&[])?, &contract)?;
-    assert_eq!(sites.provenance, phases);
+    let sites = canonicalize(ir_passes::VerifiedBody::new(body, phases.clone(), &contract)?, &ReadOnlyImage::new(&[])?)?;
+    let body = sites.transformed.body.function();
+    assert_eq!(sites.transformed.body.provenance(), &phases);
     assert_eq!(sites.terminators, [BlockId(0), BlockId(1)]);
     assert_eq!(body.blocks[1].insts[0].args[0], Operand::Imm(val(1)));
     assert_eq!(body.blocks[1].insts[1].args[0], Operand::Imm(val(2)));

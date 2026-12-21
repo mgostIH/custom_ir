@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::ast::{BlockId, Function, Operand, RegId, ValueId, Width};
 use crate::observation::ReplayLayout;
-use crate::verify::{Cfg, bound_facts, verify_facts};
+use crate::verify::{Cfg, bound_facts};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VerifyError(String);
@@ -35,7 +35,8 @@ pub struct ValueDef {
 pub(crate) struct VerifiedFacts {
     block_count: usize,
     cfg: Cfg,
-    dominance: Vec<Range<usize>>,
+    dominance: std::sync::Arc<[Range<usize>]>,
+    dominance_work: usize,
     dom_depth: Vec<usize>,
     defs: HashMap<ValueId, ValueDef>,
     reg_widths: BTreeMap<RegId, Width>,
@@ -46,6 +47,7 @@ impl VerifiedFacts {
     pub(crate) fn new(
         cfg: Cfg,
         dominance: Vec<Range<usize>>,
+        dominance_work: usize,
         dom_depth: Vec<usize>,
         defs: HashMap<ValueId, ValueDef>,
         reg_widths: BTreeMap<RegId, Width>,
@@ -53,7 +55,8 @@ impl VerifiedFacts {
         Self {
             block_count: dominance.len(),
             cfg,
-            dominance,
+            dominance: dominance.into(),
+            dominance_work,
             dom_depth,
             binding_count: defs.len(),
             defs,
@@ -132,6 +135,10 @@ macro_rules! fact_accessors {
             self.facts.block_count
         }
 
+        pub fn cfg(&self) -> VerifiedCfg<'_> {
+            VerifiedCfg { facts: &self.facts }
+        }
+
         pub fn reverse_postorder(&self) -> &[BlockId] {
             &self.facts.cfg.reverse_postorder
         }
@@ -174,6 +181,21 @@ macro_rules! fact_accessors {
     };
 }
 
+/// Structural facts borrowed from either ownership form. Sharing the intervals
+/// lets a completed data-flow result outlive the verifier without another DFS.
+#[derive(Clone, Copy)]
+pub struct VerifiedCfg<'a> { pub(crate) facts: &'a VerifiedFacts }
+
+impl<'a> VerifiedCfg<'a> {
+    pub fn reverse_postorder(self) -> &'a [BlockId] { &self.facts.cfg.reverse_postorder }
+    pub fn dominance(self) -> &'a std::sync::Arc<[Range<usize>]> { &self.facts.dominance }
+    pub fn dominance_work(self) -> usize { self.facts.dominance_work }
+    pub fn has_single_predecessor(self, block: BlockId) -> bool {
+        (block.0 as usize) < self.facts.cfg.reverse_postorder.len()
+            && self.facts.cfg.predecessors(block).take(2).count() == 1
+    }
+}
+
 /// A borrowed function that passed the verifier, together with its verified facts.
 #[derive(Debug)]
 pub struct VerifiedFunction<'f> {
@@ -204,22 +226,31 @@ impl<'f> VerifiedFunction<'f> {
 /// An owned function that passed the verifier, together with its verified facts.
 #[derive(Debug)]
 pub struct OwnedVerifiedFunction {
-    function: Function,
+    function: std::sync::Arc<Function>,
+    layout: Option<ReplayLayout>,
     facts: VerifiedFacts,
 }
 
 impl OwnedVerifiedFunction {
     pub fn verify(function: Function) -> Result<Self, VerifyError> {
-        let facts = verify_facts(&function).map_err(VerifyError)?;
-        Ok(Self { function, facts })
+        Self::bind(function, None)
     }
+
+    pub fn bind(function: Function, layout: Option<ReplayLayout>) -> Result<Self, VerifyError> {
+        let facts = bound_facts(&function, layout.as_ref()).map_err(VerifyError)?;
+        Ok(Self { function: std::sync::Arc::new(function), layout, facts })
+    }
+
+    pub fn shared_function(&self) -> std::sync::Arc<Function> { self.function.clone() }
+
+    pub fn layout(&self) -> Option<&ReplayLayout> { self.layout.as_ref() }
 
     pub fn function(&self) -> &Function {
         &self.function
     }
 
     pub fn into_function(self) -> Function {
-        self.function
+        std::sync::Arc::unwrap_or_clone(self.function)
     }
 
     fact_accessors!();
@@ -229,6 +260,17 @@ impl OwnedVerifiedFunction {
 mod tests {
     use super::*;
     use crate::{text::parse, verify};
+
+    #[test]
+    fn owned_and_borrowed_replay_bindings_agree() -> Result<(), Box<dyn std::error::Error>> {
+        let function = parse("fn @replay() -> () { entry: ret }")?;
+        let layout = ReplayLayout::new([], [crate::ast::Width::B32])?;
+        let borrowed = VerifiedFunction::bind(&function, Some(&layout))?;
+        let owned = OwnedVerifiedFunction::bind(function.clone(), Some(layout.clone()))?;
+        assert_eq!(owned.layout(), borrowed.layout());
+        assert_eq!(owned.function(), borrowed.function());
+        Ok(())
+    }
 
     #[test]
     fn facts_cover_loops_diamonds_and_call_continuations() -> Result<(), Box<dyn std::error::Error>> {

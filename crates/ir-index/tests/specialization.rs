@@ -98,7 +98,7 @@ fn guarded_table_residual_and_forwarding_keep_unproved_effects_generic() -> Resu
     let table = table();
     let readonly = [(TABLE, table.as_slice())];
     let getter = root(GETTER, &readonly)?;
-    assert!(getter.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectLimit));
+    assert!(getter.graph.diagnostics.iter().any(|d| d.kind == DiagnosticKind::IndirectLimit));
     let entries = [SELECTED, REFINED, REJECTED, UNKNOWN].into_iter()
         .map(|addr| (addr, format!("entry_{:x}", addr.pc))).collect();
     let run = |cache| {

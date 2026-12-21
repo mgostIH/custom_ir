@@ -121,7 +121,7 @@ fn tail_preserves(input: &Input<'_>, entry: Address, body: &Function, cfg: &Cfg,
             let term = &body.blocks[p].term;
             let id = BlockId(p as u32);
             if ranges.is_some_and(|ranges| !term.edges().enumerate()
-                .any(|(i, e)| index(e.block) == k && ranges.reachable_edge(body, id, i))) { continue; }
+                .any(|(i, e)| index(e.block) == k && ranges.reachable_edge(id, i))) { continue; }
             if matches!(term, Term::Call { .. }) && !preserves(id, term) { return false; }
             work.push(p);
         }
@@ -795,7 +795,7 @@ fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: Re
             let id = BlockId(p as u32);
             let term = &body.blocks[p].term;
             if !reachable(p) || ranges.is_some_and(|ranges| !term.edges().enumerate()
-                .any(|(i, e)| index(e.block) == n && ranges.reachable_edge(body, id, i))) { continue; }
+                .any(|(i, e)| index(e.block) == n && ranges.reachable_edge(id, i))) { continue; }
             if matches!(term, Term::Call { .. }) {
                 reach.call(input, entry, id, call_target(input, entry, id, term));
             }

@@ -236,15 +236,15 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         Selector::Indirect(pc) => {
             let pc = pc.map(|s| GuestSite::resolve(abi, s)).transpose()?;
             let canonical = view == IrView::Canonical;
-            let original_source = discovery.provenance.get(&entry);
+            let original_source = discovery.source(&entry);
             let recovered: BTreeSet<_> = discovery.indirect_jumps(entry).iter()
                 .flat_map(|jump| jump.block.into_iter().chain(jump.residual)).collect();
             let recovered_sources: BTreeSet<_> = recovered.iter().filter_map(|&id| {
-                original_source?.get(&Site::Term(id)).map(|bundle| bundle.as_ptr())
+                original_source?.transfer(id)
             }).collect();
             let folded = discovery.folded_computed_calls(entry);
             let folded_sources: BTreeSet<_> = folded.iter().filter_map(|&(id, _)| {
-                original_source?.get(&Site::Term(id)).map(|bundle| bundle.as_ptr())
+                original_source?.transfer(id)
             }).collect();
             for (n, b) in function.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
@@ -252,13 +252,13 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
                 let site = Site::Term(id);
                 if pc.is_some_and(|at| !pc_matches(site, at)) { continue; }
                 let recovered = if canonical { recovered.contains(&id) } else {
-                    source.get(&site).is_some_and(|bundle| recovered_sources.contains(&bundle.as_ptr()))
+                    source.transfer(id).is_some_and(|t| recovered_sources.contains(&t))
                 };
                 let target = match &b.term {
                     Term::IndirectJump { context, target } => !matches!((context, target), (Operand::Imm(_), Operand::Imm(_))) || recovered,
                     Term::Call { target, context, .. } => !matches!((target, context), (Operand::Imm(_), Operand::Imm(_)))
                         || if canonical { folded.binary_search_by_key(&id, |(block, _)| *block).is_ok() }
-                           else { source.get(&site).is_some_and(|bundle| folded_sources.contains(&bundle.as_ptr())) },
+                           else { source.transfer(id).is_some_and(|t| folded_sources.contains(&t)) },
                     Term::BranchIf { .. } | Term::Jump(_) | Term::Return(_) | Term::TrapExit(_) => false,
                 };
                 if target { seed_site(site, Seed::TransferTarget(id)); }

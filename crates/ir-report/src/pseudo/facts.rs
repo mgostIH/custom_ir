@@ -750,7 +750,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             }
             transfers.push((read, kills, returns));
             for (i, edge) in b.term.edges().enumerate() {
-                if ranges.is_none_or(|r| r.reachable_edge(body, id, i)) { pred[index(edge.block)].push(n); }
+                if ranges.is_none_or(|r| r.reachable_edge(id, i)) { pred[index(edge.block)].push(n); }
             }
         }
         let mut live: Vec<_> = transfers.iter().map(|&(read, kills, returns)| (read, returns && !kills)).collect();
@@ -766,7 +766,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
         }
         for (n, b) in body.blocks.iter().enumerate() {
             let Term::Call { continuation, .. } = &b.term else { continue; };
-            if ranges.is_some_and(|r| !r.reachable_edge(body, BlockId(n as u32), 0)) { continue; }
+            if ranges.is_some_and(|r| !r.reachable_edge(BlockId(n as u32), 0)) { continue; }
             let (read, forward) = live[index(continuation.block)];
             for (target, edge) in targets(n) {
                 if !input.functions.contains_key(&target) && !reads.observations.snapshot_returns.contains_key(&target) { continue; }
@@ -848,13 +848,13 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
     for edge in input.discovery.edges() {
         let Some(site @ Site::Term(block)) = edge.analysis_site else { continue; };
         if edge.evidence == EdgeEvidence::ObservedReturn
-            || !input.discovery.functions.get(&edge.function)
+            || !input.discovery.function(&edge.function)
                 .and_then(|body| body.blocks.get(index(block)))
                 .is_some_and(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none())
         {
             continue;
         }
-        let bundle = term_bundle(input.discovery.provenance.get(&edge.function), site);
+        let bundle = term_bundle(input.discovery.source(&edge.function), site);
         if bundle.is_empty() {
             unsourced_discovery.entry(edge.function).or_default().push(edge.target);
         } else {
@@ -1235,21 +1235,21 @@ fn missing_resident_summary_is_not_an_external_abi_call() -> Result<(), String> 
     let entry = Address { context: ContextId(0), pc: 0x1000 };
     let callee = Address { pc: 0x2000, ..entry };
     let mut discovery = ir_analysis::discover::Discovery::default();
-    discovery.functions.insert(entry, parse("fn @caller() -> () {
+    discovery.insert_standalone(entry, parse("fn @caller() -> () {
         entry: write_reg[16, bv1] 1:bv1
         call 0:bv32, 0x2000:bv32, done
         done: ret
-    }")?);
-    discovery.functions.insert(callee, parse("fn @reader() -> bv1 {
+    }")?, Default::default()).expect("verified fixture");
+    discovery.insert_standalone(callee, parse("fn @reader() -> bv1 {
         entry: %f: bv1 = read_reg[16, bv1]\nret %f
-    }")?);
-    let analysis = ir_analysis::analyze(&discovery.functions, &AAPCS)?;
+    }")?, Default::default()).expect("verified fixture");
+    let analysis = ir_analysis::analyze(&discovery, &AAPCS)?;
     let input = Input {
         module: "test", isa: "gba", abi_name: AAPCS.name, abi: &AAPCS,
         image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "test", digest: None,
             mappings: &[], readonly: &[], readonly_contract: Default::default() },
-        discovery: &discovery, view: ir_analysis::view::IrView::Canonical, functions: &discovery.functions,
-        provenance: &discovery.provenance, analysis: &analysis, memory: ir_core::memory::MemoryContract::Normal,
+        discovery: &discovery, view: ir_analysis::view::IrView::Canonical, functions: &discovery,
+        provenance: &discovery, analysis: &analysis, memory: ir_core::memory::MemoryContract::Normal,
         frame: ir_analysis::frame::FrameContract::AbiPrivateLocals, limits: Default::default(), supplements: Default::default(),
     };
     let effects = BTreeMap::new();

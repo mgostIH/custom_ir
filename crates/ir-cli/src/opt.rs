@@ -359,10 +359,7 @@ fn prune(f: &mut Function) -> Result<FunctionProofs, String> {
 fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptReport, out: &mut impl Write) -> Result<(), String> {
     let name = f.name.clone();
     let entry = standalone::ENTRY;
-    let module = PreparedModule {
-        functions: Cow::Owned(BTreeMap::from([(entry, f)])),
-        provenance: Cow::Owned(BTreeMap::new()),
-    };
+    let module = PreparedModule::single(entry, f, Default::default())?;
     let abi = &standalone::ABI;
     let frame = FrameContract::StrictFlatMemory;
     let analysis = module.analyze(abi, 1000, frame, &[])?;
@@ -370,8 +367,8 @@ fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptRepor
     let input = Input {
         module: standalone::SOURCE, isa: "none", abi_name: abi.name, abi,
         image: Image { origin: standalone::SOURCE, digest: None, mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped, readonly_contract: Default::default() },
-        discovery: &Discovery::default(), view: IrView::Canonical, functions: &module.functions,
-        provenance: &module.provenance, analysis: &analysis, memory: MemoryContract::Normal,
+        discovery: &Discovery::default(), view: IrView::Canonical, functions: &module,
+        provenance: &module, analysis: &analysis, memory: MemoryContract::Normal,
         frame, limits: Limits::default(), supplements: Supplements { names: Some(&names), ..Default::default() },
     };
     match format {

@@ -104,7 +104,7 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let layout = Layout::build(a).map_err(io::Error::other)?;
     let effects = effects::summarize(input.functions, a, &O32).map_err(io::Error::other)?;
     let globals = globals::aggregate(a, input.functions, &effects);
-    writeln!(out, "Call graph: {} discovered functions", d.functions.len())?;
+    writeln!(out, "Call graph: {} discovered functions", d.bodies.len())?;
     for (&entry, f) in input.functions {
         let e = &effects[&entry];
         writeln!(out,
@@ -126,7 +126,7 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
                 packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>())?;
         } else {
             let count = |body: &Function| body.blocks.iter().map(|block| block.insts.len()).sum::<usize>();
-            writeln!(out, "  L1 ops: canonical {}, reported {}", count(&d.functions[&entry]), count(f))?;
+            writeln!(out, "  L1 ops: canonical {}, reported {}", count(d.bodies[&entry].function()), count(f))?;
         }
         let instructions = f.blocks.iter().flat_map(|b| &b.insts);
         let fp = instructions.clone().filter(|i| matches!(i.op, Op::Fp(_))).count();
@@ -280,9 +280,9 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     }
     writeln!(out,
         "Discovery diagnostics: {} (returns remain indirect)",
-        d.diagnostics.len()
+        d.graph.diagnostics.len()
     )?;
-    for diag in d.diagnostics.iter().take(24) {
+    for diag in d.graph.diagnostics.iter().take(24) {
         write!(out,
             "  {:#018x} in {:#018x}: {:?}",
             diag.source.pc, diag.function.pc, diag.kind
@@ -292,8 +292,8 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         }
         writeln!(out)?;
     }
-    if d.diagnostics.len() > 24 {
-        writeln!(out, "  ... {} more diagnostics", d.diagnostics.len() - 24)?;
+    if d.graph.diagnostics.len() > 24 {
+        writeln!(out, "  ... {} more diagnostics", d.graph.diagnostics.len() - 24)?;
     }
     Ok(())
 }

@@ -707,7 +707,7 @@ mod tests {
                 returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
             };
             let facts = collect_dispatch(&f, &ranges, &cx,
-                DispatchContext { source: &BTreeMap::new(), preserves_entry_vptr: &|_| false });
+                DispatchContext { source: &Default::default(), preserves_entry_vptr: &|_| false });
             let expected_receiver = (reg == 3 && before.is_empty() && write.is_empty()).then_some((DispatchReceiver::Entry, true));
             let receiver = facts.dispatch_receivers.iter().find(|&&(block, ..)| block == BlockId(1));
             assert_eq!(receiver.map(|&(_, receiver, conditions)| (receiver, conditions.open_call_preservation)), expected_receiver);

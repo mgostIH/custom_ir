@@ -7,14 +7,14 @@ pub type PassError = String;
 pub static CANONICAL: ObservationContract = ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus);
 pub mod cfg;
 pub mod correspondence;
-pub use correspondence::{SiteMap, SiteStatus, TransformedBody};
+pub use correspondence::{SiteMap, SiteStatus, TransformedBody, VerifiedBody};
 mod cse;
 pub mod inline;
 pub mod promote;
 mod readonly;
 pub use readonly::{
     ReadOnlyImage, Canonicalization, canonicalize,
-    clean_with_pack_sources, cleanup_with_sources, fold_readonly_memory,
+    cleanup_with_sources, fold_readonly_memory,
     fold_readonly_memory_with_sites, saturate_with_fact_sources, saturate_with_pack_sources,
 };
 pub mod saturate;
@@ -27,9 +27,8 @@ pub use specialize::{SpecializationInput, specialize};
 
 /// Produce an independent body when there is no image or source map to remap.
 pub fn canonical_body(l0: &Function, observation: &ObservationContract) -> Result<Function, PassError> {
-    let mut body = l0.clone();
-    canonicalize(&mut body, &Provenance::new(), &ReadOnlyImage::new(&[])?, observation)?;
-    Ok(body)
+    let body = VerifiedBody::new(l0.clone(), Provenance::new(), observation)?;
+    Ok(canonicalize(body, &ReadOnlyImage::new(&[])?)?.transformed.body.into_parts().0)
 }
 
 /// Run the shared algebraic rules on canonical L1, then clean up extracted expressions.
