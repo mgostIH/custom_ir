@@ -297,11 +297,21 @@ impl StoreState {
 
     fn lock_readonly(&self) -> Result<Option<LockGuard>, String> {
         let lock_path = self.parent.join(LOCK_FILE);
-        Self::ensure_not_symlink(&lock_path)?;
-        let file = match OpenOptions::new().read(true).open(&lock_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+        let file = loop {
+            Self::ensure_not_symlink(&lock_path)?;
+            match OpenOptions::new().read(true).open(&lock_path) {
+                Ok(f) => break f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Create the lock file atomically rather than proceeding unlocked,
+                    // closing the first-writer race window against a concurrent writer.
+                    match OpenOptions::new().create_new(true).read(true).write(true).open(&lock_path) {
+                        Ok(f) => break f,
+                        Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(ce) => return Err(format!("{}: {ce}", lock_path.display())),
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+            }
         };
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let mut backoff = Duration::from_millis(1);
@@ -348,6 +358,7 @@ impl StoreState {
             ));
         }
         let mut install_targets = std::collections::BTreeSet::new();
+        let mut stage_names = std::collections::BTreeSet::new();
         for f in &manifest.files {
             if !self.is_owned_target(&f.target_name)? {
                 return Err(format!("recovery refused unowned target {:?}", f.target_name));
@@ -363,6 +374,9 @@ impl StoreState {
                     "recovery refused mismatched stage {:?} for target {:?}",
                     f.stage_name, f.target_name
                 ));
+            }
+            if !stage_names.insert(f.stage_name.as_str()) {
+                return Err(format!("recovery refused duplicate stage {:?}", f.stage_name));
             }
             if !install_targets.insert(f.target_name.as_str()) {
                 return Err(format!("recovery refused duplicate install target {:?}", f.target_name));
@@ -573,6 +587,34 @@ pub fn read_consistent(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    let journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
+    let ov = Overlay::read_optional(&store.overlay_path)?;
+    if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
+        o.check_image(sha1, false)?;
+    }
+    if let (Some(o), Some(base)) = (&ov, expected_base) {
+        o.check_base(Some(base))?;
+    }
+    let hyps = read_hypotheses_optional(&store.hyp_path)?;
+    Ok((ov, hyps))
+}
+
+/// Read a consistent `(overlay, hypotheses)` pair under the shared lock without
+/// replaying pending commits or mutating store files, validating optional
+/// identity and journal ownership.
+pub fn read_consistent_shared(
+    overlay_path: &Path,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    if !store.parent.exists() {
+        return Ok((None, Vec::new()));
+    }
+    let _lock = store.lock_readonly()?;
+    store.check_owned_paths()?;
+    store.ensure_no_pending_commit()?;
     let journal = store.read_journal()?;
     store.check_journal_owner(&journal)?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
@@ -1871,6 +1913,46 @@ mod tests {
         assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_rejects_duplicate_stage_names_and_readonly_lock_synchronizes() -> Result<(), String> {
+        let dir = temp_dir("dup_stage_and_lock");
+        let ov_name = "0a-hypotheses.jsonl";
+        let ov_path = dir.join(ov_name);
+        let sha = "f".repeat(40);
+        // Legacy stage for `0a-hypotheses.jsonl` aliases hex-nonce `0a` stage for `hypotheses.jsonl`.
+        let stage = format!(".stage-1-{ov_name}");
+        let manifest = CommitManifest {
+            overlay_name: ov_name.into(),
+            before_revision: 0,
+            after_revision: 1,
+            files: vec![
+                StagedTarget { target_name: ov_name.into(), stage_name: stage.clone(), sha1: sha.clone() },
+                StagedTarget { target_name: "hypotheses.jsonl".into(), stage_name: stage, sha1: sha },
+            ],
+            remove_targets: Vec::new(),
+        };
+        fs::write(dir.join(COMMIT_FILE), serde_json::to_vec(&manifest).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let err = recover(&ov_path).expect_err("duplicate stage_name must be rejected");
+        assert!(err.contains("duplicate stage"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // lock_readonly must atomically create .presentation.lock and synchronize with an exclusive writer.
+        let fresh = temp_dir("first_reader_lock");
+        let fresh_ov = fresh.join("overlay.json");
+        let store = StoreState::new(&fresh_ov)?;
+        let ro_guard = store.lock_readonly()?.expect("lock_readonly creates and locks file");
+        assert!(fresh.join(LOCK_FILE).exists());
+        let writer_file = OpenOptions::new().read(true).write(true).open(fresh.join(LOCK_FILE))
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(writer_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "exclusive writer lock must block while read_only holds shared lock");
+        drop(ro_guard);
+        writer_file.try_lock().map_err(|e| format!("writer lock after release: {e}"))?;
+        let _ = fs::remove_dir_all(&fresh);
         Ok(())
     }
 }

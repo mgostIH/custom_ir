@@ -649,8 +649,9 @@ pub fn replay(
 }
 
 /// Replay a concrete witness with its persisted keyed undefined-flag tape.
-/// When `choices` is non-empty, nested callee undefined-flag reads must be
-/// present in the tape rather than defaulting to zero.
+/// The tape is always treated as explicit (including when empty): any
+/// `read_input[0, bv16]` site executed during replay must be present in
+/// `choices` rather than defaulting to zero.
 pub fn replay_with_choices(
     binary: &Function,
     spec: &Function,
@@ -660,8 +661,7 @@ pub fn replay_with_choices(
     choices: &[crate::spec::ChoiceEntry],
 ) -> Result<(Observations, Observations), String> {
     let keyed: Vec<(ChoiceKey, u16)> = choices.iter().map(ChoiceKey::from_entry).collect::<Result<_, _>>()?;
-    let explicit = !keyed.is_empty();
-    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, &keyed, explicit)?;
+    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, &keyed, true)?;
     Ok((actual, expected))
 }
 
@@ -782,13 +782,15 @@ pub(super) fn replay_with_callees(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
+    let left_dead = host::dead_undef_flag_sites(left);
     state
         .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, &mut actual, |args, host| {
+            host.set_dead_undef_sites(left_dead);
             run_callee_frame(
                 None,
                 left,
                 left_plan,
-                c.symbolic_undefined_flags,
+                false,
                 args,
                 host,
                 &mut left_remaining,
@@ -800,15 +802,19 @@ pub(super) fn replay_with_callees(
     let right_bus = if compare_mode { c.binary_bus } else { c.spec_bus };
     let right_exit = if compare_mode { c.binary_exit } else { BinaryExit::Return };
     let right_undef = if compare_mode { right_undef_flags } else { &[] };
+    let right_dead = compare_mode.then(|| host::dead_undef_flag_sites(right));
     let mut right_remaining = block_budget.saturating_mul(16).max(block_budget);
     state
         .run_with_undef_flags_mode(case, Side::Spec, right_bus, right_exit, 0, right_undef, false, &mut expected, |args, host| {
             if compare_mode {
+                if let Some(dead) = right_dead {
+                    host.set_dead_undef_sites(dead);
+                }
                 run_callee_frame(
                     None,
                     right,
                     right_plan,
-                    c.symbolic_undefined_flags,
+                    false,
                     args,
                     host,
                     &mut right_remaining,
@@ -877,6 +883,7 @@ fn run_callee_frame(
                         _ => return Err(format!("missing call-site block for {target:#x?}")),
                     };
                     host.enter_call(call_block, allow_callee_undef_default);
+                    host.set_dead_undef_sites(host::dead_undef_flag_sites(callee_fn));
                     if let Some((_, sp, _)) = &sp_before { host.protected.push(sp.low_u64()); }
                     let callee_res = run_callee_frame(
                         Some(target),
@@ -1602,10 +1609,59 @@ mod tests {
         let (live_actual, _) = replay_with_undef_flags(&live_bin, &spec, &c, &case, 16, &[(key, 0x1234)])?;
         assert_eq!(live_actual.outputs[0].low_u64(), 0x1244);
 
-        // (3) Missing required live choice AND missing explicit-witness choice fail closed.
+        // (3) Missing required live choice AND missing explicit-witness choice (including empty tape) fail closed.
         assert!(replay(&live_bin, &spec, &c, &case, 16).is_err());
-        let unrelated = cursor.key(&c, true, Site::Inst(BlockId(99), 0)).to_entry(0x5555);
+        assert!(replay_with_choices(&dead_bin, &spec, &c, &case, 16, &[]).is_err());
+        let unrelated = cursor.key(&c, true, Site::Inst(BlockId(BlockId(99).0), 0)).to_entry(0x5555);
         assert!(replay_with_choices(&dead_bin, &spec, &c, &case, 16, &[unrelated]).is_err());
+
+        // (4) Alternate axiom/callee replay path applies the same dead-only discipline.
+        let mut callee_plan = crate::spec::SiteAxiomPlan::default();
+        let target = arch_common::MachineTarget::X86_SYSV;
+        let callee_addr = ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 0x2000 };
+        let resume = target.pc(ir_core::ast::ContextId(0), 0x1004).map_err(|e| e.to_string())?;
+        let boundary = target.return_boundary(resume).map_err(|e| e.to_string())?;
+        let sp = target.abi().stack_pointer;
+        let caller = parse(
+            "fn @caller(%x: bv64) -> bv64 {
+            entry:
+                call 0:bv32, 0x2000:bv64, cont
+            cont:
+                ret %x
+            }"
+        )?;
+        let dead_callee = parse(
+            "fn @dead_callee() -> () {
+            entry:
+                %u: bv16 = read_input[0, bv16]
+                write_reg[4, bv64] 0x3008:bv64
+                indirect_jump 0:bv32, 0x1004:bv64
+            }"
+        )?;
+        let live_callee = parse(
+            "fn @live_callee() -> () {
+            entry:
+                %u: bv16 = read_input[0, bv16]
+                %e: bv64 = zext[bv64] %u
+                write_reg[0, bv64] %e
+                write_reg[4, bv64] 0x3008:bv64
+                indirect_jump 0:bv32, 0x1004:bv64
+            }"
+        )?;
+        let mut c_callee = c.clone();
+        c_callee.registers.insert(sp, crate::spec::WordInit::Full(Width::B64));
+        let mut case_callee = case.clone();
+        case_callee.registers.insert(sp, Bits::from_u64(Width::B64, 0x3000));
+        callee_plan.call_resumes.insert((None, BlockId(0)), (resume.address(), boundary));
+        let mut c_dead = c_callee.clone();
+        callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(dead_callee));
+        c_dead.site_axioms = Some(std::sync::Arc::new(callee_plan.clone()));
+        let (out_dead, _) = replay_with_callees(&caller, &spec, &c_dead, &case_callee, 16, &[], &[], None, false)?;
+        assert_eq!(out_dead.outputs[0].low_u64(), 0x10);
+        let mut c_live = c_callee;
+        callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(live_callee));
+        c_live.site_axioms = Some(std::sync::Arc::new(callee_plan));
+        assert!(replay_with_callees(&caller, &spec, &c_live, &case_callee, 16, &[], &[], None, false).is_err());
         Ok(())
     }
 }

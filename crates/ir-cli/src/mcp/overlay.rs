@@ -19,7 +19,7 @@ pub(super) struct State {
     pub(super) output: Option<PathBuf>,
 }
 
-pub(super) enum Edit { Annotate, Define, Note, Undo, Status }
+pub(super) enum Edit { Annotate, Define, Note, Undo, Status, Reload }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     if matches!(edit, Edit::Status) {
@@ -29,6 +29,34 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let report = tx::status(path).map_err(invalid)?;
         let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::Reload) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let EmptyArgs {} = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
+        let expected_sha1 = current.image_sha1.clone();
+        let expected_base = current.image_base;
+        let (ov, hyps) = tx::read_consistent_shared(&path, Some(&expected_sha1), expected_base)
+            .map_err(invalid)?;
+        let next = match ov {
+            Some(ov) => {
+                if expected_base.is_none() && ov.image_base.is_some() {
+                    return Err(invalid("overlay image_base is set for an unmapped index placement"));
+                }
+                ov
+            }
+            None => {
+                let mut empty = Overlay::new(&expected_sha1).map_err(invalid)?;
+                empty.image_base = expected_base;
+                empty
+            }
+        };
+        let rev = next.revision;
+        let hyp_count = hyps.len();
+        context.overlay.value = Some(next);
+        context.overlay.hypotheses = hyps;
+        return Ok(writeln!(context.out, "reloaded presentation revision {rev} ({hyp_count} hypotheses)").map_err(|e| e.to_string()));
     }
     if matches!(edit, Edit::Undo) {
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
@@ -145,7 +173,7 @@ impl State {
                 };
                 EditOp::SetSiteNote { key: site_key(entry, source).to_string(), note }
             }
-            Edit::Status | Edit::Undo => unreachable!("handled in write()"),
+            Edit::Status | Edit::Undo | Edit::Reload => unreachable!("handled in write()"),
         };
         let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;

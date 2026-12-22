@@ -497,6 +497,11 @@ pub(super) fn workspace_undo(name: &str) -> Value {
         json!({"expected_revision": {"type": "integer", "minimum": 0}}), &[])
 }
 
+pub(super) fn workspace_reload(name: &str) -> Value {
+    tool(name, "Reload the startup-bound presentation overlay and hypotheses from disk under a shared lock without mutating semantic state.",
+        json!({}), &[])
+}
+
 fn strings(max: usize) -> Value { json!({"type":"array","maxItems":max,"items":{"type":"string"}}) }
 
 fn runtime_args() -> Value {

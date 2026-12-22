@@ -1395,6 +1395,9 @@ impl<'a> PseudoPlan<'a> {
             if let [arg] = results.as_slice() {
                 write!(out, " ")?;
                 self.return_value(out, *arg)?;
+                if let ReturnValue::Expr(expr) = *arg {
+                    self.maybe_return_enum_comment(out, expr)?;
+                }
             } else if !results.is_empty() {
                 write!(out, " (")?;
                 for (i, arg) in results.iter().enumerate() {

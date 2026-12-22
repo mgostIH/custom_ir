@@ -125,12 +125,25 @@ fn field<'a>(mut decl: &[&'a str], ptr_bytes: u64, abi: Option<Abi>, known: &BTr
     Ok(Field { name, size, align, type_hint })
 }
 
-pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTreeMap<String, StructDef>, String> {
+pub(super) fn parse_with_warnings(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<(BTreeMap<String, StructDef>, Vec<String>), String> {
     let tokens = tokens(text)?;
     let mut structs = BTreeMap::new();
     let mut known = BTreeMap::new();
+    let mut warnings = Vec::new();
     let mut rest = tokens.as_slice();
     while !rest.is_empty() {
+        if let ["enum", name, "{", body @ ..] = rest && identifier(name) {
+            let close = body.iter().position(|&token| token == "}").ok_or_else(|| format!("unterminated enum {name}"))?;
+            warnings.push(format!("skipped C enum declaration `{name}` (enum definitions are not imported from C headers)"));
+            rest = &body[close + 1..];
+            continue;
+        }
+        if let ["enum", "{", body @ ..] = rest {
+            let close = body.iter().position(|&token| token == "}").ok_or("unterminated anonymous C enum")?;
+            warnings.push("skipped anonymous C enum declaration (enum definitions are not imported from C headers)".into());
+            rest = &body[close + 1..];
+            continue;
+        }
         let ["struct", name, "{", body @ ..] = rest else { rest = &rest[1..]; continue; };
         if !identifier(name) { return Err("invalid C structure name".into()); }
         let close = body.iter().position(|&token| token == "}").ok_or_else(|| format!("unterminated struct {name}"))?;
@@ -162,8 +175,18 @@ pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTre
             fields: fields.into_iter().map(|mut f| { f.provenance = OverlayProvenance::Imported; f }).collect(),
         });
     }
-    if structs.is_empty() { return Err("no supported named C structure definitions".into()); }
-    Ok(structs)
+    if structs.is_empty() {
+        if !warnings.is_empty() {
+            return Err(format!("no supported named C structure definitions ({})", warnings.join("; ")));
+        }
+        return Err("no supported named C structure definitions".into());
+    }
+    Ok((structs, warnings))
+}
+
+#[cfg(test)]
+pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTreeMap<String, StructDef>, String> {
+    parse_with_warnings(text, ptr_bytes, abi).map(|(structs, _)| structs)
 }
 
 #[cfg(test)]
@@ -222,4 +245,13 @@ fn directives_fail_closed_and_abi_controls_long_layout() {
     for symbol in "=/'()!<>-".chars() {
         assert!(parse(&format!("/* ??{symbol} */\n{header}"), 8, None).expect_err("trigraph").contains("trigraph"));
     }
+    let (structs, warnings) = parse_with_warnings(
+        "enum Mode { MODE_A = 0, MODE_B = 1 };\nenum { ANON = 2 };\nstruct Pair { uint32_t a; uint32_t b; };",
+        8,
+        None,
+    ).expect("struct imported with enum warnings");
+    assert!(structs.contains_key("Pair"));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("Mode") && warnings[1].contains("anonymous"));
+    assert!(parse_with_warnings("enum Only { ONE = 1 };", 8, None).expect_err("enum-only").contains("Only"));
 }
