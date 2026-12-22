@@ -196,6 +196,25 @@ pub struct StructField {
     pub provenance: OverlayProvenance,
 }
 
+fn deserialize_u64_key_map<'de, D>(deserializer: D) -> Result<BTreeMap<u64, Stamped<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Internally-tagged enums (e.g. `EditOp::SetEnum`) buffer maps through serde's
+    // `Content`, which delivers JSON object keys as strings rather than calling `u64::from_str`.
+    let raw = BTreeMap::<String, Stamped<String>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let parsed = k
+            .parse::<u64>()
+            .map_err(|e| serde::de::Error::custom(format!("invalid u64 enum member key {k:?}: {e}")))?;
+        if out.insert(parsed, v).is_some() {
+            return Err(serde::de::Error::custom(format!("duplicate enum member key {parsed}")));
+        }
+    }
+    Ok(out)
+}
+
 /// Exact-width enum or bitflag definition (display hints only).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +224,7 @@ pub struct EnumDef {
     /// When true, format matching bits as `FLAG_A | FLAG_B | 0x80` preserving unknown bits numerically.
     #[serde(default)]
     pub bitflags: bool,
+    #[serde(deserialize_with = "deserialize_u64_key_map")]
     pub members: BTreeMap<u64, Stamped<String>>,
 }
 

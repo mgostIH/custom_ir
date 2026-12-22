@@ -62,7 +62,7 @@ Commands:
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   trace-diff   Isolate runtime witnesses across captures of the same image
   trace        Import external JSONL observations into image-bound ir-trace v2
-  runtime      Plan probes from an index or observe and replay Linux x86-64 or GBA/mGBA executables
+  runtime      Plan probes from an index or observe and replay Linux x86-64, GBA/mGBA, or GDB RSP targets
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)

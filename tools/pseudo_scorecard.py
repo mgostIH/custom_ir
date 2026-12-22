@@ -4,16 +4,22 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 
-ELF = Path('/home/dennis/Desktop/Coding/ir_benchmarks/bin')
-PE = Path('/home/dennis/.local/share/Steam/steamapps/common/Geometry Dash')
-GBA = Path('/home/dennis/Desktop/Coding/Github/pokeemerald')
-N64 = Path('/home/dennis/Desktop/Super Mario 64 (USA).n64')
+def _env_path(name):
+    val = os.environ.get(name)
+    return Path(val) if val else None
+
+
+ELF = _env_path('CUSTOM_IR_BENCH_DIR')
+PE = _env_path('CUSTOM_IR_PE_DIR')
+GBA = _env_path('POKEEMERALD_DIR')
+N64 = _env_path('CUSTOM_IR_SM64_ROM')
 
 
 def targets(bench_dir, pe_dir, emerald_dir, sm64_rom):
@@ -193,6 +199,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if bool(args.baseline) != bool(args.candidate):
         parser.error('--baseline and --candidate must be supplied together')
+    missing = [name for name, val in [
+        ('--bench-dir / CUSTOM_IR_BENCH_DIR', args.bench_dir),
+        ('--emerald-dir / POKEEMERALD_DIR', args.emerald_dir),
+        ('--sm64-rom / CUSTOM_IR_SM64_ROM', args.sm64_rom),
+        *([('--pe-dir / CUSTOM_IR_PE_DIR', args.pe_dir)] if not args.non_pe_only else []),
+    ] if val is None]
+    if missing:
+        parser.error('missing target path(s): ' + ', '.join(missing))
     binaries = {'binary': args.binary} if args.binary else {'baseline': args.baseline, 'candidate': args.candidate}
     suite = targets(args.bench_dir, args.pe_dir, args.emerald_dir, args.sm64_rom)
     if args.non_pe_only:
