@@ -201,7 +201,7 @@ pub fn write_assumptions_atomic(path: &Path, records: &[AssumptionProposal]) -> 
     write_jsonl_atomic(path, &sorted, "assumptions")
 }
 
-pub(crate) fn encode_jsonl<T: Serialize>(records: &[T], label: &str) -> Result<Vec<u8>, String> {
+pub fn encode_jsonl<T: Serialize>(records: &[T], label: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut writer = Capped { out: &mut out, left: MAX_OVERLAY_BYTES };
     for record in records {
