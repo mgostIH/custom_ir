@@ -72,7 +72,7 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
     ] {
         assert!(words.contains(option), "undocumented option {option}: {text}");
     }
-    for syntax in ["START..END", "NAME", "site:bN:I", "+0x", "canonical|guided|clean", "text|brief|pseudo|dossier"] {
+    for syntax in ["START..END", "NAME", "site:bN:I", "+0x", "canonical|guided|clean", "text|brief|pseudo|pseudo-json|dossier"] {
         assert!(text.contains(syntax), "undocumented syntax {syntax}: {text}");
     }
     Ok(())

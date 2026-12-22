@@ -633,9 +633,12 @@ fn workspace_refresh_and_premise_lifecycle_stay_honest_across_mcp_and_cli() {
         let bytes = fs::read(&elf).expect("elf");
         ir_image::hex_digest(arch_common::image_sha1(&bytes))
     };
+    let parsed_idx = ir_index::WorkspaceSession::open(&archive).expect("open archive");
+    let placement_json = serde_json::to_vec(&parsed_idx.header().semantic_contract.placement).expect("placement json");
+    let placement_digest: String = arch_common::sha256::digest(&placement_json).iter().map(|b| format!("{b:02x}")).collect();
     let inputs = ir_workbench::workspace::refresh::SemanticInputs {
         image_sha1: sha1.clone(),
-        placement_digest: "unspecified".into(),
+        placement_digest,
         project_semantic_sha256: "none".into(),
         accepted_premises: Default::default(),
         schema_version: ir_index::CURRENT_SCHEMA_VERSION,
