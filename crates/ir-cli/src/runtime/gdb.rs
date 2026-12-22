@@ -136,13 +136,11 @@ impl GdbTarget {
             if seg_size > 0 {
                 map_spans.push(AddrSpan::new(seg_va, seg_size).map_err(|e| e.to_string())?);
             }
-            let is_exec = match seg.flags() {
-                object::SegmentFlags::Elf { p_flags, .. } => {
-                    (p_flags & object::elf::PF_X) != object::elf::ProgramFlags(0)
-                }
-                object::SegmentFlags::None => false,
-                _ => false,
-            };
+            let is_exec = matches!(
+                seg.flags(),
+                object::SegmentFlags::Elf { p_flags, .. }
+                    if (p_flags & object::elf::PF_X) != object::elf::ProgramFlags(0)
+            );
             if is_exec && file_sz > 0 {
                 exec_spans.push(ExecSpanArg {
                     file_offset: file_off,
