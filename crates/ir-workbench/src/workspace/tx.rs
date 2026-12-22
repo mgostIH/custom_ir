@@ -234,12 +234,6 @@ impl StoreState {
         Ok(name == overlay || name == "hypotheses.jsonl" || name == "assumptions.jsonl" || name == JOURNAL_FILE)
     }
 
-    fn is_owned_stage(&self, name: &str, rev: u64) -> Result<bool, String> {
-        let prefix = format!(".stage-{rev}-");
-        let Some(rest) = name.strip_prefix(&prefix) else { return Ok(false); };
-        self.is_owned_target(rest)
-    }
-
     fn ensure_not_symlink(path: &Path) -> Result<(), String> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -331,19 +325,38 @@ impl StoreState {
                 overlay_name
             ));
         }
+        let mut install_targets = std::collections::BTreeSet::new();
         for f in &manifest.files {
             if !self.is_owned_target(&f.target_name)? {
                 return Err(format!("recovery refused unowned target {:?}", f.target_name));
             }
-            if !self.is_owned_stage(&f.stage_name, manifest.after_revision)? {
-                return Err(format!("recovery refused unowned stage {:?}", f.stage_name));
+            let stage_prefix = format!(".stage-{}-", manifest.after_revision);
+            let stage_suffix = format!("-{}", f.target_name);
+            let valid_stage = f.stage_name.strip_prefix(&stage_prefix)
+                .and_then(|s| s.strip_suffix(&stage_suffix))
+                .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !valid_stage {
+                return Err(format!(
+                    "recovery refused mismatched stage {:?} for target {:?}",
+                    f.stage_name, f.target_name
+                ));
+            }
+            if !install_targets.insert(f.target_name.as_str()) {
+                return Err(format!("recovery refused duplicate install target {:?}", f.target_name));
             }
             Self::ensure_not_symlink(&self.parent.join(&f.stage_name))?;
             Self::ensure_not_symlink(&self.parent.join(&f.target_name))?;
         }
+        let mut remove_set = std::collections::BTreeSet::new();
         for target in &manifest.remove_targets {
             if !self.is_owned_target(target)? {
                 return Err(format!("recovery refused unowned removal target {target:?}"));
+            }
+            if install_targets.contains(target.as_str()) {
+                return Err(format!("recovery refused target {target:?} in both install and remove lists"));
+            }
+            if !remove_set.insert(target.as_str()) {
+                return Err(format!("recovery refused duplicate removal target {target:?}"));
             }
             Self::ensure_not_symlink(&self.parent.join(target))?;
         }
@@ -452,14 +465,24 @@ impl StoreState {
     ) -> Result<(), String> {
         let overlay_name = self.overlay_name()?;
         let base_mode = target_file_mode(&self.overlay_path);
+        let nonce = {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            format!("{:x}{:x}", std::process::id(), ns)
+        };
         let mut files = Vec::with_capacity(staged_items.len());
         for (target_name, bytes) in staged_items {
             if !self.is_owned_target(&target_name)? {
                 return Err(format!("refusing to stage unowned target {target_name:?}"));
             }
-            let stage_name = format!(".stage-{after_revision}-{target_name}");
+            let stage_name = format!(".stage-{after_revision}-{nonce}-{target_name}");
             let stage_path = self.parent.join(&stage_name);
-            let mode = target_file_mode(&self.parent.join(&target_name)).or(base_mode);
+            let mode = if target_name == JOURNAL_FILE {
+                Some(0o600)
+            } else {
+                target_file_mode(&self.parent.join(&target_name)).or(base_mode)
+            };
             write_synced_stage_file(&stage_path, &bytes, mode)?;
             files.push(StagedTarget {
                 stage_name,
@@ -479,7 +502,7 @@ impl StoreState {
             remove_targets: remove_targets.clone(),
         };
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-        let commit_tmp = self.parent.join(format!(".stage-commit-{after_revision}"));
+        let commit_tmp = self.parent.join(format!(".stage-commit-{after_revision}-{nonce}"));
         write_synced_stage_file(&commit_tmp, &manifest_bytes, base_mode)?;
         let commit_path = self.parent.join(COMMIT_FILE);
         fs::rename(&commit_tmp, &commit_path).map_err(|e| format!("{}: {e}", commit_path.display()))?;
@@ -509,7 +532,8 @@ impl StoreState {
 }
 
 /// Read a consistent `(overlay, hypotheses)` pair under the exclusive lock,
-/// recovering any committed transaction first and validating optional identity.
+/// recovering any committed transaction first and validating optional identity
+/// and journal ownership.
 pub fn read_consistent(
     overlay_path: &Path,
     expected_sha1: Option<&str>,
@@ -518,6 +542,8 @@ pub fn read_consistent(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    let journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
     if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
         o.check_image(sha1, false)?;
@@ -527,6 +553,57 @@ pub fn read_consistent(
     }
     let hyps = read_hypotheses_optional(&store.hyp_path)?;
     Ok((ov, hyps))
+}
+
+/// Strictly read-only read of `(overlay, hypotheses)` without creating
+/// directories, lock files, or replaying pending commits. Refuses if a pending
+/// commit manifest exists.
+pub fn read_consistent_readonly(overlay_path: &Path) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    if !store.parent.exists() {
+        return Ok((None, Vec::new()));
+    }
+    store.check_owned_paths()?;
+    store.ensure_no_pending_commit()?;
+    let journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
+    let ov = Overlay::read_optional(&store.overlay_path)?;
+    let hyps = read_hypotheses_optional(&store.hyp_path)?;
+    Ok((ov, hyps))
+}
+
+/// Commit edits and return the newly persisted `(overlay, hypotheses)` snapshot
+/// read under the same exclusive lock (no post-commit race window).
+pub fn commit_returning_state(
+    overlay_path: &Path,
+    expected_sha1: &str,
+    expected_base: Option<u64>,
+    expected_revision: Option<Revision>,
+    policy: ConflictPolicy,
+    ops: &[EditOp],
+) -> Result<(CommitResult, Option<Overlay>, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    let _lock = store.lock()?;
+    store.recover_locked()?;
+    let (res, ov, hyps) = commit_locked(&store, expected_sha1, expected_base, expected_revision, policy, ops, None)?;
+    Ok((res, ov, hyps))
+}
+
+/// Conflict-aware undo returning the newly persisted `(overlay, hypotheses)`
+/// snapshot under the same exclusive lock.
+pub fn undo_returning_state(
+    overlay_path: &Path,
+    expected_revision: Option<Revision>,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<(Revision, Option<Overlay>, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    let _lock = store.lock()?;
+    store.recover_locked()?;
+    let next = undo_locked(&store, expected_revision, expected_sha1, expected_base)?;
+    let ov = Overlay::read_optional(&store.overlay_path)?;
+    let hyps = read_hypotheses_optional(&store.hyp_path)?;
+    Ok((next, ov, hyps))
 }
 
 /// Recover any incomplete transaction from a prior crash under exclusive lock.
@@ -557,9 +634,11 @@ pub fn preview(
     ops: &[EditOp],
 ) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
-    let _lock = store.lock()?;
+    let _lock = if store.parent.exists() { Some(store.lock()?) } else { None };
     store.check_owned_paths()?;
     store.ensure_no_pending_commit()?;
+    let journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
     let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, expected_base)?;
     if let Some(want) = expected_revision
         && Revision(overlay.revision) != want
@@ -601,7 +680,20 @@ pub fn commit_with_fault(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    let (res, _, _) = commit_locked(&store, expected_sha1, expected_base, expected_revision, policy, ops, fault)?;
+    Ok(res)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn commit_locked(
+    store: &StoreState,
+    expected_sha1: &str,
+    expected_base: Option<u64>,
+    expected_revision: Option<Revision>,
+    policy: ConflictPolicy,
+    ops: &[EditOp],
+    fault: Option<CommitFault>,
+) -> Result<(CommitResult, Option<Overlay>, Vec<HypothesisRecord>), String> {
     let overlay_name = store.overlay_name()?;
     let hyp_name = "hypotheses.jsonl".to_owned();
     let asm_name = "assumptions.jsonl".to_owned();
@@ -631,11 +723,16 @@ pub fn commit_with_fault(
     let (ov_changed, hyp_changed, asm_changed, mut report) =
         apply_ops(&mut overlay, &mut hyps, &mut asms, overlay_existed, policy, ops)?;
     if !ov_changed && !hyp_changed && !asm_changed {
-        return Ok(CommitResult {
-            revision: before_rev,
-            changed: false,
-            preview: report,
-        });
+        let ov_out = if overlay_existed { Some(overlay) } else { None };
+        return Ok((
+            CommitResult {
+                revision: before_rev,
+                changed: false,
+                preview: report,
+            },
+            ov_out,
+            hyps,
+        ));
     }
 
     let next_rev = before_rev.next()?;
@@ -688,11 +785,15 @@ pub fn commit_with_fault(
     staged.push((JOURNAL_FILE.to_owned(), journal_bytes));
 
     store.publish_locked(before_rev.get(), next_rev.get(), staged, Vec::new(), fault)?;
-    Ok(CommitResult {
-        revision: next_rev,
-        changed: true,
-        preview: report,
-    })
+    Ok((
+        CommitResult {
+            revision: next_rev,
+            changed: true,
+            preview: report,
+        },
+        Some(overlay),
+        hyps,
+    ))
 }
 
 /// Conflict-aware undo of the latest committed transaction.
@@ -712,7 +813,15 @@ pub fn undo_checked(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    undo_locked(&store, expected_revision, expected_sha1, expected_base)
+}
 
+fn undo_locked(
+    store: &StoreState,
+    expected_revision: Option<Revision>,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<Revision, String> {
     let overlay_name = store.overlay_name()?;
     let mut journal = store.read_journal()?;
     store.check_journal_owner(&journal)?;
@@ -831,13 +940,27 @@ pub struct WorkspaceStatus {
 /// modifying any files on disk.
 pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
     let store = StoreState::new(overlay_path)?;
+    if !store.parent.exists() {
+        return Ok(WorkspaceStatus {
+            overlay_exists: false,
+            revision: Revision(0),
+            overlay_version: None,
+            image_sha1: None,
+            image_base: None,
+            hypothesis_count: 0,
+            assumption_count: 0,
+            undo_depth: 0,
+        });
+    }
     let _lock = store.lock()?;
     store.check_owned_paths()?;
     store.ensure_no_pending_commit()?;
+    let journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
     let hyps = read_hypotheses_optional(&store.hyp_path)?;
     let asms = read_assumptions_optional(&store.asm_path)?;
-    let undo_depth = store.read_journal()?.len();
+    let undo_depth = journal.len();
     Ok(WorkspaceStatus {
         overlay_exists: ov.is_some(),
         revision: ov.as_ref().map_or(Revision(0), |o| Revision(o.revision)),
@@ -1312,23 +1435,24 @@ fn target_file_mode(path: &Path) -> Option<u32> {
 
 fn write_synced_stage_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
     StoreState::ensure_not_symlink(path)?;
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    }
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
+    let target_mode = mode.unwrap_or(0o600);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode.unwrap_or(0o600));
+        opts.mode(target_mode);
     }
-    #[cfg(not(unix))]
-    let _ = mode;
     let mut file = opts
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply exact mode bits regardless of process umask.
+        file.set_permissions(fs::Permissions::from_mode(target_mode))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     file.sync_all().map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -1524,6 +1648,181 @@ mod tests {
         assert!(recover(&ov_path)?);
         assert_eq!(Overlay::read(&ov_path)?.revision, 1);
         assert_eq!(read_hypotheses_optional(&hyp_path)?.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn adversarial_partial_rename_recovery_and_corrupt_manifest() -> Result<(), String> {
+        let dir = temp_dir("partial_recover");
+        let ov_path = dir.join("overlay.json");
+        let hyp_path = hypotheses_path(&ov_path);
+        let sha = "c".repeat(40);
+        let hyp = HypothesisRecord {
+            format_version: 1,
+            id: "hp1".into(),
+            entry: "0x200".into(),
+            entry_mode_unknown: false,
+            kind: "non-null".into(),
+            claim: serde_json::json!({"reg": "rsi"}),
+            evidence_refs: Vec::new(),
+            legacy_status: None,
+            provenance: OverlayProvenance::ObservedHypothesis,
+            notes: None,
+        };
+        let ops = vec![
+            EditOp::SetImageBase { base: 0x1000 },
+            EditOp::UpsertHypothesis { record: hyp },
+        ];
+        assert!(commit_with_fault(&ov_path, &sha, Some(0x1000), Some(Revision(0)), ConflictPolicy::Fail, &ops, Some(CommitFault::AfterCommitPoint)).is_err());
+        let commit_path = dir.join(COMMIT_FILE);
+        let manifest: CommitManifest = serde_json::from_slice(&fs::read(&commit_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        // Simulate crash AFTER renaming ONLY overlay.json, leaving hypotheses + journal staged.
+        let ov_entry = manifest.files.iter().find(|f| f.target_name == "overlay.json").expect("overlay stage");
+        fs::rename(dir.join(&ov_entry.stage_name), &ov_path).map_err(|e| e.to_string())?;
+        assert!(ov_path.exists() && !hyp_path.exists());
+        assert!(recover(&ov_path)?);
+        assert_eq!(Overlay::read(&ov_path)?.revision, 1);
+        assert_eq!(read_hypotheses_optional(&hyp_path)?.len(), 1);
+        assert!(!commit_path.exists());
+
+        // Corrupt commit manifest MUST fail closed and preserve itself.
+        fs::write(&commit_path, b"{not json").map_err(|e| e.to_string())?;
+        assert!(recover(&ov_path).is_err());
+        assert!(commit_path.exists());
+        fs::remove_file(&commit_path).map_err(|e| e.to_string())?;
+
+        // Parseable manifest listing same target in install & remove MUST fail closed.
+        let bad = CommitManifest {
+            overlay_name: "overlay.json".into(),
+            before_revision: 1,
+            after_revision: 2,
+            files: vec![StagedTarget {
+                stage_name: ".stage-2-abc-overlay.json".into(),
+                target_name: "overlay.json".into(),
+                sha1: "0".repeat(40),
+            }],
+            remove_targets: vec!["overlay.json".into()],
+        };
+        fs::write(&commit_path, serde_json::to_vec(&bad).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        assert!(recover(&ov_path).is_err());
+        assert!(commit_path.exists());
+        assert!(ov_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn adversarial_init_cross_overlay_and_external_edit_undo() -> Result<(), String> {
+        let dir = temp_dir("cross_undo");
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        let sha = "d".repeat(40);
+
+        // Fresh overlay init with only SetImageBase creates revision 1.
+        let init = commit(&a, &sha, Some(0x400000), Some(Revision(0)), ConflictPolicy::Fail, &[EditOp::SetImageBase { base: 0x400000 }])?;
+        assert!(init.changed && init.revision == Revision(1));
+        assert!(a.exists());
+        assert_eq!(Overlay::read(&a)?.image_base, Some(0x400000));
+
+        // Second overlay filename in same dir is rejected by journal owner check.
+        assert!(commit(&b, &sha, Some(0x400000), Some(Revision(0)), ConflictPolicy::Fail, &[EditOp::SetImageBase { base: 0x400000 }]).is_err());
+        assert!(undo(&b, Some(Revision(1))).is_err());
+        assert!(status(&b).is_err());
+
+        // Multi-step undo MUST NOT legitimize an external edit between commits A and B.
+        let mut ext = Overlay::read(&a)?;
+        ext.functions.insert("0x100".into(), ir_index::overlay::FunctionNote {
+            name: Some(Stamped::new("external_edit".into(), OverlayProvenance::Analyst)),
+            ..Default::default()
+        });
+        ext.write_replace_atomic(&a)?;
+        let op_b = EditOp::SetGlobal {
+            key: "0x5000".into(),
+            name: Some(Stamped::new("g".into(), OverlayProvenance::Analyst)),
+            type_hint: None,
+            comment: None,
+        };
+        let r2 = commit(&a, &sha, Some(0x400000), Some(Revision(1)), ConflictPolicy::Fail, &[op_b])?;
+        assert_eq!(r2.revision, Revision(2));
+        let r3 = undo(&a, Some(Revision(2)))?;
+        assert_eq!(r3, Revision(3));
+        assert_eq!(Overlay::read(&a)?.functions["0x100"].name_str(), Some("external_edit"));
+        // Now undoing tx A (rev 1) must FAIL because tx A's after_sha1 != external edit.
+        assert!(undo(&a, Some(Revision(3))).is_err());
+        assert_eq!(Overlay::read(&a)?.functions["0x100"].name_str(), Some("external_edit"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn adversarial_site_note_atomic_merge_and_readonly_preview() -> Result<(), String> {
+        let dir = temp_dir("site_merge");
+        let missing_dir = dir.join("never_created");
+        let missing_ov = missing_dir.join("overlay.json");
+        let sha = "e".repeat(40);
+        // Status and preview must not create missing dirs or lock files.
+        assert!(!status(&missing_ov)?.overlay_exists);
+        assert!(!missing_dir.exists());
+        let p = preview(&missing_ov, &sha, Some(0), Some(Revision(0)), ConflictPolicy::Fail, &[EditOp::SetImageBase { base: 0 }])?;
+        assert!(p.overlay_changed);
+        assert!(!missing_dir.exists());
+
+        let ov_path = dir.join("overlay.json");
+        let note1 = EditOp::SetSiteNote {
+            key: "0x100@0x104".into(),
+            note: SiteNote {
+                comment: None,
+                decoded_string: Some("old".into()),
+                decoded_utf16le: None,
+                evaluated_bytes_hex: Some("6f6c64".into()),
+                evaluated_provenance: Some(OverlayProvenance::EvaluatedConstant),
+            },
+        };
+        commit(&ov_path, &sha, Some(0), Some(Revision(0)), ConflictPolicy::Fail, &[note1])?;
+        let note2 = EditOp::SetSiteNote {
+            key: "0x100@0x104".into(),
+            note: SiteNote {
+                comment: None,
+                decoded_string: None,
+                decoded_utf16le: None,
+                evaluated_bytes_hex: Some("deadbeef".into()),
+                evaluated_provenance: Some(OverlayProvenance::EvaluatedConstant),
+            },
+        };
+        // Merge must NOT mix new bytes with old decoded string.
+        let res = commit(&ov_path, &sha, Some(0), Some(Revision(1)), ConflictPolicy::Merge, std::slice::from_ref(&note2))?;
+        assert!(!res.changed && res.preview.conflicts.len() == 1);
+        let cur = &Overlay::read(&ov_path)?.site_notes["0x100@0x104"];
+        assert_eq!(cur.decoded_string.as_deref(), Some("old"));
+        assert_eq!(cur.evaluated_bytes_hex.as_deref(), Some("6f6c64"));
+        // Invalid enum member must fail preview canonicalization without modifying disk.
+        let mut bad_members = BTreeMap::new();
+        bad_members.insert(0x100, Stamped::new("TOO_BIG".into(), OverlayProvenance::Analyst));
+        let bad_enum = EditOp::SetEnum { name: "Bad".into(), def: EnumDef { width: 8, bitflags: false, members: bad_members } };
+        assert!(preview(&ov_path, &sha, Some(0), Some(Revision(1)), ConflictPolicy::Replace, &[bad_enum]).is_err());
+
+        // Concurrent writers racing revision 1: exactly one wins.
+        let p1 = ov_path.clone();
+        let p2 = ov_path.clone();
+        let s1 = sha.clone();
+        let s2 = sha.clone();
+        let t1 = std::thread::spawn(move || {
+            commit(&p1, &s1, Some(0), Some(Revision(1)), ConflictPolicy::Replace, &[EditOp::SetGlobal {
+                key: "0x10".into(), name: Some(Stamped::new("w1".into(), OverlayProvenance::Analyst)), type_hint: None, comment: None,
+            }])
+        });
+        let t2 = std::thread::spawn(move || {
+            commit(&p2, &s2, Some(0), Some(Revision(1)), ConflictPolicy::Replace, &[EditOp::SetGlobal {
+                key: "0x20".into(), name: Some(Stamped::new("w2".into(), OverlayProvenance::Analyst)), type_hint: None, comment: None,
+            }])
+        });
+        let r1 = t1.join().expect("t1");
+        let r2 = t2.join().expect("t2");
+        assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

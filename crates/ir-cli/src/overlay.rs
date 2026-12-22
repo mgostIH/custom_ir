@@ -155,8 +155,12 @@ struct TxRequest<'a> {
     dry_run: bool,
 }
 
-fn read_existing_overlay(path: &Path) -> Result<Overlay, String> {
-    let (ov, _) = tx::read_consistent(path, None, None)?;
+fn read_existing_overlay(path: &Path, dry_run: bool) -> Result<Overlay, String> {
+    let (ov, _) = if dry_run {
+        tx::read_consistent_readonly(path)?
+    } else {
+        tx::read_consistent(path, None, None)?
+    };
     ov.ok_or_else(|| format!("{}: overlay does not exist", path.display()))
 }
 
@@ -181,8 +185,16 @@ fn format_tx_summary(label: &str, res: &tx::CommitResult, out: &mut impl Write) 
     .map_err(|e| e.to_string())
 }
 
-fn update_recovered(path: &Path, image_sha1: Option<&str>) -> Result<Overlay, String> {
-    let (existing, _) = tx::read_consistent(path, image_sha1, None)?;
+fn update_recovered(path: &Path, image_sha1: Option<&str>, dry_run: bool) -> Result<Overlay, String> {
+    let (existing, _) = if dry_run {
+        let (ov, hyps) = tx::read_consistent_readonly(path)?;
+        if let (Some(o), Some(sha1)) = (&ov, image_sha1) {
+            o.check_image(sha1, false)?;
+        }
+        (ov, hyps)
+    } else {
+        tx::read_consistent(path, image_sha1, None)?
+    };
     match existing {
         Some(ov) => Ok(ov),
         None => Overlay::new(image_sha1.ok_or("a new overlay requires --image-sha1 or a guest image")?),
@@ -308,7 +320,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let path = PathBuf::from(path.ok_or("overlay set-fn requires --overlay")?);
             let entry_raw = entry_arg.ok_or("overlay set-fn requires --entry")?;
             let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let mut param_map = BTreeMap::new();
             for kv in params {
@@ -356,7 +368,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let path = PathBuf::from(path.ok_or("overlay delete-fn requires --overlay")?);
             let entry_raw = entry_arg.ok_or("overlay delete-fn requires --entry")?;
             let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteFunction { key: pc_key(pc).to_string() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
@@ -368,7 +380,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let path = PathBuf::from(path.ok_or("overlay set-global requires --overlay")?);
             let addr_raw = addr_arg.ok_or("overlay set-global requires --addr")?;
             let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}"))?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let op = EditOp::SetGlobal {
                 key: format!("{addr:#x}"),
@@ -386,7 +398,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let path = PathBuf::from(path.ok_or("overlay delete-global requires --overlay")?);
             let addr_raw = addr_arg.ok_or("overlay delete-global requires --addr")?;
             let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}"))?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteGlobal { key: format!("{addr:#x}") };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
@@ -397,7 +409,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "delete-struct" => {
             let path = PathBuf::from(path.ok_or("overlay delete-struct requires --overlay")?);
             let name = name_arg.ok_or("overlay delete-struct requires --name")?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteStruct { name: name.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
@@ -419,7 +431,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 let val = parse_address(&k).ok_or_else(|| format!("invalid enum member value {k:?}"))?;
                 map.insert(val, Stamped::new(v, OverlayProvenance::Analyst));
             }
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let op = EditOp::SetEnum { name: name.clone(), def: EnumDef { width, bitflags, members: map } };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
@@ -431,7 +443,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "delete-enum" => {
             let path = PathBuf::from(path.ok_or("overlay delete-enum requires --overlay")?);
             let name = name_arg.ok_or("overlay delete-enum requires --name")?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteEnum { name: name.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
@@ -446,7 +458,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let comment = comment_arg.ok_or("overlay set-site-note requires --comment")?;
             let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
             let source = parse_site_pc(entry, &pc_raw)?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let key = site_key(entry, source).to_string();
             let note = SiteNote {
@@ -466,7 +478,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let pc_raw = pc_arg.ok_or("overlay delete-site-note requires --pc")?;
             let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
             let source = parse_site_pc(entry, &pc_raw)?;
-            let existing = read_existing_overlay(&path)?;
+            let existing = read_existing_overlay(&path, dry_run)?;
             let key = site_key(entry, source).to_string();
             let op = EditOp::DeleteSiteNote { key: key.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
@@ -485,7 +497,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let header = index.as_ref().map(ir_index::WorkspaceSession::header);
             let image = image.load()?;
             let explicit = base.as_deref().map(|text| ir_index::overlay::parse_address(text).ok_or("--base requires a hexadecimal address")).transpose()?;
-            let overlay = update_recovered(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(|image| image.digest())))?;
+            let overlay = update_recovered(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(|image| image.digest())), dry_run)?;
             let inferred = header.and_then(crate::trace_audit::index_base).or(image.as_ref().map(crate::trace_audit::image_base));
             if let (Some(a), Some(b)) = (explicit, inferred) && a != b {
                 return Err(format!("--base {a:#x} disagrees with index image base {b:#x}"));
@@ -546,7 +558,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             let ptr_bytes = ptr_bytes.or(layout.map(Abi::ptr)).unwrap_or(8);
             let digest = image.as_ref().map(|image| image.digest()).or(sha1.as_deref());
-            let overlay = update_recovered(&path, digest)?;
+            let overlay = update_recovered(&path, digest, dry_run)?;
             let base = image.as_ref().map(|i| i.load_base()).or(overlay.image_base);
             if let Some(image) = &image {
                 overlay.check_base(Some(image.load_base()))?;
@@ -569,7 +581,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let elf = PathBuf::from(elf.ok_or("overlay import-dwarf requires --elf")?);
             let bytes = read_regular(&elf, dwarf::MAX_ELF_BYTES)?;
             let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&bytes));
-            let overlay = update_recovered(&path, Some(&digest))?;
+            let overlay = update_recovered(&path, Some(&digest), dry_run)?;
             let explicit_base = base.as_deref().map(|text| ir_index::overlay::parse_address(text).ok_or("--base requires a hexadecimal address")).transpose()?;
             let (base, ops) = dwarf::propose(&bytes, explicit_base).map_err(|e| format!("{}: {e}", elf.display()))?;
             overlay.check_base(Some(base))?;

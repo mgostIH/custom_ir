@@ -46,9 +46,8 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let expected_sha1 = current.image_sha1.clone();
         let expected_base = current.image_base;
-        let next = tx::undo_checked(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
+        let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
-        let (ov, hyps) = tx::read_consistent(&path, Some(&expected_sha1), expected_base).map_err(invalid)?;
         context.overlay.value = Some(ov.ok_or_else(|| invalid("overlay missing after undo"))?);
         context.overlay.hypotheses = hyps;
         return Ok(writeln!(context.out, "undone to revision {}", next.get()).map_err(|e| e.to_string()));
@@ -148,9 +147,8 @@ impl State {
             }
             Edit::Status | Edit::Undo => unreachable!("handled in write()"),
         };
-        tx::commit(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
+        let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
-        let (ov, hyps) = tx::read_consistent(&path, Some(&expected_sha1), expected_base).map_err(invalid)?;
         self.value = Some(ov.ok_or_else(|| invalid("overlay missing after commit"))?);
         self.hypotheses = hyps;
         Ok(())

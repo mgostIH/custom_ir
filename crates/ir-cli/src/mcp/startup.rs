@@ -209,8 +209,17 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             .or_else(|| project_overlay_path.clone());
         let (overlay_val, hypotheses) = match overlay_source.as_deref() {
             Some(path) if writable_overlay => {
-                let want_sha1 = image.map(|i| i.digest());
-                let want_base = image.map(|i| i.load_base());
+                let idx_hdr = active.as_ref().map(|a| match &a.archive {
+                    Archive::Bound(p) => p.header(),
+                    Archive::Independent(i) => i.header(),
+                    Archive::PieRuntime(s) => s.header(),
+                });
+                let want_sha1 = image
+                    .map(|i| i.digest())
+                    .or_else(|| idx_hdr.map(|h| h.semantic_contract.sha1.as_str()));
+                let want_base = image
+                    .map(|i| i.load_base())
+                    .or_else(|| idx_hdr.and_then(|h| Identity::index(h).overlay_base()));
                 let (ov, hyps) = ir_workbench::workspace::tx::read_consistent(path, want_sha1, want_base)?;
                 (ov.or(sessions.overlay), hyps)
             }

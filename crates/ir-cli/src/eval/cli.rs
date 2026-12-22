@@ -245,7 +245,7 @@ impl CliArgs {
             let mut ops = record_overlay_ops(&result)?;
             if !ops.is_empty() {
                 ops.insert(0, ir_workbench::workspace::tx::EditOp::SetImageBase { base: image.load_base() });
-                ir_workbench::workspace::tx::commit(
+                let res = ir_workbench::workspace::tx::commit(
                     Path::new(path),
                     image.digest(),
                     Some(image.load_base()),
@@ -253,6 +253,13 @@ impl CliArgs {
                     ir_workbench::workspace::tx::ConflictPolicy::Merge,
                     &ops,
                 )?;
+                if !res.preview.conflicts.is_empty() {
+                    eprintln!(
+                        "warning: eval --write-overlay skipped {} conflicting site note(s): {}",
+                        res.preview.conflicts.len(),
+                        res.preview.conflicts.join("; ")
+                    );
+                }
             }
         }
         Ok(result)

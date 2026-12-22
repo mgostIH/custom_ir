@@ -534,7 +534,10 @@ pub(crate) fn write_overlay_notes(out: &mut impl Write, input: &Input<'_>, overl
         if !std::mem::replace(&mut header, true) { writeln!(out, "  // Presentation overlay (not analysis evidence):")?; }
         let formatted = format!("{args}");
         for line in formatted.lines() {
-            writeln!(out, "  // {line}")?;
+            let safe: String = line.chars().flat_map(|c| {
+                if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }
+            }).collect();
+            writeln!(out, "  // {safe}")?;
         }
         if formatted.is_empty() {
             writeln!(out, "  // ")?;

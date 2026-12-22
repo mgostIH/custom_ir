@@ -504,7 +504,8 @@ pub(super) struct Host<'a> {
     undef_flags: BTreeMap<ChoiceKey, u16>,
     default_undef_flags: bool,
     explicit_undef_flags: bool,
-    call_stack: Vec<(ChoiceCursor, bool)>,
+    dead_undef_sites: std::collections::BTreeSet<Site>,
+    call_stack: Vec<(ChoiceCursor, bool, std::collections::BTreeSet<Site>)>,
     side: super::Side,
     cursor: ChoiceCursor,
     path: Vec<crate::receipt::CallOccurrence>,
@@ -588,6 +589,7 @@ impl<'a> Host<'a> {
             undef_flags,
             default_undef_flags,
             explicit_undef_flags: false,
+            dead_undef_sites: std::collections::BTreeSet::new(),
             call_stack: Vec::new(),
             side,
             cursor: ChoiceCursor::default(),
@@ -605,14 +607,19 @@ impl<'a> Host<'a> {
         self.active_site = site;
     }
 
+    pub(super) fn set_dead_undef_sites(&mut self, sites: std::collections::BTreeSet<Site>) {
+        self.dead_undef_sites = sites;
+    }
+
     pub(super) fn enter_call(&mut self, site: BlockId, allow_default: bool) {
         let child = self.cursor.child(site);
         let saved = std::mem::replace(&mut self.cursor, child);
-        self.call_stack.push((saved, std::mem::replace(&mut self.default_undef_flags, allow_default)));
+        let saved_dead = std::mem::take(&mut self.dead_undef_sites);
+        self.call_stack.push((saved, std::mem::replace(&mut self.default_undef_flags, allow_default), saved_dead));
     }
 
     pub(super) fn leave_call(&mut self) {
-        (self.cursor, self.default_undef_flags) = self.call_stack.pop().expect("active choice scope");
+        (self.cursor, self.default_undef_flags, self.dead_undef_sites) = self.call_stack.pop().expect("active choice scope");
     }
 
     /// Drive the same authenticated invocation stack as receipt replay, even
@@ -634,7 +641,9 @@ impl<'a> Host<'a> {
         }
         if entering {
             let Site::Term(block) = site else { return Err("not a call site".into()) };
+            let callee_dead = dead_undef_flag_sites(plan.bodies.programs()[&target].original().function());
             self.enter_call(block, self.contract.symbolic_undefined_flags && !self.explicit_undef_flags);
+            self.dead_undef_sites = callee_dead;
             Ok(Some(site))
         } else {
             self.leave_call();
@@ -766,9 +775,15 @@ impl MachineEnv for Host<'_> {
             }
             Event::ReadInput(0, Width::B16) => {
                 let key = self.cursor.key(self.contract, self.side == super::Side::Binary, self.active_site);
-                // Only an unmodeled, hidden internal choice may use a legal
-                // default. Record that choice under its actual dynamic key.
-                let val = self.undef_flags.remove(&key).or_else(|| self.default_undef_flags.then_some(0))
+                // Only an unmodeled, hidden internal choice OR a provably dead
+                // undefined-flag read (zero uses, never under an explicit witness
+                // tape) may default to zero. Record the actual dynamic key.
+                let allow_dead_default = !self.explicit_undef_flags
+                    && self.contract.symbolic_undefined_flags
+                    && self.side == super::Side::Binary
+                    && self.dead_undef_sites.contains(&self.active_site);
+                let val = self.undef_flags.remove(&key)
+                    .or_else(|| (self.default_undef_flags || allow_dead_default).then_some(0))
                     .ok_or("unconfigured input 0")?;
                 self.choices.push((key, val));
                 Ok(Some(Bits::from_u64(Width::B16, u64::from(val))))
@@ -781,6 +796,40 @@ impl MachineEnv for Host<'_> {
             }
         }
     }
+}
+
+/// Collect `Op::ReadInput(0, Width::B16)` instruction sites whose result value
+/// has zero uses anywhere in `func`. Such reads are provably dead and cannot
+/// affect any observable behavior.
+pub(super) fn dead_undef_flag_sites(func: &ir_core::ast::Function) -> std::collections::BTreeSet<Site> {
+    use ir_core::ast::{Op, Operand};
+    let mut used = std::collections::BTreeSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            for arg in &inst.args {
+                if let Operand::Value(id) = arg {
+                    used.insert(*id);
+                }
+            }
+        }
+        block.term.visit_operands(|arg| {
+            if let Operand::Value(id) = arg {
+                used.insert(*id);
+            }
+        });
+    }
+    let mut dead = std::collections::BTreeSet::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if matches!(inst.op, Op::ReadInput(0, Width::B16))
+                && inst.results.len() == 1
+                && !used.contains(&inst.results[0].id)
+            {
+                dead.insert(Site::Inst(BlockId(b as u32), i));
+            }
+        }
+    }
+    dead
 }
 
 impl<'a> FastMemoryEnv<'a> for Host<'a> {

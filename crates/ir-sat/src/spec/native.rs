@@ -715,6 +715,7 @@ fn replay_with_undef_flags_inner(
         // Replay with the complete bank and RAM, not the receipt observation:
         // SP and postcondition inputs may be absent from that projection.
         state.run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
+            host.set_dead_undef_sites(host::dead_undef_flag_sites(binary));
             let mut stack = crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH);
             let mut machine = Executable::new(binary)?.start(args)?;
             let mut remaining = block_budget;
@@ -733,10 +734,23 @@ fn replay_with_undef_flags_inner(
             }
         }).map_err(|error| format!("original-body replay: {error}"))?;
     } else {
+        let binary_dead = host::dead_undef_flag_sites(binary);
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
             .run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
-                let res = interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into());
+                host.set_dead_undef_sites(binary_dead);
+                let mut machine = binary.start(args)?;
+                let mut remaining = block_budget;
+                let res = loop {
+                    let site = machine.site().ok_or("missing replay site")?;
+                    if matches!(site, Site::Term(_)) {
+                        remaining = remaining.checked_sub(1).ok_or(OUT_OF_FUEL)?;
+                    }
+                    host.set_site(site);
+                    if let Step::Exit(exit) = machine.step(host)? {
+                        break Ok(exit);
+                    }
+                };
                 recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
                 res
             })
@@ -1547,6 +1561,62 @@ mod tests {
         assert_ne!(recorded[1].0, recorded[2].0, "repeated calls to same block must not collide");
         assert_eq!(recorded[3].0.inst, Site::Inst(BlockId(0), 2));
         assert!(recorded[3].0.call_path.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dead_live_and_explicit_undef_flag_replay_contract() -> Result<(), String> {
+        use ir_core::ast::Width;
+        let mut c = Contract {
+            binary_bus: Bus::Flat,
+            spec_bus: Bus::Flat,
+            symbolic_undefined_flags: true,
+            binary_args: vec![Source::Register(RegId(0))],
+            spec_args: vec![Source::Register(RegId(0))],
+            outputs: vec![(Output::Return(0), Output::Return(0))],
+            ..Default::default()
+        };
+        c.registers.insert(RegId(0), crate::spec::WordInit::Full(Width::B64));
+        let dead_bin = parse(
+            "fn @dead_bin(%x: bv64) -> bv64 {
+            entry:
+                %unused: bv16 = read_input[0, bv16]
+                ret %x
+            }"
+        )?;
+        let live_bin = parse(
+            "fn @live_bin(%x: bv64) -> bv64 {
+            entry:
+                %u: bv16 = read_input[0, bv16]
+                %ext: bv64 = zext[bv64] %u
+                %r: bv64 = add %x, %ext
+                ret %r
+            }"
+        )?;
+        let spec = parse(
+            "fn @spec(%x: bv64) -> bv64 {
+            entry:
+                ret %x
+            }"
+        )?;
+        let mut registers = BTreeMap::new();
+        registers.insert(RegId(0), Bits::from_u64(Width::B64, 0x10));
+        let case = Case { registers, memory: Vec::new() };
+
+        // (1) Dead read_input[0, bv16] replays cleanly without needing a choice entry.
+        let (actual, expected) = replay(&dead_bin, &spec, &c, &case, 16)?;
+        assert_eq!(actual.outputs, expected.outputs);
+
+        // (2) Live read_input[0, bv16] replays accurately with its SMT choice.
+        let mut cursor = ChoiceCursor::default();
+        let key = cursor.key(&c, true, Site::Inst(BlockId(0), 0));
+        let (live_actual, _) = replay_with_undef_flags(&live_bin, &spec, &c, &case, 16, &[(key, 0x1234)])?;
+        assert_eq!(live_actual.outputs[0].low_u64(), 0x1244);
+
+        // (3) Missing required live choice AND missing explicit-witness choice fail closed.
+        assert!(replay(&live_bin, &spec, &c, &case, 16).is_err());
+        let unrelated = cursor.key(&c, true, Site::Inst(BlockId(99), 0)).to_entry(0x5555);
+        assert!(replay_with_choices(&dead_bin, &spec, &c, &case, 16, &[unrelated]).is_err());
         Ok(())
     }
 }
