@@ -21,7 +21,8 @@ pub const WORKSPACE_BUILD_VERSION: u32 = 1;
 pub const ACCEPTED_PREMISES_VERSION: u32 = 1;
 pub const BUILD_PROVENANCE_FILE: &str = "workspace.build.json";
 pub const ACCEPTED_PREMISES_FILE: &str = "accepted_premises.json";
-const BUILD_LOCK_FILE: &str = ".workspace.build.lock";
+pub const BUILD_LOCK_FILE: &str = ".workspace.build.lock";
+pub const BUILD_COMMIT_FILE: &str = ".workspace.build.commit.json";
 const MAX_METADATA_BYTES: u64 = 16 << 20;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -140,32 +141,43 @@ fn lock_build_exclusive(dir: &Path) -> Result<LockGuard, String> {
     }
 }
 
-fn with_build_read_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn with_build_read_lock<T>(dir: &Path, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let lock_path = dir.join(BUILD_LOCK_FILE);
-    let file = match ir_index::overlay::stores::open_regular_nofollow(&lock_path) {
-        Ok(file) => Some(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", lock_path.display())),
-    };
-    let _guard = if let Some(file) = file {
-        let deadline = Instant::now() + LOCK_TIMEOUT;
-        let mut backoff = Duration::from_millis(1);
-        loop {
-            match file.try_lock_shared() {
-                Ok(()) => break Some(LockGuard(file)),
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(format!("{}: shared build lock error: {e}", lock_path.display()));
+    for _ in 0..8 {
+        let file = match ir_index::overlay::stores::open_regular_nofollow(&lock_path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+        };
+        if let Some(file) = file {
+            let deadline = Instant::now() + LOCK_TIMEOUT;
+            let mut backoff = Duration::from_millis(1);
+            loop {
+                match file.try_lock_shared() {
+                    Ok(()) => {
+                        let _guard = LockGuard(file);
+                        return f();
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(format!("{}: shared build lock error: {e}", lock_path.display()));
+                    }
                 }
             }
         }
-    } else {
-        None
-    };
-    f()
+        // Optimistic read while the persistent lock is absent; retry under a
+        // shared lock if a first writer created it during our read.
+        let result = f();
+        match lock_path.try_exists() {
+            Ok(false) => return result,
+            Ok(true) => continue,
+            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+        }
+    }
+    Err(format!("{}: build lock kept appearing during read retry", lock_path.display()))
 }
 
 fn read_capped_regular_optional(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
@@ -190,10 +202,12 @@ fn sync_parent_dir(dir: &Path) -> io::Result<()> {
 
 fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     ensure_regular_or_missing(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let parent = parent_dir(path);
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let name = path
         .file_name()
@@ -202,8 +216,21 @@ fn stage_bytes(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     for _ in 0..16 {
         let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".tmp-{}-{nonce:x}-{name}", std::process::id()));
-        match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
             Ok(mut file) => {
+                if let Some(perms) = &existing_perms
+                    && let Err(e) = file.set_permissions(perms.clone())
+                {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("{}: preserve permissions: {e}", tmp.display()));
+                }
                 if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     let _ = fs::remove_file(&tmp);
                     return Err(format!("{}: {e}", tmp.display()));
@@ -256,10 +283,11 @@ fn write_accepted_premises(dir: &Path, premises: BTreeSet<AcceptedPremise>) -> R
 /// Explicitly promote one supported workspace-wide `AssumptionProposal` into
 /// the workspace's typed accepted premise set. Rejects freeform statements and
 /// function-scoped (`entry: Some(...)`) proposals fail-closed.
+/// Returns `(changed, updated_file)`.
 pub fn accept_premise_from_proposal(
     dir: &Path,
     proposal: &ir_index::overlay::AssumptionProposal,
-) -> Result<AcceptedPremisesFile, String> {
+) -> Result<(bool, AcceptedPremisesFile), String> {
     proposal.validate()?;
     if proposal.entry.is_some() {
         return Err(format!(
@@ -270,46 +298,95 @@ pub fn accept_premise_from_proposal(
     let premise = AcceptedPremise::parse_supported(&proposal.statement)?;
     let _lock = lock_build_exclusive(dir)?;
     let mut premises = read_accepted_premises(dir)?;
-    premises.insert(premise);
-    write_accepted_premises(dir, premises)
+    let changed = premises.insert(premise);
+    let file = if changed {
+        write_accepted_premises(dir, premises)?
+    } else {
+        AcceptedPremisesFile { format_version: ACCEPTED_PREMISES_VERSION, premises }
+    };
+    Ok((changed, file))
 }
 
 /// Accept a typed premise strictly by matching an existing proposal ID in
 /// `assumptions.jsonl` (never accepts raw unproposed text or freeform IDs).
+/// Holds the shared `.presentation.lock` across the `.workspace.build.lock`
+/// write in fixed order (presentation shared -> build exclusive) so a proposal
+/// cannot disappear or enter pending recovery between verification and commit.
+pub fn accept_premise_by_proposal_id_bound(
+    overlay_path: &Path,
+    dir: &Path,
+    proposal_id: &str,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<(bool, AcceptedPremise, AcceptedPremisesFile), String> {
+    let asm_path = ir_index::overlay::stores::assumptions_path(overlay_path);
+    super::tx::with_assumptions_checked_shared(overlay_path, expected_sha1, expected_base, |proposals| {
+        let proposal = proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .ok_or_else(|| format!("assumption proposal {proposal_id:?} not found in {}", asm_path.display()))?;
+        proposal.validate()?;
+        if proposal.entry.is_some() {
+            return Err(format!(
+                "assumption proposal {:?} is function-scoped (entry={:?}); only workspace-wide default_mxcsr may be accepted",
+                proposal.id, proposal.entry
+            ));
+        }
+        let premise = AcceptedPremise::parse_supported(&proposal.statement)?;
+        let _lock = lock_build_exclusive(dir)?;
+        let mut premises = read_accepted_premises(dir)?;
+        let changed = premises.insert(premise);
+        let file = if changed {
+            write_accepted_premises(dir, premises)?
+        } else {
+            AcceptedPremisesFile { format_version: ACCEPTED_PREMISES_VERSION, premises }
+        };
+        Ok((changed, premise, file))
+    })
+}
+
 pub fn accept_premise_by_proposal_id(
     overlay_path: &Path,
     dir: &Path,
     proposal_id: &str,
-) -> Result<(AcceptedPremise, AcceptedPremisesFile), String> {
-    // Read assumptions under shared `.presentation.lock` BEFORE taking
-    // `.workspace.build.lock` so locks never nest and pending commits fail closed.
-    let proposals = super::tx::read_assumptions_consistent_shared(overlay_path)?;
-    let asm_path = ir_index::overlay::stores::assumptions_path(overlay_path);
-    let proposal = proposals
-        .iter()
-        .find(|p| p.id == proposal_id)
-        .ok_or_else(|| format!("assumption proposal {proposal_id:?} not found in {}", asm_path.display()))?;
-    proposal.validate()?;
-    if proposal.entry.is_some() {
-        return Err(format!(
-            "assumption proposal {:?} is function-scoped (entry={:?}); only workspace-wide default_mxcsr may be accepted",
-            proposal.id, proposal.entry
-        ));
-    }
-    let premise = AcceptedPremise::parse_supported(&proposal.statement)?;
-    let _lock = lock_build_exclusive(dir)?;
-    let mut premises = read_accepted_premises(dir)?;
-    premises.insert(premise);
-    let file = write_accepted_premises(dir, premises)?;
-    Ok((premise, file))
+) -> Result<(bool, AcceptedPremise, AcceptedPremisesFile), String> {
+    accept_premise_by_proposal_id_bound(overlay_path, dir, proposal_id, None, None)
+}
+
+/// Explicitly revoke a previously accepted typed premise while checking
+/// presentation-workspace binding and absence of pending commits.
+pub fn revoke_premise_bound(
+    overlay_path: &Path,
+    dir: &Path,
+    premise: AcceptedPremise,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<(bool, AcceptedPremisesFile), String> {
+    super::tx::with_assumptions_checked_shared(overlay_path, expected_sha1, expected_base, |_| {
+        let _lock = lock_build_exclusive(dir)?;
+        let mut premises = read_accepted_premises(dir)?;
+        let changed = premises.remove(&premise);
+        let file = if changed {
+            write_accepted_premises(dir, premises)?
+        } else {
+            AcceptedPremisesFile { format_version: ACCEPTED_PREMISES_VERSION, premises }
+        };
+        Ok((changed, file))
+    })
 }
 
 /// Explicitly revoke a previously accepted typed premise.
-pub fn revoke_premise(dir: &Path, premise: AcceptedPremise) -> Result<AcceptedPremisesFile, String> {
+/// Returns `(changed, updated_file)`.
+pub fn revoke_premise(dir: &Path, premise: AcceptedPremise) -> Result<(bool, AcceptedPremisesFile), String> {
     let _lock = lock_build_exclusive(dir)?;
     let mut premises = read_accepted_premises(dir)?;
-    premises.remove(&premise);
-    write_accepted_premises(dir, premises)
+    let changed = premises.remove(&premise);
+    let file = if changed {
+        write_accepted_premises(dir, premises)?
+    } else {
+        AcceptedPremisesFile { format_version: ACCEPTED_PREMISES_VERSION, premises }
+    };
+    Ok((changed, file))
 }
 
 /// Semantic inputs that determine whether static analysis needs rebuilding.
@@ -403,6 +480,13 @@ impl BuildProvenance {
         if !is_hex(&self.archive_sha256, 64) {
             return Err("invalid build provenance archive_sha256 (expected 64 hex chars)".into());
         }
+        let is_token = |s: &str| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace());
+        if !is_token(&self.placement_digest) {
+            return Err("invalid build provenance placement_digest (must be non-empty token)".into());
+        }
+        if !is_token(&self.project_semantic_sha256) {
+            return Err("invalid build provenance project_semantic_sha256 (must be non-empty token)".into());
+        }
         if let Some(q) = &self.qidx_sha256
             && !is_hex(q, 64)
         {
@@ -472,7 +556,29 @@ pub fn write_build_provenance_atomic(dir: &Path, prov: &BuildProvenance) -> Resu
     let mut bytes = serde_json::to_vec_pretty(prov).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let _lock = lock_build_exclusive(dir)?;
+    let current_premises = read_accepted_premises(dir)?;
+    if prov.accepted_premises != current_premises {
+        return Err("accepted premises changed; refusing to write stale build provenance".into());
+    }
     atomic_write_bytes(&dir.join(BUILD_PROVENANCE_FILE), &bytes)
+}
+
+/// Produce an explainable refresh plan reading `accepted_premises`,
+/// `presentation_revision`, pending-publish marker, provenance, and artifact
+/// digests under a single synchronized build-read snapshot.
+pub fn plan_refresh_snapshot(
+    dir: &Path,
+    archive_path: &Path,
+    qidx_path: Option<&Path>,
+    mut build_inputs: impl FnMut(BTreeSet<AcceptedPremise>) -> SemanticInputs,
+    mut read_presentation_revision: impl FnMut() -> Result<u64, String>,
+) -> Result<RefreshPlan, String> {
+    with_build_read_lock(dir, || {
+        let accepted = read_accepted_premises(dir)?;
+        let inputs = build_inputs(accepted);
+        let rev = read_presentation_revision()?;
+        plan_refresh_inner(dir, archive_path, qidx_path, &inputs, rev)
+    })
 }
 
 /// Produce an explainable refresh plan distinguishing `up_to_date`,
@@ -499,6 +605,10 @@ fn plan_refresh_inner(
         .try_exists()
         .map_err(|e| format!("{}: {e}", archive_path.display()))?;
     let mut reasons = Vec::new();
+    let commit_path = dir.join(BUILD_COMMIT_FILE);
+    if commit_path.try_exists().map_err(|e| format!("{}: {e}", commit_path.display()))? {
+        reasons.push("interrupted workspace publish detected (.workspace.build.commit.json); prior generation may be torn".into());
+    }
     if !archive_present {
         reasons.push("missing static index archive".into());
     }
@@ -597,31 +707,88 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+fn ensure_not_reserved_output(path: &Path, label: &str) -> Result<(), String> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(format!("invalid {label} filename: {}", path.display()));
+    };
+    if matches!(
+        name,
+        BUILD_PROVENANCE_FILE
+            | ACCEPTED_PREMISES_FILE
+            | BUILD_LOCK_FILE
+            | BUILD_COMMIT_FILE
+            | ".presentation.lock"
+            | ".presentation.commit.json"
+            | ".presentation.journal.jsonl"
+            | "hypotheses.jsonl"
+            | "assumptions.jsonl"
+    ) || name.starts_with(".tmp-")
+        || name.starts_with(".bak-")
+        || name.starts_with(".stage-")
+    {
+        return Err(format!("{label} cannot target reserved workspace file {name:?}"));
+    }
+    Ok(())
+}
+
 fn target_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString), String> {
     let name = path
         .file_name()
         .ok_or_else(|| format!("invalid target filename: {}", path.display()))?
         .to_os_string();
-    let mut cur = parent_dir(path).to_path_buf();
-    let mut tail = Vec::new();
-    let canon_ancestor = loop {
-        match fs::canonicalize(&cur) {
-            Ok(c) => break c,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some(comp) = cur.file_name() {
-                    tail.push(comp.to_os_string());
-                }
-                if !cur.pop() || cur.as_os_str().is_empty() {
-                    cur = PathBuf::from(".");
-                    break fs::canonicalize(&cur).map_err(|ce| format!("{}: {ce}", cur.display()))?;
+    let parent = parent_dir(path);
+    let mut cur = PathBuf::new();
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut has_missing = false;
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::RootDir => {
+                cur.push(comp);
+                stack.clear();
+            }
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if stack.pop().is_none() {
+                    cur.push(comp);
                 }
             }
-            Err(e) => return Err(format!("{}: {e}", cur.display())),
+            std::path::Component::Normal(seg) => {
+                if !has_missing {
+                    let probe = {
+                        let mut p = cur.clone();
+                        for s in &stack { p.push(s); }
+                        p.push(seg);
+                        p
+                    };
+                    match fs::canonicalize(&probe) {
+                        Ok(canon) => {
+                            cur = canon;
+                            stack.clear();
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            has_missing = true;
+                        }
+                        Err(e) => return Err(format!("{}: {e}", probe.display())),
+                    }
+                }
+                stack.push(seg.to_os_string());
+            }
         }
+    }
+    let base = if cur.as_os_str().is_empty() {
+        fs::canonicalize(".").map_err(|e| format!(".: {e}"))?
+    } else if !has_missing {
+        fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?
+    } else {
+        cur
     };
-    let mut resolved = canon_ancestor;
-    for comp in tail.into_iter().rev() {
-        resolved.push(comp);
+    let mut resolved = base;
+    for seg in stack {
+        resolved.push(seg);
     }
     Ok((resolved, name))
 }
@@ -651,14 +818,21 @@ pub fn stage_and_publish_archive(
     fail_before_publish: bool,
 ) -> Result<BuildProvenance, String> {
     let _lock = lock_build_exclusive(dir)?;
+    let current_premises = read_accepted_premises(dir)?;
+    if inputs.accepted_premises != current_premises {
+        return Err("accepted premises changed during build; refusing to publish stale generation".into());
+    }
+    ensure_not_reserved_output(archive_path, "archive_path")?;
     ensure_regular_or_missing(archive_path)?;
     let prov_path = dir.join(BUILD_PROVENANCE_FILE);
+    let commit_path = dir.join(BUILD_COMMIT_FILE);
     let archive_key = target_key(archive_path)?;
     let prov_key = target_key(&prov_path)?;
     if archive_key == prov_key {
         return Err("archive_path cannot alias workspace.build.json".into());
     }
     if let Some((qp, _)) = qidx_target {
+        ensure_not_reserved_output(qp, "qidx_target")?;
         ensure_regular_or_missing(qp)?;
         let qidx_key = target_key(qp)?;
         if qidx_key == archive_key || qidx_key == prov_key {
@@ -668,6 +842,7 @@ pub fn stage_and_publish_archive(
     let archive_sha256 = hex_bytes(&arch_common::sha256::digest(new_archive_bytes));
     let qidx_sha256 = qidx_target.map(|(_, b)| hex_bytes(&arch_common::sha256::digest(b)));
     let prov = BuildProvenance::from_inputs(inputs, archive_sha256, qidx_sha256, presentation_revision);
+    prov.validate()?;
     let mut prov_bytes = serde_json::to_vec_pretty(&prov).map_err(|e| e.to_string())?;
     prov_bytes.push(b'\n');
 
@@ -698,6 +873,17 @@ pub fn stage_and_publish_archive(
         Err(e) => {
             cleanup_stages(&items);
             return Err(e);
+        }
+    }
+    // Re-verify pairwise canonical distinctness after staging created parent dirs.
+    let mut seen_keys = BTreeSet::new();
+    for (target, _) in &items {
+        let key = target_key(target).inspect_err(|_| {
+            cleanup_stages(&items);
+        })?;
+        if !seen_keys.insert(key) {
+            cleanup_stages(&items);
+            return Err(format!("publish targets resolve to the same path: {}", target.display()));
         }
     }
 
@@ -742,7 +928,23 @@ pub fn stage_and_publish_archive(
         }
     }
 
-    // Phase 3: rename pre-staged files into place; rollback strictly on error.
+    // Phase 3: write durable pending-commit marker, rename pre-staged files into place,
+    // and remove marker only after parent directory fsync confirms durability.
+    let commit_payload = serde_json::json!({
+        "format_version": WORKSPACE_BUILD_VERSION,
+        "semantic_digest": prov.semantic_digest,
+        "archive_sha256": prov.archive_sha256,
+    });
+    let mut commit_bytes = serde_json::to_vec_pretty(&commit_payload).map_err(|e| e.to_string())?;
+    commit_bytes.push(b'\n');
+    if let Err(e) = atomic_write_bytes(&commit_path, &commit_bytes) {
+        for (_, bak) in &backups {
+            if let Some(p) = bak { let _ = fs::remove_file(p); }
+        }
+        cleanup_stages(&items);
+        return Err(e);
+    }
+
     let mut installed = 0usize;
     let mut publish_err = None;
     for (target, tmp) in &items {
@@ -778,22 +980,30 @@ pub fn stage_and_publish_archive(
                 let _ = fs::remove_file(bak_path);
             }
         }
-        let _ = sync_unique_parents(&items);
-        if !rollback_errs.is_empty() {
-            return Err(format!("{err}; rollback incomplete: {}", rollback_errs.join("; ")));
+        if let Err(e) = sync_unique_parents(&items) {
+            rollback_errs.push(format!("parent sync during rollback: {e}"));
         }
+        if !rollback_errs.is_empty() {
+            return Err(format!("{err}; rollback incomplete (pending marker retained): {}", rollback_errs.join("; ")));
+        }
+        let _ = fs::remove_file(&commit_path);
+        let _ = sync_parent_dir(dir);
         return Err(err);
     }
-    let sync_result = sync_unique_parents(&items);
+    if let Err(e) = sync_unique_parents(&items) {
+        let kept: Vec<String> = backups
+            .iter()
+            .filter_map(|(_, b)| b.as_ref().map(|p| p.display().to_string()))
+            .collect();
+        return Err(format!(
+            "committed rename succeeded but parent directory fsync failed (durability unconfirmed; pending marker and backups retained: {kept:?}): {e}"
+        ));
+    }
+    let _ = fs::remove_file(&commit_path);
     for (_, bak) in backups {
         if let Some(bak_path) = bak {
             let _ = fs::remove_file(bak_path);
         }
-    }
-    if let Err(e) = sync_result {
-        return Err(format!(
-            "committed rename succeeded but parent directory fsync failed (durability unconfirmed): {e}"
-        ));
     }
     let _ = sync_unique_parents(&items);
     Ok(prov)
@@ -850,10 +1060,16 @@ mod tests {
         assert!(accept_premise_from_proposal(&dir, &bad).is_err());
         assert!(read_accepted_premises(&dir)?.is_empty());
 
-        let accepted = accept_premise_from_proposal(&dir, &good)?;
+        let (changed, accepted) = accept_premise_from_proposal(&dir, &good)?;
+        assert!(changed);
         assert!(accepted.premises.contains(&AcceptedPremise::DefaultMxcsr));
-        let revoked = revoke_premise(&dir, AcceptedPremise::DefaultMxcsr)?;
+        let (changed_again, _) = accept_premise_from_proposal(&dir, &good)?;
+        assert!(!changed_again);
+        let (rev_changed, revoked) = revoke_premise(&dir, AcceptedPremise::DefaultMxcsr)?;
+        assert!(rev_changed);
         assert!(revoked.premises.is_empty());
+        let (rev_again, _) = revoke_premise(&dir, AcceptedPremise::DefaultMxcsr)?;
+        assert!(!rev_again);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -919,6 +1135,22 @@ mod tests {
 
         let alias = dir.join(".").join(BUILD_PROVENANCE_FILE);
         assert!(stage_and_publish_archive(&dir, &alias, b"bad", None, &inputs, 1, false).is_err());
+        // Missing intermediate dir followed by `..` must still be rejected as alias!
+        let sneaky = dir.join("missing_dir").join("..").join("workspace.build.json");
+        assert!(stage_and_publish_archive(&dir, &sneaky, b"bad", None, &inputs, 1, false).is_err());
+        // Reserved lock file cannot be targeted.
+        let lock_alias = dir.join(BUILD_LOCK_FILE);
+        assert!(stage_and_publish_archive(&dir, &lock_alias, b"bad", None, &inputs, 1, false).is_err());
+        // Interrupted publish commit marker forces SemanticRebuild.
+        fs::write(dir.join(BUILD_COMMIT_FILE), b"{}").map_err(|e| e.to_string())?;
+        let torn_plan = plan_refresh(&dir, &dir.join("missing.index"), None, &inputs, 1)?;
+        assert_eq!(torn_plan.action, RefreshAction::SemanticRebuild);
+        assert!(torn_plan.reasons.iter().any(|r| r.contains("interrupted")));
+        let _ = fs::remove_file(dir.join(BUILD_COMMIT_FILE));
+        // Stale accepted_premises rejected under publish lock.
+        let mut stale = inputs.clone();
+        stale.accepted_premises.insert(AcceptedPremise::DefaultMxcsr);
+        assert!(stage_and_publish_archive(&dir, &dir.join("stale.index"), b"v1", None, &stale, 1, false).is_err());
 
         // Publishing into a not-yet-created subdirectory works cleanly without mutating on fail_before_publish.
         let nested = dir.join("nested").join("out").join("image.index");

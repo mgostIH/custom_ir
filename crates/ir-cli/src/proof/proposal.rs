@@ -6,7 +6,7 @@ use ir_protocol::{
     MachineTarget, MemSpanQuery, Placement, RegId, StateQuery, TargetAddr, TransferKind, TruncationReason,
 };
 use ir_runtime::journal::{BranchCause, Gap};
-use ir_workbench::evidence::{Exclusion, OwnerSource, UntrustedProposal};
+use ir_workbench::evidence::{Exclusion, UntrustedProposal};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64};
@@ -183,15 +183,7 @@ struct LossRecord { through: u64, reason: Loss, omitted_projections: usize }
 struct Coverage { complete: bool, losses: Vec<LossRecord> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Dispatch {
-    branch: u64,
-    owner: Coordinate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner_source: Option<OwnerSource>,
-    site: Coordinate,
-    targets: Vec<Coordinate>,
-    occurrences: Vec<u64>,
-}
+struct Dispatch { branch: u64, owner: Coordinate, site: Coordinate, targets: Vec<Coordinate>, occurrences: Vec<u64> }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind { DirectCall, IndirectCall, IndirectJump, CallSample }
@@ -231,8 +223,6 @@ pub(crate) struct ProposeRequest {
     #[serde(default)] dispatches: Vec<Dispatch>,
     #[serde(default)] excluded: Vec<Excluded>,
     completeness: Option<Coverage>, seed: Option<Seed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gba_scope: Option<GbaScope>,
 }
 
 pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) -> Result<Value, String> {
@@ -264,12 +254,8 @@ pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) 
         Some(LossRecord { through: s.through.sequence.get(), reason, omitted_projections: s.omitted_projections })
     }).collect();
     let dispatches = p.dispatches().iter().map(|d| Dispatch {
-        branch: d.branch.get(),
-        owner: d.owner.into(),
-        owner_source: (d.owner_source == OwnerSource::StaticallyAttributed).then_some(OwnerSource::StaticallyAttributed),
-        site: d.site.into(),
-        targets: d.targets.iter().copied().map(Into::into).collect(),
-        occurrences: d.occurrences.iter().map(|c| c.sequence.get()).collect(),
+        branch: d.branch.get(), owner: d.owner.into(), site: d.site.into(),
+        targets: d.targets.iter().copied().map(Into::into).collect(), occurrences: d.occurrences.iter().map(|c| c.sequence.get()).collect(),
     }).collect();
     let excluded = p.excluded().iter().map(|e| {
         let (destination, external) = match e.destination {
@@ -302,7 +288,7 @@ pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) 
     run_propose(ProposeRequest { format: Format::V2, epistemic_status: Status::UntrustedProposal, label, candidate_spec_ir: None,
         image: Some(image), session: NonZeroU64::new(tip.session.get()), branch: NonZeroU64::new(tip.branch.get()),
         interval: Some(Interval { after: l.interval.after.sequence.get(), through: tip.sequence.get() }), ancestry, dispatches,
-        excluded, completeness: Some(Coverage { complete: p.complete(), losses }), seed, gba_scope: None })
+        excluded, completeness: Some(Coverage { complete: p.complete(), losses }), seed })
 }
 
 impl ProposeRequest {
@@ -314,21 +300,10 @@ impl ProposeRequest {
         let Some(image) = &self.image else {
             if self.candidate_spec_ir.is_none() || self.session.is_some() || self.branch.is_some() || self.interval.is_some()
                 || !self.ancestry.is_empty() || !self.dispatches.is_empty() || !self.excluded.is_empty() || self.seed.is_some()
-                || self.completeness.is_some() || self.gba_scope.is_some() { return Err("dynamic proposal requires image and lineage".into()); }
+                || self.completeness.is_some() { return Err("dynamic proposal requires image and lineage".into()); }
             return Ok(());
         };
         let contract = image.contract()?;
-        if let Some(scope) = &self.gba_scope {
-            if contract.target != MachineTarget::GBA {
-                return Err("gba_scope is valid only for GBA proposals".into());
-            }
-            if scope.max_steps == 0 {
-                return Err("gba_scope.max_steps must be > 0".into());
-            }
-            if !scope.rom_sha1.eq_ignore_ascii_case(&contract.sha1.to_string()) {
-                return Err("gba_scope.rom_sha1 does not match proposal image sha1".into());
-            }
-        }
         let valid = |c: Coordinate| contract.placement.module_rva(c.addr).is_some()
             && contract.target.pc(ContextId(c.context), c.addr).is_ok_and(|at| at.address() == c.into());
         let interval = self.interval.as_ref().ok_or("missing execution interval")?;

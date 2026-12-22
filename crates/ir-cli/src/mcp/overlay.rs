@@ -102,11 +102,15 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let PremiseAcceptArgs { proposal_id } = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let (premise, file) = ir_workbench::workspace::refresh::accept_premise_by_proposal_id(&path, dir, &proposal_id)
-            .map_err(invalid)?;
+        let sha1 = context.overlay.startup_sha1.as_deref();
+        let base = context.overlay.startup_base;
+        let (changed, premise, file) =
+            ir_workbench::workspace::refresh::accept_premise_by_proposal_id_bound(&path, dir, &proposal_id, sha1, base)
+                .map_err(invalid)?;
+        let status = if changed { "semantic_rebuild required" } else { "unchanged (0 rebuilds needed)" };
         return Ok(writeln!(
             context.out,
-            "accepted typed premise {} ({} total; semantic_rebuild required)",
+            "accepted typed premise {} ({} total; {status})",
             premise.as_str(),
             file.premises.len()
         )
@@ -118,10 +122,14 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let parsed = ir_workbench::workspace::refresh::AcceptedPremise::parse_supported(&premise).map_err(invalid)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let file = ir_workbench::workspace::refresh::revoke_premise(dir, parsed).map_err(invalid)?;
+        let sha1 = context.overlay.startup_sha1.as_deref();
+        let base = context.overlay.startup_base;
+        let (changed, file) = ir_workbench::workspace::refresh::revoke_premise_bound(&path, dir, parsed, sha1, base)
+            .map_err(invalid)?;
+        let status = if changed { "semantic_rebuild required" } else { "unchanged (0 rebuilds needed)" };
         return Ok(writeln!(
             context.out,
-            "revoked typed premise {} ({} remaining; semantic_rebuild required)",
+            "revoked typed premise {} ({} remaining; {status})",
             parsed.as_str(),
             file.premises.len()
         )

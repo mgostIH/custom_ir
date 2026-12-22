@@ -218,8 +218,21 @@ impl StoreState {
             .and_then(|n| n.to_str())
             .map(str::to_owned)
             .ok_or_else(|| format!("invalid overlay filename: {}", self.overlay_path.display()))?;
-        if matches!(name.as_str(), LOCK_FILE | COMMIT_FILE | JOURNAL_FILE | "hypotheses.jsonl" | "assumptions.jsonl")
+        if matches!(
+            name.as_str(),
+            LOCK_FILE
+                | COMMIT_FILE
+                | JOURNAL_FILE
+                | "hypotheses.jsonl"
+                | "assumptions.jsonl"
+                | super::refresh::BUILD_PROVENANCE_FILE
+                | super::refresh::ACCEPTED_PREMISES_FILE
+                | super::refresh::BUILD_LOCK_FILE
+                | super::refresh::BUILD_COMMIT_FILE
+        )
             || name.starts_with(".stage-")
+            || name.starts_with(".tmp-")
+            || name.starts_with(".bak-")
             || name.contains(['/', '\\'])
             || name == "."
             || name == ".."
@@ -298,11 +311,26 @@ impl StoreState {
     fn try_lock_existing_readonly(&self) -> Result<Option<LockGuard>, String> {
         let lock_path = self.parent.join(LOCK_FILE);
         Self::ensure_not_symlink(&lock_path)?;
-        let file = match OpenOptions::new().read(true).open(&lock_path) {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400000 | 0o4000);
+        }
+        let file = match opts.open(&lock_path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", lock_path.display())),
         };
+        if !file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", lock_path.display()))?
+            .file_type()
+            .is_file()
+        {
+            return Err(format!("{}: expected a regular lock file", lock_path.display()));
+        }
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let mut backoff = Duration::from_millis(1);
         loop {
@@ -650,22 +678,46 @@ pub fn read_consistent_readonly(overlay_path: &Path) -> Result<(Option<Overlay>,
     read_consistent_shared(overlay_path, None, None)
 }
 
+/// Execute `f` with the verified `assumptions.jsonl` slice held under the
+/// shared `.presentation.lock` (when present), checking journal owner, optional
+/// image SHA-1/base binding, and absence of pending commits so callers can
+/// atomically chain into `.workspace.build.lock` with a fixed lock order.
+pub fn with_assumptions_checked_shared<T>(
+    overlay_path: &Path,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+    mut f: impl FnMut(&[ir_index::overlay::AssumptionProposal]) -> Result<T, String>,
+) -> Result<T, String> {
+    let store = StoreState::new(overlay_path)?;
+    let _ = store.overlay_name()?;
+    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
+        return f(&[]);
+    }
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        let journal = store.read_journal()?;
+        store.check_journal_owner(&journal)?;
+        if let Some(ov) = Overlay::read_optional(&store.overlay_path)? {
+            if let Some(sha1) = expected_sha1 {
+                ov.check_image(sha1, false)?;
+            }
+            if let Some(base) = expected_base {
+                ov.check_base(Some(base))?;
+            }
+        }
+        let asms = read_assumptions_optional(&store.asm_path)?;
+        f(&asms)
+    })
+}
+
 /// Read `assumptions.jsonl` consistently under the shared `.presentation.lock`
 /// when it exists (refusing pending commits and symlinks, without creating
 /// directories or lock files).
 pub fn read_assumptions_consistent_shared(
     overlay_path: &Path,
 ) -> Result<Vec<ir_index::overlay::AssumptionProposal>, String> {
-    let store = StoreState::new(overlay_path)?;
-    let _ = store.overlay_name()?;
-    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
-        return Ok(Vec::new());
-    }
-    store.with_consistent_read_lock(|| {
-        store.check_owned_paths()?;
-        store.ensure_no_pending_commit()?;
-        read_assumptions_optional(&store.asm_path)
-    })
+    with_assumptions_checked_shared(overlay_path, None, None, |asms| Ok(asms.to_vec()))
 }
 
 /// Commit edits and return the newly persisted `(overlay, hypotheses)` snapshot

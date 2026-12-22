@@ -94,7 +94,6 @@ struct LiveSession {
     journal: EventJournal,
     retained: usize,
     probes: BTreeSet<u64>,
-    gba_scope: Option<(u32, u64)>,
 }
 
 fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
@@ -366,7 +365,6 @@ impl SessionManager {
                 journal,
                 retained,
                 probes: BTreeSet::new(),
-                gba_scope,
             },
         );
         let mut resp = json!({
@@ -742,11 +740,8 @@ impl SessionManager {
         if session.process.is_some() { session.drain(id, None)?; }
         let selection = select(&session.journal, request).map_err(|e| e.to_string())?;
         let proposal = propose_attributed(selection, &session.image).map_err(|e| e.to_string())?;
-        let mut out = crate::proof::render_proposal(&proposal, req.label)?;
-        if let (Some((boot_frames, max_steps)), Some(obj)) = (session.gba_scope, out.as_object_mut()) {
-            obj.insert("gba_scope".into(), gba_scope_json(boot_frames, max_steps, &session.journal.contract().sha1.to_string()));
-        }
-        Ok(out)
+        // Emit the pure frozen custom-ir-proof-propose-v2 envelope without extra top-level keys.
+        crate::proof::render_proposal(&proposal, req.label)
     }
 }
 

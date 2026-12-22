@@ -70,7 +70,14 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         return Err(invalid("runtime_session_start requires --max-output-bytes >= 256 so session_id cannot be truncated"));
     }
     let req: runtime::session::StartRequest = parse(arguments)?;
-    let res = context.sessions.start(context.live, context.gba_rom, req);
+    let res = context.sessions.start(context.live, context.gba_rom, req).map(|mut value| {
+        let too_large = value.get("gba_scope").is_some()
+            && serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() + 1 > context.cap);
+        if too_large && let Some(obj) = value.as_object_mut() {
+            obj.remove("gba_scope");
+        }
+        value
+    });
     emit_json(res, context)
 }
 

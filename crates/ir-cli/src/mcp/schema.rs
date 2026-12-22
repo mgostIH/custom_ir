@@ -503,7 +503,7 @@ pub(super) fn workspace_reload(name: &str) -> Value {
 }
 
 pub(super) fn workspace_refresh(name: &str) -> Value {
-    tool(name, "Compute the explainable refresh plan (up_to_date / presentation_only / semantic_rebuild_required) for the startup-bound workspace without partially swapping semantic state.",
+    tool(name, "Inspect workspace provenance against startup-bound identity, premises, and presentation revision without swapping semantic state. Reports 'semantic_rebuild' on mismatch/missing provenance or 'unverified' when archive/QIDX/project/placement paths are not bound in MCP (use `custom-ir workspace plan` for full verification).",
         json!({}), &[])
 }
 
@@ -578,8 +578,7 @@ pub(super) fn proof_propose(name: &str) -> Value {
             "candidate_spec_ir":{"type":["string","null"]},"label":{"type":["string","null"]},
             "image":{"type":["object","null"]},"session":{"type":["integer","null"]},"branch":{"type":["integer","null"]},
             "ancestry":{"type":"array"},"interval":{"type":["object","null"]},"dispatches":{"type":"array"},
-            "excluded":{"type":"array"},"completeness":{"type":["object","null"]},"seed":{"type":["object","null"]},
-            "gba_scope":{"type":["object","null"]}}),
+            "excluded":{"type":"array"},"completeness":{"type":["object","null"]},"seed":{"type":["object","null"]}}),
         &["format"])
 }
 

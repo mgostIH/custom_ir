@@ -192,25 +192,36 @@ pub fn attribute_owner(image: &AdmittedImage, site: Coord) -> Result<Coord, Excl
 
 fn authenticate(image: &AdmittedImage, owner: Coord, site: Coord) -> Result<(), Exclusion> {
     if !executable(image, owner) || !executable(image, site) { return Err(Exclusion::UnauthenticatedSource); }
-    let mut scope = None;
+    let mut scope: Option<(Coord, Option<(u64, u64)>)> = None;
     for &(ir_analysis::Pc(context, addr), start, end) in image.executable().scopes() {
         if context == site.context && (start..end).contains(&site.addr) {
             let root = Coord { context, addr };
-            if scope.replace(root).is_some_and(|prior| prior != root) { return Err(Exclusion::AmbiguousOwner); }
+            if scope.replace((root, Some((start, end)))).is_some_and(|(prior, _)| prior != root) {
+                return Err(Exclusion::AmbiguousOwner);
+            }
         }
     }
     // A symbol-less cartridge still has an independently admitted boot entry,
     // but that authenticates only the entry instruction, not a guessed extent.
     if let ir_image::ImageBytes::N64(boot) = image.bytes()
         && boot.entry == site.into()
-        && scope.replace(boot.entry.into()).is_some_and(|prior| prior != boot.entry.into())
+        && scope.replace((boot.entry.into(), None)).is_some_and(|(prior, _)| prior != boot.entry.into())
     {
         return Err(Exclusion::AmbiguousOwner);
     }
     let at = image.target().pc(ContextId(site.context), site.addr).map_err(|_| Exclusion::UnauthenticatedSource)?;
     let Some(lifted) = image.decode(at).ok().flatten() else { return Err(Exclusion::UnauthenticatedSource); };
     if !matches!(lifted.exits.transfer, Transfer::ComputedCall(_)) { return Err(Exclusion::UnauthenticatedSource); }
-    if scope.ok_or(Exclusion::MissingOwner)? != owner { return Err(Exclusion::UnauthenticatedSource); }
+    let (resolved, extent) = scope.ok_or(Exclusion::MissingOwner)?;
+    if resolved != owner { return Err(Exclusion::UnauthenticatedSource); }
+    // Ensure the entire decoded instruction lies inside the owning symbol extent
+    // (skipping only the N64 entry-only boot exception where extent is None).
+    if let Some((start, end)) = extent {
+        let insn_end = site.addr.checked_add(lifted.len as u64).ok_or(Exclusion::UnauthenticatedSource)?;
+        if lifted.len == 0 || site.addr < start || insn_end > end {
+            return Err(Exclusion::UnauthenticatedSource);
+        }
+    }
     Ok(())
 }
 
@@ -221,6 +232,8 @@ struct SiteFacts {
     invalid: bool,
     conflict: bool,
     last: Option<(Cursor, TargetAddr)>,
+    call_samples: BTreeMap<Cursor, BTreeSet<TargetAddr>>,
+    indirect_dests: BTreeMap<Cursor, BTreeSet<TargetAddr>>,
 }
 
 pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> Result<UntrustedProposal<'j>, EvidenceError> {
@@ -246,46 +259,64 @@ fn propose_inner<'j>(
     if let Some(s) = seed && !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
         return Err(EvidenceError::IneligibleSeed);
     }
-    let rows: Vec<_> = journal.occurrences().iter().filter(|o| {
+    let mut attr_cache = BTreeMap::<Coord, Result<Coord, Exclusion>>::new();
+    let mut rows = Vec::new();
+    for o in journal.occurrences() {
         let c = o.cursor;
-        c.sequence > lineage.interval.after.sequence && lineage.ancestry.binary_search_by_key(&c.branch, |(_, tip)| tip.branch)
-            .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence)
-    }).flat_map(|o| o.projections.iter().filter_map(move |e| {
-        let (site, dst, raw_owner, kind) = match e.payload {
-            EventPayload::Transfer { src, dst, owner, kind, .. } => (src, dst, owner, Some(kind)),
-            EventPayload::CallSample { site, callee, owner, .. } => (site, callee, owner, None),
-            EventPayload::Hit { .. }
-            | EventPayload::RegCapture { .. }
-            | EventPayload::MemAccess { .. }
-            | EventPayload::WatchHit { .. }
-            | EventPayload::VptrSample { .. }
-            | EventPayload::Snapshot { .. }
-            | EventPayload::Stop { .. }
-            | EventPayload::ProjectionOmitted { .. }
-            | EventPayload::ObjectMapped { .. } => return None,
-        };
-        let (owner, owner_source, attr_err) = match raw_owner {
-            Some(o) => (Some(o), Some(OwnerSource::AdapterSupplied), None),
-            None if attribute_missing_owners
-                && kind == Some(TransferKind::IndirectCall)
-                && matches!(dst, TargetAddr::Module(_)) =>
-            {
-                match attribute_owner(image, site) {
-                    Ok(o) => (Some(o), Some(OwnerSource::StaticallyAttributed), None),
-                    Err(reason) => (None, None, Some(reason)),
+        if !(c.sequence > lineage.interval.after.sequence && lineage.ancestry.binary_search_by_key(&c.branch, |(_, tip)| tip.branch)
+            .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence))
+        {
+            continue;
+        }
+        for e in &o.projections {
+            let (site, dst, raw_owner, kind) = match e.payload {
+                EventPayload::Transfer { src, dst, owner, kind, .. } => (src, dst, owner, Some(kind)),
+                EventPayload::CallSample { site, callee, owner, .. } => (site, callee, owner, None),
+                EventPayload::Hit { .. }
+                | EventPayload::RegCapture { .. }
+                | EventPayload::MemAccess { .. }
+                | EventPayload::WatchHit { .. }
+                | EventPayload::VptrSample { .. }
+                | EventPayload::Snapshot { .. }
+                | EventPayload::Stop { .. }
+                | EventPayload::ProjectionOmitted { .. }
+                | EventPayload::ObjectMapped { .. } => continue,
+            };
+            let (owner, owner_source, attr_err) = match raw_owner {
+                Some(o) => (Some(o), Some(OwnerSource::AdapterSupplied), None),
+                None if attribute_missing_owners
+                    && kind == Some(TransferKind::IndirectCall)
+                    && matches!(dst, TargetAddr::Module(_)) =>
+                {
+                    match *attr_cache.entry(site).or_insert_with(|| attribute_owner(image, site)) {
+                        Ok(o) => (Some(o), Some(OwnerSource::StaticallyAttributed), None),
+                        Err(reason) => (None, None, Some(reason)),
+                    }
                 }
-            }
-            None => (None, None, None),
-        };
-        Some((o.cursor, e.probe_id, site, dst, owner, owner_source, attr_err, kind))
-    })).collect();
+                None => (None, None, None),
+            };
+            rows.push((o.cursor, e.probe_id, site, dst, raw_owner, owner, owner_source, attr_err, kind));
+        }
+    }
     // Check negative evidence before admitting any subset, including an
-    // external sample with no owner at an otherwise authenticated call site.
+    // external sample or contradictory CallSample at an otherwise authenticated call site.
     let mut sites = BTreeMap::<Coord, SiteFacts>::new();
-    for &(cursor, _, site, dst, owner, _, _, kind) in &rows {
+    for &(cursor, _, site, dst, _, owner, _, _, kind) in &rows {
         let facts = sites.entry(site).or_default();
         if let TargetAddr::External { .. } = dst { facts.external = true; }
-        if kind != Some(TransferKind::IndirectCall) { continue; }
+        if kind != Some(TransferKind::IndirectCall) {
+            if kind.is_none() {
+                facts.call_samples.entry(cursor).or_default().insert(dst);
+                if facts.indirect_dests.get(&cursor).is_some_and(|ds| ds.iter().any(|d| *d != dst)) {
+                    facts.conflict = true;
+                }
+            }
+            continue;
+        }
+        facts.indirect_dests.entry(cursor).or_default().insert(dst);
+        if facts.call_samples.get(&cursor).is_some_and(|ds| ds.iter().any(|d| *d != dst)) {
+            facts.conflict = true;
+        }
         facts.owners.insert(owner);
         if let TargetAddr::Module(target) = dst {
             // Membership does not imply a liftable binary body. In particular
@@ -298,7 +329,7 @@ fn propose_inner<'j>(
     let mut checked = BTreeMap::new();
     let mut groups = BTreeMap::<(BranchId, Coord, Coord), (BTreeSet<Coord>, BTreeSet<Cursor>, bool)>::new();
     let mut excluded = Vec::new();
-    for (cursor, probe, site, destination, owner, owner_source, attr_err, kind) in rows {
+    for (cursor, probe, site, destination, raw_owner, owner, owner_source, attr_err, kind) in rows {
         let facts = &sites[&site];
         let reason = match (kind, destination, owner) {
             (None, ..) => Exclusion::CallSample,
@@ -321,7 +352,8 @@ fn propose_inner<'j>(
                 }
             }
         };
-        excluded.push(ExcludedOccurrence { cursor, probe, owner, site, destination, kind, reason });
+        // Preserve original adapter owner on rejected rows (never leak derived candidates).
+        excluded.push(ExcludedOccurrence { cursor, probe, owner: raw_owner, site, destination, kind, reason });
     }
     let dispatches = groups.into_iter().map(|((branch, owner, site), (targets, occurrences, any_static))| ObservedDispatch {
         branch,

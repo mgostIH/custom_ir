@@ -68,22 +68,26 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let dir = dir.ok_or("workspace plan requires --dir")?;
             let index = index.ok_or("workspace plan requires --index")?;
             let image_sha1 = sha1.ok_or("workspace plan requires --image-sha1")?;
-            let accepted_premises = refresh::read_accepted_premises(&dir)?;
             let project_semantic_sha256 = project_semantic_digest(project.as_deref())?;
             let placement_digest = placement.unwrap_or_else(|| "unspecified".into());
-            let presentation_revision = match overlay.as_deref() {
-                Some(p) => ir_workbench::workspace::tx::status(p)?.revision.get(),
-                None => 0,
-            };
-            let inputs = SemanticInputs {
-                image_sha1,
-                placement_digest,
-                project_semantic_sha256,
-                accepted_premises,
-                schema_version: ir_index::CURRENT_SCHEMA_VERSION,
-                qidx_version: ir_index::QIDX_VERSION,
-            };
-            let plan = refresh::plan_refresh(&dir, &index, qidx.as_deref(), &inputs, presentation_revision)?;
+            let overlay_ref = overlay.as_deref();
+            let plan = refresh::plan_refresh_snapshot(
+                &dir,
+                &index,
+                qidx.as_deref(),
+                |accepted_premises| SemanticInputs {
+                    image_sha1: image_sha1.clone(),
+                    placement_digest: placement_digest.clone(),
+                    project_semantic_sha256: project_semantic_sha256.clone(),
+                    accepted_premises,
+                    schema_version: ir_index::CURRENT_SCHEMA_VERSION,
+                    qidx_version: ir_index::QIDX_VERSION,
+                },
+                || match overlay_ref {
+                    Some(p) => Ok(ir_workbench::workspace::tx::status(p)?.revision.get()),
+                    None => Ok(0),
+                },
+            )?;
             writeln!(out, "{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())
         }
@@ -121,10 +125,15 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     let dir = dir.ok_or("workspace premise accept requires --dir")?;
                     let overlay = overlay.ok_or("workspace premise accept requires --overlay")?;
                     let id = id.ok_or("workspace premise accept requires --id")?;
-                    let (premise, file) = refresh::accept_premise_by_proposal_id(&overlay, &dir, &id)?;
+                    let (changed, premise, file) = refresh::accept_premise_by_proposal_id(&overlay, &dir, &id)?;
+                    let status = if changed {
+                        "semantic_rebuild required on next refresh"
+                    } else {
+                        "unchanged (0 rebuilds needed)"
+                    };
                     writeln!(
                         out,
-                        "accepted typed premise {} ({} total; semantic_rebuild required on next refresh)",
+                        "accepted typed premise {} ({} total; {status})",
                         premise.as_str(),
                         file.premises.len()
                     )
@@ -142,10 +151,15 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     let dir = dir.ok_or("workspace premise revoke requires --dir")?;
                     let premise_raw = premise_raw.ok_or("workspace premise revoke requires --premise")?;
                     let premise = AcceptedPremise::parse_supported(&premise_raw)?;
-                    let file = refresh::revoke_premise(&dir, premise)?;
+                    let (changed, file) = refresh::revoke_premise(&dir, premise)?;
+                    let status = if changed {
+                        "semantic_rebuild required on next refresh"
+                    } else {
+                        "unchanged (0 rebuilds needed)"
+                    };
                     writeln!(
                         out,
-                        "revoked typed premise {} ({} remaining; semantic_rebuild required on next refresh)",
+                        "revoked typed premise {} ({} remaining; {status})",
                         premise.as_str(),
                         file.premises.len()
                     )
@@ -213,73 +227,93 @@ pub(crate) fn project_semantic_digest(project: Option<&Path>) -> Result<String, 
         }
     }
     // Include referenced receipt_package and linked_libraries indexes from manifest.json.
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) {
-        let canon_root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        let check_under_root = |path: &Path| -> Result<(), String> {
-            let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !canon.starts_with(&canon_root) {
-                return Err(format!("{}: escapes project root {}", path.display(), root.display()));
-            }
-            Ok(())
-        };
-        if let Some(pkg_path) = map
-            .get("receipt_package")
-            .and_then(|v| v.get("path"))
-            .and_then(serde_json::Value::as_str)
-        {
-            let pkg_dir = root.join(pkg_path);
-            let pkg_meta = std::fs::symlink_metadata(&pkg_dir)
-                .map_err(|e| format!("{}: {e}", pkg_dir.display()))?;
-            if pkg_meta.file_type().is_symlink() || !pkg_meta.file_type().is_dir() {
-                return Err(format!("{}: receipt_package path must be a regular directory", pkg_dir.display()));
-            }
-            check_under_root(&pkg_dir)?;
-            let mut stack = vec![pkg_dir.clone()];
-            let mut pkg_files = Vec::new();
-            while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-                    let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-                    let p = entry.path();
-                    let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    // Match Project::load_with strict relative, component-by-component no-symlink policy.
+    let parsed_manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("{}: invalid manifest JSON: {e}", manifest.display()))?;
+    let map = parsed_manifest
+        .as_object()
+        .ok_or_else(|| format!("{}: manifest.json must be a JSON object", manifest.display()))?;
+    let resolve_project_rel = |rel: &str| -> Result<PathBuf, String> {
+        let rel_path = Path::new(rel);
+        if rel.is_empty() || rel_path.is_absolute() {
+            return Err(format!("{}: project reference {rel:?} must be a non-empty relative path", manifest.display()));
+        }
+        let mut cur = root.to_path_buf();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    let meta = std::fs::symlink_metadata(&cur)
+                        .map_err(|e| format!("{}: {e}", cur.display()))?;
                     if meta.file_type().is_symlink() {
-                        return Err(format!("{}: refusing symlink in receipt_package", p.display()));
-                    } else if meta.file_type().is_dir() {
-                        stack.push(p);
-                    } else if meta.file_type().is_file() {
-                        let rel = p.strip_prefix(&pkg_dir).unwrap_or(&p).as_os_str().as_encoded_bytes().to_vec();
-                        pkg_files.push((rel, p));
+                        return Err(format!("{}: refusing symlink in project reference {rel:?}", cur.display()));
                     }
                 }
-            }
-            pkg_files.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (rel, p) in pkg_files {
-                h.update(b"receipt:");
-                h.update(&rel);
-                h.update(b"=");
-                h.update(refresh::file_sha256(&p)?.as_bytes());
-                h.update(b"\0");
-            }
-        }
-        if let Some(serde_json::Value::Array(libs)) = map.get("linked_libraries") {
-            let mut lib_entries = Vec::new();
-            for lib in libs {
-                if let (Some(name), Some(index)) = (
-                    lib.get("name").and_then(serde_json::Value::as_str),
-                    lib.get("index").and_then(serde_json::Value::as_str),
-                ) {
-                    lib_entries.push((name, index));
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(format!("{}: invalid component in project reference {rel:?}", manifest.display()));
                 }
             }
-            lib_entries.sort();
-            for (name, index) in lib_entries {
-                let lib_path = root.join(index);
-                check_under_root(&lib_path)?;
-                h.update(b"lib:");
-                h.update(name.as_bytes());
-                h.update(b"=");
-                h.update(refresh::file_sha256(&lib_path)?.as_bytes());
-                h.update(b"\0");
+        }
+        Ok(cur)
+    };
+    if let Some(pkg_path) = map
+        .get("receipt_package")
+        .and_then(|v| v.get("path"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let pkg_dir = resolve_project_rel(pkg_path)?;
+        let pkg_meta = std::fs::symlink_metadata(&pkg_dir)
+            .map_err(|e| format!("{}: {e}", pkg_dir.display()))?;
+        if pkg_meta.file_type().is_symlink() || !pkg_meta.file_type().is_dir() {
+            return Err(format!("{}: receipt_package path must be a regular directory", pkg_dir.display()));
+        }
+        let mut stack = vec![pkg_dir.clone()];
+        let mut pkg_files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+                let p = entry.path();
+                let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{}: refusing symlink in receipt_package", p.display()));
+                } else if meta.file_type().is_dir() {
+                    stack.push(p);
+                } else if meta.file_type().is_file() {
+                    let rel = p.strip_prefix(&pkg_dir).unwrap_or(&p).as_os_str().as_encoded_bytes().to_vec();
+                    pkg_files.push((rel, p));
+                }
             }
+        }
+        pkg_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (rel, p) in pkg_files {
+            h.update(b"receipt:");
+            h.update(&rel);
+            h.update(b"=");
+            h.update(refresh::file_sha256(&p)?.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    if let Some(serde_json::Value::Array(libs)) = map.get("linked_libraries") {
+        let mut lib_entries = Vec::new();
+        for lib in libs {
+            if let (Some(name), Some(index)) = (
+                lib.get("name").and_then(serde_json::Value::as_str),
+                lib.get("index").and_then(serde_json::Value::as_str),
+            ) {
+                lib_entries.push((name, index));
+            }
+        }
+        lib_entries.sort();
+        for (name, index) in lib_entries {
+            let lib_path = resolve_project_rel(index)?;
+            h.update(b"lib:");
+            h.update(name.as_bytes());
+            h.update(b"=");
+            h.update(refresh::file_sha256(&lib_path)?.as_bytes());
+            h.update(b"\0");
         }
     }
     let mut out = String::with_capacity(64);
