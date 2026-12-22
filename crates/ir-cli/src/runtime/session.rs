@@ -273,6 +273,9 @@ impl SessionManager {
                     return Err("max_events does not apply to GBA runtime sessions".into());
                 }
                 let gba = gba_rom.ok_or("GBA session requires --rom or --real with --allow-live-runtime at startup")?;
+                if !std::fs::metadata(gba.path).map_err(|e| format!("{}: {e}", gba.path.display()))?.is_file() {
+                    return Err("--rom requires a regular file".into());
+                }
                 let rom_bytes = ir_core::io::read_file(gba.path, GBA_MAX_ROM_BYTES as usize)
                     .map_err(|e| format!("{}: {e}", gba.path.display()))?;
                 if rom_bytes.is_empty() {

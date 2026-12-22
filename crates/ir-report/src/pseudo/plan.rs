@@ -313,7 +313,7 @@ impl<'a> PseudoPlan<'a> {
                 provenance: input.provenance.get(&entry),
                 proofs: opts.proofs.and_then(|table| table.get(&entry)).filter(|proofs| {
                     !opts.strict && proofs.subject_entry == Some(entry) && proofs.body_id.is_some()
-                        && proofs.body_id == input.functions.body_id(&entry) && proofs.authority.is_verified_sat()
+                        && proofs.body_id == input.functions.body_id(&entry)
                 }),
                 trace: input.supplements.trace,
             },
@@ -516,13 +516,17 @@ impl<'a> PseudoPlan<'a> {
         steps
     }
 
+    pub(super) fn sat_proofs(&self) -> Option<&'a super::FunctionProofs> {
+        self.annotations.proofs.filter(|proofs| proofs.authority.is_verified_sat())
+    }
+
     /// Forward only projections proved identical on this path. An FP
     /// completion can supply its new C bit on the success edge, never at the
     /// trap or across a resuming callback. Repeated rounding conversions
     /// must refer to the very same immutable SSA capture.
     fn forward_status_projections(&mut self) {
         let Some(model) = self.status_model else { return; };
-        if self.annotations.proofs.is_some() || self.rewrites.is_empty() { return; }
+        if self.sat_proofs().is_some() || self.rewrites.is_empty() { return; }
         let mut modes = HashMap::new();
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
@@ -1548,6 +1552,15 @@ impl<'a> PseudoPlan<'a> {
                 | Step::Do | Step::Continue(_) => {}
             }
         }
+        for (&start, &end) in &self.return_joins {
+            let mut n = end;
+            loop {
+                claim(n, true, true)?;
+                if self.guards[n].is_some() { emitted_guards[n] = true; }
+                if n == start { break; }
+                n = self.cfg.pred[n][0];
+            }
+        }
         let mut proved_trap_blocks = vec![false; body.blocks.len()];
         for (owner, guard) in self.guards.iter().enumerate() {
             if let Some((kind, trap, _, _)) = guard
@@ -1556,14 +1569,6 @@ impl<'a> PseudoPlan<'a> {
                 let trap_idx = index(trap.block);
                 claim(trap_idx, true, true)?;
                 if kind.proved() { proved_trap_blocks[trap_idx] = true; }
-            }
-        }
-        for (&start, &end) in &self.return_joins {
-            let mut n = end;
-            loop {
-                claim(n, true, true)?;
-                if n == start { break; }
-                n = self.cfg.pred[n][0];
             }
         }
         let valid = |site: Site, d: PlanDisposition| {

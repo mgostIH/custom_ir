@@ -26,8 +26,11 @@ pub(super) fn run(
         let literal = ctx.subject.names.as_ref().and_then(|n| n.blocks.get("return")).copied();
         let exits = match return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), None) {
             Ok(exits) => exits,
-            Err(e) if literal.is_some() && e.starts_with("no explicit or frame-proved machine return") => {
-                vec![literal.expect("checked literal")]
+            Err(e) if literal.is_some()
+                && (e.starts_with("no explicit or frame-proved machine return")
+                    || e.starts_with("unclassified indirect exit")) =>
+            {
+                return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), literal)?
             }
             Err(e) => return Err(e),
         };

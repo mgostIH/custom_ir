@@ -50,6 +50,23 @@ fn relative_access(c: &Contract, reg: RegId, displacement: i64, len: u64) -> Opt
     None
 }
 
+fn cfg_reachable(f: &Function) -> Vec<bool> {
+    let mut reach = vec![false; f.blocks.len()];
+    if f.blocks.is_empty() { return reach; }
+    reach[0] = true;
+    let mut work = vec![0usize];
+    while let Some(i) = work.pop() {
+        for edge in f.blocks[i].term.edges() {
+            let target = edge.block.0 as usize;
+            if let Some(slot) = reach.get_mut(target) && !*slot {
+                *slot = true;
+                work.push(target);
+            }
+        }
+    }
+    reach
+}
+
 /// Resolve direct, constant-propagated, and entry-pointer-relative accesses.
 /// No derived span is trusted: every actual transfer is checked against these
 /// proposed bounds in SMT by `covers`.
@@ -108,11 +125,60 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 reg_in[0] = Some(init.clone());
                 val_in[0] = Some(HashMap::new());
             }
+            let reach = cfg_reachable(f);
             for block_idx in 0..n {
-                if backedge[block_idx] || reg_in[block_idx].is_none() {
+                if !reach[block_idx] {
                     continue;
                 }
                 let b = &f.blocks[block_idx];
+                if backedge[block_idx] || reg_in[block_idx].is_none() {
+                    if let ast::Term::Call { target, .. } = &b.term {
+                        match target {
+                            Operand::Imm(bits) if bits.width().bits() <= 64 && !poisoned_indirect_call => {
+                                let callee_pc = bits.low_u64();
+                                if let Some(&callee_idx) = pc_to_idx.get(&callee_pc) && !reached[callee_idx] {
+                                    reached[callee_idx] = true;
+                                    changed = true;
+                                }
+                                match forwarded.get_mut(&callee_pc) {
+                                    Some(prev) if !prev.is_empty() => {
+                                        prev.clear();
+                                        changed = true;
+                                    }
+                                    None => {
+                                        forwarded.insert(callee_pc, BTreeMap::new());
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Operand::Value(_) | Operand::Imm(_) => {
+                                if !poisoned_indirect_call {
+                                    poisoned_indirect_call = true;
+                                    forwarded.clear();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    for edge in b.term.edges() {
+                        let target = edge.block.0 as usize;
+                        if target <= block_idx || backedge[target] {
+                            continue;
+                        }
+                        match &mut reg_in[target] {
+                            None => { reg_in[target] = Some(BTreeMap::new()); changed = true; }
+                            Some(existing) if !existing.is_empty() => { existing.clear(); changed = true; }
+                            _ => {}
+                        }
+                        match &mut val_in[target] {
+                            None => { val_in[target] = Some(HashMap::new()); changed = true; }
+                            Some(existing) if !existing.is_empty() => { existing.clear(); changed = true; }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 let mut regs = reg_in[block_idx].clone().unwrap_or_default();
                 let mut vals = val_in[block_idx].clone().unwrap_or_default();
                 for inst in &b.insts {
@@ -837,6 +903,95 @@ mod tests {
         assert_eq!(bounds.reads[0].base, Base::EntryReg(RegId(4)));
         assert_eq!(bounds.reads[0].displacement, 0);
         assert_eq!(bounds.reads[0].len.get(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn producer_bounds_meets_skipped_backedge_predecessor_before_forwarding() -> Result<(), String> {
+        let root = ir_core::text::parse(
+            "fn @root() -> () {
+                bb0:
+                    %sel: bv1 = read_reg[1, bv1]
+                    br_if %sel, bb1, bb5
+                bb1:
+                    write_reg[0, bv64] 0x1000:bv64
+                    jump bb3
+                bb2:
+                    write_reg[0, bv64] 0x2000:bv64
+                    jump bb3
+                bb3:
+                    %p: bv64 = read_reg[0, bv64]
+                    write_reg[0, bv64] %p
+                    call 0:bv32, 0x4000:bv64, bb4
+                bb4:
+                    ret
+                bb5:
+                    jump bb2
+            }",
+        )?;
+        let callee = ir_core::text::parse(
+            "fn @callee() -> () {
+                bb0:
+                    %p: bv64 = read_reg[0, bv64]
+                    %v: bv8 = read_mem[bv8, le, align=1] %p
+                    write_reg[0, bv64] 0:bv64
+                    ret
+            }",
+        )?;
+        let callee_prog = crate::receipt::Program::supplied(
+            Address { context: ast::ContextId(0), pc: 0x4000 },
+            crate::receipt::MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            callee,
+        )?;
+        let root_prog = crate::receipt::Program::supplied(
+            Address { context: ast::ContextId(0), pc: 0x1000 },
+            crate::receipt::MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            root.clone(),
+        )?;
+        let r1 = crate::receipt::Request::verification(
+            callee_prog,
+            ir_core::text::parse("fn @s() -> bv64 { entry: ret 0:bv64 }")?,
+            Contract {
+                registers: [(
+                    RegId(0),
+                    WordInit::Range {
+                        lo: ir_core::ast::Bits::from_u64(ast::Width::B64, 0x1000),
+                        hi: ir_core::ast::Bits::from_u64(ast::Width::B64, 0x2000),
+                    },
+                )].into(),
+                regions: vec![
+                    Region::absolute(0x1000, vec![Byte::ANY; 0x1001], RegionKind::Ram)?,
+                ],
+                outputs: vec![(crate::spec::Output::Register(RegId(0)), crate::spec::Output::Return(0))],
+                symbolic_undefined_flags: true,
+                ..Default::default()
+            },
+            crate::receipt::ExactMethod::ExactSmtUnsat,
+        ).map_err(|e| format!("{e:?}"))?;
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("r58-prod-meet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::receipt::publish(&dir, std::slice::from_ref(&r1)).map_err(|e| format!("{e:?}"))?;
+        let plan = crate::receipt::session(&dir, |_| Ok(r1.program.clone())).map_err(|e| format!("{e:?}"))?;
+        let mut c = Contract {
+            registers: [
+                (RegId(0), WordInit::Full(ast::Width::B64)),
+                (RegId(1), WordInit::Full(ast::Width::B1)),
+            ].into(),
+            regions: vec![
+                Region::absolute(0x1000, vec![Byte::ANY], RegionKind::Ram)?,
+                Region::absolute(0x2000, vec![Byte::ANY], RegionKind::Ram)?,
+            ],
+            symbolic_undefined_flags: true,
+            ..Default::default()
+        };
+        c.calls = Some(std::sync::Arc::new(plan.calls(&root_prog, &c).map_err(|e| format!("{e:?}"))?));
+        let bounds = producer_bounds(&root, &c)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bounds.permitted_union, "skipped bb2 (0x2000) must poison bb1 (0x1000) before forwarding to callee");
         Ok(())
     }
 }

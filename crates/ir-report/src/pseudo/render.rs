@@ -33,7 +33,7 @@ pub(super) fn function(out: &mut impl Write, listing: &PseudoPlan<'_>) -> io::Re
     let opts = listing.opts;
     listing.header(out, state, listing.elided_flags)?;
     if !opts.strict { listing.call_legend(out)?; }
-    if let Some(proofs) = listing.annotations.proofs {
+    if let Some(proofs) = listing.sat_proofs() {
         let suffix = proofs.authority.suffix();
         for note in &proofs.branches {
             writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
@@ -464,7 +464,7 @@ impl<'a> PseudoPlan<'a> {
         match arg {
             Operand::Imm(bits) => self.literal(out, bits, address),
             Operand::Value(id) => {
-                if let Some(proofs) = self.annotations.proofs && let Some(bits) = proofs.constants.get(id) {
+                if let Some(proofs) = self.sat_proofs() && let Some(bits) = proofs.constants.get(id) {
                     self.literal(out, bits, address)?;
                     let suffix = proofs.authority.suffix();
                     return write!(out, " /* proved by sat-smt{} */", note_text(&suffix));
@@ -482,7 +482,7 @@ impl<'a> PseudoPlan<'a> {
 
     pub(super) fn note_operand(&self, out: &mut impl Write, arg: &Operand) -> io::Result<()> {
         let arg = resolve_alias(&self.aliases, arg);
-        if let Operand::Value(id) = arg && let Some(proofs) = self.annotations.proofs
+        if let Operand::Value(id) = arg && let Some(proofs) = self.sat_proofs()
             && let Some(bits) = proofs.constants.get(id)
         {
             let suffix = proofs.authority.suffix();
@@ -767,7 +767,7 @@ impl<'a> PseudoPlan<'a> {
             if i != 0 { write!(out, " {op} ")?; }
             if self.values.small(arg) == Some(0) && self.values.bits(other).is_none()
                 && !self.has_address_label(0) && self.overlay.is_none_or(|o| o.image_preview(0).is_none())
-                && !value(arg).is_some_and(|id| self.annotations.proofs.is_some_and(|p| p.constants.contains_key(&id)))
+                && !value(arg).is_some_and(|id| self.sat_proofs().is_some_and(|p| p.constants.contains_key(&id)))
             {
                 write!(out, "0")?;
             } else {

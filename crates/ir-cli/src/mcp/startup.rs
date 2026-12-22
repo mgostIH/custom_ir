@@ -158,6 +158,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }
         let (path, sha1, len) = if let Some(rom) = rom_path.as_deref() {
             let canon = std::fs::canonicalize(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+            if !std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", canon.display()))?.is_file() {
+                return Err("--rom requires a regular file".into());
+            }
             let bytes = ir_core::io::read_file(&canon, gba_image::MAX_ROM_BYTES)
                 .map_err(|e| format!("{}: {e}", canon.display()))?;
             if bytes.is_empty() { return Err("ROM file is empty".into()); }

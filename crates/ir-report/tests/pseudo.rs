@@ -7127,4 +7127,17 @@ fn structured_call_renders_site_receipt_and_capability_conflicts() {
     assert!(text.contains("original_used=false"), "{text}");
     let (_, strict) = f.render_with_body_id(&PseudoOptions { strict: true, proofs: Some(&proofs), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!strict.contains("receipt@0x2000"), "{strict}");
+    // Site receipts remain visible with matching body_id even when function-wide
+    // authority is default (while function-wide branches/constants stay suppressed).
+    let default_auth = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: Some(body_id),
+        authority: ProofAuthority::default(),
+        constants: BTreeMap::new(),
+        branches: vec!["should-not-print".into()],
+        site_receipts: proofs[&ENTRY].site_receipts.clone(),
+    })]);
+    let (_, default_text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&default_auth), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(default_text.contains("receipt@0x2000/ctx"), "{default_text}");
+    assert!(!default_text.contains("should-not-print"), "{default_text}");
 }

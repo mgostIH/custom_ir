@@ -607,9 +607,14 @@ pub(super) fn proof_compare(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable (--elf for linux, --rom/--real for gba) and default colocated adapter.",
+    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable (--elf for linux, --rom/--real for gba) and default colocated adapter.",
         json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000)}),
-        &[])
+        &[]);
+    def["inputSchema"]["allOf"] = json!([
+        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}}},
+        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}}}
+    ]);
+    def
 }
 
 pub(super) fn runtime_session_inspect(name: &str) -> Value {
