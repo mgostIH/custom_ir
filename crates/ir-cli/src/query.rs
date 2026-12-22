@@ -93,13 +93,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let dir = project.as_deref().map(std::path::Path::new);
     let options = query_options(index, dir);
     WorkspaceGeneration::open(image, None, options, |generation, sessions| {
-        let session = sessions.index.expect("query archive");
+        let mut session = sessions.index.expect("query archive");
         let identity = Identity::index(session.header());
         let mut trace = trace_path.as_deref().map(|path| identity.trace(path.as_ref(), trace_base)).transpose()?;
         if let (Some(trace), Some(path)) = (&mut trace, snapshot) { trace.attach_snapshots(std::path::Path::new(&path))?; }
         let sidecar = overlay.load(dir, Some(identity))?;
         let mut run = |(options, layout), out: &mut dyn Write| {
-            session_query(options, session, generation.image().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), generation.project(), out)
+            session_query(options, &mut session, generation.image().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), generation.project(), out)
         };
         if let Some(options) = single { return run(options, out); }
         let jsonl = batch_format == Some(true);
@@ -147,12 +147,12 @@ pub(super) fn inspect_index(options: &IndexOptions, overlay: &OverlayOptions, tr
     let index = WorkspaceSession::open(options.query_index.as_ref().expect("query index"))?;
     let dir = options.project.as_deref();
     WorkspaceGeneration::<ir_image::AdmittedImage>::open(None, None, query_options(index, dir), |generation, sessions| {
-        let session = sessions.index.expect("query archive");
+        let mut session = sessions.index.expect("query archive");
         let identity = Identity::index(session.header());
         let sidecar = overlay.load(dir, Some(identity))?;
         let trace = trace.map(|path| identity.trace(path.as_ref(), None)).transpose()?;
         let hardware = indexed_hardware(&session.header().semantic_contract.isa);
-        options.run_bound_query(session, out, hardware, None, sidecar.as_ref(), trace.as_ref(), generation.project())
+        session.run_bound_query(options, out, hardware, None, sidecar.as_ref(), trace.as_ref(), generation.project())
     }).map_err(|e| e.to_string())?
 }
 
@@ -163,7 +163,7 @@ pub(super) fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession
     }
 }
 
-fn session_query(options: IndexOptions, session: &mut WorkspaceSession, image: Option<&Image>,
+fn session_query(options: IndexOptions, session: &mut ir_workbench::workspace::PinnedIndex<'_>, image: Option<&Image>,
     overlay: Option<&ir_index::overlay::Overlay>, trace: Option<&ir_index::trace::Trace>,
     project: Option<&ir_analysis::project::Project>, mut out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -178,7 +178,7 @@ fn session_query(options: IndexOptions, session: &mut WorkspaceSession, image: O
     // A batch line can select its own project only without a startup project.
     let local = options.project.as_deref().filter(|_| project.is_none())
         .map(|dir| Identity::index(session.header()).load_query_project(dir)).transpose()?;
-    options.run_bound_query(session, &mut out, hardware,
+    session.run_bound_query(&options, &mut out, hardware,
         image.map(|_| &preview as &ir_index::display::ImageReader<'_>), overlay, trace, project.or(local.as_ref()))
 }
 

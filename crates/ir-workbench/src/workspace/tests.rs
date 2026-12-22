@@ -51,7 +51,7 @@ fn query_generation_pins_inputs_without_opening_the_proof_store() -> Result<(), 
         let project = generation.project().expect("pinned project");
         assert!(project.manifest.receipt_package.is_some());
         assert!(project.receipt_package.is_none() && sessions.receipts.is_none());
-        let index = sessions.index.expect("pinned index");
+        let mut index = sessions.index.expect("pinned index");
         assert_eq!(index.header().semantic_contract.sha1, generation.image().expect("pinned image").digest());
         let mut stats = Vec::new();
         index.query("--stats", None, &mut stats).expect("query after unlink");

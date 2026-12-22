@@ -398,7 +398,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V30 archive or QIDX v13 session over stdio.
+- `mcp` serves a retained Schema V32 archive or QIDX v15 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -538,16 +538,16 @@ in the image. Where the ABI's return pops the stack (x86-64), a returning
 declared body pops it too; live inspection refuses declared bodies there. A
 declared absolute range is one access at a bounded index.
 
-Checked compositional callee receipts use the **Round 50 Track Y** package
-formats — `custom-ir-receipts-v3`, `custom-ir-proof-dag-v3`, and
-`custom-ir-verify-v3` — admitted and rechecked by `ir_sat::receipt` (rebuilding
+Checked compositional callee receipts use the **v5** package
+formats — `custom-ir-receipts-v5`, `custom-ir-proof-dag-v5`, and
+`custom-ir-verify-v5` — admitted and rechecked by `ir_sat::receipt` (rebuilding
 obligations, eager CNF/DRAT checks, SMT UNSAT re-verification, exhaustive
 enumeration, and inductive proof DAGs on every reopen). Legacy
 `facts/summaries.jsonl` receipts and hash-only seals are rejected rather than
-upgraded. **Schema V30**, **QIDX v13** (`IRQIDX\x0d\0`), **IRPB v6**, and
+upgraded. **Schema V32**, **QIDX v15** (`IRQIDX\x0f\0`), **IRPB v6**, and
 **`custom-ir-proof-propose-v2`** are clean cutovers with zero legacy shims; static
 `codeptr` frame-assisted crossings are strictly transient and evidence-carrying
-(`observed_vptr_stability = false`) and are explicitly refused for V30
+(`observed_vptr_stability = false`) and are explicitly refused for V32
 persistence.
 
 ### Real Emerald ROM

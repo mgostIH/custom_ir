@@ -61,9 +61,14 @@ impl<'a> Identity<'a> {
         Ok(())
     }
 
-    /// Keep the V32 preflight's existing package-presence check for builds.
+    /// Load a project for analysis, resolving any declared receipt package.
     pub fn load_project(self, dir: &Path) -> Result<Project, String> {
         self.load(dir, true, ReceiptAccess::Resolve)
+    }
+
+    /// Load a project for static V32 indexing without resolving receipt stores.
+    pub fn load_static_project(self, dir: &Path) -> Result<Project, String> {
+        self.load(dir, true, ReceiptAccess::Ignore)
     }
 
     pub fn load_query_project(self, dir: &Path) -> Result<Project, String> {

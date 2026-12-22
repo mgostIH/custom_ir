@@ -27,6 +27,7 @@ pub(super) fn proof_lemma(arguments: Value, context: &mut ToolContext<'_, '_, '_
 }
 
 pub(super) fn proof_frame(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    context.spec.target(context.bound).map_err(super::invalid)?;
     let request: FrameRequest = parse(arguments)?;
     emit(proof::run_frame(request), context)
 }

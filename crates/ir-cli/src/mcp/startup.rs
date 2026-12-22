@@ -180,8 +180,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     if writable_overlay { capabilities = capabilities.with(Capability::WritableOverlay); }
     if allow_live_runtime { capabilities = capabilities.with(Capability::LiveRuntime); }
+    let index_header = index.as_ref().map(|s| s.header().clone());
     let options = OpenOptions { capabilities, input: project.map(Package::Project), mxcsr: assume_default_mxcsr,
-        index, overlay: overlay_path.as_deref().map(Path::new) };
+        index: None, index_header: index_header.as_ref(), overlay: overlay_path.as_deref().map(Path::new) };
     WorkspaceGeneration::open(image, source, options, |generation, sessions| {
         let image = generation.image();
         let project = generation.project();
@@ -190,7 +191,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
             return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
         }
-        let mut active = sessions.index.or(independent.as_mut()).map(Active::new).transpose()?;
+        let mut active = index.as_mut().or(independent.as_mut()).map(Active::new).transpose()?;
         let mut overlay = overlay::State { value: sessions.overlay, output: sessions.overlay_output };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();

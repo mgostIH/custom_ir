@@ -326,7 +326,8 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         let options = OpenOptions { capabilities: Capabilities::default().with(Capability::Proof),
             input: Some(Package::Summary(&receipts)), index: Some(ir_index::WorkspaceSession::open(&archive)?), ..Default::default() };
         WorkspaceGeneration::open(Some(image), Some(raw.clone()), options, |generation, sessions| {
-            let snapshot = sessions.index.expect("archive").report_snapshot().expect("pinned snapshot");
+            let mut index = sessions.index.expect("archive");
+            let snapshot = index.report_snapshot().expect("pinned snapshot");
             assert_eq!(snapshot.header.semantic_contract.sha1, generation.image().expect("ELF").digest());
             let receipt = sessions.receipts.as_ref().expect("proof session").plan().receipt(leaf).expect("checked leaf");
             assert_eq!(receipt.root(), admitted.receipt(leaf).expect("original admission").root());

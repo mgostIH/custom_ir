@@ -134,8 +134,14 @@ impl CheckedApplicationProjection {
     /// Aggregate final records for one `(caller_body, call_block, invocation)`
     /// site and return a static site-elimination note **only** when every
     /// activation eliminated the original invocation without residual
-    /// complement.
-    pub fn eliminated_note_for_site(records: &[Self]) -> Option<EliminatedSiteNote> {
+    /// complement or unrecorded authorization refusals (e.g. `live_clobber`).
+    pub fn eliminated_note_for_site(
+        records: &[Self],
+        unrecorded_originals: bool,
+    ) -> Option<EliminatedSiteNote> {
+        if unrecorded_originals {
+            return None;
+        }
         let first = records.first()?;
         let site = (first.caller_body, first.call_block, first.invocation);
         if records
@@ -204,10 +210,11 @@ mod tests {
         // suppress the static site note.
         let elim = sample(ApplicationStage::EliminatedInProof, false);
         let retained = sample(ApplicationStage::BoundToSite, true);
-        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), retained]).is_none());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), retained], false).is_none());
         let mut residual = sample(ApplicationStage::EliminatedInProof, false);
         residual.residual_complement = Some("guard_complement".into());
-        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), residual]).is_none());
-        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim]).is_some());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), residual], false).is_none());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim.clone()], true).is_none());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim], false).is_some());
     }
 }

@@ -40,13 +40,50 @@ pub struct OpenOptions<'a> {
     pub input: Option<Package<'a>>,
     pub mxcsr: bool,
     pub index: Option<WorkspaceSession>,
+    /// Pre-validated header when the caller retains ownership of its query
+    /// session (e.g. MCP internal handlers) rather than transferring it.
+    pub index_header: Option<&'a ir_index::Header>,
     pub overlay: Option<&'a Path>,
 }
 
-/// Valid only for the lifetime of the opening. The query session's mutable
-/// access is for lazy caches, not a way to replace the generation's inputs.
+/// Non-swappable borrow of a generation-pinned archive session. Exposes lazy
+/// queries and caches without allowing `std::mem::replace` to swap archives.
+pub struct PinnedIndex<'a>(&'a mut WorkspaceSession);
+
+impl PinnedIndex<'_> {
+    pub fn header(&self) -> &ir_index::Header { self.0.header() }
+    pub fn scorecard(&mut self) -> Result<ir_index::scorecard::Scorecard<'_>, String> { self.0.scorecard() }
+    pub fn report_snapshot(&mut self) -> Result<&ir_index::Index, String> { self.0.report_snapshot() }
+    pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl std::io::Write) -> Result<(), String> {
+        self.0.query(option, arg, out)
+    }
+    pub fn execute_bound(
+        &mut self,
+        query: &ir_index::ValidatedQuery,
+        presentation: ir_index::QueryPresentation<'_>,
+        out: impl std::io::Write,
+    ) -> Result<(), String> {
+        self.0.execute_bound(query, presentation, out)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bound_query(
+        &mut self,
+        options: &ir_index::driver::IndexOptions,
+        out: &mut impl std::io::Write,
+        hardware: Option<ir_index::driver::HardwareNames<'_>>,
+        image: Option<&ir_index::display::ImageReader<'_>>,
+        overlay: Option<&Overlay>,
+        trace: Option<&ir_index::trace::Trace>,
+        project: Option<&Project>,
+    ) -> Result<(), String> {
+        options.run_bound_query(self.0, out, hardware, image, overlay, trace, project)
+    }
+}
+
+/// Valid only for the lifetime of the opening. The query session's handle
+/// permits lazy caches without exposing `&mut WorkspaceSession` for replacement.
 pub struct Sessions<'a> {
-    pub index: Option<&'a mut WorkspaceSession>,
+    pub index: Option<PinnedIndex<'a>>,
     pub receipts: Option<Session<'a>>,
     /// A writable copy is a separate presentation transaction, not a mutation
     /// of the semantic project or the checked receipt plan.
@@ -84,7 +121,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
         use_generation: impl FnOnce(&Self, Sessions<'_>) -> R,
     ) -> Result<R, PreparationError> {
         use Capability::*;
-        let OpenOptions { capabilities, input, mxcsr, mut index, overlay } = options;
+        let OpenOptions { capabilities, input, mxcsr, mut index, index_header, overlay } = options;
         let proof = capabilities.contains(Proof);
         let analysis = capabilities.contains(ImageAnalysis) || proof;
         if capabilities.contains(QueryOnly) && (analysis || capabilities.contains(LiveRuntime) || capabilities.contains(WritableOverlay)) {
@@ -98,7 +135,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
                 return Err("source bytes do not match the admitted image SHA-1".into());
             }
         }
-        let header = index.as_ref().map(WorkspaceSession::header);
+        let header = index.as_ref().map(WorkspaceSession::header).or(index_header);
         let identity = admitted.map(Identity::image).or_else(|| header.map(Identity::index));
         if let (Some(image), Some(header)) = (admitted, header) {
             Identity::image(image).check_index(&header.semantic_contract)?;
@@ -143,7 +180,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
             package.map(|dir| Session::load(dir, generation.image().expect("proof image").borrow(),
                 generation.source(), generation.project(), mxcsr)).transpose()?
         } else { None };
-        Ok(use_generation(&generation, Sessions { index: index.as_mut(), receipts, overlay, overlay_output }))
+        Ok(use_generation(&generation, Sessions { index: index.as_mut().map(PinnedIndex), receipts, overlay, overlay_output }))
     }
 }
 

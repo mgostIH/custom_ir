@@ -668,7 +668,18 @@ pub fn run(
     };
     let identity = digest.as_deref().map(|sha1| ir_workbench::workspace::Identity::target(sha1,
         arch_common::MachineTarget::MIPS_O32, ImagePlacement::MappedBoot { entry: mapping.guest.pc, memory: BootMemory::Mutable }));
-    let mut project = index.project.as_deref().map(|dir| identity.ok_or("missing project image digest")?.load_project(dir)).transpose()?;
+    let mut project = index
+        .project
+        .as_deref()
+        .map(|dir| {
+            let id = identity.ok_or("missing project image digest")?;
+            if index.index_out.is_some() {
+                id.load_static_project(dir)
+            } else {
+                id.load_project(dir)
+            }
+        })
+        .transpose()?;
     if let Some(name) = symbol {
         let p = project.as_ref().ok_or("--symbol requires --project")?;
         let mut matches = p.entries.keys().copied().filter(|&at| p.function_name(at) == Some(&name));

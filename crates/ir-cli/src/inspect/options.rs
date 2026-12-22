@@ -169,7 +169,15 @@ impl Options {
         if self.overlay.allow_mismatch && (self.index.index_out.is_some() || self.export_ir.is_some()) {
             return Err("--allow-sha1-mismatch is for presentation only".into());
         }
-        self.project = dir.map(|path| identity.load_project(path)).transpose()?;
+        self.project = dir
+            .map(|path| {
+                if self.index.index_out.is_some() {
+                    identity.load_static_project(path)
+                } else {
+                    identity.load_project(path)
+                }
+            })
+            .transpose()?;
         self.declared.take();
         self.trace = self.trace_path.as_deref().map(|path| identity.trace(path.as_ref(), trace_base)).transpose()?;
         if self.index.index_out.is_none() || self.overlay.path.is_some() || self.overlay.allow_mismatch {
