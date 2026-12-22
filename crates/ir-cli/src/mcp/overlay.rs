@@ -22,9 +22,79 @@ pub(super) struct State {
     pub(super) startup_base: Option<u64>,
 }
 
-pub(super) enum Edit { Annotate, Define, Note, Undo, Status, Reload }
+pub(super) enum Edit { Annotate, Define, Note, Undo, Status, Reload, Refresh, PremiseAccept, PremiseRevoke }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    if matches!(edit, Edit::Refresh) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let EmptyArgs {} = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
+        let sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
+        let accepted_premises = ir_workbench::workspace::refresh::read_accepted_premises(dir).map_err(invalid)?;
+        let prov = ir_workbench::workspace::refresh::read_build_provenance(dir).map_err(invalid)?;
+        let mut reasons = Vec::new();
+        let action = match prov {
+            None => {
+                reasons.push("no workspace.build.json provenance present; presentation state reloaded safely without semantic swap".into());
+                "presentation_only"
+            }
+            Some(ref p) if p.image_sha1 != sha1 || p.accepted_premises != accepted_premises || p.schema_version != ir_index::CURRENT_SCHEMA_VERSION => {
+                if p.image_sha1 != sha1 { reasons.push("image SHA-1 changed".into()); }
+                if p.accepted_premises != accepted_premises { reasons.push("accepted typed premises changed".into()); }
+                if p.schema_version != ir_index::CURRENT_SCHEMA_VERSION { reasons.push("schema version changed".into()); }
+                "semantic_rebuild_required"
+            }
+            Some(ref p) if p.presentation_revision != current.revision => {
+                reasons.push(format!("presentation revision changed ({} -> {}); 0 static rebuilds required", p.presentation_revision, current.revision));
+                "presentation_only"
+            }
+            Some(_) => {
+                reasons.push("workspace provenance matches startup semantic state".into());
+                "up_to_date"
+            }
+        };
+        let report = serde_json::json!({
+            "action": action,
+            "reasons": reasons,
+            "accepted_premises": accepted_premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            "presentation_revision": current.revision,
+            "semantic_swapped": false,
+        });
+        let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
+        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::PremiseAccept) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let PremiseAcceptArgs { proposal_id } = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let (premise, file) = ir_workbench::workspace::refresh::accept_premise_by_proposal_id(&path, dir, &proposal_id)
+            .map_err(invalid)?;
+        return Ok(writeln!(
+            context.out,
+            "accepted typed premise {} ({} total; semantic_rebuild required)",
+            premise.as_str(),
+            file.premises.len()
+        )
+        .map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::PremiseRevoke) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let PremiseRevokeArgs { premise } = parse(arguments)?;
+        let parsed = ir_workbench::workspace::refresh::AcceptedPremise::parse_supported(&premise).map_err(invalid)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let file = ir_workbench::workspace::refresh::revoke_premise(dir, parsed).map_err(invalid)?;
+        return Ok(writeln!(
+            context.out,
+            "revoked typed premise {} ({} remaining; semantic_rebuild required)",
+            parsed.as_str(),
+            file.premises.len()
+        )
+        .map_err(|e| e.to_string()));
+    }
     if matches!(edit, Edit::Status) {
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let EmptyArgs {} = parse(arguments)?;
@@ -198,7 +268,7 @@ impl State {
                 };
                 EditOp::SetSiteNote { key: site_key(entry, source).to_string(), note }
             }
-            Edit::Status | Edit::Undo | Edit::Reload => unreachable!("handled in write()"),
+            Edit::Status | Edit::Undo | Edit::Reload | Edit::Refresh | Edit::PremiseAccept | Edit::PremiseRevoke => unreachable!("handled in write()"),
         };
         let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
@@ -284,6 +354,18 @@ struct EmptyArgs {}
 #[serde(deny_unknown_fields)]
 struct UndoArgs {
     expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PremiseAcceptArgs {
+    proposal_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PremiseRevokeArgs {
+    premise: String,
 }
 
 #[derive(Deserialize)]

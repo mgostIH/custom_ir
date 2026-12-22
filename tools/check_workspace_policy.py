@@ -750,6 +750,19 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
         expected = f"pub const ASSUMPTIONS_VERSION: u32 = {versions['assumptions']['version']};"
         if expected not in text:
             raise ValueError(f"versions.toml: assumptions.version disagrees with {stores}")
+    refresh = root / "crates/ir-workbench/src/workspace/refresh.rs"
+    if refresh.is_file():
+        text = refresh.read_text(encoding="utf-8")
+        if "workspace_build" not in versions:
+            raise ValueError("versions.toml: missing [workspace_build] version declaration")
+        expected = f"pub const WORKSPACE_BUILD_VERSION: u32 = {versions['workspace_build']['version']};"
+        if expected not in text:
+            raise ValueError(f"versions.toml: workspace_build.version disagrees with {refresh}")
+        if "accepted_premises" not in versions:
+            raise ValueError("versions.toml: missing [accepted_premises] version declaration")
+        expected = f"pub const ACCEPTED_PREMISES_VERSION: u32 = {versions['accepted_premises']['version']};"
+        if expected not in text:
+            raise ValueError(f"versions.toml: accepted_premises.version disagrees with {refresh}")
 
 
 def check_query_only_graphs(root: Path, present: set[str]) -> None:

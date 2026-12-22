@@ -31,3 +31,9 @@ version = 1
 
 [assumptions]
 version = 1
+
+[workspace_build]
+version = 1
+
+[accepted_premises]
+version = 1

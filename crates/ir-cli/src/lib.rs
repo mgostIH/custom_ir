@@ -39,6 +39,7 @@ mod trace_audit;
 mod trace_diff;
 pub mod verify;
 mod why;
+mod workspace;
 
 use output::CliOutput;
 
@@ -64,6 +65,7 @@ Commands:
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
   overlay  Initialize or import image-bound presentation metadata
+  workspace  Inspect refresh plans and manage explicitly accepted typed premises
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
   compare  Compare a shared property or relational behavior of two functions
@@ -166,6 +168,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
         }
         Some((Some("overlay"), _)) => finish("overlay", strings(rest).and_then(|args| stdout(|out| overlay::run(args, out)))),
+        Some((Some("workspace"), _)) => finish("workspace", strings(rest).and_then(|args| stdout(|out| workspace::run(args, out)))),
         Some((Some("n64"), _)) => finish_code("n64", 2, stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
         })),

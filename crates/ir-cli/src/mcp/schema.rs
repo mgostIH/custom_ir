@@ -502,6 +502,21 @@ pub(super) fn workspace_reload(name: &str) -> Value {
         json!({}), &[])
 }
 
+pub(super) fn workspace_refresh(name: &str) -> Value {
+    tool(name, "Compute the explainable refresh plan (up_to_date / presentation_only / semantic_rebuild_required) for the startup-bound workspace without partially swapping semantic state.",
+        json!({}), &[])
+}
+
+pub(super) fn workspace_premise_accept(name: &str) -> Value {
+    tool(name, "Explicitly accept one supported typed premise (currently default_mxcsr) by matching proposal_id in assumptions.jsonl.",
+        json!({"proposal_id": string()}), &["proposal_id"])
+}
+
+pub(super) fn workspace_premise_revoke(name: &str) -> Value {
+    tool(name, "Explicitly revoke a previously accepted typed premise (currently default_mxcsr).",
+        json!({"premise": string()}), &["premise"])
+}
+
 fn strings(max: usize) -> Value { json!({"type":"array","maxItems":max,"items":{"type":"string"}}) }
 
 fn runtime_args() -> Value {
