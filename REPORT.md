@@ -9,6 +9,46 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 60 freeze and live certification
+
+Frozen Rust commit on `master`: `9aba5e77` (`9aba5e7775c9dc67dbfad6b06e4fcb454ed466dc`;
+preceded by `c7fa405a` `60.6`, `69a07b5b` `60.5`, `49ac12a5` Checkpoint A fixes, `c79edc04`
+`60.4`, `8e3ece1e` `60.3`, `4f6e90a2` `60.2`, and `8e1ec933` `60.1`), completing **"Durable
+Editable Presentation (`Overlay v2`, Locked Edit Transactions, & RE Ergonomics)"** from
+`4a647963` (R59 docs freeze; frozen R59 Rust `d22487de`).
+Release binaries built from `9aba5e77`:
+- `custom-ir`: `8997335185f7daf7871aade27bab0fdbee24081ae8a49fd2eb9eda40cf6f8f42`
+- `ir-linux-adapter`: `37820ea158a17b2dc732ba48e4ccfe786ab6ac0c188cd612d223bc1e268269f1`
+- `ir-mgba-adapter`: `fcd6e055075c50c60b1141828852198ae973cadc29d7bcc4b3f44a3334522a68`
+- Baseline R59 (`d22487de`, isolated `/tmp/custom_ir-baseline-target` via `tools/build_baseline.sh`): `0cc0403598dba6cb9faa76093446570df4859b78b9f7fecb1fb21d2bcc0745d3`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`): `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`
+(`tools/check_solver_pin.sh` exit `0`, untouched). Workspace crate count: **24**.
+`Cargo.lock` diff vs. `4a647963`: **`0` lines changed** (**`184/184` external tuples identical**).
+`versions.toml`: **`[overlay] = 2`**, **`[hypotheses] = 1`**, **`[assumptions] = 1`**
+registered and strictly required/enforced by `tools/check_workspace_policy.py`; **Schema V32**,
+**QIDX v15** (`IRQIDX\x0f\0`), **Receipt v5**, **IRPB v6**, **Trace v2**, and
+`custom-ir-proof-propose-v2` all remain **100% frozen**. Audited `unsafe_code`: `forbid` in all
+**21** ordinary crates. All 5 query-only roots (`ir-index`, `ir-report`, `ir-protocol`,
+`ir-linux-adapter`, `ir-mgba-adapter`) remain free of `ir-sat`, `sat-smt`, `sat-cdcl`, and
+`ir-cranelift` under `--all-features`, and `ir-sat --all-features` is enforced free of
+`ir-workbench`.
+
+Verified non-PE/non-ROM/non-ELF/non-index/non-qidx evidence archive:
+`/home/dennis/.cache/custom_ir-round60-9aba5e77-evidence.tar.gz` (`105,582` B; SHA-256
+`c5d69ccb887d5483dd490e173f1920f6dfc978df754f798579df7e5b7b2ec8ed`; fresh extraction passed
+`sha256sum -c SHA256SUMS` **`14/14` OK**, `0` forbidden files).
+
+Summary of Round 60 outcomes (`4a647963..9aba5e77`, `48` files, `+4,844 / -552`):
+- **`60.1` (`8e1ec933`) — Ownership, MCP path surface & policy:** removed `OpenOptions::index_header`; introduced `IndependentIndex` and `PinnedIndex::with_session`; split MCP `Archive::{Bound, Independent, PieRuntime}`; closed the MCP `proof_compare` request-supplied path leak (`BoundSideRequest`/`BoundOptionsRequest`/`BoundCompareRequest`, `compare::run_bound`, zero request-supplied filesystem paths, positive parity + 10 negative `-32602` tests); added `ir-sat --all-features` isolation check to `check_query_only_graphs`; added isolated `tools/build_baseline.sh`.
+- **`60.2` (`4f6e90a2`) — `Overlay v2` & orthogonal stores (`MEDIUM-2`):** cut over `ir-index/src/overlay.rs` to `OVERLAY_VERSION = 2` with durable monotonic `revision: u64`, `DISPLAY_PRECEDENCE`, per-property `Stamped<T>` provenance, `OverlayProvenance::Imported`, exact-width `EnumDef::format_value` (preserving residual bits), strict rejection of v1 on direct load, and zero writable authority/hypothesis fields; added `hypotheses.jsonl` v1 (stable IDs, untrusted legacy status), `assumptions.jsonl` v1 (no implicit acceptance or premise IDs), typed persistent anchors (`anchors.rs`: exact `BodyId` → unique active-body display remap → orphan cleanly), deterministic idempotent `v1 -> v2` migration, and cleaned the raw Debug overlay footer (`inspect.rs`).
+- **`60.3` (`8e3ece1e`) + `60.4` (`c79edc04`, fixes `49ac12a5`) — Locked edit transaction engine & all-6-writer cutover:** built solver-neutral `ir_workbench::workspace::tx` with bounded `.presentation.lock`, read-only `preview`/`status` (`lock_readonly`), deterministic conflict modes (`fail`/`skip`/`merge`/`replace`), staged nonce writes + single recoverable commit point (`.presentation.commit.json` with parent-dir fsync, legacy+nonce stage compatibility, strict target pairing/disjointness, overlay-removal refusal, `0600` journal mode, `fchmod` mode preservation), atomic `tx::migrate_v1_to_v2`, and conflict-aware multi-step `undo` (pre-publish hypotheses validation, guarded predecessor re-anchoring preserving external edits, cross-overlay ownership refusal). Migrated all 6 writers (`overlay` CLI incl. `delete-*`/`set-site-note`/`delete-site-note`/`--revision`/`--frame-local`/`--abi-local`, MCP incl. `workspace_status`/`workspace_undo` & same-lock `commit_returning_state`/`undo_returning_state`, `c_header.rs`, `dwarf.rs`, `import-trace`, `eval --write-overlay`); `0` direct writer calls remain in `crates/ir-cli/src/`.
+- **`60.5` (`69a07b5b`) — `PseudoPlan` presentation rendering:** deleted the legacy width-0 `struct_access` fallback; added graded Retypd conflict reporting (`strong_conflict` vs `mixed_evidence` vs `weak_conflict`) reusing `ir_analysis::Strength`; rendered overlay return-lane hints, anchored local hints (signed hex `ir_index::display::Offset`), and exact-width enum/bitflag hints (including `return-enum` on constant returns in `9aba5e77`, preserving unknown residual bits, never annotating address labels, and suppressed under `--pseudo-strict`).
+- **`60.6` (`c7fa405a`, final `9aba5e77`) — Adversarial tests & `MEDIUM-1`:** added state-transition tests (`ir-workbench` `53/53`: partial-rename recovery, corrupt/conflicting manifests, fresh `init`, cross-overlay rejection, external-edit undo guard, atomic `SetSiteNote` merge, invalid-enum preview, concurrent-writer contention). Fixed `MEDIUM-1` dead `read_input[0, bv16]` replay with `dead_undef_flag_sites` (zero uses only, never under explicit witness tapes, callee dead-only defaulting, restored `interpret()` for `host.check_return` & block-entry fuel) + 3-case contract test `dead_live_and_explicit_undef_flag_replay_contract`.
+- **Reviews & blind RE QA (all prior to final certification):** Checkpoint A (`Astra high` + `Sol max` + `Helium high`) caught & resolved the crash-recovery BLOCKER, `overlay init` no-op, cross-overlay undo, multi-step undo external-edit guard, `SetSiteNote` atomic merge, migration conflict/duplicate-JSON-key checks, `anchors.rs` active-body filter, MCP `workspace_undo`/project-hypothesis/schema fixes. Blind `Gemini Helium (High)` end-to-end RE QA returned **0 BLOCKER / 0 HIGH** across all 8 CLI + MCP workflows (1 MEDIUM `return-enum` on constant returns + LOW CLI wording fixed in `9aba5e77`). Checkpoint B (`Astra high` + `Sol max`) caught & resolved the `interpret()` return-authentication regression, callee dead-only defaulting, manifest overlay protection, undo preflight, and index-only unmapped base rejection.
+- **Certification on exact frozen `9aba5e77` (all PASS):** `check_solver_pin.sh`; `check_workspace_policy.py`; workspace `clippy --all-targets -- -D warnings`; unfiltered `cargo test --locked --offline --workspace` **`3,590/3,590`** (`35` ignored) + **`72/72` doctests**; Python suites (`discover -s tools` **`68/68`**); release `ir-cli --test mcp` **`119/119`** (`0.55s`); `emerald_receipt -- --ignored` **`3/3`** (`100.09s`); `x86_benchmarks -- --ignored` **`3/3`** (`2.81s`); `o32_fixture` **`3/3`** (`2.09s`); release `ir-fuzz --test oracles` **`44/44`** (`2` ignored, `0.30s`); `ir-lean` (`3/3` + `1/1`, `17` ignored); `ir-linux-adapter attestation` **`1/1`**; `ir-mgba-adapter mgba_conformance` **`4/4`**; quiet-host **`tools/cert_round.py --jobs 12`** (`15m47s`, B.1 wall `359.382 s`, vs. R59 `d22487de`): **`21/21` `j1 == j12` (`j4 == j12` on giants) bit-identical V32 archives**, **`21/21` byte-for-byte V32 parity vs. R59 `d22487de`**, **`21/21` `cold == warm` (`0` warm misses)**, **`0` soundness deltas**, **`4/4` live `trace-audit` v2 clean** (`0` ambiguous, `0` discrepancies). Emerald **QIDX v15** bit-identical to R59 (`160e4d29bc7eb2b1837c4610cf03ff3a967e23f90fdab6d3cee33b8a6ea571c7`, `99,365,225` B). See [PROFILE §62](PROFILE.md#62--round-60) for full tables.
+- **Carryover items for Round 61:** (1) pre-existing alternate axiom/compare replay callee defaulting (`crates/ir-sat/src/spec/native.rs:791,811,879`); (2) `tx.rs` duplicate `stage_name` check in `recover_locked` and first-writer `lock_readonly` race when `.presentation.lock` does not yet exist; (3) reconstructed machine-return enum annotations (`crates/ir-report/src/pseudo/render.rs`), explicit empty-tape distinction for `replay_with_choices(&[])`, optional MCP `workspace_reload`, `import-c` warning for skipped C `enum` declarations, and planned R61 items (transitive display-hint propagation, live `SiteReceiptAnnotation` projection, live observation owner attribution, formal premise accept/revoke, atomic `workspace refresh`).
+
 ## Round 59 freeze and live certification
 
 Frozen Rust commit on `master`: `d22487de` (`d22487de75887b284235cb0a112bbc6121ddf8e9`;
