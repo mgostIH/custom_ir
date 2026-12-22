@@ -304,3 +304,109 @@ pub(super) fn issue(
         Admission::Conditional(checked!())
     })
 }
+
+/// Guard outcome observed when attempting to project a checked callee summary
+/// at a specific call site. Descriptive only; never authorizes an elimination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardStatus {
+    AlwaysSatisfied,
+    Guarded,
+    Unsatisfiable,
+}
+
+/// Immutable, post-solve *descriptive* record of a checked callee-elimination
+/// attempt. Unlike [`Elimination`], this carries no lifetime or capability and
+/// cannot be converted into a proof token or admission certificate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApplicationRecord {
+    subject: Key<SubjectTag>,
+    caller_entry: Address,
+    call_block: BlockId,
+    invocation: Address,
+    observer: crate::spec::AddressRule,
+    premises: BTreeSet<PremiseId>,
+    guard_status: GuardStatus,
+    termination: Termination,
+    reads: ByteFootprint,
+    writes: WriteEffect,
+    original_used: bool,
+}
+
+impl ApplicationRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        subject: Key<SubjectTag>,
+        caller_entry: Address,
+        call_block: BlockId,
+        invocation: Address,
+        observer: crate::spec::AddressRule,
+        premises: BTreeSet<PremiseId>,
+        guard_status: GuardStatus,
+        termination: Termination,
+        reads: ByteFootprint,
+        writes: WriteEffect,
+        original_used: bool,
+    ) -> Self {
+        Self {
+            subject,
+            caller_entry,
+            call_block,
+            invocation,
+            observer,
+            premises,
+            guard_status,
+            termination,
+            reads,
+            writes,
+            original_used,
+        }
+    }
+
+    pub fn subject(&self) -> Key<SubjectTag> { self.subject }
+    pub fn caller_entry(&self) -> Address { self.caller_entry }
+    pub fn call_block(&self) -> BlockId { self.call_block }
+    pub fn invocation(&self) -> Address { self.invocation }
+    pub fn observer(&self) -> crate::spec::AddressRule { self.observer }
+    pub fn premises(&self) -> &BTreeSet<PremiseId> { &self.premises }
+    pub fn guard_status(&self) -> GuardStatus { self.guard_status }
+    pub fn termination(&self) -> Termination { self.termination }
+    pub fn reads(&self) -> &ByteFootprint { &self.reads }
+    pub fn writes(&self) -> &WriteEffect { &self.writes }
+    pub fn original_used(&self) -> bool { self.original_used }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_record_is_immutable_descriptive_projection() {
+        let (subject, _) = equation_keys(b"test-subject", &[]);
+        let caller = Address { context: ir_core::ast::ContextId(0), pc: 0x1000 };
+        let callee = Address { context: ir_core::ast::ContextId(0), pc: 0x2000 };
+        let rec = ApplicationRecord::new(
+            subject,
+            caller,
+            BlockId(3),
+            callee,
+            crate::spec::AddressRule::GbaPhysical,
+            BTreeSet::new(),
+            GuardStatus::Guarded,
+            Termination::Total,
+            ByteFootprint::Empty,
+            WriteEffect::Preserve,
+            false,
+        );
+        assert_eq!(rec.subject(), subject);
+        assert_eq!(rec.caller_entry(), caller);
+        assert_eq!(rec.call_block(), BlockId(3));
+        assert_eq!(rec.invocation(), callee);
+        assert_eq!(rec.observer(), crate::spec::AddressRule::GbaPhysical);
+        assert!(rec.premises().is_empty());
+        assert_eq!(rec.guard_status(), GuardStatus::Guarded);
+        assert_eq!(rec.termination(), Termination::Total);
+        assert_eq!(rec.reads(), &ByteFootprint::Empty);
+        assert_eq!(rec.writes(), &WriteEffect::Preserve);
+        assert!(!rec.original_used());
+    }
+}

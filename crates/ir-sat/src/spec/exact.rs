@@ -264,10 +264,11 @@ fn miter(
         })))
     })();
     *planner = engine.planning.take().expect("owning miter");
-    if planner.retry || retry_concrete || result.is_err() {
+    if planner.retry || retry_concrete || !matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
         // Keep the work and attempted projections, but only completed
-        // verdicts can earn elimination credit.
+        // equivalence verdicts can earn elimination credit or post-solve records.
         engine.telemetry.eliminated_callee_activations = 0;
+        engine.applications.clear();
     }
     if planner.retry { engine.telemetry.record_refusal("uncovered_projection"); }
     if let Some(out) = telemetry.as_deref_mut() {
@@ -1024,6 +1025,7 @@ struct Engine<'a> {
     dispatch_guards: Vec<Term>,
     aux_counter: usize,
     telemetry: super::EliminationTelemetry,
+    applications: Vec<crate::receipt::ApplicationRecord>,
 }
 
 type DispatchReturn = (Option<(RegId, Term, i64)>, Address);
@@ -1055,6 +1057,7 @@ impl<'a> Engine<'a> {
             dispatch_guards: Vec::new(),
             aux_counter: 0,
             telemetry: super::EliminationTelemetry::default(),
+            applications: Vec::new(),
         }
     }
 

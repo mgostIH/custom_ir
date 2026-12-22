@@ -487,6 +487,7 @@ fn attempt(
     *planner = prover.engine.planning.take().expect("owning induction");
     if planner.retry || result.is_err() {
         prover.engine.telemetry.eliminated_callee_activations = 0;
+        prover.engine.applications.clear();
     }
     if planner.retry {
         prover.engine.telemetry.record_refusal("uncovered_projection");

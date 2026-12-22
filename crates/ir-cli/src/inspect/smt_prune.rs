@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use ir_analysis::{frame::FrameContract, view::{IrView, PreparedFunction, PreparedModule}};
 use ir_core::provenance::Address;
 use ir_passes::ReadOnlyImage;
-use ir_report::pseudo::FunctionProofs;
+use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness};
 use ir_sat::{check::Scope, prune::{self, Budget}};
 
 pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_>, view: IrView,
@@ -33,7 +33,14 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
         if proof.changes_cfg() { patches.push((entry, proof)); }
         else if proof.has_constants() {
             let constants = proof.into_constants(f, provenance, contract)?;
-            notes.insert(entry, FunctionProofs { constants, branches: Vec::new() });
+            let scope = format!("{view:?}, {frame:?}, admitted immutable image ranges");
+            notes.insert(entry, FunctionProofs {
+                subject_entry: Some(entry),
+                body_id: Some(body.id()),
+                authority: ProofAuthority::sat_smt(Some(scope), ProofCompleteness::Complete, Vec::new()),
+                constants,
+                branches: Vec::new(),
+            });
         }
     }
     if !patches.is_empty() {
@@ -51,8 +58,16 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
                 format!("sat-smt pruned: branch {from} -> {target} unreachable (UNSAT under {contract})")
             }).collect();
             let product = ir_passes::VerifiedBody::new(f, src, body.observation())?;
-            *body = std::sync::Arc::new(ir_analysis::CanonicalBody::standalone(entry, product));
-            notes.insert(entry, FunctionProofs { branches, constants: applied.constants });
+            let new_body = std::sync::Arc::new(ir_analysis::CanonicalBody::standalone(entry, product));
+            let body_id = new_body.id();
+            *body = new_body;
+            notes.insert(entry, FunctionProofs {
+                subject_entry: Some(entry),
+                body_id: Some(body_id),
+                authority: ProofAuthority::sat_smt(Some(contract.clone()), ProofCompleteness::Complete, Vec::new()),
+                branches,
+                constants: applied.constants,
+            });
         }
     }
     Ok(notes)

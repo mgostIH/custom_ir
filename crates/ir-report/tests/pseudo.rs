@@ -6439,6 +6439,13 @@ done:
     ret
 }");
     let proofs = BTreeMap::from([(ENTRY, ir_report::pseudo::FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: None,
+        authority: ir_report::pseudo::ProofAuthority::sat_smt(
+            None,
+            ir_report::pseudo::ProofCompleteness::Complete,
+            Vec::new(),
+        ),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 0))]),
         branches: Vec::new(),
     })]);
@@ -6876,4 +6883,125 @@ next:
         assert!(!call.contains("host observes state"), "{text}");
         assert_eq!(call.contains("arity unproved"), !closed, "{text}");
     }
+}
+
+#[test]
+fn width_aware_overlay_separates_exact_overlapping_and_unmatched_accesses() {
+    use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, StructDef, StructField};
+    let mut overlay = Overlay::new("0123456789abcdef0123456789abcdef01234567").unwrap();
+    overlay.structs.insert("Record".into(), StructDef {
+        size: Some(16),
+        fields: vec![
+            StructField { offset: 4, width: 32, name: "tag".into(), type_hint: Some("u32".into()), comment: Some("proved".into()) },
+            StructField { offset: 8, width: 16, name: "lo".into(), type_hint: None, comment: None },
+            StructField { offset: 10, width: 16, name: "hi".into(), type_hint: None, comment: None },
+        ],
+        provenance: OverlayProvenance::Analyst,
+    });
+    let mut fn_ov = FunctionNote::default();
+    fn_ov.param_types.insert("rcx".into(), "Record*".into());
+    overlay.functions.insert(ir_index::overlay::pc_key(ENTRY.into()).to_string(), fn_ov);
+
+    let text = Fixture::new("fn @overlay_widths() -> (bv32, bv16, bv32, bv16) {
+entry:
+    %base: bv64 = read_reg[1, bv64]
+    %p4: bv64 = add %base, 4:bv64
+    %exact: bv32 = read_mem[bv32, le, align=1] %p4
+    %sub: bv16 = read_mem[bv16, be, align=1] %p4
+    %p8: bv64 = add %base, 8:bv64
+    %span: bv32 = read_mem[bv32, le, align=1] %p8
+    %p12: bv64 = add %base, 12:bv64
+    %miss: bv16 = read_mem[bv16, le, align=1] %p12
+    ret %exact, %sub, %span, %miss
+}").render(&PseudoOptions::default(), MemoryContract::Normal, Some(&overlay), None);
+
+    // Exact match uses the field name (never elevating overlay comment "proved").
+    assert!(text.contains("entry_rcx->tag /* +0x4:bv32 (overlay) (u32);"), "{text}");
+    let body = text.split_once("bb0:").expect("bb0").1;
+    assert!(!body.contains("proved"), "{body}");
+    // Subfield access uses explicit byte view + non-authoritative alternative + L1 big-endian note.
+    assert!(text.contains("*(bv16*)(entry_rcx + 0x4) /* +0x4:bv16 (overlay alt, non-authoritative): tag@+0x4:bv32;") && text.contains("/* be align=1 */"), "{text}");
+    // Cross-field access lists both overlapping candidates explicitly.
+    assert!(text.contains("*(bv32*)(entry_rcx + 0x8) /* +0x8:bv32 (overlay alt, non-authoritative): lo@+0x8:bv16, hi@+0xa:bv16;"), "{text}");
+    // Unmatched offset stays raw overlay-type fallback (never labeled as tag/lo/hi).
+    assert!(text.contains("entry_rcx->field_c /* +0xc:bv16 (overlay type);"), "{text}");
+}
+
+#[test]
+fn function_proofs_rejects_mismatched_subject_body_and_unverified_authority() {
+    use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness, ProofSource, ProofValidity};
+    let f = Fixture::new("fn @bound() -> bv32 {
+entry:
+    %x: bv32 = read_reg[1, bv32]
+    ret %x
+}");
+    let other_entry = Address { context: ENTRY.context, pc: ENTRY.pc + 0x100 };
+
+    // Mismatched subject_entry is ignored.
+    let wrong_subject = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(other_entry),
+        body_id: None,
+        authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: vec!["stale branch".into()],
+    })]);
+    let text = f.render(&PseudoOptions { proofs: Some(&wrong_subject), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(!text.contains("proved by sat-smt") && !text.contains("stale branch"), "{text}");
+
+    // Unverified / External authority is never stamped as proved.
+    let unverified = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: None,
+        authority: ProofAuthority {
+            source: ProofSource::External,
+            scope: None,
+            completeness: ProofCompleteness::Unknown,
+            validity: ProofValidity::Unverified,
+            premises: Vec::new(),
+        },
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: vec!["unverified branch".into()],
+    })]);
+    let text = f.render(&PseudoOptions { proofs: Some(&unverified), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(!text.contains("proved by sat-smt") && !text.contains("unverified branch"), "{text}");
+
+    // Conditional SatSmt proof explicitly surfaces its premises (including on branches).
+    let conditional = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: None,
+        authority: ProofAuthority::sat_smt(Some("test".into()), ProofCompleteness::Partial, vec!["default-mxcsr".into()]),
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: vec!["pruned branch".into()],
+    })]);
+    let text = f.render(&PseudoOptions { proofs: Some(&conditional), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(text.contains("proved by sat-smt (partial; conditional: default-mxcsr)"), "{text}");
+    assert!(text.contains("pruned branch (partial; conditional: default-mxcsr)"), "{text}");
+
+    // Missing subject_entry is rejected.
+    let no_subject = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: None,
+        body_id: None,
+        authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: Vec::new(),
+    })]);
+    let text = f.render(&PseudoOptions { proofs: Some(&no_subject), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(!text.contains("proved by sat-smt"), "{text}");
+
+    // Empty conditional premises cannot print "(conditional: )".
+    let empty_premises = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: None,
+        authority: ProofAuthority {
+            source: ProofSource::SatSmt,
+            scope: None,
+            completeness: ProofCompleteness::Complete,
+            validity: ProofValidity::Conditional,
+            premises: Vec::new(),
+        },
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: Vec::new(),
+    })]);
+    let text = f.render(&PseudoOptions { proofs: Some(&empty_premises), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(text.contains("conditional: unspecified premises"), "{text}");
 }

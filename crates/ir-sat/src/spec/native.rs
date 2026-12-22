@@ -1,6 +1,20 @@
 mod cases;
 mod host;
 pub(super) use host::{ChoiceCursor, ChoiceKey};
+pub use host::ChoiceCrosswalkEntry;
+
+/// Build a presentation-only crosswalk entry from a serialized replay-tape
+/// [`crate::spec::ChoiceEntry`] without altering replay numbering.
+pub fn choice_crosswalk(
+    entry: &crate::spec::ChoiceEntry,
+    body_id: Option<[u8; 32]>,
+    layer: &'static str,
+    provenance: Option<&ir_core::provenance::Provenance>,
+    displayed_candidates: &[Site],
+) -> Result<ChoiceCrosswalkEntry, String> {
+    let (key, _) = ChoiceKey::from_entry(entry)?;
+    Ok(key.crosswalk(body_id, layer, provenance, displayed_candidates))
+}
 
 use std::{
     collections::{BTreeMap, HashMap},

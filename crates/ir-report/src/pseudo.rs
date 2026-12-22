@@ -19,9 +19,93 @@ use ir_core::{ast::{Bits, BlockId, Function, Op, Term, TrapReason, ValueId}, pro
 use ir_passes::ReadOnlyImage;
 use std::{collections::BTreeMap, io::{self, Write}};
 
-/// Annotations for the exact body supplied to the renderer.
-#[derive(Debug, Default)]
+/// Source of an external annotation bundle supplied to the pseudocode renderer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProofSource {
+    SatSmt,
+    External,
+    #[default]
+    Unknown,
+}
+
+/// Completeness of the annotated proof facts relative to the displayed body.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProofCompleteness {
+    Complete,
+    Partial,
+    #[default]
+    Unknown,
+}
+
+/// Validity status of the annotated proof facts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProofValidity {
+    Valid,
+    Conditional,
+    #[default]
+    Unverified,
+}
+
+/// Orthogonal evidence authority attached to [`FunctionProofs`].
+/// `ir-report` never depends on `ir-sat`; callers construct this summary
+/// explicitly, and unverified annotations are never stamped as proved.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProofAuthority {
+    pub source: ProofSource,
+    pub scope: Option<String>,
+    pub completeness: ProofCompleteness,
+    pub validity: ProofValidity,
+    pub premises: Vec<String>,
+}
+
+impl ProofAuthority {
+    pub fn sat_smt(scope: Option<String>, completeness: ProofCompleteness, premises: Vec<String>) -> Self {
+        let validity = if premises.is_empty() {
+            ProofValidity::Valid
+        } else {
+            ProofValidity::Conditional
+        };
+        Self {
+            source: ProofSource::SatSmt,
+            scope,
+            completeness,
+            validity,
+            premises,
+        }
+    }
+
+    pub fn is_verified_sat(&self) -> bool {
+        self.source == ProofSource::SatSmt
+            && matches!(self.completeness, ProofCompleteness::Complete | ProofCompleteness::Partial)
+            && matches!(self.validity, ProofValidity::Valid | ProofValidity::Conditional)
+    }
+
+    pub fn suffix(&self) -> String {
+        let mut tags = Vec::new();
+        if self.completeness == ProofCompleteness::Partial {
+            tags.push("partial".to_string());
+        }
+        if self.validity == ProofValidity::Conditional {
+            if self.premises.is_empty() {
+                tags.push("conditional: unspecified premises".to_string());
+            } else {
+                tags.push(format!("conditional: {}", self.premises.join(", ")));
+            }
+        }
+        if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", tags.join("; "))
+        }
+    }
+}
+
+/// Annotations bound to the exact subject/body supplied to the renderer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FunctionProofs {
+    pub subject_entry: Option<Address>,
+    pub body_id: Option<ir_analysis::body::BodyId>,
+    pub authority: ProofAuthority,
     pub constants: BTreeMap<ValueId, Bits>,
     pub branches: Vec<String>,
 }
@@ -56,6 +140,30 @@ pub struct TracePresentation<'a> {
     pub classes: &'a std::collections::BTreeMap<u64, String>,
 }
 
+/// A candidate struct-field overlay entry for a memory access interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FieldCandidate<'a> {
+    pub name: &'a str,
+    pub offset: i64,
+    pub width_bits: u16,
+    pub type_hint: Option<&'a str>,
+}
+
+/// Result of matching an L1 memory access interval against overlay struct fields.
+/// Overlay labels remain strictly non-authoritative.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FieldMatch<'a> {
+    /// Unique field whose offset and bit width match the L1 access exactly.
+    Exact(FieldCandidate<'a>),
+    /// One or more overlapping/subfield/different-width candidates; callers
+    /// must display an explicit byte view and mark candidates as alternatives.
+    Overlapping {
+        access_offset: i64,
+        access_bits: u16,
+        candidates: Vec<FieldCandidate<'a>>,
+    },
+}
+
 /// Presentation-only labels. No method supplies a semantic fact or a proof.
 pub trait PresentationOverlay {
     fn function_name(&self, _entry: Address) -> Option<&str> {
@@ -76,6 +184,25 @@ pub trait PresentationOverlay {
     }
     fn struct_field(&self, _struct_hint: &str, _offset: i64) -> Option<(&str, Option<&str>)> {
         None
+    }
+    /// Width- and endian-aware interval lookup against overlay struct fields.
+    /// Endianness comes strictly from the L1 `Access`, never from `layout.rs`.
+    /// The default implementation is a legacy, width-unchecked fallback for
+    /// implementors that only override [`Self::struct_field`].
+    fn struct_access(
+        &self,
+        struct_hint: &str,
+        offset: i64,
+        _access_bits: u16,
+        _endian: ir_core::ast::Endian,
+    ) -> Option<FieldMatch<'_>> {
+        let (name, type_hint) = self.struct_field(struct_hint, offset)?;
+        Some(FieldMatch::Exact(FieldCandidate {
+            name,
+            offset,
+            width_bits: 0,
+            type_hint,
+        }))
     }
     fn site_note(&self, _entry: Address, _pc: Address) -> Option<&str> {
         None
@@ -115,6 +242,57 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
         let fields = &self.structs.get(hint)?.fields;
         let field = fields.get(fields.partition_point(|field| field.offset < offset))?;
         (field.offset == offset).then_some((field.name.as_str(), field.type_hint.as_deref()))
+    }
+
+    fn struct_access(
+        &self,
+        hint: &str,
+        offset: i64,
+        access_bits: u16,
+        _endian: ir_core::ast::Endian,
+    ) -> Option<FieldMatch<'_>> {
+        let hint = hint.trim_end_matches('*').trim();
+        let hint = hint.strip_prefix("struct ").unwrap_or(hint);
+        let fields = &self.structs.get(hint)?.fields;
+        let access_bytes = (i128::from(access_bits) + 7) / 8;
+        if access_bytes <= 0 {
+            return None;
+        }
+        let access_start = i128::from(offset);
+        let access_end = access_start + access_bytes;
+        let mut candidates = Vec::new();
+        for field in fields {
+            let field_start = i128::from(field.offset);
+            let field_bytes = (i128::from(field.width) + 7) / 8;
+            let overlaps = if field_bytes == 0 {
+                access_start <= field_start && field_start < access_end
+            } else {
+                let field_end = field_start + field_bytes;
+                field_start < access_end && access_start < field_end
+            };
+            if overlaps {
+                candidates.push(FieldCandidate {
+                    name: field.name.as_str(),
+                    offset: field.offset,
+                    width_bits: field.width,
+                    type_hint: field.type_hint.as_deref(),
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1
+            && candidates[0].offset == offset
+            && candidates[0].width_bits == access_bits
+        {
+            return Some(FieldMatch::Exact(candidates[0]));
+        }
+        Some(FieldMatch::Overlapping {
+            access_offset: offset,
+            access_bits,
+            candidates,
+        })
     }
 
     fn site_note(&self, entry: Address, pc: Address) -> Option<&str> {

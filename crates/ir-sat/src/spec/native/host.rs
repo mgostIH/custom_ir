@@ -2,7 +2,7 @@ use std::{cell::Cell, collections::BTreeMap};
 
 use ir_core::{
     ast::{Access, Bits, BlockId, Endian, RegId, Width},
-    provenance::{Address, Site},
+    provenance::{Address, ExitRole, OriginRecord, Provenance, Site},
 };
 use ir_cranelift::{FastAlignment, FastMemoryEnv, FastRegion, MAX_FAST_REGIONS};
 use ir_eval::{Event, MachineEnv};
@@ -66,6 +66,102 @@ impl ChoiceKey {
             width: u32::from(self.width.bits()),
             value,
         }
+    }
+
+    /// Presentation-only crosswalk mapping a dynamic replay-tape [`ChoiceKey`]
+    /// to machine provenance and a uniquely established displayed L1 site,
+    /// without renumbering replay tapes.
+    ///
+    /// `leaf_provenance` must describe the body executing at `self.call_path`;
+    /// passing a root table when `self.call_path` is non-empty is not safe,
+    /// so `displayed_site` is only populated for un-derived `SiteOrigin::Original`
+    /// records with a single candidate displayed site.
+    pub fn crosswalk(
+        &self,
+        body_id: Option<[u8; 32]>,
+        layer: &'static str,
+        leaf_provenance: Option<&Provenance>,
+        displayed_candidates: &[Site],
+    ) -> ChoiceCrosswalkEntry {
+        let record: Option<OriginRecord> = leaf_provenance.and_then(|p| {
+            p.records().find(|(site, _)| *site == self.inst).map(|(_, rec)| rec)
+        });
+        let (machine, derived) = match record.map(OriginRecord::origin) {
+            Some(ir_core::provenance::SiteOrigin::Original(m)) => (Some(m), Some(false)),
+            Some(ir_core::provenance::SiteOrigin::Derived(m)) => (Some(m), Some(true)),
+            Some(ir_core::provenance::SiteOrigin::Synthetic) | None => (None, None),
+        };
+        let displayed_site = if derived == Some(false) && displayed_candidates.len() == 1 {
+            Some(displayed_candidates[0])
+        } else {
+            None
+        };
+        ChoiceCrosswalkEntry {
+            binary_side: self.side == super::Side::Binary,
+            root: self.root,
+            body_id,
+            layer,
+            call_path: self.call_path.clone(),
+            local_site: self.inst,
+            machine_window: machine.map(|m| m.window_address),
+            original_local_site: machine.map(|m| m.original_local_site),
+            phase: machine.map(|m| m.phase),
+            derived,
+            transfer_role: record.and_then(OriginRecord::role),
+            displayed_site,
+            visit: self.visit,
+            width: self.width,
+        }
+    }
+}
+
+/// Non-authoritative presentation crosswalk for a dynamic `undef_flags` choice
+/// site. Replay tapes continue to key off [`crate::spec::ChoiceEntry`] directly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChoiceCrosswalkEntry {
+    pub binary_side: bool,
+    pub root: Address,
+    pub body_id: Option<[u8; 32]>,
+    pub layer: &'static str,
+    pub call_path: Vec<(BlockId, u32)>,
+    pub local_site: Site,
+    pub machine_window: Option<Address>,
+    pub original_local_site: Option<Site>,
+    pub phase: Option<u32>,
+    pub derived: Option<bool>,
+    pub transfer_role: Option<ExitRole>,
+    pub displayed_site: Option<Site>,
+    pub visit: u32,
+    pub width: Width,
+}
+
+impl std::fmt::Display for ChoiceCrosswalkEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = if self.binary_side { "binary" } else { "spec" };
+        write!(f, "{side} root={:#x}/ctx{}", self.root.pc, self.root.context.0)?;
+        if let Some(id) = self.body_id {
+            write!(f, " body={:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3])?;
+        }
+        if !self.call_path.is_empty() {
+            write!(f, " call_path={:?}", self.call_path)?;
+        }
+        write!(f, " layer={} site={:?} visit={} width={}", self.layer, self.local_site, self.visit, self.width)?;
+        if let Some(win) = self.machine_window {
+            write!(f, " window={:#x}/ctx{}", win.pc, win.context.0)?;
+            if let Some(phase) = self.phase {
+                write!(f, "+{phase}")?;
+            }
+            if self.derived == Some(true) {
+                write!(f, " (derived)")?;
+            }
+        }
+        if let Some(role) = self.transfer_role {
+            write!(f, " role={role:?}")?;
+        }
+        if let Some(displayed) = self.displayed_site {
+            write!(f, " displayed={displayed:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -690,5 +786,70 @@ impl MachineEnv for Host<'_> {
 impl<'a> FastMemoryEnv<'a> for Host<'a> {
     fn fast_regions(&self) -> &[FastRegion<'a>] {
         &self.windows[..self.window_count]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::{ast::ContextId, provenance::{MachineOrigin, SiteOrigin}};
+
+    #[test]
+    fn choice_crosswalk_preserves_key_and_requires_unique_machine_origin() {
+        let root = Address { context: ContextId(0), pc: 0x1000 };
+        let win = Address { context: ContextId(1), pc: 0x2000 };
+        let site = Site::Inst(BlockId(0), 2);
+        let key = ChoiceKey {
+            side: super::super::Side::Binary,
+            root,
+            call_path: vec![(BlockId(0), 0)],
+            inst: site,
+            visit: 3,
+            width: Width::B16,
+        };
+        let entry_before = key.to_entry(0x55);
+        let mut prov = Provenance::new();
+        prov.set_inst_origin(
+            BlockId(0),
+            2,
+            SiteOrigin::Original(MachineOrigin {
+                window_address: win,
+                original_local_site: Site::Inst(BlockId(0), 0),
+                phase: 4,
+            }),
+        );
+        let digest = [0xab; 32];
+        let unique = key.crosswalk(Some(digest), "L1", Some(&prov), &[Site::Inst(BlockId(1), 0)]);
+        assert_eq!(unique.machine_window, Some(win));
+        assert_eq!(unique.phase, Some(4));
+        assert_eq!(unique.derived, Some(false));
+        assert_eq!(unique.displayed_site, Some(Site::Inst(BlockId(1), 0)));
+        assert_eq!(unique.body_id, Some(digest));
+        let rendered = unique.to_string();
+        assert!(rendered.contains("body=abababab") && rendered.contains("call_path=[(BlockId(0), 0)]") && rendered.contains("displayed=Inst(BlockId(1), 0)"), "{rendered}");
+
+        let mut derived_prov = Provenance::new();
+        derived_prov.set_inst_origin(
+            BlockId(0),
+            2,
+            SiteOrigin::Derived(MachineOrigin {
+                window_address: win,
+                original_local_site: Site::Inst(BlockId(0), 0),
+                phase: 4,
+            }),
+        );
+        let derived = key.crosswalk(Some(digest), "L1", Some(&derived_prov), &[Site::Inst(BlockId(1), 0)]);
+        assert_eq!(derived.derived, Some(true));
+        assert_eq!(derived.displayed_site, None);
+        assert!(derived.to_string().contains("(derived)"));
+
+        let ambiguous = key.crosswalk(Some(digest), "L1", Some(&prov), &[Site::Inst(BlockId(1), 0), Site::Inst(BlockId(2), 0)]);
+        assert_eq!(ambiguous.displayed_site, None);
+
+        let synthetic = key.crosswalk(Some(digest), "L1", None, &[Site::Inst(BlockId(1), 0)]);
+        assert_eq!(synthetic.machine_window, None);
+        assert_eq!(synthetic.displayed_site, None);
+
+        assert_eq!(key.to_entry(0x55), entry_before);
     }
 }

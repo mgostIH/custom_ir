@@ -11,7 +11,7 @@ mod exact;
 mod native;
 mod proof;
 pub use exact::{HoudiniOptions, HoudiniStats, Reach, Synthesis, exact, exact_traced, exact_with_telemetry, reachable_access, reachable_call, synthesize};
-pub use native::{differential, differential_with_register_cases, replay, replay_with_choices};
+pub use native::{ChoiceCrosswalkEntry, choice_crosswalk, differential, differential_with_register_cases, replay, replay_with_choices};
 pub(crate) use native::entry_requires_hold;
 pub(crate) use exact::{check_entry, producer_bounds, solver_config};
 pub(crate) use exact::inductive::{apply as apply_pure, pure_acyclic};

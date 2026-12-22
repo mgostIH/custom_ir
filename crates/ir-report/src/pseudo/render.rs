@@ -37,6 +37,7 @@ struct FieldLabel<'a> {
     name: Cow<'a, str>,
     ty: Option<&'a str>,
     evidence: &'static str,
+    alternatives: Option<String>,
 }
 
 impl FieldLabel<'_> {
@@ -351,7 +352,10 @@ pub(super) fn function<'i>(
     listing.header(out, elided)?;
     if !opts.strict { listing.call_legend(out)?; }
     if let Some(proofs) = listing.proofs() {
-        for note in &proofs.branches { writeln!(out, "  // {}", note_text(note))?; }
+        let suffix = proofs.authority.suffix();
+        for note in &proofs.branches {
+            writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
+        }
     }
     let mut emitted = vec![false; body.blocks.len()];
     for (n, &guard) in listing.guards.iter().enumerate() {
@@ -508,7 +512,8 @@ impl<'a> Listing<'a, '_, '_> {
                     && expr::split_constant(self.values, inst).is_some()
                     && self.affine_stack(inst).is_none()
                 { continue; }
-                if self.field(base, offset).is_some() {
+                let (Op::ReadMem(access) | Op::WriteMem(access)) = inst.op else { continue; };
+                if self.field(base, offset, access).is_some() {
                     self.addresses.insert(site, MemoryAddress::Field(base, offset));
                 }
             }
@@ -908,8 +913,8 @@ impl<'a> Listing<'a, '_, '_> {
             };
             // Overlay field names need not be unique. Keep the annotated
             // capture so the byte displacement remains part of its identity.
-            if dispatch.field.as_ref().is_some_and(|field| field.evidence == "overlay") { continue; }
-            let Some((ptr, _, slot)) = self.loaded_field(target) else { continue; };
+            if dispatch.field.as_ref().is_some_and(|field| field.evidence == "overlay" || field.alternatives.is_some()) { continue; }
+            let Some((ptr, _, slot, _)) = self.loaded_field(target) else { continue; };
             let table_id = if dispatch.vptr.is_some() {
                 self.foldable_load(n, ptr, slot)
             } else { None };
@@ -1158,7 +1163,8 @@ impl<'a> Listing<'a, '_, '_> {
             let n = index(b);
             let block = &self.body.blocks[n];
             if self.visible(n, i, &block.insts[i]) {
-                return self.overlay.is_none() || self.field(base, offset).is_some_and(|field| field.inferred());
+                let (Op::ReadMem(access) | Op::WriteMem(access)) = block.insts[i].op else { return false; };
+                return self.overlay.is_none() || self.field(base, offset, access).is_some_and(|field| field.inferred());
             }
             // A folded single-level call still spells field_N; a vtable
             // dispatch instead spells its two offsets as vtable_N/slot_N.
@@ -1262,7 +1268,13 @@ impl<'a> Listing<'a, '_, '_> {
 
     fn proofs(&self) -> Option<&super::FunctionProofs> {
         if self.opts.strict { return None; }
-        self.opts.proofs?.get(&self.entry)
+        let proofs = self.opts.proofs?.get(&self.entry)?;
+        if proofs.subject_entry != Some(self.entry)
+            || proofs.body_id != self.input.functions.body_id(&self.entry)
+        {
+            return None;
+        }
+        proofs.authority.is_verified_sat().then_some(proofs)
     }
 
     pub fn operand(&self, out: &mut impl Write, arg: &Operand, address: bool) -> io::Result<()> {
@@ -1272,7 +1284,8 @@ impl<'a> Listing<'a, '_, '_> {
             Operand::Value(id) => {
                 if let Some(proofs) = self.proofs() && let Some(bits) = proofs.constants.get(id) {
                     self.literal(out, bits, address)?;
-                    return write!(out, " /* proved by sat-smt */");
+                    let suffix = proofs.authority.suffix();
+                    return write!(out, " /* proved by sat-smt{} */", note_text(&suffix));
                 }
                 if self.folded.contains_key(id) {
                     let def = self.values.def(arg).expect("a folded SSA definition");
@@ -1290,7 +1303,8 @@ impl<'a> Listing<'a, '_, '_> {
         if let Operand::Value(id) = arg && let Some(proofs) = self.proofs()
             && let Some(bits) = proofs.constants.get(id)
         {
-            return write!(out, "{bits}:{} (proved by sat-smt)", bits.width());
+            let suffix = proofs.authority.suffix();
+            return write!(out, "{bits}:{} (proved by sat-smt{})", bits.width(), note_text(&suffix));
         }
         if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
             let mut rendered = Vec::new();
@@ -1598,19 +1612,30 @@ impl<'a> Listing<'a, '_, '_> {
             self.entry_stack(out, offset)?;
             if offset == 0 { write!(out, ")")?; }
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
-            let field = self.field(base, offset).expect("planned field spelling");
-            let compact = !self.opts.verbose && field.inferred();
-            if compact && store { write!(out, "{width} ")?; }
-            self.object(out, base)?;
-            write!(out, "->{}", identifier(&field.name))?;
-            if !compact {
-                write!(out, " /* {}:{width} ({})", Offset(offset.into()), field.evidence)?;
-                if let Some(ty) = field.ty {
-                    write!(out, " ({})", note_text(ty))?;
+            let field = self.field(base, offset, access).expect("planned field spelling");
+            if let Some(alts) = &field.alternatives {
+                write!(out, "*({width}*)(")?;
+                self.object(out, base)?;
+                if offset != 0 {
+                    write!(out, " {} {:#x}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs())?;
                 }
-                write!(out, "; base=")?;
+                write!(out, ") /* {}:{width} ({}): {}; base=", Offset(offset.into()), field.evidence, note_text(alts))?;
                 self.exact_value(out, base)?;
                 write!(out, " */")?;
+            } else {
+                let compact = !self.opts.verbose && field.inferred();
+                if compact && store { write!(out, "{width} ")?; }
+                self.object(out, base)?;
+                write!(out, "->{}", identifier(&field.name))?;
+                if !compact {
+                    write!(out, " /* {}:{width} ({})", Offset(offset.into()), field.evidence)?;
+                    if let Some(ty) = field.ty {
+                        write!(out, " ({})", note_text(ty))?;
+                    }
+                    write!(out, "; base=")?;
+                    self.exact_value(out, base)?;
+                    write!(out, " */")?;
+                }
             }
         } else if !self.opts.strict && store && width == self.input.abi.pointer_width
             && let Some(reg) = self.entry_param(addr)
@@ -1698,7 +1723,7 @@ impl<'a> Listing<'a, '_, '_> {
         rest.iter().all(|p| from(p, fuel) == Some(origin)).then_some(origin)
     }
 
-    fn field(&self, base: &Operand, offset: i64) -> Option<FieldLabel<'_>> {
+    fn field(&self, base: &Operand, offset: i64, access: Access) -> Option<FieldLabel<'_>> {
         let reg = self.entry_param(base);
         let indexed_type = reg.and_then(|reg| {
             self.input
@@ -1715,18 +1740,42 @@ impl<'a> Listing<'a, '_, '_> {
             let explicit = self.param_label(&name, true);
             let rendered_type = indexed_type.map(ToString::to_string);
             let hint = explicit.or(rendered_type.as_deref()).unwrap_or(&name);
-            if let Some((field, ty)) = overlay.struct_field(hint, offset) {
-                return Some(FieldLabel {
-                    name: field.into(),
-                    ty,
-                    evidence: "overlay",
-                });
+            match overlay.struct_access(hint, offset, access.width.bits(), access.endian) {
+                Some(super::FieldMatch::Exact(field)) => {
+                    return Some(FieldLabel {
+                        name: field.name.into(),
+                        ty: field.type_hint,
+                        evidence: "overlay",
+                        alternatives: None,
+                    });
+                }
+                Some(super::FieldMatch::Overlapping { candidates, .. }) => {
+                    let alts = candidates
+                        .iter()
+                        .map(|c| {
+                            if c.width_bits > 0 {
+                                format!("{}@{}:bv{}", c.name, Offset(c.offset.into()), c.width_bits)
+                            } else {
+                                format!("{}@{}", c.name, Offset(c.offset.into()))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Some(FieldLabel {
+                        name: field_name("field", offset).into(),
+                        ty: None,
+                        evidence: "overlay alt, non-authoritative",
+                        alternatives: Some(alts),
+                    });
+                }
+                None => {}
             }
             if explicit.is_some() {
                 return Some(FieldLabel {
                     name: field_name("field", offset).into(),
                     ty: None,
                     evidence: "overlay type",
+                    alternatives: None,
                 });
             }
         }
@@ -1744,6 +1793,7 @@ impl<'a> Listing<'a, '_, '_> {
                 name: field_name("field", offset).into(),
                 ty: None,
                 evidence: if inferred { "Retypd" } else { "indexed Retypd" },
+                alternatives: None,
             });
         }
         None
@@ -1798,9 +1848,9 @@ impl<'a> Listing<'a, '_, '_> {
         if self.opts.strict {
             return None;
         }
-        let (ptr, offset, _) = self.loaded_field(target)?;
+        let (ptr, offset, _, access) = self.loaded_field(target)?;
         let inline = self.folded.contains_key(&value(target)?);
-        if let Some((base, vptr, _)) = self.loaded_field(ptr)
+        if let Some((base, vptr, _, _)) = self.loaded_field(ptr)
             && slot.is_none_or(|s| s.offset == offset && s.vptr.is_none_or(|off| off == vptr))
         {
             let captured = inline && !self.folded.contains_key(&value(ptr)?);
@@ -1812,7 +1862,7 @@ impl<'a> Listing<'a, '_, '_> {
                 inline,
             });
         }
-        let field = self.field(ptr, offset)?;
+        let field = self.field(ptr, offset, access)?;
         Some(Dispatch {
             base: ptr,
             vptr: None,
@@ -1877,11 +1927,15 @@ impl<'a> Listing<'a, '_, '_> {
             )
         } else {
             let field = dispatch.field.as_ref().expect("a one-level dispatch field");
-            write!(out, "{offset}; {}", field.evidence)
+            if let Some(alts) = &field.alternatives {
+                write!(out, "{offset}; {}: {}", field.evidence, note_text(alts))
+            } else {
+                write!(out, "{offset}; {}", field.evidence)
+            }
         }
     }
 
-    fn loaded_field(&self, target: &Operand) -> Option<(&'a Operand, i64, Site)> {
+    fn loaded_field(&self, target: &Operand) -> Option<(&'a Operand, i64, Site, Access)> {
         let Def {
             inst,
             lane: 0,
@@ -1899,7 +1953,7 @@ impl<'a> Listing<'a, '_, '_> {
         let addr = &inst.args[0];
         let (base, offset) = self.values.base_offset(addr).unwrap_or((addr, 0));
         value(base)?;
-        Some((base, offset, site))
+        Some((base, offset, site, access))
     }
 
     fn operands(&self, out: &mut impl Write, args: &[Operand]) -> io::Result<()> {

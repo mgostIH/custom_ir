@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, io::Write, path::Path}
 use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::{IrView, PreparedFunction, PreparedModule}};
 use ir_core::{MemoryContract, ast::{Bits, Function, Operand, RegId}, provenance::Provenance, verify::verify};
 use ir_passes::{ReadOnlyImage, saturate::{self, SaturationStops}, simplify};
-use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{FunctionProofs, PseudoOptions}};
+use ir_report::{dossier::{Image, Input, Supplements}, pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness, PseudoOptions}};
 use ir_sat::{check::Scope, equiv::{self, Counterexample, Observation}, prune::{self, Budget}};
 use serde_json::{Value, json};
 
@@ -353,13 +353,20 @@ fn prune(f: &mut Function) -> Result<FunctionProofs, String> {
         verify(f)?;
         simplify::simplify(f)?;
     }
-    Ok(FunctionProofs { branches, ..Default::default() })
+    Ok(FunctionProofs {
+        subject_entry: Some(standalone::ENTRY),
+        body_id: None,
+        authority: ProofAuthority::sat_smt(Some("standalone-ir".into()), ProofCompleteness::Complete, Vec::new()),
+        branches,
+        ..Default::default()
+    })
 }
 
-fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptReport, out: &mut impl Write) -> Result<(), String> {
+fn render(f: Function, format: Format, mut proofs: FunctionProofs, report: &OptReport, out: &mut impl Write) -> Result<(), String> {
     let name = f.name.clone();
     let entry = standalone::ENTRY;
     let module = PreparedModule::single(entry, f, Default::default())?;
+    proofs.body_id = Some(module.bodies[&entry].id());
     let abi = &standalone::ABI;
     let frame = FrameContract::StrictFlatMemory;
     let analysis = module.analyze(abi, 1000, frame, &[])?;

@@ -172,7 +172,10 @@ impl Engine<'_> {
                 }
             }
         }
-        if is_false(&self.s, guard) { return Ok(None); }
+        if is_false(&self.s, guard) {
+            self.applications.push(e.describe(id.0, id.1, crate::receipt::GuardStatus::Unsatisfiable, true));
+            return Ok(None);
+        }
         let mut args = Vec::with_capacity(e.contract().spec_args.len());
         for src in &e.contract().spec_args {
             args.push(match src {
@@ -221,7 +224,10 @@ impl Engine<'_> {
         }
         let s = &mut self.s;
         let path = s.and2(e.entry.path, guard);
-        if is_false(s, path) { return Ok(None); }
+        if is_false(s, path) {
+            self.applications.push(e.describe(id.0, id.1, crate::receipt::GuardStatus::Unsatisfiable, true));
+            return Ok(None);
+        }
         let missing = s.not(guard);
         let missing = s.and2(e.entry.path, missing);
         summary.bad_plan = s.or2(summary.bad_plan, missing);
@@ -232,9 +238,16 @@ impl Engine<'_> {
             let omitted = s.not(done);
             s.and2(w, omitted)
         };
-        if !is_false(s, pending) || !is_false(s, missing) {
+        let is_unconditional = is_false(s, pending) && is_false(s, missing);
+        if !is_unconditional {
             self.planning.as_mut().expect("owning query").speculative.insert(id);
         }
+        let guard_status = if is_unconditional {
+            crate::receipt::GuardStatus::AlwaysSatisfied
+        } else {
+            crate::receipt::GuardStatus::Guarded
+        };
+        self.applications.push(e.describe(id.0, id.1, guard_status, false));
         Ok(Some(Projection { path, regs, ram, pending }))
     }
 }

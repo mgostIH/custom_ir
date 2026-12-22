@@ -418,6 +418,7 @@ pub trait BodyTable<T> {
     fn get(&self, address: &Address) -> Option<&T>;
     fn iter(&self) -> TableIter<'_, T>;
     fn first_at_or_after(&self, address: Address) -> Option<&Address>;
+    fn body_id(&self, _address: &Address) -> Option<BodyId> { None }
 }
 
 pub enum TableIter<'a, T> {
@@ -452,6 +453,9 @@ macro_rules! projection {
             fn iter(&self) -> TableIter<'_, $value> { TableIter::Bodies(self.bodies.iter(), CanonicalBody::$project) }
             fn first_at_or_after(&self, address: Address) -> Option<&Address> {
                 self.bodies.range(address..).next().map(|(a, _)| a)
+            }
+            fn body_id(&self, a: &Address) -> Option<BodyId> {
+                self.bodies.get(a).map(|body| body.id())
             }
         }
     };

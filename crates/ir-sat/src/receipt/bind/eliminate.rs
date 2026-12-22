@@ -124,6 +124,32 @@ impl Elimination<'_> {
         }
         Ok(results)
     }
+
+    /// Project an immutable, descriptive record after the call site decision.
+    /// Does not expose `Elimination<'_>` or grant proof authority.
+    pub(crate) fn describe(
+        &self,
+        caller_entry: Address,
+        call_block: BlockId,
+        guard_status: GuardStatus,
+        original_used: bool,
+    ) -> ApplicationRecord {
+        let statement = self.producer.checked.statement();
+        let claim = statement.claim();
+        ApplicationRecord::new(
+            statement.subject().id(),
+            caller_entry,
+            call_block,
+            self.site.site().linked_target,
+            self.producer.address,
+            self.producer.checked.evidence().premises().clone(),
+            guard_status,
+            claim.exits.termination,
+            claim.effects.reads.clone(),
+            claim.effects.writes.clone(),
+            original_used,
+        )
+    }
 }
 
 impl CallPlan {
