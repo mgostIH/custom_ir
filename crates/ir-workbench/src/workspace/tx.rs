@@ -329,6 +329,7 @@ impl StoreState {
                 return f();
             }
             let result = f();
+            Self::ensure_not_symlink(&lock_path)?;
             let appeared = lock_path.try_exists().map_err(|e| format!("{}: {e}", lock_path.display()))?;
             if !appeared {
                 return result;
@@ -1047,7 +1048,7 @@ pub struct WorkspaceStatus {
 /// modifying any files on disk.
 pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
     let store = StoreState::new(overlay_path)?;
-    if !store.parent.exists() {
+    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         return Ok(WorkspaceStatus {
             overlay_exists: false,
             revision: Revision(0),

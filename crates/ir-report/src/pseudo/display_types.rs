@@ -110,8 +110,14 @@ impl DisplayType {
 
 fn parse_positive_array_len(raw: &str) -> Option<u64> {
     let n = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         u64::from_str_radix(hex, 16).ok()?
     } else {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         raw.parse::<u64>().ok()?
     };
     (n > 0).then_some(n)
@@ -223,6 +229,9 @@ impl PropagatedTypes {
             let ids = node_values.get(&sa.base)?;
             let mut agreed: Option<(DisplayType, u8)> = None;
             for id in ids {
+                if storage_sext_needed && values.width(&Operand::Value(*id)) != ptr_width {
+                    return None;
+                }
                 let Some(Slot::Known(ty, hop)) = slots.get(id) else {
                     return None;
                 };

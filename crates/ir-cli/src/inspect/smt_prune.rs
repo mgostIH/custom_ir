@@ -71,14 +71,6 @@ pub(crate) fn attach_receipt_annotations(
         return;
     }
     for ann in converted {
-        if slot.site_receipts.iter().any(|existing| {
-            existing.call_block == ann.call_block
-                && existing.invocation == ann.invocation
-                && existing.observer == ann.observer
-                && existing.scope == ann.scope
-        }) {
-            continue;
-        }
         if ann.completeness == ProofCompleteness::Partial {
             slot.authority.completeness = ProofCompleteness::Partial;
         }
@@ -89,6 +81,29 @@ pub(crate) fn attach_receipt_annotations(
         }
         if !slot.authority.premises.is_empty() {
             slot.authority.validity = ProofValidity::Conditional;
+        }
+        if let Some(existing) = slot.site_receipts.iter_mut().find(|existing| {
+            existing.call_block == ann.call_block
+                && existing.invocation == ann.invocation
+                && existing.observer == ann.observer
+                && existing.scope == ann.scope
+        }) {
+            if ann.completeness == ProofCompleteness::Partial {
+                existing.completeness = ProofCompleteness::Partial;
+            }
+            if ann.guard_status == "guarded" {
+                existing.guard_status = "guarded".into();
+            }
+            for p in &ann.premises {
+                if !existing.premises.contains(p) {
+                    existing.premises.push(p.clone());
+                }
+            }
+            existing.premises.sort();
+            if !existing.premises.is_empty() {
+                existing.validity = ProofValidity::Conditional;
+            }
+            continue;
         }
         slot.site_receipts.push(ann);
     }

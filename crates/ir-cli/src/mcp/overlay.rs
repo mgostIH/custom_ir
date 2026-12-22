@@ -87,8 +87,8 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
                 retained_rev.get()
             )));
         }
-        let expected_sha1 = current.image_sha1.clone();
-        let expected_base = current.image_base;
+        let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
+        let expected_base = context.overlay.startup_base;
         let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
         context.overlay.value = Some(ov.ok_or_else(|| invalid("overlay missing after undo"))?);
@@ -116,8 +116,8 @@ impl State {
         let abi = image.map(|image| image.abi()).or_else(|| index.as_ref()?.header().guest_abi());
         let path = self.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let overlay = self.value.as_ref().expect("writable overlay loaded at startup");
-        let expected_sha1 = overlay.image_sha1.clone();
-        let expected_base = overlay.image_base;
+        let expected_sha1 = self.startup_sha1.clone().unwrap_or_else(|| overlay.image_sha1.clone());
+        let expected_base = self.startup_base;
         let expected_rev = Revision(overlay.revision);
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.

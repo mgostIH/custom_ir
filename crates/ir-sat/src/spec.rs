@@ -587,14 +587,26 @@ impl EliminationTelemetry {
         self.recheck_calls = self.recheck_calls.saturating_add(other.recheck_calls);
         self.recheck_ticks = self.recheck_ticks.saturating_add(other.recheck_ticks);
         self.recheck_micros = self.recheck_micros.saturating_add(other.recheck_micros);
-        let inc_runs = other.run_count.max(1);
-        self.run_count = self.run_count.saturating_add(inc_runs);
-        if self.run_count == inc_runs {
-            self.last_outcome = other.last_outcome;
-            self.applications = other.applications.clone();
+        let prev_runs = self.run_count;
+        let inc_runs = if other.run_count > 0 {
+            other.run_count
+        } else if !other.applications.is_empty() || other.last_outcome.is_some() {
+            1
         } else {
-            self.last_outcome = None;
-            self.applications.clear();
+            0
+        };
+        if inc_runs > 0 {
+            self.run_count = prev_runs.saturating_add(inc_runs);
+            if prev_runs == 0 && inc_runs == 1 {
+                self.last_outcome = other.last_outcome;
+                self.applications = other.applications.clone();
+            } else {
+                // Multiple proof runs were merged into this aggregate accumulator:
+                // clear single-run application records so unrelated proofs can never
+                // cross-attribute call-site notes.
+                self.last_outcome = None;
+                self.applications.clear();
+            }
         }
     }
 }

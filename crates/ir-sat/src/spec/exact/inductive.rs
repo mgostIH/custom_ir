@@ -876,6 +876,7 @@ impl Prover<'_> {
                 (Some(cut), *header, values, case_state)
             }
         };
+        let mut entry_undef_flags = Vec::new();
         let replay = if obligation == Obligation::SplitRange {
             let Some(cut) = &from else { return Err("split range obligation without a cut point".into()) };
             StepReplay::Start { invariant: self.concrete_invariant(cut.header, &inputs, cut)? }
@@ -890,6 +891,9 @@ impl Prover<'_> {
             let undef_flags = arrivals.and_then(|list| list.iter().find(|(_, st)| self.holds(model, st.path)))
                 .map(|(_, st)| super::decode_choices(s, model, &st.undef_flags))
                 .or_else(|| exits.map(|sum| sum.choices(s, model))).unwrap_or_default();
+            if from.is_none() {
+                entry_undef_flags = undef_flags.clone();
+            }
             match step(self.binary, contract, block, values, &state, &inputs, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
                 Err(error) if error.contains("unconfigured input 0") => {
                     return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
@@ -944,11 +948,9 @@ impl Prover<'_> {
             && let StepReplay::Exited { binary, spec } = &replay
             && binary != spec
         {
-            let recorded = crate::spec::native::replay_with_undef_flags_recorded(
-                self.binary, self.spec_function, contract, &inputs, budget, &[],
-            )
-            .map(|(_, _, r)| r)
-            .unwrap_or_default();
+            let (_, _, recorded) = crate::spec::native::replay_with_undef_flags_recorded(
+                self.binary, self.spec_function, contract, &inputs, budget, &entry_undef_flags,
+            )?;
             return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
                 inputs,
                 binary_outputs: binary.clone(),

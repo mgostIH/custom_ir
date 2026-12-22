@@ -255,7 +255,7 @@ impl CheckedApplicationProjection {
         scope: ConclusionScope,
         proof_succeeded: bool,
     ) -> Vec<EliminatedSiteNote> {
-        if !proof_succeeded || telemetry.run_count > 1 {
+        if !proof_succeeded || telemetry.run_count != 1 {
             return Vec::new();
         }
         let proof_complete = match telemetry.last_outcome {
