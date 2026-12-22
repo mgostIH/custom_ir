@@ -89,6 +89,7 @@ pub struct Extent {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MappedBody {
+    pub policy: arch_common::X86LiftPolicy,
     pub image: Key<ImageTag>,
     pub mapping: Key<MapTag>,
     pub entry: Address,
@@ -101,6 +102,12 @@ pub enum Origin {
     SuppliedIr { entry: Address, source: Key<IrTag> },
 }
 impl Origin {
+    fn lift_policy(&self) -> arch_common::X86LiftPolicy {
+        match self {
+            Self::Machine(m) => m.policy,
+            Self::SuppliedIr { .. } => arch_common::X86LiftPolicy::default(),
+        }
+    }
     pub fn entry(&self) -> Address {
         match self {
             Self::Machine(b) => b.entry,
@@ -148,6 +155,8 @@ pub enum EventPolicy {
     OrderedStores,
     OrderedHost,
     HiddenHost,
+    /// All host requests advance the ordinal, only trap notifications are visible.
+    TrapNotifications,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryObservation {
@@ -223,7 +232,7 @@ impl HostContract {
                 FaultWholeAccess,
                 ObservableFirstAccess,
                 Flat | HiddenWindow { .. },
-                HiddenHost,
+                TrapNotifications,
                 None
             ) | (
                 Flat64 | X86Canonical48,
@@ -281,6 +290,7 @@ impl HostContract {
             EventPolicy::OrderedStores => 1,
             EventPolicy::OrderedHost => 2,
             EventPolicy::HiddenHost => 3,
+            EventPolicy::TrapNotifications => 4,
         });
         e.tag(match self.memory {
             MemoryObservation::None => 0,
@@ -550,6 +560,8 @@ impl Program {
         }
         let image_id = machine.image_key(file);
         let mut m = Encoder::new(b"executable-map");
+        let policy = lifter.x86_policy();
+        m.lift_policy(policy);
         m.key(image_id);
         m.u64(placement);
         m.u64(base);
@@ -572,6 +584,7 @@ impl Program {
         }
         let windows = extents.iter().map(|e| (e.start, e.start.pc + (e.bytes.get() - 1))).collect();
         let origin = Origin::Machine(MappedBody {
+            policy,
             image: image_id,
             mapping: m.finish(),
             entry,
@@ -660,6 +673,9 @@ impl Program {
     }
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+    pub fn lift_policy(&self) -> arch_common::X86LiftPolicy {
+        self.origin.lift_policy()
     }
     pub fn machine(&self) -> MachineKind {
         self.machine
@@ -763,8 +779,12 @@ impl Subject {
         self.observation
     }
     pub fn record(&self) -> wire::SubjectRecord {
+        let policy = self.origin.lift_policy();
         wire::SubjectRecord {
             id: self.id.0,
+            canonical_memory: policy.canonical_memory,
+            canonical_control_targets: policy.canonical_control_targets,
+            assume_default_mxcsr: policy.default_mxcsr,
             entry: self.origin.entry().into(),
             machine: self.machine.tag(),
             abi: self.abi.0,
@@ -810,6 +830,12 @@ pub fn invocation_key(
     e.address(resume);
     e.finish()
 }
+/// A control-state premise at every modeled scalar SSE operation, not a
+/// constraint on just the entry register or on rounding/sticky flag bits.
+pub fn default_mxcsr_key() -> Key<EnvironmentTag> {
+    Encoder::new(b"x86:each-modeled-sse:mxcsr&!0x603f==0x1f80").finish()
+}
+
 pub fn premise_key(axiom: &Axiom) -> Key<EnvironmentTag> {
     let mut e = Encoder::new(b"premise");
     e.axiom(axiom);

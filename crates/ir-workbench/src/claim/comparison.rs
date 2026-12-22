@@ -158,7 +158,15 @@ pub fn compare<'a>(
     c: &mut Contract<'a>,
     limits: RamLimits,
 ) -> Result<Verdict, String> {
+    let specialized = |body: ComparisonBody<'_, '_>| matches!(body, ComparisonBody::Machine(s) if s.canonical_inputs);
+    if !c.canonical_48 && (specialized(left) || specialized(right)) {
+        return Ok(Verdict::Unknown {
+            kind: "contract", reason: "exception-inclusive comparison requires retained address guards".into(),
+        });
+    }
     c.calls = [left.calls(), right.calls()];
+    c.assume_default_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
+        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
     let verdict = compare::compare(left.function(), right.function(), c, limits);
     let blocker = |index: usize, side: ComparisonBody<'_, '_>| -> Result<Option<String>, String> {
         let reason = match side {
@@ -194,7 +202,7 @@ pub fn compare<'a>(
             }) {
                 return Ok(None);
             }
-            if run.exit == RamExit::Fault {
+            if matches!(run.exit, RamExit::Fault | RamExit::Trap(_)) {
                 return Ok(None);
             }
             if let ComparisonBody::Machine(s) = side

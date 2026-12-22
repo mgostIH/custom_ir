@@ -119,10 +119,9 @@ impl Engine<'_> {
                     }
                     Op::ReadInput(source, w) => {
                         let h = &self.plan.bodies.observation.host;
-                        if !matches!(h.events, EventPolicy::OrderedHost | EventPolicy::HiddenHost) {
-                            return Err(Refusal::UnsupportedOperation);
-                        }
-                        let ordinal = c.state.events.len();
+                        let visible = HostEvent::Request.visible(h.events).ok_or(Refusal::UnsupportedOperation)?;
+                        let ordinal = c.state.host_ordinal;
+                        c.state.host_ordinal += 1;
                         let v = *self.inputs.entry((ordinal, *w)).or_insert_with(|| {
                             self.s.declare_bv(
                                 &format!("input_{ordinal}_{}", w.bits()),
@@ -134,13 +133,27 @@ impl Engine<'_> {
                             c.state.ram = self.s.declare_array("callback_ram",64,8);
                             host.losses.push((c.state.path,crate::path::Cause::Event));
                         }
-                        c.state.events.push(Event {
-                            kind: Kind::Input(*source, *w),
-                            data: vec![v],
-                            memory: (h.memory == MemoryObservation::PublicAtEventsAndFinal)
-                                .then_some(c.state.ram),
-                        });
+                        if visible {
+                            c.state.events.push(Event {
+                                kind: Kind::Input(*source, *w),
+                                data: vec![v],
+                                memory: (h.memory == MemoryObservation::PublicAtEventsAndFinal)
+                                    .then_some(c.state.ram),
+                            });
+                        }
                         c.locals.insert(i.results[0].id, v);
+                    }
+                    Op::Trap(reason @ TrapReason::Arch(_)) => {
+                        let h = &self.plan.bodies.observation.host;
+                        if HostEvent::Notification.visible(h.events).ok_or(Refusal::UnsupportedOperation)? {
+                            c.state.events.push(Event {
+                                kind: Kind::Trap { ordinal: c.state.host_ordinal, reason: *reason },
+                                data: vec![],
+                                memory: (h.memory == MemoryObservation::PublicAtEventsAndFinal)
+                                    .then_some(c.state.ram),
+                            });
+                        }
+                        c.state.host_ordinal += 1;
                     }
                     Op::Fp(_)
                     | Op::Havoc(_) | Op::Observe(_)
@@ -196,10 +209,8 @@ impl Engine<'_> {
                 ExitTerm::Return(vs) => {
                     Stop::Return(vs.iter().map(value).collect::<Result<_, _>>()?)
                 }
-                ExitTerm::TrapExit(TrapReason::Unimplemented) => {
-                    return Err(Refusal::UnsupportedOperation);
-                }
-                ExitTerm::TrapExit(reason) => Stop::Trap(*reason),
+                ExitTerm::TrapExit(reason @ TrapReason::Arch(_)) => Stop::Trap(*reason),
+                ExitTerm::TrapExit(_) => return Err(Refusal::UnsupportedOperation),
                 ExitTerm::IndirectJump { context, target } => {
                     Stop::Indirect(value(context)?, value(target)?)
                 }

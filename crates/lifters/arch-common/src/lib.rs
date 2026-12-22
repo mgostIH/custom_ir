@@ -194,8 +194,19 @@ pub struct RegDesc {
     pub width: Width,
     pub name: &'static str,
 }
+/// Preconditions under which an x86 lift may omit architectural guards.
+/// Even when the selected instructions need no guards, these belong to the
+/// machine subject, not to the function's IR digest.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct X86LiftPolicy {
+    pub canonical_memory: bool,
+    pub canonical_control_targets: bool,
+    pub default_mxcsr: bool,
+}
+
 /// Lifters are stateless decoders: index builds share one between threads.
 pub trait Lifter: Sync {
+    fn x86_policy(&self) -> X86LiftPolicy { X86LiftPolicy::default() }
     fn register(&self, id: RegId) -> Option<RegDesc>;
     fn lift(&self, window: Window<'_>) -> Result<Lifted, String>;
 }

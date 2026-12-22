@@ -664,8 +664,9 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     }";
     equivalent(&parse(symbolic)?, &zero, &FLAT)?;
     let reachable = parse(&symbolic.replace("eq %gap, 1:bv8", "eq %gap, 2:bv8"))?;
-    let error = verify_ram_equivalence(&reachable, &zero, &FLAT, RamLimits::default()).expect_err("a reachable trap exit");
-    assert!(error.contains("trap exits"), "{error}");
+    let witness = mismatch(&reachable, &zero, &FLAT)?;
+    assert_eq!(witness.left.exit, RamExit::Trap(ir_core::ast::TrapReason::Arch(7)));
+    assert!(witness.left.events.is_empty());
     // An arm that folds away on each path does not spend the state budget when merged.
     let long = parse(&symbolic.replace("trap_exit[7]", "jump d1\n d1:\n jump d2\n d2:\n ret 0:bv1"))?;
     let limits = RamLimits { max_states: 5, max_blocks: 5, ..RamLimits::default() };
@@ -691,7 +692,7 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     equivalent(&wide, &zero, &FLAT)?;
     // Deciding the arm is dead needs gates; without them the check is inconclusive.
     let limits = RamLimits { max_gates: 0, ..RamLimits::default() };
-    let error = verify_ram_equivalence(&masked("trap_exit[7]")?, &zero, &FLAT, limits).expect_err("no gates");
+    let error = verify_ram_equivalence(&masked("trap_exit[unimplemented]")?, &zero, &FLAT, limits).expect_err("no gates");
     assert!(error.contains("inconclusive"), "{error}");
     Ok(())
 }
@@ -952,6 +953,32 @@ fn opaque_call_arguments_are_compared_word_by_word() -> Result<(), String> {
             ret
     }")?;
     opaque(&wide,&wide,None,true)
+}
+
+#[test]
+fn architectural_traps_preserve_prefix_and_do_not_certify_lift_bailouts() -> Result<(), String> {
+    use ir_core::ast::TrapReason::Arch;
+    use ir_sat::equiv::ObservationKind;
+    let left = parse("fn @prefix() -> () { entry:
+        trap[2]
+        write_mem[bv8, le, align=1] 3:bv64, 42:bv8
+        trap[3]
+        trap_exit[3] }")?;
+    equivalent(&left, &left, &FLAT)?;
+    let right = parse("fn @early() -> () { entry: trap_exit[2] }")?;
+    let w = mismatch(&left, &right, &FLAT)?;
+    assert_eq!(w.left.exit, RamExit::Trap(Arch(3)));
+    assert_eq!(w.right.exit, RamExit::Trap(Arch(2)));
+    assert_eq!(w.left.events, [(ObservationKind::Trap(Arch(2)), None), (ObservationKind::Trap(Arch(3)), None)]);
+    assert!(w.right.events.is_empty());
+    assert_eq!(w.left.host_state[&1].memory[&3], 42);
+    assert_eq!(w.left.memory[&3], 42);
+    for body in ["trap_exit[unimplemented]", "trap[unimplemented]\n ret"] {
+        let f = parse(&format!("fn @bail() -> () {{ entry: {body} }}"))?;
+        let err = verify_ram_equivalence(&f, &f, &FLAT, RamLimits::default()).expect_err("synthetic trap");
+        assert!(err.contains("unimplemented"), "{err}");
+    }
+    Ok(())
 }
 
 /// Floating point is lowered exactly; a reachable trap (a rounding mode above 3) is not

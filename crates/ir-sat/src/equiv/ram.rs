@@ -9,8 +9,9 @@
 //! and barriers also observe and may replace the register bank. These events do not
 //! modify RAM. Read replies match by (ordinal, width), replacement banks by ordinal.
 //! Calls follow a side-specific [`RamPlan`] or an explicit conditional external
-//! declaration. Floating-point operations are exact; traps,
-//! floating-point ones included, are rejected unless no input reaches them.
+//! declaration. Architectural notifications observe live RAM and continue without a
+//! reply. A trap exit exposes the committed register bank and RAM, even inside a call.
+//! Synthetic bailouts and unsupported floating-point traps must be unreachable.
 //!
 //! Loops are unrolled up to [`RamLimits::max_blocks`] block entries per path. A path cut by
 //! a budget makes the check inconclusive (an error), never an equivalence. Counterexamples
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use ir_core::{
-    ast::{self, Access, BlockId, Bits, Edge, Endian, Function, Op, Operand, RegId, ValueId, Width},
+    ast::{self, Access, BlockId, Bits, Edge, Endian, Function, Op, Operand, RegId, TrapReason, ValueId, Width},
     provenance::Address,
     verify::verify,
 };
@@ -82,6 +83,7 @@ impl Default for RamLimits {
 pub enum RamExit {
     Return(Vec<Bits>),
     IndirectJump(Address),
+    Trap(TrapReason),
     Fault,
 }
 
@@ -137,6 +139,9 @@ pub fn verify_ram_equivalence(
     contract: &RamContract,
     limits: RamLimits,
 ) -> Result<Option<RamCounterexample>, String> {
+    if contract.calls.iter().flatten().any(|plan| plan.lift_policy().default_mxcsr) {
+        return Err("default MXCSR requires a conditional RAM proof".into());
+    }
     let Some((engine, model)) = solve_ram(left,right,contract,limits,None)? else { return Ok(None) };
     let (witness, _) = engine.witness(&model,[left,right],contract.calls,limits,None)?;
     if witness.left == witness.right { return Err("RAM equivalence model did not replay as a difference".into()); }
@@ -160,10 +165,13 @@ pub fn verify_ram_conditional(left: &Function, right: &Function, contract: &RamC
         query.extend(stack.frame.to_le_bytes());
         query.extend(stack.alignment.to_le_bytes());
     }
-    let (_,claim) = receipt::equation_keys(&query,&[premise.key()]);
+    let mut premises = BTreeSet::from([premise]);
+    if contract.calls.iter().flatten().any(|plan| plan.lift_policy().default_mxcsr) {
+        premises.insert(receipt::PremiseId::default_mxcsr());
+    }
+    let (_,claim) = receipt::equation_keys(&query, &premises.iter().map(|p| p.key()).collect::<Vec<_>>());
     let Some((engine,model)) = result else {
-        // Original bodies (or identical executables) introduce no additional premises.
-        return Ok(Answer::Proved(EquationProof::checked(claim, Vec::new(), [premise].into(), None)));
+        return Ok(Answer::Proved(EquationProof::checked(claim, Vec::new(), premises, None)));
     };
     let ram = receipt::RamAssignments::decode(&engine.s,&model,&engine.params,&engine.initial,engine.memory,&engine.responses)?;
     let mut reasons = BTreeSet::from([AbstractReason::OpaqueExternal]);
@@ -364,6 +372,9 @@ impl State {
 #[derive(Clone)]
 struct Observed {
     tag: Term,
+    // Zero for a hidden non-trap, otherwise the nonzero notification tag.
+    // Keep the host ordinal even under the return-only projection.
+    notification: Term,
     values: Vec<Term>,
     ram: Term,
 }
@@ -372,6 +383,7 @@ impl Observed {
     /// Folds in `other`, from the disjoint `path` (see [`merge`]).
     fn merge(&mut self, s: &mut Terms, path: Term, other: Observed) {
         merge(s, path, &mut self.tag, other.tag);
+        merge(s, path, &mut self.notification, other.notification);
         let zero = s.bv_zero(1);
         self.values.resize(self.values.len().max(other.values.len()), zero);
         for (k, ours) in self.values.iter_mut().enumerate() {
@@ -526,7 +538,7 @@ struct Summary {
     cut: Option<State>,
     covered: Term,
     clipped: Term,
-    /// 0 return, 1 indirect jump, 2 fault.
+    /// RETURN, JUMP, FAULT or TRAP. The latter three carry exit details below.
     kind: Term,
     returns: Vec<Term>,
     context: Term,
@@ -540,6 +552,7 @@ struct Summary {
 const RETURN: u64 = 0;
 const JUMP: u64 = 1;
 const FAULT: u64 = 2;
+const TRAP: u64 = 3;
 
 struct Engine<'a> {
     s: Solver,
@@ -619,7 +632,7 @@ impl<'a> Engine<'a> {
     }
 
     fn tag(&mut self, kind: ObservationKind) -> Term {
-        let next = self.tags.len() as u64;
+        let next = self.tags.len() as u64 + 1;
         let tag = *self.tags.entry(kind).or_insert(next);
         self.s.bv_u64(tag, 64)
     }
@@ -645,7 +658,8 @@ impl<'a> Engine<'a> {
                 values.push(std::mem::replace(register, replacements[id]));
             }
         }
-        state.events.push(Observed { tag, values, ram: state.memory });
+        let notification = if matches!(kind, ObservationKind::Trap(_)) { tag } else { self.s.bv_zero(64) };
+        state.events.push(Observed { tag, notification, values, ram: state.memory });
     }
 
     fn external_call(&mut self, state: &mut State, context: Term, target: Term, external: &ExternalTransition) -> Result<bool, String> {
@@ -664,7 +678,7 @@ impl<'a> Engine<'a> {
             values.push(*state.registers.get(id).ok_or("external argument lacks a register width")?);
         }
         let tag = self.tag(ObservationKind::Call);
-        state.events.push(Observed { tag, values, ram: state.memory });
+        state.events.push(Observed { tag, notification: self.s.bv_zero(64), values, ram: state.memory });
         let s = &mut self.s;
         let mut ram = self.responses.transition(s,external,self.run_id,state.draws,&mut state.registers,state.memory);
         state.draws += 1;
@@ -929,8 +943,11 @@ impl<'a> Engine<'a> {
                     Op::Barrier(reason) => {
                         self.host_event(&mut state, ObservationKind::Barrier(*reason), None);
                     }
-                    Op::Trap(_) => {
-                        self.unreachable_or(state.path, "RAM equivalence does not model trap events")?;
+                    Op::Trap(reason @ TrapReason::Arch(_)) => {
+                        self.host_event(&mut state, ObservationKind::Trap(*reason), None);
+                    }
+                    Op::Trap(reason) => {
+                        self.unreachable_or(state.path, &format!("unsupported synthetic trap notification: {reason}"))?;
                         continue 'path;
                     }
                     Op::Fp(fp) => {
@@ -1133,8 +1150,12 @@ impl<'a> Engine<'a> {
                         paths.enter(&mut self.s, f, (block, epoch, depths), state, continuation);
                     }
                 }
-                ast::Term::TrapExit(_) => {
-                    self.unreachable_or(state.path, "RAM equivalence does not model trap exits")?;
+                ast::Term::TrapExit(TrapReason::Arch(code)) => {
+                    let detail = (s.bv_u64(u64::from(*code), 32), s.bv_zero(64));
+                    finish(s, &mut summary, state, TRAP, &[], Some(detail));
+                }
+                ast::Term::TrapExit(reason) => {
+                    self.unreachable_or(state.path, &format!("unsupported synthetic trap exit: {reason}"))?;
                 }
             }
         }
@@ -1180,6 +1201,7 @@ impl<'a> Engine<'a> {
                     host.check_pointer(a.pc).map_err(|e|e.to_string())?;
                     RamExit::IndirectJump(a)
                 }
+                Ok(Exit::Trap(reason @ TrapReason::Arch(_))) => RamExit::Trap(reason),
                 Ok(Exit::Call(_) | Exit::Trap(_)) => return Err("RAM replay reached an unmodeled exit".into()),
             });
         }
@@ -1219,9 +1241,7 @@ fn canonical_interval(s: &mut Terms, start: Term, end: Term) -> Term {
     s.or2(low, high)
 }
 
-fn canonical_address(address: u64) -> bool {
-    ((address << 16) as i64 >> 16) as u64 == address
-}
+use arch_common::registers::x86::canonical as canonical_address;
 
 fn finish(s: &mut Terms, summary: &mut Summary, state: State, kind: u64, returns: &[Term], jump: Option<(Term, Term)>) {
     if is_false(s, state.path) {
@@ -1292,20 +1312,17 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
     let values: Vec<Term> = l.returns.iter().zip(&r.returns).map(|(&a, &b)| unequal(s, a, b)).collect();
     let values = s.or(&values);
     same_kind.push(s.and2(returned, values));
-    let jumped = {
-        let jump = s.bv_u64(JUMP, 2);
-        s.eq(l.kind, jump)
-    };
+    // Shared detail words: jump context/target, first access/address, or
+    // architectural trap code. Kind equality prevents namespace collisions.
+    let detailed = s.not(returned);
     let context = unequal(s, l.context, r.context);
     let target = unequal(s, l.target, r.target);
     let exit = s.or2(context, target);
-    same_kind.push(s.and2(jumped, exit));
+    same_kind.push(s.and2(detailed, exit));
     let faulted = {
         let fault = s.bv_u64(FAULT, 2);
         s.eq(l.kind, fault)
     };
-    // Relational mode records the first fault's access tag and address here.
-    same_kind.push(s.and2(faulted, exit));
     let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| unequal(s, a, b)).collect();
     let regs = s.or(&regs);
     let live = s.not(faulted);
@@ -1321,9 +1338,8 @@ fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Te
         same_kind.push(s.or2(presence, changed));
     }
     let (long, short) = if l.events.len() >= r.events.len() { (&l.events, &r.events) } else { (&r.events, &l.events) };
-    if let Some((extra, _)) = long.get(short.len()) {
-        same_kind.push(*extra);
-    }
+    // Return-only projections may have hidden events before a notification.
+    same_kind.extend(long[short.len()..].iter().map(|(present, _)| *present));
     same_kind.push(kind);
     s.or(&same_kind)
 }
@@ -1474,7 +1490,11 @@ impl MachineEnv for Host<'_> {
                 self.observe(ObservationKind::Barrier(reason), None)?;
                 None
             }
-            Event::Trap(_) => return Err("RAM replay reached an unmodeled trap".into()),
+            Event::Trap(reason @ TrapReason::Arch(_)) => {
+                self.observe(ObservationKind::Trap(reason), None)?;
+                None
+            }
+            Event::Trap(_) => return Err("RAM replay reached a synthetic trap".into()),
         })
     }
 }

@@ -85,7 +85,7 @@ impl BoundImage<'_, '_> {
         } else {
             CommitPoint::Exit
         };
-        image.prepare_subject(&options, observe, |subject| {
+        image.prepare_subject(&options, observe, false, |subject| {
             report(out, &options, &Subject::Machine(subject))
         })
     }
@@ -112,7 +112,7 @@ impl BoundImage<'_, '_> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let options = self.options(root, settings, &budget)?;
         let arch = options.source.arch().expect("bound guest architecture");
-        self.prepare_subject(&options, observe, |subject| use_subject(subject, arch, &budget))
+        self.prepare_subject(&options, observe, settings.include_exceptions, |subject| use_subject(subject, arch, &budget))
             .map_err(|e| e.to_string())
     }
 
@@ -147,6 +147,7 @@ impl BoundImage<'_, '_> {
         &self,
         options: &Options<'_>,
         observe: CommitPoint,
+        include_exceptions: bool,
         use_subject: impl FnOnce(&MachineSubject<'_>) -> Result<T, String>,
     ) -> Result<T, AnalysisError> {
         let Source::Bound {
@@ -187,6 +188,7 @@ impl BoundImage<'_, '_> {
         request.ordinary_ram = options.ordinary_ram;
         request.aligned = aligned;
         request.mxcsr = mxcsr;
+        request.include_exceptions = include_exceptions;
         request.inline_depth = options.inline_depth;
         request.observe = observe;
         request.trampolines = indirect_sink(options);

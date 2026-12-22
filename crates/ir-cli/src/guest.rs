@@ -73,14 +73,15 @@ impl Input {
         f: impl FnOnce(&BoundImage<'_, '_>, Option<Target<'_>>, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
         let (image, source) = self.image.load_for_project(self.project.is_some())?;
-        with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new), |bound| {
+        let package = self.project.as_deref().map(Path::new).map(Package::Project);
+        with_input(&image.ok_or(INPUT)?, source, package, self.settings.mxcsr, |bound| {
             let entry = self.entry.map(|pc| ir_index::GuestSite::resolve(bound.abi(), pc)).transpose()?;
             let target = self.target.as_deref().map(|text| Target { text, root: match entry {
                 Some(site) => check::BoundRoot::Explicit(check::ElfRoot::Entry(site)),
                 None => text.into(),
             }});
-            f(bound, target, self.settings, self.format)
-        })
+            f(bound, target, self.settings, self.format).map_err(Into::into)
+        }).map_err(|e| e.to_string())
     }
 }
 
@@ -91,14 +92,14 @@ fn assign(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), St
 pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_input(image, source, project_path.map(Package::Project), |bound| f(bound).map_err(Into::into))
+    with_input(image, source, project_path.map(Package::Project), false, |bound| f(bound).map_err(Into::into))
         .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Package<'a> { Project(&'a Path), Summary(&'a Path) }
 
-pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Option<Package<'_>>,
+pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Option<Package<'_>>, mxcsr: bool,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, check::AnalysisError>,
 ) -> Result<T, check::AnalysisError> {
     let elf = crate::eval::cartridge_elf(image)?;
@@ -134,7 +135,7 @@ pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Optio
         project.check_placement(image.placement().load_base())?;
     }
     let package = package.or_else(|| project.as_ref()?.receipt_package.as_deref());
-    let session = package.map(|dir| check::Session::load(dir, image, source.as_deref(), project.as_ref())).transpose()?;
+    let session = package.map(|dir| check::Session::load(dir, image, source.as_deref(), project.as_ref(), mxcsr)).transpose()?;
     f(&BoundImage { image, cartridge: cartridge.as_ref(),
         receipts: session.as_ref(), project_data: project.as_ref() })
 }

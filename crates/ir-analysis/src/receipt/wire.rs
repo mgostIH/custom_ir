@@ -96,7 +96,12 @@ macro_rules! records { ($($kind:ident $name:ident $body:tt)*) => { $(#[derive(Cl
 records! {
     struct Manifest { pub format:String,pub encoding:u32,pub roots:Vec<Digest>,pub nodes:Vec<Node> }
     struct Node { pub subject:Digest,pub claim:Digest,pub proof:Digest }
-    struct SubjectRecord {pub id:Digest,pub entry:Pc,pub machine:u8,pub abi:Digest,pub layer:u8,pub original:Digest,pub canonical:Digest,pub provenance:Digest,pub versions:[u32;6],pub host:Digest,pub observation:Digest,pub dependencies:Digest,pub machine_bytes:Option<(Digest,Digest,Digest)>}
+    struct SubjectRecord {
+        pub id:Digest,pub entry:Pc,pub machine:u8,pub abi:Digest,pub layer:u8,
+        pub canonical_memory:bool,pub canonical_control_targets:bool,pub assume_default_mxcsr:bool,
+        pub original:Digest,pub canonical:Digest,pub provenance:Digest,pub versions:[u32;6],
+        pub host:Digest,pub observation:Digest,pub dependencies:Digest,pub machine_bytes:Option<(Digest,Digest,Digest)>
+    }
     struct ClaimRecord {
         pub id:Digest, pub subject:Digest, pub model:Digest, pub domain:Domain,
         pub guards:Vec<Expression>, pub observation:ObservationRecord,

@@ -37,13 +37,36 @@ fn lift(kind: MachineKind, raw: &[u8], base: u64, code: &[u8], entry: Address) -
     Ok(Program::mapped(
         kind,
         abi,
-        &arch_x86::assume_canonical_memory_and_control_targets(),
+        &ir_image::elf::proof_lifter(false),
         entry.pc,
         (raw, base, code),
         entry,
         &starts,
     )?)
 }
+fn check_frame(kind: &str, image: &Path, package: &Path, entry: Address, displacement: i64) -> Result<()> {
+    let input = package.with_extension("frame.json");
+    let run = |offset: i64| -> Result<_> {
+        fs::write(&input, serde_json::to_vec(&serde_json::json!({
+            (kind): image, "receipts_dir": package, "entries": [entry.pc],
+            "bounds": [{"entry": entry.pc, "base_reg": arch_common::registers::x86::RSP.0,
+                "displacement": offset, "len": 1}]
+        }))?)?;
+        Ok(invoke(&["proof", "frame", "--input", path_arg(&input), "--format", "json"]))
+    };
+    let out = run(displacement)?;
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["verdict"], "checked", "{report}");
+    assert_eq!(report["destination"], "Transient");
+    if kind == "pe" {
+        // The PE helper commits one byte in the caller's home area.
+        let missed = run(displacement + 1)?;
+        assert!(!missed.status.success() && String::from_utf8_lossy(&missed.stderr).contains("Overlap"), "{missed:?}");
+    }
+    Ok(())
+}
+
 fn fixed(v: u64) -> WordInit {
     WordInit::Fixed(Bits::from_u64(Width::B64, v))
 }
@@ -58,6 +81,27 @@ fn stack(base: u64, token: u64) -> Region {
     bytes.extend(token.to_le_bytes().map(Byte::fixed));
     ram(base, bytes)
 }
+#[test]
+fn noncanonical_ret_traps_before_advancing_rsp_and_keeps_the_slot_write() -> Result<()> {
+    use ir_sat::equiv::{ObservationKind, RamExit};
+    let body = |token: u64| -> Result<Program> {
+        let mut bytes = vec![0xbc, 0, 0x80, 0, 0, 0x48, 0xb8];
+        bytes.extend(token.to_le_bytes());
+        bytes.extend([0x48, 0x89, 0x04, 0x24, 0xc3]);
+        lift(SYSV, &bytes, 0x1000, &bytes, at(0x1000))
+    };
+    let bad = body(1 << 47)?;
+    let good = body(0x4000)?;
+    let w = verify_ram_equivalence(bad.original().function(), good.original().function(),
+        &RamContract::default(), RamLimits::default())?.ok_or("lost RET exception")?;
+    assert_eq!(w.left.exit, RamExit::Trap(arch_x86::GP));
+    assert_eq!(w.left.events, [(ObservationKind::Trap(arch_x86::GP), None)]);
+    assert_eq!(w.left.registers[&arch_common::registers::x86::RSP].low_u64(), 0x8000);
+    assert_eq!(w.left.memory[&0x8005], 0x80);
+    assert_eq!(w.right.exit, RamExit::IndirectJump(at(0x4000)));
+    Ok(())
+}
+
 #[test]
 fn invalid_entry_precedes_callee_fault_but_not_faulting_call_setup() -> Result<(),String> {
     let execute = |sp:u32| -> Result<_,String> {
@@ -141,6 +185,20 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
     bad_sp:
         ret $8
         .size bad_sp,.-bad_sp
+        .type wrapper,@function
+    wrapper:
+        lea -8(%rsp),%rsp
+        call leaf
+        lea 8(%rsp),%rsp
+        ret
+        .size wrapper,.-wrapper
+        .type sse_leaf,@function
+    sse_leaf:
+        mov $42,%eax
+        pxor %xmm0,%xmm0
+        cvtsi2ss %eax,%xmm0
+        ret
+        .size sse_leaf,.-sse_leaf
     "#
         ),
     )?;
@@ -182,12 +240,16 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
     let helper = program("helper")?;
     let helper_entry = helper.entry();
     let inner = helper_entry.pc + 10;
+    let leaf = program("leaf")?;
+    let leaf_entry = leaf.entry();
     let leaf = Request::verification(
-        program("leaf")?,
+        leaf,
         parse("fn @leaf() -> bv64 { entry: ret 42:bv64 }")?,
         Contract {
             binary_exit: BinaryExit::Indirect(at(inner)),
-            registers: [(arch_common::registers::x86::RSP, fixed(0x7fe8))].into(),
+            registers: [(arch_common::registers::x86::RSP, fixed(0x7fe8)),
+                (arch_common::registers::x86::RIP, WordInit::Full(Width::B64)),
+                (RegId(0), WordInit::Full(Width::B64))].into(),
             regions: vec![ram(0x7fe8, inner.to_le_bytes().map(Byte::fixed).into())],
             outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
             ..Default::default()
@@ -219,6 +281,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
             .any(|d| d.applied.is_some() && d.target == helper_entry)
     );
     if name == "original" {
+        check_frame("elf", &path, &package, leaf_entry, 0)?;
         let interface = dir.join("contract.json");
         let spec = dir.join("empty.ir");
         fs::write(
@@ -270,6 +333,56 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
             "exact-total",
         ]);
         assert!(verify.status.success(), "{verify:?}");
+        let conditional = dir.join("mxcsr");
+        let nested = dir.join("mxcsr-nested");
+        let sse = dir.join("mxcsr-sse");
+        for (symbol, export) in [("leaf", &conditional), ("sse_leaf", &sse), ("wrapper", &nested)] {
+            let mut args = vec!["verify", "--elf", path_arg(&path), "--symbol", symbol,
+                "--spec", path_arg(&spec), "--contract", path_arg(&interface), "--assume-default-mxcsr",
+                "--export-summary", path_arg(export), "--format", "json", "--require", "exact-total"];
+            if symbol == "wrapper" {
+                // A call, unlike the leaf, needs an explicit outgoing stack
+                // area and an entry width for the result produced by the callee.
+                let mut contract: serde_json::Value = serde_json::from_slice(&fs::read(&interface)?)?;
+                contract["registers"] = serde_json::json!([{"id":0,"init":{"range":{"width":64,"lo":0,"hi":"0xffffffffffffffff"}}}]);
+                contract["regions"] = serde_json::json!([{"base":{"entry_sp":-16},"kind":"ram","bytes":[{"fill":{"count":16,"value":0,"free":255}}]}]);
+                fs::write(&interface, serde_json::to_vec(&contract)?)?;
+                args.extend(["--callee-summary", path_arg(&conditional)]);
+            }
+            let out = invoke(&args);
+            assert!(out.status.success(), "{out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(report["premises"], "Conditional", "{report}");
+            assert!(report["mxcsr_premise"].as_str().is_some_and(|s| s.contains("MXCSR")));
+            let nodes = report["proof_dag"]["nodes"].as_array().ok_or("missing proof DAG")?;
+            assert_eq!(nodes.len(), if symbol == "wrapper" { 2 } else { 1 });
+            for node in nodes {
+                assert_eq!(node["premises"], "Conditional");
+                assert_eq!(node["premise_ids"], report["premise_ids"]);
+                assert_eq!(node["mxcsr_premise"], report["mxcsr_premise"]);
+            }
+        }
+        use ir_workbench::claim::receipts::Session;
+        let admitted = ir_image::admit(ir_image::ImageSource::Elf(&raw), Default::default(), Default::default())?;
+        let scalar = dir.join("scalar");
+        let open = |dir: &Path, policy| Session::load(dir, &admitted, Some(&raw), None, policy);
+        let closed = open(&scalar, false)?;
+        let assumed = open(&conditional, true)?;
+        assert_ne!(closed.plan().roots(), assumed.plan().roots());
+        open(&nested, true)?;
+        open(&sse, true)?;
+        let out = invoke(&["compare", "--left-elf", path_arg(&path), "--left-symbol", "wrapper",
+            "--right-elf", path_arg(&path), "--right-symbol", "wrapper",
+            "--left-receipts", path_arg(&conditional), "--right-receipts", path_arg(&conditional),
+            "--private-stack", "rsp:32:16:8", "--assume-default-mxcsr", "--format", "json"]);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["verdict"], "Equivalent");
+        assert_eq!(report["proof"]["premises"], "Conditional");
+        assert!(report["mxcsr_premise"].as_str().is_some_and(|s| s.contains("MXCSR")));
+        for (package, policy) in [(&scalar, true), (&conditional, false), (&nested, false)] {
+            assert!(matches!(open(package, policy), Err(receipt::Refusal::Invalid(reason)) if reason.contains("MXCSR")));
+        }
         let out = invoke(&[
             "check",
             "--elf",
@@ -305,7 +418,7 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
         use ir_workbench::claim::{MachineMemory, MachinePreparation, PreparationError, prepare_machine, receipts::Session};
         let raw = fs::read(&a.path)?;
         let image = ir_image::admit(ir_image::ImageSource::Elf(&raw), Default::default(), Default::default())?;
-        let session = Session::load(&a.package, &image, Some(&raw), None)?;
+        let session = Session::load(&a.package, &image, Some(&raw), None, false)?;
         let (&entry, (_, len)) = image.symbols().functions().iter().find(|(_, (name, _))| name == "compared")
             .ok_or("compared symbol")?;
         fs::write(dir.0.join("manifest.json"), serde_json::json!({
@@ -317,7 +430,7 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
         let mut request = MachinePreparation::new(&memory, entry);
         request.receipts = Some(&session);
         assert!(matches!(prepare_machine(&image, request), Err(PreparationError::Receipt(receipt::Refusal::MappingMismatch))));
-        assert!(Session::load(&a.package, &image, Some(&raw), Some(&project)).is_err());
+        assert!(Session::load(&a.package, &image, Some(&raw), Some(&project), false).is_err());
     }
     for symbol in ["root", "corrupt", "shifted"] {
         let out = invoke(&["compare", "--left-elf", path_arg(&a.path), "--left-symbol", symbol,
@@ -412,17 +525,31 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
         "--contract", path_arg(&contract_path), "--spec", path_arg(&spec_path), "--require", "exact-total",
         "--export-summary", path_arg(&dir.0.join("home-proof"))]);
     assert!(out.status.success(), "{out:?}");
+    let conditional = dir.0.join("home-mxcsr");
+    let out = invoke(&["verify", "--pe", path_arg(&path), "--entry", &format!("{:#x}", IMAGE_BASE + 0x6000),
+        "--contract", path_arg(&contract_path), "--spec", path_arg(&spec_path), "--assume-default-mxcsr",
+        "--export-summary", path_arg(&conditional), "--format", "json"]);
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["premises"], "Conditional");
+    assert_eq!(report["proof_dag"]["nodes"][0]["premises"], "Conditional");
+    let admitted = ir_image::admit(ir_image::ImageSource::Pe(&raw), Default::default(), Default::default())?;
+    use ir_workbench::claim::receipts::Session;
+    Session::load(&conditional, &admitted, Some(&raw), None, true)?;
+    assert!(matches!(Session::load(&conditional, &admitted, Some(&raw), None, false),
+        Err(receipt::Refusal::Invalid(reason)) if reason.contains("MXCSR")));
     let start = file_offset(&raw, 0x6000);
     let token = IMAGE_BASE + 0x100a;
     let mut packages = Vec::new();
     for (kind, name) in [(WIN, "win"), (SYSV, "sysv")] {
         let program = lift(kind, &raw, IMAGE_BASE, &raw[start..start + 6], at(IMAGE_BASE + 0x6000))?;
+        // Frame admission checks the entire Win64 reservation as one mapped span.
+        let mut reservation = Vec::from(token.to_le_bytes().map(Byte::fixed));
+        reservation.resize(40, Byte::ANY);
         let c = Contract {
-            registers: [(arch_common::registers::x86::RSP, fixed(0x7ff8))].into(),
-            regions: vec![
-                ram(0x7ff8, token.to_le_bytes().map(Byte::fixed).into()),
-                ram(0x8000, vec![Byte::ANY; 32]),
-            ],
+            registers: [(arch_common::registers::x86::RSP, fixed(0x7ff8)),
+                (arch_common::registers::x86::RIP, WordInit::Full(Width::B64))].into(),
+            regions: vec![ram(0x7ff8, reservation)],
             outputs: vec![(cell(0x8000), Output::Return(0))],
             binary_exit: BinaryExit::Indirect(at(token)),
             ..Default::default()
@@ -438,6 +565,7 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
         receipt::publish(&package, &[request])?;
         packages.push(package);
     }
+    check_frame("pe", &path, &packages[0], at(IMAGE_BASE + 0x6000), 8)?;
     for (right, status) in packages.iter().zip([0, 2]) {
         let entry = format!("{:#x}", IMAGE_BASE + 0x1000);
         let out = invoke(&[

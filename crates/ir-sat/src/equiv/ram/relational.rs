@@ -63,7 +63,7 @@ fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Res
         e.domain = s.and2(e.domain, room);
         let seven = s.bv_u64(7, 64);
         let top = s.bvadd(sp, seven);
-        if c.canonical_48 {
+        if c.canonical_48 || c.canonical_stack {
             let canonical = canonical_interval(s, lo, top);
             e.domain = s.and2(e.domain, canonical);
         }
@@ -103,7 +103,16 @@ impl<'a> Engine<'a> {
             out.registers = self.initial.keys().zip(&out.registers)
                 .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
             if c.observe != Observe::Ram { out.memory = self.memory; }
-            if c.observe == Observe::Return { out.events.clear(); }
+            if c.observe == Observe::Return {
+                let hidden = self.s.bv_zero(64);
+                for (present, event) in &mut out.events {
+                    let notified = unequal(&mut self.s, event.notification, hidden);
+                    *present = self.s.and2(*present, notified);
+                    event.tag = event.notification;
+                    event.values.clear();
+                    event.ram = self.memory;
+                }
+            }
             Ok::<_, String>(out)
         };
         let [a, b] = starts;
@@ -134,14 +143,16 @@ impl<'a> Engine<'a> {
         if let (Some(a), Some(b)) = (&l.cut, &r.cut) {
             // Even when requests are hidden, the next response ordinal must align.
             if a.events.len() != b.events.len() { bad.push(a.path); }
-            if c.observe != Observe::Return {
-                for (i, (x, y)) in a.events.iter().zip(&b.events).enumerate() {
+            for (i, (x, y)) in a.events.iter().zip(&b.events).enumerate() {
+                let event = if c.observe == Observe::Return {
+                    unequal(s, x.notification, y.notification)
+                } else {
                     let tag = unequal(s, x.tag, y.tag);
                     let args = x.values_differ(s, y);
                     let ram = visible_difference(s, x.ram, y.ram, self.window, &format!("cut_ram{i}"));
-                    let event = s.or(&[tag, args, ram]);
-                    bad.push(s.and2(a.path, event));
-                }
+                    s.or(&[tag, args, ram])
+                };
+                bad.push(s.and2(a.path, event));
             }
         }
         s.or(&bad)

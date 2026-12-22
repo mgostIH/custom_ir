@@ -55,7 +55,7 @@ impl RamHost<'_> {
             Self::Comparison(c, side) => {
                 if c.canonical_48 { host.address = AddressRule::X86Canonical48; }
                 host.fault = FaultPolicy::ObservableFirstAccess;
-                if c.observe == Observe::Return { host.events = EventPolicy::HiddenHost; }
+                if c.observe == Observe::Return { host.events = EventPolicy::TrapNotifications; }
                 if c.observe != Observe::Ram { host.memory = MemoryObservation::None; }
                 host.mapping = ram_mapping(side.image.0, side.table.as_ref().map(|t| (t.base, t.bytes.as_slice())),
                     &c.entry_widths, &c.zero_extend);
@@ -163,6 +163,9 @@ impl RamPlan {
             );
         }
         Ok(Self { bodies, sites })
+    }
+    pub(crate) fn lift_policy(&self) -> arch_common::X86LiftPolicy {
+        self.bodies.programs[&self.root()].lift_policy()
     }
     pub fn original(&self) -> &Function {
         self.bodies.programs[&self.bodies.entry]

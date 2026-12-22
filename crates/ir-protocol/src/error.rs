@@ -28,6 +28,8 @@ pub enum FaultKind {
     Syscall,
     UnmodeledOp,
     Trap(TrapReason),
+    /// OS termination by signal, never a guest architectural exception.
+    Signal(u32),
     MissingRegister(RegId),
     RegisterWidth(RegId),
     ReadOnlyMemory(AddrSpan),

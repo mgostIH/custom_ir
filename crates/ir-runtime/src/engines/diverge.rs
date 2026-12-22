@@ -353,6 +353,16 @@ mod tests {
     }
 
     #[test]
+    fn process_signal_is_not_the_same_numbered_guest_exception() {
+        let gp = recorded(vec![], StopReason::Fault(FaultKind::Trap(ir_protocol::TrapReason::Arch(2))));
+        for signal in [2, 11] {
+            let killed = recorded(vec![], StopReason::Fault(FaultKind::Signal(signal)));
+            assert!(matches!(find_divergence(&killed, &gp),
+                Comparison::Diverged(Divergence { kind: DivergenceKind::TerminalOutcome, .. })));
+        }
+    }
+
+    #[test]
     fn terminal_outcomes_and_asymmetric_limits() {
         let exited = recorded(vec![], StopReason::Exited(0));
         for reason in [StopReason::Exited(1), StopReason::Fault(FaultKind::InvalidAddress)] {

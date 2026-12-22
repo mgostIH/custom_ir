@@ -97,6 +97,95 @@ fn input(site: Site, ordinal: u64, v: u64) -> RecordedReply {
 fn run(b: &OriginalBodies, w: Witness) -> Result<ReplayedRun, Refusal> {
     b.replay(w, None, ReplayLimits::default())
 }
+fn event_bodies(src: &str, policy: EventPolicy) -> OriginalBodies {
+    let d = domain();
+    let mut o = observation(&d);
+    o.host.events = policy;
+    match policy {
+        EventPolicy::Reject | EventPolicy::OrderedStores => {
+            o.host.immutable_write = ImmutableWrite::RejectContractViolation;
+            o.host.fault = FaultPolicy::RequireCompletion;
+            o.host.memory = MemoryObservation::Selected;
+        }
+        EventPolicy::HiddenHost => {
+            o.host.immutable_write = ImmutableWrite::IgnoreCoveredBytes;
+            o.host.fault = FaultPolicy::NormalExecutions;
+            o.host.memory = MemoryObservation::None;
+        }
+        EventPolicy::TrapNotifications => o.host.memory = MemoryObservation::None,
+        EventPolicy::OrderedHost => (),
+    }
+    OriginalBodies::new(at(0), [ir(0, src)], o, d, Precondition::default()).expect("event contract")
+}
+
+#[test]
+fn forbidden_notifications_and_inputs_are_not_silent_transitions() {
+    for policy in [EventPolicy::Reject, EventPolicy::OrderedStores] {
+        let draw = input(Site::Inst(BlockId(0), 0), 0, 9);
+        for (op, reply) in [("trap[2]", None), ("%v:bv8 = read_input[3,bv8]", Some(draw))] {
+            let b = event_bodies(&format!("fn @blocked() -> () {{ entry: {op}\n ret }}"), policy);
+            let mut w = witness(&b, 0);
+            w.replies = reply.into_iter().collect();
+            assert!(matches!(run(&b, w), Err(Refusal::Invalid(e)) if e.contains("host request not permitted")));
+            assert!(matches!(Transition::new(&b).check(), Err(Refusal::UnsupportedOperation)));
+        }
+    }
+}
+
+#[test]
+fn hidden_events_still_advance_host_ordinals_without_consuming_trap_replies() -> Result<(), Refusal> {
+    use ir_core::ast::TrapReason::Arch;
+    use ir_sat::equiv::ObservationKind::{ReadInput, Trap};
+    let draw = "%first:bv8 = read_input[3,bv8]";
+    let program = |prefix: &str| format!("fn @draw() -> () {{ entry:
+        {prefix}
+        %last:bv8 = read_input[3,bv8]
+        write_reg[0,bv8] %last
+        ret }}");
+    let prefix = format!("{draw}\n trap[2]");
+    for policy in [EventPolicy::OrderedHost, EventPolicy::TrapNotifications, EventPolicy::HiddenHost] {
+        let b = event_bodies(&program(&prefix), policy);
+        let mut w = witness(&b, 0);
+        w.replies = Box::new([input(Site::Inst(BlockId(0), 0), 0, 11), input(Site::Inst(BlockId(0), 2), 2, 22)]);
+        let result = run(&b, w.clone())?;
+        assert_eq!(result.observation().registers[&RegId(0)], byte(22));
+        let events: Vec<_> = result.observation().events.iter().map(|e| (e.key.ordinal, e.request)).collect();
+        let input = ReadInput(3, Width::B8);
+        let trap = Trap(Arch(2));
+        if policy == EventPolicy::OrderedHost {
+            assert_eq!(events, [(0, input), (1, trap), (2, input)]);
+        } else if policy == EventPolicy::TrapNotifications {
+            assert_eq!(events, [(1, trap)]);
+        } else {
+            assert!(events.is_empty());
+        }
+        w.replies[1].key.ordinal = 1;
+        assert!(matches!(run(&b, w), Err(Refusal::Invalid(e)) if e.contains("reply occurrence mismatch")));
+
+        let compare = |prefix: &str| Transition::new(&b).check_model(ir(0, &program(prefix)).original());
+        // A hidden read's source is not observable. The second read is still
+        // coupled by its host ordinal, independent of the visible event count.
+        let mismatch = Err(Refusal::UnavailableProof);
+        let changed_read = compare(&prefix.replace("[3,bv8]", "[4,bv8]"));
+        let changed_trap = compare(&prefix.replace("trap[2]", "trap[3]"));
+        let moved_trap = compare(&format!("trap[2]\n {draw}"));
+        if policy == EventPolicy::OrderedHost {
+            assert_eq!(changed_read, mismatch);
+        } else {
+            changed_read?;
+        }
+        if policy == EventPolicy::HiddenHost {
+            changed_trap?;
+            moved_trap?;
+        } else {
+            assert_eq!(changed_trap, mismatch);
+            assert_eq!(moved_trap, mismatch);
+        }
+        assert_eq!(compare(draw), mismatch);
+    }
+    Ok(())
+}
+
 const CALLER: &str = "fn @root() -> (bv8,bv8,bv8) { entry:
   %live:bv8 = read_reg[0,bv8]
   call 0:bv32, 4:bv64, next(%live)

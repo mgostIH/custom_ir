@@ -5,6 +5,9 @@ use ir_core::ast::Width;
 use sat_smt::{Term, Terms};
 
 impl PremiseId {
+    pub fn default_mxcsr() -> Self {
+        Self(default_mxcsr_key())
+    }
     pub fn declaration(a: &Axiom) -> Self {
         Self(premise_key(a))
     }

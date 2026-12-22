@@ -95,6 +95,8 @@ pub(super) struct State {
     pub regs: Bank,
     pub ram: Term,
     pub accesses: Vec<Touch>,
+    /// Includes hidden requests and notifications, never memory stores.
+    pub(super) host_ordinal: usize,
     pub(super) events: Vec<Event>,
 }
 #[derive(Clone, Copy)]
@@ -106,6 +108,7 @@ pub(super) struct Touch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Kind {
     Store(Access),
+    Trap { ordinal: usize, reason: TrapReason },
     Input(u32, Width),
 }
 #[derive(Clone)]
@@ -257,6 +260,7 @@ impl<'a> Engine<'a> {
             regs,
             ram: self.s.declare_array("entry_ram", 64, 8),
             accesses: vec![],
+            host_ordinal: 0,
             events: vec![],
         };
         st.path = self.domain(&st, d)?;

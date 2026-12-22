@@ -180,6 +180,7 @@ impl Context<'_> {
     fn fault(&self, fault: FaultKind) -> impl Display {
         fmt::from_fn(move |f| match fault {
             FaultKind::Trap(reason) => write!(f, "trap: {reason}"),
+            FaultKind::Signal(signal) => write!(f, "signal {signal}"),
             FaultKind::MissingRegister(r) => write!(f, "missing register {}", name(self.arch, r)),
             FaultKind::RegisterWidth(r) => write!(f, "wrong register width for {}", name(self.arch, r)),
             FaultKind::ReadOnlyMemory(s) => write!(f, "read-only memory {}", span(s)),

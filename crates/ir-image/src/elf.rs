@@ -42,7 +42,13 @@ fn abi_typeinfo_vtable(name: &str) -> bool {
 /// Short form of the opt-in assumption in an ELF report header.
 pub const DEFAULT_MXCSR_NOTE: &str = " (assumes default MXCSR controls)";
 
-pub fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
+/// Proof subjects retain data and control canonicality checks, including RET.
+pub fn proof_lifter(assume_default_mxcsr: bool) -> arch_x86::AnalysisView {
+    let view = arch_x86::AnalysisView::LOSSLESS;
+    if assume_default_mxcsr { view.and_default_mxcsr() } else { view }
+}
+
+pub fn analysis_lifter(assume_default_mxcsr: bool) -> arch_x86::AnalysisView {
     let view = arch_x86::assume_canonical_memory_and_control_targets();
     if assume_default_mxcsr { view.and_default_mxcsr() } else { view }
 }

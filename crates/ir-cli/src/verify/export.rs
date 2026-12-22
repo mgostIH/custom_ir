@@ -95,9 +95,10 @@ pub(super) fn prepare_x86(
     raw: &[u8],
     entry: Address,
     dir: Option<&Path>,
+    mxcsr: bool,
     budget: usize,
 ) -> Result<Prepared, Refusal> {
-    let lift = |at| x86_program(image, raw, at, false, budget);
+    let lift = |at| x86_program(image, raw, at, mxcsr, budget);
     let program = lift(entry)?;
     let (dependencies, admitted) = if let Some(dir) = dir {
         let requests = receipt::proposals(dir, &program, lift)?;
@@ -118,9 +119,10 @@ pub(super) fn prepare_pe(
     raw: &[u8],
     entry: Address,
     dir: Option<&Path>,
+    mxcsr: bool,
     budget: usize,
 ) -> Result<Prepared, Refusal> {
-    let lift = |at| pe_program(image, raw, at, false, budget);
+    let lift = |at| pe_program(image, raw, at, mxcsr, budget);
     let program = lift(entry)?;
     let (dependencies, admitted) = if let Some(dir) = dir {
         let requests = receipt::proposals(dir, &program, lift)?;

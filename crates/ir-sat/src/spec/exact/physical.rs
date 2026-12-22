@@ -258,14 +258,19 @@ impl Engine<'_> {
             (s.sext(address, 32), s.tt())
         } else { (s.zext(address, 64 - w), s.tt()) };
         let aligned = s.aligned(cpu, u64::from(access.align));
-        let represented = represented(s, cpu, rule);
+        let representable = represented(s, cpu, rule);
         let p = if bus == Bus::Gba {
             let mask = s.bv_u64(!(len as u64 - 1), 64);
             s.bvand(cpu, mask)
         } else { cpu };
         let last = add(s, p, len as u64 - 1);
         let room = s.bvule(p, last);
-        result.valid = s.and(&[fits, aligned, represented, room]);
+        result.valid = s.and(&[fits, aligned, representable, room]);
+        if rule == AddressRule::X86Canonical48 && len > 1 {
+            // A successful transfer cannot straddle the canonical hole.
+            let end_ok = represented(s, last, rule);
+            result.valid = s.and2(result.valid, end_ok);
+        }
         let mut mmio = none;
         let index = self.coordinates.index(s, p);
         if producer && let Some(x) = self.pending_byte {

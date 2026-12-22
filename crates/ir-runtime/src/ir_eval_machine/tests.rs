@@ -271,6 +271,19 @@ fn changing_rip_selects_a_new_unit_without_running_the_old_body() {
 }
 
 #[test]
+fn guest_exception_is_not_a_signal_and_notification_is_not_an_exit() {
+    let gp = TrapReason::Arch(2);
+    let notify = Inst { op: Op::Trap(gp), results: vec![], args: vec![] };
+    let body = program(vec![notify, write_inst(DATA, n(Width::B64, 17))], Term::TrapExit(gp));
+    let mut m = IrEvalMachine::new(contract(), (&body, &*FLAT), initial(ENTRY)).expect("machine");
+    let reason = m.run(RunUntil::Exit).expect("architectural trap").reason;
+    assert_eq!(reason, StopReason::Fault(FaultKind::Trap(gp)));
+    assert_ne!(reason, StopReason::Fault(FaultKind::Signal(2)));
+    let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] };
+    assert_eq!(m.snapshot(&query).expect("committed state").mem.read_exact(DATA, 8), Ok(17u64.to_le_bytes().to_vec()));
+}
+
+#[test]
 fn syscall_and_host_io_are_explicit_execution_boundaries() {
     let c = contract();
     let system = lifter(c.target).lift(Window { address: ENTRY.into(), bytes: &[0x0f, 0x05] }).expect("syscall provenance");

@@ -197,6 +197,8 @@ pub struct MachinePreparation<'i, 's> {
     pub ordinary_ram: bool,
     pub aligned: bool,
     pub mxcsr: bool,
+    /// Retain the architectural canonical-address guards for comparison.
+    pub include_exceptions: bool,
     pub inline_depth: usize,
     pub observe: CommitPoint,
     pub trampolines: bool,
@@ -224,6 +226,7 @@ impl<'i> MachinePreparation<'i, '_> {
             ordinary_ram: false,
             aligned: false,
             mxcsr: false,
+            include_exceptions: false,
             inline_depth: 0,
             observe: CommitPoint::Exit,
             trampolines: false,
@@ -286,7 +289,11 @@ pub(super) fn prepare<'i>(
                 })?
             }
             ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
-                let lifter = ir_image::elf::analysis_lifter(r.mxcsr);
+                let lifter = if r.include_exceptions || r.receipts.is_some() {
+                    ir_image::elf::proof_lifter(r.mxcsr)
+                } else {
+                    ir_image::elf::analysis_lifter(r.mxcsr)
+                };
                 let restricted = project.filter(|p| !p.manifest.code.is_empty());
                 discover_body(r, audit, |root, at| {
                     if restricted.is_some_and(|p| !p.admits_code(at, 1)) {
@@ -383,6 +390,8 @@ pub(super) fn prepare<'i>(
         premises: vec![],
         aligned: r.aligned,
         mxcsr: r.mxcsr,
+        canonical_inputs: matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
+            && !r.include_exceptions && r.receipts.is_none(),
     })
 }
 

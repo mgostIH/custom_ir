@@ -93,6 +93,7 @@ fn observable_difference(
             // Source coordinates certify each run, but are not an externally
             // observable difference between two implementations.
             x.request != y.request
+                || x.key.ordinal != y.key.ordinal
                 || x.payload != y.payload
                 || x.registers != y.registers
                 || !same_ram(&x.memory, &y.memory, default)

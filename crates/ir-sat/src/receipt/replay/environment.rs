@@ -14,6 +14,8 @@ pub(super) struct Environment<'a> {
     hidden: Range<u64>,
     replies: &'a [RecordedReply],
     pub(super) cursor: usize,
+    // Notifications advance the host ordinal without consuming a reply.
+    ordinal: u64,
     pub(super) site: Site,
     pub(super) path: Vec<CallOccurrence>,
     pub(super) trace: ReplayTrace,
@@ -278,6 +280,7 @@ impl<'a> Environment<'a> {
             hidden,
             replies,
             cursor: 0,
+            ordinal: 0,
             site: Site::Term(BlockId(0)),
             path: Vec::new(),
             trace,
@@ -604,14 +607,9 @@ impl<'a> Environment<'a> {
         memory
     }
     fn request(&mut self, kind: Kind, payload: Option<&Bits>) -> Result<Option<Bits>, String> {
-        if !matches!(
-            self.host().events,
-            EventPolicy::OrderedHost | EventPolicy::HiddenHost
-        ) {
-            return Err("host request not permitted".into());
-        }
+        let visible = HostEvent::Request.visible(self.host().events).ok_or("host request not permitted")?;
         let record = self.replies.get(self.cursor).ok_or("missing reply")?;
-        if record.key.ordinal != self.cursor as u64
+        if record.key.ordinal != self.ordinal
             || record.key.site != self.site
             || record.key.invocation.0.as_ref() != self.path
         {
@@ -633,7 +631,7 @@ impl<'a> Environment<'a> {
             }
             _ => return Err("reply does not match request".into()),
         };
-        if self.host().events == EventPolicy::OrderedHost {
+        if visible {
             self.events.push(ConcreteEvent {
                 key: record.key.clone(),
                 request: kind,
@@ -652,6 +650,7 @@ impl<'a> Environment<'a> {
         }
         self.trace.response(value, registers);
         self.cursor += 1;
+        self.ordinal += 1;
         Ok(value.cloned())
     }
     pub(super) fn observe(
@@ -740,8 +739,28 @@ impl MachineEnv for Environment<'_> {
             Event::DeviceRead(id, w) => self.request(Kind::DeviceRead(id, w), None),
             Event::DeviceWrite(id, v) => self.request(Kind::DeviceWrite(id, v.width()), Some(v)),
             Event::Barrier(k) => self.request(Kind::Barrier(k), None),
-            Event::Trap(TrapReason::Unimplemented) => Err("unimplemented guest operation".into()),
-            Event::Trap(_) => Ok(None), // notification; only a terminal transfer stops the machine
+            Event::Trap(reason @ TrapReason::Arch(_)) => {
+                if HostEvent::Notification.visible(self.host().events).ok_or("host request not permitted")? {
+                    self.events.push(ConcreteEvent {
+                        key: EventKey {
+                            invocation: InvocationPath(self.path.clone().into()),
+                            site: self.site,
+                            ordinal: self.ordinal,
+                        },
+                        request: Kind::Trap(reason),
+                        payload: None,
+                        registers: BTreeMap::new(),
+                        memory: if self.host().memory == MemoryObservation::PublicAtEventsAndFinal {
+                            self.public_memory()
+                        } else {
+                            Arc::default()
+                        },
+                    });
+                }
+                self.ordinal += 1;
+                Ok(None)
+            }
+            Event::Trap(_) => Err("unsupported synthetic trap notification".into()),
         }
     }
 }

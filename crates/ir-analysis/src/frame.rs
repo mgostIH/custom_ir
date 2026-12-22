@@ -46,9 +46,9 @@ pub fn has_stack_return(abi: &Abi<'_>) -> bool {
         && matches!(abi.return_address, ReturnAddress::Stack { .. })
 }
 
-/// A leaf receipt must return through the intact entry slot on every exit and
-/// advance SP by precisely its ABI return adjustment. Do not rely on the
-/// private-frame no-alias assumption to establish either property.
+/// Check the stack effect on every normal leaf exit without any private-frame
+/// no-alias assumption. Architectural exceptions are not returns: the caller
+/// must separately prove completion on its domain. Synthetic exits stay open.
 pub fn check_stack_return(body: &Function, abi: &Abi<'_>) -> Result<Frame, String> {
     if !has_stack_return(abi) {
         return Err("unsupported stack-return ABI".into());
@@ -60,8 +60,9 @@ pub fn check_stack_return(body: &Function, abi: &Abi<'_>) -> Result<Frame, Strin
     if body.blocks.iter().enumerate().any(|(i, b)| match b.term {
         Term::Jump(_) | Term::BranchIf { .. } => false,
         Term::IndirectJump { .. } => !frame.machine_returns.contains_key(&BlockId(i as u32)),
+        Term::TrapExit(TrapReason::Arch(_)) => false,
         Term::Return(_) | Term::Call { .. } | Term::TrapExit(_) => true,
-    }) || frame.exit_sp != Some(i64::from(abi.call_return_stack_adjust)) {
+    }) || frame.machine_returns.is_empty() || frame.exit_sp != Some(i64::from(abi.call_return_stack_adjust)) {
         return Err(format!("not every exit returns through the entry slot with SP = entry SP + {}", abi.call_return_stack_adjust));
     }
     Ok(frame)

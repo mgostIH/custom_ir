@@ -69,7 +69,7 @@ pub struct AnalysisView {
 }
 
 impl AnalysisView {
-    const LOSSLESS: Self = Self {
+    pub const LOSSLESS: Self = Self {
         canonical_memory: false,
         canonical_control_targets: false,
         default_mxcsr: false,
@@ -119,6 +119,14 @@ impl Lifter for X86 {
 }
 
 impl Lifter for AnalysisView {
+    fn x86_policy(&self) -> arch_common::X86LiftPolicy {
+        arch_common::X86LiftPolicy {
+            canonical_memory: self.canonical_memory,
+            canonical_control_targets: self.canonical_control_targets,
+            default_mxcsr: self.default_mxcsr,
+        }
+    }
+
     fn register(&self, id: RegId) -> Option<RegDesc> {
         X86.register(id)
     }

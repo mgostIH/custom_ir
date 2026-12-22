@@ -40,7 +40,7 @@ fn exact_header_and_x86_register_order() {
     let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), RFLAGS];
     let message = Message::Snapshot(StateQuery { regs: regs.to_vec(), mem_spans: vec![] });
     let bytes = encode(&message);
-    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 5, 2, 0, 0, 44, 0, 0, 0]);
+    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 6, 2, 0, 0, 44, 0, 0, 0]);
     assert_eq!(bytes[12..16], [18, 0, 0, 0]);
     assert_eq!(bytes[16..52].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
     let Some(Message::Snapshot(query)) = read_message(&mut bytes.as_slice(), ARCH).expect("decode") else { panic!("snapshot frame"); };
@@ -50,11 +50,11 @@ fn exact_header_and_x86_register_order() {
 }
 
 #[test]
-fn version_four_is_rejected_without_consuming_the_body() {
+fn version_five_is_rejected_without_consuming_the_body() {
     let mut bytes = frame(0x01, &[0xff; 29]);
-    bytes[4] = 4;
+    bytes[4] = 5;
     let mut input = bytes.as_slice();
-    assert!(matches!(read_message(&mut input, ARCH), Err(RuntimeError::Protocol(ProtocolError::WrongVersion(4)))));
+    assert!(matches!(read_message(&mut input, ARCH), Err(RuntimeError::Protocol(ProtocolError::WrongVersion(5)))));
     assert_eq!(input, &bytes[HEADER_BYTES..]);
 }
 
@@ -67,7 +67,7 @@ fn hello_and_image_require_a_bound_profile_triple() {
     let response = encode(&Message::HelloResponse {
         contract: image, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![],
     });
-    assert_eq!(&hello[..15], b"IRPB\x05\x01\0\0\x1f\0\0\0\x01\x01\x01");
+    assert_eq!(&hello[..15], b"IRPB\x06\x01\0\0\x1f\0\0\0\x01\x01\x01");
     for (isa, format, abi, tags) in [
         (Isa::X86_64, BinaryFormat::Elf, AbiId::SysV, [1, 1, 1]),
         (Isa::X86_64, BinaryFormat::Pe, AbiId::Win64, [1, 2, 2]),
@@ -519,7 +519,7 @@ fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
         ..StateDelta::default()
     };
     let wire = encode(&Message::Apply(delta.clone()));
-    assert_eq!(wire[4], 5);
+    assert_eq!(wire[4], 6);
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::Apply(got) if got == delta));
 
@@ -541,7 +541,24 @@ fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
 }
 
 #[test]
-fn interrupt_boundary_round_trips_in_v5() {
+fn signal_and_architectural_fault_use_distinct_wire_tags() {
+    let round_trip = |fault| {
+        let report = StopReport {
+            location: TargetAddr::Module(ENTRY), epoch: Epoch(1),
+            reason: StopReason::Fault(fault), steps: 1,
+        };
+        let wire = encode(&Message::RunResponse(report));
+        let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &contract()).expect("decode");
+        assert!(matches!(decoded, Some(Message::RunResponse(got)) if got == report));
+        wire
+    };
+    let signal = round_trip(crate::FaultKind::Signal(2));
+    let gp = round_trip(crate::FaultKind::Trap(crate::TrapReason::Arch(2)));
+    assert_ne!(signal, gp);
+}
+
+#[test]
+fn interrupt_boundary_round_trips_in_v6() {
     let image = contract();
     let loc = TargetAddr::Module(ENTRY);
     let report = StopReport {
@@ -551,7 +568,7 @@ fn interrupt_boundary_round_trips_in_v5() {
         steps: 12,
     };
     let wire = encode(&Message::RunResponse(report));
-    assert_eq!(wire[4], 5);
+    assert_eq!(wire[4], 6);
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::RunResponse(got) if got == report));
 }

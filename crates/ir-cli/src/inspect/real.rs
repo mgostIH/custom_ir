@@ -165,7 +165,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
             resources: None,
         }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
         if r.is_ok() && let Some(receipts) = receipts {
-            let session = crate::check::Session::load(receipts, &loaded, None, options.project.as_ref())
+            let session = crate::check::Session::load(receipts, &loaded, None, options.project.as_ref(), false)
                 .map_err(|e| format!("receipt admission failed: {e}"))?;
             session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
         }

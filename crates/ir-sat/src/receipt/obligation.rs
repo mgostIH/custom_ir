@@ -258,6 +258,9 @@ impl<'a> Task<'a> {
             }
         }
         premises.extend(own);
+        if r.program.lift_policy().default_mxcsr {
+            premises.insert(PremiseId::default_mxcsr());
+        }
         let subject = Subject::new(
             &r.program,
             &observation,

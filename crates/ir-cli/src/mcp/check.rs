@@ -83,6 +83,7 @@ impl Check {
             ordinary_ram: self.ram,
             aligned: self.assume_aligned_loads,
             mxcsr: self.assume_default_mxcsr,
+            include_exceptions: false,
             require_reachable: self.require_reachable,
             synthesize: self.synthesize,
         }

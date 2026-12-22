@@ -561,7 +561,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    tool(name, "Start a persistent interactive runtime session over IRPB v5 using the startup-bound executable and default colocated adapter.",
+    tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable and default colocated adapter.",
         json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0},"timeout_ms":count(MAX_TIMEOUT_MS)}),
         &[])
 }

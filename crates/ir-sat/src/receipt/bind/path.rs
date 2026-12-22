@@ -74,6 +74,10 @@ impl Plan {
             }
         }
         for b in &mut f.blocks {
+            // Path queries project normal execution. Appending reads after a
+            // terminal notification would turn it into an apparent callback
+            // with a live continuation for frame/escape recovery.
+            if matches!(b.term, Exit::TrapExit(_)) { continue; }
             for &r in &observed {
                 let width = *machine.registers.get(&r).ok_or(Refusal::AbiMismatch)?;
                 next = next.checked_add(1).ok_or(Refusal::Budget("register observations"))?;
@@ -148,6 +152,13 @@ impl Plan {
     }
 }
 
+// A guard with one such successor cannot distinguish two normal paths.
+// Do not use this exception for synthetic exits or a resumable notification.
+fn trap_sink(b: &ir_core::ast::Block) -> bool {
+    use ir_core::ast::TrapReason::Arch;
+    matches!(b.term, Exit::TrapExit(Arch(_))) && b.insts.iter().all(|i| matches!(i.op, Op::Trap(Arch(_))))
+}
+
 // A structural two-run proof. Couple the variable entry registers; fixed
 // proof-point registers and ALL loads may differ. If no branch or observed
 // predicate argument can distinguish the runs, a normal path in the consumer
@@ -190,12 +201,15 @@ fn transport(p: &Program, d: &wire::Domain, predicate: &Predicate) -> Result<(),
                         if dependent { dirty.insert(reg); } else { dirty.remove(&reg); }
                         false
                     }
+                    Op::Trap(ir_core::ast::TrapReason::Arch(_)) if trap_sink(b) => false,
                     Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Observe(_) | Op::Fp(_) | Op::Trap(_) => return Err(Refusal::UnsupportedOperation),
                     Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::WriteMem(_) => dependent,
                 };
                 if unknown { values.extend(i.results.iter().map(|r| r.id)); }
             }
-            if matches!(&b.term, Exit::BranchIf { cond, .. } if tainted(cond, &values)) {
+            if matches!(&b.term, Exit::BranchIf { cond, .. } if tainted(cond, &values))
+                && !b.term.edges().any(|e| trap_sink(&f.blocks[e.block.0 as usize]))
+            {
                 return Err(Refusal::UnprovedGuard);
             }
             // Every unbound call is excluded by the checked completion proof;
@@ -254,6 +268,7 @@ fn closed_control(bodies: &OriginalBodies, invocation: &Invocation, bindings: &B
         } else { visited.insert(at); None };
         for (i,b) in f.blocks.iter().enumerate() {
             let block = BlockId(i as u32);
+            if trap_sink(b) { continue; }
             if b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Observe(_))) { return None; }
             match b.term {
                 Exit::Jump(_) | Exit::BranchIf { .. } => (),
@@ -359,7 +374,8 @@ impl PathPlan {
         };
         e.path_host = Some(transition::PathHost { solve: &mut solve, readonly: image.ranges(), reads: vec![], losses: vec![], inputs: vec![], stack: vec![CallOccurrence { site: *site.invocation.site(), occurrence: 0 }] });
         std::mem::swap(&mut e.s, solver);
-        let entry = State { path: state.path, regs: std::mem::take(&mut state.regs), ram: state.ram, accesses: vec![], events: vec![] };
+        let entry = State { path: state.path, regs: std::mem::take(&mut state.regs), ram: state.ram,
+            accesses: vec![], host_ordinal: 0, events: vec![] };
         let result = e.path_application(&self.plan,site, &entry);
         std::mem::swap(&mut e.s, solver);
         let host = e.path_host.take().expect("path host");

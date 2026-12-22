@@ -34,7 +34,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("check", "check_reach check_bounds check_assert check_depends_on", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
     ("check", "", "sink"),
-    ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts ram init-reg"),
+    ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts ram init-reg canonical-inputs assume-default-mxcsr"),
 ];
 
 // A binding is a CLI spelling or spelling:property for a renamed field. List

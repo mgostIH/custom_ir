@@ -586,7 +586,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
     }
     let rows = if is_elf {
         let image = ir_image::elf::Executable::load(&raw, elf_base)?;
-        let lifter = ir_image::elf::analysis_lifter(false);
+        let lifter = ir_image::elf::proof_lifter(false);
         let lift_elf = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
             let len = image
                 .extent(at)
@@ -625,7 +625,7 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         resolve_elf_frames(&raw, elf_base, &frames)?
     } else {
         let image = ir_image::pe::Executable::load(&raw, None)?;
-        let lifter = ir_image::pe::analysis_lifter(false);
+        let lifter = ir_image::elf::proof_lifter(false);
         let lift_pe = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
             let len = image
                 .extent(at)

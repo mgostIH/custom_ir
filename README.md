@@ -66,10 +66,10 @@ graph LR
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), Schema V31 gzipped NDJSON index, QIDX v14 typed `StatsSummary` cache (`IRQIDX\x0e\0`), closed typed `QueryRequest`/`ValidatedQuery` API, optional default-off `checked-frames` SAT frame-preservation feature (enabled only by `ir-cli`) |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
-| `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x05` binary framing/codec (depends only on `arch-common` and `ir-core`) |
+| `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x06` binary framing/codec (depends only on `arch-common` and `ir-core`) |
 | `ir-image` | Verified ELF (including bounded `ir-image::dwarf` notes), PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
 | `ir-workbench` | Sealed machine claims (`ir-workbench::claim`), `evidence` selection/proposals (`custom-ir-proof-propose-v2`), index/trace bridges, and evaluation status |
-| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: branch-aware `EventJournal`, `IrEvalMachine`, `diff_exec`/`find_divergence`, and rollback orchestration over `ir-protocol` (`IRPB\x05`) |
+| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: branch-aware `EventJournal`, `IrEvalMachine`, `diff_exec`/`find_divergence`, and rollback orchestration over `ir-protocol` (`IRPB\x06`) |
 | `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |
 | `ir-mgba-adapter` | Reversible GBA (ARM7TDMI) live observation, watchpoints, key schedules, and savestate/savedata checkpoints over mGBA; the C FFI boundary is isolated in `ffi.rs` and `c/mgba_shim.{h,c}` |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
@@ -145,12 +145,14 @@ site is reached).
 verified L1, not file contents. For closed x86-64 discovery L1 use
 `--left-elf FILE --left-symbol NAME` and corresponding right options, or
 `--left-pe`/`--right-pe`. `--observe return` compares exits, including control
-targets, first memory faults, returned values and selected `--register` cells
-(default: first ABI result for binaries). `events` adds ordered host requests
-and snapshots; `ram` also compares final public RAM. Match inputs by parameter
-position, register ID, byte address and host-read `(ordinal, width)`. For
-relational binary comparison, nonwrapping accesses and near targets must be
-48-bit canonical. Wrapping accesses fault. Loader immutable bytes override
+targets, trap reasons, first memory faults, returned values and selected `--register`
+cells (default: first ABI result for binaries), plus trap notifications in host
+order. A notification continues; a trap exit terminates. `events` adds ordered host
+requests and snapshots; `ram` also compares final public RAM, including writes
+before a trap. Match inputs by parameter position, register ID, byte address and
+host-read `(ordinal, width)`. x86-64 comparisons include architectural exceptions
+by default. `--canonical-inputs` instead requires canonical nonwrapping accesses
+and near targets and cannot be combined with receipts. Loader immutable bytes override
 RAM on each side; stores touching them fault. `--private-stack REG:BYTES:ALIGN`
 hides a frame; `[SP-BYTES, SP+8)` must be nonwrapping, disjoint from both
 immutable images and, for binaries, within one canonical half. Use
@@ -542,7 +544,7 @@ formats — `custom-ir-receipts-v3`, `custom-ir-proof-dag-v3`, and
 obligations, eager CNF/DRAT checks, SMT UNSAT re-verification, exhaustive
 enumeration, and inductive proof DAGs on every reopen). Legacy
 `facts/summaries.jsonl` receipts and hash-only seals are rejected rather than
-upgraded. **Schema V30**, **QIDX v13** (`IRQIDX\x0d\0`), **IRPB v5**, and
+upgraded. **Schema V30**, **QIDX v13** (`IRQIDX\x0d\0`), **IRPB v6**, and
 **`custom-ir-proof-propose-v2`** are clean cutovers with zero legacy shims; static
 `codeptr` frame-assisted crossings are strictly transient and evidence-carrying
 (`observed_vptr_stability = false`) and are explicitly refused for V30
@@ -712,7 +714,9 @@ an import is a direct external edge, and its effects stay unknown. Scalar SSE
 arithmetic requires the default MXCSR controls (exceptions masked, DAZ and FTZ
 off) and otherwise traps as unmodeled; `--assume-default-mxcsr` assumes them
 at every such instruction instead, records the assumption in the header and
-report title, and keeps rounding and sticky flags dynamic. A call preserves
+report title, and keeps rounding and sticky flags dynamic. For `verify` and
+behavioral `compare` on ELF and PE, this makes the proof conditional, including
+nested calls. Reopen receipt packages with the same MXCSR option. A call preserves
 the FS base (the thread pointer), not the GS base.
 
 ```sh

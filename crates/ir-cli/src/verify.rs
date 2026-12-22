@@ -112,6 +112,9 @@ fn execute(
         Check::Differential(_) | Check::Replay { .. } => None,
     };
     proofs::retire(options.callee_summary, [options.export_summary, proof_dir])?;
+    if options.mxcsr {
+        writeln!(out, "Conditional premise: {}", evidence::DEFAULT_MXCSR)?;
+    }
     if proof_dir.is_some() && options.aligned {
         return Err("machine proof packages require the lossless lift".into());
     }
@@ -216,7 +219,7 @@ fn execute(
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
                     let at = stack_return::resolve_entry(&image, entry)?;
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
-                    let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.lift_budget)?;
+                    let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.mxcsr, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
@@ -236,7 +239,7 @@ fn execute(
                         },
                     };
                     writeln!(out, "View: {layer}Win64 PE32+")?;
-                    let prepared = export::prepare_pe(&image, &raw, at, options.callee_summary, options.lift_budget)?;
+                    let prepared = export::prepare_pe(&image, &raw, at, options.callee_summary, options.mxcsr, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
@@ -444,7 +447,7 @@ fn execute(
         };
         let (plan, descriptors) = match &axiom_lift_ctx {
             Some((raw, image)) => {
-                let lift = |at| export::x86_program(image, raw, at, false, options.lift_budget);
+                let lift = |at| export::x86_program(image, raw, at, options.mxcsr, options.lift_budget);
                 crate::proof::load_site_axioms(axioms_path, &prepared.program, image, lift)?
             }
             None => {
@@ -660,7 +663,7 @@ fn execute(
                 let requests = proofs::package(summary, &binary, &spec, &contract, &certificate)?;
                 proofs::publish([options.export_summary, proof_dir], &requests, force_original, out, record)?;
             }
-            let premises: Box<[_]> = contract.calls.iter().flat_map(|calls| calls.premises()).copied().collect();
+            let premises: Box<[_]> = contract.proof_premises().into_iter().collect();
             for id in &premises { writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?; }
             *decision = if total {
                 evidence::VerificationResult::Total((&certificate).into(), premises)

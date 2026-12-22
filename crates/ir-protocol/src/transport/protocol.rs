@@ -1,9 +1,9 @@
-//! # IRPB v5 wire format
+//! # IRPB v6 wire format
 //!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
-//! `5`, `5` message tag, `6..8` flags (`u16`, zero in v5), `8..12` body size
+//! `6`, `5` message tag, `6..8` flags (`u16`, zero in v6), `8..12` body size
 //! (`u32`, at most 16 MiB), then exactly that many body bytes. The message tag
 //! is not repeated in the body. `Error` ends the exchange, not the session;
 //! malformed framing closes the stream. Unknown tags/flags are rejected.
@@ -120,7 +120,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -446,6 +446,7 @@ union!(TrapReason, invalid, { 0 => Unimplemented, 1 => FpSubnormal, 2 => FpRound
 union!(FaultKind, invalid, {
     0 => Syscall, 1 => UnmodeledOp, 2 => Trap(reason), 3 => MissingRegister(reg), 4 => RegisterWidth(reg),
     5 => ReadOnlyMemory(span), 6 => MisalignedMemory(span), 7 => InvalidAddress, 8 => ReturnAddressMismatch,
+    9 => Signal(number),
 });
 union!(TargetAddr, invalid, { 0 => Module(coord), 1 => External { context, addr } });
 union!(Boundary, invalid, { 0 => ExternalCall(target), 1 => ExternalJump(target), 2 => UnmappedCode(target), 3 => HostOp(coord), 4 => Interrupt(target) });

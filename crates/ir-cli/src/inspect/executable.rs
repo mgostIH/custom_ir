@@ -369,7 +369,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 local_tables: Some(local_tables),
             }, elf_listing_decoder(image, &lifter, options, scoped));
             if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref())
+                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }
@@ -445,7 +445,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 }, |root, at| decoder.decode(root, at, purpose))
             };
             if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref())
+                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }

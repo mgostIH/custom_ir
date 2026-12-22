@@ -13,7 +13,8 @@ pub use relational::register_widths;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observe {
-    /// Terminal kind, outputs, selected registers, control target and first fault.
+    /// Terminal kind/reason, outputs, selected registers, control target, first
+    /// fault and architectural notifications at their host ordinals.
     #[default]
     Return,
     /// Also ordered external events and their live public RAM/register snapshots.
@@ -187,9 +188,17 @@ pub struct Contract<'a> {
     /// Entry register values must be zero-extended from this many low bits.
     /// No extension is inferred from a machine ABI or an access width.
     pub zero_extend: BTreeMap<RegId, u16>,
-    /// Nonwrapping accesses and indirect targets must be sign-extended from bit 47.
+    /// Canonical-input domain for specialized lifts: nonwrapping accesses and
+    /// indirect targets must be sign-extended from bit 47. False leaves the
+    /// domain unrestricted: use a lossless lift to compare architectural exceptions.
+    /// This never suppresses a trap already encoded in L1.
     /// An access wrapping the 64-bit address space faults unconditionally.
     pub canonical_48: bool,
+    /// Require just the explicit private stack and return slot to occupy a
+    /// single canonical half, even when comparing exceptions elsewhere.
+    pub canonical_stack: bool,
+    /// Lift assumption for machine bodies without an attached plan.
+    pub assume_default_mxcsr: bool,
     /// Only hides the window from observation, without assuming away any aliases.
     /// SP is aligned, with room for the frame below and eight bytes above; this
     /// whole stack range must be disjoint from both immutable overlays and,
@@ -213,6 +222,7 @@ pub struct Fault {
 
 #[derive(Debug)]
 pub enum Proof {
+    Conditional { premise: crate::receipt::PremiseId, proof: Box<Proof> },
     Complete,
     /// Complete paths after finite expansion; `None` denotes an unchanged side.
     Specialized { residual_blocks: [Option<usize>; 2] },
@@ -237,8 +247,13 @@ pub enum Verdict {
 /// The order within a terminal snapshot is fixed for deterministic diagnostics.
 pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Option<Fault>; 2]) -> Option<String> {
     let (l, r) = (&w.left, &w.right);
-    if c.observe != Observe::Return {
-        for i in 0..l.events.len().max(r.events.len()) {
+    for i in 0..l.events.len().max(r.events.len()) {
+        if c.observe == Observe::Return {
+            let notification = |o: &crate::equiv::RamOutcome| o.events.get(i).and_then(|(kind, _)| {
+                if let crate::equiv::ObservationKind::Trap(reason) = kind { Some(*reason) } else { None }
+            });
+            if notification(l) != notification(r) { return Some(format!("event[{i}].trap")); }
+        } else {
             if l.events.get(i) != r.events.get(i) { return Some(format!("event[{i}]")); }
             let (a, b) = (&l.host_state[&i], &r.host_state[&i]);
             if let Some(id) = a.registers.keys().find(|k| a.registers.get(k) != b.registers.get(k)) {
@@ -255,7 +270,11 @@ pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Op
     {
         return Some(format!("return[{i}]"));
     }
-    if l.exit != r.exit { return Some("exit".into()); }
+    if l.exit != r.exit {
+        return Some(if matches!(l.exit, RamExit::Trap(_)) || matches!(r.exit, RamExit::Trap(_)) {
+            "exit.trap"
+        } else { "exit" }.into());
+    }
     if let Some(id) = c.registers.iter().find(|k| l.registers.get(k) != r.registers.get(k)) {
         return Some(format!("exit.reg{}", id.0));
     }
@@ -268,6 +287,24 @@ pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Op
 /// Indirect jumps are terminal observations in L1. Machine clients must separately
 /// establish closure and identify the jumps as returns before comparing subjects.
 pub fn compare(left: &Function, right: &Function, contract: &Contract, limits: RamLimits) -> Verdict {
+    let mut mxcsr = contract.assume_default_mxcsr;
+    for plan in contract.calls.iter().flatten() {
+        let policy = plan.lift_policy();
+        if !contract.canonical_48 && (policy.canonical_memory || policy.canonical_control_targets) {
+            return Verdict::Unknown { kind: "contract", reason: "exception-inclusive comparison requires retained address guards".into() };
+        }
+        mxcsr |= policy.default_mxcsr;
+    }
+    let verdict = compare_paths(left, right, contract, limits);
+    if mxcsr && let Verdict::Equivalent(proof) = verdict {
+        return Verdict::Equivalent(Proof::Conditional {
+            premise: crate::receipt::PremiseId::default_mxcsr(), proof: Box::new(proof),
+        });
+    }
+    verdict
+}
+
+fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits: RamLimits) -> Verdict {
     let unknown = |kind, reason: String| Verdict::Unknown { kind, reason };
     for side in &contract.sides {
         if let Some(t) = &side.table && (t.bytes.is_empty()

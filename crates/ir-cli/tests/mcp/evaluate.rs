@@ -288,11 +288,17 @@ fn compare_elf_uses_the_loader_for_dynamic_and_folded_reads() {
             "--right-elf",path_text(&path),"--right-entry","0x4013a0","--format","json"]).args(extra).output().expect("CLI");
         serde_json::from_slice::<Value>(&run.stdout).unwrap_or_else(|_| panic!("{run:?}"))
     };
-    let report = compare("0x401380", &[]);
+    let report = compare("0x401380", &["--canonical-inputs"]);
     assert_eq!(report["verdict"], "Equivalent", "{report}");
-    let report = compare("0x401380", &["--left-table","402000:1"]);
+    assert_eq!(report["contract"]["x86_domain"], "canonical_inputs");
+    let report = compare("0x401380", &["--canonical-inputs","--left-table","402000:1"]);
     assert_eq!(report["verdict"], "Equivalent", "{report}");
     let report = compare("0x4013c0", &[]);
+    assert_eq!(report["contract"]["x86_domain"], "exception_inclusive");
+    assert_eq!(report["verdict"], "Divergent", "{report}");
+    assert_eq!(report["left"]["exit"]["kind"], "trap");
+    assert_eq!(report["left"]["exit"]["reason"], "Arch(2)");
+    let report = compare("0x4013c0", &["--canonical-inputs"]);
     assert_eq!(report["blocker"]["kind"], "contract", "{report}");
 }
 

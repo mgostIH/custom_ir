@@ -18,6 +18,7 @@ pub(crate) struct BoundOptions {
     pub ordinary_ram: bool,
     pub aligned: bool,
     pub mxcsr: bool,
+    pub include_exceptions: bool,
     pub require_reachable: bool,
     pub synthesize: bool,
 }
@@ -35,6 +36,7 @@ impl Default for BoundOptions {
             ordinary_ram: false,
             aligned: false,
             mxcsr: false,
+            include_exceptions: false,
             require_reachable: false,
             synthesize: false,
         }

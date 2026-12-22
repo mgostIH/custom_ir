@@ -152,6 +152,9 @@ impl VerificationResult {
     }
 }
 
+pub(crate) const DEFAULT_MXCSR: &str =
+    "MXCSR & !0x603f == 0x1f80 at every modeled SSE operation, including callees; rounding and sticky flags remain dynamic";
+
 pub(super) fn header(options: &Options<'_>) -> Value {
     let (subject, view) = match &options.input {
         Input::Files { guest, spec, contract } => {
@@ -188,6 +191,7 @@ pub(super) fn header(options: &Options<'_>) -> Value {
     json!({"format":wire::REPORT, "subject":subject,
         "view":if options.callee_summary.is_some() { "original_machine_calls" } else { view },
         "aligned_loads":options.aligned, "callee_summary":options.callee_summary,
+        "assume_default_mxcsr":options.mxcsr, "mxcsr_premise":options.mxcsr.then_some(DEFAULT_MXCSR),
         "observation":"contract_outputs_preserved_registers_and_ordered_stores", "artifacts":{}})
 }
 
@@ -319,6 +323,7 @@ pub(crate) fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
 
 pub(crate) fn node<T>(e: &Evidence<T>) -> Value {
     json!({"method":format!("{:?}",e.method()),"proof":hex(e.root().bytes()),
+        "mxcsr_premise":e.premises().contains(&PremiseId::default_mxcsr()).then_some(DEFAULT_MXCSR),
         "premise_ids":e.premises().iter().map(|p|hex(p.key().bytes())).collect::<Vec<_>>(),
         "dependencies":e.dependencies().iter().map(|d|json!({"subject":hex(d.subject.bytes()),"claim":hex(d.claim.bytes()),"proof":hex(d.proof.bytes()),"site":d.site.map(|s|format!("{s:?}"))})).collect::<Vec<_>>(),
         "obligations":e.obligations().iter().map(|o|json!({"id":hex(o.id.key().bytes()),"kind":format!("{:?}",o.kind),"source":o.source.map(|b|b.0),"destination":o.destination.map(|b|b.0),"case":o.case})).collect::<Vec<_>>()})

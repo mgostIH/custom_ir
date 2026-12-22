@@ -1,5 +1,5 @@
 //! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`
-//! and GBA `ir-mgba-adapter`) over `IRPB v5`.
+//! and GBA `ir-mgba-adapter`) over `IRPB v6`.
 //!
 //! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
 //! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
@@ -162,7 +162,7 @@ impl LiveSession {
         })?;
         let completeness = match run {
             Some((until, report)) if report.reason == StopReason::StepLimit => {
-                // IRPB v5 reports a rolled-back projection batch as StepLimit,
+                // IRPB reports a rolled-back projection batch as StepLimit,
                 // even if the last requested step executed and no rows survived.
                 let reason = if self.backend == Backend::Linux
                     && (!self.probes.is_empty() || !matches!(until, RunUntil::Steps(n) if n == report.steps)) {

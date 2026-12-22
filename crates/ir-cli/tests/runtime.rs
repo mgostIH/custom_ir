@@ -541,6 +541,7 @@ int main(int argc, char **argv) {
             case 'v': if (!vfork()) _exit(0); break;
             case 'c': pthread_create(&thread,0,worker,0); break;
             case 'e': execl("/bin/true","true",(char *)0); break;
+            case 'i': signal(SIGINT,SIG_DFL); raise(SIGINT); break;
         }
         return 0;
     }
@@ -553,6 +554,13 @@ int main(int argc, char **argv) {
     check(Command::new("gcc").arg("-pthread").arg(source).arg("-o").arg(&fixture.image).output().expect("signal fixture"));
     let report = report(&mut fixture.cli("probe"));
     assert_eq!(report["stop"]["reason"]["code"], 7, "{report}");
+    let (adapter, mut wire) = fixture.connect(&["interrupt"]);
+    let pid = guest_pid(&adapter);
+    let killed = wire.run(RunUntil::Exit).expect("SIGINT").reason;
+    assert_eq!(killed, StopReason::Fault(ir_protocol::FaultKind::Signal(2)));
+    assert_ne!(killed, StopReason::Fault(ir_protocol::FaultKind::Trap(arch_x86::GP)));
+    drop(wire);
+    reaps(adapter, pid);
     for kind in ["fork", "vfork", "clone", "exec"] {
         let trace = fixture.dir.join(format!("{kind}.json"));
         let stopped = fixture.cli("probe").arg("--trace-out").arg(&trace).args(["--", kind]).output().expect("process-tree stop");

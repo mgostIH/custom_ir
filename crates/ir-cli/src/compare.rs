@@ -19,7 +19,7 @@ Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
        custom-ir compare --left-gba-elf FILE --left-gba-rom FILE --left-symbol NAME --right-gba-elf FILE --right-gba-rom FILE --right-symbol NAME [OPTIONS]
 Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
-Compare supplied L1, canonical x86-64 discovery L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
+Compare supplied L1, x86-64 L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
 Stage 1: independent properties (check host)
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
       Independent check queries with byte RAM, synthesis and required site witnesses.
@@ -29,13 +29,15 @@ Stage 1: independent properties (check host)
       Agreement concerns only this property, not behavioral equivalence.
       DifferentOuterBounds compares enclosures only, not exact reachable ranges.
 Stage 2: relational behavior
-  --left-receipts DIR            Recheck a v3 package against the left ELF/PE.
+  --left-receipts DIR            Recheck a v5 package against the left ELF/PE.
   --right-receipts DIR           Independently recheck against the right ELF/PE.
-  For binaries, nonwrapping access ranges and near targets must be 48-bit
-  canonical. Wrapping accesses fault. Immutable loader bytes override shared
+  --canonical-inputs             Specialize x86-64 to canonical accesses and near
+      targets instead of comparing exceptions. Incompatible with receipt packages.
+  --assume-default-mxcsr         Conditional x86-64 lift, also for receipt dependencies.
+  By default x86-64 exceptions are observable. Immutable loader bytes override shared
   mutable RAM on each side; any store overlapping immutable bytes faults.
   --observe return|events|ram     Cumulative: exit including target, returned values,
-      selected registers and first memory fault; then ordered host events with public
+      trap notifications, selected registers and first memory fault; then ordered host events with public
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
@@ -68,6 +70,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Options {
+    canonical_inputs: bool,
+    assume_default_mxcsr: bool,
     #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
@@ -289,7 +293,7 @@ impl Source {
             }
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
-                let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,Some(raw),None)).transpose() {
+                let session = match package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,Some(raw),None,false)).transpose() {
                     Ok(session) => session,
                     Err(why) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                 };
@@ -308,7 +312,7 @@ impl Source {
                 };
                 let parsed = gba_image::parse_elf(elf_bytes)?;
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
-                let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, None, None)).transpose() {
+                let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, None, None, false)).transpose() {
                     Ok(session) => session,
                     Err(why) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
                 };
@@ -328,7 +332,7 @@ impl Source {
         Ok(QuerySide::Checked { report: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, summary })
     }
 
-    fn with_prepared(self, which: &str, table: Option<&str>, contract: Contract<'static>,
+    fn with_prepared(self, which: &str, table: Option<&str>, mxcsr: bool, contract: Contract<'static>,
         f: impl FnOnce(Subject<'_, '_>, Contract<'static>) -> Result<claim::Comparison, String>) -> Result<claim::Comparison, String> {
         match self {
             Self::Ir((function, _)) => {
@@ -339,12 +343,13 @@ impl Source {
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
                 let image = bound(&img);
-                image.with_subject(target.root(&img)?, settings(), ir_core::observation::CommitPoint::Exit, |subject, _, _| {
+                let settings = BoundOptions { mxcsr, include_exceptions: !contract.canonical_48, ..settings() };
+                image.with_subject(target.root(&img)?, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
-                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None)
+                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None,mxcsr)
                             .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
@@ -369,7 +374,7 @@ impl Source {
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some(dir) = receipts {
                         let entry = subject.entry.ok_or("missing GBA entry")?;
-                        let (calls, applications) = match check::Session::load(Path::new(&dir), &img, None, None)
+                        let (calls, applications) = match check::Session::load(Path::new(&dir), &img, None, None, false)
                             .and_then(|session| session.ram(&img, entry, ir_sat::receipt::RamHost::Comparison(&contract, &side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
@@ -443,6 +448,8 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
         if !matches!(flag.as_str(), "--register" | "--zero-extend" | "--ram" | "--init-reg") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
+        if flag == "--canonical-inputs" { o.canonical_inputs = true; continue; }
+        if flag == "--assume-default-mxcsr" { o.assume_default_mxcsr = true; continue; }
         let value = image_bytes::value(&flag, &mut args)?;
         match flag.as_str() {
             "--format" => o.format = match value.as_str() {
@@ -526,6 +533,15 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
         [Source::Gba(..), Source::Gba(..)] => true,
         _ => false,
     };
+    if (o.canonical_inputs || o.assume_default_mxcsr)
+        && (property.is_some() || left_ax.is_some() || right_ax.is_some()
+            || !matches!(sources, [Source::Machine(..), Source::Machine(..)]))
+    {
+        return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
+    }
+    if o.canonical_inputs && sources.iter().any(|s| matches!(s, Source::Machine(_, _, Some(_), _))) {
+        return Err("receipt packages require exception-inclusive comparison".into());
+    }
     let comparison = if !matched {
         claim::Comparison::new(claim::CompareVerdict::Unknown, unknown("contract", "subject kind, ABI or signature mismatch"))
     } else if let Some((kind, expression)) = property {
@@ -538,6 +554,9 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     let stage = if property.is_some() { "property" } else { "behavior" };
     let verdict = comparison.verdict;
     let mut report = comparison.report;
+    if o.assume_default_mxcsr {
+        report["mxcsr_premise"] = crate::verify::evidence::DEFAULT_MXCSR.into();
+    }
     report["verdict"] = verdict.as_str().into();
     report["format"] = FORMAT.into();
     report["stage"] = stage.into();
@@ -822,8 +841,9 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<claim::Comparison, St
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend, canonical_48: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
-    left.with_prepared("left",o.left_table.as_deref(),c, |l,c| right.with_prepared("right",o.right_table.as_deref(),c, |r,c| {
+    let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend,
+        canonical_48: o.canonical_inputs, canonical_stack: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
+    left.with_prepared("left",o.left_table.as_deref(),o.assume_default_mxcsr,c, |l,c| right.with_prepared("right",o.right_table.as_deref(),o.assume_default_mxcsr,c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
 }
@@ -837,11 +857,20 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
     c.sides = [l.side, r.side];
     let (verdict, mut report) = match claim::compare(l.body,r.body,&mut c,limits)? {
             Verdict::Equivalent(proof) => {
-                let proof = match proof {
-                    Proof::Complete => json!({"method":"complete_paths"}),
-                    Proof::Specialized { residual_blocks } => json!({"method":"specialized_complete_paths","residual_blocks":residual_blocks}),
-                    Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
-                };
+                fn describe(proof: Proof) -> Value {
+                    match proof {
+                        Proof::Complete => json!({"method":"complete_paths"}),
+                        Proof::Specialized { residual_blocks } => json!({"method":"specialized_complete_paths","residual_blocks":residual_blocks}),
+                        Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
+                        Proof::Conditional { premise, proof } => {
+                            let mut value = describe(*proof);
+                            value["premises"] = "Conditional".into();
+                            value["premise_ids"] = json!([crate::verify::evidence::hex(premise.key().bytes())]);
+                            value
+                        }
+                    }
+                }
+                let proof = describe(proof);
                 (claim::CompareVerdict::Equivalent, json!({"verdict":"Equivalent","proof":proof}))
             }
             Verdict::Divergent(w) => (
@@ -854,21 +883,23 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
     report["contract"] = json!({
         "scope":match abi {
             Some("aapcs") => "GBA paired ELF/ROM L1 (flat-RAM replay, not cartridge bus alignment rounding); loader immutable bytes override mutable RAM",
-            Some(_) => "canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47",
+            Some(_) if c.canonical_48 => "canonical-input x86-64 L1; nonwrapping access ranges and near targets sign-extended from bit 47",
+            Some(_) => "exception-inclusive x86-64 L1; architectural address and near-target traps retained",
             None => "supplied L1; indirect jumps are terminal",
         },
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
+        "x86_domain":c.canonical_stack.then_some(if c.canonical_48 { "canonical_inputs" } else { "exception_inclusive" }),
         "zero_extended_from_bits":c.zero_extend,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
         "parameter_widths":l.body.function().params.iter().map(|p|p.width).collect::<Vec<_>>(),
         "return_widths":l.body.function().returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
-        "exit":"kind, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep proofs",
-        "events":if c.observe == Observe::Return { "hidden" } else { "ordered inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
+        "exit":"kind, trap reason, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep proofs",
+        "events":if c.observe == Observe::Return { "trap notifications at host ordinals" } else { "ordered notifications/inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
         "final_public_ram":c.observe == Observe::Ram,
         "private_stack":c.private_stack.map(|p|json!({"register":p.sp.0,"bytes":p.frame,"alignment":p.alignment,"residue":c.entry_stack_residue,
-            "single_canonical_half":c.canonical_48,
-            "premise":if c.canonical_48 {
+            "single_canonical_half":c.canonical_stack,
+            "premise":if c.canonical_stack {
                 "[SP-bytes,SP+8) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"
             } else {
                 "[SP-bytes,SP) nonwrapping and disjoint from immutable bytes on both sides; [SP-bytes,SP) hidden; aliases modeled"
@@ -888,6 +919,7 @@ fn execution(o: &RamOutcome, fault: Option<Fault>) -> Value {
     let exit = match &o.exit {
         RamExit::Return(values) => json!({"kind":"return","values":values.iter().map(bits).collect::<Vec<_>>()}),
         RamExit::IndirectJump(a) => json!({"kind":"indirect_jump","target":format!("{:#x}",a.pc),"context":a.context.0}),
+        RamExit::Trap(reason) => json!({"kind":"trap","reason":format!("{reason:?}")}),
         RamExit::Fault => {
             let f = fault.expect("memory fault recorded by replay");
             json!({"kind":"fault","address":format!("{:#x}",f.address),"write":f.write,"access":f.access})
@@ -907,9 +939,11 @@ fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
             .chain(values.iter().enumerate().map(|(i, b)| format!("[{i}] = {}", check::hex(b))))
             .collect::<Vec<_>>().join(", ")
     };
-    let result = |o: &RamOutcome| describe(&o.registers, match &o.exit {
-        RamExit::Return(v) => v, RamExit::IndirectJump(_) | RamExit::Fault => &[],
-    });
+    let result = |o: &RamOutcome| match &o.exit {
+        RamExit::Trap(reason) => format!("trap {reason:?}: {}", describe(&o.registers, &[])),
+        RamExit::Return(v) => describe(&o.registers, v),
+        RamExit::IndirectJump(_) | RamExit::Fault => describe(&o.registers, &[]),
+    };
     json!({"verdict":"Divergent","first_difference":d.first,"witness_provenance":"original_body_replay","counterexample_kind":"ReplayedCounterexample",
         "witness":{"input":describe(&w.registers, &w.inputs),"left":result(&w.left),"right":result(&w.right)},
         "input":{"parameters":w.inputs.iter().map(bits).collect::<Vec<_>>(),"registers":registers(&w.registers),

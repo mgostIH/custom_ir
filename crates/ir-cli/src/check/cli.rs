@@ -316,7 +316,7 @@ impl Input<'_> {
                 (image, root, project, Some(bytes))
             }
         };
-        crate::guest::with_input(&image, source, project, |bound| {
+        crate::guest::with_input(&image, source, project, request.config.settings.mxcsr, |bound| {
             let request = request.validate_image(bound, ProofPolicy::Local)?;
             BoundImage::check(out, BoundRoot::Explicit(root), request, index)
         })

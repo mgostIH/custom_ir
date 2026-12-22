@@ -11,9 +11,10 @@ impl<'a> Session<'a> {
         image: &'a Image,
         raw: Option<&'a [u8]>,
         project: Option<&'a Project>,
+        mxcsr: bool,
     ) -> Result<Self, Refusal> {
         Ok(Self {
-            checked: claim::receipts::Session::load(dir, image, raw, project)?,
+            checked: claim::receipts::Session::load(dir, image, raw, project, mxcsr)?,
         })
     }
     pub(crate) fn write_pseudo_notes(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -22,7 +23,8 @@ impl<'a> Session<'a> {
             if !std::mem::replace(&mut wrote_header, true) {
                 writeln!(
                     out,
-                    "  // Checked v5 receipts (re-verified under canonical lift mxcsr=false against current image):"
+                    "  // Checked v5 receipts (re-verified against current image, default MXCSR={}):",
+                    self.checked.assumes_default_mxcsr()
                 )?;
             }
             let (tag, premise_count) = match admission {

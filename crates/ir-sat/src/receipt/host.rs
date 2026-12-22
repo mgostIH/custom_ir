@@ -2,6 +2,24 @@
 //! issue a projection under it.
 use super::*;
 
+/// Admission and visibility are separate. Every admitted event advances the
+/// host ordinal, but only requests consume an entry on the reply tape.
+pub(super) enum HostEvent {
+    Request,
+    Notification,
+}
+
+impl HostEvent {
+    pub(super) fn visible(self, policy: EventPolicy) -> Option<bool> {
+        match policy {
+            EventPolicy::Reject | EventPolicy::OrderedStores => None,
+            EventPolicy::HiddenHost => Some(false),
+            EventPolicy::TrapNotifications => Some(matches!(self, Self::Notification)),
+            EventPolicy::OrderedHost => Some(true),
+        }
+    }
+}
+
 mod private {
     pub trait Sealed {}
 }

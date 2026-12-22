@@ -18,6 +18,11 @@ impl Encoder {
     pub fn key<K>(&mut self, v: Key<K>) {
         self.0.update(v.bytes())
     }
+    pub fn lift_policy(&mut self, policy: arch_common::X86LiftPolicy) {
+        self.tag(policy.canonical_memory.into());
+        self.tag(policy.canonical_control_targets.into());
+        self.tag(policy.default_mxcsr.into());
+    }
     fn base(&mut self, b: Base) {
         match b {
             Base::Absolute(a) => {

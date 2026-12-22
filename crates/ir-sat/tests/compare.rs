@@ -58,6 +58,39 @@ fn checked_invocations_keep_side_owners_faults_and_cut_writes() -> Result<(), Bo
 }
 
 #[test]
+fn notifications_and_terminating_exceptions_are_different_observations() -> Result<(), String> {
+    use ir_core::ast::TrapReason::Arch;
+    let exit = "fn @gp() -> () { entry: trap_exit[2] }";
+    let ss = "fn @ss() -> () { entry: trap_exit[3] }";
+    let notify = "fn @notify() -> () { entry: trap[2]\n ret }";
+    let resume = "fn @resume() -> () { entry: ret }";
+    let c = Contract::default();
+    assert!(matches!(run(exit, exit, &c)?, Verdict::Equivalent(_)));
+    let Verdict::Divergent(d) = run(exit, ss, &c)? else { panic!("distinct exits") };
+    assert_eq!(d.first, "exit.trap");
+    assert_eq!(d.replay.left.exit, RamExit::Trap(Arch(2)));
+    assert_eq!(d.replay.right.exit, RamExit::Trap(Arch(3)));
+    let Verdict::Divergent(d) = run(notify, exit, &c)? else { panic!("notification must resume") };
+    assert_eq!(d.replay.left.exit, RamExit::Return(vec![]));
+    assert_eq!(d.replay.right.exit, RamExit::Trap(Arch(2)));
+    assert!(matches!(run(notify, resume, &c)?, Verdict::Divergent(_)));
+    let bailout = "fn @bail() -> () { entry: trap[unimplemented]\n ret }";
+    assert!(matches!(run(bailout, bailout, &c)?, Verdict::Unknown { .. }));
+    let write = |v, event| format!("fn @write() -> () {{ entry:
+        write_mem[bv8, le, align=1] 3:bv64, {v}:bv8
+        {event}
+        trap_exit[2] }}");
+    for (observe, event) in [(Observe::Ram, ""), (Observe::Events, "trap[2]")] {
+        let c = Contract { observe, ..Contract::default() };
+        let Verdict::Divergent(d) = run(&write(7,event), &write(9,event), &c)? else { panic!("lost committed write") };
+        assert_eq!(d.replay.left.memory[&3], 7);
+        assert_eq!(d.replay.right.memory[&3], 9);
+        assert_eq!(d.replay.left.exit, d.replay.right.exit);
+    }
+    Ok(())
+}
+
+#[test]
 fn first_fault_is_observed_even_when_neither_side_returns() -> Result<(), String> {
     let pair = |a, b| format!("fn @fault() -> () {{
         entry:
@@ -122,7 +155,7 @@ fn neither_a_cut_model_nor_an_incomplete_entry_proves_a_result() -> Result<(), S
     let f = parse("fn @slow() -> bv8 { entry: jump done\n done: ret 0:bv8 }")?;
     let limits = RamLimits { max_blocks: 1, ..RamLimits::default() };
     assert!(matches!(compare(&f, &f, &Contract::default(), limits), Verdict::Unknown { kind: "budget", .. }));
-    let trap = "fn @t() -> () { entry: trap_exit[1] }";
+    let trap = "fn @t() -> () { entry: trap_exit[unimplemented] }";
     assert!(matches!(run(trap, trap, &Contract::default())?, Verdict::Unknown { .. }));
     Ok(())
 }

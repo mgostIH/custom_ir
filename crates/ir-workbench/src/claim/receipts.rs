@@ -147,7 +147,7 @@ pub fn x86_program(
     }).ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} is not inside a file-backed executable mapping", fmt_addr(at))))?;
     let map_start = mapping.guest.pc;
     let map_end = map_start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
-    let lifter = elf::analysis_lifter(mxcsr);
+    let lifter = elf::proof_lifter(mxcsr);
     let mut allowed = vec![(at, at.pc + len)];
     let sites = windows(at, budget, Width::B64, |addr| {
         if addr.context != at.context { return Ok(None); }
@@ -234,6 +234,7 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
 pub struct Session<'a> {
     image: &'a AdmittedImage,
     plan: Arc<Plan>,
+    mxcsr: bool,
     raw: Option<&'a [u8]>,
     project: Option<&'a Project>,
 }
@@ -292,7 +293,7 @@ pub fn pe_program(
             )
         }));
     }
-    let lifter = ir_image::pe::analysis_lifter(mxcsr);
+    let lifter = elf::proof_lifter(mxcsr);
     let mut allowed = BTreeSet::<(Address, u64)>::new();
     let sites = windows(entry, budget, Width::B64, |at| {
         if at.context != entry.context || !(map_start..map_end).contains(&at.pc) {
@@ -456,7 +457,11 @@ impl<'a> Session<'a> {
         image: &'a AdmittedImage,
         raw: Option<&'a [u8]>,
         project: Option<&'a Project>,
+        mxcsr: bool,
     ) -> Result<Self, Refusal> {
+        if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
+            return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));
+        }
         if project.is_some_and(|p| p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)) {
             return Err(Refusal::Invalid(
                 "checked guest applications require the ABI-private frame contract".into(),
@@ -474,11 +479,12 @@ impl<'a> Session<'a> {
             None
         };
         let plan = receipt::session(dir, |entry| {
-            admit_program(program(image, cart.as_ref(), raw, entry, false, project)?, project)
+            admit_program(program(image, cart.as_ref(), raw, entry, mxcsr, project)?, project)
         })?;
         Ok(Self {
             image,
             plan: Arc::new(plan),
+            mxcsr,
             raw,
             project,
         })
@@ -486,7 +492,9 @@ impl<'a> Session<'a> {
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
-    fn root(&self, image: &AdmittedImage, entry: Address, mxcsr: bool) -> Result<Program, Refusal> {
+    pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
+
+    fn root(&self, image: &AdmittedImage, entry: Address) -> Result<Program, Refusal> {
         if !std::ptr::eq(image, self.image) {
             return Err(Refusal::ImageMismatch);
         }
@@ -501,7 +509,7 @@ impl<'a> Session<'a> {
         } else {
             None
         };
-        admit_program(program(image, cart.as_ref(), self.raw, entry, mxcsr, self.project)?, self.project)
+        admit_program(program(image, cart.as_ref(), self.raw, entry, self.mxcsr, self.project)?, self.project)
     }
     pub fn ram(
         &self,
@@ -509,7 +517,7 @@ impl<'a> Session<'a> {
         entry: Address,
         host: receipt::RamHost<'_>,
     ) -> Result<super::comparison::Originals, Refusal> {
-        let root = self.root(image, entry, false)?;
+        let root = self.root(image, entry)?;
         let calls = self.plan.ram_calls(&root, host)?;
         if calls.decisions().next().is_none() {
             return Err(Refusal::UnresolvedTarget);
@@ -532,7 +540,10 @@ impl<'a> Session<'a> {
             return Err(Refusal::MappingMismatch);
         }
         let entry = subject.entry.ok_or(Refusal::BodyMismatch)?;
-        let root = self.root(image, entry, mxcsr)?;
+        if mxcsr != self.mxcsr {
+            return Err(Refusal::Invalid("receipt MXCSR policy mismatch".into()));
+        }
+        let root = self.root(image, entry)?;
         let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;
         let abi = match root.machine() {
             MachineKind::GbaAapcs => &AAPCS,

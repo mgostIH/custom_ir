@@ -20,5 +20,5 @@ propose_tag = "custom-ir-proof-propose-v2"
 version = 2
 
 [irpb]
-version = 5
+version = 6
 magic = "IRPB"

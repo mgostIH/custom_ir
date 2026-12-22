@@ -1,5 +1,5 @@
 use iced_x86::Code;
-use ir_protocol::{Bits, Endian, TrapReason};
+use ir_protocol::{Bits, Endian};
 use ir_protocol::registers::x86::{FLAGS, RFLAGS};
 use ir_protocol::{
     AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnGoal, RunUntil, RuntimeError,
@@ -271,7 +271,7 @@ impl LinuxPtraceMachine {
         match self.child.resume(mode, signal)? {
             Stop::Exited(code) => self.terminal = Some(StopReason::Exited(code)),
             Stop::Killed(signal) => {
-                self.terminal = Some(StopReason::Fault(FaultKind::Trap(TrapReason::Arch(signal as u32))));
+                self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
             }
             Stop::Unsupported => {
                 eprintln!("runtime adapter: unsupported process stop; observation incomplete");

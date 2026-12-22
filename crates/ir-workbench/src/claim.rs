@@ -253,6 +253,7 @@ pub struct MachineSubject<'i> {
     owner: SubjectOwner,
     aligned: bool,
     mxcsr: bool,
+    canonical_inputs: bool,
 }
 
 pub struct IrSubject<'i> {

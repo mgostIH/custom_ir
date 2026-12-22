@@ -35,6 +35,7 @@ fn fault(arch: MachineTarget, fault: FaultKind) -> Value {
     match fault {
         FaultKind::Trap(ir_core::ast::TrapReason::Arch(code)) => json!({"kind":"Trap","reason":"Arch","code":code}),
         FaultKind::Trap(reason) => json!({"kind":"Trap","reason":tag(reason)}),
+        FaultKind::Signal(signal) => json!({"kind":"Signal","signal":signal}),
         FaultKind::MissingRegister(reg) => json!({"kind":"MissingRegister","reg":name(arch, reg)}),
         FaultKind::RegisterWidth(reg) => json!({"kind":"RegisterWidth","reg":name(arch, reg)}),
         FaultKind::ReadOnlyMemory(s) => json!({"kind":"ReadOnlyMemory","span":span(s)}),

@@ -467,6 +467,10 @@ impl<'a> Store<'a> {
         for at in order(&graph)? {
             let record = &out[&at];
             let mut premises = BTreeSet::new();
+            let mxcsr = PremiseId::default_mxcsr().key();
+            if record.subject.assume_default_mxcsr {
+                premises.insert(mxcsr.bytes());
+            }
             for d in &record.claim.declarations {
                 if !premises.insert(&d.premise)
                     || signatures.insert(&d.symbol, &d.premise).is_some_and(|p| p != &d.premise)
@@ -826,6 +830,9 @@ fn inventory(dir: &Path, root: Option<&Program>, mut resolve: impl FnMut(Address
             && m.image.bytes() != &image
         {
             return Err(Refusal::ImageMismatch);
+        }
+        if s.subject.assume_default_mxcsr != p.lift_policy().default_mxcsr {
+            return Err(Refusal::Invalid("receipt MXCSR policy mismatch".into()));
         }
         requests.push(interface::decode(p, &s.claim, &s.proof, |key| {
             let bytes = store.read(&store.path("ir", key, "ir"), false)?;

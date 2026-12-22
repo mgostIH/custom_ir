@@ -32,6 +32,7 @@ Options:\n\
                                            --real [DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --force-original                         force original callee bodies (disable elimination; baseline A)\n\
+  --assume-default-mxcsr                   ELF/PE only: conditional on masked exceptions, DAZ/FTZ off at each modeled SSE operation\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
                                            for every check, default 65536)\n\
@@ -106,6 +107,7 @@ pub(super) struct Options<'a> {
     pub json: bool,
     pub exact_total: bool,
     pub aligned: bool,
+    pub mxcsr: bool,
     pub lift_budget: usize,
     pub counterexample: Option<&'a Path>,
     pub export_summary: Option<&'a Path>,
@@ -174,7 +176,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             }),
             "--real" => real_dir = crate::image_bytes::optional_path(&mut args)?.map(Path::new),
             "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations"
-            | "--extra-results" | "--force-original" => (),
+            | "--extra-results" | "--force-original" | "--assume-default-mxcsr" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
             "--proof-dir" => proof_dir = Some(Path::new(value()?)),
@@ -345,8 +347,12 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if axioms.is_some() && (houdini || export_summary.is_some() || proof_dir.is_some()) {
         return Err("--axioms yields Conditional verification verdicts and cannot export Closed receipts".into());
     }
+    let mxcsr = seen.contains("--assume-default-mxcsr");
+    if mxcsr && !matches!(input, Input::Files { guest: Guest::StackElf { .. } | Guest::Pe { .. }, .. }) {
+        return Err("--assume-default-mxcsr requires an x86-64 ELF or PE".into());
+    }
     Ok(Some(Options {
-        input, check, aligned, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
+        input, check, aligned, mxcsr, lift_budget, counterexample, export_summary, max_bytes: exact.max_bytes, houdini, trace_obligations,
         callee_summary,
         axioms,
         guarded_return,

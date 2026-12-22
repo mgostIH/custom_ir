@@ -103,6 +103,19 @@ pub(crate) struct PhysicalComponent {
 pub(crate) type PhysicalLayout = (Vec<PhysicalComponent>, BTreeMap<u64, (Byte, RegionKind)>);
 
 impl Contract {
+    /// Proof conditions of the actual lift and every selected callee, even
+    /// when the enclosing function has no SSE operations of its own.
+    pub fn proof_premises(&self) -> BTreeSet<crate::receipt::PremiseId> {
+        let mut ids: BTreeSet<_> = self.calls.iter().flat_map(|plan| plan.premises()).copied().collect();
+        if self.machine.as_ref().is_some_and(|p| p.lift_policy().default_mxcsr) {
+            ids.insert(crate::receipt::PremiseId::default_mxcsr());
+        }
+        ids
+    }
+
+    /// Successful-execution specifications require representable physical
+    /// ranges. MachineReturn additionally requires a valid entry return token.
+    /// Unlike exception-inclusive RAM comparison, a trap cannot satisfy this interface.
     pub fn address_rule(&self) -> AddressRule {
         use crate::receipt::MachineKind;
         match self.machine.as_ref().map(|p| p.machine()) {
@@ -255,7 +268,7 @@ impl Contract {
         let normalize = |a: u64| -> Result<u64, String> {
             match rule {
                 AddressRule::GbaPhysical if a > u64::from(u32::MAX) => Err("GBA address exceeds 32 bits".into()),
-                AddressRule::X86Canonical48 if ((a << 16) as i64 >> 16) as u64 != a => {
+                AddressRule::X86Canonical48 if !arch_common::registers::x86::canonical(a) => {
                     Err("non-canonical x86-64 address".into())
                 }
                 AddressRule::MipsSignExtended32 => {

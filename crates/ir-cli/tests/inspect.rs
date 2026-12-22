@@ -313,7 +313,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let starts: Vec<_> = arch_x86::instruction_starts(code,leaf.pc).map(|pc| ir_core::provenance::Address {pc,..leaf}).collect();
     use ir_sat::receipt::{self, MachineKind, Program};
     let subject = Program::mapped(MachineKind::X86SysVElf64, abi,
-        &arch_x86::assume_canonical_memory_and_control_targets(), leaf.pc, (&raw,image.base,code), leaf, &starts)?;
+        &arch_x86::X86, leaf.pc, (&raw,image.base,code), leaf, &starts)?;
     let requests = receipt::proposals(&receipts,&subject,|_| Ok(subject.clone()))?;
     let admitted = receipt::admit(&receipts,&requests)?;
     assert!(admitted.receipt(leaf).is_some());

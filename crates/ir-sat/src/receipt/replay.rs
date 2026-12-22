@@ -160,6 +160,9 @@ impl OriginalBodies {
                     if a.image != b.image {
                         return Err(Refusal::ImageMismatch);
                     }
+                    if a.policy != b.policy {
+                        return Err(Refusal::Invalid("inconsistent machine lifting policies".into()));
+                    }
                     if root.machine_body().map(|b| b.base) != p.machine_body().map(|b| b.base) {
                         return Err(Refusal::MappingMismatch);
                     }
@@ -371,10 +374,8 @@ impl OriginalBodies {
             if stack.advance(&mut machine, site, &transfer, &mut env)? { continue; }
             match transfer {
                 Transfer::Call(_) => unreachable!("handled by invocation stack"),
-                Transfer::Trap(TrapReason::Unimplemented) => {
-                    return Err(Refusal::UnsupportedOperation);
-                }
-                Transfer::Trap(reason) => break Some(Exit::Trap(reason)),
+                Transfer::Trap(reason @ TrapReason::Arch(_)) => break Some(Exit::Trap(reason)),
+                Transfer::Trap(_) => return Err(Refusal::UnsupportedOperation),
                 Transfer::Return(values) => {
                     if token.is_some() { return Err(Refusal::AbiMismatch); }
                     returned = values;

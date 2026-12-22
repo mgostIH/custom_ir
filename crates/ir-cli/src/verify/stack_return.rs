@@ -47,7 +47,7 @@ pub(super) fn run(
     let raw = load::read_elf(input.elf)?;
     let image = elf::Executable::load(&raw, None)?;
     let entry = resolve_entry(&image, input.entry)?;
-    let prepared = export::prepare_x86(&image, &raw, entry, options.callee_summary, options.lift_budget)?;
+    let prepared = export::prepare_x86(&image, &raw, entry, options.callee_summary, options.mxcsr, options.lift_budget)?;
     let mut contract = contract::read(input.contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
     if let Some(claim) = options.guarded_return {
         export::predicate(&mut contract, &spec, claim)?;
@@ -92,7 +92,7 @@ pub(super) fn run(
     };
     let requests = proofs::package(Some(prepared), binary, &spec, &contract, &certificate)?;
     proofs::publish([options.export_summary, proof_dir], &requests, false, out, record)?;
-    *decision = evidence::VerificationResult::Total((&certificate).into(), Box::default());
+    *decision = evidence::VerificationResult::Total((&certificate).into(), contract.proof_premises().into_iter().collect());
     writeln!(
         out,
         "{}: normal stack return, intact return slot, exit SP = entry SP + {}",

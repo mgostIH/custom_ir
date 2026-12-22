@@ -301,15 +301,9 @@ pub(super) fn miter_with_axioms(
         return Err("exact mapped byte budget exhausted".into());
     }
     contract.validate(left, right)?;
-    let mut premises = BTreeSet::new();
+    let mut premises = contract.proof_premises();
     let mut declarations = BTreeMap::new();
     let mut channel_widths = BTreeMap::new();
-    // Seal any premises carried by admitted callee receipts as well.
-    if let Some(calls) = &contract.calls {
-        for id in calls.premises() {
-            premises.insert(*id);
-        }
-    }
     for plan in [contract.site_axioms.as_deref(), right_axioms.as_deref()]
         .into_iter()
         .flatten()
