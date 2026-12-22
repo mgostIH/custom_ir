@@ -4924,3 +4924,36 @@ Frozen Rust commit: `5919d713` (full-serial `j1 == j12` on all 21 baseline targe
 - **Emerald QIDX v14 & anchors:** `15,889` functions (`0` failed, `0` unmodeled). Repeated QIDX v14 builds bit-identical to R55 (`b18fa95c60d6314ad71abc04ef9e340a0b18a234a88986d010ea1787fc257159`, `99,365,187` B, magic `IRQIDX\x0e\0`); `archive == qidx` exact match on `--stats`, `--stats --format json`, `--list-functions --format json`, and `--function Task_MysteryGift --format json`.
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round56-5919d713-evidence.tar.gz` (`158,821` B; SHA-256 `81b52af0e8a4db8ef79e795ebfd421045b657aefdc057269cc6cc3f7eb860f62`; `44/44` OK).
+
+## 59 — Round 57
+
+Frozen Rust commit: `9e241d32` (full-serial `j1 == j12` on all 21 baseline targets; **Receipt v4 → v5**, **IRPB v5 → v6**, and **Schema V31 → V32 + QIDX v14 → v15** vs. rebuilt R56 `5919d713`; B.1 wall `1270.722 s`, B.2+B.3 `9m41s`, quiet host, RAM builds in `/tmp/{custom_ir-target,r57-cert}`). Note: `tools/cert_round.py` checks `INDEX_VERSION` (`32`) on both baseline and candidate, so B.2 canonical inventory parity was run with `baseline` checked at schema `31` and `candidate` at schema `32` via the exact same `cert_round.inventory()` logic.
+
+| Target | R56 → R57 s (B.2) | j1 s → j12 s (B.1) | Warm s (Reused / Misses) | V32 Bytes (`j1 == j12` SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ vs R56) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.011 → 0.010 | 0.024 → 0.010 | 0.008 (22 / 0) | 6,990 (`add94349c27f`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.015 → 0.014 | 0.029 → 0.015 | 0.012 (29 / 0) | 8,363 (`97169dd11320`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.012 → 0.011 | 0.022 → 0.011 | 0.009 (18 / 0) | 7,405 (`f66ba7907957`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.078 → 0.072 | 0.202 → 0.075 | 0.044 (100 / 0) | 27,442 (`55c82f731749`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.013 | 0.027 → 0.013 | 0.008 (25 / 0) | 7,424 (`a1053c0924c0`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.018 | 0.028 → 0.019 | 0.009 (22 / 0) | 6,893 (`707e9eaef7d2`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.025 → 0.025 | 0.046 → 0.026 | 0.011 (23 / 0) | 6,771 (`505b7e2a5306`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.014 → 0.014 | 0.025 → 0.014 | 0.010 (21 / 0) | 7,110 (`41239d66716a`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.607 → 7.625 | 26.325 → 7.723 | 0.949 (577 / 0) | 360,964 (`200417ff848f`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 10.768 → 10.791 | 86.402 → 11.455 | 4.969 (15,878 / 0) | 7,768,920 (`6a2ef34b6c2a`) | 721 / 319 / 754 / 15,306 (0 Δ) |
+| `sm64-default` | 4.115 → 4.103 | 26.283 → 4.147 | 1.279 (2,300 / 0) | 1,130,794 (`6f1e66e492a1`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.443 → 1.480 | 5.432 → 1.443 | 0.272 (185 / 0) | 268,606 (`e3556e2cee8a`) | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.589 → 16.161 | 64.205 → 15.384 | 2.107 (1,470 / 0) | 2,752,367 (`3961f7742ea4`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.591 → 22.564 | 194.539 → 22.617 | 3.841 (3,838 / 0) | 5,506,845 (`6ff1e69157f6`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.271 → 4.274 | 24.716 → 4.253 | 3.486 (5,361 / 0) | 14,212,181 (`845eea72316c`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.440 → 0.446 | 2.101 → 0.431 | 0.374 (1,071 / 0) | 932,499 (`1453dbbff4d9`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.281 → 4.328 | 24.978 → 4.271 | 3.493 (5,361 / 0) | 14,173,993 (`546f04b6a525`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 2.030 → 2.056 | 4.827 → 2.021 | 2.013 (1,071 / 0) | 636,644 (`50559ff0020e`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 44.204 → 44.116 | 320.059 → 45.280 | 16.905 (16,119 / 0) | 11,746,026 (`62d1e7939a0d`) | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 2.055 → 2.049 | 4.906 → 2.042 | 1.998 (1,071 / 0) | 636,774 (`e5043ffd8242`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 43.882 → 45.662 | 320.330 → 43.708 | 16.801 (16,119 / 0) | 11,970,550 (`63d15f0e4920`) | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+
+- **Exact parity & monotonicity:** `21/21` baseline bit-identical `j1 == j12`, `21/21` exact canonical inventory parity R56 V31 ↔ R57 V32, `cold == warm` with `0` warm misses, and `0` lost/changed `Exhaustive`, `0` open→exhaustive, `0` lost `MachineReturn` PCs/counts.
+- **Emerald QIDX v15 & anchors:** `15,889` functions (`0` failed, `0` `skipped_by_budget`, `0` unsupported, `0` unmodeled). Repeated QIDX v15 builds bit-identical (`160e4d29bc7eb2b1837c4610cf03ff3a967e23f90fdab6d3cee33b8a6ea571c7`, `99,365,225` B, magic `IRQIDX\x0f\0`); `archive == qidx` exact match on `--stats`, `--stats --format json`, `--list-functions --format json`, `--function Task_MysteryGift --format json`, and `--failures --format json`; V31 archive cleanly rejected (`unsupported index version 31 (expected 32)`).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round57-9e241d32-evidence.tar.gz` (`9,662,905` B; SHA-256 `4dd4776d736b7b86bdb8c9a1c37622e8b96470f184e8ad5072e1c5d2bef63939`; `93/93` OK).
