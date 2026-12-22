@@ -134,4 +134,33 @@ fn static_owner_attribution_resolves_unique_owner_without_mutating_journal() {
     let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
     assert!(p.dispatches().is_empty());
     assert!(p.excluded().iter().all(|e| e.reason == Exclusion::AmbiguousOwner));
+    // Rejected internal row at a mixed external/internal site keeps raw owner=None (no derived leak).
+    let (image, mut j) = fixture();
+    append(&mut j, vec![
+        row(6, DEST.into(), None, TransferKind::IndirectCall),
+        row(7, TargetAddr::External { context: 0, addr: DEST.addr }, None, TransferKind::IndirectCall),
+    ]);
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert!(p.dispatches().is_empty());
+    assert!(p.excluded().iter().all(|e| e.owner.is_none()));
+    // Contradictory CallSample appearing BEFORE an unowned IndirectCall at the same cursor/site poisons it.
+    let (image, mut j) = fixture();
+    let other_dest = Coord { addr: 0x1020, ..DEST };
+    append(&mut j, vec![
+        RuntimeEvent {
+            epoch: Epoch(5),
+            probe_id: ProbeId(8),
+            payload: EventPayload::CallSample {
+                site: SITE,
+                callee: other_dest.into(),
+                owner: None,
+                regs: BTreeMap::new(),
+                return_reg: None,
+            },
+        },
+        row(9, DEST.into(), None, TransferKind::IndirectCall),
+    ]);
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert!(p.dispatches().is_empty());
+    assert!(p.excluded().iter().any(|e| e.reason == Exclusion::ConflictingProjection));
 }

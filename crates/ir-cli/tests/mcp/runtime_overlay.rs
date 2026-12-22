@@ -564,4 +564,102 @@ fn gba_live_mcp_session_starts_inspects_and_closes() {
     let closed: Value = serde_json::from_str(output(&close_resp)).expect("close json");
     assert_eq!(closed["closed"], true, "{closed}");
     client.finish();
+
+    // At the minimum supported 256-byte cap, gba_scope is omitted so session_id is never truncated.
+    let mut small = Client::start(&["--rom", path_text(&rom_path), "--allow-live-runtime", "--max-output-bytes", "256"]);
+    let start_small = small.tool("runtime_session_start", json!({"backend": "gba", "max_steps": 1000}), false);
+    let started_small: Value = serde_json::from_str(output(&start_small)).expect("compact gba start json");
+    let small_sid = started_small["session_id"].as_u64().unwrap_or_else(|| panic!("expected untruncated session_id: {started_small}"));
+    assert!(started_small.get("gba_scope").is_none(), "gba_scope should be omitted to protect session_id at cap=256");
+    let close_small = small.tool("runtime_session_close", json!({"session_id": small_sid}), false);
+    assert_eq!(serde_json::from_str::<Value>(output(&close_small)).expect("close")["closed"], true);
+    small.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn workspace_refresh_and_premise_lifecycle_stay_honest_across_mcp_and_cli() {
+    let dir = TempDir::new();
+    let (elf, archive, overlay) = (
+        dir.join("ws.elf"),
+        dir.join("ws.index"),
+        dir.join("ws.overlay.json"),
+    );
+    runtime_elf::build(&elf, false);
+    eval_elf::build_index(path_text(&elf), path_text(&archive));
+
+    // Seed one workspace-wide default_mxcsr proposal in assumptions.jsonl.
+    let asm_path = ir_index::overlay::stores::assumptions_path(&overlay);
+    let prop = ir_index::overlay::AssumptionProposal {
+        format_version: ir_index::overlay::ASSUMPTIONS_VERSION,
+        id: "asm-mxcsr".into(),
+        entry: None,
+        statement: "default_mxcsr".into(),
+        rationale: Some("test premise".into()),
+        provenance: ir_index::overlay::OverlayProvenance::Analyst,
+    };
+    fs::write(&asm_path, ir_index::overlay::stores::encode_jsonl(&[prop], "assumptions").expect("encode")).expect("write");
+
+    let mut mcp = Client::start(&[
+        "--index", path_text(&archive),
+        "--elf", path_text(&elf),
+        "--overlay", path_text(&overlay),
+        "--writable-overlay",
+    ]);
+    let mut call = |tool, args| -> String {
+        output(&mcp.tool(tool, args, false)).to_string()
+    };
+
+    // Missing provenance -> semantic_rebuild.
+    let r0: Value = serde_json::from_str(&call("workspace_refresh", json!({}))).expect("refresh json");
+    assert_eq!(r0["action"], "semantic_rebuild");
+    assert_eq!(r0["semantic_swapped"], false);
+
+    // Accept twice: first reports rebuild required, second is an unchanged no-op.
+    let a1 = call("workspace_premise_accept", json!({"proposal_id": "asm-mxcsr"}));
+    assert!(a1.contains("semantic_rebuild required"), "{a1}");
+    let a2 = call("workspace_premise_accept", json!({"proposal_id": "asm-mxcsr"}));
+    assert!(a2.contains("unchanged (0 rebuilds needed)"), "{a2}");
+
+    // Revoke twice: first reports rebuild required, second is an unchanged no-op.
+    let rv1 = call("workspace_premise_revoke", json!({"premise": "default_mxcsr"}));
+    assert!(rv1.contains("semantic_rebuild required"), "{rv1}");
+    let rv2 = call("workspace_premise_revoke", json!({"premise": "default_mxcsr"}));
+    assert!(rv2.contains("unchanged (0 rebuilds needed)"), "{rv2}");
+
+    // Publish matching provenance for the real archive; CLI plan says up_to_date,
+    // while MCP refresh honestly reports "unverified" (never falsely "up_to_date").
+    let sha1 = {
+        let bytes = fs::read(&elf).expect("elf");
+        ir_image::hex_digest(arch_common::image_sha1(&bytes))
+    };
+    let inputs = ir_workbench::workspace::refresh::SemanticInputs {
+        image_sha1: sha1.clone(),
+        placement_digest: "unspecified".into(),
+        project_semantic_sha256: "none".into(),
+        accepted_premises: Default::default(),
+        schema_version: ir_index::CURRENT_SCHEMA_VERSION,
+        qidx_version: ir_index::QIDX_VERSION,
+    };
+    let archive_sha256 = ir_workbench::workspace::refresh::file_sha256(&archive).expect("sha256");
+    let prov = ir_workbench::workspace::refresh::BuildProvenance::from_inputs(&inputs, archive_sha256, None, 0);
+    let ws_dir = archive.parent().expect("workspace dir");
+    ir_workbench::workspace::refresh::write_build_provenance_atomic(ws_dir, &prov).expect("write prov");
+
+    let r1: Value = serde_json::from_str(&call("workspace_refresh", json!({}))).expect("refresh json");
+    assert_eq!(r1["action"], "unverified", "{r1}");
+    mcp.finish();
+
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args([
+            "workspace", "plan",
+            "--dir", path_text(ws_dir),
+            "--index", path_text(&archive),
+            "--image-sha1", &sha1,
+        ])
+        .output()
+        .expect("workspace plan");
+    assert!(cli_out.status.success(), "{}", String::from_utf8_lossy(&cli_out.stderr));
+    let plan: Value = serde_json::from_slice(&cli_out.stdout).expect("plan json");
+    assert_eq!(plan["action"], "up_to_date", "{plan}");
 }

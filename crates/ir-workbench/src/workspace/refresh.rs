@@ -1176,4 +1176,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn bound_premise_accept_rejects_pending_commit_and_snapshot_plan_stays_consistent() -> Result<(), String> {
+        let dir = temp_dir("bound_premise");
+        let overlay = dir.join("notes.overlay.json");
+        let asm_path = ir_index::overlay::stores::assumptions_path(&overlay);
+        let prop = AssumptionProposal {
+            format_version: ASSUMPTIONS_VERSION,
+            id: "asm-mxcsr-1".into(),
+            entry: None,
+            statement: "default_mxcsr".into(),
+            rationale: None,
+            provenance: OverlayProvenance::Analyst,
+        };
+        let encoded = ir_index::overlay::stores::encode_jsonl(&[prop], "assumptions")?;
+        fs::write(&asm_path, encoded).map_err(|e| e.to_string())?;
+
+        // Pending presentation commit blocks premise acceptance and revocation fail-closed.
+        let pending = dir.join(".presentation.commit.json");
+        fs::write(&pending, b"{}").map_err(|e| e.to_string())?;
+        assert!(accept_premise_by_proposal_id_bound(&overlay, &dir, "asm-mxcsr-1", None, None).is_err());
+        assert!(revoke_premise_bound(&overlay, &dir, AcceptedPremise::DefaultMxcsr, None, None).is_err());
+        fs::remove_file(&pending).map_err(|e| e.to_string())?;
+
+        // Once clean, accept succeeds once and second accept is a no-op.
+        let (changed1, _, _) = accept_premise_by_proposal_id_bound(&overlay, &dir, "asm-mxcsr-1", None, None)?;
+        let (changed2, _, _) = accept_premise_by_proposal_id_bound(&overlay, &dir, "asm-mxcsr-1", None, None)?;
+        assert!(changed1 && !changed2);
+
+        // Snapshot plan sees the accepted premise and distinguishes presentation-only vs rebuild.
+        let archive = dir.join("image.index");
+        let mut inputs = base_inputs();
+        inputs.accepted_premises.insert(AcceptedPremise::DefaultMxcsr);
+        stage_and_publish_archive(&dir, &archive, b"v1", None, &inputs, 1, false)?;
+        let snap = plan_refresh_snapshot(
+            &dir,
+            &archive,
+            None,
+            |accepted| SemanticInputs { accepted_premises: accepted, ..base_inputs() },
+            || Ok(2),
+        )?;
+        assert_eq!(snap.action, RefreshAction::PresentationOnly);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
