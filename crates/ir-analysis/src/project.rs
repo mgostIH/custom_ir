@@ -270,6 +270,15 @@ pub struct Project {
 pub enum ReceiptAccess { Ignore, Resolve }
 
 impl Project {
+    /// Static-only projection stripping any resolved receipt package reference
+    /// so V32 indexing can consume non-proof project inputs while `ir-index`
+    /// keeps its fail-closed guard on raw `Project` values.
+    pub fn static_only(&self) -> Self {
+        let mut copy = self.clone();
+        copy.receipt_package = None;
+        copy
+    }
+
     pub fn load(dir: &Path) -> Result<Self, String> {
         Self::load_with(dir, |_| Ok(ReceiptAccess::Resolve))
     }

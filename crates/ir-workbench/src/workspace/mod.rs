@@ -4,7 +4,7 @@ mod binding;
 #[cfg(test)]
 mod tests;
 
-pub use binding::{Binding, Identity, presentation_overlay};
+pub use binding::{Binding, Identity, presentation_overlay, static_project};
 use crate::claim::{PreparationError, receipts::Session};
 use ir_analysis::project::{Project, ReceiptAccess};
 use ir_image::AdmittedImage;

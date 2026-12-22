@@ -363,11 +363,31 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let explain = || custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
         "--project",dir.path(),"--guarded-return","--format","json"]);
     assert_eq!(serde_json::from_slice::<Value>(&explain()?)?,explanation);
+    // Round 59.3 Trap B: receipt-bearing workspaces can build a static V32 index
+    // via the workspace static-only projection (producing identical static bytes
+    // to the same project without `receipt_package` and zero proved_receipt rows),
+    // while passing a raw Project with `receipt_package: Some(...)` directly into
+    // `ir-index` remains fail-closed.
+    let raw_project = ir_analysis::project::Project::load(&dir.0)?;
+    assert!(raw_project.receipt_package.is_some());
+    let preflight_err = ir_index::driver::header_preflight(&ir_index::Header::default(), Some(&raw_project))
+        .expect_err("raw receipt-bearing Project must still be refused by ir-index");
+    assert!(preflight_err.contains(&format!("Schema V{}", ir_index::CURRENT_SCHEMA_VERSION)), "{preflight_err}");
     let index = dir.0.join("assisted.index");
-    let error = run(&["--elf",elf_path,"--project",dir.path(),"--index-all","--index-out",index.to_str().ok_or("index")?])
-        .expect_err("receipt overlay cannot be persisted");
-    assert!(error.contains(&format!("Schema V{}", ir_index::CURRENT_SCHEMA_VERSION)), "{error}");
-    assert!(!index.exists());
+    run(&["--elf",elf_path,"--project",dir.path(),"--index-all","--index-out",index.to_str().ok_or("index")?])?;
+    let assisted_index = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&index).map_err(|e| e.to_string())?))?;
+    assert!(assisted_index.functions.iter().all(|f| !f.local().proved_receipt));
+    let plain_dir = TestDir::new();
+    let plain_manifest = json!({"version":1,"sha1":rom_digest(&raw),"isa":"x86","abi":"sysv"});
+    fs::write(plain_dir.0.join("manifest.json"), plain_manifest.to_string()).map_err(|e| e.to_string())?;
+    let plain_index_path = plain_dir.0.join("plain.index");
+    run(&["--elf",elf_path,"--project",plain_dir.path(),"--index-all","--index-out",plain_index_path.to_str().ok_or("plain index")?])?;
+    let plain_index = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&plain_index_path).map_err(|e| e.to_string())?))?;
+    assert_eq!(assisted_index.functions, plain_index.functions);
+    assert_eq!(assisted_index.header.semantic_contract, plain_index.header.semantic_contract);
+    assert_eq!(assisted_index.annotations, plain_index.annotations);
+    assert_eq!(fs::read(&index).map_err(|e| e.to_string())?, fs::read(&plain_index_path).map_err(|e| e.to_string())?,
+        "receipt-bearing workspace static V32 bytes must match plain project");
     fs::write(&proof_file,b"0\n0\n")?;
     assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");
     assert!(explain().is_err(),"v1 reference bypassed damaged proof");
@@ -2309,5 +2329,36 @@ fn split_elf_text_unlikely_receipt_roundtrip_matches() -> Result<(), Box<dyn std
     assert!(compared.status.success(), "{compared:?}");
     let report: serde_json::Value = serde_json::from_slice(&compared.stdout)?;
     assert_eq!(report["verdict"], "Equivalent", "{report}");
+    Ok(())
+}
+
+#[test]
+fn annotations_only_unrestricted_project_preserves_all_image_roots() -> Result<(), String> {
+    let dir = TestDir::new();
+    let elf_path = dir.0.join("plain.elf");
+    let raw = x86_executable(0x401000, &[0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]); // mov eax, 7; ret
+    fs::write(&elf_path, &raw).map_err(|e| e.to_string())?;
+    let elf_str = elf_path.to_str().ok_or("non-UTF8 path")?;
+    let bare_idx = dir.0.join("bare.index");
+    let proj_idx = dir.0.join("proj.index");
+    let proj_dir = dir.0.join("proj");
+    fs::create_dir_all(proj_dir.join("facts")).map_err(|e| e.to_string())?;
+    fs::write(
+        proj_dir.join("manifest.json"),
+        serde_json::json!({"version": 1, "sha1": rom_digest(&raw), "isa": "x86", "abi": "sysv"}).to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        proj_dir.join("facts/annotations.jsonl"),
+        serde_json::json!({"type": "global", "base": 0x402000, "name": "g_demo"}).to_string() + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run(&["--elf", elf_str, "--index-all", "--index-out", bare_idx.to_str().ok_or("bare")?])?;
+    run(&["--elf", elf_str, "--project", proj_dir.to_str().ok_or("proj")?, "--index-all", "--index-out", proj_idx.to_str().ok_or("proj idx")?])?;
+    let bare = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&bare_idx).map_err(|e| e.to_string())?))?;
+    let proj = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&proj_idx).map_err(|e| e.to_string())?))?;
+    assert_eq!(bare.functions, proj.functions);
+    assert_eq!(bare.header.semantic_contract, proj.header.semantic_contract);
+    assert_eq!(bare.header.contracts, proj.header.contracts);
     Ok(())
 }

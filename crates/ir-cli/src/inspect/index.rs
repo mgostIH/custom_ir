@@ -336,7 +336,8 @@ pub(super) fn build(
     let leaf_vtables = leaf_vtables.and_then(|(loader, discover)| discover.then_some(loader));
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
-    let project = options.project.as_ref();
+    let static_project = options.project.as_ref().map(ir_workbench::workspace::static_project);
+    let project = static_project.as_ref();
     let binding = Identity::target(sha1, target, image.placement).bind(project)?;
     let frame = binding.frame(FrameContract::AbiPrivateLocals);
     let clipped = binding.readonly(image.readonly);
@@ -383,7 +384,7 @@ pub(super) fn build(
     let unrestricted_project = project.is_none_or(|p| p.manifest.code.is_empty() && p.manifest.memory.is_empty());
     build.unrestricted_catalog = target.profile().isa() != arch_common::Isa::Gba && !rtti_truncated
         && options.entries.is_empty() && options.symbols.is_empty() && !options.index.max_functions_explicit && unrestricted_project;
-    build.all_image_roots = (target.profile().isa() != arch_common::Isa::Gba).then_some(entry_coverage && build.unrestricted_catalog && project.is_none());
+    build.all_image_roots = all_image_roots_allowed(target.profile().isa(), entry_coverage, build.unrestricted_catalog, project);
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.bank().register(reg).map(|r| r.width), &mut contracts)?;
     let allocators = ir_index::driver::declared_allocators(project);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
@@ -728,4 +729,58 @@ fn conflicting_prefix_drops_whole_factory_but_preserves_the_import() {
     assert_eq!(linking.imports[&Address::from(partial)].0, ExportSummary::opaque_declared(abi));
     assert!(linking.imports[&Address::from(valid)].0.flow.as_ref().is_some_and(|f| f.fresh.is_some()));
     assert!(matches!(semantic.linked_factories.as_slice(), [(link, _)] if link.binding == valid && link.stamp.table == 0x2200));
+}
+
+pub(crate) fn all_image_roots_allowed(
+    isa: arch_common::Isa,
+    entry_coverage: bool,
+    unrestricted_catalog: bool,
+    project: Option<&ir_analysis::project::Project>,
+) -> Option<bool> {
+    if isa == arch_common::Isa::Gba {
+        return None;
+    }
+    let unrestricted_roots = project.is_none_or(|p| {
+        p.manifest.code.is_empty()
+            && p.manifest.memory.is_empty()
+            && p.entries.is_empty()
+            && p.targets.is_empty()
+            && p.contracts.is_empty()
+            && p.linked_libraries.is_empty()
+            && p.manifest.contracts.is_empty()
+    });
+    Some(entry_coverage && unrestricted_catalog && unrestricted_roots)
+}
+
+#[test]
+fn trap_a_all_image_roots_separates_annotations_from_restrictions() {
+    use arch_common::Isa;
+    use ir_analysis::project::{CodeRange, Project};
+    let dir = std::env::temp_dir().join(format!("ir-cli-trap-a-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("facts")).unwrap();
+    let sha = "a".repeat(40);
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::json!({"version": 1, "sha1": sha, "isa": "x86", "abi": "sysv", "load_base": 0}).to_string(),
+    ).unwrap();
+    std::fs::write(
+        dir.join("facts/annotations.jsonl"),
+        serde_json::json!({"type": "global", "base": 0x402000, "name": "g_demo"}).to_string() + "\n",
+    ).unwrap();
+    let ann_project = Project::load(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, None), Some(true));
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, Some(&ann_project)), Some(true));
+    assert_eq!(all_image_roots_allowed(Isa::Gba, true, true, Some(&ann_project)), None);
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, false, true, Some(&ann_project)), Some(false));
+    let mut restricted = ann_project.clone();
+    restricted.manifest.code.push(CodeRange { context: 0, start: 0x401000, end: 0x401010 });
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, Some(&restricted)), Some(false));
+    let mut contracted = ann_project.clone();
+    contracted.manifest.contracts.push("strict-flat-memory".into());
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, Some(&contracted)), Some(false));
+    let mut entry_scoped = ann_project;
+    entry_scoped.entries.insert(ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 0x401000 }, "f".into());
+    assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, Some(&entry_scoped)), Some(false));
 }

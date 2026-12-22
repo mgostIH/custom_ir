@@ -145,6 +145,13 @@ pub(super) fn read_overlay(explicit: Option<&Path>, project: Option<&Path>) -> R
     Ok(None)
 }
 
+/// Static-only projection for V32 index construction, stripping resolved
+/// receipt packages at the workspace boundary while preserving `ir-index`'s
+/// fail-closed guard on raw `Project` values.
+pub fn static_project(project: &Project) -> Project {
+    project.static_only()
+}
+
 /// Only for display. A foreign sidecar is never installed on a generation,
 /// used for project admission, or eligible for publication.
 pub fn presentation_overlay(identity: Option<Identity<'_>>, explicit: Option<&Path>, project: Option<&Path>,

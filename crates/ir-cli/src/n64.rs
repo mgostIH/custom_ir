@@ -845,6 +845,8 @@ pub fn run(
         }
         if start < end { data_ranges.push((start, end)); }
         build.data_ranges = &data_ranges;
+        let static_project = project.map(ir_workbench::workspace::static_project);
+        let project = static_project.as_ref();
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
         let mut semantic = SemanticContract::new(digest.as_deref().ok_or("missing index image digest")?, "mips", "o32", placement);
         semantic.admission = admission;
