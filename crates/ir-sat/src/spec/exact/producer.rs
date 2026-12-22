@@ -94,16 +94,19 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 }
             }
             let mut reg_in: Vec<Option<BTreeMap<RegId, Track>>> = vec![None; n];
+            let mut val_in: Vec<Option<HashMap<ValueId, Track>>> = vec![None; n];
             if is_root && !backedge[0] {
                 let mut init = BTreeMap::new();
                 for &r in c.registers.keys() {
                     init.insert(r, Track::Entry(r, 0));
                 }
                 reg_in[0] = Some(init);
+                val_in[0] = Some(HashMap::new());
             } else if let Some(pc) = entry_pc && !backedge[0] && !poisoned_indirect_call
                 && let Some(init) = forwarded.get(&pc)
             {
                 reg_in[0] = Some(init.clone());
+                val_in[0] = Some(HashMap::new());
             }
             for block_idx in 0..n {
                 if backedge[block_idx] || reg_in[block_idx].is_none() {
@@ -111,7 +114,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 }
                 let b = &f.blocks[block_idx];
                 let mut regs = reg_in[block_idx].clone().unwrap_or_default();
-                let mut vals: HashMap<ValueId, Track> = HashMap::new();
+                let mut vals = val_in[block_idx].clone().unwrap_or_default();
                 for inst in &b.insts {
                     match &inst.op {
                         Op::WriteReg(r, _) => {
@@ -230,7 +233,9 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     }
                 }
                 let empty = BTreeMap::new();
+                let empty_vals = HashMap::new();
                 let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty } else { &regs };
+                let out_vals = if matches!(b.term, ast::Term::Call { .. }) { &empty_vals } else { &vals };
                 for edge in b.term.edges() {
                     let target = edge.block.0 as usize;
                     if target <= block_idx || backedge[target] {
@@ -239,6 +244,10 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     match &mut reg_in[target] {
                         None => reg_in[target] = Some(out_regs.clone()),
                         Some(existing) => existing.retain(|k, v| out_regs.get(k) == Some(v)),
+                    }
+                    match &mut val_in[target] {
+                        None => val_in[target] = Some(out_vals.clone()),
+                        Some(existing) => existing.retain(|k, v| out_vals.get(k) == Some(v)),
                     }
                 }
             }
@@ -268,16 +277,19 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
             }
         }
         let mut reg_in: Vec<Option<BTreeMap<RegId, Track>>> = vec![None; n];
+        let mut val_in: Vec<Option<HashMap<ValueId, Track>>> = vec![None; n];
         if is_root && !backedge[0] {
             let mut init = BTreeMap::new();
             for &r in c.registers.keys() {
                 init.insert(r, Track::Entry(r, 0));
             }
             reg_in[0] = Some(init);
+            val_in[0] = Some(HashMap::new());
         } else if let Some(pc) = entry_pc && !backedge[0] && !poisoned_indirect_call
             && let Some(init) = forwarded.get(&pc)
         {
             reg_in[0] = Some(init.clone());
+            val_in[0] = Some(HashMap::new());
         }
         for block_idx in 0..n {
             let b = &f.blocks[block_idx];
@@ -286,7 +298,11 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
             } else {
                 BTreeMap::new()
             };
-            let mut vals: HashMap<ValueId, Track> = HashMap::new();
+            let mut vals = if !backedge[block_idx] && let Some(incoming) = &val_in[block_idx] {
+                incoming.clone()
+            } else {
+                HashMap::new()
+            };
             for inst in &b.insts {
                 match &inst.op {
                     Op::WriteReg(r, _) => {
@@ -408,7 +424,9 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 }
             }
             let empty = BTreeMap::new();
+            let empty_vals = HashMap::new();
             let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty } else { &regs };
+            let out_vals = if matches!(b.term, ast::Term::Call { .. }) { &empty_vals } else { &vals };
             for edge in b.term.edges() {
                 let target = edge.block.0 as usize;
                 // Only propagate forward to higher-indexed blocks without backedges.
@@ -418,6 +436,10 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 match &mut reg_in[target] {
                     None => reg_in[target] = Some(out_regs.clone()),
                     Some(existing) => existing.retain(|k, v| out_regs.get(k) == Some(v)),
+                }
+                match &mut val_in[target] {
+                    None => val_in[target] = Some(out_vals.clone()),
+                    Some(existing) => existing.retain(|k, v| out_vals.get(k) == Some(v)),
                 }
             }
         }
@@ -777,6 +799,44 @@ mod tests {
         )?;
         let edge_bounds = producer_bounds(&edge, &c)?;
         assert!(edge_bounds.permitted_union, "displacement 0 len 4 could align below region start");
+        Ok(())
+    }
+
+    #[test]
+    fn producer_bounds_propagates_ssa_values_across_guard_blocks() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @guarded_ret() -> () {
+                bb0:
+                    %sp: bv64 = read_reg[4, bv64]
+                    %ok: bv1 = eq %sp, %sp
+                    br_if %ok, bb2, bb1
+                bb1:
+                    trap[3]
+                    trap_exit[3]
+                bb2:
+                    %ret: bv64 = read_mem[bv64, le, align=1] %sp
+                    ret
+            }",
+        )?;
+        let c = Contract {
+            registers: [(RegId(4), WordInit::Full(ast::Width::B64))].into(),
+            regions: vec![Region {
+                span: ByteSpan {
+                    base: Base::EntryReg(RegId(4)),
+                    displacement: 0,
+                    len: 8.try_into().map_err(|_| "len")?,
+                },
+                bytes: vec![Byte::ANY; 8],
+                kind: RegionKind::Ram,
+            }],
+            ..Default::default()
+        };
+        let bounds = producer_bounds(&f, &c)?;
+        assert!(!bounds.permitted_union, "entry-SP SSA value crossing canonical guard must stay precise");
+        assert_eq!(bounds.reads.len(), 1);
+        assert_eq!(bounds.reads[0].base, Base::EntryReg(RegId(4)));
+        assert_eq!(bounds.reads[0].displacement, 0);
+        assert_eq!(bounds.reads[0].len.get(), 8);
         Ok(())
     }
 }

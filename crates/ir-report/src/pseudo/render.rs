@@ -75,6 +75,7 @@ impl<'a> PseudoPlan<'a> {
                         indent(out, depth)?;
                         self.call(out, n, term)?;
                         self.trace(out, state, site, false)?;
+                        self.receipt_notes(out, n)?;
                         writeln!(out)?;
                     }
                     if matches!(step, Step::Linear { bind: true, .. }) {
@@ -249,7 +250,10 @@ impl<'a> PseudoPlan<'a> {
         if let Some(anchor) = self.local_anchor {
             writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
         }
-        if !self.opts.strict { self.compact_notes(out, elided)?; }
+        if !self.opts.strict {
+            self.render_capabilities(out)?;
+            self.compact_notes(out, elided)?;
+        }
         let targets = self.effects.get(&self.entry).map(|e| &e.transitive_callees);
         let local;
         let targets = if let Some(set) = targets {
@@ -283,6 +287,77 @@ impl<'a> PseudoPlan<'a> {
                 write!(out, " … ({} more)", targets.len() - limit)?;
             }
             writeln!(out)?;
+        }
+        Ok(())
+    }
+
+    fn render_capabilities(&self, out: &mut impl Write) -> io::Result<()> {
+        let Some(signature) = self.signature.capabilities else { return Ok(()); };
+        let mut lines = Vec::new();
+        let format_node = |node: ir_analysis::Node| -> Option<String> {
+            let inferred = self.input.analysis.types.get(node.0)?;
+            let has_code = inferred.tags.contains(&ir_analysis::Tag::CodePointer);
+            let has_ptr = inferred.tags.contains(&ir_analysis::Tag::Pointer);
+            let has_int = inferred.tags.contains(&ir_analysis::Tag::Integer);
+            let has_signed = inferred.tags.contains(&ir_analysis::Tag::Signed);
+            let has_unsigned = inferred.tags.contains(&ir_analysis::Tag::Unsigned);
+            let has_bool = inferred.tags.contains(&ir_analysis::Tag::Boolean);
+            let has_f32 = inferred.tags.contains(&ir_analysis::Tag::Float32);
+            let has_f64 = inferred.tags.contains(&ir_analysis::Tag::Float64);
+            let has_any_int = has_int || has_signed || has_unsigned || has_bool;
+            let has_any_fp = has_f32 || has_f64;
+            let mut conflicts = Vec::new();
+            if has_code && has_ptr { conflicts.push("code_ptr+data_ptr"); }
+            if has_code && has_any_fp { conflicts.push("code_ptr+fp"); }
+            if has_code && has_any_int { conflicts.push("code_ptr+int"); }
+            if has_ptr && has_any_fp { conflicts.push("data_ptr+fp"); }
+            if has_ptr && has_any_int { conflicts.push("data_ptr+int"); }
+            if has_any_int && has_any_fp { conflicts.push("int+fp"); }
+            if has_signed && has_unsigned { conflicts.push("signed+unsigned"); }
+            if has_f32 && has_f64 { conflicts.push("f32+f64"); }
+            if has_bool && (has_signed || has_unsigned) { conflicts.push("bool+signedness"); }
+            let fields: Vec<_> = inferred.fields().collect();
+            if fields.is_empty() && !has_code && conflicts.is_empty() {
+                return None;
+            }
+            let mut parts = Vec::new();
+            if has_code { parts.push("callable".to_string()); }
+            if has_ptr { parts.push("ptr".to_string()); }
+            if !conflicts.is_empty() {
+                parts.push(format!("observed_tag_conflict:{}", conflicts.join("|")));
+            }
+            let direct_self_cycle = fields.iter().any(|(_, targets)| targets.contains(&node));
+            for (field, _) in fields.iter().take(6) {
+                let dir = match field.access {
+                    ir_analysis::AccessKind::Load => "r",
+                    ir_analysis::AccessKind::Store => "w",
+                };
+                let order = if field.big_endian { "(be)" } else { "" };
+                parts.push(format!("{}:{dir}:{}{order}", Offset(i128::from(field.offset)), field.width));
+            }
+            if fields.len() > 6 { parts.push(format!("...+{} fields", fields.len() - 6)); }
+            if direct_self_cycle { parts.push("direct self-cycle".to_string()); }
+            if !fields.is_empty() || has_ptr { parts.push("...".to_string()); }
+            Some(format!("{{{}}}", parts.join(", ")))
+        };
+        for &reg in &self.signature.regs {
+            if let Some(&node) = signature.inputs.get(&reg)
+                && let Some(desc) = format_node(node)
+            {
+                lines.push(format!("{} {desc}", self.entry_name(reg)));
+            }
+        }
+        for (&reg, &node) in &signature.outputs {
+            if let Some(desc) = format_node(node) {
+                lines.push(format!("ret:{} {desc}", self.reg(reg)));
+            }
+        }
+        if !lines.is_empty() {
+            writeln!(
+                out,
+                "  // capabilities (observed, not must-analysis or nominal types; open ... remainder): {}",
+                lines.join("; "),
+            )?;
         }
         Ok(())
     }
@@ -780,6 +855,38 @@ impl<'a> PseudoPlan<'a> {
                 if endian == Endian::Big { "be" } else { "le" }
             )?;
         }
+        if !self.opts.strict && let Some(strided) = view.strided {
+            use ir_analysis::stride::{AddressArithmetic, IndexKind};
+            write!(out, " /* byte-stride: ")?;
+            match strided.arithmetic {
+                AddressArithmetic::Native => {
+                    write!(out, "base{}{:+}*", Offset(i128::from(strided.offset)), strided.stride)?;
+                }
+                AddressArithmetic::SignExtended { word, .. } => {
+                    write!(out, "sext_{word}(low_{word}(base){}{:+}*", Offset(i128::from(strided.offset)), strided.stride)?;
+                }
+            }
+            match strided.index_kind {
+                IndexKind::Value => write!(out, "%{}", strided.index.0)?,
+                IndexKind::Iteration => write!(out, "k")?,
+            }
+            if let AddressArithmetic::SignExtended { outer_offset, .. } = strided.arithmetic {
+                write!(out, ")")?;
+                if outer_offset != 0 {
+                    write!(out, "{}", Offset(i128::from(outer_offset)))?;
+                }
+            }
+            if matches!(strided.index_kind, IndexKind::Iteration) {
+                write!(out, "; k via phi %{}", strided.index.0)?;
+            }
+            if let Some((lo, hi)) = strided.count_bound {
+                write!(out, "; index_bound=[{lo:#x}..={hi:#x}]")?;
+            }
+            if let Some(bound) = strided.symbolic_bound {
+                write!(out, "; {bound}")?;
+            }
+            write!(out, " */")?;
+        }
         Ok(())
     }
 
@@ -1133,9 +1240,11 @@ impl<'a> PseudoPlan<'a> {
                     self.edge_operands(out, continuation)?;
                     write!(out, ";")?;
                     self.trace(out, state, site, false)?;
+                    self.receipt_notes(out, n)?;
                     return writeln!(out);
                 }
                 self.trace(out, state, site, false)?;
+                self.receipt_notes(out, n)?;
                 writeln!(out)?;
                 return self.goto(out, state, continuation, depth, None);
             }
@@ -1145,6 +1254,7 @@ impl<'a> PseudoPlan<'a> {
         if !self.opts.strict && self.mechanics.tails[n] {
             self.call(out, n, term)?;
             self.trace(out, state, site, false)?;
+            self.receipt_notes(out, n)?;
             return writeln!(out);
         }
         if !self.opts.strict && let Some(results) = &self.mechanics.returns[n] {
@@ -1183,6 +1293,15 @@ impl<'a> PseudoPlan<'a> {
         write!(out, ";")?;
         self.trace(out, state, site, false)?;
         writeln!(out)
+    }
+
+    fn receipt_notes(&self, out: &mut impl Write, block: usize) -> io::Result<()> {
+        let Some(proofs) = self.annotations.proofs else { return Ok(()); };
+        let id = BlockId(block as u32);
+        for rec in proofs.site_receipts.iter().filter(|r| r.call_block == id) {
+            write!(out, " // {}", note_text(&rec.format_summary()))?;
+        }
+        Ok(())
     }
 
     fn return_value(&self, out: &mut impl Write, value: ReturnValue<'_>) -> io::Result<()> {

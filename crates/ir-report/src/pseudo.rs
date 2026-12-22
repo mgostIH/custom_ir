@@ -102,6 +102,71 @@ impl ProofAuthority {
     }
 }
 
+/// Immutable, dependency-free descriptive projection of a checked callee
+/// elimination attempt at one exact call site (mirrors `ir_sat::receipt::ApplicationRecord`
+/// without importing `ir-sat` into `ir-report`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SiteReceiptAnnotation {
+    pub call_block: BlockId,
+    pub invocation: Address,
+    pub source: ProofSource,
+    pub scope: Option<String>,
+    pub observer: String,
+    pub premises: Vec<String>,
+    pub completeness: ProofCompleteness,
+    pub validity: ProofValidity,
+    pub guard_status: String,
+    pub termination: String,
+    pub reads: String,
+    pub writes: String,
+    pub original_used: bool,
+}
+
+impl SiteReceiptAnnotation {
+    pub fn format_summary(&self) -> String {
+        let source = match self.source {
+            ProofSource::SatSmt => "sat-smt",
+            ProofSource::External => "external",
+            ProofSource::Unknown => "unknown",
+        };
+        let completeness = match self.completeness {
+            ProofCompleteness::Complete => "complete",
+            ProofCompleteness::Partial => "partial",
+            ProofCompleteness::Unknown => "unknown",
+        };
+        let validity = match self.validity {
+            ProofValidity::Valid => "valid",
+            ProofValidity::Conditional => "conditional",
+            ProofValidity::Unverified => "unverified",
+        };
+        let esc = |s: &str| {
+            let safe = render::note_text(s);
+            if safe.is_empty() || safe.chars().any(|c| c.is_whitespace() || matches!(c, '=' | ',' | '[' | ']' | '"' | ';')) {
+                format!("{safe:?}")
+            } else {
+                safe.into_owned()
+            }
+        };
+        let scope = esc(self.scope.as_deref().unwrap_or("unspecified"));
+        let premises = if self.premises.is_empty() {
+            "none".to_string()
+        } else {
+            self.premises.iter().map(|p| esc(p)).collect::<Vec<_>>().join(",")
+        };
+        format!(
+            "receipt@{:#x}/ctx{}: source={source} scope={scope} observer={} completeness={completeness} validity={validity} premises=[{premises}] guard={} termination={} reads={} writes={} original_used={}",
+            self.invocation.pc,
+            self.invocation.context.0,
+            esc(&self.observer),
+            esc(&self.guard_status),
+            esc(&self.termination),
+            esc(&self.reads),
+            esc(&self.writes),
+            self.original_used,
+        )
+    }
+}
+
 /// Annotations bound to the exact subject/body supplied to the renderer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FunctionProofs {
@@ -110,6 +175,7 @@ pub struct FunctionProofs {
     pub authority: ProofAuthority,
     pub constants: BTreeMap<ValueId, Bits>,
     pub branches: Vec<String>,
+    pub site_receipts: Vec<SiteReceiptAnnotation>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -620,5 +686,109 @@ fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box
     input.abi = &arch_common::abi::AAPCS;
     input.supplements.residual_entry = None;
     assert!(matches!(EffectRun::compute(&input, opts.strict).at(entry), EffectAvailability::Available(_)));
+    Ok(())
+}
+
+#[test]
+fn phase58_4_capabilities_stride_and_site_receipts() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dossier::{Image, ReadonlyContract, Supplements};
+    use ir_analysis::{
+        discover::{Discovery, Limits},
+        frame::FrameContract,
+        stride::{AddressArithmetic, IndexKind, SymbolicBound},
+        value::Relation,
+        view::IrView,
+    };
+    use ir_core::memory::MemoryContract;
+    let f = ir_core::text::parse(
+        "fn @f(%p: bv64, %i: bv64) -> bv32 {\n\
+         entry:\n\
+           %a: bv64 = add %p, 0x10:bv64\n\
+           %v: bv32 = read_mem[bv32, be, align=4] %a\n\
+           ret %v\n\
+         }",
+    )?;
+    let entry = Address { context: ir_core::ast::ContextId(0), pc: 0x8020_0000 };
+    let functions = BTreeMap::from([(entry, f)]);
+    let provenance = BTreeMap::new();
+    let frame = FrameContract::default();
+    let mut analysis = ir_analysis::analyze_with_options(&functions, &arch_common::abi::O32, 100_000, &provenance, frame)?;
+    let node = ir_analysis::Node(analysis.types.len());
+    let mut inferred = ir_analysis::Inferred::default();
+    inferred.tags.insert(ir_analysis::Tag::Pointer);
+    inferred.tags.insert(ir_analysis::Tag::CodePointer);
+    analysis.types.push(inferred);
+    let mut sig = ir_analysis::Signature::default();
+    sig.inputs.insert(ir_core::ast::RegId(4), node);
+    analysis.signatures.insert(entry, sig);
+    analysis.strided.insert(
+        (entry, ir_core::provenance::Site::Inst(BlockId(0), 1)),
+        ir_analysis::StridedAccess {
+            base: node,
+            constant_base: None,
+            offset: 16,
+            arithmetic: AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 8 },
+            stride: 4,
+            index: ValueId(1),
+            index_kind: IndexKind::Value,
+            count_bound: Some((0, 7)),
+            symbolic_bound: Some(SymbolicBound { relation: Relation::Ult, rhs: ValueId(1) }),
+            field: ir_analysis::Field::observed(ir_core::ast::Width::B32, ir_core::ast::Endian::Big, ir_analysis::AccessKind::Load),
+            payload: node,
+        },
+    );
+    let proofs = BTreeMap::from([(entry, FunctionProofs {
+        subject_entry: Some(entry),
+        body_id: None,
+        authority: ProofAuthority::sat_smt(Some("caller".into()), ProofCompleteness::Complete, vec![]),
+        constants: BTreeMap::new(),
+        branches: vec![],
+        site_receipts: vec![SiteReceiptAnnotation {
+            call_block: BlockId(0),
+            invocation: Address { context: ir_core::ast::ContextId(0), pc: 0x8020_1000 },
+            source: ProofSource::SatSmt,
+            scope: Some("callee_check".into()),
+            observer: "MipsSignExtended32".into(),
+            premises: vec![],
+            completeness: ProofCompleteness::Complete,
+            validity: ProofValidity::Valid,
+            guard_status: "AlwaysSatisfied".into(),
+            termination: "Total".into(),
+            reads: "Empty".into(),
+            writes: "Preserve".into(),
+            original_used: false,
+        }],
+    })]);
+    let discovery = Discovery::default();
+    let input = Input {
+        module: "fixture",
+        isa: "mips",
+        abi_name: "o32",
+        abi: &arch_common::abi::O32,
+        image: Image {
+            readonly_contract: ReadonlyContract::Supplied,
+            placement: ir_index::ImagePlacement::Unmapped,
+            origin: "test",
+            digest: None,
+            mappings: &[],
+            readonly: &[],
+        },
+        discovery: &discovery,
+        view: IrView::Canonical,
+        functions: &functions,
+        provenance: &provenance,
+        analysis: &analysis,
+        memory: MemoryContract::Normal,
+        frame,
+        limits: Limits::default(),
+        supplements: Supplements::default(),
+    };
+    let text = render_pseudo_to_string(&input, &PseudoOptions { proofs: Some(&proofs), ..Default::default() }, None)?;
+    assert!(text.contains("byte-stride: sext_bv32(low_bv32(base)+0x10+4*%1)+0x8; index_bound=[0x0..=0x7]; index <u %1"), "{text}");
+    assert!(text.contains("be align=4"), "{text}");
+    let strict = render_pseudo_to_string(&input, &PseudoOptions { strict: true, proofs: Some(&proofs), ..Default::default() }, None)?;
+    assert!(!strict.contains("byte-stride:"), "{strict}");
+    let summary = proofs[&entry].site_receipts[0].format_summary();
+    assert!(summary.contains("receipt@0x80201000/ctx0: source=sat-smt scope=callee_check observer=MipsSignExtended32 completeness=complete validity=valid premises=[none] guard=AlwaysSatisfied termination=Total reads=Empty writes=Preserve original_used=false"), "{summary}");
     Ok(())
 }

@@ -133,6 +133,7 @@ pub(super) struct AccessView<'a> {
     pub access: Access,
     pub address: &'a Operand,
     pub field: Option<FieldLabel<'a>>,
+    pub strided: Option<&'a ir_analysis::StridedAccess>,
 }
 
 /// Orthogonal sources, bound to this exact selected body. Provenance is
@@ -346,8 +347,13 @@ impl<'a> PseudoPlan<'a> {
         for (n, b) in body.blocks.iter().enumerate() {
             for (i, inst) in b.insts.iter().enumerate() {
                 if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
-                    listing.accesses.insert(Site::Inst(BlockId(n as u32), i),
-                        AccessView { access, address: &inst.args[0], field: None });
+                    let site = Site::Inst(BlockId(n as u32), i);
+                    listing.accesses.insert(site, AccessView {
+                        access,
+                        address: &inst.args[0],
+                        field: None,
+                        strided: input.analysis.strided.get(&(entry, site)),
+                    });
                 }
             }
         }

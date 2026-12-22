@@ -6508,6 +6508,7 @@ done:
         ),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 0))]),
         branches: Vec::new(),
+        site_receipts: Vec::new(),
     })]);
     let options = PseudoOptions { proofs: Some(&proofs), verbose: true, ..Default::default() };
     let (_, text) = f.render_with_body_id(&options, MemoryContract::Normal, Some(&Overlay), None);
@@ -7005,6 +7006,7 @@ entry:
         authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["stale branch".into()],
+        site_receipts: Vec::new(),
     })]);
     let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&wrong_subject), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt") && !text.contains("stale branch"), "{text}");
@@ -7016,6 +7018,7 @@ entry:
         authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["stale branch".into()],
+        site_receipts: Vec::new(),
     })]);
     let text = f.render(&PseudoOptions { proofs: Some(&none_body), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt") && !text.contains("stale branch"), "{text}");
@@ -7033,6 +7036,7 @@ entry:
         },
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["unverified branch".into()],
+        site_receipts: Vec::new(),
     })]);
     let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&unverified), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt") && !text.contains("unverified branch"), "{text}");
@@ -7044,6 +7048,7 @@ entry:
         authority: ProofAuthority::sat_smt(Some("test".into()), ProofCompleteness::Partial, vec!["default-mxcsr".into()]),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["pruned branch".into()],
+        site_receipts: Vec::new(),
     })]);
     let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&conditional), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(text.contains("proved by sat-smt (partial; conditional: default-mxcsr)"), "{text}");
@@ -7056,6 +7061,7 @@ entry:
         authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: Vec::new(),
+        site_receipts: Vec::new(),
     })]);
     let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&no_subject), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt"), "{text}");
@@ -7073,7 +7079,52 @@ entry:
         },
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: Vec::new(),
+        site_receipts: Vec::new(),
     })]);
     let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&empty_premises), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(text.contains("conditional: unspecified premises"), "{text}");
+}
+
+#[test]
+fn structured_call_renders_site_receipt_and_capability_conflicts() {
+    use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness, ProofSource, ProofValidity, SiteReceiptAnnotation};
+    let f = Fixture::new(
+        "fn @caller() -> () {
+          bb0:
+            %p: bv32 = read_reg[0, bv32]
+            call 0:bv32, 0x2000:bv32, bb1
+          bb1:
+            ret
+        }",
+    );
+    let (body_id, _) = f.render_with_body_id(&PseudoOptions::default(), MemoryContract::Normal, None, None);
+    let proofs = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
+        body_id: Some(body_id),
+        authority: ProofAuthority::sat_smt(Some("caller".into()), ProofCompleteness::Complete, Vec::new()),
+        constants: BTreeMap::new(),
+        branches: Vec::new(),
+        site_receipts: vec![SiteReceiptAnnotation {
+            call_block: BlockId(0),
+            invocation: Address { context: ENTRY.context, pc: 0x2000 },
+            source: ProofSource::SatSmt,
+            scope: Some("structured call".into()),
+            observer: "GbaPhysical".into(),
+            premises: vec!["a=b".into()],
+            completeness: ProofCompleteness::Complete,
+            validity: ProofValidity::Conditional,
+            guard_status: "Guarded".into(),
+            termination: "Total".into(),
+            reads: "Empty".into(),
+            writes: "Preserve".into(),
+            original_used: false,
+        }],
+    })]);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&proofs), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(text.contains("receipt@0x2000/ctx"), "{text}");
+    assert!(text.contains("scope=\"structured call\""), "{text}");
+    assert!(text.contains("premises=[\"a=b\"]"), "{text}");
+    assert!(text.contains("original_used=false"), "{text}");
+    let (_, strict) = f.render_with_body_id(&PseudoOptions { strict: true, proofs: Some(&proofs), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(!strict.contains("receipt@0x2000"), "{strict}");
 }

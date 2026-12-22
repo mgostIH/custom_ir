@@ -46,6 +46,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
                 authority: ProofAuthority::sat_smt(Some(scope), ProofCompleteness::Complete, premises.clone()),
                 constants,
                 branches: Vec::new(),
+                site_receipts: Vec::new(),
             });
         }
     }
@@ -73,6 +74,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
                 authority: ProofAuthority::sat_smt(Some(contract.clone()), ProofCompleteness::Complete, premises.clone()),
                 branches,
                 constants: applied.constants,
+                site_receipts: Vec::new(),
             });
         }
     }
