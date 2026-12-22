@@ -67,10 +67,11 @@ impl Engine<'_> {
         let c = e.contract();
         let mut guard = self.s.tt();
         for (reg, init) in &c.registers {
+            if matches!(init, WordInit::Full(_)) { continue; }
             let v = e.entry.regs[reg];
             let s = &mut self.s;
             let ok = match init {
-                WordInit::Full(_) => continue,
+                WordInit::Full(_) => unreachable!("skipped above"),
                 WordInit::Fixed(bits) => { let k = word::constant(s, bits); s.eq(v, k) }
                 WordInit::Range { lo, hi } => {
                     let lo = word::constant(s, lo);

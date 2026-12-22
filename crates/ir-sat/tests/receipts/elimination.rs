@@ -346,3 +346,201 @@ fn mutant_06_caller_modifying_masked_byte_before_call_rechecks_guard() -> Result
     assert!(t.original_callee_activations > 0);
     Ok(())
 }
+
+#[test]
+fn interprocedural_read_after_kill_allows_multi_call_elimination() -> Result<(), Refusal> {
+    // Call 1 clobbers r3 (unpreserved). Call 2 unconditionally full-width writes r3
+    // before reading it, then returns r3 in r0. Both calls must eliminate!
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let c2 = "fn @c2() -> () { entry: write_reg[3,bv8] 9:bv8\n %x:bv8 = read_reg[3,bv8]\n write_reg[0,bv8] %x\n ret }";
+    let nine = "fn @nine() -> bv8 { entry: ret 9:bv8 }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,mid\n mid: call 0:bv32,8:bv64,done\n done: ret }";
+    let plan = checked(&[
+        Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?,
+        Request::verification(program(8, c2), parse(nine)?, scalar(), ExactSmtUnsat)?,
+    ])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(3), fixed(0));
+    let (v, t) = run(&plan, root, nine, rc, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.eliminated_callee_activations, 2, "{t:?}");
+    assert_eq!(t.original_callee_activations, 0, "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn interprocedural_conditional_kill_keeps_register_live() -> Result<(), Refusal> {
+    // Call 1 clobbers r3. Call 2 writes r3 only when r2 != 0, then reads r3.
+    // On the false branch r3 is read before write, so call 1's clobber must be refused.
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let c2 = "fn @c2() -> () { entry:
+        %f:bv1 = read_reg[2,bv1]
+        br_if %f, kill, read
+        kill: write_reg[3,bv8] 9:bv8
+        jump read
+        read: %x:bv8 = read_reg[3,bv8]
+        write_reg[0,bv8] %x
+        ret }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,mid\n mid: call 0:bv32,8:bv64,done\n done: ret }";
+    // Bind c2 as a checked receipt so the caller exercises interprocedural liveness.
+    let mut rc = scalar();
+    rc.registers.insert(RegId(2), WordInit::Full(Width::B1));
+    rc.registers.insert(RegId(3), fixed(0));
+    let c2_rhs = "fn @c2s(%f:bv1,%x:bv8) -> bv8 { entry: %r:bv8 = select %f, 9:bv8, %x\n ret %r }";
+    let mut c2_contract = scalar();
+    c2_contract.registers.insert(RegId(2), WordInit::Full(Width::B1));
+    c2_contract.registers.insert(RegId(3), WordInit::Full(Width::B8));
+    c2_contract.spec_args = vec![Source::Register(RegId(2)), Source::Register(RegId(3))];
+    let plan = checked(&[
+        Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?,
+        Request::verification(program(8, c2), parse(c2_rhs)?, c2_contract, ExactSmtUnsat)?,
+    ])?;
+    let (v, t) = run(&plan, root, ZERO, rc, Default::default())?;
+    let Verdict::Counterexample(w) = v else { panic!("lost live conditional clobber: {v:?}") };
+    assert_eq!(w.binary_outputs.outputs[0].low_u64(), 7);
+    assert_eq!(t.elimination_refusals.get("live_clobber"), Some(&1), "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn nested_guard_register_demand_prevents_earlier_clobber() -> Result<(), Refusal> {
+    // Call 1 clobbers r3. Call 2's receipt guard requires r3 == 0 (even though c2
+    // itself writes r0 = 1 without reading r3). Call 1 must stay refused!
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let c2 = "fn @c2() -> () { entry: write_reg[0,bv8] 1:bv8\n ret }";
+    let mut g2 = scalar();
+    g2.registers.insert(RegId(3), fixed(0));
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,mid\n mid: call 0:bv32,8:bv64,done\n done: ret }";
+    let plan = checked(&[
+        Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?,
+        Request::verification(program(8, c2), parse(ONE)?, g2, ExactSmtUnsat)?,
+    ])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(3), fixed(0));
+    let (v, t) = run(&plan, root, ONE, rc, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.elimination_refusals.get("live_clobber"), Some(&1), "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn trap_exit_does_not_taint_unrelated_scratch_register() -> Result<(), Refusal> {
+    // Canonical-address-style split: `br_if %flag, trap, ok` where `trap` is `TrapExit`.
+    // Call 1 clobbers dead r3; trap_exit must not dump `&all` into demand and block elimination.
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done
+        done: %flag:bv1 = read_reg[2,bv1]
+        br_if %flag, trap, ok
+        trap: trap_exit[7]
+        ok: ret }";
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(2), WordInit::Fixed(Bits::from_u64(Width::B1, 0)));
+    rc.registers.insert(RegId(3), fixed(0));
+    let (v, t) = run(&plan, root, ONE, rc, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+    assert_eq!(t.original_callee_activations, 0, "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn trap_op_does_not_taint_unrelated_scratch_register() -> Result<(), Refusal> {
+    // Canonical-address-style split with `Op::Trap(Arch(3))` followed by `TrapExit`:
+    // Call 1 clobbers dead r3; `Op::Trap` cuts and discards the path in `spec::exact`
+    // without reading registers, so it must not dump `&all` and block elimination.
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done
+        done: %flag:bv1 = read_reg[2,bv1]
+        br_if %flag, trap, ok
+        trap: trap[3]
+        trap_exit[7]
+        ok: ret }";
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(2), WordInit::Fixed(Bits::from_u64(Width::B1, 0)));
+    rc.registers.insert(RegId(3), fixed(0));
+    let (v, t) = run(&plan, root, ONE, rc, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+    assert_eq!(t.original_callee_activations, 0, "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn unconstrained_full_init_register_absent_from_caller_eliminates() -> Result<(), Refusal> {
+    // Callee writes r2 before anything reads it and declares unconstrained r2: Full(B8),
+    // which the caller's entry bank does not carry. Both `required_entry_registers`
+    // and `child_guard` skip it safely.
+    let c1 = "fn @c1() -> () { entry: write_reg[2,bv8] 7:bv8\n %x:bv8 = read_reg[2,bv8]\n write_reg[0,bv8] 1:bv8\n ret }";
+    let mut c1_contract = scalar();
+    c1_contract.registers.insert(RegId(2), WordInit::Full(Width::B8));
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, c1_contract, ExactSmtUnsat)?])?;
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: ret }";
+    let (v, t) = run(&plan, root, ONE, scalar(), Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+    assert_eq!(t.original_callee_activations, 0, "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn unconstrained_full_init_register_read_by_callee_requires_entry_register() -> Result<(), Refusal> {
+    // P0 regression: callee declares unconstrained r2: Full(B8) and reads r2 (dead read)
+    // before writing it. When r2 is absent from the caller's entry bank, `force_original`
+    // refuses on missing ReadReg(r2). Checked elimination must NOT bypass it and prove
+    // equivalent; it must match `force_original` by failing on the original body.
+    let c1 = "fn @c1() -> () { entry: %dead:bv8 = read_reg[2,bv8]\n write_reg[0,bv8] 1:bv8\n ret }";
+    let mut c1_contract = scalar();
+    c1_contract.registers.insert(RegId(2), WordInit::Full(Width::B8));
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, c1_contract, ExactSmtUnsat)?])?;
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: ret }";
+    let orig = run(&plan, root, ONE, scalar(), ExactLimits { force_original: true, ..Default::default() });
+    let checked_run = run(&plan, root, ONE, scalar(), Default::default());
+    assert!(matches!(orig, Err(Refusal::Invalid(ref m)) if m.contains("register 2")), "{orig:?}");
+    assert!(matches!(checked_run, Err(Refusal::Invalid(ref m)) if m.contains("register 2")), "{checked_run:?}");
+    Ok(())
+}
+
+#[test]
+fn unresolved_subcall_falls_back_conservatively_to_all_live() -> Result<(), Refusal> {
+    // Call 1 clobbers r3. After call 1, an unreachable (dead under r2 == 0) branch
+    // has an unbound subcall (target 12 without a binding in `plan`). Original-body
+    // replay never enters `sub`, while `live.rs` sees `plan.site == None` on `sub`
+    // and falls back conservatively to `all`, refusing call 1 with `live_clobber`.
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,mid
+        mid: %f:bv1 = read_reg[2,bv1]
+        br_if %f, sub, done
+        sub: call 0:bv32,12:bv64,done
+        done: ret }";
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(2), WordInit::Fixed(Bits::from_u64(Width::B1, 0)));
+    rc.registers.insert(RegId(3), fixed(0));
+    let (_, t) = run(&plan, root, ONE, rc, Default::default())?;
+    assert_eq!(t.elimination_refusals.get("live_clobber"), Some(&1), "{t:?}");
+    assert_eq!(t.eliminated_callee_activations, 0, "{t:?}");
+    Ok(())
+}
+
+#[test]
+fn unmapped_body_full_write_kills_register_after_call() -> Result<(), Refusal> {
+    // On an unmapped (non-machine) body there is no architectural width map, so
+    // `write_reg[3,bv8]` is treated as a full-width kill before `read_reg[3,bv8]`.
+    // Mapped partial-width refusal is covered by `live::tests`.
+    let c1 = "fn @c1() -> () { entry: write_reg[3,bv8] 7:bv8\n write_reg[0,bv8] 1:bv8\n ret }";
+    let root = "fn @root() -> () { entry: call 0:bv32,4:bv64,done
+        done: write_reg[3,bv8] 9:bv8
+        %x:bv8 = read_reg[3,bv8]
+        write_reg[0,bv8] %x
+        ret }";
+    let plan = checked(&[Request::verification(program(4, c1), parse(ONE)?, scalar(), ExactSmtUnsat)?])?;
+    let mut rc = scalar();
+    rc.registers.insert(RegId(3), fixed(0));
+    let nine = "fn @nine() -> bv8 { entry: ret 9:bv8 }";
+    let (v, t) = run(&plan, root, nine, rc, Default::default())?;
+    assert!(matches!(v, Verdict::ProvedEquivalent { .. }), "{v:?}");
+    assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
+    Ok(())
+}

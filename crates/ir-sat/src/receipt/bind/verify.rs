@@ -186,6 +186,12 @@ impl CallPlan {
         self.sites.values().map(|b| &b.decision)
     }
     pub(crate) fn observed_registers(&self) -> &[RegId] { &self.bodies.observation.registers }
+    pub(crate) fn all_guard_registers(&self) -> impl Iterator<Item = RegId> + '_ {
+        self.sites
+            .values()
+            .filter_map(|b| b.producer.as_ref())
+            .flat_map(|p| p.required_entry_registers())
+    }
     pub(crate) fn root(&self) -> Address {
         self.bodies.entry
     }

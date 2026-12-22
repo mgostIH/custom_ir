@@ -880,3 +880,100 @@ fn o32_call_or_return_delay_trap_and_wrong_context_do_not_resume() -> Result<(),
     assert!(mips(ContextId(2), true, 0, 0, ctx).is_err());
     Ok(())
 }
+
+#[test]
+fn x86_two_calls_with_canonical_traps_and_scratch_clobber_eliminate_both() -> Result<(), Refusal> {
+    use ir_sat::spec::{BinaryExit, Byte, Contract, EliminationTelemetry, ExactLimits, Output,
+        Region, RegionKind, Source, Verdict, WordInit, exact_with_telemetry};
+    // caller: sub rsp,8; call child; call child; add rsp,8; ret
+    // child:  mov edx,7; add rax,1; ret
+    let code = [
+        0x48, 0x83, 0xec, 0x08,
+        0xe8, 0x0a, 0x00, 0x00, 0x00,
+        0xe8, 0x05, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xc4, 0x08,
+        0xc3,
+        0xba, 0x07, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xc0, 0x01,
+        0xc3,
+    ];
+    let ps = programs(
+        MachineKind::X86SysVElf64,
+        &arch_common::abi::SYSV,
+        &arch_x86::X86,
+        at(arch_common::registers::x86::LONG, X86),
+        &code,
+        &[&[0, 4, 9, 14, 18], &[19, 24, 28]],
+    )?;
+    // Verify the lifted canonical caller really contains Op::Trap blocks.
+    assert!(
+        ps[0].original().function().blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, ir_core::ast::Op::Trap(_))),
+        "expected canonical x86-64 caller to include Op::Trap checks"
+    );
+    let child_spec = "fn @inc(%x: bv64) -> bv64 { entry: %y: bv64 = add %x, 1:bv64\n ret %y }";
+    let caller_spec = "fn @inc2(%x: bv64) -> bv64 { entry: %y: bv64 = add %x, 2:bv64\n ret %y }";
+    let rax = RegId(0);
+    let rdx = RegId(2);
+    let child_contract = Contract {
+        binary_exit: BinaryExit::MachineReturn,
+        registers: [
+            (rax, WordInit::Full(Width::B64)),
+            (rdx, WordInit::Full(Width::B64)),
+        ].into(),
+        spec_args: vec![Source::Register(rax)],
+        outputs: vec![(Output::Register(rax), Output::Return(0))],
+        regions: vec![Region {
+            span: ByteSpan { base: Base::EntrySp, displacement: 0, len: 8.try_into().expect("ret slot") },
+            bytes: vec![Byte::ANY; 8],
+            kind: RegionKind::Ram,
+        }],
+        ..Default::default()
+    };
+    let plan = admitted_leaf("x86-inc-leaf", &ps[1], child_spec, child_contract)?;
+    let mut c = Contract {
+        binary_exit: BinaryExit::MachineReturn,
+        registers: [(rax, WordInit::Full(Width::B64))].into(),
+        spec_args: vec![Source::Register(rax)],
+        outputs: vec![(Output::Register(rax), Output::Return(0))],
+        regions: vec![Region {
+            span: ByteSpan { base: Base::EntrySp, displacement: -24, len: 32.try_into().expect("stack frame") },
+            bytes: vec![Byte::ANY; 32],
+            kind: RegionKind::Ram,
+        }],
+        ..Default::default()
+    };
+    bind_machine(&ps[0], &mut c, 512)?;
+    c.regions.sort_by_key(|r| r.span);
+    c.calls = Some(std::sync::Arc::new(plan.calls(&ps[0], &c)?));
+    let spec = ir_core::text::parse(caller_spec)?;
+    let mut t_a = EliminationTelemetry::default();
+    let v_a = exact_with_telemetry(
+        ps[0].original().function(),
+        &spec,
+        &c,
+        ExactLimits { force_original: true, ..Default::default() },
+        &mut Vec::new(),
+        Some(&mut t_a),
+    )?;
+    assert!(matches!(v_a, Verdict::ProvedEquivalent { .. }), "{v_a:?}");
+    assert_eq!(t_a.original_callee_activations, 2, "{t_a:?}");
+    assert_eq!(t_a.eliminated_callee_activations, 0, "{t_a:?}");
+    assert_eq!(t_a.elimination_refusals.get("force_original"), Some(&2), "{t_a:?}");
+
+    let mut t_b = EliminationTelemetry::default();
+    let v_b = exact_with_telemetry(
+        ps[0].original().function(),
+        &spec,
+        &c,
+        ExactLimits::default(),
+        &mut Vec::new(),
+        Some(&mut t_b),
+    )?;
+    assert!(matches!(v_b, Verdict::ProvedEquivalent { .. }), "{v_b:?}");
+    assert_eq!(t_b.original_callee_activations, 0, "{t_b:?}");
+    assert_eq!(t_b.projected_callee_activations, 2, "{t_b:?}");
+    assert_eq!(t_b.eliminated_callee_activations, 2, "{t_b:?}");
+    assert!(t_b.elimination_refusals.is_empty(), "{t_b:?}");
+    Ok(())
+}

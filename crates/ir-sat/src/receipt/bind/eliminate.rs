@@ -11,7 +11,98 @@ pub(in crate::receipt) struct Producer {
     interface: Arc<interface::Interface>,
     address: AddressRule,
     omitted: BTreeSet<RegId>,
+    /// Registers that `claim.model` (or a nested callee) may read before a
+    /// guaranteed full-width write. Required in `entry.regs` so elimination
+    /// never succeeds where `force_original` would drop a path on a missing
+    /// `Op::ReadReg`.
+    read_before_write: BTreeSet<RegId>,
     input_events: bool,
+}
+
+/// Conservative backward may-read-before-full-write over a producer's own CFG.
+/// For any `Term::Call`, conservatively unions all `Op::ReadReg`s present in
+/// nested callee bodies so no hidden read can be dropped.
+fn may_read_before_full_write(
+    f: &Function,
+    widths: Option<&BTreeMap<RegId, Width>>,
+    nested_reads: &BTreeSet<RegId>,
+) -> BTreeSet<RegId> {
+    let n = f.blocks.len();
+    if n == 0 {
+        return BTreeSet::new();
+    }
+    let mut preds = vec![Vec::new(); n];
+    let mut block_reads = vec![BTreeSet::new(); n];
+    let mut block_kills = vec![BTreeSet::new(); n];
+    for (idx, b) in f.blocks.iter().enumerate() {
+        for edge in b.term.edges() {
+            preds[edge.block.0 as usize].push(idx);
+        }
+        let reads = &mut block_reads[idx];
+        let kills = &mut block_kills[idx];
+        if matches!(b.term, ir_core::ast::Term::Call { .. }) {
+            reads.extend(nested_reads);
+        }
+        for inst in b.insts.iter().rev() {
+            match inst.op {
+                Op::ReadReg(r, _) => {
+                    reads.insert(r);
+                }
+                Op::WriteReg(r, w) if widths.is_none_or(|m| m.get(&r) == Some(&w)) => {
+                    reads.remove(&r);
+                    kills.insert(r);
+                }
+                Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::Adc
+                | Op::Sbb
+                | Op::Select
+                | Op::Extract { .. }
+                | Op::Concat
+                | Op::ZExt(_)
+                | Op::SExt(_)
+                | Op::Trunc(_)
+                | Op::LaneMap { .. }
+                | Op::ByteSelect
+                | Op::Fp(_)
+                | Op::ReadMem(_)
+                | Op::WriteMem(_)
+                | Op::ReadInput(..)
+                | Op::DeviceRead(..)
+                | Op::DeviceWrite(..)
+                | Op::Barrier(_)
+                | Op::Observe(_)
+                | Op::Havoc(_)
+                | Op::Trap(_)
+                | Op::WriteReg(..) => (),
+            }
+        }
+    }
+    let mut live_in = vec![BTreeSet::new(); n];
+    let mut work: std::collections::VecDeque<_> = (0..n).rev().collect();
+    let mut queued = vec![true; n];
+    while let Some(i) = work.pop_front() {
+        queued[i] = false;
+        let mut next = block_reads[i].clone();
+        for edge in f.blocks[i].term.edges() {
+            for r in &live_in[edge.block.0 as usize] {
+                if !block_kills[i].contains(r) {
+                    next.insert(*r);
+                }
+            }
+        }
+        let old = live_in[i].len();
+        live_in[i].append(&mut next);
+        if live_in[i].len() != old {
+            for &pred in &preds[i] {
+                if !std::mem::replace(&mut queued[pred], true) {
+                    work.push_back(pred);
+                }
+            }
+        }
+    }
+    live_in.into_iter().next().unwrap_or_default()
 }
 
 impl Producer {
@@ -37,8 +128,16 @@ impl Producer {
         // Non-writes are preservation by construction, including across nested
         // calls. A Defined effect by itself is never an equality theorem.
         let mut omitted = BTreeSet::new();
+        let mut nested_reads = BTreeSet::new();
         let mut input_events = false;
         let nested = contract.calls.iter().flat_map(|plan| plan.bodies.programs.values().map(|p| p.original().function()));
+        for f in nested.clone() {
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                if let Op::ReadReg(r, _) = i.op {
+                    nested_reads.insert(r);
+                }
+            }
+        }
         for f in std::iter::once(claim.model.function()).chain(nested) {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 match i.op {
@@ -52,6 +151,8 @@ impl Producer {
                 }
             }
         }
+        let widths = contract.machine.as_ref().and_then(Program::machine_body).map(|m| &m.registers);
+        let read_before_write = may_read_before_full_write(claim.model.function(), widths, &nested_reads);
         for r in &contract.preserved { omitted.remove(r); }
         for (out, _) in &contract.outputs {
             if let Output::Register(r) = out { omitted.remove(r); }
@@ -59,7 +160,76 @@ impl Producer {
         if let Some(machine) = contract.machine.as_ref().and_then(Program::machine_body) {
             omitted.remove(&machine.sp);
         }
-        Some(Self { checked: source.retain(), interface: Arc::clone(interface), address: observation.host.address, omitted, input_events })
+        Some(Self {
+            checked: source.retain(),
+            interface: Arc::clone(interface),
+            address: observation.host.address,
+            omitted,
+            read_before_write,
+            input_events,
+        })
+    }
+
+    pub(super) fn required_entry_registers(&self) -> BTreeSet<RegId> {
+        let mut regs = self.read_before_write.clone();
+        let c = &self.interface.contract;
+        // Constrained entry-register guards genuinely read the register value.
+        // Unconstrained `WordInit::Full(_)` entries are skipped by `child_guard`
+        // and only demanded if read before a full-width kill (`read_before_write`)
+        // or referenced by `spec_args`, `regions`, `outputs`, footprints,
+        // `requires`, or `machine.sp`.
+        for (&r, init) in &c.registers {
+            if !matches!(init, crate::spec::WordInit::Full(_)) {
+                regs.insert(r);
+            }
+        }
+        let add_span = |regs: &mut BTreeSet<RegId>, span: &ByteSpan| {
+            if let Base::EntryReg(r) = span.base {
+                regs.insert(r);
+            }
+        };
+        for src in &c.spec_args {
+            match src {
+                crate::spec::Source::Register(r) => { regs.insert(*r); }
+                crate::spec::Source::Memory(w) => add_span(&mut regs, &w.span),
+                crate::spec::Source::Constant(_) => {}
+            }
+        }
+        for region in &c.regions {
+            add_span(&mut regs, &region.span);
+        }
+        let effects = &self.checked.statement().claim().effects;
+        for bounds in [&effects.reads, match &effects.writes { WriteEffect::Preserve => &ByteFootprint::Empty, WriteEffect::MayWrite(b) => b }] {
+            if let ByteFootprint::Bounded(spans) = bounds {
+                for span in spans {
+                    add_span(&mut regs, span);
+                }
+            }
+        }
+        for (out, _) in &c.outputs {
+            if let Output::Memory(w) = out {
+                add_span(&mut regs, &w.span);
+            }
+        }
+        if let Some(pre) = &c.requires {
+            for req in &pre.conjuncts {
+                let Requirement::Predicate(pred) = req else { continue };
+                for arg in pred.arguments() {
+                    match arg {
+                        ValueSource::Register { when: Moment::Entry, reg } => { regs.insert(*reg); }
+                        ValueSource::Bytes { when: Moment::Entry, range, .. } => add_span(&mut regs, range),
+                        ValueSource::Constant(_)
+                        | ValueSource::Register { when: Moment::Exit, .. }
+                        | ValueSource::Bytes { when: Moment::Exit, .. }
+                        | ValueSource::Parameter(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(machine) = c.machine.as_ref().and_then(Program::machine_body) {
+            regs.insert(machine.sp);
+        }
+        regs
     }
 
     pub(super) fn authorize<'a>(&'a self, owner: &'a OriginalBodies, site: &'a Invocation,
@@ -71,7 +241,7 @@ impl Producer {
             || self.address != owner.observation.host.address || self.input_events && !hidden_inputs {
             return Err("observer_mismatch");
         }
-        if !self.interface.contract.registers.keys().all(|r| entry.regs.contains_key(r)) {
+        if !self.required_entry_registers().iter().all(|r| entry.regs.contains_key(r)) {
             return Err("missing_input");
         }
         if live.any(|r| self.omitted.contains(&r)) { return Err("live_clobber"); }
@@ -165,7 +335,11 @@ impl CallPlan {
     }
 
     pub(crate) fn guard_registers(&self, at: Address, block: BlockId) -> impl Iterator<Item = RegId> {
-        self.site(at, block).and_then(|b| b.producer.as_ref()).into_iter()
-            .flat_map(|p| p.interface.contract.registers.keys().copied())
+        let regs = self
+            .site(at, block)
+            .and_then(|b| b.producer.as_ref())
+            .map(|p| p.required_entry_registers())
+            .unwrap_or_default();
+        regs.into_iter()
     }
 }
