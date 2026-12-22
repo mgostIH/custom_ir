@@ -906,7 +906,14 @@ impl IndexOptions {
         };
         let reader = BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?);
         let index = Index::read(reader)?;
-        let project = self.project.as_deref().map(Project::load).transpose()?;
+        let project = self.project.as_deref().map(|dir| {
+            let contract = &index.header.semantic_contract;
+            Project::load_with(dir, |manifest| {
+                manifest.check_image(&contract.sha1, &contract.isa, &contract.abi)?;
+                manifest.check_placement(contract.placement.load_base())?;
+                Ok(ir_analysis::project::ReceiptAccess::Ignore)
+            })
+        }).transpose()?;
         let hardware = names_for_isa(&index.header.semantic_contract.isa);
         if self.queries.is_empty() {
             index.query_with_project("--stats", None, &mut *out, project.as_ref())?;
@@ -951,7 +958,14 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>,
     ) -> Result<(), String> {
-        let project = self.project.as_deref().map(Project::load).transpose()?;
+        let project = self.project.as_deref().map(|dir| {
+            let contract = &session.header().semantic_contract;
+            Project::load_with(dir, |manifest| {
+                manifest.check_image(&contract.sha1, &contract.isa, &contract.abi)?;
+                manifest.check_placement(contract.placement.load_base())?;
+                Ok(ir_analysis::project::ReceiptAccess::Ignore)
+            })
+        }).transpose()?;
         self.run_bound_query(session, out, hardware, image, overlay, trace, project.as_ref())
     }
 

@@ -47,7 +47,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     if let Some(index) = session.as_ref() {
         let contract = &index.header().semantic_contract;
         if x86 {
-            executable::check_index_contract(contract, placement, mxcsr)?;
+            ir_workbench::workspace::Identity::image(image).check_executable(contract, executable::mxcsr(mxcsr))?;
         } else if matches!(image.bytes(), ImageBytes::N64(_)) {
             crate::n64::check_index_contracts(contract.placement, placement)?;
         }

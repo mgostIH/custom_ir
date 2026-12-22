@@ -562,16 +562,17 @@ pub(super) fn run(
     let readonly = &verified_rom(&elf, &rom)?;
     let digest_bytes = image_sha1(&rom);
     let digest = hex_digest(digest_bytes);
-    let callee_index = load_index(options, MachineTarget::GBA, Some(&digest))?;
+    let placement = ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM };
+    let identity = ir_workbench::workspace::Identity::target(&digest, MachineTarget::GBA, placement);
+    options.bind(identity)?;
+    let callee_index = load_index(options, MachineTarget::GBA, Some(&digest), placement)?;
     let frame = if matches!(options.view, View::Clean { private_stack: true }) {
         FrameContract::AbiPrivateLocals
     } else {
         FrameContract::StrictFlatMemory
     };
     if let Some(project) = &options.project {
-        let (isa, abi) = MachineTarget::GBA.identity();
-        project.check_image(&digest, isa, abi)?;
-        let project_frame = super::index::project_contract(project, frame)?;
+        let project_frame = identity.bind(Some(project))?.frame(frame);
         if matches!(options.view, View::Clean { private_stack: true }) && project_frame != FrameContract::AbiPrivateLocals {
             return Err("private-stack mem2reg requires AbiPrivateLocals; project requires strict flat memory".into());
         }

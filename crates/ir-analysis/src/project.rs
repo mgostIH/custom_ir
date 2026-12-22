@@ -264,14 +264,26 @@ pub struct Project {
     pub linked_libraries: Vec<(String, PathBuf)>,
 }
 
+/// Whether to open the referenced package manifest. Ignoring it leaves the
+/// reference in `Manifest` but supplies no resolved package path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptAccess { Ignore, Resolve }
+
 impl Project {
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::load_with(dir, |_| Ok(ReceiptAccess::Resolve))
+    }
+
+    /// Check the same manifest that will govern fact resolution, before
+    /// opening any address-bearing fact, library, or package file.
+    pub fn load_with(dir: &Path, admit: impl FnOnce(&Manifest) -> Result<ReceiptAccess, String>) -> Result<Self, String> {
         let root = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
         if !root.is_dir() { return Err(format!("{}: expected project directory", root.display())); }
         let path = project_file(&root, "manifest.json", false)?.expect("required project file");
         let mut manifest: Manifest = serde_json::from_slice(&read(&path, MAX_PROJECT_TEXT_BYTES)?)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         manifest.validate().map_err(|error| format!("manifest.json: {error}"))?;
+        let receipts = admit(&manifest)?;
 
         let mut entries = BTreeMap::new();
         jsonl(&root, "facts/entries.jsonl", |entry: EntryRecord| {
@@ -329,7 +341,8 @@ impl Project {
         if project_file(&root, "facts/summaries.jsonl", true)?.is_some() {
             return Err("legacy summary receipts are not supported; publish a v5 proof package".into());
         }
-        let receipt_package = if let Some(ReceiptPackage::V5 { path }) = &manifest.receipt_package {
+        let receipt_package = if receipts == ReceiptAccess::Resolve
+            && let Some(ReceiptPackage::V5 { path }) = &manifest.receipt_package {
             use crate::receipt::wire;
             let file = project_file(&root, &format!("{path}/manifest.json"), false)?.expect("required package manifest");
             let package: wire::Manifest = wire::decode(&read(&file, wire::MAX_RECORD)?)?;
@@ -377,20 +390,11 @@ impl Project {
     }
 
     pub fn check_image(&self, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
-        if !self.manifest.sha1.eq_ignore_ascii_case(sha1) {
-            return Err(format!("project SHA-1 mismatch: expected {}, got {sha1}", self.manifest.sha1));
-        }
-        if (self.manifest.isa.as_str(), self.manifest.abi.as_str()) != (isa, abi) {
-            return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.manifest.isa, self.manifest.abi));
-        }
-        Ok(())
+        self.manifest.check_image(sha1, isa, abi)
     }
 
     pub fn check_placement(&self, load_base: u64) -> Result<(), String> {
-        if let Some(expected) = self.manifest.load_base && expected != load_base {
-            return Err(format!("project loader placement mismatch: expected {expected:#x}, got {load_base:#x}"));
-        }
-        Ok(())
+        self.manifest.check_placement(load_base)
     }
 
     /// Check for explicit range approval, including the complete decode window.
@@ -522,6 +526,23 @@ impl Project {
 }
 
 impl Manifest {
+    pub fn check_image(&self, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
+        if !self.sha1.eq_ignore_ascii_case(sha1) {
+            return Err(format!("project SHA-1 mismatch: expected {}, got {sha1}", self.sha1));
+        }
+        if (self.isa.as_str(), self.abi.as_str()) != (isa, abi) {
+            return Err(format!("project ISA/ABI mismatch: expected {}/{}, got {isa}/{abi}", self.isa, self.abi));
+        }
+        Ok(())
+    }
+
+    pub fn check_placement(&self, load_base: u64) -> Result<(), String> {
+        if let Some(expected) = self.load_base && expected != load_base {
+            return Err(format!("project loader placement mismatch: expected {expected:#x}, got {load_base:#x}"));
+        }
+        Ok(())
+    }
+
     pub fn architecture_policy(&self) -> Result<Isa, String> {
         self.isa.parse::<Isa>()
             .map_err(|error| format!("{error} {:?}", self.isa))

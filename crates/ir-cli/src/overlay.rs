@@ -37,27 +37,13 @@ impl Options {
         Ok(true)
     }
 
-    pub(crate) fn load(&self, project: Option<&Path>, sha1: Option<&str>) -> Result<Option<Overlay>, String> {
-        let overlay = if let Some(path) = &self.path { Some(Overlay::read(path)?) }
-            else if let Some(project) = project { Overlay::read_optional(&project.join("overlay.json"))? }
-            else { None };
-        if let Some(overlay) = &overlay {
-            overlay.check_image(sha1.ok_or("overlay requires an active guest image or index")?, self.allow_mismatch)?;
-        } else if self.allow_mismatch {
-            return Err("--allow-sha1-mismatch requires an overlay".into());
-        }
-        Ok(overlay)
+    pub(crate) fn load(&self, project: Option<&Path>, identity: Option<ir_workbench::workspace::Identity<'_>>) -> Result<Option<Overlay>, String> {
+        ir_workbench::workspace::presentation_overlay(identity, self.path.as_deref(), project, self.allow_mismatch)
     }
 }
 
 pub(crate) fn index_base(header: &ir_index::Header) -> Option<u64> {
-    use ir_index::ImagePlacement;
-    let placement = header.semantic_contract.placement;
-    match placement {
-        ImagePlacement::Elf64 { .. } | ImagePlacement::Pe32Plus { .. } => Some(placement.load_base()),
-        ImagePlacement::Unmapped if header.semantic_contract.isa == "x86" => None,
-        ImagePlacement::Unmapped | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => Some(0),
-    }
+    ir_workbench::workspace::Identity::index(header).overlay_base()
 }
 
 pub(crate) fn argument(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {

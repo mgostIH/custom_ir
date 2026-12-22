@@ -11,57 +11,27 @@ use serde_json::Value;
 use super::{InvalidParams, ToolContext, ToolResult, invalid, parse};
 use crate::image_bytes::Image;
 
+#[derive(Default)]
 pub(super) struct State {
     pub value: Option<Overlay>,
-    output: Option<PathBuf>,
+    pub(super) output: Option<PathBuf>,
 }
 
 pub(super) enum Edit { Annotate, Define, Note }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let image = context.bound.map(|bound| bound.image);
-    context.overlay.write(edit, arguments, context.active.as_mut().map(|active| &mut active.session), image)?;
+    context.overlay.write(edit, arguments, context.active.as_mut().map(|active| &mut *active.session), image)?;
     Ok(writeln!(context.out, "overlay updated").map_err(|e| e.to_string()))
 }
 
 impl State {
-    pub fn open(path: Option<PathBuf>, project: Option<&std::path::Path>, writable: bool,
-        image: Option<&Image>, index: Option<&WorkspaceSession>) -> Result<Self, String> {
-        let digest = image.map(|image| image.digest()).or_else(|| index.map(|i| i.header().semantic_contract.sha1.as_str()));
-        let value = if writable {
-            let path = path.as_deref().ok_or("--writable-overlay requires --overlay PATH")?;
-            let digest = digest.ok_or("--writable-overlay requires a startup image or index")?;
-            if let Some(overlay) = Overlay::read_optional(path)? {
-                overlay
-            } else {
-                let mut overlay = Overlay::new(digest)?;
-                overlay.image_base = image.map(|image| image.load_base())
-                    .or_else(|| index.and_then(|index| crate::overlay::index_base(index.header())));
-                overlay
-            }
-        } else if let Some(path) = &path { Overlay::read(path)? }
-        else if let Some(dir) = project && let Some(value) = Overlay::read_optional(&dir.join("overlay.json"))? {
-            value
-        } else { return Ok(Self { value: None, output: None }); };
-        if let Some(image) = image {
-            value.check_image(image.digest(), false)?;
-            value.check_base(Some(image.load_base()))?;
-        }
-        if let Some(index) = index {
-            value.check_image(&index.header().semantic_contract.sha1, false)?;
-            value.check_base(crate::overlay::index_base(index.header()))?;
-        }
-        Ok(Self { value: Some(value), output: path.filter(|_| writable) })
-    }
-
     pub fn writable(&self) -> bool { self.output.is_some() }
 
     fn write(&mut self, edit: Edit, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
         let abi = image.map(|image| image.abi()).or_else(|| index.as_ref()?.header().guest_abi());
         let path = self.output.as_deref().expect("writable overlay required by registry");
         let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
-        if let Some(index) = &index { overlay.check_image(&index.header().semantic_contract.sha1, false).map_err(invalid)?; }
-        if let Some(image) = image { overlay.check_image(image.digest(), false).map_err(invalid)?; }
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }

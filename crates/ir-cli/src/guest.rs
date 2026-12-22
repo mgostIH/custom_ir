@@ -2,7 +2,7 @@
 use ir_image::ImageBytes;
 use std::{iter::Peekable, path::Path};
 
-use ir_analysis::project::Project;
+use ir_workbench::workspace::{Capabilities, Capability, OpenOptions, Package, WorkspaceGeneration};
 
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, image_bytes::{self, Image, value}};
 
@@ -92,56 +92,28 @@ fn assign(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), St
 pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_image_policy(image, source, project_path, false, f)
-}
-
-pub(super) fn with_image_policy<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>, mxcsr: bool,
-    f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
-) -> Result<T, String> {
-    with_input(image, source, project_path.map(Package::Project), mxcsr, |bound| f(bound).map_err(Into::into))
+    with_input(image, source, project_path.map(Package::Project), false, |bound| f(bound).map_err(Into::into))
         .map_err(|e| e.to_string())
 }
-
-#[derive(Clone, Copy)]
-pub(crate) enum Package<'a> { Project(&'a Path), Summary(&'a Path) }
 
 pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Option<Package<'_>>, mxcsr: bool,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, check::AnalysisError>,
 ) -> Result<T, check::AnalysisError> {
+    let options = OpenOptions { capabilities: Capabilities::default().with(Capability::Proof), input, mxcsr, ..Default::default() };
+    WorkspaceGeneration::open(Some(&**image), source, options, |generation, sessions| {
+        with_bound(image, generation.project(), sessions.receipts, f)
+    })?
+}
+
+pub(super) fn with_bound<T, E: From<String>>(image: &Image, project_data: Option<&ir_analysis::project::Project>,
+    receipts: Option<ir_workbench::claim::receipts::Session<'_>>,
+    f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, E>,
+) -> Result<T, E> {
     let elf = crate::eval::cartridge_elf(image)?;
     let cartridge = match (image.bytes(), elf.as_ref()) {
         (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
-    let (project, package) = match input {
-        None => (None, None),
-        Some(Package::Summary(dir)) => (None, Some(dir)),
-        Some(Package::Project(dir)) => {
-            let path = dir.join("manifest.json");
-            let meta = path.symlink_metadata().map_err(|e|format!("{}: {e}",path.display()))?;
-            if !meta.is_file() { return Err("invalid project manifest".into()); }
-            let bytes = ir_core::io::read_file(&path, ir_sat::receipt::wire::MAX_RECORD).map_err(|e|e.to_string())?;
-            let header: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-            if header["format"] == ir_sat::receipt::wire::PACKAGE {
-                (None, Some(dir))
-            } else {
-                (Some(Project::load(dir)?), None)
-            }
-        }
-    };
-    if let Some(project) = &project {
-        if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
-            return Err("project requires precise faults; guest queries use normal memory".into());
-        }
-        let (isa, abi) = match image.bytes() {
-            ImageBytes::Gba { .. } => ("gba", "aapcs"), ImageBytes::Elf(_) => ("x86", "sysv"),
-            ImageBytes::Pe(_) => ("x86", "win64"), ImageBytes::N64(_) => ("mips", "o32"),
-        };
-        project.check_image(image.digest(),isa,abi)?;
-        project.check_placement(image.placement().load_base())?;
-    }
-    let package = package.or_else(|| project.as_ref()?.receipt_package.as_deref());
-    let session = package.map(|dir| check::Session::load(dir, image, source.as_deref(), project.as_ref(), mxcsr)).transpose()?;
-    f(&BoundImage { image, cartridge: cartridge.as_ref(),
-        receipts: session.as_ref(), project_data: project.as_ref() })
+    let session = receipts.map(check::Session::from);
+    f(&BoundImage { image, cartridge: cartridge.as_ref(), receipts: session.as_ref(), project_data })
 }

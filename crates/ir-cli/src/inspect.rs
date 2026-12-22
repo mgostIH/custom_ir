@@ -29,6 +29,7 @@ pub mod target;
 use crate::format::Format;
 use crate::image_bytes::RealPath;
 use ir_image::LoadedExecutable;
+use ir_workbench::workspace::Identity;
 use options::{Options, Source, USAGE, View};
 use arch_common::MachineTarget;
 
@@ -124,14 +125,21 @@ impl<'a> Inspection<'a> {
     }
 }
 
-fn load_index(options: &Options, target: MachineTarget, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
+fn load_index(options: &Options, target: MachineTarget, digest: Option<&str>, placement: ir_index::ImagePlacement) -> Result<Option<CalleeIndex>, String> {
     let Some(path) = &options.index_file else { return Ok(None); };
     let (isa, abi) = target.identity();
     let digest = digest.ok_or("--index requires an image SHA-1")?;
     let result = std::fs::File::open(path)
         .map_err(|error| error.to_string())
         .and_then(|file| CalleeIndex::read(std::io::BufReader::new(file), digest, isa, abi));
-    result.map(Some).map_err(|error| format!("{}: {error}", path.display()))
+    let index = result.map_err(|error| format!("{}: {error}", path.display()))?;
+    let identity = Identity::target(digest, target, placement);
+    if target.profile().isa() == arch_common::Isa::X86_64 {
+        identity.check_executable(index.contract(), executable::mxcsr(options.assume_default_mxcsr))?;
+    } else {
+        identity.check_index(index.contract())?;
+    }
+    Ok(Some(index))
 }
 
 #[derive(Default)]
@@ -198,9 +206,9 @@ fn inspect_static_with_audit(
     let mut frame = frame;
     let project = module.project(options);
     if let Some(project) = project {
-        let (isa, name) = target.identity();
-        project.check_image(image.digest.ok_or("project requires image identity")?, isa, name)?;
-        restricted = project.readonly(image.readonly);
+        let binding = Identity::target(image.digest.ok_or("project requires image identity")?, target, image.placement)
+            .bind(Some(project))?;
+        restricted = binding.readonly(image.readonly);
         if options.specialize.include_initial_data && project.manifest.memory.iter()
             .filter(|range| range.kind == ir_analysis::project::MemoryKind::Mmio)
             .any(|range| module.initial_data.iter().any(|&(base, bytes)|
@@ -209,7 +217,7 @@ fn inspect_static_with_audit(
             return Err("--include-initial-data overlaps project MMIO; those bytes cannot be assumed ordinary RAM".into());
         }
         image.readonly = &restricted;
-        frame = index::project_contract(project, frame)?;
+        frame = binding.frame(frame);
         if options.export_ir.is_some() && roots.iter().any(|entry| project.contracts.contains_key(entry)) {
             return Err("standalone IR export cannot encode a declared body assumption".into());
         }
@@ -474,19 +482,10 @@ fn emit(
         queried.extend(requests);
     }
     let input = Input { supplements: Supplements { focus: &queried, ..input.supplements }, ..input };
-    let trace = options.trace_path.as_deref().map(|path| ir_index::trace::Trace::load(std::path::Path::new(path),
-        input.image.digest.ok_or("--trace requires an image SHA-1")?,
-        input.image.placement.load_base())?.bind_isa(input.isa)).transpose()?;
-    let input = Input { supplements: Supplements { trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
+    let input = Input { supplements: Supplements { trace: options.trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
         trace, classes: &options.trace_classes,
     }), ..input.supplements }, ..input };
-    let overlay = options.overlay.load(options.index.project.as_deref(), input.image.digest)?;
-    if let Some(overlay) = &overlay {
-        let base = if input.isa == "x86" {
-            (input.image.placement != ir_index::ImagePlacement::Unmapped).then(|| input.image.placement.load_base())
-        } else { Some(0) };
-        overlay.check_base(base)?;
-    }
+    let overlay = &options.sidecar;
     match options.format {
         Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
             strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
@@ -504,7 +503,7 @@ fn emit(
         Format::Brief | Format::Text => {
             if options.format == Format::Brief {
                 ir_report::brief::write_with_verbosity(out, &input, options.verbose).map_err(|error| error.to_string())?;
-                if let Some(overlay) = &overlay { write_overlay_notes(out, &input, overlay).map_err(|error| error.to_string())?; }
+                if let Some(overlay) = overlay { write_overlay_notes(out, &input, overlay).map_err(|error| error.to_string())?; }
             } else {
                 report::show_text(out, &input, target)?;
                 if options.emit_ir {
@@ -595,20 +594,10 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         if !overlay.take(&arg, &mut args)? { forwarded.push(arg); }
     }
     let (index, rest) = IndexOptions::peel(forwarded)?;
-    if let Some(path) = &index.query_index {
-        if overlay.path.is_some() || overlay.allow_mismatch || index.project.is_some() || trace_path.is_some() {
-            let mut session = ir_index::WorkspaceSession::open(path)?;
-            let presence = overlay.load(index.project.as_deref(), Some(&session.header().semantic_contract.sha1))?;
-            if let Some(overlay) = &presence { overlay.check_base(crate::overlay::index_base(session.header()))?; }
-            let hardware = indexed_hardware(&session.header().semantic_contract.isa);
-            let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_indexed(path, session.header())).transpose()?;
-            return index.run_session_query_with_trace(&mut session, out, hardware, None, presence.as_ref(), trace.as_ref());
-        }
-        index.run_query_with_names(out, dossier::indexed_hardware)?;
-        return Ok(());
+    if index.query_index.is_some() {
+        return crate::query::inspect_index(&index, &overlay, trace_path.as_deref(), out);
     }
-    let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
-    let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, overlay, trace_path, ..Default::default() })?;
+    let (source, mut options) = options::parse(rest.into_iter(), Options { index, overlay, trace_path, ..Default::default() })?;
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }
@@ -643,6 +632,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     fixture.lifter
                 };
                 let image = fixture.image();
+                options.bind(Identity::target(image.digest.expect("fixture digest"), fixture.target, image.placement))?;
                 let ranges = fixture.decode_ranges();
                 let admission = DecodeAdmission::ranges(&ranges);
                 if options.index.index_out.is_some() {
@@ -657,7 +647,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                         imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},
                         true, |_, a| fixture.decode(a, lifter));
                 }
-                let callee_index = load_index(&options, fixture.target, image.digest)?;
+                let callee_index = load_index(&options, fixture.target, image.digest, image.placement)?;
                 inspect(out, &options, Inspection {
                     label: &format!("fixture {}", fixture.mode),
                     target: fixture.target,

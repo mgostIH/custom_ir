@@ -1,7 +1,7 @@
 //! Resolve all filesystem-backed resources before accepting requests.
 use ir_image::ImageBytes;
 use std::{io::{BufRead, Write}, path::Path};
-use ir_analysis::project::Project;
+use ir_workbench::workspace::{Capabilities, Capability, Identity, OpenOptions, Package, WorkspaceGeneration};
 use crate::{guest, image_bytes::Options as ImageOptions, target::{BoundTarget, ExecutionPermission}};
 use super::{Active, BoundImage, USAGE, overlay, serve_requests};
 
@@ -91,13 +91,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             None
         }
     } else { None };
-    let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
-    let header = active.as_ref().map(|a| a.session.header());
+    let mut index = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
+    let header = index.as_ref().map(ir_index::WorkspaceSession::header);
     let mut capture = None;
     // As in eval --snapshot, place an unbased PIE before interpreting
     // runtime register or memory words. Never reopen the trace per request.
     let retain_image = project.is_some() || allow_live_runtime;
-    let (image, mut source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
+    let (image, source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
         image.load_with_data(auto, Some(&mut |digest| {
             let trace = match header.and_then(crate::trace_audit::index_base) {
                 Some(base) if !auto => ir_index::trace::Trace::load(Path::new(path), digest, base)?,
@@ -108,28 +108,6 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             Ok(base)
         }), retain_image)?
     } else { image.load_for_project(retain_image)? };
-    let live_source = if allow_live_runtime {
-        if project.is_some() { source.clone() } else { source.take() }
-    } else { None };
-    let live_target = match (&live_source, image.as_ref().map(|img| img.bytes())) {
-        (Some(bytes), Some(ImageBytes::Elf(elf))) => {
-            // Live probes normalize against the index's own base; trace attachment
-            // checks its placement separately. Keep the session free for requests.
-            if let Some(header) = header {
-                BoundTarget::check_index(elf.profile(), &elf.digest, None, header)
-                    .map_err(|_| "runtime index does not match the ELF image or architecture")?;
-            }
-            Some(BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), bytes, None)
-                .map_err(|e| e.to_string())?)
-        }
-        _ => None,
-    };
-    let live = match (&live_path, &live_target, image.as_ref().map(|img| img.bytes())) {
-        (Some(path), Some(target), Some(ImageBytes::Elf(elf))) => Some(crate::runtime::LiveImage {
-            path, elf, target: target.for_execution(ExecutionPermission::opt_in()),
-        }),
-        _ => None,
-    };
     let mut trace = if let Some(trace) = capture {
         let image = image.as_ref().ok_or("missing executable")?;
         if let Some(header) = header { image.check_index(header)?; }
@@ -145,13 +123,6 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         trace.as_mut().ok_or("--snapshot requires --trace")?.attach_snapshots(Path::new(&path))?;
     }
     let project = project.as_deref().map(Path::new);
-    let index_project = if image.is_none() && let Some(path) = project {
-        let contract = &header.ok_or("--project requires a startup image or index")?.semantic_contract;
-        let loaded = Project::load(path)?;
-        loaded.check_image(&contract.sha1, &contract.isa, &contract.abi)?;
-        loaded.check_placement(contract.placement.load_base())?;
-        Some(loaded)
-    } else { None };
     let gba_rom = if allow_live_runtime && live_path.is_none() {
         if !cfg!(unix) {
             return Err("--allow-live-runtime with --rom/--real requires a Unix host".into());
@@ -177,25 +148,66 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     } else {
         None
     };
-    let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
-        if let Some(bound) = bound
-            && let Some(project) = bound.project_data
-            && matches!(bound.image.bytes(), ImageBytes::N64(_))
+    if let (Some((_, digest, _)), Some(header)) = (&gba_rom, header) {
+        Identity::target(&ir_image::hex_digest(*digest), arch_common::MachineTarget::GBA,
+            ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }).check_index(&header.semantic_contract)?;
+    }
+    // A standalone archive may still serve archive-only queries alongside a
+    // different guest. Never bind its coordinates to that guest. Mixed tools
+    // check the full mapping; PIE runtime probes independently normalize RVAs.
+    let mut independent = None;
+    if let (Some(image), Some(header)) = (&image, header) {
+        let identity = Identity::image(image);
+        let contract = &header.semantic_contract;
+        if live_path.is_some() && !identity.same_target(contract) {
+            return Err("runtime index does not match the ELF image or architecture".into());
+        }
+        let standalone = project.is_none() && overlay_path.is_none() && trace.is_none() && !writable_overlay;
+        let unmapped_boot = matches!(image.bytes(), ImageBytes::N64(_))
+            && contract.placement == ir_index::ImagePlacement::Unmapped && identity.same_target(contract);
+        if standalone && (unmapped_boot || (live_path.is_some() || !image.digest().eq_ignore_ascii_case(&contract.sha1))
+            && identity.check_index(contract).is_err())
+        {
+            independent = index.take();
+        }
+    }
+    let mut capabilities = Capabilities::default().with(Capability::Presentation);
+    if image.is_some() {
+        capabilities = capabilities.with(Capability::ImageAnalysis);
+        if project.is_some() { capabilities = capabilities.with(Capability::Proof); }
+    } else if !allow_live_runtime && !writable_overlay {
+        capabilities = capabilities.with(Capability::QueryOnly);
+    }
+    if writable_overlay { capabilities = capabilities.with(Capability::WritableOverlay); }
+    if allow_live_runtime { capabilities = capabilities.with(Capability::LiveRuntime); }
+    let options = OpenOptions { capabilities, input: project.map(Package::Project), mxcsr: assume_default_mxcsr,
+        index, overlay: overlay_path.as_deref().map(Path::new) };
+    WorkspaceGeneration::open(image, source, options, |generation, sessions| {
+        let image = generation.image();
+        let project = generation.project();
+        if let Some(project) = project
+            && matches!(image.map(|i| i.bytes()), Some(ImageBytes::N64(_)))
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
             return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
         }
-        let project_data = bound.and_then(|b| b.project_data).or(index_project.as_ref());
-        let image = bound.map(|bound| bound.image);
+        let mut active = sessions.index.or(independent.as_mut()).map(Active::new).transpose()?;
+        let mut overlay = overlay::State { value: sessions.overlay, output: sessions.overlay_output };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
-        let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), project, writable_overlay, image,
-            active.as_ref().map(|active| &active.session))?;
+        let live_target;
+        let live = if let (Some(path), Some(ImageBytes::Elf(elf))) = (&live_path, image.map(|i| i.bytes())) {
+            let bytes = generation.source().expect("live ELF source");
+            live_target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), bytes, None)
+                .map_err(|e| e.to_string())?;
+            Some(crate::runtime::LiveImage { path, elf, target: live_target.for_execution(ExecutionPermission::opt_in()) })
+        } else { None };
         let gba = gba_rom.as_ref().map(|(path, sha1, len)| crate::runtime::GbaLiveImage { path, sha1: *sha1, len: *len });
-        serve_requests(&mut input, &mut out, &mut active, bound, project_data, &mut overlay, trace, live, gba, cap)
-    };
-    match image.as_ref() {
-        Some(image) => guest::with_image_policy(image, source, project, assume_default_mxcsr, |bound| serve(Some(bound))),
-        None => serve(None),
-    }
+        let mut serve = |bound: Option<&BoundImage<'_, '_>>| serve_requests(&mut input, &mut out, generation.id(),
+            &mut active, bound, project, &mut overlay, trace, live, gba, cap);
+        match image {
+            Some(image) => guest::with_bound(image, project, sessions.receipts, |bound| serve(Some(bound))),
+            None => serve(None),
+        }
+    }).map_err(|e| e.to_string())?
 }

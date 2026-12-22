@@ -8,7 +8,7 @@ pub(super) fn trace_diff(arguments: Value, context: &mut ToolContext<'_, '_, '_>
     let ToolContext { active, out, cap, .. } = context;
     let request: crate::trace_diff::Inline = parse(arguments)?;
     request.validate().map_err(invalid)?;
-    Ok(request.write(active.as_mut().map(|a| &mut a.session), *cap, out))
+    Ok(request.write(active.as_mut().map(|a| &mut *a.session), *cap, out))
 }
 
 pub(super) fn trace_audit(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
@@ -30,5 +30,5 @@ pub(super) fn audit(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> 
     let request: audit::AuditRequest = parse(arguments)?;
     request.validate().map_err(invalid)?;
     for target in &request.functions { selector(target)?; }
-    Ok(spec.with_index(active, |active| request.execute(&mut active.session, *bound, out)))
+    Ok(spec.with_index(active, |active| request.execute(active.session, *bound, out)))
 }

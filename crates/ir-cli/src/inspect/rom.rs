@@ -73,6 +73,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let admitted = ir_image::admit_cartridge(bytes, None, Default::default(), ir_image::AdmissionPolicy::AllowRawCartridge)
         .map_err(|error| error.to_string())?;
+    options.bind(ir_workbench::workspace::Identity::image(&admitted))?;
     let ir_image::ImageBytes::Gba { rom: bytes, .. } = admitted.bytes() else { unreachable!() };
     let mut decoder = Decoder { bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
@@ -137,7 +138,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
             decoder.decode(at,lifter)
         });
     }
-    let callee_index = super::load_index(options, MachineTarget::GBA, image.digest)?;
+    let callee_index = super::load_index(options, MachineTarget::GBA, image.digest, image.placement)?;
     super::inspect(out, options, Inspection {
         label: &label(path), target: MachineTarget::GBA,
         abi: &AAPCS, names: &names, roots: &roots, image, frame: FrameContract::AbiPrivateLocals,

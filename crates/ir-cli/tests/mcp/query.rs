@@ -426,7 +426,8 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     let project_only = Pc(0, entry.1 + 4);
     fs::write(project.join("facts/entries.jsonl"), format!("{}\n{}\n",
         json!({"address":entry,"name":"ProjectAlias"}), json!({"address":project_only,"name":"ProjectOnly"}))).expect("aliases");
-    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32", Default::default()),
+    let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32",
+        ir_index::ImagePlacement::MappedBoot { entry: entry.1, memory: ir_index::BootMemory::Mutable }),
         ..Default::default() }, functions: vec![{
             let mut fixture = PublishedSummary::fixture();
             fixture.edit_identity().entry = entry;

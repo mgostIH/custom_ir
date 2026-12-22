@@ -1,11 +1,11 @@
 use super::Options;
 use arch_common::MachineTarget;
 use arch_common::{Abi, Lifted};
-use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract, project::Project};
+use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract};
 use ir_report::dossier::Image;
 use ir_index::{AnalysisAssumptions, DispatchTable, Export, ExportTable, Header, Index, ObjectName, ReuseTable, SemanticContract, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
-use ir_passes::MemoryContract;
+use ir_workbench::workspace::Identity;
 use ir_sat::{path, resolve::PathSatResolver};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,18 +14,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-
-pub(super) fn project_contract(
-    project: &Project,
-    fallback: FrameContract,
-) -> Result<FrameContract, String> {
-    if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
-        return Err(
-            "project requires precise faults; canonical discovery uses normal memory".into(),
-        );
-    }
-    Ok(project.manifest.frame_contract().unwrap_or(fallback))
-}
 
 pub(super) struct Input<'a> {
     pub target: MachineTarget,
@@ -349,18 +337,13 @@ pub(super) fn build(
     let sha1 = image.digest.ok_or("index requires an image digest")?;
     let (isa, abi_name) = target.identity();
     let project = options.project.as_ref();
-    let mut frame = FrameContract::AbiPrivateLocals;
-    let clipped;
-    let readonly = if let Some(p) = project {
-        p.check_image(sha1, isa, abi_name)?;
-        p.check_placement(image.placement.load_base())?;
-        frame = project_contract(p, frame)?;
+    let binding = Identity::target(sha1, target, image.placement).bind(project)?;
+    let frame = binding.frame(FrameContract::AbiPrivateLocals);
+    let clipped = binding.readonly(image.readonly);
+    let readonly = clipped.as_ref();
+    if let Some(p) = project {
         roots.extend(p.entries.iter().map(|(&at, name)| (at, name.clone())));
-        clipped = p.readonly(image.readonly);
-        clipped.as_slice()
-    } else {
-        image.readonly
-    };
+    }
     if roots.is_empty() {
         return Err("no admitted function roots for index".into());
     }
@@ -410,7 +393,7 @@ pub(super) fn build(
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
     let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
-    semantic.admission = decode_admission.capture(readonly, &decode_admission.code(project));
+    semantic.admission = decode_admission.capture(readonly, &binding.code(decode_admission.ranges));
     semantic.code_ranges = decode_admission.ranges.iter().map(|r| (r.start, r.end)).collect();
     semantic.code_ranges.sort_unstable();
     // ARM and Thumb can admit the same bytes. This union is only for

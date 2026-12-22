@@ -10,6 +10,7 @@ pub mod evidence;
 pub mod frames;
 pub mod plan;
 pub mod trace_export;
+pub mod workspace;
 
 pub use plan::{ProbePlanOptions, plan_probes};
 pub use trace_export::{

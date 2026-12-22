@@ -459,6 +459,7 @@ impl<'a> Session<'a> {
         project: Option<&'a Project>,
         mxcsr: bool,
     ) -> Result<Self, Refusal> {
+        crate::workspace::Identity::image(image).bind(project)?;
         if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
             return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));
         }

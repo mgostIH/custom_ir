@@ -16,8 +16,7 @@ pub(super) const USAGE: &str = "Usage: custom-ir trace-audit INDEX TRACE [--base
 Compare runtime edges, calls and receiver samples with the static inventory; discrepancies exit nonzero.";
 
 pub(crate) fn index_base(header: &Header) -> Option<u64> {
-    let contract = &header.semantic_contract;
-    (contract.placement != ir_index::ImagePlacement::Unmapped || contract.isa != "x86").then(|| contract.placement.load_base())
+    ir_workbench::workspace::Identity::index(header).trace_base()
 }
 
 pub(super) fn trace_base(value: Option<&str>, has_trace: bool) -> Result<Option<u64>, String> {
@@ -27,16 +26,8 @@ pub(super) fn trace_base(value: Option<&str>, has_trace: bool) -> Result<Option<
     }).transpose()
 }
 
-pub(crate) fn load_indexed(path: &str, header: &Header) -> Result<Trace, String> {
-    load_at(path, header, None)
-}
-
 pub(super) fn load_at(path: &str, header: &Header, supplied: Option<u64>) -> Result<Trace, String> {
-    let base = match (index_base(header), supplied) {
-        (Some(expected), Some(base)) if base != expected => return Err(format!("--base {base:#x} disagrees with index image base {expected:#x}")),
-        (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply --base")?,
-    };
-    Trace::load(Path::new(path), &header.semantic_contract.sha1, base)?.bind_isa(&header.semantic_contract.isa)
+    ir_workbench::workspace::Identity::index(header).trace(Path::new(path), supplied)
 }
 
 pub(super) fn isa(image: &Image) -> &'static str {
@@ -53,12 +44,8 @@ pub(crate) fn image_base(image: &Image) -> u64 {
 
 pub(crate) fn load_bound(path: &str, image: Option<&Image>, header: Option<&Header>) -> Result<Trace, String> {
     let image = image.ok_or("--trace requires a bound guest image")?;
-    let trace = Trace::load(Path::new(path), image.digest(), image_base(image))?;
-    if let Some(header) = header {
-        trace.check_image(&header.semantic_contract.sha1)?;
-        image.check_index(header)?;
-    }
-    trace.bind_isa(isa(image))
+    if let Some(header) = header { image.check_index(header)?; }
+    ir_workbench::workspace::Identity::image(image).trace(Path::new(path), None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]

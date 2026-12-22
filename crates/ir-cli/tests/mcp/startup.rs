@@ -8,6 +8,76 @@ use super::eval_elf;
 use super::helpers::{Client, TempDir, binary, boot_payload, cli_output, output, path_text, symbol_index};
 
 #[test]
+fn elf_project_identity_precedes_every_address_fact_and_cannot_be_waived_by_an_overlay() {
+    let dir = TempDir::new();
+    let (elf, project, overlay) = (dir.join("image.elf"), dir.join("project"), dir.join("other.json"));
+    let bytes = eval_elf::image();
+    let sha = ir_image::hex_digest(arch_common::image_sha1(&bytes));
+    fs::write(&elf, bytes).expect("ELF");
+    fs::create_dir_all(project.join("facts")).expect("project");
+    fs::write(project.join("facts/entries.jsonl"), "invalid address fact").expect("facts");
+    ir_index::overlay::Overlay::new(&"0".repeat(40)).expect("foreign overlay").write_atomic(&overlay).expect("write overlay");
+    let (elf, overlay) = (path_text(&elf), path_text(&overlay));
+    let common = ["--elf", elf, "--project", path_text(&project)];
+    let presentation = ["--overlay", overlay, "--allow-sha1-mismatch", "--format", "pseudo"];
+    let archive = dir.join("never.index");
+    for (digest, isa, abi, base, expected) in [
+        ("0".repeat(40), "x86", "sysv", 0, "project SHA-1 mismatch"),
+        (sha.clone(), "gba", "aapcs", 0, "project ISA/ABI mismatch"),
+        (sha.clone(), "x86", "win64", 0, "project ISA/ABI mismatch"),
+        (sha.clone(), "x86", "sysv", 4096, "project loader placement mismatch"),
+    ] {
+        fs::write(project.join("manifest.json"), json!({"version":1,"sha1":digest,"isa":isa,"abi":abi,"load_base":base})
+            .to_string()).expect("manifest");
+        for (command, extra) in [
+            ("inspect", &["--symbol", "decrypt"][..]),
+            ("inspect", &presentation[..]),
+            ("inspect", &["--index-all", "--index-out", path_text(&archive)][..]),
+            ("check", &["--symbol", "decrypt", "--reach", "return"][..]),
+            ("why", &["--symbol", "decrypt", "--guarded-return"][..]),
+            ("mcp", &[][..]),
+        ] {
+            let args = [&[command][..], &common, extra].concat();
+            let result = eval_elf::invoke(&args);
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success() && error.contains(expected), "{args:?}: {error}");
+            assert!(result.stdout.is_empty() && !archive.exists(), "{args:?}");
+        }
+    }
+    let display = eval_elf::invoke(&[&["inspect", "--elf", elf, "--symbol", "decrypt"][..], &presentation].concat());
+    assert!(display.status.success(), "{display:?}");
+    let rejected = eval_elf::invoke(&["mcp", "--elf", elf, "--overlay", overlay]);
+    assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("image_sha1 mismatch"));
+}
+
+#[test]
+fn query_only_startup_pins_one_generation_without_a_receipt_store() {
+    let dir = TempDir::new();
+    let (elf, index, project) = (dir.join("image.elf"), dir.join("image.index"), dir.join("project"));
+    let bytes = eval_elf::image();
+    let sha = ir_image::hex_digest(arch_common::image_sha1(&bytes));
+    fs::write(&elf, bytes).expect("ELF");
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    eval_elf::build_index(elf, index);
+    fs::create_dir(&project).expect("project");
+    fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"x86","abi":"sysv",
+        "receipt_package":{"format":"custom-ir-receipts-v5","path":"absent"}}).to_string()).expect("manifest");
+    let project = path_text(&project);
+    let query = cli_output(&["query",index,"--project",project,"--function","decrypt"]);
+    assert!(query.contains("Function decrypt"));
+    assert_eq!(cli_output(&["inspect","--query-index",index,"--project",project,"--function","decrypt"]), query);
+    let mut client = Client::start(&["--index",index,"--project",project]);
+    let init = |client: &mut Client| client.request("initialize", json!({"protocolVersion":"2025-11-25"}));
+    let first = init(&mut client);
+    let id = &first["result"]["_meta"]["custom-ir/workspace"]["generation"];
+    assert!(id.as_u64().is_some_and(|id| id > 0));
+    fs::remove_dir_all(project).expect("unlink project");
+    assert_eq!(init(&mut client)["result"]["_meta"]["custom-ir/workspace"]["generation"], *id);
+    assert_eq!(output(&client.tool("query_function", json!({"selector":"decrypt","format":"text"}), false)), query);
+    client.finish();
+}
+
+#[test]
 fn function_tools_accept_exactly_one_nonempty_selector_name() {
     let dir = TempDir::new();
     let elf = dir.join("fixture.elf");

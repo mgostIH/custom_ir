@@ -4,7 +4,7 @@ use arch_common::registers::mips::MIPS;
 use arch_common::abi::O32;
 use ir_analysis::{
     discover::Limits,
-    project::{CodeRange, Project},
+    project::CodeRange,
 };
 use ir_core::{
     ast::{Access, Endian, Operand, Term, Width},
@@ -20,11 +20,8 @@ pub(crate) fn load(
     assumed: &BTreeSet<u64>,
 ) -> Result<Program, String> {
     let rom = image::Image::read(path)?;
-    let project = Project::load(dir)?;
-    project.check_image(&dossier::sha1_hex(rom.sha1), "mips", "o32")?;
-    if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
-        return Err("precise-faults project unsupported for learning".into());
-    }
+    let project = ir_workbench::workspace::Identity::target(&dossier::sha1_hex(rom.sha1), arch_common::MachineTarget::MIPS_O32,
+        ir_index::ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: ir_index::BootMemory::Mutable }).load_project(dir)?;
     let spans = boot_subranges(Some(&project), Some(&rom))?
         .ok_or("action table requires immutable-boot-ranges")?;
     let readonly = ReadOnlyImage::new(&spans)?;

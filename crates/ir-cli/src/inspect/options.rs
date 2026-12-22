@@ -141,6 +141,8 @@ pub(crate) struct Options {
     pub observed_vptr_stability: bool,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
+    pub sidecar: Option<ir_index::overlay::Overlay>,
+    pub trace: Option<ir_index::trace::Trace>,
     /// Built after image validation, shared by independent reports for that image.
     pub(super) declared: OnceCell<Result<super::Declarations, String>>,
     /// Explicit GBA cartridge image directory for `--real` or `--hardware`.
@@ -154,6 +156,20 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    pub(super) fn bind(&mut self, identity: ir_workbench::workspace::Identity<'_>) -> Result<(), String> {
+        let dir = self.index.project.as_deref();
+        if self.overlay.allow_mismatch && (self.index.index_out.is_some() || self.export_ir.is_some()) {
+            return Err("--allow-sha1-mismatch is for presentation only".into());
+        }
+        self.project = dir.map(|path| identity.load_project(path)).transpose()?;
+        self.declared.take();
+        self.trace = self.trace_path.as_deref().map(|path| identity.trace(path.as_ref(), None)).transpose()?;
+        if self.index.index_out.is_none() || self.overlay.path.is_some() || self.overlay.allow_mismatch {
+            self.sidecar = self.overlay.load(dir, Some(identity))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn bound(format: Format, assume_default_mxcsr: bool, assume_aligned_loads: bool) -> Self {
         Self { format, assume_default_mxcsr, assume_aligned_loads, root_only: true, ..Self::default() }
     }
@@ -436,7 +452,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Fixture(fixture)
         }
         Some("--real") => {
-            if options.directional_or_specialized() && !has_queries && options.project.is_none() {
+            if options.directional_or_specialized() && !has_queries && options.index.project.is_none() {
                 return Err("select a --function or --entry with --real for directional slicing or specialization".into());
             }
             if options.mode.is_some() && !has_queries {
@@ -446,10 +462,10 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Real(RealPath::new(direct.map(PathBuf::from), options.checkout.take())?)
         }
         Some("--rom") => {
-            if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
+            if !options.symbols.is_empty() && !(options.index.project.is_some() && options.directional_or_specialized()) {
                 return Err(super::rom::RAW_ROM_SYMBOL.into());
             }
-            if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.selector().context.is_none())) && options.project.is_none() {
+            if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.selector().context.is_none())) && options.index.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)

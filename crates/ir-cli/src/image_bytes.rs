@@ -4,7 +4,7 @@ use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
 use ir_image::{AdmittedImage, AdmissionPolicy, ImageSource, PlacementRequest, SnapshotBinding, Span};
 
-use crate::target::{BoundTarget, index_static_base};
+use ir_workbench::workspace::Identity;
 
 pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
@@ -198,6 +198,10 @@ impl Image {
     pub(crate) fn into_admitted(self) -> AdmittedImage { self.admitted }
 }
 
+impl std::borrow::Borrow<AdmittedImage> for Image {
+    fn borrow(&self) -> &AdmittedImage { &self.admitted }
+}
+
 impl std::ops::Deref for Image {
     type Target = AdmittedImage;
     fn deref(&self) -> &AdmittedImage { &self.admitted }
@@ -229,15 +233,7 @@ impl Image {
     pub(crate) fn placement(&self) -> ir_index::ImagePlacement { ir_workbench::claim::index_placement(self.mapping().placement()) }
 
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
-        let placement = self.placement();
-        let contract = &header.semantic_contract;
-        if BoundTarget::check_index(self.target().profile(), self.digest(), index_static_base(placement), header).is_err()
-            || self.target_identity().1 != contract.abi
-            || !placement.same_mapping(contract.placement)
-        {
-            return Err("guest image digest, target or load placement does not match the index".into());
-        }
-        Ok(())
+        Identity::image(self).check_index(&header.semantic_contract)
     }
 
     pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {

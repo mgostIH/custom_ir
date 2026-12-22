@@ -168,7 +168,7 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
                 }
                 resources.index = active.callees.as_ref();
             }
-            session = Some(&mut active.session);
+            session = Some(&mut *active.session);
         }
         inspection::render(out, image, session, &target, options, resources)
     }))

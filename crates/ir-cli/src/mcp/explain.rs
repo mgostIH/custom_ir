@@ -118,12 +118,12 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
     let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
     let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
         active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
-            .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
+            .and_then(|active| why::indirect::report(active.session, target.as_deref(),
                 request.site.expect("validated site"), trace.map(|t| t.trace), verify))
     } else {
         bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-            .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref().map(Into::into), request, settings,
+            .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut *a.session), target.as_deref().map(Into::into), request, settings,
                 trace.map(|t| t.trace)))
     };
-    Ok(report.and_then(|report| why::write(out, report, format, active.as_ref().map(|a| &a.session))))
+    Ok(report.and_then(|report| why::write(out, report, format, active.as_ref().map(|a| &*a.session))))
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::format::TextFormat;
-use crate::guest::Package;
+use ir_workbench::workspace::Package;
 use parse::{number, positive};
 use request::ImageKind;
 

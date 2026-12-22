@@ -72,12 +72,13 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
     };
     let loaded = crate::image_bytes::Image::cartridge(dir.into(), rom, elf_bytes)?;
+    options.bind(ir_workbench::workspace::Identity::image(&loaded))?;
     let ir_image::ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = loaded.bytes() else { unreachable!() };
     let elf = parse_elf(elf_bytes)?;
     let cartridge = ExecutableRom::new(&elf, rom)?;
     let catalog = loaded.symbols().functions();
     let digest = loaded.digest();
-    let callee_index = super::load_index(options, MachineTarget::GBA, Some(digest))?;
+    let callee_index = super::load_index(options, MachineTarget::GBA, Some(digest), loaded.placement())?;
     {
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()
             && !(options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty())))

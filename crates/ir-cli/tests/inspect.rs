@@ -318,6 +318,20 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     let admitted = receipt::admit(&receipts,&requests)?;
     assert!(admitted.receipt(leaf).is_some());
     let package = receipts.to_str().ok_or("non-UTF8 receipt path")?;
+    {
+        use ir_workbench::workspace::{Capabilities, Capability, OpenOptions, Package, WorkspaceGeneration};
+        let archive = dir.0.join("original.index");
+        run(&["--elf",elf_path,"--index-all","--index-out",archive.to_str().ok_or("index path")?])?;
+        let image = ir_image::admit(ir_image::ImageSource::Elf(&raw), Default::default(), Default::default())?;
+        let options = OpenOptions { capabilities: Capabilities::default().with(Capability::Proof),
+            input: Some(Package::Summary(&receipts)), index: Some(ir_index::WorkspaceSession::open(&archive)?), ..Default::default() };
+        WorkspaceGeneration::open(Some(image), Some(raw.clone()), options, |generation, sessions| {
+            let snapshot = sessions.index.expect("archive").report_snapshot().expect("pinned snapshot");
+            assert_eq!(snapshot.header.semantic_contract.sha1, generation.image().expect("ELF").digest());
+            let receipt = sessions.receipts.as_ref().expect("proof session").plan().receipt(leaf).expect("checked leaf");
+            assert_eq!(receipt.root(), admitted.receipt(leaf).expect("original admission").root());
+        }).map_err(|e| e.to_string())?;
+    }
     let explanation: Value = serde_json::from_slice(&custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
         "--project",package,"--guarded-return","--format","json"])?)?;
     let call = &explanation["observations"][0];

@@ -21,7 +21,7 @@ pub(super) fn scaffold_machine(arguments: Value, context: &mut ToolContext<'_, '
     let ToolContext { active, out, spec, .. } = context;
     let request: learn::scaffold::Request = parse(arguments)?;
     let selected = request.validate().map_err(invalid)?;
-    Ok(spec.with_index(active, |active| selected.write(&mut active.session, out)))
+    Ok(spec.with_index(active, |active| selected.write(active.session, out)))
 }
 
 pub(super) fn learn_machine(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {

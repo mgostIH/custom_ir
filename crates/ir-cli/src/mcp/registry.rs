@@ -88,11 +88,11 @@ impl ToolSpec {
         value
     }
 
-    pub fn index<'a>(&self, active: &'a mut Option<Active>) -> Result<&'a mut Active, &'static str> {
+    pub fn index<'a, 'i>(&self, active: &'a mut Option<Active<'i>>) -> Result<&'a mut Active<'i>, &'static str> {
         self.require(RequiresIndex, active.as_mut()).ok_or("no active index; use --index at startup")
     }
 
-    pub fn with_index(&self, active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Result<(), String>)
+    pub fn with_index(&self, active: &mut Option<Active<'_>>, f: impl FnOnce(&mut Active<'_>) -> Result<(), String>)
         -> Result<(), String> {
         f(self.index(active)?)
     }
@@ -218,11 +218,11 @@ mod tests {
 
     #[test]
     fn missing_startup_capabilities_preserve_wire_errors() -> Result<(), String> {
-        let mut overlay = overlay::State::open(None, None, false, None, None)?;
+        let mut overlay = overlay::State::default();
         let mut sessions = crate::runtime::session::SessionManager::new();
         let mut call = |name, arguments| {
             let request = json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}});
-            respond(request.to_string().as_bytes(), &mut None, None, None, &mut overlay, None, None, None, &mut sessions, 4096)
+            respond(request.to_string().as_bytes(), 1, &mut None, None, None, &mut overlay, None, None, None, &mut sessions, 4096)
                 .expect("JSON-RPC response")
         };
         let no_index = "no active index; use --index at startup";

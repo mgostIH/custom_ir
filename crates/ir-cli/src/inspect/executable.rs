@@ -307,6 +307,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
         Kind::Pe => ir_image::ImageSource::Pe(&bytes),
     };
     let loaded = crate::image_bytes::Image::admit(path, source, options.base)?;
+    options.bind(ir_workbench::workspace::Identity::image(&loaded))?;
     let mappings = crate::image_bytes::report_mappings(&loaded);
     let ranges = loaded.executable().ranges();
     let mut objects: Vec<_> = if indexing {
@@ -518,10 +519,7 @@ fn run_loaded(
     if !options.links.is_empty() || options.project.as_ref().is_some_and(|p| !p.linked_libraries.is_empty()) {
         return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());
     }
-    let callee_index = super::load_index(options, target, image.digest)?;
-    if let Some(index) = &callee_index {
-        check_index_contract(index.contract(), image.placement, options.assume_default_mxcsr)?;
-    }
+    let callee_index = super::load_index(options, target, image.digest, image.placement)?;
     let label = label(kind, options.assume_default_mxcsr);
     super::inspect_static(out, options, Inspection {
         label: &label, target, abi, names: &names, roots: &selected, image,
@@ -537,13 +535,6 @@ fn run_loaded(
 
 pub(crate) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
     if assumed { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked }
-}
-
-pub(super) fn check_index_contract(contract: &ir_index::SemanticContract, placement: ir_index::ImagePlacement, assumed_mxcsr: bool) -> Result<(), String> {
-    if ir_index::AdmissionCapabilities(contract).executable(placement, mxcsr(assumed_mxcsr)).is_err() {
-        return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
-    }
-    Ok(())
 }
 
 pub(super) fn label(kind: Kind, assume_default_mxcsr: bool) -> String {

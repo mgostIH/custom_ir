@@ -7,7 +7,7 @@ use arch_common::abi::O32;
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
 use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
 use ir_index::{AnalysisAssumptions, BootMemory, Header, ImageAdmission, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};
-use ir_core::{memory::MemoryContract, provenance::Address};
+use ir_core::provenance::Address;
 use ir_passes::saturate::RulePacks;
 use std::{
     collections::BTreeMap, error::Error, ffi::OsString, fs,
@@ -442,7 +442,8 @@ pub fn run(
     let positional = args.peek().is_some_and(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-"));
     let image = positional.then(|| OsString::from("--n64"));
     let (index, args) = IndexOptions::peel_os(image.into_iter().chain(args))?;
-    if index.run_query(out)? {
+    if index.query_index.is_some() {
+        crate::query::inspect_index(&index, &Default::default(), None, out)?;
         return Ok(());
     }
     let has_inspection_args = !args.is_empty();
@@ -609,6 +610,9 @@ pub fn run(
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }
     if (aligned || immutable) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load or immutable-payload assumptions".into()); }
+    if overlay.allow_mismatch && (index.index_out.is_some() || output.export_ir.is_some()) {
+        return Err("--allow-sha1-mismatch is for presentation only".into());
+    }
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
         return Err("--export-ir requires a separate text inspection".into());
     }
@@ -662,13 +666,9 @@ pub fn run(
              if immutable { "immutable_boot_payload" } else { BOOT_DECODE_ONLY }, Some(dossier::sha1_hex(rom.sha1)))
         }
     };
-    let mut project = index.project.as_deref().map(Project::load).transpose()?;
-    if let Some(project) = &project {
-        project.check_image(digest.as_deref().ok_or("missing project image digest")?, "mips", "o32")?;
-        if project.manifest.memory_contract() == Some(MemoryContract::PreciseFaults) {
-            return Err("custom-ir n64 discovery does not support the precise-faults project contract".into());
-        }
-    }
+    let identity = digest.as_deref().map(|sha1| ir_workbench::workspace::Identity::target(sha1,
+        arch_common::MachineTarget::MIPS_O32, ImagePlacement::MappedBoot { entry: mapping.guest.pc, memory: BootMemory::Mutable }));
+    let mut project = index.project.as_deref().map(|dir| identity.ok_or("missing project image digest")?.load_project(dir)).transpose()?;
     if let Some(name) = symbol {
         let p = project.as_ref().ok_or("--symbol requires --project")?;
         let mut matches = p.entries.keys().copied().filter(|&at| p.function_name(at) == Some(&name));
@@ -769,10 +769,8 @@ pub fn run(
     if let Some(snapshot) = &matched {
         check_index_contracts(snapshot.contract().placement, image.placement)?;
     }
-    let overlay = overlay.load(index.project.as_deref(), image.digest)?;
-    if let Some(overlay) = &overlay { overlay.check_base(Some(0))?; }
-    let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)?
-        .bind_isa("mips")).transpose()?;
+    let overlay = overlay.load(index.project.as_deref(), identity)?;
+    let trace = trace_path.as_deref().map(|path| identity.ok_or("--trace requires image digest")?.trace(path, None)).transpose()?;
     let classes = BTreeMap::new();
     let scan = Scan { image, admission, project, rom, frame,
         index: matched.as_ref(), overlay: overlay.as_ref(),

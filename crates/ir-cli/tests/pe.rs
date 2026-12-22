@@ -378,6 +378,31 @@ fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result
 }
 
 #[test]
+fn pe_relocation_rejects_an_absolute_project_before_symbol_resolution() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new()?;
+    let image = scratch.0.join("relocated.exe");
+    let bytes = fixture(false);
+    let sha = ir_image::hex_digest(arch_common::image_sha1(&bytes));
+    fs::write(&image, bytes)?;
+    fs::write(scratch.0.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"x86","abi":"win64",
+        "load_base":IMAGE_BASE,"contracts":["declared-callee-contracts"]}).to_string())?;
+    let common = ["--pe", path_arg(&image), "--project", path_arg(&scratch.0)];
+    let ordinary = [&["inspect"][..], &common, &["--symbol","entry_probe","--format","brief"]].concat();
+    assert!(custom_ir(&ordinary).contains("entry_probe"));
+    for (command, extra) in [
+        ("inspect", &["--symbol","entry_probe"][..]),
+        ("check", &["--symbol","entry_probe","--reach","return"][..]),
+        ("mcp", &[][..]),
+    ] {
+        let args = [&[command][..], &common, &["--base","0x180000000"], extra].concat();
+        let result = invoke(&args);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && result.stdout.is_empty() && error.contains("project loader placement mismatch"), "{args:?}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new()?;
     let image = scratch.0.join("fixture.exe");

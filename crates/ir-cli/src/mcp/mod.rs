@@ -3,6 +3,7 @@ use std::{fs, io::{self, BufRead, Write}};
 
 use ir_analysis::project::Project;
 use ir_index::{Header, WorkspaceSession, display::contracts_sha256};
+use ir_workbench::workspace::GenerationId;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -76,7 +77,8 @@ const MAX_EVAL_LINE: usize = MAX_LINE + 2 * eval::MAX_MEMORY_BYTES;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
 #[allow(clippy::too_many_arguments)]
-fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: GenerationId,
+    active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project_data: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, cap: usize,
@@ -96,7 +98,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, active, bound, project_data, overlay, trace, live, gba_rom, &mut sessions, cap)
+            respond(content, generation.get(), active, bound, project_data, overlay, trace, live, gba_rom, &mut sessions, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -105,15 +107,15 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
     }
 }
 
-struct Active {
-    session: WorkspaceSession,
+struct Active<'a> {
+    session: &'a mut WorkspaceSession,
     contracts_sha256: String,
     scorecard: Option<Vec<u8>>,
     callees: Option<ir_report::brief::CalleeIndex>,
 }
 
-impl Active {
-    fn open(path: &str, cache: Option<&str>) -> Result<Self, String> {
+impl<'a> Active<'a> {
+    fn open(path: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
         fn regular(path: &str) -> Result<(), String> {
             if fs::metadata(path).map_err(|e| format!("{path:?}: {e}"))?.is_file() {
                 Ok(())
@@ -122,12 +124,11 @@ impl Active {
             }
         }
         regular(path)?;
-        let session = if let Some(cache) = cache {
-            regular(cache)?;
-            WorkspaceSession::open_with_cache(path, cache)?
-        } else {
-            WorkspaceSession::open(path)?
-        };
+        if let Some(cache) = cache { regular(cache)?; }
+        crate::query::open(path, cache)
+    }
+
+    fn new(session: &'a mut WorkspaceSession) -> Result<Self, String> {
         let contracts_sha256 = contracts_sha256(session.header()).map_err(|error| error.to_string())?;
         Ok(Self { session, scorecard: None, callees: None, contracts_sha256 })
     }
@@ -199,7 +200,7 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,
@@ -233,8 +234,8 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
     let params = fields.remove("params").unwrap_or_else(|| json!({}));
     let result = match method.as_str() {
         "initialize" => match params.get("protocolVersion").and_then(Value::as_str) {
-            Some(version @ ("2024-11-05" | "2025-06-18" | PROTOCOL_VERSION)) => Ok(initialized(version, active.as_ref())),
-            Some(_) => Ok(initialized(PROTOCOL_VERSION, active.as_ref())),
+            Some(version @ ("2024-11-05" | "2025-06-18" | PROTOCOL_VERSION)) => Ok(initialized(version, generation, active.as_ref())),
+            Some(_) => Ok(initialized(PROTOCOL_VERSION, generation, active.as_ref())),
             None => Err(invalid("initialize requires a string protocolVersion")),
         },
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
@@ -252,11 +253,12 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
     })
 }
 
-fn initialized(version: &str, active: Option<&Active>) -> Value {
+fn initialized(version: &str, generation: u64, active: Option<&Active<'_>>) -> Value {
     let mut result = json!({ "protocolVersion": version, "capabilities": {"tools": {}},
-        "serverInfo": {"name": "custom-ir", "version": env!("CARGO_PKG_VERSION")} });
+        "serverInfo": {"name": "custom-ir", "version": env!("CARGO_PKG_VERSION")},
+        "_meta": {"custom-ir/workspace": {"generation": generation}} });
     if let Some(active) = active {
-        result["_meta"] = json!({"custom-ir/index": active.metadata(true)});
+        result["_meta"]["custom-ir/index"] = json!(active.metadata(true));
     }
     result
 }
@@ -342,10 +344,10 @@ fn normalize_options(options: Options, arguments: &mut Value) -> Result<(), Inva
 // that belongs in the bounded output envelope.
 type ToolResult = Result<Result<(), String>, InvalidParams>;
 
-struct ToolContext<'a, 'guest, 'elf> {
+struct ToolContext<'a, 'index, 'elf> {
     spec: &'static ToolSpec,
-    active: &'a mut Option<Active>,
-    bound: Option<&'a BoundImage<'guest, 'elf>>,
+    active: &'a mut Option<Active<'index>>,
+    bound: Option<&'a BoundImage<'a, 'elf>>,
     project: Option<&'a Project>,
     overlay: &'a mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
@@ -359,7 +361,7 @@ struct ToolContext<'a, 'guest, 'elf> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
+fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,

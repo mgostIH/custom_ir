@@ -3,6 +3,7 @@ use super::*;
 use arch_common::registers::mips::MIPS;
 use ir_analysis::project::CodeRange;
 use ir_image::Placement;
+use crate::workspace::Identity;
 
 pub fn index_placement(model: Placement) -> ir_index::ImagePlacement {
     use ir_index::{BootMemory, ElfPlacement, ImagePlacement, PeLoaderModel, PltGotModel, RelroModel};
@@ -125,14 +126,7 @@ pub struct MachineMemory<'i> {
 }
 impl<'i> MachineMemory<'i> {
     pub fn new(image: &'i AdmittedImage, project: Option<&'i Project>) -> Result<Self, String> {
-        if let Some(project) = project {
-            if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
-                return Err("project requires precise faults; guest queries use normal memory".into());
-            }
-            let (isa,abi) = image.target_identity();
-            project.check_image(image.digest(),isa,abi)?;
-            project.check_placement(index_placement(image.mapping().placement()).load_base())?;
-        }
+        let binding = Identity::image(image).bind(project)?;
         let mut spans = image.numeric().into_spans();
         let mut cartridge = None;
         match image.bytes() {
@@ -144,8 +138,8 @@ impl<'i> MachineMemory<'i> {
                 )?;
                 let cart = ExecutableRom::new(&elf, rom)?;
                 // Restrict the numeric ROM view to ELF-verified immutable sections.
-                spans = project_spans(project, cart.readonly()).into_owned();
-                let ranges = effective_code(image, project);
+                spans = binding.readonly(cart.readonly()).into_owned();
+                let ranges = binding.code(image.executable().ranges());
                 let windows = ranges.iter().map(|range| {
                     let address = Address { context: ContextId(range.context), pc: range.start };
                     let bytes = gba_image::rom_bytes(rom, range.start, (range.end - range.start) as usize)
@@ -162,9 +156,7 @@ impl<'i> MachineMemory<'i> {
                 cartridge = Some((code, names));
             }
             ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
-                if let Some(p) = project.filter(|p| !p.manifest.memory.is_empty()) {
-                    spans = p.readonly(&spans);
-                }
+                if let Cow::Owned(restricted) = binding.readonly(&spans) { spans = restricted; }
             }
             ImageBytes::N64(_) => {}
         }
@@ -484,14 +476,7 @@ pub struct AuditMemory<'i>(pub(super) MachineMemory<'i>);
 
 impl<'i> MachineMemory<'i> {
     pub fn for_audit(image: &'i AdmittedImage, index: &ir_index::Index) -> Result<AuditMemory<'i>, String> {
-        let contract = &index.header.semantic_contract;
-        let placement = index_placement(image.mapping().placement());
-        if image.digest() != contract.sha1
-            || image.target_identity().1 != contract.abi
-            || !placement.same_mapping(contract.placement)
-        {
-            return Err("guest image digest, target or load placement does not match the index".into());
-        }
+        Identity::image(image).check_index(&index.header.semantic_contract)?;
         let mut memory = Self::new(image, None)?;
         if let Some(spans) = audit_boot_ranges(image, &index.header)? {
             memory.readonly = ReadOnlyImage::from_owned(spans)?;
