@@ -285,23 +285,23 @@ pub trait PresentationOverlay {
 
 impl PresentationOverlay for ir_index::overlay::Overlay {
     fn function_name(&self, entry: Address) -> Option<&str> {
-        self.function(entry.into())?.name.as_deref()
+        self.function(entry.into())?.name_str()
     }
 
     fn param_name(&self, entry: Address, register: &str) -> Option<&str> {
-        self.function(entry.into())?.param_names.get(register).map(String::as_str)
+        self.function(entry.into())?.param_names.get(register).map(|s| s.value.as_str())
     }
 
     fn param_type(&self, entry: Address, register: &str) -> Option<&str> {
-        self.function(entry.into())?.param_types.get(register).map(String::as_str)
+        self.function(entry.into())?.param_types.get(register).map(|s| s.value.as_str())
     }
 
     fn function_comment(&self, entry: Address) -> Option<&str> {
-        self.function(entry.into())?.comment.as_deref()
+        self.function(entry.into())?.comment_str()
     }
 
     fn global_name(&self, addr: u64) -> Option<&str> {
-        self.global(addr)?.name.as_deref()
+        self.global(addr)?.name_str()
     }
 
     fn struct_field(&self, hint: &str, offset: i64) -> Option<(&str, Option<&str>)> {
@@ -365,7 +365,7 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
 
     fn site_note(&self, entry: Address, pc: Address) -> Option<&str> {
         let note = self.site(entry.into(), pc.into())?;
-        note.decoded_string.as_deref().or(note.evaluated_bytes_hex.as_deref()).or(note.comment.as_deref())
+        note.decoded_string.as_deref().or(note.evaluated_bytes_hex.as_deref()).or(note.comment_str())
     }
 
     fn site_note_utf16le(&self, entry: Address, pc: Address) -> Option<&str> {

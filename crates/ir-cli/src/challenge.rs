@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifter};
 use ir_core::{ast::{BlockId, Function, Op}, provenance::{Address, Provenance, Site}};
-use ir_index::{GuestSite, overlay::{HypothesisEntry, Overlay, OverlayProvenance, PcSelector}, trace::{self, Trace}};
+use ir_index::{GuestSite, overlay::{HypothesisRecord, Overlay, OverlayProvenance, PcSelector, stores}, trace::{self, Trace}};
 use ir_sat::check::{BigInt, Cmp, RegisterAtom};
 use ir_workbench::claim;
 use serde::Deserialize;
@@ -44,13 +44,14 @@ pub(super) struct Request {
 pub(super) enum Observation {
     Inline { pc: String, claim: String, observed_value: Option<String>, source: Option<String> },
     Trace { record: Option<usize>, pc: Option<String> },
-    Overlay { record: Option<usize>, pc: Option<String> },
+    Overlay { record: Option<usize>, id: Option<String>, pc: Option<String> },
 }
 
 #[derive(Default)]
 pub(super) struct Evidence<'a> {
     pub trace: Option<&'a Trace>,
     pub overlay: Option<&'a Overlay>,
+    pub hypotheses: &'a [HypothesisRecord],
 }
 
 impl Request {
@@ -65,8 +66,14 @@ impl Request {
                 }
                 if let Some(text) = source { bounded(text, "observation source", MAX_SOURCE_BYTES)?; }
             }
-            Observation::Trace { record, pc } | Observation::Overlay { record, pc } => {
+            Observation::Trace { record, pc } => {
                 if record.is_some() == pc.is_some() { return Err("select exactly one observation record or PC".into()); }
+                if let Some(text) = pc { parse_pc(text)?; }
+            }
+            Observation::Overlay { record, id, pc } => {
+                let count = usize::from(record.is_some()) + usize::from(id.is_some()) + usize::from(pc.is_some());
+                if count != 1 { return Err("select exactly one observation id, record, or PC".into()); }
+                if let Some(text) = id { bounded(text, "hypothesis id", MAX_SOURCE_BYTES)?; }
                 if let Some(text) = pc { parse_pc(text)?; }
             }
         }
@@ -85,7 +92,7 @@ fn parse_pc(text: &str) -> Result<PcSelector, String> {
     PcSelector::parse(text).ok_or_else(|| format!("invalid PC {text:?}; expected hexadecimal PC[/ctxN]"))
 }
 
-fn overlay_entry(row: &HypothesisEntry, abi: &Abi<'_>) -> Result<GuestSite, String> {
+fn overlay_entry(row: &HypothesisRecord, abi: &Abi<'_>) -> Result<GuestSite, String> {
     let mut at = parse_pc(&row.entry)?;
     if !row.entry_mode_unknown { at.context.get_or_insert(0); }
     GuestSite::resolve(abi, at)
@@ -140,7 +147,7 @@ fn trace_claims<'a>(row: &'a trace::Observation, entry: Address, abi: &Abi<'_>) 
     Ok(claims)
 }
 
-fn overlay_pc(row: &HypothesisEntry, abi: &Abi<'_>) -> Result<GuestSite, String> {
+fn overlay_pc(row: &HypothesisRecord, abi: &Abi<'_>) -> Result<GuestSite, String> {
     let selector = match row.claim.get("site") {
         None | Some(Value::Null) => return overlay_entry(row, abi),
         Some(Value::String(text)) => parse_pc(text)?,
@@ -150,7 +157,7 @@ fn overlay_pc(row: &HypothesisEntry, abi: &Abi<'_>) -> Result<GuestSite, String>
     GuestSite::resolve(abi, selector)
 }
 
-fn overlay_claims<'a>(row: &'a HypothesisEntry, entry: Address, abi: &Abi<'_>) -> Result<Vec<Claim<'a>>, String> {
+fn overlay_claims<'a>(row: &'a HypothesisRecord, entry: Address, abi: &Abi<'_>) -> Result<Vec<Claim<'a>>, String> {
     if row.provenance != OverlayProvenance::ObservedHypothesis { return Err("overlay record is not an observed-hypothesis".into()); }
     if !overlay_entry(row, abi)?.matches(entry) {
         return Err(format!("overlay observation belongs to {}, not the selected function", row.entry));
@@ -204,21 +211,27 @@ fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, abi:
                 "truncated":trace.truncated,
             }) }
         }
-        Observation::Overlay { record, pc } => {
+        Observation::Overlay { record, id, pc } => {
             let overlay = evidence.overlay.ok_or("no bound overlay; supply --overlay at startup")?;
             let pc = pc.as_deref().map(parse).transpose()?;
-            let (i, row) = select_record(overlay.hypotheses.iter().enumerate(), *record, |row| {
-                row.provenance == OverlayProvenance::ObservedHypothesis
-                    && overlay_entry(row, abi).is_ok_and(|at| at.matches(entry))
-                    && pc.is_some_and(|pc| overlay_pc(row, abi).is_ok_and(|at| compatible(pc, at)))
-            })?;
+            let (i, row) = if let Some(want_id) = id.as_deref() {
+                evidence.hypotheses.iter().enumerate()
+                    .find(|(_, row)| row.id == want_id)
+                    .ok_or_else(|| format!("no hypothesis with id {want_id:?}"))?
+            } else {
+                select_record(evidence.hypotheses.iter().enumerate(), *record, |row| {
+                    row.provenance == OverlayProvenance::ObservedHypothesis
+                        && overlay_entry(row, abi).is_ok_and(|at| at.matches(entry))
+                        && pc.is_some_and(|pc| overlay_pc(row, abi).is_ok_and(|at| compatible(pc, at)))
+                })?
+            };
             let (resolved_pc, claims) = match overlay_pc(row, abi) {
                 Ok(at) => (Some(if at.selector().context.is_some() { at } else { pc.unwrap_or(at) }),
                     overlay_claims(row, entry, abi)),
                 Err(error) => (None, Err(error)),
             };
             Selected { pc: resolved_pc, claims, payload: json!({
-                "kind":"overlay", "provenance":row.provenance, "record":i, "payload":row,
+                "kind":"overlay", "id":row.id, "provenance":row.provenance, "record":i, "payload":row,
                 "image_sha1":overlay.image_sha1, "image_base":overlay.image_base,
             }) }
         }
@@ -416,7 +429,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, String> {
     let mut args = args.into_iter().peekable();
     let mut input = guest::Input::default();
-    let (mut pc, mut claim, mut observed_value, mut source, mut trace_path, mut overlay_path, mut record) = Default::default();
+    let (mut pc, mut claim, mut observed_value, mut source, mut trace_path, mut overlay_path, mut record, mut hyp_id) = Default::default();
     let mut require_reachable = false;
     let mut limits = ir_sat::path::Limits::default();
     while let Some(flag) = args.next() {
@@ -430,6 +443,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
             "--trace" => &mut trace_path,
             "--overlay" => &mut overlay_path,
             "--record" => &mut record,
+            "--id" => &mut hyp_id,
             "--max-ticks" => { limits.max_ticks = positive(&value(&flag, &mut args)?, &flag)?; continue; }
             "--max-blocks" | "--max-ops" | "--max-gates" | "--max-calls" | "--max-table-bytes" => {
                 let limit = usize::try_from(positive(&value(&flag, &mut args)?, &flag)?).map_err(|_| format!("{flag} exceeds the host size"))?;
@@ -453,10 +467,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
         (true, false) | (false, true) if claim.is_some() || observed_value.is_some() || source.is_some() => {
             return Err("--claim, --observed-value and --source are for explicit observations only".into());
         }
-        (true, false) => Observation::Trace { record, pc },
-        (false, true) => Observation::Overlay { record, pc },
+        (true, false) => {
+            if hyp_id.is_some() { return Err("--id applies only to --overlay hypotheses".into()); }
+            Observation::Trace { record, pc }
+        }
+        (false, true) => Observation::Overlay { record, id: hyp_id, pc },
         (false, false) => {
-            if record.is_some() { return Err("--record requires --trace or --overlay".into()); }
+            if record.is_some() || hyp_id.is_some() { return Err("--record and --id require --trace or --overlay".into()); }
             Observation::Inline { pc: pc.ok_or("provide --pc for an explicit observation")?,
                 claim: claim.ok_or("provide --claim for an explicit observation")?, observed_value, source }
         }
@@ -468,7 +485,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
         let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;
-        let report = bound(bound_image, target.root, request, Evidence { trace: trace.as_ref(), overlay: overlay.as_ref() }, settings)?;
+        let hypotheses = match overlay_path.as_deref() {
+            Some(path) => stores::read_hypotheses_optional(&stores::hypotheses_path(Path::new(path)))?,
+            None => Vec::new(),
+        };
+        let report = bound(bound_image, target.root, request, Evidence { trace: trace.as_ref(), overlay: overlay.as_ref(), hypotheses: &hypotheses }, settings)?;
         report.write(out, format == TextFormat::Json)?;
         Ok(report.outcome)
     })

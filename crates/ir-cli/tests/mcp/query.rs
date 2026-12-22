@@ -119,7 +119,8 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
     ir_index::WorkspaceSession::write_query_cache(&source, &cache).expect("write cache");
     let mut overlay = ir_index::overlay::Overlay::new(&index.header.semantic_contract.sha1).expect("overlay");
     overlay.functions.insert("0x1000/ctx1".into(), ir_index::overlay::FunctionNote {
-        name: Some("renamed".into()), ..Default::default()
+        name: Some(ir_index::overlay::Stamped::new("renamed".into(), ir_index::overlay::OverlayProvenance::Analyst)),
+        ..Default::default()
     });
     overlay.write_atomic(&notes).expect("write overlay");
     let (source, cache, notes) = (path_text(&source), path_text(&cache), path_text(&notes));
@@ -437,14 +438,17 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     index.write(File::create(&archive).expect("archive")).expect("index");
     let mut overlay = ir_index::overlay::Overlay::new(&sha).expect("overlay");
     overlay.functions.insert(ir_index::overlay::pc_key(entry).to_string(), ir_index::overlay::FunctionNote {
-        name: Some("FromOverlay".into()), ..Default::default()
+        name: Some(ir_index::overlay::Stamped::new("FromOverlay".into(), ir_index::overlay::OverlayProvenance::Analyst)),
+        ..Default::default()
     });
     overlay.globals.insert(format!("{:#x}", project_only.1), ir_index::overlay::GlobalNote {
-        name: Some("OtherGlobal".into()), ..Default::default()
+        name: Some(ir_index::overlay::Stamped::new("OtherGlobal".into(), ir_index::overlay::OverlayProvenance::Analyst)),
+        ..Default::default()
     });
     for addr in ["0x1000", "0x1004"] {
         overlay.globals.insert(addr.into(), ir_index::overlay::GlobalNote {
-            name: Some("ProjectOnly".into()), ..Default::default()
+            name: Some(ir_index::overlay::Stamped::new("ProjectOnly".into(), ir_index::overlay::OverlayProvenance::Analyst)),
+            ..Default::default()
         });
     }
     overlay.write_atomic(&project.join("overlay.json")).expect("default overlay");

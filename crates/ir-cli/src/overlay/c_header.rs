@@ -148,7 +148,8 @@ pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTre
             offset = align(offset, field_align)?;
             let width = size.checked_mul(8).and_then(|bits| u16::try_from(bits).ok()).ok_or("C field width exceeds overlay limit")?;
             fields.push(StructField { offset: i64::try_from(offset).map_err(|_| "C field offset exceeds overlay limit")?,
-                width, name: field_name.into(), type_hint: Some(type_hint), comment: None });
+                width, name: field_name.into(), type_hint: Some(type_hint), enum_ref: None, comment: None,
+                provenance: OverlayProvenance::Imported });
             offset = offset.checked_add(size).ok_or("C struct size overflow")?;
             max_align = max_align.max(field_align);
         }
@@ -156,7 +157,10 @@ pub(super) fn parse(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<BTre
         if known.insert((*name).into(), (size, max_align)).is_some() {
             return Err(format!("duplicate C struct {name}"));
         }
-        structs.insert((*name).into(), StructDef { size: Some(size), fields, provenance: OverlayProvenance::Analyst });
+        structs.insert((*name).into(), StructDef {
+            size: Some(ir_index::overlay::Stamped::new(size, OverlayProvenance::Imported)),
+            fields: fields.into_iter().map(|mut f| { f.provenance = OverlayProvenance::Imported; f }).collect(),
+        });
     }
     if structs.is_empty() { return Err("no supported named C structure definitions".into()); }
     Ok(structs)
@@ -172,7 +176,8 @@ mod tests {
         for (ptr, size, offsets) in [(8, 40, [0, 8, 16, 24]), (4, 32, [0, 4, 12, 16])] {
             let layouts = parse(header, ptr, None).expect("parse supported C struct");
             let def = &layouts["Foo"];
-            assert_eq!(def.size, Some(size));
+            assert_eq!(def.size.as_ref().map(|s| s.value), Some(size));
+            assert_eq!(def.size.as_ref().map(|s| s.provenance), Some(OverlayProvenance::Imported));
             assert_eq!(def.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), offsets);
             assert_eq!(def.fields[3].width, 128);
         }

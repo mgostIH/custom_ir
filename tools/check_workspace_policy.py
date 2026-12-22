@@ -730,6 +730,22 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
             expected = f'pub const {const_name}: &str = "{versions["receipt"][key]}";'
             if expected not in text:
                 raise ValueError(f"versions.toml: receipt.{key} disagrees with {wire}")
+    overlay = root / "crates/ir-index/src/overlay.rs"
+    if overlay.is_file() and "overlay" in versions:
+        expected = f"pub const OVERLAY_VERSION: u32 = {versions['overlay']['version']};"
+        if expected not in overlay.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: overlay.version disagrees with {overlay}")
+    stores = root / "crates/ir-index/src/overlay/stores.rs"
+    if stores.is_file():
+        text = stores.read_text(encoding="utf-8")
+        if "hypotheses" in versions:
+            expected = f"pub const HYPOTHESES_VERSION: u32 = {versions['hypotheses']['version']};"
+            if expected not in text:
+                raise ValueError(f"versions.toml: hypotheses.version disagrees with {stores}")
+        if "assumptions" in versions:
+            expected = f"pub const ASSUMPTIONS_VERSION: u32 = {versions['assumptions']['version']};"
+            if expected not in text:
+                raise ValueError(f"versions.toml: assumptions.version disagrees with {stores}")
 
 
 def check_query_only_graphs(root: Path, present: set[str]) -> None:

@@ -197,13 +197,14 @@ fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
     assert!(mode["counterexample"].is_null());
 
     let overlay = scratch.0.join("mode.json");
-    let arm = json!({"id":"arm", "entry":"0x8000400", "kind":"reg-equals",
-        "claim":{"site":"0x8000402/ctx1","reg":"r3","value":4}, "status":"hypothesis", "provenance":"observed-hypothesis"});
+    let arm = json!({"format_version":1, "id":"arm", "entry":"0x8000400", "kind":"reg-equals",
+        "claim":{"site":"0x8000402/ctx1","reg":"r3","value":4}, "legacy_status":"hypothesis", "provenance":"observed-hypothesis"});
     let mut thumb = arm.clone();
     thumb["id"] = "thumb".into();
     thumb["entry"] = "0x8000400/ctx1".into();
     let sha: String = arch_common::image_sha1(&rom).iter().map(|b| format!("{b:02x}")).collect();
-    fs::write(&overlay, json!({"overlay_version":1,"image_sha1":sha,"hypotheses":[arm, thumb]}).to_string()).expect("overlay");
+    fs::write(&overlay, json!({"overlay_version":2,"image_sha1":sha}).to_string()).expect("overlay");
+    fs::write(scratch.0.join("hypotheses.jsonl"), format!("{arm}\n{thumb}\n")).expect("hypotheses");
     let args = [image.as_slice(), &["--overlay", path(&overlay)]].concat();
     let wrong = challenge(&[args.as_slice(), &["--record", "0"]].concat(), 2);
     assert_eq!(wrong["verdict"], "unmappable", "{wrong}");
@@ -212,6 +213,9 @@ fn thumb_mode_and_overlay_entry_identity_are_not_inferred_from_a_site_query() {
     let matched = challenge(&[args.as_slice(), &["--pc", "0x8000402"]].concat(), 1);
     assert_eq!(matched["verdict"], "refuted", "{matched}");
     assert_eq!(matched["observation"]["payload"], thumb);
+    let by_id = challenge(&[args.as_slice(), &["--id", "thumb"]].concat(), 1);
+    assert_eq!(by_id["verdict"], "refuted", "{by_id}");
+    assert_eq!(by_id["observation"]["id"], "thumb");
 }
 
 #[test]
@@ -334,9 +338,10 @@ fn trace_refutation_replays_and_keeps_the_selected_record() -> Result<(), String
     assert_eq!(actual, parse_hex(&witness["values"][0]));
     assert!(actual == 0 || !(11..=19).contains(&actual));
 
-    let hyp = json!({"id":"seen-range", "entry":"0x401150", "kind":"reg-range", "claim":{"site":"0x401152", "reg":"rax", "min":"0xb", "max":"0x13"},
-        "status":"hypothesis", "provenance":"observed-hypothesis", "notes":"recorded without filtering"});
-    fs::write(&overlay_path, json!({"overlay_version":1,"image_sha1":sha,"hypotheses":[hyp]}).to_string()).expect("overlay");
+    let hyp = json!({"format_version":1, "id":"seen-range", "entry":"0x401150", "kind":"reg-range", "claim":{"site":"0x401152", "reg":"rax", "min":"0xb", "max":"0x13"},
+        "legacy_status":"hypothesis", "provenance":"observed-hypothesis", "notes":"recorded without filtering"});
+    fs::write(&overlay_path, json!({"overlay_version":2,"image_sha1":sha}).to_string()).expect("overlay");
+    fs::write(scratch.0.join("hypotheses.jsonl"), format!("{hyp}\n")).expect("hypotheses");
     let report = challenge(&["--elf", path(&image), "--entry", "0x401150", "--overlay", path(&overlay_path), "--record", "0"], 1);
     assert_eq!(report["observation"]["payload"], hyp);
     assert_eq!(report["verdict"], "refuted");
@@ -362,12 +367,13 @@ fn invalid_width_and_ineligible_provenance_preserve_the_selected_record() {
     let report = challenge(&[base.as_slice(), &["--trace", path(&trace), "--record", "0"]].concat(), 2);
     width_error(&report, &observed);
 
-    let observed = json!({"id":"sample", "entry":"0x401150", "kind":"reg-equals", "claim":{"site":"0x401152", "reg":"zf", "value":"0x2"},
-        "status":"hypothesis", "provenance":"observed-hypothesis"});
+    let observed = json!({"format_version":1, "id":"sample", "entry":"0x401150", "kind":"reg-equals", "claim":{"site":"0x401152", "reg":"zf", "value":"0x2"},
+        "legacy_status":"hypothesis", "provenance":"observed-hypothesis"});
     let mut analyst = observed.clone();
     analyst["id"] = "note".into();
     analyst["provenance"] = "analyst".into();
-    fs::write(&overlay, json!({"overlay_version":1,"image_sha1":sha,"hypotheses":[observed, analyst]}).to_string()).expect("overlay");
+    fs::write(&overlay, json!({"overlay_version":2,"image_sha1":sha}).to_string()).expect("overlay");
+    fs::write(scratch.0.join("hypotheses.jsonl"), format!("{observed}\n{analyst}\n")).expect("hypotheses");
     let report = |index| challenge(&[base.as_slice(), &["--overlay", path(&overlay), "--record", index]].concat(), 2);
     let invalid = report("1");
     width_error(&invalid, &observed);

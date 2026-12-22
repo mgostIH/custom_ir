@@ -401,7 +401,7 @@ fn audit_comparison_budget_rejects_large_cross_products() {
 
 #[test]
 fn an_imported_register_hypothesis_can_be_refuted_by_check() {
-    use ir_index::overlay::{HypothesisStatus, Overlay, OverlayProvenance};
+    use ir_index::overlay::{HypothesisStatus, OverlayProvenance};
     let scratch = Scratch::new();
     let image = scratch.0.join("fixture.elf");
     let trace = scratch.0.join("observations.json");
@@ -418,10 +418,10 @@ fn an_imported_register_hypothesis_can_be_refuted_by_check() {
     assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
     let second = fixture::invoke(&args);
     assert!(String::from_utf8_lossy(&second.stdout).contains("imported 0 observed-hypothesis"));
-    let metadata = Overlay::read(&overlay).expect("imported overlay");
-    assert_eq!(metadata.hypotheses.len(), 2);
-    for hypothesis in &metadata.hypotheses {
-        assert_eq!(hypothesis.status, HypothesisStatus::Hypothesis);
+    let metadata = ir_index::overlay::read_hypotheses_optional(&ir_index::overlay::stores::hypotheses_path(&overlay)).expect("imported hypotheses");
+    assert_eq!(metadata.len(), 2);
+    for hypothesis in &metadata {
+        assert_eq!(hypothesis.legacy_status, Some(HypothesisStatus::Hypothesis));
         assert_eq!(hypothesis.provenance, OverlayProvenance::ObservedHypothesis);
         assert_eq!(hypothesis.claim["site"], "0x401183");
         let reg = hypothesis.claim["reg"].as_str().expect("register");
@@ -460,7 +460,8 @@ fn gba_trace_rva_base_does_not_bind_overlay_to_the_rom_window() {
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         let imported = ir_index::overlay::Overlay::read(&overlay).expect("overlay");
         assert_eq!(imported.image_base, placement);
-        assert_eq!(imported.hypotheses[0].entry, "0x8000100");
+        let hyps = ir_index::overlay::read_hypotheses_optional(&ir_index::overlay::stores::hypotheses_path(&overlay)).expect("hypotheses");
+        assert_eq!(hyps[0].entry, "0x8000100");
     }
     for args in [
         &["mcp","--real",path(&rom),"--overlay",path(&overlay)][..],
@@ -498,6 +499,7 @@ fn sha_only_trace_import_cannot_mix_overlay_placements() {
     assert!(same.status.success(), "{}", String::from_utf8_lossy(&same.stderr));
     let bound = ir_index::overlay::Overlay::read(&overlay).expect("bound overlay");
     assert_eq!(bound.image_base, Some(0x5000));
-    assert_eq!(bound.hypotheses[0].entry, "0x5100");
-    assert_eq!(bound.hypotheses.len(), 1);
+    let hyps = ir_index::overlay::read_hypotheses_optional(&ir_index::overlay::stores::hypotheses_path(&overlay)).expect("hypotheses");
+    assert_eq!(hyps[0].entry, "0x5100");
+    assert_eq!(hyps.len(), 1);
 }

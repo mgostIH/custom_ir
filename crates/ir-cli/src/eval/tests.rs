@@ -56,11 +56,14 @@ fn batch_validation_checks_each_budget() {
 
 #[test]
 fn evaluated_utf16_does_not_relabel_analyst_comments() {
-    use ir_index::overlay::{Overlay, OverlayProvenance, SiteNote};
+    use ir_index::overlay::{Overlay, OverlayProvenance, SiteNote, Stamped};
     let mut overlay = Overlay::new(&"0".repeat(40)).expect("digest");
     overlay
         .site_notes
-        .insert("0x10@0x10".into(), SiteNote { comment: Some("reviewed site".into()), ..Default::default() });
+        .insert("0x10@0x10".into(), SiteNote {
+            comment: Some(Stamped::new("reviewed site".into(), OverlayProvenance::Analyst)),
+            ..Default::default()
+        });
     let result = |bytes: &[u8]| {
         json!({"entry":[0,16],"verdict":{"kind":"Returned"},
         "inspected_memory":[{"preview":preview(bytes, bytes.len())}]})
@@ -68,9 +71,9 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
     let first = result(&[0x41, 0, 0x2d, 0x4e, 0, 0]);
     assert!(record_overlay(&mut overlay, &first).expect("record evaluated bytes"));
     let note = &overlay.site_notes["0x10@0x10"];
-    assert_eq!(note.provenance, OverlayProvenance::Analyst);
+    assert_eq!(note.comment.as_ref().map(|c| c.provenance), Some(OverlayProvenance::Analyst));
     assert_eq!(note.evaluated_provenance, Some(OverlayProvenance::EvaluatedConstant));
-    assert_eq!(note.comment.as_deref(), Some("reviewed site"));
+    assert_eq!(note.comment_str(), Some("reviewed site"));
     assert_eq!(note.decoded_string.as_deref(), Some("A中"));
     assert!(record_overlay(&mut overlay, &result(&[0x2d, 0x4e, 0, 0])).expect("record ambiguous bytes"));
     let note = &overlay.site_notes["0x10@0x10"];

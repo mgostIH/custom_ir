@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ir_analysis::Pc;
-use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, StructDef, StructField, pc_key};
+use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, Stamped, StructDef, StructField, pc_key};
 
 pub(super) const MAX_ELF_BYTES: usize = 256 << 20;
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -26,10 +26,11 @@ pub(super) fn import(bytes: &[u8], overlay: &mut Overlay, explicit_base: Option<
         functions.insert(
             pc_key(Pc(0, pc)).to_string(),
             FunctionNote {
-                name: imported.name,
-                param_names: imported.param_names,
-                param_types: imported.param_types,
-                provenance: OverlayProvenance::DebugInfo,
+                name: imported.name.map(|v| Stamped::new(v, OverlayProvenance::DebugInfo)),
+                param_names: imported.param_names.into_iter()
+                    .map(|(k, v)| (k, Stamped::new(v, OverlayProvenance::DebugInfo))).collect(),
+                param_types: imported.param_types.into_iter()
+                    .map(|(k, v)| (k, Stamped::new(v, OverlayProvenance::DebugInfo))).collect(),
                 ..Default::default()
             },
         );
@@ -37,18 +38,19 @@ pub(super) fn import(bytes: &[u8], overlay: &mut Overlay, explicit_base: Option<
     let mut structs = BTreeMap::new();
     for (name, def) in notes.structs {
         let def = StructDef {
-            size: def.size,
+            size: def.size.map(|v| Stamped::new(v, OverlayProvenance::DebugInfo)),
             fields: def.fields.into_iter().map(|f| StructField {
                 offset: f.offset,
                 width: f.width,
                 name: f.name,
                 type_hint: f.type_hint,
+                enum_ref: None,
                 comment: None,
+                provenance: OverlayProvenance::DebugInfo,
             }).collect(),
-            provenance: OverlayProvenance::DebugInfo,
         };
         if let Some(prior) = overlay.structs.get(&name)
-            && (prior.size != def.size
+            && (prior.size.as_ref().map(|s| s.value) != def.size.as_ref().map(|s| s.value)
                 || prior.fields.len() != def.fields.len()
                 || prior.fields.iter().zip(&def.fields).any(|(a, b)| {
                     (a.offset, a.width, &a.name, &a.type_hint) != (b.offset, b.width, &b.name, &b.type_hint)
@@ -155,11 +157,12 @@ mod tests {
             import(&bytes, &mut overlay, None).expect("DWARF import");
             overlay.canonicalize().expect("validate imported data");
             let function = overlay.function(Pc(0, 0x401020)).expect("low PC function");
-            assert_eq!(function.name.as_deref(), Some("sample"));
-            assert_eq!(function.param_names["rdi"], "arg");
+            assert_eq!(function.name_str(), Some("sample"));
+            assert_eq!(function.param_names["rdi"].value, "arg");
             let def = &overlay.structs["Example"];
-            assert_eq!(def.provenance, OverlayProvenance::DebugInfo);
-            assert_eq!((def.size, def.fields[0].offset, def.fields[0].width), (Some(8), 4, 32));
+            assert_eq!(def.size.as_ref().map(|s| s.provenance), Some(OverlayProvenance::DebugInfo));
+            assert_eq!(def.fields[0].provenance, OverlayProvenance::DebugInfo);
+            assert_eq!((def.size.as_ref().map(|s| s.value), def.fields[0].offset, def.fields[0].width), (Some(8), 4, 32));
             assert_eq!(def.fields[0].type_hint.as_deref(), Some("uint32_t"));
         }
     }
@@ -201,25 +204,28 @@ mod tests {
             let mut overlay = Overlay::new(&"a".repeat(40)).expect("digest");
             import(&image(fp, location), &mut overlay, None).expect("DWARF import");
             let note = overlay.function(entry).expect("function");
-            assert_eq!(note.param_names.get("xmm0").map(String::as_str), fp.then_some("arg"));
-            assert_eq!(note.param_types.get("rdi").map(String::as_str), binds_pointer.then_some("Example"));
+            assert_eq!(note.param_names.get("xmm0").map(|s| s.value.as_str()), fp.then_some("arg"));
+            assert_eq!(note.param_types.get("rdi").map(|s| s.value.as_str()), binds_pointer.then_some("Example"));
             assert!(!note.param_types.contains_key("rsi"));
         }
         let mut overlay = Overlay::new(&"a".repeat(40)).expect("digest");
         overlay.functions.insert(pc_key(entry).to_string(), FunctionNote {
-            name: Some("reviewed_function".into()), comment: Some("analysis note".into()),
-            param_names: BTreeMap::from([("rdi".into(), "custom_arg".into())]),
-            param_types: BTreeMap::from([("rdi".into(), "Manual".into())]),
+            name: Some(Stamped::new("reviewed_function".into(), OverlayProvenance::Analyst)),
+            comment: Some(Stamped::new("analysis note".into(), OverlayProvenance::Analyst)),
+            param_names: BTreeMap::from([("rdi".into(), Stamped::new("custom_arg".into(), OverlayProvenance::Analyst))]),
+            param_types: BTreeMap::from([("rdi".into(), Stamped::new("Manual".into(), OverlayProvenance::Analyst))]),
             ..Default::default()
         });
         import(&image(true, &[0x55]), &mut overlay, None).expect("merge debug info");
         let note = overlay.function(entry).expect("function");
-        assert_eq!(note.name.as_deref(), Some("reviewed_function"));
-        assert_eq!(note.comment.as_deref(), Some("analysis note"));
-        assert_eq!(note.provenance, OverlayProvenance::Analyst);
-        assert_eq!(note.param_names["rdi"], "custom_arg");
-        assert_eq!(note.param_types["rdi"], "Manual");
-        assert_eq!(note.param_names["xmm0"], "arg");
+        assert_eq!(note.name_str(), Some("reviewed_function"));
+        assert_eq!(note.comment_str(), Some("analysis note"));
+        assert_eq!(note.name.as_ref().map(|s| s.provenance), Some(OverlayProvenance::Analyst));
+        assert_eq!(note.param_names["rdi"].value, "custom_arg");
+        assert_eq!(note.param_names["rdi"].provenance, OverlayProvenance::Analyst);
+        assert_eq!(note.param_types["rdi"].value, "Manual");
+        assert_eq!(note.param_names["xmm0"].value, "arg");
+        assert_eq!(note.param_names["xmm0"].provenance, OverlayProvenance::DebugInfo);
     }
 
     #[test]
@@ -248,7 +254,7 @@ mod tests {
         overlay.structs.get_mut("Example").expect("imported struct").fields[0].comment = Some("reviewed".into());
         import(&image, &mut overlay, Some(0x1000)).expect("same geometry");
         assert_eq!(overlay.structs["Example"].fields[0].comment.as_deref(), Some("reviewed"));
-        overlay.structs.get_mut("Example").expect("imported struct").size = Some(16);
+        overlay.structs.get_mut("Example").expect("imported struct").size = Some(Stamped::new(16, OverlayProvenance::Analyst));
         let previous = overlay.clone();
         assert!(import(&image, &mut overlay, Some(0x1000)).expect_err("conflicting layouts").contains("conflicting"));
         assert_eq!(overlay, previous);

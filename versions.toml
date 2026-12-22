@@ -22,3 +22,12 @@ version = 2
 [irpb]
 version = 6
 magic = "IRPB"
+
+[overlay]
+version = 2
+
+[hypotheses]
+version = 1
+
+[assumptions]
+version = 1

@@ -350,7 +350,7 @@ fn presentation_symbols<'a>(
         .chain(overlay.into_iter().flat_map(|o| {
             o.functions
                 .iter()
-                .filter_map(|(key, note)| Some((note.name.as_deref()?, ir_index::overlay::parse_pc(key)?.into())))
+                .filter_map(|(key, note)| Some((note.name_str()?, ir_index::overlay::parse_pc(key)?.into())))
         }))
         .collect())
 }

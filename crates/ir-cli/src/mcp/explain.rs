@@ -90,7 +90,11 @@ pub(super) fn challenge_observation(arguments: Value, context: &mut ToolContext<
     let request = challenge::Request { observation, require_reachable };
     request.validate().map_err(invalid)?;
     let settings = BoundOptions { limits, private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
-    let evidence = challenge::Evidence { trace: trace.map(|t| t.trace), overlay: overlay.value.as_ref() };
+    let evidence = challenge::Evidence {
+        trace: trace.map(|t| t.trace),
+        overlay: overlay.value.as_ref(),
+        hypotheses: &overlay.hypotheses,
+    };
     Ok(spec.target(*bound).map_err(str::to_owned)
         .and_then(|bound| challenge::bound(bound, target.as_str().into(), request, evidence, settings))
         .and_then(|report| report.write(out, format == Format::Json).map(|_| ())))

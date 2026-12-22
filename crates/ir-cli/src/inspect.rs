@@ -537,30 +537,82 @@ pub(crate) fn write_overlay_notes(out: &mut impl Write, input: &Input<'_>, overl
     for &entry in input.functions.keys().filter(|entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(entry))) {
         let entry = ir_analysis::Pc::from(entry);
         if let Some(note) = overlay.function(entry) {
-            row(format_args!("{entry} [overlay:{}] name={:?} comment={:?}", note.provenance, note.name, note.comment))?;
+            if let Some(name) = &note.name {
+                row(format_args!("{entry} name={} [overlay:{}]", name.value, name.provenance))?;
+            }
+            if let Some(comment) = &note.comment {
+                row(format_args!("{entry} note={} [overlay:{}]", comment.value, comment.provenance))?;
+            }
+            if let Some(ret) = &note.return_hint {
+                let mut parts = Vec::new();
+                if let Some(name) = &ret.value.name { parts.push(format!("name={name}")); }
+                if let Some(ty) = &ret.value.type_hint { parts.push(format!("type={ty}")); }
+                if let Some(en) = &ret.value.enum_ref { parts.push(format!("enum={en}")); }
+                row(format_args!("{entry} return {} [overlay:{}]", parts.join(" "), ret.provenance))?;
+            }
             for (reg, name) in &note.param_names {
-                row(format_args!("  parameter {reg}={name} [overlay:{}]", note.provenance))?;
+                row(format_args!("  parameter {reg}={} [overlay:{}]", name.value, name.provenance))?;
             }
             for (reg, hint) in &note.param_types {
-                row(format_args!("  parameter {reg} type={hint:?} [overlay:{}]", note.provenance))?;
+                row(format_args!("  parameter {reg} type={} [overlay:{}]", hint.value, hint.provenance))?;
             }
         }
         if !overlay.site_notes.is_empty() {
             for (pc, note) in overlay.sites_for(entry) {
-                row(format_args!("{entry}@{pc} [overlay:{}] comment={:?} [overlay:{}] decoded={:?} utf16le={:?} bytes={:?}",
-                    note.provenance, note.comment, note.evaluated_provenance.unwrap_or(note.provenance), note.decoded_string, note.decoded_utf16le, note.evaluated_bytes_hex))?;
+                let mut parts = Vec::new();
+                if let Some(comment) = &note.comment {
+                    parts.push(format!("note={} [overlay:{}]", comment.value, comment.provenance));
+                }
+                let eval_prov = note.evaluated_provenance.map(|p| format!(" [overlay:{p}]")).unwrap_or_default();
+                if let Some(decoded) = &note.decoded_string {
+                    parts.push(format!("decoded={decoded:?}{eval_prov}"));
+                }
+                if let Some(wide) = &note.decoded_utf16le {
+                    parts.push(format!("utf16le={wide:?}{eval_prov}"));
+                }
+                if let Some(bytes) = &note.evaluated_bytes_hex {
+                    parts.push(format!("bytes={bytes}{eval_prov}"));
+                }
+                if !parts.is_empty() {
+                    row(format_args!("{entry}@{pc} {}", parts.join(" ")))?;
+                }
             }
         }
     }
     for (addr, global) in &overlay.globals {
-        row(format_args!("global {addr} [overlay:{}] name={:?} type={:?} comment={:?}",
-            global.provenance, global.name, global.type_hint, global.comment))?;
+        let mut parts = Vec::new();
+        if let Some(name) = &global.name {
+            parts.push(format!("name={} [overlay:{}]", name.value, name.provenance));
+        }
+        if let Some(ty) = &global.type_hint {
+            parts.push(format!("type={} [overlay:{}]", ty.value, ty.provenance));
+        }
+        if let Some(comment) = &global.comment {
+            parts.push(format!("note={} [overlay:{}]", comment.value, comment.provenance));
+        }
+        if !parts.is_empty() {
+            row(format_args!("global {addr} {}", parts.join(" ")))?;
+        }
     }
     for (name, def) in &overlay.structs {
-        row(format_args!("struct {name} [overlay:{}] size={:?}", def.provenance, def.size))?;
+        match &def.size {
+            Some(size) => row(format_args!("struct {name} size={} [overlay:{}]", size.value, size.provenance))?,
+            None => row(format_args!("struct {name}"))?,
+        }
         for field in &def.fields {
-            row(format_args!("  {:+#x} bv{} {} type={:?} comment={:?}",
-                field.offset, field.width, field.name, field.type_hint, field.comment))?;
+            let mut extra = String::new();
+            if let Some(ty) = &field.type_hint { extra.push_str(&format!(" type={ty}")); }
+            if let Some(en) = &field.enum_ref { extra.push_str(&format!(" enum={en}")); }
+            if let Some(comment) = &field.comment { extra.push_str(&format!(" note={comment}")); }
+            row(format_args!("  {:+#x} bv{} {}{} [overlay:{}]",
+                field.offset, field.width, field.name, extra, field.provenance))?;
+        }
+    }
+    for (name, def) in &overlay.enums {
+        let kind = if def.bitflags { "bitflags" } else { "enum" };
+        row(format_args!("{kind} {name} bv{}", def.width))?;
+        for (&val, label) in &def.members {
+            row(format_args!("  {val:#x} = {} [overlay:{}]", label.value, label.provenance))?;
         }
     }
     Ok(())

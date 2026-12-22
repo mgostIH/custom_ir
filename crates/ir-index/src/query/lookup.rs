@@ -29,7 +29,7 @@ pub(super) fn list_functions<'a>(names: &Names<'_>, entries: impl Iterator<Item 
         let mut serializer = serde_json::Serializer::new(&mut out);
         let mut rows = serializer.serialize_seq(Some(entries.len())).map_err(io::Error::other)?;
         for (indexed_name, entry) in entries {
-            let name = names.sidecar.and_then(|o| o.function(entry)).and_then(|n| n.name.as_deref())
+            let name = names.sidecar.and_then(|o| o.function(entry)).and_then(|n| n.name_str())
                 .or_else(|| names.function(entry)).unwrap_or(indexed_name);
             rows.serialize_element(&Row { entry, id: entry, name, indexed_name }).map_err(io::Error::other)?;
         }
@@ -509,7 +509,7 @@ impl Index {
         for f in &self.functions {
             let (matches, alias) = search(&f.name);
             if matches || names.function(f.entry).is_some_and(hit)
-                || names.sidecar.and_then(|o| o.function(f.entry)).and_then(|n| n.name.as_deref()).is_some_and(hit)
+                || names.sidecar.and_then(|o| o.function(f.entry)).and_then(|n| n.name_str()).is_some_and(hit)
             {
                 entries.insert(f.entry, (Some(f.name.as_str()), alias));
             }
@@ -518,7 +518,7 @@ impl Index {
             entries.entry(pc).or_default();
         }
         for (key, note) in names.sidecar.into_iter().flat_map(|o| &o.functions) {
-            if note.name.as_deref().is_some_and(hit)
+            if note.name_str().is_some_and(hit)
                 && let Some(pc) = crate::overlay::parse_pc(key)
             {
                 entries.entry(pc).or_default();
@@ -553,8 +553,8 @@ impl Index {
             }
         }
         let overlay_objects = names.sidecar.into_iter().flat_map(|o| &o.globals).filter_map(|(key, note)| {
-            let name = note.name.as_deref().filter(|name| hit(name))?;
-            Some((crate::overlay::parse_address(key)?, name, note.provenance))
+            let name = note.name.as_ref().filter(|n| hit(&n.value))?;
+            Some((crate::overlay::parse_address(key)?, name.value.as_str(), name.provenance))
         });
         if json {
             let functions: Vec<_> = entries.iter().map(|(&pc, (name, alias))| {
@@ -659,9 +659,9 @@ impl Index {
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
         if let Some(overlay) = names.sidecar {
             if let Some(note) = overlay.function(f.entry) {
-                if let Some(comment) = &note.comment { writeln!(out, "  [overlay:{}] {comment:?}", note.provenance)?; }
+                if let Some(comment) = &note.comment { writeln!(out, "  [overlay:{}] {:?}", comment.provenance, comment.value)?; }
                 for (register, name) in &note.param_names {
-                    writeln!(out, "  parameter {register}: {name} [overlay:{}]", note.provenance)?;
+                    writeln!(out, "  parameter {register}: {} [overlay:{}]", name.value, name.provenance)?;
                 }
             }
             for (pc, _) in overlay.sites_for(f.entry) {

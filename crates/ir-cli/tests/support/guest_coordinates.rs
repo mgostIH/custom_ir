@@ -129,7 +129,7 @@ fn live_image_rejects_abstract_named_contexts_and_accepts_unaligned_data() {
     for addr in ["0x80004205", "0xffffffff80004205"] {
         let note = mcp.tool("query_index", json!({"option":"--address","arg":addr,"format":"json"}), false);
         let row: Value = serde_json::from_str(output(&note)).expect("address");
-        assert_eq!(row["overlay_global"]["name"], "byte");
+        assert_eq!(row["overlay_global"]["name"], json!({"value": "byte", "provenance": "agent"}));
         assert_eq!(row["address"], 0xffff_ffff_8000_4205u64);
     }
     mcp.finish();

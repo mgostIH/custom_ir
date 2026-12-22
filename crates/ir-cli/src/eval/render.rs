@@ -228,8 +228,10 @@ pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &
             if decoded(first).is_some() { first } else { candidates.find(|p| decoded(p).is_some()).unwrap_or(first) };
         let key = site_key(pc(entry)?, pc(source)?).to_string();
         let note = overlay.site_notes.entry(key).or_insert_with(|| SiteNote {
-            provenance: OverlayProvenance::EvaluatedConstant,
-            comment: Some("Observed in a bounded concrete evaluation; not a general claim.".into()),
+            comment: Some(ir_index::overlay::Stamped::new(
+                "Observed in a bounded concrete evaluation; not a general claim.".into(),
+                OverlayProvenance::EvaluatedConstant,
+            )),
             ..Default::default()
         });
         note.decoded_string = decoded(preview).map(str::to_owned);

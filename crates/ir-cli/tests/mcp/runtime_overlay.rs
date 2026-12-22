@@ -371,7 +371,7 @@ fn mcp_new_index_only_overlay_rejects_reopening_at_another_load_base() {
 
 #[test]
 fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
-    use ir_index::overlay::{HypothesisEntry, HypothesisStatus, Overlay, OverlayProvenance};
+    use ir_index::overlay::{HYPOTHESES_VERSION, HypothesisRecord, HypothesisStatus, Overlay, OverlayProvenance, stores};
 
     let dir = TempDir::new();
     let elf = dir.join("round-trip.elf");
@@ -404,7 +404,7 @@ fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
         .expect("write synthetic header");
     run(&["overlay", "import-c", "--header", path_text(&c_header), "--overlay", sidecar]);
     let layout = run(&["query", archive, "--overlay", sidecar, "--global-struct", "Face"]);
-    assert!(layout.contains("struct Face [overlay:analyst]") && layout.contains("bv96 bytes"));
+    assert!(layout.contains("struct Face (16 bytes) [overlay:imported]") && layout.contains("bv96 bytes [overlay:imported]"), "{layout}");
     assert!(!run(&["query", archive, "--overlay", sidecar, "--global-struct", "0xface"]).contains("struct Face"));
 
     let other = dir.join("other.json");
@@ -426,13 +426,17 @@ fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
 
     let overlay = Overlay::read(Path::new(sidecar)).expect("evaluated overlay");
     let mut overlay = Overlay::new(&overlay.image_sha1).expect("image digest");
-    overlay.hypotheses.push(HypothesisEntry {
+    overlay.write_atomic(&hypotheses).expect("publish hypotheses overlay");
+    let hyp_path = stores::hypotheses_path(&hypotheses);
+    stores::write_hypotheses_atomic(&hyp_path, &[HypothesisRecord {
+        format_version: HYPOTHESES_VERSION,
         id: "fake-effects".into(), entry: "0x401000".into(), kind: "effects".into(),
         entry_mode_unknown: false,
-        claim: json!({"unknown_call":false,"must_return":true}), status: HypothesisStatus::DeclaredContract,
+        claim: json!({"unknown_call":false,"must_return":true}),
+        evidence_refs: Vec::new(),
+        legacy_status: Some(HypothesisStatus::DeclaredContract),
         provenance: OverlayProvenance::Analyst, notes: None,
-    });
-    overlay.write_atomic(&hypotheses).expect("publish hypotheses");
+    }]).expect("publish hypotheses store");
     assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
         "--format", "pseudo", "--pseudo-strict", "--overlay", path_text(&hypotheses)]));
 }
@@ -456,9 +460,9 @@ fn n64_mcp_writes_sign_extended_function_global_and_site_keys() {
     client.tool("add_site_note", json!({"function":"bootstrap","pc":"0x80004204/ctx0","comment":"delay slot"}), false);
     client.finish();
     let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
-    assert_eq!(overlay.functions["0xffffffff80004200"].name.as_deref(), Some("bootstrap"));
-    assert_eq!(overlay.globals["0xffffffff80004204"].name.as_deref(), Some("constant"));
-    assert_eq!(overlay.site_notes["0xffffffff80004200@0xffffffff80004204"].comment.as_deref(), Some("delay slot"));
+    assert_eq!(overlay.functions["0xffffffff80004200"].name_str(), Some("bootstrap"));
+    assert_eq!(overlay.globals["0xffffffff80004204"].name_str(), Some("constant"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200@0xffffffff80004204"].comment_str(), Some("delay slot"));
 }
 
 #[test]
@@ -489,9 +493,9 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
     assert!(ambiguous["error"]["message"].as_str().is_some_and(|text| text.contains("ambiguous")), "{ambiguous}");
     client.finish();
     let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
-    assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
-    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004204/ctx1"].comment.as_deref(), Some("inherited"));
-    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004208/ctx2"].comment.as_deref(), Some("explicit"));
+    assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name_str(), Some("unique_context"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004204/ctx1"].comment_str(), Some("inherited"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004208/ctx2"].comment_str(), Some("explicit"));
 }
 
 #[cfg(unix)]

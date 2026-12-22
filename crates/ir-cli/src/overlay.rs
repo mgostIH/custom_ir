@@ -9,12 +9,13 @@ mod c_header;
 mod dwarf;
 
 pub(crate) const USAGE: &str = "Usage: custom-ir overlay init --output PATH (--pe|--elf|--real|--n64) IMAGE\n\
+  custom-ir overlay migrate --overlay PATH\n\
   custom-ir overlay import-c --header PATH --overlay PATH [--abi win64|sysv|aapcs|o32] [--ptr-bits 64|32]\n\
       [--image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
   custom-ir overlay import-dwarf --elf PATH --overlay PATH [--base HEX]\n\
   custom-ir overlay import-trace --trace FILE --overlay PATH [--index INDEX | --image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
       [--base HEX] [--overlay-base HEX]\n\
-Overlay data is presentation-only; hypotheses do not supply proof premises.";
+Overlay v2 data is presentation-only; hypotheses live in hypotheses.jsonl and never supply proof premises.";
 
 #[derive(Default)]
 pub(crate) struct Options {
@@ -76,7 +77,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("import-c", "--header") => &mut header,
             ("import-c", "--ptr-bits") => &mut ptr_bits,
             ("import-c", "--abi") => &mut abi,
-            ("import-c" | "import-dwarf" | "import-trace", "--overlay") => &mut path,
+            ("import-c" | "import-dwarf" | "import-trace" | "migrate", "--overlay") => &mut path,
             ("import-dwarf", "--base") => &mut base,
             ("import-c", "--image-sha1") => &mut sha1,
             ("import-dwarf", "--elf") => &mut elf,
@@ -91,6 +92,25 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if slot.replace(argument(&flag, &mut args)?).is_some() { return Err(format!("repeated {flag}")); }
     }
     match command.as_str() {
+        "migrate" => {
+            let path = PathBuf::from(path.ok_or("overlay migrate requires --overlay")?);
+            let bytes = read_regular(&path, ir_index::overlay::MAX_OVERLAY_BYTES)?;
+            let (mut overlay, migrated_hyps) = ir_index::overlay::migrate_v1_to_v2(&bytes)?;
+            let hyp_path = ir_index::overlay::stores::hypotheses_path(&path);
+            let mut existing = ir_index::overlay::read_hypotheses_optional(&hyp_path)?;
+            for record in migrated_hyps {
+                if !existing.iter().any(|h| h.id == record.id) {
+                    existing.push(record);
+                }
+            }
+            if !existing.is_empty() {
+                ir_index::overlay::write_hypotheses_atomic(&hyp_path, &existing)?;
+            }
+            overlay.write_replace_atomic(&path)?;
+            writeln!(out, "migrated {} to Overlay v{} ({} hypothesis record(s) in {})",
+                path.display(), ir_index::overlay::OVERLAY_VERSION, existing.len(), hyp_path.display())
+                .map_err(|e| e.to_string())
+        }
         "init" => {
             let output = PathBuf::from(output.ok_or("overlay init requires --output")?);
             let image = image.load()?.ok_or("overlay init requires a guest image")?;
@@ -133,9 +153,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let trace = ir_index::trace::Trace::load(&source, &overlay.image_sha1, trace_base)?;
             let isa = header.map(|h| h.semantic_contract.isa.as_str()).or_else(|| image.as_ref().map(crate::trace_audit::isa));
             let trace = if let Some(isa) = isa { trace.bind_isa(isa)? } else { trace };
-            let imported = import_observations(&mut overlay, trace)?;
+            let hyp_path = ir_index::overlay::stores::hypotheses_path(&path);
+            let mut hypotheses = ir_index::overlay::read_hypotheses_optional(&hyp_path)?;
+            let imported = import_observations(&mut hypotheses, &overlay.image_sha1, trace)?;
+            ir_index::overlay::write_hypotheses_atomic(&hyp_path, &hypotheses)?;
             overlay.write_atomic(&path)?;
-            writeln!(out, "imported {imported} observed-hypothesis record(s); not proof premises").map_err(|e| e.to_string())
+            writeln!(out, "imported {imported} observed-hypothesis record(s) into {}; not proof premises", hyp_path.display()).map_err(|e| e.to_string())
         }
         "import-c" => {
             let path = PathBuf::from(path.ok_or("overlay import-c requires --overlay")?);
@@ -187,10 +210,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }
 }
 
-fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> Result<usize, String> {
-    use ir_index::overlay::{HypothesisEntry, HypothesisStatus, OverlayProvenance};
+fn import_observations(
+    hypotheses: &mut Vec<ir_index::overlay::HypothesisRecord>,
+    image_sha1: &str,
+    trace: ir_index::trace::Trace,
+) -> Result<usize, String> {
+    use ir_index::overlay::{EvidenceRef, HYPOTHESES_VERSION, HypothesisRecord, HypothesisStatus, OverlayProvenance};
     use serde_json::json;
-    let mut existing: std::collections::BTreeMap<_, _> = std::mem::take(&mut overlay.hypotheses)
+    let mut existing: std::collections::BTreeMap<_, _> = std::mem::take(hypotheses)
         .into_iter().map(|h| (h.id.clone(), h)).collect();
     let before = existing.len();
     for row in trace.observations.into_values() {
@@ -200,17 +227,27 @@ fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> 
         let at = site.as_deref().unwrap_or("entry");
         let mut insert = |id: String, kind: &str, claim| -> Result<(), String> {
             let id = format!("trace-{entry}-{at}-{id}");
-            let h = HypothesisEntry { id: id.clone(), entry: entry.clone(), entry_mode_unknown: true, kind: kind.into(), claim,
-                status: HypothesisStatus::Hypothesis, provenance: OverlayProvenance::ObservedHypothesis, notes: None };
+            let h = HypothesisRecord {
+                format_version: HYPOTHESES_VERSION,
+                id: id.clone(),
+                entry: entry.clone(),
+                entry_mode_unknown: true,
+                kind: kind.into(),
+                claim,
+                evidence_refs: vec![EvidenceRef {
+                    kind: "trace-import".into(),
+                    reference: at.into(),
+                    image_sha1: Some(image_sha1.to_ascii_lowercase()),
+                }],
+                legacy_status: Some(HypothesisStatus::Hypothesis),
+                provenance: OverlayProvenance::ObservedHypothesis,
+                notes: None,
+            };
             match existing.entry(id) {
                 std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(h); }
                 std::collections::btree_map::Entry::Occupied(slot) if slot.get() == &h => {}
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    // Upgrade the same record from an earlier import without duplicating it.
-                    let mut legacy = h;
-                    legacy.entry_mode_unknown = false;
-                    if slot.get() != &legacy { return Err(format!("hypothesis id {:?} already exists", slot.key())); }
-                    slot.get_mut().entry_mode_unknown = true;
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(format!("hypothesis id {:?} already exists with different content", slot.key()));
                 }
             }
             Ok(())
@@ -224,7 +261,7 @@ fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> 
         }
     }
     let count = existing.len() - before;
-    overlay.hypotheses = existing.into_values().collect();
+    *hypotheses = existing.into_values().collect();
     Ok(count)
 }
 

@@ -203,7 +203,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             (None, None, None) => None,
         };
         let mut active = archive.map(Active::new).transpose()?;
-        let mut overlay = overlay::State { value: sessions.overlay, output: sessions.overlay_output };
+        let hypotheses = match overlay_path.as_deref() {
+            Some(path) => ir_index::overlay::read_hypotheses_optional(
+                &ir_index::overlay::stores::hypotheses_path(Path::new(path)),
+            )?,
+            None => Vec::new(),
+        };
+        let mut overlay = overlay::State { value: sessions.overlay, hypotheses, output: sessions.overlay_output };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });

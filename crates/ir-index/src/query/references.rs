@@ -283,10 +283,8 @@ impl Index {
             return write_json(out, &result);
         }
         write!(out, "Cross-references to {value:?} ({addr:#x})")?;
-        if let Some(global) = names.sidecar.and_then(|o| o.global(addr)) {
-            write!(out, " [overlay:{}]", global.provenance)?;
-            if let Some(name) = &global.name { write!(out, " {name}")?; }
-        }
+        if let Some(global) = names.sidecar.and_then(|o| o.global(addr))
+            && let Some(name) = &global.name { write!(out, " [overlay:{}] {}", name.provenance, name.value)?; }
         writeln!(out, ":")?;
         let mut render = |f: &PublishedSummary, reference: Reference| {
             writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))
@@ -631,7 +629,10 @@ mod tests {
         };
         assert_eq!(xrefs(&index, "80000200")["address"], export);
         let mut overlay = crate::overlay::Overlay::new(&"0".repeat(40)).expect("digest");
-        overlay.functions.insert(format!("{alias:#x}"), crate::overlay::FunctionNote { name: Some("alias".into()), ..Default::default() });
+        overlay.functions.insert(format!("{alias:#x}"), crate::overlay::FunctionNote {
+            name: Some(crate::overlay::Stamped::new("alias".into(), crate::overlay::OverlayProvenance::Analyst)),
+            ..Default::default()
+        });
         let mut names = index.query_names(None, None);
         names.sidecar = Some(&overlay);
         let mut bytes = Vec::new();

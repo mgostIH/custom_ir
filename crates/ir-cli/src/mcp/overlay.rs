@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use ir_analysis::Pc;
 use ir_index::{WorkspaceSession, overlay::{
-    FunctionNote, GlobalNote, Overlay, OverlayProvenance, SiteNote, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
+    FunctionNote, GlobalNote, Overlay, OverlayProvenance, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
 }};
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,6 +14,7 @@ use crate::image_bytes::Image;
 #[derive(Default)]
 pub(super) struct State {
     pub value: Option<Overlay>,
+    pub hypotheses: Vec<ir_index::overlay::HypothesisRecord>,
     pub(super) output: Option<PathBuf>,
 }
 
@@ -53,14 +54,16 @@ impl State {
                 match kind {
                     SymbolKind::Function => {
                         let entry = function(overlay, index, image, &target)?;
-                        let mut note = overlay.function(entry).cloned().unwrap_or_else(|| FunctionNote {
-                            provenance: OverlayProvenance::Agent, ..Default::default()
-                        });
-                        if name.is_some() { note.name = name; }
-                        if comment.is_some() { note.comment = comment; }
-                        if let Some(params) = param_names { note.param_names.extend(params); }
-                        if let Some(types) = param_types { note.param_types.extend(types); }
-                        if let Some(provenance) = provenance { note.provenance = provenance; }
+                        let prov = provenance.unwrap_or(OverlayProvenance::Agent);
+                        let mut note = overlay.function(entry).cloned().unwrap_or_default();
+                        if let Some(name) = name { note.name = Some(Stamped::new(name, prov)); }
+                        if let Some(comment) = comment { note.comment = Some(Stamped::new(comment, prov)); }
+                        if let Some(params) = param_names {
+                            for (k, v) in params { note.param_names.insert(k, Stamped::new(v, prov)); }
+                        }
+                        if let Some(types) = param_types {
+                            for (k, v) in types { note.param_types.insert(k, Stamped::new(v, prov)); }
+                        }
                         Change::Function(pc_key(entry).to_string(), Some(note))
                     }
                     SymbolKind::Global => {
@@ -70,19 +73,19 @@ impl State {
                             Some(abi) => ir_index::GuestDataAddr::resolve(abi, addr).map_err(invalid)?.get(),
                             None => addr,
                         };
-                        let mut note = overlay.global(addr).cloned().unwrap_or_else(|| GlobalNote {
-                            provenance: OverlayProvenance::Agent, ..Default::default()
-                        });
-                        if name.is_some() { note.name = name; }
-                        if comment.is_some() { note.comment = comment; }
-                        if let Some(provenance) = provenance { note.provenance = provenance; }
+                        let prov = provenance.unwrap_or(OverlayProvenance::Agent);
+                        let mut note = overlay.global(addr).cloned().unwrap_or_default();
+                        if let Some(name) = name { note.name = Some(Stamped::new(name, prov)); }
+                        if let Some(comment) = comment { note.comment = Some(Stamped::new(comment, prov)); }
                         Change::Global(format!("{addr:#x}"), Some(note))
                     }
                 }
             }
             Edit::Define => {
                 let Define { name, size, fields, provenance } = parse(arguments)?;
-                Change::Struct(name, Some(StructDef { size, fields, provenance: provenance.unwrap_or(OverlayProvenance::Agent) }))
+                let prov = provenance.unwrap_or(OverlayProvenance::Agent);
+                let fields = fields.into_iter().map(|mut f| { f.provenance = prov; f }).collect();
+                Change::Struct(name, Some(StructDef { size: size.map(|v| Stamped::new(v, prov)), fields }))
             }
             Edit::Note => {
                 let Note { function: owner, pc, comment, decoded_string, evaluated_bytes_hex, provenance } = parse(arguments)?;
@@ -98,15 +101,13 @@ impl State {
                     selector.context = Some(entry.0);
                 }
                 let source = coordinate(image, isa, selector)?;
-                let mut note = overlay.site(entry, source).cloned().unwrap_or_else(|| SiteNote {
-                    provenance: OverlayProvenance::Agent, ..Default::default()
-                });
-                if comment.is_some() {
-                    note.comment = comment;
-                    if let Some(provenance) = provenance { note.provenance = provenance; }
+                let prov = provenance.unwrap_or(OverlayProvenance::Agent);
+                let mut note = overlay.site(entry, source).cloned().unwrap_or_default();
+                if let Some(comment) = comment {
+                    note.comment = Some(Stamped::new(comment, prov));
                 }
                 if decoded_string.is_some() || evaluated_bytes_hex.is_some() {
-                    note.evaluated_provenance = Some(provenance.unwrap_or(OverlayProvenance::Agent));
+                    note.evaluated_provenance = Some(prov);
                 }
                 if decoded_string.is_some() { note.decoded_string = decoded_string; }
                 if evaluated_bytes_hex.is_some() { note.evaluated_bytes_hex = evaluated_bytes_hex; }
@@ -146,7 +147,7 @@ fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Opti
         }
     }
     let mut found = overlay.functions.iter().filter_map(|(key, note)| {
-        (note.name.as_deref() == Some(target)).then(|| parse_pc(key)).flatten()
+        (note.name_str() == Some(target)).then(|| parse_pc(key)).flatten()
     });
     if let Some(first) = found.next() {
         if found.next().is_some() { return Err(invalid("ambiguous overlay function; use PC/context")); }

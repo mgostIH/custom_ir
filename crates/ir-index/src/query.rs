@@ -359,7 +359,7 @@ impl Index {
         names.callee_view().values().filter(|f| hit(&f.name)).map(|f| f.entry)
             .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
             .chain(names.sidecar.into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
-                note.name.as_deref().is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
+                note.name.as_ref().map(|s| s.value.as_str()).is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
             }))
             .chain(self.aliases().filter_map(|(name, pc)| hit(name).then_some(pc)))
             .chain(self.objects.iter().filter_map(|o| hit(&o.name).then(|| o.import_entry()).flatten()))
@@ -679,7 +679,7 @@ impl Index {
             }
         }
         for (key, note) in names.sidecar.into_iter().flat_map(|overlay| &overlay.globals) {
-            if note.name.as_deref() != Some(value) { continue; }
+            if note.name_str() != Some(value) { continue; }
             if let Some(base) = overlay::parse_address(key)
                 && !matches.iter().any(|selector| selector.start() == base)
             {
@@ -1016,7 +1016,7 @@ impl<'a> Names<'a> {
         fmt::from_fn(move |out| {
             write!(out, "{}", self.object_labels().address(address))?;
             if let Some(note) = self.sidecar.and_then(|o| o.global(address)) && let Some(name) = &note.name {
-                write!(out, " {name} [overlay:{}]", note.provenance)?;
+                write!(out, " {} [overlay:{}]", name.value, name.provenance)?;
             }
             Ok(())
         })
@@ -1029,9 +1029,12 @@ impl<'a> Names<'a> {
     fn site_label(&self, entry: Pc, source: Option<Pc>) -> impl fmt::Display + '_ {
         fmt::from_fn(move |out| {
             if let Some(note) = self.site_note(entry, source) {
-                write!(out, " [overlay:{}]", note.provenance)?;
-                if let Some(comment) = &note.comment { write!(out, " {comment:?}")?; }
-                if let Some(provenance) = note.evaluated_provenance && provenance != note.provenance {
+                if let Some(comment) = &note.comment {
+                    write!(out, " [overlay:{}] {:?}", comment.provenance, comment.value)?;
+                }
+                if let Some(provenance) = note.evaluated_provenance
+                    && note.comment.as_ref().is_none_or(|c| c.provenance != provenance)
+                {
                     write!(out, " [overlay:{provenance}]")?;
                 }
                 if let Some(text) = &note.decoded_string { write!(out, " decoded={text:?}")?; }
@@ -1045,7 +1048,7 @@ impl<'a> Names<'a> {
     fn overlay_global(&self, addr: u64) -> Option<OverlayGlobal<'_>> {
         let overlay = self.sidecar?;
         let note = overlay.global(addr)?;
-        let structure = note.type_hint.as_deref().and_then(|hint| {
+        let structure = note.type_hint_str().and_then(|hint| {
             let name = hint.strip_prefix("struct ").unwrap_or(hint);
             Some((name, overlay.structs.get(name)?))
         });
@@ -1054,10 +1057,10 @@ impl<'a> Names<'a> {
 
     fn write_overlay_global(&self, addr: u64, out: &mut impl Write) -> io::Result<()> {
         let Some(OverlayGlobal { note, structure }) = self.overlay_global(addr) else { return Ok(()); };
-        write!(out, "  global {addr:#x} [overlay:{}]", note.provenance)?;
-        if let Some(name) = &note.name { write!(out, " {name}")?; }
-        if let Some(hint) = &note.type_hint { write!(out, " : {hint}")?; }
-        if let Some(comment) = &note.comment { write!(out, " {comment:?}")?; }
+        write!(out, "  global {addr:#x}")?;
+        if let Some(name) = &note.name { write!(out, " {} [overlay:{}]", name.value, name.provenance)?; }
+        if let Some(hint) = &note.type_hint { write!(out, " : {} [overlay:{}]", hint.value, hint.provenance)?; }
+        if let Some(comment) = &note.comment { write!(out, " {:?} [overlay:{}]", comment.value, comment.provenance)?; }
         writeln!(out)?;
         if let Some((name, def)) = structure { write_overlay_struct(out, name, def)?; }
         Ok(())
@@ -1139,11 +1142,11 @@ struct OverlayGlobal<'a> {
 }
 
 fn write_overlay_struct(mut out: impl Write, name: &str, def: &crate::overlay::StructDef) -> io::Result<()> {
-    write!(out, "  struct {name} [overlay:{}]", def.provenance)?;
-    if let Some(size) = def.size { write!(out, " ({size} bytes)")?; }
+    write!(out, "  struct {name}")?;
+    if let Some(size) = &def.size { write!(out, " ({} bytes) [overlay:{}]", size.value, size.provenance)?; }
     writeln!(out)?;
     for field in &def.fields {
-        write!(out, "    {} bv{} {} [overlay:{}]", Offset(i128::from(field.offset)), field.width, field.name, def.provenance)?;
+        write!(out, "    {} bv{} {} [overlay:{}]", Offset(i128::from(field.offset)), field.width, field.name, field.provenance)?;
         if let Some(hint) = &field.type_hint { write!(out, " : {hint}")?; }
         if let Some(comment) = &field.comment { write!(out, " {comment:?}")?; }
         writeln!(out)?;
@@ -1156,7 +1159,7 @@ impl fmt::Display for FunctionLabel<'_, '_> {
         if let Some(note) = self.0.sidecar.and_then(|o| o.function(self.2))
             && let Some(name) = &note.name
         {
-            write!(out, "{name}@{} [overlay:{}] (", self.2, note.provenance)?;
+            write!(out, "{}@{} [overlay:{}] (", name.value, self.2, name.provenance)?;
             self.write_indexed(out)?;
             return out.write_str(")");
         }

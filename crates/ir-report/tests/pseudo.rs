@@ -6948,19 +6948,18 @@ next:
 
 #[test]
 fn width_aware_overlay_separates_exact_overlapping_and_unmatched_accesses() {
-    use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, StructDef, StructField};
+    use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, Stamped, StructDef, StructField};
     let mut overlay = Overlay::new("0123456789abcdef0123456789abcdef01234567").unwrap();
     overlay.structs.insert("Record".into(), StructDef {
-        size: Some(16),
+        size: Some(Stamped::new(16, OverlayProvenance::Analyst)),
         fields: vec![
-            StructField { offset: 4, width: 32, name: "tag".into(), type_hint: Some("u32".into()), comment: Some("proved".into()) },
-            StructField { offset: 8, width: 16, name: "lo".into(), type_hint: None, comment: None },
-            StructField { offset: 10, width: 16, name: "hi".into(), type_hint: None, comment: None },
+            StructField { offset: 4, width: 32, name: "tag".into(), type_hint: Some("u32".into()), enum_ref: None, comment: Some("proved".into()), provenance: OverlayProvenance::Analyst },
+            StructField { offset: 8, width: 16, name: "lo".into(), type_hint: None, enum_ref: None, comment: None, provenance: OverlayProvenance::Analyst },
+            StructField { offset: 10, width: 16, name: "hi".into(), type_hint: None, enum_ref: None, comment: None, provenance: OverlayProvenance::Analyst },
         ],
-        provenance: OverlayProvenance::Analyst,
     });
     let mut fn_ov = FunctionNote::default();
-    fn_ov.param_types.insert("rcx".into(), "Record*".into());
+    fn_ov.param_types.insert("rcx".into(), Stamped::new("Record*".into(), OverlayProvenance::Analyst));
     overlay.functions.insert(ir_index::overlay::pc_key(ENTRY.into()).to_string(), fn_ov);
 
     let text = Fixture::new("fn @overlay_widths() -> (bv32, bv16, bv32, bv16) {
