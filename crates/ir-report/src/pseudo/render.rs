@@ -226,6 +226,22 @@ impl<'a> PseudoPlan<'a> {
         if let Some(comment) = self.overlay.and_then(|o| o.function_comment(self.entry)) {
             writeln!(out, "  // {}", note_text(comment))?;
         }
+        if !self.opts.strict
+            && let Some(overlay) = self.overlay
+        {
+            if let Some((rname, rtype, renum)) = overlay.return_hint(self.entry) {
+                let mut parts = Vec::new();
+                if let Some(v) = rname { parts.push(format!("name={}", note_text(v))); }
+                if let Some(v) = rtype { parts.push(format!("type={}", note_text(v))); }
+                if let Some(v) = renum { parts.push(format!("enum={}", note_text(v))); }
+                if !parts.is_empty() {
+                    writeln!(out, "  // return hint: {} [overlay]", parts.join(" "))?;
+                }
+            }
+            for hint in overlay.local_hints(self.entry) {
+                writeln!(out, "  // local hint: {}", note_text(&hint))?;
+            }
+        }
         if self.opts.strict && let Some(signature) = self.signature.capabilities {
             let mut used = self.input.abi.all_arg_registers()
                 .filter(|reg| signature.inputs.contains_key(reg)).peekable();
@@ -296,35 +312,83 @@ impl<'a> PseudoPlan<'a> {
         let mut lines = Vec::new();
         let format_node = |node: ir_analysis::Node| -> Option<String> {
             let inferred = self.input.analysis.types.get(node.0)?;
-            let has_code = inferred.tags.contains(&ir_analysis::Tag::CodePointer);
-            let has_ptr = inferred.tags.contains(&ir_analysis::Tag::Pointer);
-            let has_int = inferred.tags.contains(&ir_analysis::Tag::Integer);
-            let has_signed = inferred.tags.contains(&ir_analysis::Tag::Signed);
-            let has_unsigned = inferred.tags.contains(&ir_analysis::Tag::Unsigned);
-            let has_bool = inferred.tags.contains(&ir_analysis::Tag::Boolean);
-            let has_f32 = inferred.tags.contains(&ir_analysis::Tag::Float32);
-            let has_f64 = inferred.tags.contains(&ir_analysis::Tag::Float64);
+            let has_tag = |tag: ir_analysis::Tag| inferred.tags.contains(&tag);
+            let strong_of = |tag: ir_analysis::Tag| {
+                inferred.evidence.keys().any(|c| c.tag == tag && c.strength == ir_analysis::Strength::Strong)
+            };
+            let weak_of = |tag: ir_analysis::Tag| {
+                inferred.evidence.keys().any(|c| c.tag == tag && c.strength == ir_analysis::Strength::Weak)
+            };
+            let has_code = has_tag(ir_analysis::Tag::CodePointer);
+            let has_ptr = has_tag(ir_analysis::Tag::Pointer);
+            let has_int = has_tag(ir_analysis::Tag::Integer);
+            let has_signed = has_tag(ir_analysis::Tag::Signed);
+            let has_unsigned = has_tag(ir_analysis::Tag::Unsigned);
+            let has_bool = has_tag(ir_analysis::Tag::Boolean);
+            let has_f32 = has_tag(ir_analysis::Tag::Float32);
+            let has_f64 = has_tag(ir_analysis::Tag::Float64);
+            let any_group = |tags: &[ir_analysis::Tag], pred: &dyn Fn(ir_analysis::Tag) -> bool| tags.iter().copied().any(pred);
+            let int_tags = [ir_analysis::Tag::Integer, ir_analysis::Tag::Signed, ir_analysis::Tag::Unsigned, ir_analysis::Tag::Boolean];
+            let fp_tags = [ir_analysis::Tag::Float32, ir_analysis::Tag::Float64];
+            let sign_tags = [ir_analysis::Tag::Signed, ir_analysis::Tag::Unsigned];
+            let mut strong_conflicts = Vec::new();
+            let mut mixed_conflicts = Vec::new();
+            let mut weak_conflicts = Vec::new();
+            let mut observed_conflicts = Vec::new();
+            let has_evidence = !inferred.evidence.is_empty();
+            let mut check_pair = |label: &'static str, a_tags: &[ir_analysis::Tag], b_tags: &[ir_analysis::Tag], a_present: bool, b_present: bool| {
+                if !(a_present && b_present) {
+                    return;
+                }
+                if !has_evidence {
+                    observed_conflicts.push(label);
+                    return;
+                }
+                let a_strong = any_group(a_tags, &strong_of);
+                let b_strong = any_group(b_tags, &strong_of);
+                let a_weak = any_group(a_tags, &weak_of);
+                let b_weak = any_group(b_tags, &weak_of);
+                match (a_strong, b_strong) {
+                    (true, true) => strong_conflicts.push(label),
+                    (true, false) if b_weak => mixed_conflicts.push(format!("{label}(weak)")),
+                    (false, true) if a_weak => mixed_conflicts.push(format!("{label}(strong-rhs)")),
+                    (false, false) if a_weak && b_weak => weak_conflicts.push(label),
+                    _ => observed_conflicts.push(label),
+                }
+            };
             let has_any_int = has_int || has_signed || has_unsigned || has_bool;
             let has_any_fp = has_f32 || has_f64;
-            let mut conflicts = Vec::new();
-            if has_code && has_ptr { conflicts.push("code_ptr+data_ptr"); }
-            if has_code && has_any_fp { conflicts.push("code_ptr+fp"); }
-            if has_code && has_any_int { conflicts.push("code_ptr+int"); }
-            if has_ptr && has_any_fp { conflicts.push("data_ptr+fp"); }
-            if has_ptr && has_any_int { conflicts.push("data_ptr+int"); }
-            if has_any_int && has_any_fp { conflicts.push("int+fp"); }
-            if has_signed && has_unsigned { conflicts.push("signed+unsigned"); }
-            if has_f32 && has_f64 { conflicts.push("f32+f64"); }
-            if has_bool && (has_signed || has_unsigned) { conflicts.push("bool+signedness"); }
+            check_pair("code_ptr+data_ptr", &[ir_analysis::Tag::CodePointer], &[ir_analysis::Tag::Pointer], has_code, has_ptr);
+            check_pair("code_ptr+fp", &[ir_analysis::Tag::CodePointer], &fp_tags, has_code, has_any_fp);
+            check_pair("code_ptr+int", &[ir_analysis::Tag::CodePointer], &int_tags, has_code, has_any_int);
+            check_pair("data_ptr+fp", &[ir_analysis::Tag::Pointer], &fp_tags, has_ptr, has_any_fp);
+            check_pair("data_ptr+int", &[ir_analysis::Tag::Pointer], &int_tags, has_ptr, has_any_int);
+            check_pair("int+fp", &int_tags, &fp_tags, has_any_int, has_any_fp);
+            check_pair("signed+unsigned", &[ir_analysis::Tag::Signed], &[ir_analysis::Tag::Unsigned], has_signed, has_unsigned);
+            check_pair("f32+f64", &[ir_analysis::Tag::Float32], &[ir_analysis::Tag::Float64], has_f32, has_f64);
+            check_pair("bool+signedness", &[ir_analysis::Tag::Boolean], &sign_tags, has_bool, has_signed || has_unsigned);
             let fields: Vec<_> = inferred.fields().collect();
-            if fields.is_empty() && !has_code && conflicts.is_empty() {
+            let has_conflict = !strong_conflicts.is_empty()
+                || !mixed_conflicts.is_empty()
+                || !weak_conflicts.is_empty()
+                || !observed_conflicts.is_empty();
+            if fields.is_empty() && !has_code && !has_conflict {
                 return None;
             }
             let mut parts = Vec::new();
             if has_code { parts.push("callable".to_string()); }
             if has_ptr { parts.push("ptr".to_string()); }
-            if !conflicts.is_empty() {
-                parts.push(format!("observed_tag_conflict:{}", conflicts.join("|")));
+            if !strong_conflicts.is_empty() {
+                parts.push(format!("strong_conflict:{}", strong_conflicts.join("|")));
+            }
+            if !mixed_conflicts.is_empty() {
+                parts.push(format!("mixed_evidence:{}", mixed_conflicts.join("|")));
+            }
+            if !weak_conflicts.is_empty() {
+                parts.push(format!("weak_conflict:{}", weak_conflicts.join("|")));
+            }
+            if !observed_conflicts.is_empty() {
+                parts.push(format!("observed_tag_conflict:{}", observed_conflicts.join("|")));
             }
             let direct_self_cycle = fields.iter().any(|(_, targets)| targets.contains(&node));
             for (field, _) in fields.iter().take(6) {
@@ -741,7 +805,9 @@ impl<'a> PseudoPlan<'a> {
             if !self.opts.strict && matches!(op, Binary::Eq | Binary::Ne) && width == self.values.width(b) {
                 write!(out, "(")?;
                 self.equality(out, a, operator, b)?;
-                return write!(out, ")");
+                write!(out, ")")?;
+                self.maybe_enum_comment(out, a, b)?;
+                return Ok(());
             }
             let ty = if matches!(op, Binary::SLt | Binary::SLe) {
                 's'
@@ -752,14 +818,46 @@ impl<'a> PseudoPlan<'a> {
             self.operand(out, a, false)?;
             write!(out, ") {operator} {ty}{}(", width.bits())?;
             self.operand(out, b, false)?;
-            return write!(out, "))");
+            write!(out, "))")?;
+            self.maybe_enum_comment(out, a, b)?;
+            return Ok(());
         }
         if self.opts.strict || self.values.width(b) != width { write!(out, "{width}")?; }
         write!(out, "(")?;
         self.operand(out, a, false)?;
         write!(out, " {operator} ")?;
         self.operand(out, b, false)?;
-        write!(out, ")")
+        write!(out, ")")?;
+        if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
+            self.maybe_enum_comment(out, a, b)?;
+        }
+        Ok(())
+    }
+
+    fn maybe_enum_comment(&self, out: &mut impl Write, a: &Operand, b: &Operand) -> io::Result<()> {
+        if self.opts.strict {
+            return Ok(());
+        }
+        let Some(overlay) = self.overlay else {
+            return Ok(());
+        };
+        for arg in [b, a] {
+            let arg = resolve_alias(&self.aliases, arg);
+            if let Some(bits) = self.values.bits(arg)
+                && bits.width().bits() <= 64
+            {
+                let val = bits.low_u64();
+                // Never annotate address/pointer constants as enum values.
+                if self.has_address_label(val) || overlay.image_preview(val).is_some() {
+                    continue;
+                }
+                if let Some((enum_name, formatted)) = overlay.enum_hint(val, bits.width().bits()) {
+                    write!(out, " /* {} (overlay: {}) */", note_text(&formatted), note_text(&enum_name))?;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn equality(&self, out: &mut impl Write, lhs: &Operand, op: &str, rhs: &Operand) -> io::Result<()> {

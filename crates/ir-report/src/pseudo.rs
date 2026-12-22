@@ -255,22 +255,29 @@ pub trait PresentationOverlay {
     }
     /// Width- and endian-aware interval lookup against overlay struct fields.
     /// Endianness comes strictly from the L1 `Access`, never from `layout.rs`.
-    /// The default implementation is a legacy, width-unchecked fallback for
-    /// implementors that only override [`Self::struct_field`].
+    /// Implementors must explicitly perform exact width/endian interval matching;
+    /// there is no legacy width-unchecked fallback.
     fn struct_access(
         &self,
-        struct_hint: &str,
-        offset: i64,
+        _struct_hint: &str,
+        _offset: i64,
         _access_bits: u16,
         _endian: ir_core::ast::Endian,
     ) -> Option<FieldMatch<'_>> {
-        let (name, type_hint) = self.struct_field(struct_hint, offset)?;
-        Some(FieldMatch::Exact(FieldCandidate {
-            name,
-            offset,
-            width_bits: 0,
-            type_hint,
-        }))
+        None
+    }
+    /// Optional display-only return-lane hint `(name, type_hint, enum_ref)`.
+    fn return_hint(&self, _entry: Address) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
+        None
+    }
+    /// Optional display-only anchored local/stack/ABI/origin hints.
+    fn local_hints(&self, _entry: Address) -> Vec<String> {
+        Vec::new()
+    }
+    /// Optional exact-width enum/bitflag label when a unique matching overlay
+    /// enum recognizes `value` at width `access_bits` (preserving residual bits).
+    fn enum_hint(&self, _value: u64, _access_bits: u16) -> Option<(String, String)> {
+        None
     }
     fn site_note(&self, _entry: Address, _pc: Address) -> Option<&str> {
         None
@@ -370,6 +377,60 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
 
     fn site_note_utf16le(&self, entry: Address, pc: Address) -> Option<&str> {
         self.site(entry.into(), pc.into())?.decoded_utf16le.as_deref()
+    }
+
+    fn return_hint(&self, entry: Address) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
+        let hint = &self.function(entry.into())?.return_hint.as_ref()?.value;
+        Some((hint.name.as_deref(), hint.type_hint.as_deref(), hint.enum_ref.as_deref()))
+    }
+
+    fn local_hints(&self, entry: Address) -> Vec<String> {
+        let Some(note) = self.function(entry.into()) else { return Vec::new(); };
+        note.locals
+            .iter()
+            .map(|local| {
+                let anchor = match &local.anchor {
+                    ir_index::overlay::LocalAnchor::Frame(f) => {
+                        let off = ir_index::display::Offset(f.entry_sp_offset.into());
+                        let scope = f
+                            .scope_end_offset
+                            .map(|e| format!("..{}", ir_index::display::Offset(e.into())))
+                            .unwrap_or_default();
+                        format!("frame[entry_sp{off}{scope}:bv{}]", f.width_bits)
+                    }
+                    ir_index::overlay::LocalAnchor::AbiParam(p) => format!("abi[{}]", p.reg),
+                    ir_index::overlay::LocalAnchor::MachineOrigin(o) => format!(
+                        "origin[{:#x}/ctx{}@{}.{}.{}:bv{}]",
+                        o.window_pc, o.window_ctx, o.local_site, o.phase, o.op_ordinal, o.width_bits
+                    ),
+                };
+                let mut parts = vec![format!("{anchor} = {}", local.name.value)];
+                if let Some(ty) = &local.type_hint {
+                    parts.push(format!("type={}", ty.value));
+                }
+                if let Some(en) = &local.enum_ref {
+                    parts.push(format!("enum={en}"));
+                }
+                if let Some(body) = &local.body_id {
+                    parts.push(format!("body={}", &body[..body.len().min(8)]));
+                }
+                format!("{} [overlay:{}]", parts.join(" "), local.name.provenance)
+            })
+            .collect()
+    }
+
+    fn enum_hint(&self, value: u64, access_bits: u16) -> Option<(String, String)> {
+        let mut matched = None;
+        for (name, def) in &self.enums {
+            if let Some(formatted) = def.format_value(value, access_bits) {
+                if matched.is_some() {
+                    // Ambiguous across multiple enums of the same width; never guess.
+                    return None;
+                }
+                matched = Some((name.clone(), formatted));
+            }
+        }
+        matched
     }
 }
 

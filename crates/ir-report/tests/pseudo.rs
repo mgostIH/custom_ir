@@ -1098,6 +1098,22 @@ fn same_named_overlay_callbacks_preserve_their_byte_displacements() {
         fn struct_field(&self, hint: &str, off: i64) -> Option<(&str, Option<&str>)> {
             (hint == "rcx" && matches!(off, 0x28 | 0x38)).then_some(("callback", None))
         }
+        fn struct_access(
+            &self,
+            hint: &str,
+            off: i64,
+            access_bits: u16,
+            _endian: ir_core::ast::Endian,
+        ) -> Option<ir_report::pseudo::FieldMatch<'_>> {
+            (hint == "rcx" && matches!(off, 0x28 | 0x38) && access_bits == 64).then_some(
+                ir_report::pseudo::FieldMatch::Exact(ir_report::pseudo::FieldCandidate {
+                    name: "callback",
+                    offset: off,
+                    width_bits: 64,
+                    type_hint: None,
+                }),
+            )
+        }
     }
     for offset in [0x28, 0x38] {
         let text = Fixture::new(&format!("fn @dispatch() -> () {{
@@ -1182,6 +1198,22 @@ impl PresentationOverlay for Overlay {
     }
     fn struct_field(&self, hint: &str, off: i64) -> Option<(&str, Option<&str>)> {
         (hint == "Record" && off == 0x128).then_some(("callback", Some("slot")))
+    }
+    fn struct_access(
+        &self,
+        hint: &str,
+        off: i64,
+        access_bits: u16,
+        _endian: ir_core::ast::Endian,
+    ) -> Option<ir_report::pseudo::FieldMatch<'_>> {
+        (hint == "Record" && off == 0x128 && access_bits == 64).then_some(
+            ir_report::pseudo::FieldMatch::Exact(ir_report::pseudo::FieldCandidate {
+                name: "callback",
+                offset: 0x128,
+                width_bits: 64,
+                type_hint: Some("slot"),
+            }),
+        )
     }
     fn site_note(&self, _: Address, pc: Address) -> Option<&str> {
         (pc.pc == 0x1020).then_some("analyst note")
@@ -3667,12 +3699,12 @@ fn object_fields_use_captured_base_after_write_or_unknown_call() {
         "call 0:bv32, 0x2000:bv64, next\nnext:",
     ] {
         let text = Fixture::new(&format!(
-            "fn @field() -> bv32 {{
+            "fn @field() -> bv64 {{
 entry:
     %base: bv64 = read_reg[1, bv64]
     {change}
     %addr: bv64 = add %base, 0x128:bv64
-    %value: bv32 = read_mem[bv32, le, align=1] %addr
+    %value: bv64 = read_mem[bv64, le, align=1] %addr
     ret %value
 }}"
         ))
@@ -3683,11 +3715,67 @@ entry:
             None,
         );
         assert!(
-            text.contains("= receiver->callback /* +0x128:bv32 (overlay)"),
+            text.contains("= receiver->callback /* +0x128:bv64 (overlay)"),
             "{text}"
         );
         assert!(!text.contains("rcx->callback"), "{text}");
     }
+}
+
+#[test]
+fn phase60_5_presentation_hints_enums_and_strict_suppression() {
+    use ir_index::overlay::{
+        AbiParamAnchor, AnchoredLocal, EnumDef, FrameSlotAnchor, LocalAnchor, Overlay as DiskOverlay,
+        OverlayProvenance, ReturnLaneHint, Stamped,
+    };
+    let mut ov = DiskOverlay::new(&"01".repeat(20)).expect("overlay");
+    let fn_note = ov.functions.entry(ir_index::overlay::pc_key(ENTRY.into()).to_string()).or_default();
+    fn_note.return_hint = Some(Stamped::new(
+        ReturnLaneHint { name: Some("status".into()), type_hint: Some("u32".into()), enum_ref: Some("Flags".into()) },
+        OverlayProvenance::Analyst,
+    ));
+    fn_note.locals.push(AnchoredLocal {
+        body_id: None,
+        anchor: LocalAnchor::Frame(FrameSlotAnchor { entry_sp_offset: -16, width_bits: 32, scope_end_offset: None }),
+        name: Stamped::new("count".into(), OverlayProvenance::Analyst),
+        type_hint: None, enum_ref: None, comment: None,
+    });
+    fn_note.locals.push(AnchoredLocal {
+        body_id: None,
+        anchor: LocalAnchor::AbiParam(AbiParamAnchor { reg: "rcx".into() }),
+        name: Stamped::new("ctx".into(), OverlayProvenance::Analyst),
+        type_hint: None, enum_ref: None, comment: None,
+    });
+    let mut members = std::collections::BTreeMap::new();
+    members.insert(1, Stamped::new("FLAG_A".into(), OverlayProvenance::Analyst));
+    members.insert(2, Stamped::new("FLAG_B".into(), OverlayProvenance::Analyst));
+    ov.enums.insert("Flags".into(), EnumDef { width: 32, bitflags: true, members });
+
+    let f = Fixture::new("fn @check(%v: bv32) -> bv32 {
+entry:
+    %masked: bv32 = and %v, 0x81:bv32
+    %same: bv1 = eq %masked, 0x81:bv32
+    %res: bv32 = select %same, 0x1:bv32, 0x0:bv32
+    ret %res
+}");
+    let normal = f.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&ov), None);
+    assert!(normal.contains("return hint: name=status type=u32 enum=Flags [overlay]"), "{normal}");
+    assert!(normal.contains("local hint: frame[entry_sp-0x10:bv32] = count [overlay:analyst]"), "{normal}");
+    assert!(normal.contains("local hint: abi[rcx] = ctx [overlay:analyst]"), "{normal}");
+    assert!(normal.contains("FLAG_A | 0x80 (overlay: Flags)"), "{normal}");
+    assert!(normal.contains("0x81:bv32"), "{normal}");
+    let strict = f.render(&PseudoOptions { strict: true, ..PseudoOptions::default() }, MemoryContract::Normal, Some(&ov), None);
+    assert!(!strict.contains("return hint:"), "{strict}");
+    assert!(!strict.contains("local hint:"), "{strict}");
+    assert!(!strict.contains("FLAG_A | 0x80"), "{strict}");
+    // Legacy width-0 struct_access fallback is gone: default trait returns None.
+    struct OnlyField;
+    impl PresentationOverlay for OnlyField {
+        fn struct_field(&self, _hint: &str, _offset: i64) -> Option<(&str, Option<&str>)> {
+            Some(("wrong", None))
+        }
+    }
+    assert!(OnlyField.struct_access("S", 0, 32, ir_core::ast::Endian::Little).is_none());
 }
 
 #[test]
