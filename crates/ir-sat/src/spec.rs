@@ -493,6 +493,8 @@ pub struct EliminationTelemetry {
     pub eliminated_callee_activations: u64,
     pub guarded_original_activations: u64,
     pub elimination_refusals: BTreeMap<String, u64>,
+    pub site_refusals: BTreeMap<(ir_core::provenance::Address, ir_core::ast::BlockId), BTreeMap<String, u64>>,
+    pub site_original_activations: BTreeMap<(ir_core::provenance::Address, ir_core::ast::BlockId), u64>,
     pub terms_created: u64,
     pub reachable_terms: u64,
     pub gates: u64,
@@ -511,6 +513,26 @@ impl EliminationTelemetry {
         *self.elimination_refusals.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
+    pub fn record_site_refusal(&mut self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId, reason: &str) {
+        self.record_refusal(reason);
+        *self
+            .site_refusals
+            .entry((caller, block))
+            .or_default()
+            .entry(reason.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    pub fn record_site_original_activation(&mut self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId) {
+        self.original_callee_activations = self.original_callee_activations.saturating_add(1);
+        *self.site_original_activations.entry((caller, block)).or_insert(0) += 1;
+    }
+
+    pub fn site_had_original_or_refusal(&self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId) -> bool {
+        self.site_original_activations.get(&(caller, block)).copied().unwrap_or(0) > 0
+            || self.site_refusals.get(&(caller, block)).is_some_and(|m| m.values().any(|&v| v > 0))
+    }
+
     pub fn record_solver_stats(&mut self, terms: &sat_smt::Terms, stats: &sat_smt::Stats) {
         self.terms_created = self.terms_created.saturating_add(terms.len() as u64);
         self.gates = self.gates.saturating_add(stats.gates);
@@ -524,6 +546,16 @@ impl EliminationTelemetry {
         self.guarded_original_activations = self.guarded_original_activations.saturating_add(other.guarded_original_activations);
         for (k, v) in &other.elimination_refusals {
             *self.elimination_refusals.entry(k.clone()).or_insert(0) += *v;
+        }
+        for (site, reasons) in &other.site_refusals {
+            let entry = self.site_refusals.entry(*site).or_default();
+            for (k, v) in reasons {
+                *entry.entry(k.clone()).or_insert(0) += *v;
+            }
+        }
+        for (site, count) in &other.site_original_activations {
+            let slot = self.site_original_activations.entry(*site).or_insert(0);
+            *slot = slot.saturating_add(*count);
         }
         self.terms_created = self.terms_created.saturating_add(other.terms_created);
         self.reachable_terms = self.reachable_terms.saturating_add(other.reachable_terms);

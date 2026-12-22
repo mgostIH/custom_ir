@@ -3,9 +3,51 @@
 //! receipts as `"eliminated using receipt X"`.
 use super::ConclusionScope;
 use ir_analysis::body::BodyId;
+use ir_analysis::receipt::{AddressRule, ByteFootprint, Termination, WriteEffect};
 use ir_core::{ast::BlockId, provenance::Address};
 use ir_sat::receipt::{ApplicationRecord, GuardStatus};
+use ir_sat::spec::EliminationTelemetry;
 use serde::Serialize;
+use std::collections::BTreeMap;
+
+fn format_guard_status(status: GuardStatus) -> &'static str {
+    match status {
+        GuardStatus::AlwaysSatisfied => "always_satisfied",
+        GuardStatus::Guarded => "guarded",
+        GuardStatus::Unsatisfiable => "unsatisfiable",
+    }
+}
+
+fn format_termination(term: Termination) -> &'static str {
+    match term {
+        Termination::Total => "total",
+        Termination::Partial => "partial",
+    }
+}
+
+fn format_observer(observer: AddressRule) -> &'static str {
+    match observer {
+        AddressRule::Flat64 => "flat64",
+        AddressRule::GbaPhysical => "gba_physical",
+        AddressRule::X86Canonical48 => "x86_canonical48",
+        AddressRule::MipsSignExtended32 => "mips_sign_extended32",
+    }
+}
+
+fn format_footprint(footprint: &ByteFootprint) -> String {
+    match footprint {
+        ByteFootprint::Empty => "empty".into(),
+        ByteFootprint::Bounded(spans) => format!("bounded({})", spans.len()),
+        ByteFootprint::All => "all".into(),
+    }
+}
+
+fn format_write_effect(effect: &WriteEffect) -> String {
+    match effect {
+        WriteEffect::Preserve => "preserve".into(),
+        WriteEffect::MayWrite(footprint) => format!("may_write({})", format_footprint(footprint)),
+    }
+}
 
 /// Five strictly distinct claims about a receipt and a call site.
 /// Only [`ApplicationStage::EliminatedInProof`] with `originals_used == false`
@@ -94,12 +136,12 @@ impl CheckedApplicationProjection {
                 .iter()
                 .map(|id| super::format::digest_hex(id.key().bytes()))
                 .collect(),
-            guard_status: format!("{guard_status:?}"),
+            guard_status: format_guard_status(guard_status).into(),
             residual_complement,
-            termination: format!("{:?}", record.termination()),
-            observer: format!("{:?}", record.observer()),
-            reads: format!("{:?}", record.reads()),
-            writes: format!("{:?}", record.writes()),
+            termination: format_termination(record.termination()).into(),
+            observer: format_observer(record.observer()).into(),
+            reads: format_footprint(record.reads()),
+            writes: format_write_effect(record.writes()),
             originals_used,
             stage,
         }
@@ -108,11 +150,12 @@ impl CheckedApplicationProjection {
     /// Returns a site-elimination annotation for **this single activation**
     /// only when it eliminated the original invocation (`EliminatedInProof`,
     /// `originals_used == false`, no residual complement, and guard not
-    /// `Unsatisfiable`). Callers emitting static site notes across multiple
+    /// `unsatisfiable`). Callers emitting static site notes across multiple
     /// paths must use [`Self::eliminated_note_for_site`].
     pub fn eliminated_note(&self) -> Option<EliminatedSiteNote> {
         if self.stage != ApplicationStage::EliminatedInProof
             || self.originals_used
+            || self.guard_status == "unsatisfiable"
             || self.guard_status == "Unsatisfiable"
             || self.residual_complement.is_some()
         {
@@ -131,10 +174,11 @@ impl CheckedApplicationProjection {
         })
     }
 
-    /// Aggregate final records for one `(caller_body, call_block, invocation)`
-    /// site and return a static site-elimination note **only** when every
-    /// activation eliminated the original invocation without residual
-    /// complement or unrecorded authorization refusals (e.g. `live_clobber`).
+    /// Aggregate final records for one exact `(caller_body, caller_entry,
+    /// call_block, invocation, target, claim, observer, scope)` site and return
+    /// a static site-elimination note **only** when every activation eliminated
+    /// the original invocation without residual complement or any original-body
+    /// fallback/refusal (e.g. `live_clobber`, `false_guard`, `rejected`).
     pub fn eliminated_note_for_site(
         records: &[Self],
         unrecorded_originals: bool,
@@ -143,11 +187,29 @@ impl CheckedApplicationProjection {
             return None;
         }
         let first = records.first()?;
-        let site = (first.caller_body, first.call_block, first.invocation);
-        if records
-            .iter()
-            .any(|r| (r.caller_body, r.call_block, r.invocation) != site || r.eliminated_note().is_none())
-        {
+        let site = (
+            first.caller_body,
+            first.caller_entry,
+            first.call_block,
+            first.invocation,
+            first.target,
+            first.claim.as_str(),
+            first.observer.as_str(),
+            first.scope,
+        );
+        if records.iter().any(|r| {
+            (
+                r.caller_body,
+                r.caller_entry,
+                r.call_block,
+                r.invocation,
+                r.target,
+                r.claim.as_str(),
+                r.observer.as_str(),
+                r.scope,
+            ) != site
+                || r.eliminated_note().is_none()
+        }) {
             return None;
         }
         let mut premises: Vec<String> = records.iter().flat_map(|r| r.premises.iter().cloned()).collect();
@@ -156,6 +218,51 @@ impl CheckedApplicationProjection {
         let mut note = first.eliminated_note()?;
         note.premises = premises;
         Some(note)
+    }
+
+    /// Project verified, site-keyed elimination notes from a completed run's
+    /// [`EliminationTelemetry`]. Emits notes **only** when `proof_succeeded` is
+    /// `true`, the caller matches `caller_entry`, and the exact site had zero
+    /// original-body activations, zero refusals, and zero residual complements.
+    pub fn site_receipt_annotations_from_telemetry(
+        telemetry: &EliminationTelemetry,
+        caller_body: BodyId,
+        caller_entry: Address,
+        claim: impl Into<String>,
+        scope: ConclusionScope,
+        proof_succeeded: bool,
+    ) -> Vec<EliminatedSiteNote> {
+        if !proof_succeeded {
+            return Vec::new();
+        }
+        let claim = claim.into();
+        let mut grouped: BTreeMap<(Address, BlockId, Address), Vec<Self>> = BTreeMap::new();
+        for rec in &telemetry.applications {
+            if rec.caller_entry() != caller_entry {
+                continue;
+            }
+            let proj = Self::from_application_record(
+                rec,
+                Some(caller_body),
+                None,
+                claim.clone(),
+                scope,
+                None,
+                proof_succeeded,
+            );
+            grouped
+                .entry((rec.caller_entry(), rec.call_block(), rec.invocation()))
+                .or_default()
+                .push(proj);
+        }
+        let mut out = Vec::new();
+        for ((site_caller, call_block, _), records) in grouped {
+            let unrecorded = telemetry.site_had_original_or_refusal(site_caller, call_block);
+            if let Some(note) = Self::eliminated_note_for_site(&records, unrecorded) {
+                out.push(note);
+            }
+        }
+        out
     }
 }
 
@@ -215,6 +322,20 @@ mod tests {
         residual.residual_complement = Some("guard_complement".into());
         assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), residual], false).is_none());
         assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim.clone()], true).is_none());
+        let mut other_claim = elim.clone();
+        other_claim.claim = "different_claim".into();
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), other_claim], false).is_none());
+        let mut other_scope = elim.clone();
+        other_scope.scope = ConclusionScope::LiftedCfg;
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), other_scope], false).is_none());
+        let mut other_observer = elim.clone();
+        other_observer.observer = "flat64".into();
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), other_observer], false).is_none());
         assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim], false).is_some());
+        assert_eq!(format_guard_status(GuardStatus::AlwaysSatisfied), "always_satisfied");
+        assert_eq!(format_termination(Termination::Total), "total");
+        assert_eq!(format_observer(AddressRule::GbaPhysical), "gba_physical");
+        assert_eq!(format_footprint(&ByteFootprint::Empty), "empty");
+        assert_eq!(format_write_effect(&WriteEffect::Preserve), "preserve");
     }
 }

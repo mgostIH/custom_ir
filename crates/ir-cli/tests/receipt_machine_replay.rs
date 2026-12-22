@@ -975,5 +975,44 @@ fn x86_two_calls_with_canonical_traps_and_scratch_clobber_eliminate_both() -> Re
     assert_eq!(t_b.projected_callee_activations, 2, "{t_b:?}");
     assert_eq!(t_b.eliminated_callee_activations, 2, "{t_b:?}");
     assert!(t_b.elimination_refusals.is_empty(), "{t_b:?}");
+    assert_eq!(t_b.applications.len(), 2, "{t_b:?}");
+    assert_eq!(t_a.site_original_activations.values().sum::<u64>(), 2, "{t_a:?}");
+    assert_eq!(t_a.site_refusals.values().flat_map(|m| m.values()).sum::<u64>(), 2, "{t_a:?}");
+
+    // End-to-end site-keyed projection: ir-sat -> ir-workbench -> ir-report.
+    let caller_body_id = ir_analysis::CanonicalBody::standalone(
+        ps[0].entry(),
+        ir_passes::VerifiedBody::canonical(
+            ps[0].original().function().clone(),
+            ir_core::provenance::Provenance::new(),
+        )?,
+    ).id();
+    let notes_a = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+        &t_a, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, true,
+    );
+    assert!(notes_a.is_empty(), "force_original must emit zero elimination annotations");
+    let notes_b = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+        &t_b, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, true,
+    );
+    assert_eq!(notes_b.len(), 2, "{notes_b:?}");
+    for note in &notes_b {
+        assert_eq!(note.observer, "x86_canonical48");
+        assert_eq!(note.termination, "total");
+        assert_eq!(note.reads, "bounded(1)");
+        assert_eq!(note.writes, "preserve");
+        assert!(note.guard_status == "always_satisfied" || note.guard_status == "guarded", "{note:?}");
+    }
+    // Non-proved / inconclusive verdict emits zero annotations even when applications exist.
+    let notes_inc = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+        &t_b, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, false,
+    );
+    assert!(notes_inc.is_empty(), "inconclusive run must emit zero annotations");
+    // Synthesizing a refusal on one site suppresses only that site.
+    let mut t_mixed = t_b.clone();
+    t_mixed.record_site_refusal(t_b.applications[0].caller_entry(), t_b.applications[0].call_block(), "live_clobber");
+    let notes_mixed = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+        &t_mixed, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, true,
+    );
+    assert_eq!(notes_mixed.len(), 1, "refused site must be suppressed while clean site survives: {notes_mixed:?}");
     Ok(())
 }

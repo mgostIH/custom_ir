@@ -1854,7 +1854,7 @@ impl<'a> Engine<'a> {
                         .as_ref()
                         .map_or_else(|| plan.root(), |inv| inv.binding.program.entry());
                     let Some(binding) = plan.site(at, BlockId(block as u32)) else {
-                        self.telemetry.record_refusal("unbound_site");
+                        self.telemetry.record_site_refusal(at, BlockId(block as u32), "unbound_site");
                         result.calls.push((owner, Site::Term(BlockId(block as u32)), state.path));
                         continue;
                     };
@@ -1907,16 +1907,17 @@ impl<'a> Engine<'a> {
                     let demand = live.as_ref().map_or(&empty, |l| &l[continuation.block.0 as usize]);
                     let mut guarded = false;
                     if self.open {
-                        self.telemetry.record_refusal("open_watch");
+                        self.telemetry.record_site_refusal(at, id.1, "open_watch");
                     } else if limits.force_original {
-                        self.telemetry.record_refusal("force_original");
+                        self.telemetry.record_site_refusal(at, id.1, "force_original");
                     } else if let Some(planning) = &self.planning {
                         if planning.rejected.contains(&id) {
+                            self.telemetry.record_site_refusal(at, id.1, "rejected");
                             guarded = true;
                         } else {
                             let snapshot = crate::receipt::Snapshot { regs: &state.registers, ram: state.memory, path: state.path };
                             match plan.authorize(at, id.1, snapshot, demand, c) {
-                                Err(reason) => self.telemetry.record_refusal(reason),
+                                Err(reason) => self.telemetry.record_site_refusal(at, id.1, reason),
                                 Ok(e) => {
                                     if let Some(projection) = self.project_call(e, id, &mut result)? {
                                         projection.commit(&mut self.s, &mut state);
@@ -1926,7 +1927,7 @@ impl<'a> Engine<'a> {
                                         self.spend(work)?;
                                         continue;
                                     }
-                                    self.telemetry.record_refusal("false_guard");
+                                    self.telemetry.record_site_refusal(at, id.1, "false_guard");
                                     guarded = true;
                                 }
                             }
@@ -1948,7 +1949,7 @@ impl<'a> Engine<'a> {
                     )?;
                     if protect { self.protected.pop(); }
                     if *remaining < initial_budget {
-                        self.telemetry.original_callee_activations += 1;
+                        self.telemetry.record_site_original_activation(at, id.1);
                         self.telemetry.guarded_original_activations += u64::from(guarded);
                     }
                     paths.clipped = self.s.or2(paths.clipped, nested.clipped);

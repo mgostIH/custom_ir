@@ -4,8 +4,64 @@ use std::collections::BTreeMap;
 use ir_analysis::{frame::FrameContract, view::{IrView, PreparedFunction, PreparedModule}};
 use ir_core::provenance::Address;
 use ir_passes::ReadOnlyImage;
-use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness};
+use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness, ProofSource, ProofValidity, SiteReceiptAnnotation};
 use ir_sat::{check::Scope, prune::{self, Budget}};
+
+/// Convert solver-neutral workbench [`EliminatedSiteNote`] values into
+/// dependency-free `ir-report` [`SiteReceiptAnnotation`] records.
+#[allow(dead_code, reason = "wired by proof-backed inspection callers and integration tests")]
+pub(crate) fn site_receipt_annotations(
+    notes: Vec<ir_workbench::claim::EliminatedSiteNote>,
+) -> Vec<SiteReceiptAnnotation> {
+    notes
+        .into_iter()
+        .map(|n| SiteReceiptAnnotation {
+            call_block: n.call_block,
+            invocation: n.invocation,
+            source: ProofSource::SatSmt,
+            scope: Some(n.scope.as_str().to_owned()),
+            observer: n.observer,
+            validity: if n.premises.is_empty() {
+                ProofValidity::Valid
+            } else {
+                ProofValidity::Conditional
+            },
+            premises: n.premises,
+            completeness: ProofCompleteness::Complete,
+            guard_status: n.guard_status,
+            termination: n.termination,
+            reads: n.reads,
+            writes: n.writes,
+            original_used: false,
+        })
+        .collect()
+}
+
+/// Attach verified site-receipt elimination annotations to `proofs[entry]` only
+/// when `body_id` matches the exact analyzed body.
+#[allow(dead_code, reason = "wired by proof-backed inspection callers and integration tests")]
+pub(crate) fn attach_receipt_annotations(
+    proofs: &mut BTreeMap<Address, FunctionProofs>,
+    entry: Address,
+    body_id: ir_analysis::body::BodyId,
+    notes: Vec<ir_workbench::claim::EliminatedSiteNote>,
+) {
+    let converted = site_receipt_annotations(notes);
+    if converted.is_empty() {
+        return;
+    }
+    let slot = proofs.entry(entry).or_insert_with(|| FunctionProofs {
+        subject_entry: Some(entry),
+        body_id: Some(body_id),
+        authority: ProofAuthority::sat_smt(Some("receipt_elimination".into()), ProofCompleteness::Complete, Vec::new()),
+        constants: BTreeMap::new(),
+        branches: Vec::new(),
+        site_receipts: Vec::new(),
+    });
+    if slot.subject_entry == Some(entry) && slot.body_id == Some(body_id) {
+        slot.site_receipts.extend(converted);
+    }
+}
 
 #[allow(clippy::too_many_arguments, reason = "view contract and MXCSR premise for presentation pruning")]
 pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_>, view: IrView,

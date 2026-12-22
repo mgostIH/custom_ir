@@ -481,6 +481,16 @@ pub enum ConclusionScope {
     OriginalBodyReplay,
 }
 
+impl ConclusionScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::LiftedCfg => "lifted_cfg",
+            Self::OriginalBodyReplay => "original_body_replay",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConclusionStatus {
