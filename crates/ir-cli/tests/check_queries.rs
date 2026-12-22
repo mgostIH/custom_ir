@@ -287,7 +287,7 @@ next:
 done:
     ret
 }");
-    let note = "0 local sites; 2 un-inlined calls — use --inline-depth or inspect callees for transitive effects";
+    let note = "0 local sites; 2 un-inlined calls — inspect callees for transitive effects (or pass --inline-depth N on --real)";
     for selector in ["trap", "device", "indirect"] {
         let text = fixture.check(&["--sink", selector], 0);
         assert_eq!(text.matches(note).count(), 1, "{text}");

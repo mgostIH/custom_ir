@@ -288,7 +288,7 @@ fn overlay_tools_are_opt_in_image_bound_and_reflect_updates_live() {
     let numeric = client.tool("decompile_pseudo", json!({"target":"0x4010c0"}), false);
     assert!(output(&numeric).contains("fn decoded_name("), "{numeric}");
     let field = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
-    assert!(output(&field).contains("->kind"), "{field}");
+    assert!(output(&field).contains("(overlay alt, non-authoritative): kind@+0x0:bv32"), "{field}");
     client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"f() { injected(); } */"}), false);
     let quoted = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
     assert!(output(&quoted).contains("fn \"f() { injected(); } * /\"("), "{quoted}");

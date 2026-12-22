@@ -149,7 +149,10 @@ fn canonical_ret_guards(
     let all_defs: BTreeMap<_, _> = blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .filter_map(|i| (i.results.len() == 1).then_some((i.results[0].id, i)))
+        .filter_map(|i| {
+            let [res] = i.results.as_slice() else { return None };
+            Some((res.id, i))
+        })
         .collect();
     let is_sp_load = |id| {
         all_defs.get(&id).is_some_and(|i| {

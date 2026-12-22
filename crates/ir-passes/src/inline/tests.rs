@@ -209,7 +209,7 @@ fn discharge_return_guards_folds_intact_slot_and_retains_clobbered_slot() -> Res
         %slot: bv32 = add %sp, 0xfffffffc:bv32
         %lr: bv32 = read_reg[14, bv32]
         write_mem[bv32, le, align=1] %slot, %lr
-        trap arch(1)
+        trap[1]
         %ret: bv32 = read_mem[bv32, le, align=1] %slot
         %t: bv1 = extract[0, bv1] %ret
         %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
