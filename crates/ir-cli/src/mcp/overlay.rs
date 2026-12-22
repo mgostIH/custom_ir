@@ -4,7 +4,6 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 use ir_analysis::Pc;
 use ir_index::{WorkspaceSession, overlay::{
     Overlay, OverlayProvenance, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
-    stores::{hypotheses_path, read_hypotheses_optional},
 }};
 use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, Revision};
 use serde::Deserialize;
@@ -35,9 +34,23 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let UndoArgs { expected_revision } = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
-        let next = tx::undo(&path, expected_revision.map(Revision)).map_err(invalid)?;
-        context.overlay.value = Some(Overlay::read(&path).map_err(invalid)?);
-        context.overlay.hypotheses = read_hypotheses_optional(&hypotheses_path(&path)).map_err(invalid)?;
+        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
+        let retained_rev = Revision(current.revision);
+        if let Some(want) = expected_revision
+            && want != retained_rev.get()
+        {
+            return Err(invalid(format!(
+                "stale presentation revision: expected {want}, retained session has {}",
+                retained_rev.get()
+            )));
+        }
+        let expected_sha1 = current.image_sha1.clone();
+        let expected_base = current.image_base;
+        let next = tx::undo_checked(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
+            .map_err(invalid)?;
+        let (ov, hyps) = tx::read_consistent(&path, Some(&expected_sha1), expected_base).map_err(invalid)?;
+        context.overlay.value = Some(ov.ok_or_else(|| invalid("overlay missing after undo"))?);
+        context.overlay.hypotheses = hyps;
         return Ok(writeln!(context.out, "undone to revision {}", next.get()).map_err(|e| e.to_string()));
     }
     let image = context.bound.map(|bound| bound.image);
@@ -137,8 +150,9 @@ impl State {
         };
         tx::commit(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
-        self.value = Some(Overlay::read(&path).map_err(invalid)?);
-        self.hypotheses = read_hypotheses_optional(&hypotheses_path(&path)).map_err(invalid)?;
+        let (ov, hyps) = tx::read_consistent(&path, Some(&expected_sha1), expected_base).map_err(invalid)?;
+        self.value = Some(ov.ok_or_else(|| invalid("overlay missing after commit"))?);
+        self.hypotheses = hyps;
         Ok(())
     }
 }

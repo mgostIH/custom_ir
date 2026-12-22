@@ -186,6 +186,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     if writable_overlay { capabilities = capabilities.with(Capability::WritableOverlay); }
     if allow_live_runtime { capabilities = capabilities.with(Capability::LiveRuntime); }
+    let project_overlay_path = project.map(|p| p.join("overlay.json"));
     let options = OpenOptions { capabilities, input: project.map(Package::Project), mxcsr: assume_default_mxcsr,
         index, overlay: overlay_path.as_deref().map(Path::new) };
     WorkspaceGeneration::open(image, source, options, |generation, sessions| {
@@ -203,13 +204,25 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             (None, None, None) => None,
         };
         let mut active = archive.map(Active::new).transpose()?;
-        let hypotheses = match overlay_path.as_deref() {
-            Some(path) => ir_index::overlay::read_hypotheses_optional(
-                &ir_index::overlay::stores::hypotheses_path(Path::new(path)),
-            )?,
-            None => Vec::new(),
+        let overlay_source = sessions.overlay_output.clone()
+            .or_else(|| overlay_path.as_deref().map(std::path::PathBuf::from))
+            .or_else(|| project_overlay_path.clone());
+        let (overlay_val, hypotheses) = match overlay_source.as_deref() {
+            Some(path) if writable_overlay => {
+                let want_sha1 = image.map(|i| i.digest());
+                let want_base = image.map(|i| i.load_base());
+                let (ov, hyps) = ir_workbench::workspace::tx::read_consistent(path, want_sha1, want_base)?;
+                (ov.or(sessions.overlay), hyps)
+            }
+            Some(path) => (
+                sessions.overlay,
+                ir_index::overlay::read_hypotheses_optional(
+                    &ir_index::overlay::stores::hypotheses_path(path),
+                )?,
+            ),
+            None => (sessions.overlay, Vec::new()),
         };
-        let mut overlay = overlay::State { value: sessions.overlay, hypotheses, output: sessions.overlay_output };
+        let mut overlay = overlay::State { value: overlay_val, hypotheses, output: sessions.overlay_output };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });

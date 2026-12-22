@@ -88,19 +88,22 @@ impl AnchoredLocal {
             return Err("invalid anchored local enum_ref".into());
         }
         if let Some(body) = &self.body_id
-            && !named(body)
+            && (body.is_empty() || !body.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err("invalid anchored local body_id".into());
+            return Err("invalid anchored local body_id (expected hex digest)".into());
         }
         match &self.anchor {
             LocalAnchor::Frame(frame) => {
                 if frame.width_bits == 0 || !frame.width_bits.is_multiple_of(8) {
                     return Err("frame anchor width_bits must be a positive multiple of 8".into());
                 }
+                let byte_width = i64::from(frame.width_bits / 8);
+                let min_end = frame.entry_sp_offset.checked_add(byte_width)
+                    .ok_or("frame anchor extent overflow")?;
                 if let Some(end) = frame.scope_end_offset
-                    && end < frame.entry_sp_offset
+                    && end < min_end
                 {
-                    return Err("frame anchor scope_end_offset precedes entry_sp_offset".into());
+                    return Err("frame anchor scope_end_offset is smaller than slot extent".into());
                 }
             }
             LocalAnchor::MachineOrigin(origin) => {
@@ -203,11 +206,12 @@ pub fn resolve_local_anchor<'a>(
         }
     }
 
-    // 2. Display-only unique machine-origin / geometric remap.
+    // 2. Display-only unique machine-origin / geometric remap within the active body
+    // (never remap a candidate from an unrelated body when active_body_id is known).
     let matches: Vec<_> = candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| matches_geom(c))
+        .filter(|(_, c)| active_body_id.is_none_or(|active| c.body_id == active) && matches_geom(c))
         .collect();
     match matches.as_slice() {
         [] => {

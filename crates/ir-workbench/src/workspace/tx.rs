@@ -154,6 +154,7 @@ struct StagedTarget {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct CommitManifest {
+    overlay_name: String,
     before_revision: u64,
     after_revision: u64,
     files: Vec<StagedTarget>,
@@ -171,6 +172,10 @@ struct StoreSnapshot {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct JournalEntry {
+    overlay_name: String,
+    image_sha1: String,
+    #[serde(default)]
+    image_base: Option<u64>,
     before_revision: u64,
     after_revision: u64,
     before: Vec<StoreSnapshot>,
@@ -208,16 +213,73 @@ impl StoreState {
     }
 
     fn overlay_name(&self) -> Result<String, String> {
-        self.overlay_path
+        let name = self.overlay_path
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_owned)
-            .ok_or_else(|| format!("invalid overlay filename: {}", self.overlay_path.display()))
+            .ok_or_else(|| format!("invalid overlay filename: {}", self.overlay_path.display()))?;
+        if matches!(name.as_str(), LOCK_FILE | COMMIT_FILE | JOURNAL_FILE | "hypotheses.jsonl" | "assumptions.jsonl")
+            || name.starts_with(".stage-")
+            || name.contains(['/', '\\'])
+            || name == "."
+            || name == ".."
+        {
+            return Err(format!("reserved or invalid overlay filename: {name:?}"));
+        }
+        Ok(name)
+    }
+
+    fn is_owned_target(&self, name: &str) -> Result<bool, String> {
+        let overlay = self.overlay_name()?;
+        Ok(name == overlay || name == "hypotheses.jsonl" || name == "assumptions.jsonl" || name == JOURNAL_FILE)
+    }
+
+    fn is_owned_stage(&self, name: &str, rev: u64) -> Result<bool, String> {
+        let prefix = format!(".stage-{rev}-");
+        let Some(rest) = name.strip_prefix(&prefix) else { return Ok(false); };
+        self.is_owned_target(rest)
+    }
+
+    fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(format!("{}: refusing symlink in presentation workspace", path.display()))
+            }
+            Ok(meta) if !meta.is_file() => {
+                Err(format!("{}: expected a regular file", path.display()))
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn check_owned_paths(&self) -> Result<(), String> {
+        Self::ensure_not_symlink(&self.overlay_path)?;
+        Self::ensure_not_symlink(&self.hyp_path)?;
+        Self::ensure_not_symlink(&self.asm_path)?;
+        Self::ensure_not_symlink(&self.parent.join(JOURNAL_FILE))?;
+        Self::ensure_not_symlink(&self.parent.join(COMMIT_FILE))?;
+        Ok(())
+    }
+
+    fn check_journal_owner(&self, journal: &[JournalEntry]) -> Result<(), String> {
+        let overlay_name = self.overlay_name()?;
+        if let Some(foreign) = journal.iter().find(|e| e.overlay_name != overlay_name) {
+            return Err(format!(
+                "presentation directory {} is owned by overlay {:?}, not {:?}",
+                self.parent.display(),
+                foreign.overlay_name,
+                overlay_name
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<LockGuard, String> {
         fs::create_dir_all(&self.parent).map_err(|e| format!("{}: {e}", self.parent.display()))?;
         let lock_path = self.parent.join(LOCK_FILE);
+        Self::ensure_not_symlink(&lock_path)?;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -239,44 +301,96 @@ impl StoreState {
         }
     }
 
+    fn ensure_no_pending_commit(&self) -> Result<(), String> {
+        let commit_path = self.parent.join(COMMIT_FILE);
+        Self::ensure_not_symlink(&commit_path)?;
+        if commit_path.exists() {
+            return Err(format!(
+                "{}: incomplete presentation transaction present; run recovery or retry write",
+                commit_path.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn recover_locked(&self) -> Result<bool, String> {
+        self.check_owned_paths()?;
         let commit_path = self.parent.join(COMMIT_FILE);
         if !commit_path.exists() {
-            cleanup_stages(&self.parent);
             return Ok(false);
         }
         let raw = fs::read(&commit_path).map_err(|e| format!("{}: {e}", commit_path.display()))?;
-        let manifest: CommitManifest = match serde_json::from_slice(&raw) {
-            Ok(m) => m,
-            Err(_) => {
-                let _ = fs::remove_file(&commit_path);
-                cleanup_stages(&self.parent);
-                sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
-                return Ok(true);
+        let manifest: CommitManifest = serde_json::from_slice(&raw)
+            .map_err(|e| format!("{}: corrupt commit manifest (preserved for inspection): {e}", commit_path.display()))?;
+        let overlay_name = self.overlay_name()?;
+        if manifest.overlay_name != overlay_name {
+            return Err(format!(
+                "{}: pending commit manifest belongs to overlay {:?}, not {:?}",
+                commit_path.display(),
+                manifest.overlay_name,
+                overlay_name
+            ));
+        }
+        for f in &manifest.files {
+            if !self.is_owned_target(&f.target_name)? {
+                return Err(format!("recovery refused unowned target {:?}", f.target_name));
             }
-        };
-        let all_valid = manifest.files.iter().all(|f| {
-            let p = self.parent.join(&f.stage_name);
-            fs::read(&p).ok().is_some_and(|b| hex_sha1(&b) == f.sha1)
-        });
-        if all_valid {
-            for f in &manifest.files {
-                let src = self.parent.join(&f.stage_name);
-                let dst = self.parent.join(&f.target_name);
-                fs::rename(&src, &dst).map_err(|e| format!("recover {} -> {}: {e}", src.display(), dst.display()))?;
+            if !self.is_owned_stage(&f.stage_name, manifest.after_revision)? {
+                return Err(format!("recovery refused unowned stage {:?}", f.stage_name));
             }
-            for target in &manifest.remove_targets {
-                let dst = self.parent.join(target);
-                match fs::remove_file(&dst) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("recover remove {}: {e}", dst.display())),
-                }
+            Self::ensure_not_symlink(&self.parent.join(&f.stage_name))?;
+            Self::ensure_not_symlink(&self.parent.join(&f.target_name))?;
+        }
+        for target in &manifest.remove_targets {
+            if !self.is_owned_target(target)? {
+                return Err(format!("recovery refused unowned removal target {target:?}"));
             }
-            sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
+            Self::ensure_not_symlink(&self.parent.join(target))?;
+        }
+        // Verify every file is either already installed with the expected digest
+        // or still staged with the expected digest. Preserve manifest & stages
+        // on any inconsistency so recovery never tears a committed transaction.
+        let mut to_install = Vec::new();
+        for f in &manifest.files {
+            let src = self.parent.join(&f.stage_name);
+            let dst = self.parent.join(&f.target_name);
+            let dst_ok = read_regular_optional_bytes(&dst)?
+                .is_some_and(|b| hex_sha1(&b) == f.sha1);
+            if dst_ok {
+                continue;
+            }
+            let src_ok = read_regular_optional_bytes(&src)?
+                .is_some_and(|b| hex_sha1(&b) == f.sha1);
+            if !src_ok {
+                return Err(format!(
+                    "recovery inconsistency for {} (stage {} missing or checksum mismatch); recovery state preserved",
+                    f.target_name, f.stage_name
+                ));
+            }
+            to_install.push((src, dst));
+        }
+        for (src, dst) in to_install {
+            fs::rename(&src, &dst).map_err(|e| format!("recover {} -> {}: {e}", src.display(), dst.display()))?;
+        }
+        for target in &manifest.remove_targets {
+            let dst = self.parent.join(target);
+            match fs::remove_file(&dst) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("recover remove {}: {e}", dst.display())),
+            }
+        }
+        sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
+        // Remove only the stages named by this verified manifest.
+        for f in &manifest.files {
+            let src = self.parent.join(&f.stage_name);
+            match fs::remove_file(&src) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("recover cleanup {}: {e}", src.display())),
+            }
         }
         fs::remove_file(&commit_path).map_err(|e| format!("{}: {e}", commit_path.display()))?;
-        cleanup_stages(&self.parent);
         sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -303,6 +417,7 @@ impl StoreState {
 
     fn read_journal(&self) -> Result<Vec<JournalEntry>, String> {
         let path = self.parent.join(JOURNAL_FILE);
+        Self::ensure_not_symlink(&path)?;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -335,11 +450,17 @@ impl StoreState {
         remove_targets: Vec<String>,
         fault: Option<CommitFault>,
     ) -> Result<(), String> {
+        let overlay_name = self.overlay_name()?;
+        let base_mode = target_file_mode(&self.overlay_path);
         let mut files = Vec::with_capacity(staged_items.len());
         for (target_name, bytes) in staged_items {
+            if !self.is_owned_target(&target_name)? {
+                return Err(format!("refusing to stage unowned target {target_name:?}"));
+            }
             let stage_name = format!(".stage-{after_revision}-{target_name}");
             let stage_path = self.parent.join(&stage_name);
-            write_synced_file(&stage_path, &bytes)?;
+            let mode = target_file_mode(&self.parent.join(&target_name)).or(base_mode);
+            write_synced_stage_file(&stage_path, &bytes, mode)?;
             files.push(StagedTarget {
                 stage_name,
                 target_name,
@@ -351,6 +472,7 @@ impl StoreState {
             return Err("injected crash before commit point".into());
         }
         let manifest = CommitManifest {
+            overlay_name,
             before_revision,
             after_revision,
             files: files.clone(),
@@ -358,7 +480,7 @@ impl StoreState {
         };
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
         let commit_tmp = self.parent.join(format!(".stage-commit-{after_revision}"));
-        write_synced_file(&commit_tmp, &manifest_bytes)?;
+        write_synced_stage_file(&commit_tmp, &manifest_bytes, base_mode)?;
         let commit_path = self.parent.join(COMMIT_FILE);
         fs::rename(&commit_tmp, &commit_path).map_err(|e| format!("{}: {e}", commit_path.display()))?;
         sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
@@ -384,6 +506,27 @@ impl StoreState {
         sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Read a consistent `(overlay, hypotheses)` pair under the exclusive lock,
+/// recovering any committed transaction first and validating optional identity.
+pub fn read_consistent(
+    overlay_path: &Path,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    let _lock = store.lock()?;
+    store.recover_locked()?;
+    let ov = Overlay::read_optional(&store.overlay_path)?;
+    if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
+        o.check_image(sha1, false)?;
+    }
+    if let (Some(o), Some(base)) = (&ov, expected_base) {
+        o.check_base(Some(base))?;
+    }
+    let hyps = read_hypotheses_optional(&store.hyp_path)?;
+    Ok((ov, hyps))
 }
 
 /// Recover any incomplete transaction from a prior crash under exclusive lock.
@@ -415,8 +558,9 @@ pub fn preview(
 ) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
-    store.recover_locked()?;
-    let (mut overlay, mut hyps, mut asms, _) = store.load_live(expected_sha1, expected_base)?;
+    store.check_owned_paths()?;
+    store.ensure_no_pending_commit()?;
+    let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, expected_base)?;
     if let Some(want) = expected_revision
         && Revision(overlay.revision) != want
     {
@@ -426,7 +570,8 @@ pub fn preview(
             overlay.revision
         ));
     }
-    let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, policy, ops)?;
+    let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, existed, policy, ops)?;
+    overlay.canonicalize()?;
     Ok(report)
 }
 
@@ -462,6 +607,8 @@ pub fn commit_with_fault(
     let asm_name = "assumptions.jsonl".to_owned();
 
     let (mut overlay, mut hyps, mut asms, overlay_existed) = store.load_live(expected_sha1, expected_base)?;
+    let mut journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
     let before_rev = Revision(overlay.revision);
     if let Some(want) = expected_revision
         && before_rev != want
@@ -482,7 +629,7 @@ pub fn commit_with_fault(
     let before_asm_bytes = read_optional_bytes(&store.asm_path)?;
 
     let (ov_changed, hyp_changed, asm_changed, mut report) =
-        apply_ops(&mut overlay, &mut hyps, &mut asms, policy, ops)?;
+        apply_ops(&mut overlay, &mut hyps, &mut asms, overlay_existed, policy, ops)?;
     if !ov_changed && !hyp_changed && !asm_changed {
         return Ok(CommitResult {
             revision: before_rev,
@@ -528,8 +675,10 @@ pub fn commit_with_fault(
         staged.push((asm_name, bytes));
     }
 
-    let mut journal = store.read_journal()?;
     journal.push(JournalEntry {
+        overlay_name: store.overlay_name()?,
+        image_sha1: overlay.image_sha1.clone(),
+        image_base: overlay.image_base,
         before_revision: before_rev.get(),
         after_revision: next_rev.get(),
         before: before_snaps,
@@ -549,15 +698,45 @@ pub fn commit_with_fault(
 /// Conflict-aware undo of the latest committed transaction.
 /// Refuses cleanly if any store touched by that transaction changed afterward.
 pub fn undo(overlay_path: &Path, expected_revision: Option<Revision>) -> Result<Revision, String> {
+    undo_checked(overlay_path, expected_revision, None, None)
+}
+
+/// Like [`undo`], additionally verifying the overlay belongs to the expected
+/// image digest and base before publishing or returning success.
+pub fn undo_checked(
+    overlay_path: &Path,
+    expected_revision: Option<Revision>,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<Revision, String> {
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
 
+    let overlay_name = store.overlay_name()?;
     let mut journal = store.read_journal()?;
+    store.check_journal_owner(&journal)?;
     let Some(entry) = journal.pop() else {
         return Err("no presentation transaction to undo".into());
     };
+    if entry.overlay_name != overlay_name {
+        return Err(format!(
+            "cannot undo: journal entry belongs to overlay {:?}, not {:?}",
+            entry.overlay_name, overlay_name
+        ));
+    }
     let live_overlay = Overlay::read_optional(&store.overlay_path)?;
+    if let (Some(ov), Some(sha1)) = (&live_overlay, expected_sha1) {
+        ov.check_image(sha1, false)?;
+    }
+    if let (Some(ov), Some(base)) = (&live_overlay, expected_base) {
+        ov.check_base(Some(base))?;
+    }
+    if let Some(sha1) = expected_sha1
+        && !entry.image_sha1.eq_ignore_ascii_case(sha1)
+    {
+        return Err("cannot undo: journal entry image_sha1 does not match bound image".into());
+    }
     let live_rev = live_overlay.as_ref().map_or(Revision(0), |ov| Revision(ov.revision));
     if let Some(want) = expected_revision
         && live_rev != want
@@ -576,7 +755,11 @@ pub fn undo(overlay_path: &Path, expected_revision: Option<Revision>) -> Result<
         ));
     }
     for (name, want_sha1) in &entry.after_sha1 {
+        if !store.is_owned_target(name)? {
+            return Err(format!("undo refused unowned target {name:?}"));
+        }
         let path = store.parent.join(name);
+        StoreState::ensure_not_symlink(&path)?;
         let live_bytes = fs::read(&path).map_err(|e| format!("undo conflict checking {}: {e}", path.display()))?;
         if hex_sha1(&live_bytes) != *want_sha1 {
             return Err(format!(
@@ -587,15 +770,19 @@ pub fn undo(overlay_path: &Path, expected_revision: Option<Revision>) -> Result<
     }
 
     let next_rev = live_rev.next()?;
-    let overlay_name = store.overlay_name()?;
     let mut staged = Vec::new();
     let mut remove_targets = Vec::new();
     for snap in &entry.before {
+        if !store.is_owned_target(&snap.name)? {
+            return Err(format!("undo refused unowned snapshot target {:?}", snap.name));
+        }
         if !snap.existed {
             if snap.name == overlay_name {
-                // Keep overlay.json present with a strictly monotonic revision.
-                let sha1 = live_overlay.as_ref().ok_or("missing live overlay during undo")?.image_sha1.clone();
-                let mut empty = Overlay::new(&sha1)?;
+                // Keep overlay.json present with a strictly monotonic revision and
+                // preserve its bound image_base so placement checks remain enforced.
+                let live = live_overlay.as_ref().ok_or("missing live overlay during undo")?;
+                let mut empty = Overlay::new(&live.image_sha1)?;
+                empty.image_base = live.image_base.or(entry.image_base);
                 empty.revision = next_rev.get();
                 staged.push((overlay_name.clone(), encode_overlay(&empty)?));
             } else {
@@ -609,9 +796,13 @@ pub fn undo(overlay_path: &Path, expected_revision: Option<Revision>) -> Result<
             restored.revision = next_rev.get();
             restored.canonicalize()?;
             bytes = encode_overlay(&restored)?;
-            // Keep multi-step undo coherent while preserving monotonic revisions
-            // and still rejecting any intervening external edit.
-            if let Some(prev) = journal.last_mut() {
+            // Only re-anchor the predecessor journal entry when the restored
+            // snapshot still matches what that predecessor actually wrote;
+            // never legitimize an intervening external edit between commits.
+            if let Some(prev) = journal.last_mut()
+                && prev.overlay_name == overlay_name
+                && prev.after_sha1.get(&overlay_name).is_some_and(|want| *want == snap.sha1)
+            {
                 prev.after_revision = next_rev.get();
                 prev.after_sha1.insert(overlay_name.clone(), hex_sha1(&bytes));
             }
@@ -636,11 +827,13 @@ pub struct WorkspaceStatus {
     pub undo_depth: usize,
 }
 
-/// Read a consistent snapshot of the durable presentation store status.
+/// Read a consistent snapshot of the durable presentation store status without
+/// modifying any files on disk.
 pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
-    store.recover_locked()?;
+    store.check_owned_paths()?;
+    store.ensure_no_pending_commit()?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
     let hyps = read_hypotheses_optional(&store.hyp_path)?;
     let asms = read_assumptions_optional(&store.asm_path)?;
@@ -664,7 +857,12 @@ pub fn migrate_v1_to_v2(overlay_path: &Path) -> Result<(usize, Revision), String
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    let journal = store.read_journal()?;
+    if !journal.is_empty() {
+        store.check_journal_owner(&journal)?;
+    }
 
+    StoreState::ensure_not_symlink(&store.overlay_path)?;
     let mut raw = Vec::new();
     File::open(&store.overlay_path)
         .map_err(|e| format!("{}: {e}", store.overlay_path.display()))?
@@ -681,6 +879,9 @@ pub fn migrate_v1_to_v2(overlay_path: &Path) -> Result<(usize, Revision), String
     if already_v2 {
         return Ok((0, Revision(overlay.revision)));
     }
+    if !journal.is_empty() {
+        return Err("cannot migrate Overlay v1 over a non-empty v2 undo journal".into());
+    }
 
     let before_rev = Revision(0);
     let next_rev = Revision(overlay.revision.max(1));
@@ -688,25 +889,28 @@ pub fn migrate_v1_to_v2(overlay_path: &Path) -> Result<(usize, Revision), String
     overlay.canonicalize()?;
 
     let overlay_name = store.overlay_name()?;
-    let hyp_name = store
-        .hyp_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("invalid hypotheses filename: {}", store.hyp_path.display()))?;
+    let hyp_name = "hypotheses.jsonl".to_owned();
     let mut staged = Vec::new();
     let overlay_bytes = encode_overlay(&overlay)?;
     staged.push((overlay_name, overlay_bytes));
 
-    let hyp_count = migrated_hyps.len();
+    let mut added_count = 0usize;
     if !migrated_hyps.is_empty() {
         let mut hyps = read_hypotheses_optional(&store.hyp_path)?;
-        let existing_ids: std::collections::BTreeSet<String> =
-            hyps.iter().map(|h| h.id.clone()).collect();
+        let by_id: BTreeMap<String, HypothesisRecord> =
+            hyps.iter().map(|h| (h.id.clone(), h.clone())).collect();
         for rec in migrated_hyps {
-            if !existing_ids.contains(&rec.id) {
-                hyps.push(rec);
+            if let Some(existing) = by_id.get(&rec.id) {
+                if existing != &rec {
+                    return Err(format!(
+                        "migration conflict: hypothesis {:?} already exists in hypotheses.jsonl with a different claim",
+                        rec.id
+                    ));
+                }
+                continue;
             }
+            hyps.push(rec);
+            added_count += 1;
         }
         hyps.sort_by(|a, b| a.id.cmp(&b.id));
         hyps.dedup_by(|a, b| a.id == b.id);
@@ -715,13 +919,14 @@ pub fn migrate_v1_to_v2(overlay_path: &Path) -> Result<(usize, Revision), String
     }
 
     store.publish_locked(before_rev.get(), next_rev.get(), staged, Vec::new(), None)?;
-    Ok((hyp_count, next_rev))
+    Ok((added_count, next_rev))
 }
 
 fn apply_ops(
     overlay: &mut Overlay,
     hyps: &mut Vec<HypothesisRecord>,
     asms: &mut Vec<AssumptionProposal>,
+    overlay_existed: bool,
     policy: ConflictPolicy,
     ops: &[EditOp],
 ) -> Result<(bool, bool, bool, PreviewReport), String> {
@@ -756,7 +961,7 @@ fn apply_ops(
                         ConflictPolicy::Replace => {}
                     }
                 }
-                if overlay.image_base != Some(*base) {
+                if overlay.image_base != Some(*base) || !overlay_existed {
                     overlay.image_base = Some(*base);
                     ov_changed = true;
                     report.applied.push("image_base".into());
@@ -781,7 +986,7 @@ fn apply_ops(
                             report.conflicts.push(msg.clone());
                             match policy {
                                 ConflictPolicy::Fail => return Err(msg),
-                                ConflictPolicy::Skip | ConflictPolicy::Merge => report.skipped.push(msg),
+                                ConflictPolicy::Skip | ConflictPolicy::Merge => report.skipped.push(format!("fn:{key}.local")),
                                 ConflictPolicy::Replace => {
                                     note.locals[pos] = incoming.clone();
                                     changed = true;
@@ -881,21 +1086,49 @@ fn apply_ops(
                 let mut cur = overlay.site_notes.get(key).cloned().unwrap_or_default();
                 let mut changed = false;
                 merge_stamped(format!("site:{key}.comment"), &mut cur.comment, &note.comment, policy, &mut report, &mut changed)?;
-                if note.decoded_string.is_some() && cur.decoded_string != note.decoded_string {
-                    cur.decoded_string.clone_from(&note.decoded_string);
-                    changed = true;
-                }
-                if note.decoded_utf16le.is_some() && cur.decoded_utf16le != note.decoded_utf16le {
-                    cur.decoded_utf16le.clone_from(&note.decoded_utf16le);
-                    changed = true;
-                }
-                if note.evaluated_bytes_hex.is_some() && cur.evaluated_bytes_hex != note.evaluated_bytes_hex {
-                    cur.evaluated_bytes_hex.clone_from(&note.evaluated_bytes_hex);
-                    changed = true;
-                }
-                if note.evaluated_provenance.is_some() && cur.evaluated_provenance != note.evaluated_provenance {
-                    cur.evaluated_provenance = note.evaluated_provenance;
-                    changed = true;
+                let incoming_eval = (
+                    note.decoded_string.as_ref(),
+                    note.decoded_utf16le.as_ref(),
+                    note.evaluated_bytes_hex.as_ref(),
+                    note.evaluated_provenance,
+                );
+                let has_incoming_eval = incoming_eval.0.is_some()
+                    || incoming_eval.1.is_some()
+                    || incoming_eval.2.is_some()
+                    || incoming_eval.3.is_some();
+                if has_incoming_eval {
+                    let cur_eval = (
+                        cur.decoded_string.as_ref(),
+                        cur.decoded_utf16le.as_ref(),
+                        cur.evaluated_bytes_hex.as_ref(),
+                        cur.evaluated_provenance,
+                    );
+                    let has_cur_eval = cur_eval.0.is_some()
+                        || cur_eval.1.is_some()
+                        || cur_eval.2.is_some()
+                        || cur_eval.3.is_some();
+                    if !has_cur_eval {
+                        cur.decoded_string.clone_from(&note.decoded_string);
+                        cur.decoded_utf16le.clone_from(&note.decoded_utf16le);
+                        cur.evaluated_bytes_hex.clone_from(&note.evaluated_bytes_hex);
+                        cur.evaluated_provenance = note.evaluated_provenance;
+                        changed = true;
+                    } else if cur_eval != incoming_eval {
+                        let label = format!("site:{key}.evaluated");
+                        let msg = format!("{label} conflict");
+                        report.conflicts.push(msg.clone());
+                        match policy {
+                            ConflictPolicy::Fail => return Err(msg),
+                            ConflictPolicy::Skip | ConflictPolicy::Merge => report.skipped.push(label),
+                            ConflictPolicy::Replace => {
+                                cur.decoded_string.clone_from(&note.decoded_string);
+                                cur.decoded_utf16le.clone_from(&note.decoded_utf16le);
+                                cur.evaluated_bytes_hex.clone_from(&note.evaluated_bytes_hex);
+                                cur.evaluated_provenance = note.evaluated_provenance;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
                 if changed {
                     overlay.site_notes.insert(key.clone(), cur);
@@ -1064,15 +1297,45 @@ fn encode_journal(entries: &[JournalEntry]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn write_synced_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
+fn target_file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn write_synced_stage_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+    StoreState::ensure_not_symlink(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode.unwrap_or(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     file.sync_all().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_regular_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    StoreState::ensure_not_symlink(path)?;
+    read_optional_bytes(path)
 }
 
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -1080,16 +1343,6 @@ fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-fn cleanup_stages(parent: &Path) {
-    let Ok(entries) = fs::read_dir(parent) else { return; };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".stage-") {
-            let _ = fs::remove_file(entry.path());
-        }
     }
 }
 

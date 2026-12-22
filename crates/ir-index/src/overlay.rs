@@ -700,19 +700,22 @@ mod tests {
     #[test]
     fn anchor_resolution_prefers_exact_body_and_orphans_on_ambiguity() {
         let anchor = AnchoredLocal {
-            body_id: Some("body-1".into()),
+            body_id: Some("a1b2".into()),
             anchor: LocalAnchor::Frame(FrameSlotAnchor { entry_sp_offset: -16, width_bits: 32, scope_end_offset: None }),
             name: Stamped::new("counter".into(), OverlayProvenance::Analyst),
             type_hint: None, enum_ref: None, comment: None,
         };
         let frame = Some(FrameSlotAnchor { entry_sp_offset: -16, width_bits: 32, scope_end_offset: None });
-        let exact = [SiteCandidate { body_id: "body-1", origin: None, frame, abi_reg: None,
+        let exact = [SiteCandidate { body_id: "a1b2", origin: None, frame, abi_reg: None,
             synthetic: false, overlapping_lifetime: false, ambiguous_derived: false, unsupported_realignment: false }];
-        assert_eq!(resolve_local_anchor(&anchor, Some("body-1"), &exact), (AnchorResolution::ExactBody, Some(0)));
-        assert_eq!(resolve_local_anchor(&anchor, Some("body-2"), &exact), (AnchorResolution::UniqueDisplayRemap, Some(0)));
-        let ambig = [exact[0], exact[0]];
-        assert_eq!(resolve_local_anchor(&anchor, Some("body-2"), &ambig), (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None));
+        assert_eq!(resolve_local_anchor(&anchor, Some("a1b2"), &exact), (AnchorResolution::ExactBody, Some(0)));
+        // Active body c3d4 must NEVER remap into a candidate belonging to unrelated body a1b2.
+        assert_eq!(resolve_local_anchor(&anchor, Some("c3d4"), &exact), (AnchorResolution::Orphaned(OrphanReason::NotFound), None));
+        let same_body_remap = [SiteCandidate { body_id: "c3d4", ..exact[0] }];
+        assert_eq!(resolve_local_anchor(&anchor, Some("c3d4"), &same_body_remap), (AnchorResolution::UniqueDisplayRemap, Some(0)));
+        let ambig = [same_body_remap[0], same_body_remap[0]];
+        assert_eq!(resolve_local_anchor(&anchor, Some("c3d4"), &ambig), (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None));
         let overlap = [SiteCandidate { overlapping_lifetime: true, ..exact[0] }];
-        assert_eq!(resolve_local_anchor(&anchor, Some("body-1"), &overlap), (AnchorResolution::Orphaned(OrphanReason::OverlappingLifetime), None));
+        assert_eq!(resolve_local_anchor(&anchor, Some("a1b2"), &overlap), (AnchorResolution::Orphaned(OrphanReason::OverlappingLifetime), None));
     }
 }

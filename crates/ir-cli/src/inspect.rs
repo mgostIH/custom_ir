@@ -532,7 +532,14 @@ pub(crate) fn write_overlay_notes(out: &mut impl Write, input: &Input<'_>, overl
     let mut header = false;
     let mut row = |args: std::fmt::Arguments<'_>| {
         if !std::mem::replace(&mut header, true) { writeln!(out, "  // Presentation overlay (not analysis evidence):")?; }
-        writeln!(out, "  // {args}")
+        let formatted = format!("{args}");
+        for line in formatted.lines() {
+            writeln!(out, "  // {line}")?;
+        }
+        if formatted.is_empty() {
+            writeln!(out, "  // ")?;
+        }
+        Ok::<(), std::io::Error>(())
     };
     for &entry in input.functions.keys().filter(|entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(entry))) {
         let entry = ir_analysis::Pc::from(entry);

@@ -220,12 +220,17 @@ fn read_jsonl_optional<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -
         Err(e) => return Err(error(&e)),
     }
     let file = File::open(path).map_err(|e| error(&e))?;
-    let reader = BufReader::new(file.take(MAX_OVERLAY_BYTES as u64 + 1));
+    let mut reader = BufReader::new(file.take(MAX_OVERLAY_BYTES as u64 + 1));
     let mut total = 0usize;
+    let mut line = String::new();
     let mut records = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| error(&e))?;
-        total = total.saturating_add(line.len() + 1);
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|e| error(&e))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
         if total > MAX_OVERLAY_BYTES {
             return Err(error(&format!("{label} store exceeds 16 MiB")));
         }
@@ -366,11 +371,56 @@ struct LegacyHypothesisV1 {
 /// Convert either an Overlay v1 or an already-migrated Overlay v2 document into
 /// canonical `(Overlay v2, Vec<HypothesisRecord>)` deterministically.
 /// Running this twice on its own output produces identical data (idempotent).
+/// Wrapper that rejects duplicate keys at any JSON object depth before Value collapse.
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = Value;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::from(v)) }
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::from(v)) }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+                serde_json::Number::from_f64(v).map(Value::Number).ok_or_else(|| serde::de::Error::custom("invalid JSON number"))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.to_owned())) }
+            fn visit_string<E>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
+            fn visit_none<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+            fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut arr = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictValue>()? {
+                    arr.push(elem.0);
+                }
+                Ok(Value::Array(arr))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut obj = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictValue>()? {
+                    if obj.insert(k.clone(), v.0).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate JSON key {k:?}")));
+                    }
+                }
+                Ok(Value::Object(obj))
+            }
+        }
+        deserializer.deserialize_any(StrictVisitor).map(Self)
+    }
+}
+
 pub fn migrate_v1_to_v2(bytes: &[u8]) -> Result<(Overlay, Vec<HypothesisRecord>), String> {
     if bytes.len() > MAX_OVERLAY_BYTES {
         return Err("overlay exceeds 16 MiB".into());
     }
-    let probe: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let probe: StrictValue = StrictValue::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    let probe = probe.0;
     let version = probe
         .get("overlay_version")
         .and_then(Value::as_u64)

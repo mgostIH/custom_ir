@@ -731,21 +731,25 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
             if expected not in text:
                 raise ValueError(f"versions.toml: receipt.{key} disagrees with {wire}")
     overlay = root / "crates/ir-index/src/overlay.rs"
-    if overlay.is_file() and "overlay" in versions:
+    if overlay.is_file():
+        if "overlay" not in versions:
+            raise ValueError("versions.toml: missing [overlay] version declaration")
         expected = f"pub const OVERLAY_VERSION: u32 = {versions['overlay']['version']};"
         if expected not in overlay.read_text(encoding="utf-8"):
             raise ValueError(f"versions.toml: overlay.version disagrees with {overlay}")
     stores = root / "crates/ir-index/src/overlay/stores.rs"
     if stores.is_file():
         text = stores.read_text(encoding="utf-8")
-        if "hypotheses" in versions:
-            expected = f"pub const HYPOTHESES_VERSION: u32 = {versions['hypotheses']['version']};"
-            if expected not in text:
-                raise ValueError(f"versions.toml: hypotheses.version disagrees with {stores}")
-        if "assumptions" in versions:
-            expected = f"pub const ASSUMPTIONS_VERSION: u32 = {versions['assumptions']['version']};"
-            if expected not in text:
-                raise ValueError(f"versions.toml: assumptions.version disagrees with {stores}")
+        if "hypotheses" not in versions:
+            raise ValueError("versions.toml: missing [hypotheses] version declaration")
+        expected = f"pub const HYPOTHESES_VERSION: u32 = {versions['hypotheses']['version']};"
+        if expected not in text:
+            raise ValueError(f"versions.toml: hypotheses.version disagrees with {stores}")
+        if "assumptions" not in versions:
+            raise ValueError("versions.toml: missing [assumptions] version declaration")
+        expected = f"pub const ASSUMPTIONS_VERSION: u32 = {versions['assumptions']['version']};"
+        if expected not in text:
+            raise ValueError(f"versions.toml: assumptions.version disagrees with {stores}")
 
 
 def check_query_only_graphs(root: Path, present: set[str]) -> None:

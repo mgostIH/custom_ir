@@ -394,8 +394,9 @@ fn observation_schema() -> Value {
     let text = |maximum| json!({"type": "string", "minLength": 1, "maxLength": maximum});
     let pc = text(challenge::MAX_PC_BYTES);
     let selected = |kind| json!({"type": "object", "additionalProperties": false,
-        "required": ["kind"], "oneOf": [{"required":["pc"]}, {"required":["record"]}],
-        "properties": {"kind": {"const": kind}, "pc": pc, "record": {"type": "integer", "minimum": 0}}});
+        "required": ["kind"], "oneOf": [{"required":["pc"]}, {"required":["record"]}, {"required":["id"]}],
+        "properties": {"kind": {"const": kind}, "pc": pc, "record": {"type": "integer", "minimum": 0},
+            "id": text(challenge::MAX_SOURCE_BYTES)}});
     json!({"oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["kind", "pc", "claim"],
             "properties": {"kind": {"const": "inline"}, "pc": pc, "claim": text(challenge::MAX_CLAIM_BYTES),
