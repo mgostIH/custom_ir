@@ -94,7 +94,19 @@ struct LiveSession {
     journal: EventJournal,
     retained: usize,
     probes: BTreeSet<u64>,
-    gba_boot_frames: Option<u32>,
+    gba_scope: Option<(u32, u64)>,
+}
+
+fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
+    json!({
+        "boot_frames": boot_frames,
+        "max_steps": max_steps,
+        "skip_bios": true,
+        "interrupts_suppressed": false,
+        "swi_suppressed_on_return": true,
+        "savestate_bound": false,
+        "rom_sha1": rom_sha1,
+    })
 }
 
 fn target_addr_json(loc: TargetAddr) -> Value {
@@ -226,7 +238,7 @@ impl SessionManager {
             None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
             Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux or gba")),
         };
-        let mut gba_boot_frames = None;
+        let mut gba_scope = None;
         let (process, op_timeout, image) = match backend {
             Backend::Linux => {
                 if request.max_steps.is_some() {
@@ -304,7 +316,7 @@ impl SessionManager {
                 if boot_frames > MAX_GBA_BOOT_FRAMES {
                     return Err(format!("boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"));
                 }
-                gba_boot_frames = Some(boot_frames);
+                gba_scope = Some((boot_frames, max_steps));
                 let timeout_ms = bounded(request.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
                 let op_timeout = Duration::from_millis(timeout_ms);
                 let deadline = Instant::now() + op_timeout;
@@ -353,7 +365,7 @@ impl SessionManager {
                 journal,
                 retained,
                 probes: BTreeSet::new(),
-                gba_boot_frames,
+                gba_scope,
             },
         );
         let mut resp = json!({
@@ -365,16 +377,8 @@ impl SessionManager {
             "objects": objects,
             "provenance": "Observed",
         });
-        if let (Some(boot_frames), Some(obj)) = (gba_boot_frames, resp.as_object_mut()) {
-            obj.insert(
-                "gba_scope".into(),
-                json!({
-                    "boot_frames": boot_frames,
-                    "interrupts_suppressed": false,
-                    "savestate_bound": false,
-                    "rom_sha1": contract.sha1.to_string(),
-                }),
-            );
+        if let (Some((boot_frames, max_steps)), Some(obj)) = (gba_scope, resp.as_object_mut()) {
+            obj.insert("gba_scope".into(), gba_scope_json(boot_frames, max_steps, &contract.sha1.to_string()));
         }
         Ok(resp)
     }
@@ -738,16 +742,8 @@ impl SessionManager {
         let selection = select(&session.journal, request).map_err(|e| e.to_string())?;
         let proposal = propose_attributed(selection, &session.image).map_err(|e| e.to_string())?;
         let mut out = crate::proof::render_proposal(&proposal, req.label)?;
-        if let (Some(boot_frames), Some(obj)) = (session.gba_boot_frames, out.as_object_mut()) {
-            obj.insert(
-                "gba_scope".into(),
-                json!({
-                    "boot_frames": boot_frames,
-                    "interrupts_suppressed": false,
-                    "savestate_bound": false,
-                    "rom_sha1": session.journal.contract().sha1.to_string(),
-                }),
-            );
+        if let (Some((boot_frames, max_steps)), Some(obj)) = (session.gba_scope, out.as_object_mut()) {
+            obj.insert("gba_scope".into(), gba_scope_json(boot_frames, max_steps, &session.journal.contract().sha1.to_string()));
         }
         Ok(out)
     }

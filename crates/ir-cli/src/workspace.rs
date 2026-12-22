@@ -81,7 +81,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 project_semantic_sha256,
                 accepted_premises,
                 schema_version: ir_index::CURRENT_SCHEMA_VERSION,
-                qidx_version: 15,
+                qidx_version: ir_index::QIDX_VERSION,
             };
             let plan = refresh::plan_refresh(&dir, &index, qidx.as_deref(), &inputs, presentation_revision)?;
             writeln!(out, "{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?)
@@ -162,6 +162,50 @@ pub(crate) fn project_semantic_digest(project: Option<&Path>) -> Result<String, 
     let Some(path) = project else {
         return Ok("none".into());
     };
-    let manifest = if path.is_dir() { path.join("project.json") } else { path.to_path_buf() };
-    refresh::file_sha256(&manifest)
+    let root = if path.is_dir() {
+        path
+    } else {
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+    };
+    let manifest = if path.is_dir() { path.join("manifest.json") } else { path.to_path_buf() };
+    let mut h = arch_common::sha256::Sha256::new();
+    h.update(b"custom-ir-project-semantic-v1\0");
+    h.update(refresh::file_sha256(&manifest)?.as_bytes());
+    h.update(b"\0");
+    let facts_dir = root.join("facts");
+    let facts_exists = match std::fs::symlink_metadata(&facts_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{}: refusing symlink facts directory", facts_dir.display()));
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(format!("{}: expected facts directory", facts_dir.display()));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", facts_dir.display())),
+    };
+    if facts_exists {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&facts_dir).map_err(|e| format!("{}: {e}", facts_dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", facts_dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                names.push(path);
+            }
+        }
+        names.sort();
+        for fact in names {
+            let fname = fact.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            h.update(fname.as_bytes());
+            h.update(b"=");
+            h.update(refresh::file_sha256(&fact)?.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for b in h.finish() {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }

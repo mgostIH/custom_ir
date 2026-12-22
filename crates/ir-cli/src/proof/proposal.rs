@@ -207,6 +207,18 @@ enum Format { #[serde(rename = "custom-ir-proof-propose-v2")] V2 }
 #[serde(rename_all = "snake_case")]
 enum Status { #[default] UntrustedProposal }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GbaScope {
+    pub boot_frames: u32,
+    pub max_steps: u64,
+    pub skip_bios: bool,
+    pub interrupts_suppressed: bool,
+    pub swi_suppressed_on_return: bool,
+    pub savestate_bound: bool,
+    pub rom_sha1: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProposeRequest {
@@ -220,7 +232,7 @@ pub(crate) struct ProposeRequest {
     #[serde(default)] excluded: Vec<Excluded>,
     completeness: Option<Coverage>, seed: Option<Seed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    gba_scope: Option<Value>,
+    gba_scope: Option<GbaScope>,
 }
 
 pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) -> Result<Value, String> {
@@ -302,10 +314,18 @@ impl ProposeRequest {
         let Some(image) = &self.image else {
             if self.candidate_spec_ir.is_none() || self.session.is_some() || self.branch.is_some() || self.interval.is_some()
                 || !self.ancestry.is_empty() || !self.dispatches.is_empty() || !self.excluded.is_empty() || self.seed.is_some()
-                || self.completeness.is_some() { return Err("dynamic proposal requires image and lineage".into()); }
+                || self.completeness.is_some() || self.gba_scope.is_some() { return Err("dynamic proposal requires image and lineage".into()); }
             return Ok(());
         };
         let contract = image.contract()?;
+        if let Some(scope) = &self.gba_scope {
+            if contract.target != MachineTarget::GBA {
+                return Err("gba_scope is valid only for GBA proposals".into());
+            }
+            if scope.rom_sha1 != contract.sha1.to_string() {
+                return Err("gba_scope.rom_sha1 does not match proposal image sha1".into());
+            }
+        }
         let valid = |c: Coordinate| contract.placement.module_rva(c.addr).is_some()
             && contract.target.pc(ContextId(c.context), c.addr).is_ok_and(|at| at.address() == c.into());
         let interval = self.interval.as_ref().ok_or("missing execution interval")?;

@@ -578,7 +578,8 @@ pub(super) fn proof_propose(name: &str) -> Value {
             "candidate_spec_ir":{"type":["string","null"]},"label":{"type":["string","null"]},
             "image":{"type":["object","null"]},"session":{"type":["integer","null"]},"branch":{"type":["integer","null"]},
             "ancestry":{"type":"array"},"interval":{"type":["object","null"]},"dispatches":{"type":"array"},
-            "excluded":{"type":"array"},"completeness":{"type":["object","null"]},"seed":{"type":["object","null"]}}),
+            "excluded":{"type":"array"},"completeness":{"type":["object","null"]},"seed":{"type":["object","null"]},
+            "gba_scope":{"type":["object","null"]}}),
         &["format"])
 }
 

@@ -704,8 +704,13 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
     if snap.is_file():
         qidx_ver = int(versions["qidx"]["version"])
         prefix = versions["qidx"]["magic_prefix"]
-        expected = f'const MAGIC: [u8; 8] = *b"{prefix}\\x{qidx_ver:02x}\\0";'
-        if expected not in snap.read_text(encoding="utf-8"):
+        prefix_bytes = ", ".join(f"b'{ch}'" for ch in prefix)
+        expected_const = (
+            f"const MAGIC: [u8; 8] = [{prefix_bytes}, crate::QIDX_VERSION as u8, 0];"
+        )
+        expected_lit = f'const MAGIC: [u8; 8] = *b"{prefix}\\x{qidx_ver:02x}\\0";'
+        snap_text = snap.read_text(encoding="utf-8")
+        if expected_const not in snap_text and expected_lit not in snap_text:
             raise ValueError(f"versions.toml: qidx version/magic disagrees with {snap}")
     trace = root / "crates/ir-index/src/trace.rs"
     if trace.is_file():
@@ -750,6 +755,11 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
         expected = f"pub const ASSUMPTIONS_VERSION: u32 = {versions['assumptions']['version']};"
         if expected not in text:
             raise ValueError(f"versions.toml: assumptions.version disagrees with {stores}")
+    lib_rs = root / "crates/ir-index/src/lib.rs"
+    if lib_rs.is_file():
+        expected_qidx = f"pub const QIDX_VERSION: u32 = {versions['qidx']['version']};"
+        if expected_qidx not in lib_rs.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: qidx.version disagrees with {lib_rs}")
     refresh = root / "crates/ir-workbench/src/workspace/refresh.rs"
     if refresh.is_file():
         text = refresh.read_text(encoding="utf-8")

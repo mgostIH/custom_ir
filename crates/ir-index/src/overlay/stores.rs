@@ -213,8 +213,11 @@ pub fn encode_jsonl<T: Serialize>(records: &[T], label: &str) -> Result<Vec<u8>,
 
 fn read_jsonl_optional<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<Vec<T>, String> {
     let error = |message: &dyn fmt::Display| format!("{}: {message}", path.display());
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(error(&format!("refusing symlink {label} file")));
+        }
+        Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return Err(error(&format!("expected a regular {label} file"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(error(&e)),

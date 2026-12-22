@@ -110,7 +110,9 @@ fn persistent_session_extracts_untrusted_evidence_after_exit() {
     assert_eq!(proposal["epistemic_status"], "untrusted_proposal");
     assert_eq!(proposal["session"], *id);
     assert_eq!(proposal["dispatches"], json!([]));
-    assert_eq!(proposal["excluded"][0]["reason"], "missing_owner");
+    // `dispatch` is nested inside `_start` in `runtime_elf.rs`, so static
+    // owner attribution soundly refuses both overlapping `@function` extents.
+    assert_eq!(proposal["excluded"][0]["reason"], "ambiguous_owner");
     assert_eq!(proposal["excluded"][0]["site"], json!({"context":0,"addr":format!("{site:#x}")}));
     assert_eq!(proposal["interval"]["through"], run["sequence"]);
     assert_eq!(call("proof_propose", proposal.clone()), proposal);

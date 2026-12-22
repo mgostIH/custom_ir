@@ -202,7 +202,11 @@ fn authenticate(image: &AdmittedImage, owner: Coord, site: Coord) -> Result<(), 
     // A symbol-less cartridge still has an independently admitted boot entry,
     // but that authenticates only the entry instruction, not a guessed extent.
     if let ir_image::ImageBytes::N64(boot) = image.bytes()
-        && boot.entry == site.into() { scope = Some(boot.entry.into()); }
+        && boot.entry == site.into()
+        && scope.replace(boot.entry.into()).is_some_and(|prior| prior != boot.entry.into())
+    {
+        return Err(Exclusion::AmbiguousOwner);
+    }
     let at = image.target().pc(ContextId(site.context), site.addr).map_err(|_| Exclusion::UnauthenticatedSource)?;
     let Some(lifted) = image.decode(at).ok().flatten() else { return Err(Exclusion::UnauthenticatedSource); };
     if !matches!(lifted.exits.transfer, Transfer::ComputedCall(_)) { return Err(Exclusion::UnauthenticatedSource); }

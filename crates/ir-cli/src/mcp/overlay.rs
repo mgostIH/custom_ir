@@ -33,33 +33,56 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
         let sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
         let accepted_premises = ir_workbench::workspace::refresh::read_accepted_premises(dir).map_err(invalid)?;
+        let disk_status = tx::status(&path).map_err(invalid)?;
+        let inputs = ir_workbench::workspace::refresh::SemanticInputs {
+            image_sha1: sha1,
+            placement_digest: context.overlay.startup_base.map_or_else(|| "unmapped".into(), |b| format!("base:{b:#x}")),
+            project_semantic_sha256: "startup_bound".into(),
+            accepted_premises: accepted_premises.clone(),
+            schema_version: ir_index::CURRENT_SCHEMA_VERSION,
+            qidx_version: ir_index::QIDX_VERSION,
+        };
         let prov = ir_workbench::workspace::refresh::read_build_provenance(dir).map_err(invalid)?;
         let mut reasons = Vec::new();
         let action = match prov {
             None => {
-                reasons.push("no workspace.build.json provenance present; presentation state reloaded safely without semantic swap".into());
-                "presentation_only"
+                reasons.push("missing workspace.build.json provenance".into());
+                ir_workbench::workspace::refresh::RefreshAction::SemanticRebuild
             }
-            Some(ref p) if p.image_sha1 != sha1 || p.accepted_premises != accepted_premises || p.schema_version != ir_index::CURRENT_SCHEMA_VERSION => {
-                if p.image_sha1 != sha1 { reasons.push("image SHA-1 changed".into()); }
-                if p.accepted_premises != accepted_premises { reasons.push("accepted typed premises changed".into()); }
-                if p.schema_version != ir_index::CURRENT_SCHEMA_VERSION { reasons.push("schema version changed".into()); }
-                "semantic_rebuild_required"
-            }
-            Some(ref p) if p.presentation_revision != current.revision => {
-                reasons.push(format!("presentation revision changed ({} -> {}); 0 static rebuilds required", p.presentation_revision, current.revision));
-                "presentation_only"
-            }
-            Some(_) => {
-                reasons.push("workspace provenance matches startup semantic state".into());
-                "up_to_date"
+            Some(ref p) => {
+                if p.schema_version != inputs.schema_version {
+                    reasons.push(format!("schema version changed ({} -> {})", p.schema_version, inputs.schema_version));
+                }
+                if p.qidx_version != inputs.qidx_version {
+                    reasons.push(format!("qidx version changed ({} -> {})", p.qidx_version, inputs.qidx_version));
+                }
+                if p.image_sha1 != inputs.image_sha1 {
+                    reasons.push("image SHA-1 changed".into());
+                }
+                if p.accepted_premises != inputs.accepted_premises {
+                    reasons.push("accepted typed premises changed".into());
+                }
+                if !reasons.is_empty() {
+                    ir_workbench::workspace::refresh::RefreshAction::SemanticRebuild
+                } else if p.presentation_revision != disk_status.revision.get() {
+                    reasons.push(format!(
+                        "presentation revision changed ({} -> {}); 0 static rebuilds required",
+                        p.presentation_revision,
+                        disk_status.revision.get()
+                    ));
+                    ir_workbench::workspace::refresh::RefreshAction::PresentationOnly
+                } else {
+                    reasons.push("workspace provenance matches startup semantic state".into());
+                    ir_workbench::workspace::refresh::RefreshAction::UpToDate
+                }
             }
         };
         let report = serde_json::json!({
             "action": action,
             "reasons": reasons,
             "accepted_premises": accepted_premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-            "presentation_revision": current.revision,
+            "presentation_revision": disk_status.revision.get(),
+            "retained_revision": current.revision,
             "semantic_swapped": false,
         });
         let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
