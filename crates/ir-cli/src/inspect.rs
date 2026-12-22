@@ -417,7 +417,7 @@ fn report_discovery(
         let mut attached = proofs.take().unwrap_or_default();
         for &entry in roots {
             if let Some(body) = prepared.bodies.get(&entry) {
-                let notes = receipts.site_notes(entry, body.id());
+                let notes = receipts.site_notes(entry, body.id(), body.function());
                 if !notes.is_empty() {
                     smt_prune::attach_receipt_annotations(&mut attached, entry, body.id(), notes);
                 }

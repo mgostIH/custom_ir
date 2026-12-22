@@ -27,10 +27,6 @@ pub(super) struct FpPredicate<'a> {
 
 impl FpPredicate<'_> {
     pub fn operator(self) -> Option<&'static str> {
-        let prefix = match self.format {
-            FpFormat::F32 => "f32",
-            FpFormat::F64 => "f64",
-        };
         let suffix = match self.mask {
             m if m == LT => "lt",
             m if m == EQ => "eq",
@@ -78,10 +74,7 @@ impl FpPredicate<'_> {
             (FpFormat::F64, "le_or_unordered") => Some("f64.le_or_unordered"),
             (FpFormat::F64, "ge_or_unordered") => Some("f64.ge_or_unordered"),
             (FpFormat::F64, "ne") => Some("f64.ne"),
-            _ => {
-                let _ = prefix;
-                None
-            }
+            _ => None,
         }
     }
 

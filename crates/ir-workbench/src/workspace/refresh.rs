@@ -808,6 +808,43 @@ fn sync_unique_parents(items: &[(PathBuf, PathBuf)]) -> Result<(), String> {
 /// bundle under an exclusive build lock: pre-stages and fsyncs all targets
 /// first, backs up existing files via same-directory hard links (zero full-file
 /// RAM buffering), rejects aliased targets, and surfaces any rollback failure.
+/// Validate publish targets, alias freedom, premises consistency, and compute
+/// the resulting [`BuildProvenance`] without staging or modifying any file.
+pub fn preview_publish_archive(
+    dir: &Path,
+    archive_path: &Path,
+    new_archive_bytes: &[u8],
+    qidx_target: Option<(&Path, &[u8])>,
+    inputs: &SemanticInputs,
+    presentation_revision: u64,
+) -> Result<BuildProvenance, String> {
+    let current_premises = read_accepted_premises(dir)?;
+    if inputs.accepted_premises != current_premises {
+        return Err("accepted premises changed during build; refusing to publish stale generation".into());
+    }
+    ensure_not_reserved_output(archive_path, "archive_path")?;
+    ensure_regular_or_missing(archive_path)?;
+    let prov_path = dir.join(BUILD_PROVENANCE_FILE);
+    let archive_key = target_key(archive_path)?;
+    let prov_key = target_key(&prov_path)?;
+    if archive_key == prov_key {
+        return Err("archive_path cannot alias workspace.build.json".into());
+    }
+    if let Some((qp, _)) = qidx_target {
+        ensure_not_reserved_output(qp, "qidx_target")?;
+        ensure_regular_or_missing(qp)?;
+        let qidx_key = target_key(qp)?;
+        if qidx_key == archive_key || qidx_key == prov_key {
+            return Err("qidx_target cannot alias archive_path or workspace.build.json".into());
+        }
+    }
+    let archive_sha256 = hex_bytes(&arch_common::sha256::digest(new_archive_bytes));
+    let qidx_sha256 = qidx_target.map(|(_, b)| hex_bytes(&arch_common::sha256::digest(b)));
+    let prov = BuildProvenance::from_inputs(inputs, archive_sha256, qidx_sha256, presentation_revision);
+    prov.validate()?;
+    Ok(prov)
+}
+
 pub fn stage_and_publish_archive(
     dir: &Path,
     archive_path: &Path,

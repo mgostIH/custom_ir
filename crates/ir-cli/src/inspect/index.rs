@@ -670,7 +670,12 @@ pub(super) fn build(
     if !managed {
         return options.index.publish(&index, &profile, timing, out);
     }
-    let stage_path = parent.join(format!(".stage-index-{}-{}.tmp", std::process::id(), load_us));
+    let stage_path = {
+        use std::sync::atomic::AtomicU64;
+        static STAGE_ID: AtomicU64 = AtomicU64::new(1);
+        let nonce = STAGE_ID.fetch_add(1, Ordering::Relaxed);
+        parent.join(format!(".stage-index-{}-{nonce}.tmp", std::process::id()))
+    };
     let mut staged_opts = options.index.clone();
     staged_opts.index_out = Some(stage_path.clone());
     let pub_res = staged_opts.publish(&index, &profile, timing, out);
@@ -678,11 +683,22 @@ pub(super) fn build(
         let _ = std::fs::remove_file(&stage_path);
         return Err(e);
     }
-    let archive_bytes = std::fs::read(&stage_path)
-        .map_err(|e| format!("{}: {e}", stage_path.display()));
+    let archive_bytes = (|| -> Result<Vec<u8>, String> {
+        let mut f = ir_index::overlay::stores::open_regular_nofollow(&stage_path)
+            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut buf)
+            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+        Ok(buf)
+    })();
     let _ = std::fs::remove_file(&stage_path);
     let archive_bytes = archive_bytes?;
-    let accepted_premises = ir_workbench::workspace::refresh::read_accepted_premises(parent)?;
+    // Reuse the single premises snapshot captured at build start so mid-build
+    // premise accept/revoke is caught by `stage_and_publish_archive`.
+    let accepted_premises = match &options.workspace_premises {
+        Some(snapshot) => snapshot.clone(),
+        None => ir_workbench::workspace::refresh::read_accepted_premises(parent)?,
+    };
     let pres_rev = options.overlay.path.as_deref()
         .map(|p| ir_workbench::workspace::tx::status(p).map(|s| s.revision.get()))
         .transpose()?

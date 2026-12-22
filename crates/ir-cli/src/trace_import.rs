@@ -98,7 +98,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let exec_ranges = image.executable().ranges();
     let in_exec = |pc: u64, ctx: Option<u32>| -> bool {
         if exec_ranges.is_empty() {
-            return true;
+            return false;
         }
         let canon_pc = if arch == "gba" { pc & !1 } else { pc };
         exec_ranges.iter().any(|r| {
@@ -157,11 +157,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let dst_rva = target
             .checked_sub(module_base)
             .ok_or_else(|| format!("{}:{}: target {target:#x} is below module_base {module_base:#x}", input_path.display(), idx + 1))?;
+        let owner_ctx = row.owner_context.or(site_ctx);
         let owner_rva = match row.owner.as_deref() {
             Some(raw) => {
                 let owner_pc = parse_address(raw)
                     .ok_or_else(|| format!("{}:{}: invalid hex owner {raw:?}", input_path.display(), idx + 1))?;
-                if !in_exec(owner_pc, row.owner_context) {
+                if !in_exec(owner_pc, owner_ctx) {
                     return Err(format!(
                         "{}:{}: owner {owner_pc:#x} is outside executable mappings",
                         input_path.display(),
@@ -214,9 +215,26 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     });
     let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
     let parent = output_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = parent.join(format!(".trace-import-{}.tmp", std::process::id()));
+    let tmp = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NONCE: AtomicU64 = AtomicU64::new(1);
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        parent.join(format!(".trace-import-{}-{n}.tmp", std::process::id()))
+    };
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400000); // O_NOFOLLOW
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(&encoded).and_then(|()| f.write_all(b"\n")).and_then(|()| f.sync_all())
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
     }

@@ -646,10 +646,23 @@ pub(super) fn run(
         Format::Json | Format::Ir => unreachable!("analysis-only formats require static inspection"),
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
             .map_err(io_err),
-        Format::Brief | Format::Pseudo | Format::PseudoJson => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
+        Format::Brief | Format::Pseudo => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
                 memory.cpu_total, memory.correlated, memory.dma.values().map(|entry| entry.0).sum::<usize>(),
                 memory.irq_enter, memory.irq_return)
             .map_err(io_err),
+        Format::PseudoJson => {
+            let summary = serde_json::json!({
+                "format": "custom-ir-pseudo-json",
+                "format_version": ir_report::pseudo::PSEUDO_JSON_VERSION,
+                "mode": "hybrid_hardware",
+                "cpu_total": memory.cpu_total,
+                "correlated": memory.correlated,
+                "dma_transactions": memory.dma.values().map(|entry| entry.0).sum::<usize>(),
+                "irq_enter": memory.irq_enter,
+                "irq_return": memory.irq_return,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?).map_err(io_err)
+        }
         Format::Text => {
             report_edges(out, &discovered, &program.names, &observations).map_err(io_err)?;
             report_memory(out, memory, &module).map_err(io_err)

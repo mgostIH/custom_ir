@@ -309,12 +309,12 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
         let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         if std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok() {
             let premises = ir_workbench::workspace::refresh::read_accepted_premises(parent)?;
-            if premises.contains(&ir_workbench::workspace::refresh::AcceptedPremise::DefaultMxcsr) {
+            let mxcsr = premises.contains(&ir_workbench::workspace::refresh::AcceptedPremise::DefaultMxcsr);
+            if mxcsr {
                 options.assume_default_mxcsr = true;
-                true
-            } else {
-                false
             }
+            options.workspace_premises = Some(premises);
+            mxcsr
         } else {
             false
         }
@@ -397,12 +397,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 local_tables: Some(local_tables),
                 receipts: receipt_session.as_ref().map(|s| &s.checked),
             }, elf_listing_decoder(image, &lifter, options, scoped));
-            if r.is_ok() && let Some(session) = receipt_session {
-                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
-            } else if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
-                    .map_err(|e| format!("receipt admission failed: {e}"))?;
-                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+            if r.is_ok() && options.format != crate::format::Format::PseudoJson {
+                if let Some(session) = receipt_session {
+                    session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+                } else if let Some(receipts) = receipts {
+                    let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
+                        .map_err(|e| format!("receipt admission failed: {e}"))?;
+                    session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+                }
             }
             r
         }
@@ -486,12 +488,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 (r, receipt_session)
             };
             let (r, receipt_session) = r;
-            if r.is_ok() && let Some(session) = receipt_session {
-                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
-            } else if r.is_ok() && let Some(receipts) = receipts {
-                let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
-                    .map_err(|e| format!("receipt admission failed: {e}"))?;
-                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+            if r.is_ok() && options.format != crate::format::Format::PseudoJson {
+                if let Some(session) = receipt_session {
+                    session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+                } else if let Some(receipts) = receipts {
+                    let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
+                        .map_err(|e| format!("receipt admission failed: {e}"))?;
+                    session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+                }
             }
             r
         }

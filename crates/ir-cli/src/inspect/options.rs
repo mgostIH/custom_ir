@@ -139,6 +139,7 @@ pub(crate) struct Options {
     pub index: ir_index::driver::IndexOptions,
     pub index_sat_indirect: bool,
     pub observed_vptr_stability: bool,
+    pub workspace_premises: Option<std::collections::BTreeSet<ir_workbench::workspace::refresh::AcceptedPremise>>,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     pub sidecar: Option<ir_index::overlay::Overlay>,

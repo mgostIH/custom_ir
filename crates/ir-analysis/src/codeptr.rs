@@ -305,6 +305,10 @@ pub struct Facts {
     /// Table stores whose destination is based on the incoming first argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_table_stores: Vec<(Site, Conditions)>,
+    /// Table stores whose destination is based on the incoming first argument
+    /// at a nonzero positive displacement (for nonvirtual secondary-subobject RTTI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_receiver_stores: Vec<(Site, i64, Conditions)>,
     /// Entry dispatches whose open-call premise concerns only receiver registers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub register_only_receivers: Vec<BlockId>,
@@ -760,9 +764,13 @@ fn collect_impl<const SITES_ONLY: bool>(
                         let mut conditions = Conditions::default();
                         if dispatch.is_some() && let Some(&receiver) = cx.abi.args.first()
                             && let Some(pointer) = trace.receiver_pointer(Root::Value(address, id), &mut conditions)
-                            && pointer.base == PointerBase::Register(receiver) && pointer.offset == 0
+                            && pointer.base == PointerBase::Register(receiver)
                         {
-                            facts.receiver_table_stores.push((site, conditions));
+                            if pointer.offset == 0 {
+                                facts.receiver_table_stores.push((site, conditions));
+                            } else if let Ok(offset) = i64::try_from(pointer.offset) && offset > 0 {
+                                facts.secondary_receiver_stores.push((site, offset, conditions));
+                            }
                         }
                     }
                 }

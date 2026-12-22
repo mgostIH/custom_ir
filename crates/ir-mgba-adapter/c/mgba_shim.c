@@ -398,6 +398,9 @@ static int mgba_shim_open_vfs(
 	size_t err_cap
 ) {
 	if (!rom_vf || !out) {
+		if (rom_vf) {
+			rom_vf->close(rom_vf);
+		}
 		free(rom_buf);
 		set_err(err, err_cap, "missing rom source or out pointer");
 		return -1;

@@ -817,6 +817,9 @@ fn replay_with_callees_inner(
     c.validate_case(case)?;
     let frozen = c.frozen(&case.registers)?;
     let c = frozen.as_ref();
+    if !entry_requires_hold(c, case)? {
+        return Err("case violates entry preconditions".into());
+    }
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);

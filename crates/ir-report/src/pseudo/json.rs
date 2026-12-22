@@ -33,7 +33,10 @@ fn fmt_addr(addr: Address) -> String {
 fn fmt_operand(op: &Operand) -> String {
     match op {
         Operand::Value(id) => format!("%{}", id.0),
-        Operand::Imm(bits) => format!("{:#x}:bv{}", bits.low_u64(), bits.width().bits()),
+        Operand::Imm(bits) if bits.width().bits() <= 64 => {
+            format!("{:#x}:bv{}", bits.low_u64(), bits.width().bits())
+        }
+        Operand::Imm(bits) => format!("{bits}"),
     }
 }
 

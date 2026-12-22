@@ -15,28 +15,53 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
     if input.contains("\\\n") || input.contains("\\\r") { return Err("unsupported C line splice".into()); }
     let mut result = Vec::new();
     let mut warnings = Vec::new();
+    let mut at_line_start = true;
+    let mut ifndef_depth = 0usize;
     let mut rest = input;
     while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let ws = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+        if ws > 0 {
+            if rest.as_bytes()[..ws].iter().any(|&b| b == b'\n' || b == b'\r') {
+                at_line_start = true;
+            }
+            rest = &rest[ws..];
+            continue;
+        }
         let Some(&first) = rest.as_bytes().first() else { break; };
         let take = if let Some(comment) = rest.strip_prefix("/*") {
             let end = comment.find("*/").ok_or("unterminated block comment")?;
+            if comment.as_bytes()[..end].iter().any(|&b| b == b'\n' || b == b'\r') {
+                at_line_start = true;
+            }
             rest = &comment[end + 2..];
             continue;
-        } else if first == b'#' {
+        } else if first == b'#' && at_line_start {
             let line = rest.lines().next().unwrap_or("");
             let trimmed = line[1..].trim_start();
             let kw = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-            if matches!(kw, "include" | "ifndef" | "endif") {
+            if kw == "ifndef" {
+                ifndef_depth = ifndef_depth.checked_add(1).ok_or("C #ifndef nesting overflow")?;
                 warnings.push(format!("skipped preprocessor directive: {}", line.chars().take(80).collect::<String>()));
                 rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
+                at_line_start = true;
+                continue;
+            }
+            if kw == "endif" {
+                if ifndef_depth == 0 {
+                    return Err("unmatched #endif without preceding #ifndef".into());
+                }
+                ifndef_depth -= 1;
+                warnings.push(format!("skipped preprocessor directive: {}", line.chars().take(80).collect::<String>()));
+                rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
+                at_line_start = true;
                 continue;
             }
             return Err(format!("unsupported C preprocessor directive: {}", line.chars().take(80).collect::<String>()));
-        } else if rest.starts_with("%:") {
+        } else if first == b'#' || rest.starts_with("%:") {
             return Err(format!("unsupported C preprocessor directive: {}", rest.lines().next().unwrap_or("").chars().take(80).collect::<String>()));
         } else if rest.starts_with("//") {
             rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
+            at_line_start = true;
             continue;
         } else if first.is_ascii_alphanumeric() || first == b'_' {
             rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count()
@@ -50,6 +75,7 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
         } else {
             rest.chars().next().expect("nonempty").len_utf8()
         };
+        at_line_start = false;
         if matches!(&rest[..take], "_Pragma" | "__pragma") {
             return Err(format!("unsupported C pragma operator {}", &rest[..take]));
         }
@@ -59,6 +85,9 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
         result.push(&rest[..take]);
         if result.len() > MAX_TOKENS { return Err("C header exceeds token limit".into()); }
         rest = &rest[take..];
+    }
+    if ifndef_depth != 0 {
+        return Err("unterminated #ifndef without matching #endif".into());
     }
     Ok((result, warnings))
 }
@@ -183,11 +212,16 @@ fn parse_simple_enum(name: &str, body: &[&str]) -> Result<Option<EnumDef>, Strin
     let mut any_neg = false;
     let mut max_u64 = 0u64;
     let mut min_i128 = 0i128;
-    for item in members_tok.split(|&t| t == ",") {
+    let items: Vec<_> = members_tok.split(|&t| t == ",").collect();
+    for (idx, item) in items.iter().enumerate() {
         if item.is_empty() {
-            continue;
+            // Only a single trailing comma is valid C syntax.
+            if idx + 1 == items.len() {
+                continue;
+            }
+            return Err(format!("enum {name}: empty enumerator item"));
         }
-        let (m_name, val, neg) = if let [m_name, "=", expr @ ..] = item {
+        let (m_name, val, neg) = if let [m_name, "=", expr @ ..] = *item {
             if !identifier(m_name) {
                 return Ok(None);
             }
@@ -198,11 +232,14 @@ fn parse_simple_enum(name: &str, body: &[&str]) -> Result<Option<EnumDef>, Strin
                 max_u64 = max_u64.max(raw_u64);
             }
             (m_name, signed, is_neg)
-        } else if let [m_name] = item {
+        } else if let [m_name] = *item {
             if !identifier(m_name) {
                 return Ok(None);
             }
-            if next_val >= 0 && next_val <= i128::from(u64::MAX) {
+            if next_val < i128::from(i64::MIN) || next_val > i128::from(u64::MAX) {
+                return Err(format!("enum {name}: implicit enumerator `{m_name}` overflows 64-bit integer range"));
+            }
+            if next_val >= 0 {
                 max_u64 = max_u64.max(next_val as u64);
             }
             (m_name, next_val, next_val < 0)
@@ -240,7 +277,9 @@ fn parse_simple_enum(name: &str, body: &[&str]) -> Result<Option<EnumDef>, Strin
     let mut members = BTreeMap::new();
     for (m_name, val, _) in raw_members {
         let bits = (val as i64 as u64) & mask;
-        members.insert(bits, Stamped::new(m_name.to_owned(), OverlayProvenance::Imported));
+        if let Some(prev) = members.insert(bits, Stamped::new(m_name.to_owned(), OverlayProvenance::Imported)) {
+            return Err(format!("enum {name}: duplicate value {bits:#x} for `{}` and `{m_name}`", prev.value));
+        }
     }
     Ok(Some(EnumDef { width, bitflags: false, members }))
 }
@@ -403,20 +442,25 @@ fn directives_fail_closed_and_abi_controls_long_layout() {
         assert_eq!(parsed["Test"].fields.iter().map(|f| f.offset).collect::<Vec<_>>(), offsets);
     }
     assert!(parse(header, 8, None).is_err());
-    for prelude in ["#pragma pack(1)", "#if 0", "#define X 1", "_Alignas(16)",
+    for prelude in ["#pragma pack(1)", "#include <stdint.h>", "#if 0", "#define X 1", "_Alignas(16)",
         "%:pragma pack(1)", "_Pragma(\"pack(1)\")", "__pragma(pack(1))", "// comment \\\n%:pragma pack(1)"]
     {
         assert!(parse(&format!("{prelude}\n{header}"), 8, Some(Abi::Sysv)).is_err());
     }
     let (parsed_inc, inc_warnings) = parse_with_warnings(
-        &format!("#ifndef TEST_H\n#include <stdint.h>\nint helper(int a);\n{header}\n#endif\n"),
+        &format!("#ifndef TEST_H\nint helper(int a);\n{header}\n#endif\n"),
         8,
         Some(Abi::Sysv),
-    ).expect("non-fatal warnings for #ifndef/#include/prototype");
+    ).expect("non-fatal warnings for balanced #ifndef/#endif/prototype");
     assert!(parsed_inc.contains_key("Test"));
     assert!(inc_warnings.iter().any(|w| w.contains("#ifndef")), "{inc_warnings:?}");
-    assert!(inc_warnings.iter().any(|w| w.contains("#include")), "{inc_warnings:?}");
+    assert!(inc_warnings.iter().any(|w| w.contains("#endif")), "{inc_warnings:?}");
     assert!(inc_warnings.iter().any(|w| w.contains("helper")), "{inc_warnings:?}");
+    assert!(parse_with_warnings(&format!("#ifndef UNCLOSED\n{header}"), 8, Some(Abi::Sysv)).is_err());
+    assert!(parse_with_warnings(&format!("#endif\n{header}"), 8, Some(Abi::Sysv)).is_err());
+    assert!(parse_all_with_warnings("enum Wrap { Z = 0, A = 0xffffffffffffffff, B };", 8, None).is_err());
+    assert!(parse_all_with_warnings("enum Empty { A = 1, , B = 2 };", 8, None).is_err());
+    assert!(parse_all_with_warnings("enum Dup { A = 1, B = 1 };", 8, None).is_err());
     let error = parse(&format!("// comment\r#pragma pack(1)\r{header}"), 8, Some(Abi::Sysv))
         .expect_err("bare CR ends the line comment");
     assert!(error.starts_with("unsupported C preprocessor directive: #pragma pack(1)"), "{error}");

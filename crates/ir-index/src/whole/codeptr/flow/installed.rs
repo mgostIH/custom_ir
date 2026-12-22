@@ -943,6 +943,7 @@ impl World<'_, '_, '_> {
                     && work.exhausted.is_none()
                     && let Some(()) = self.captured_target_epoch(site, start, p, stamp.table, query.offset, work)
                 {
+                    work.stop = None;
                     let mut proof = start.proof;
                     proof.include(work.conditions);
                     proof.conditions.stack_frame |= stamp.stack_frame;

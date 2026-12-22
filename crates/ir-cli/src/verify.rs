@@ -449,9 +449,6 @@ fn execute(
         };
         contract.site_axioms = Some(plan);
         if let Some(record) = record {
-            record["contract"] = evidence::contract(&contract);
-            record["guest_ir"] = evidence::hex(receipt::ir_key(&binary).bytes()).into();
-            record["spec_ir"] = evidence::hex(receipt::ir_key(&spec).bytes()).into();
             record["axioms"] = serde_json::json!(descriptors);
         }
         if !matches!(options.check, Check::Replay { .. }) {

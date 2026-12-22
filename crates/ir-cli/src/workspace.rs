@@ -122,11 +122,22 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let image_sha1 = sha1.ok_or("workspace refresh requires --image-sha1")?;
             let project_semantic_sha256 = project_semantic_digest(project.as_deref())?;
             let placement_digest = placement.unwrap_or_else(|| "unspecified".into());
+            let read_bounded = |p: &Path, label: &str| -> Result<Vec<u8>, String> {
+                const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
+                let mut f = ir_index::overlay::stores::open_regular_nofollow(p)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_ARCHIVE_BYTES + 1), &mut buf)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                if buf.len() as u64 > MAX_ARCHIVE_BYTES {
+                    return Err(format!("{}: {label} exceeds 512 MiB limit", p.display()));
+                }
+                Ok(buf)
+            };
             let accepted_premises = refresh::read_accepted_premises(&dir)?;
-            let archive_bytes = std::fs::read(&index)
-                .map_err(|e| format!("{}: {e}", index.display()))?;
+            let archive_bytes = read_bounded(&index, "archive")?;
             let qidx_bytes = match qidx.as_deref() {
-                Some(p) => Some((p.to_path_buf(), std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)),
+                Some(p) => Some((p.to_path_buf(), read_bounded(p, "qidx")?)),
                 None => None,
             };
             let pres_rev = match overlay.as_deref() {
@@ -142,15 +153,19 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 qidx_version: ir_index::QIDX_VERSION,
             };
             let qidx_ref = qidx_bytes.as_ref().map(|(p, b)| (p.as_path(), b.as_slice()));
-            let prov = refresh::stage_and_publish_archive(
-                &dir,
-                &index,
-                &archive_bytes,
-                qidx_ref,
-                &inputs,
-                pres_rev,
-                dry_run,
-            )?;
+            let prov = if dry_run {
+                refresh::preview_publish_archive(&dir, &index, &archive_bytes, qidx_ref, &inputs, pres_rev)?
+            } else {
+                refresh::stage_and_publish_archive(
+                    &dir,
+                    &index,
+                    &archive_bytes,
+                    qidx_ref,
+                    &inputs,
+                    pres_rev,
+                    false,
+                )?
+            };
             let report = serde_json::json!({
                 "published": !dry_run,
                 "accepted_premises": accepted_premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
