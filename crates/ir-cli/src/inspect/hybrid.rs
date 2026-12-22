@@ -588,6 +588,9 @@ pub(super) fn run(
     let roots: Vec<_> = captures.iter().filter_map(|data| data.root).collect::<BTreeSet<_>>()
         .into_iter().collect();
     let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
+    if options.format == Format::PseudoJson {
+        return Err("--format pseudo-json is not supported for hybrid hardware replay mode; use --format dossier or --format pseudo".into());
+    }
     let io_err = |error: io::Error| error.to_string();
     if options.format != Format::Dossier {
         writeln!(out, "=== GBA hardware inspection — validated ROM SHA-1 {digest} ===").map_err(io_err)?;
@@ -650,19 +653,7 @@ pub(super) fn run(
                 memory.cpu_total, memory.correlated, memory.dma.values().map(|entry| entry.0).sum::<usize>(),
                 memory.irq_enter, memory.irq_return)
             .map_err(io_err),
-        Format::PseudoJson => {
-            let summary = serde_json::json!({
-                "format": "custom-ir-pseudo-json",
-                "format_version": ir_report::pseudo::PSEUDO_JSON_VERSION,
-                "mode": "hybrid_hardware",
-                "cpu_total": memory.cpu_total,
-                "correlated": memory.correlated,
-                "dma_transactions": memory.dma.values().map(|entry| entry.0).sum::<usize>(),
-                "irq_enter": memory.irq_enter,
-                "irq_return": memory.irq_return,
-            });
-            writeln!(out, "{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?).map_err(io_err)
-        }
+        Format::PseudoJson => unreachable!("rejected before hybrid output"),
         Format::Text => {
             report_edges(out, &discovered, &program.names, &observations).map_err(io_err)?;
             report_memory(out, memory, &module).map_err(io_err)

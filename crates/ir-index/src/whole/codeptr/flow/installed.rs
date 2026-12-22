@@ -806,8 +806,9 @@ impl World<'_, '_, '_> {
     //   2. Post-capture segment `(start.at.block .. site.block]`: captured SSA /
     //      callee-saved register chain has zero clobbers (`b.clobber.is_none()`),
     //      single linear predecessor chain, no null edges, and every intervening
-    //      call has a modeled effect summary confirming `!may_retire`,
-    //      `!trap_resumes`, `!barrier`, `!unknown_call`, and `!unresolved_indirect`.
+    //      call has a modeled effect summary confirming `receiver_writes_known()`.
+    //      Any reliance on stack-frame spill integrity remains recorded under
+    //      `d.proof.conditions.stack_frame`.
     //   3. Target slot `[table + query.offset]` resides in immutable image bytes.
     //   4. Emits strictly non-excluding `Corroborated` evidence (never
     //      `Exhaustive`, never asserting `observed_vptr_stability` as a

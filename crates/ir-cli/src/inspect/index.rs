@@ -684,11 +684,15 @@ pub(super) fn build(
         return Err(e);
     }
     let archive_bytes = (|| -> Result<Vec<u8>, String> {
+        const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
         let mut f = ir_index::overlay::stores::open_regular_nofollow(&stage_path)
             .map_err(|e| format!("{}: {e}", stage_path.display()))?;
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut f, &mut buf)
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_ARCHIVE_BYTES + 1), &mut buf)
             .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+        if buf.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err(format!("{}: staged archive exceeds 512 MiB limit", stage_path.display()));
+        }
         Ok(buf)
     })();
     let _ = std::fs::remove_file(&stage_path);

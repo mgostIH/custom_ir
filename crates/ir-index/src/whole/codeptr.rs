@@ -206,6 +206,11 @@ impl Collected {
         if !facts.receiver_table_stores.is_sorted_by(|a, b| a.0 < b.0) {
             return Err("duplicate or out-of-order receiver table store site".into());
         }
+        if !facts.secondary_receiver_stores.is_sorted_by(|a, b| a.0 < b.0)
+            || facts.secondary_receiver_stores.iter().any(|&(_, off, _)| off <= 0)
+        {
+            return Err("invalid, duplicate, or out-of-order secondary receiver table store site".into());
+        }
         if !facts.register_only_receivers.is_sorted_by(|a, b| a < b) {
             return Err("duplicate or out-of-order register-only receiver block".into());
         }

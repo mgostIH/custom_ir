@@ -303,20 +303,22 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let indexing = options.index.index_out.is_some();
     let assume_mxcsr = if indexing
-        && !options.assume_default_mxcsr
         && let Some(out_path) = options.index.index_out.as_deref()
     {
         let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        if std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok() {
+        let managed = std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::BUILD_PROVENANCE_FILE)).is_ok()
+            || std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok();
+        if managed {
             let premises = ir_workbench::workspace::refresh::read_accepted_premises(parent)?;
-            let mxcsr = premises.contains(&ir_workbench::workspace::refresh::AcceptedPremise::DefaultMxcsr);
+            let mxcsr = options.assume_default_mxcsr
+                || premises.contains(&ir_workbench::workspace::refresh::AcceptedPremise::DefaultMxcsr);
             if mxcsr {
                 options.assume_default_mxcsr = true;
             }
             options.workspace_premises = Some(premises);
             mxcsr
         } else {
-            false
+            options.assume_default_mxcsr
         }
     } else {
         options.assume_default_mxcsr

@@ -146,6 +146,8 @@ pub(super) struct SecondaryRelation {
     pub displacement: i64,
     pub constructor: Address,
     pub block: BlockId,
+    /// Combined open-call/stack-frame conditions of the primary and secondary stores.
+    pub open_call_preservation: bool,
 }
 
 #[derive(Default)]
@@ -222,11 +224,11 @@ fn recover_secondary_relations(
         }
         for (block, stores) in by_block {
             if stores.len() < 2 { continue; }
-            for &(prim_table, prim_off, _) in &stores {
+            for &(prim_table, prim_off, prim_cond) in &stores {
                 if prim_off != 0 { continue; }
                 let Some(prim) = tables.get(&prim_table) else { continue };
                 if !prim.primary { continue; }
-                for &(sec_table, sec_off, _) in &stores {
+                for &(sec_table, sec_off, sec_cond) in &stores {
                     if sec_table == prim_table || sec_off <= 0 { continue; }
                     let Some(sec) = tables.get(&sec_table) else { continue };
                     if sec.primary || sec.offset == 0 { continue; }
@@ -245,6 +247,7 @@ fn recover_secondary_relations(
                         displacement: want_disp,
                         constructor: ctor,
                         block,
+                        open_call_preservation: prim_cond.open_call_preservation || sec_cond.open_call_preservation,
                     });
                 }
             }
@@ -408,6 +411,11 @@ impl Scopes {
                 }
                 let mut primary_bases = Vec::with_capacity(rels.len());
                 for rel in rels {
+                    // Match dispatch_receivers gating: never allow a relation
+                    // resting on open_call_preservation into excluding Scope::Family.
+                    if rel.open_call_preservation {
+                        return None;
+                    }
                     let prim = self.tables.get(&rel.primary_table)?;
                     if !prim.primary {
                         return None;

@@ -195,8 +195,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if let Some(obj) = rec.as_object_mut() {
             if let Some(c) = site_ctx { obj.insert("src_context".into(), json!(c)); }
             if let Some(c) = dst_ctx { obj.insert("dst_context".into(), json!(c)); }
-            if let Some(o) = owner_rva { obj.insert("owner_rva".into(), json!(o)); }
-            if let Some(c) = row.owner_context { obj.insert("owner_context".into(), json!(c)); }
+            if let Some(o) = &owner_rva { obj.insert("owner_rva".into(), json!(o)); }
+            if let Some(c) = owner_ctx && owner_rva.is_some() { obj.insert("owner_context".into(), json!(c)); }
             if let Some(v) = vptr_rva { obj.insert("vptr_rva".into(), json!(v)); }
             if let Some(off) = row.vptr_offset { obj.insert("vptr_offset".into(), json!(off)); }
         }
@@ -236,7 +236,10 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         let mut f = opts.open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(&encoded).and_then(|()| f.write_all(b"\n")).and_then(|()| f.sync_all())
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("{}: {e}", tmp.display())
+            })?;
     }
     // Fail-closed round-trip validation through the real ir-trace v2 loader.
     if let Err(e) = Trace::load(&tmp, &sha1, module_base) {

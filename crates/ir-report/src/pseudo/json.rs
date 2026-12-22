@@ -36,7 +36,7 @@ fn fmt_operand(op: &Operand) -> String {
         Operand::Imm(bits) if bits.width().bits() <= 64 => {
             format!("{:#x}:bv{}", bits.low_u64(), bits.width().bits())
         }
-        Operand::Imm(bits) => format!("{bits}"),
+        Operand::Imm(bits) => format!("{bits}:bv{}", bits.width().bits()),
     }
 }
 
