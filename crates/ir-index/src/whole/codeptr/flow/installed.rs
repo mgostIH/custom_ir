@@ -762,8 +762,7 @@ impl World<'_, '_, '_> {
                 }
                 crossed.push(LiveCall::Virtual {block:at.0,table,slot,target:target.into()});
             } else if let Some(target) = call.callee {
-                #[cfg(feature = "checked-frames")]
-                if self.links.frames.is_some() && !self.checked_crossing(&start,at,p,work)? {
+                if self.links.frame_trial.is_some() && !self.checked_crossing(&start,at,p,work)? {
                     work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;
                     return None;
                 }

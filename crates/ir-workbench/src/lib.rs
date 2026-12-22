@@ -7,6 +7,7 @@ use ir_protocol::{Coord, ObservedVptr};
 pub mod claim;
 pub mod eval_status;
 pub mod evidence;
+pub mod frames;
 pub mod plan;
 pub mod trace_export;
 

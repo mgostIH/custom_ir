@@ -122,7 +122,6 @@ pub(super) fn reload_function(item: &JoinedEntry, entry: Address, load: &mut imp
 
 pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &mut [JoinedEntry],
     mut products: Option<&mut Products>,
-    #[cfg(feature = "checked-frames")]
     overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<codeptr::Joined, String> {
@@ -191,7 +190,6 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
-        #[cfg(feature = "checked-frames")]
         if let Some(pass) = overlay {
             // Different scratch join and transport; never publish its edges,
             // producers, slots or cache products through the ordinary build.
@@ -205,7 +203,7 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             let mut reload = |entry| reload_function(&catalog[indices[&entry]], entry, load);
             trial.filter_copies(abi,image,catalog,indices,&mut reload)?;
             trial.certify(options,abi,&transient,&collected,catalog,components,indices,reload)?;
-            trial.links.frames = Some(pass.basis);
+            trial.links.frame_trial = Some(&pass.state);
             trial.links.retiring.extend(pass.retiring.iter().copied());
             trial.attempts = Some(&mut pass.attempts);
             codeptr::flow::resolve(catalog,&collected,&mut transient,abi,image,initial_data,loader,&marked,trial);

@@ -31,9 +31,7 @@ DIRECT_NORMAL_ALLOWLIST = {
     "ir-linux-adapter": frozenset({"ir-protocol"}),
     "ir-mgba-adapter": frozenset({"ir-protocol"}),
 }
-# Query/report consumers must stay free of SAT solvers and Cranelift JIT code.
-# `ir-index` keeps its transient SAT frame-preservation crossing check behind the
-# opt-in `checked-frames` feature (default off; enabled explicitly by `ir-cli`).
+# Query/report/index consumers must stay unconditionally free of SAT solvers and Cranelift JIT code.
 QUERY_ONLY_FORBIDDEN = frozenset({"ir-sat", "sat-smt", "sat-cdcl", "ir-cranelift"})
 FORBIDDEN_NORMAL_TRANSITIVE = {
     "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
@@ -678,18 +676,14 @@ def check_dependency_allowlist(metadata: dict) -> None:
                     f"crates/{crate}/Cargo.toml: forbidden declared dependency on {dep['name']}"
                 )
 
-    # Check query-only `ir-index` (default features off) and `ir-report` keep SAT/JIT crates optional.
+    # Ensure `ir-index` has no SAT/JIT dependency even as an optional dependency.
     if "ir-index" in name_to_id:
         idx_pkg = pkg_by_id[name_to_id["ir-index"]]
-        default_feats = set((idx_pkg.get("features") or {}).get("default") or ())
-        if "checked-frames" in default_feats:
-            raise ValueError("crates/ir-index/Cargo.toml: checked-frames must remain default-off")
         for dep in idx_pkg.get("dependencies", ()):
             if dep.get("kind") in (None, "build") and dep.get("name") in QUERY_ONLY_FORBIDDEN:
-                if not dep.get("optional"):
-                    raise ValueError(
-                        f"crates/ir-index/Cargo.toml: {dep['name']} must be optional so query-only builds exclude it"
-                    )
+                raise ValueError(
+                    f"crates/ir-index/Cargo.toml: forbidden dependency on {dep['name']} (must stay completely free of SAT/JIT crates)"
+                )
 
 
 def check_versions_manifest(root: Path, present: set[str]) -> None:
@@ -743,8 +737,13 @@ def check_query_only_graphs(root: Path, present: set[str]) -> None:
     checks = (
         ("ir-index", [], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-index", ["--no-default-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
-        ("ir-index", ["--features", "checked-frames"], frozenset(("ir-workbench", "ir-cli", "ir-report")), frozenset(("ir-sat",))),
+        ("ir-index", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-report", [], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-report", ["--no-default-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-report", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-protocol", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-linux-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-mgba-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
     )
     for crate, extra, forbidden_set, required_set in checks:
         if crate not in present:

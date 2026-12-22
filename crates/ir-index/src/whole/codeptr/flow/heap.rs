@@ -290,10 +290,7 @@ impl World<'_, '_, '_> {
             return Some(Probe::Conflict);
         }
         let Some(summary) = self.writes.get(&callee) else { return Some(mode.opaque(work)); };
-        #[cfg(feature = "checked-frames")]
         let checked = own.is_none() && self.certified(call,base,offset,work);
-        #[cfg(not(feature = "checked-frames"))]
-        let checked = false;
         join_conditions(&mut work.conditions, summary.conditions);
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {

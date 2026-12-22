@@ -1,92 +1,146 @@
-//! A transient second join. Nothing here is an index row, a reusable fact or
-//! a new source of targets: only an installed-return epoch may ask the kernel.
+//! Solver-neutral, bounded, transient frame-crossing trial descriptors.
+//!
+//! Nothing here imports `ir-sat`, persists an index row, emits a reusable fact,
+//! or accepts a callback returning `bool` that could upgrade persisted index
+//! facts. Only `ir_index::whole::run_frame_trial` constructs a scratch `Joined`
+//! whose edges, producers, slots, and cache products are discarded after
+//! producing `Vec<FrameTrialOutcome>`.
 use super::*;
 use crate::whole::{self, BuildOptions};
 use ir_analysis::{
     discover::{Discovery, Limits},
     frame::FrameContract,
 };
-use ir_sat::receipt::frame::{
-    ActualBindings, ObjectIdentity, Preservation, PreservationRefusal as Reject,
-    PreservationRequest, PreservationResult, ProtectedCell, SeparationBasis,
-};
 use std::num::NonZeroU64;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FrameDestination {
-    Transient,
-    Persist,
+/// Solver-neutral object generation identity for a protected cell.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CrossingObject {
+    pub owner: Address,
+    pub definition: BlockId,
+    pub register: RegId,
+    pub factory: Address,
+    pub generation: BlockId,
+    pub source: crate::Pc,
 }
-#[derive(Debug, Default)]
-pub struct FrameMetrics {
-    pub examined: usize,
-    pub discharged: usize,
-    pub rejected: BTreeMap<Reject, usize>,
-    pub unlocked: usize,
+
+/// Solver-neutral protected memory cell descriptor.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ProtectedCellDescriptor {
+    pub root: CrossingObject,
+    pub displacement: i64,
+    pub bytes: NonZeroU64,
 }
+
+/// Canonical key uniquely binding one crossing approval to a single original
+/// caller site, call block, call source, target, and exact protected cells.
+/// An approval for one site, depth, or displacement never applies to another.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CrossingKey {
+    pub owner: Address,
+    pub site_block: BlockId,
+    pub call_block: BlockId,
+    pub call_source: crate::Pc,
+    pub target: Address,
+    pub cells: Vec<ProtectedCellDescriptor>,
+}
+
+/// Complete solver-neutral descriptor emitted when a transient frame trial
+/// needs an external preservation proof from `ir-workbench`.
+#[derive(Clone, Debug)]
+pub struct CrossingDescriptor {
+    pub key: CrossingKey,
+    pub arguments: Vec<(RegId, Path)>,
+}
+
+/// Solver-neutral local precheck refusal emitted before consulting `ir-sat`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CrossingPrecheck {
+    Retirement,
+    Control,
+    Budget,
+    UnknownGeneration,
+    Extent,
+    Subject,
+}
+
+/// Solver-neutral provisional outcome for one indirect site in a transient
+/// frame trial.
+///
+/// `targets`, `provider`, and `trial_eligible_after` are scratch outputs only;
+/// they carry proof authority only when every `approved` key was issued by
+/// `ir_sat::receipt::frame::CheckedFrames::preserves` via
+/// `ir_workbench::frames::resolve_frames`.
 #[derive(Debug)]
-pub struct FrameResolution {
+pub struct FrameTrialOutcome {
     pub owner: Address,
     pub site: Option<crate::Pc>,
     pub block: BlockId,
     pub initial: FlowLoss,
-    pub metrics: FrameMetrics,
-    pub proofs: Vec<Preservation>,
     pub remaining: Option<FlowLoss>,
     pub targets: Vec<crate::Pc>,
     pub reason: Option<IndirectReason>,
     pub provider: Option<crate::IndirectEvidence>,
-    pub completeness: Completeness,
-}
-#[derive(Default)]
-pub(in crate::whole) struct Attempts {
-    metrics: FrameMetrics,
-    proofs: Vec<Preservation>,
-}
-pub(in crate::whole) type Ledger = BTreeMap<(Address, BlockId), Attempts>;
-pub(in crate::whole) struct Pass<'a> {
-    pub basis: &'a SeparationBasis<'a>,
-    pub retiring: &'a BTreeSet<Address>,
-    pub attempts: Ledger,
-    resolutions: Vec<FrameResolution>,
+    pub eligible_before: bool,
+    pub trial_eligible_after: bool,
+    pub precheck_rejected: BTreeMap<CrossingPrecheck, usize>,
+    pub pending: Vec<CrossingDescriptor>,
 }
 
-/// Resolve original mapped L1 only. Storage is authenticated by the kernel;
-/// the retirement inventory can only veto edges.
-/// No observed-stability, library, replay, declaration or substitution inputs.
-pub fn resolve_frames(
-    basis: &SeparationBasis<'_>,
+/// Read-only view of pre-approved/refused crossing keys for a single scratch trial.
+pub(in crate::whole) struct TrialState<'a> {
+    pub approved: &'a BTreeSet<CrossingKey>,
+    pub refused: &'a BTreeSet<CrossingKey>,
+}
+
+#[derive(Default)]
+pub(in crate::whole) struct Attempts {
+    precheck_rejected: BTreeMap<CrossingPrecheck, usize>,
+    approved: Vec<CrossingKey>,
+    pending: Vec<CrossingDescriptor>,
+    examined: usize,
+}
+
+pub(in crate::whole) type Ledger = BTreeMap<(Address, BlockId), Attempts>;
+
+pub(in crate::whole) struct Pass<'a> {
+    pub state: TrialState<'a>,
+    pub retiring: &'a BTreeSet<Address>,
+    pub attempts: Ledger,
+    pub outcomes: Vec<FrameTrialOutcome>,
+}
+
+/// Run one isolated, transient frame-crossing trial over original mapped L1.
+///
+/// The returned outcomes never modify any index archive, reuse cache, or
+/// persisted row. Callers needing proof-backed resolution should use
+/// `ir_workbench::frames::resolve_frames`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_frame_trial(
+    entries: &BTreeMap<Address, String>,
+    abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
+    initial_data: &[(u64, &[u8])],
     loader: Option<whole::LeafVtables<'_>>,
     retiring: &BTreeSet<Address>,
-    destination: FrameDestination,
-) -> Result<Vec<FrameResolution>, String> {
-    if destination == FrameDestination::Persist {
-        return Err(
-            format!("V{} cannot represent checked crossing evidence; request transient resolutions", crate::CURRENT_SCHEMA_VERSION),
-        );
-    }
-    let programs = basis.frames().programs();
-    let abi = programs
-        .values()
-        .next()
-        .and_then(|p| p.stack_abi())
-        .ok_or("missing machine ABI")?;
-    let entries = programs.keys().map(|&a| (a, String::new())).collect();
+    approved: &BTreeSet<CrossingKey>,
+    refused: &BTreeSet<CrossingKey>,
+    load: impl FnMut(Address) -> Result<Discovery, String>,
+) -> Result<Vec<FrameTrialOutcome>, String> {
     let options = BuildOptions {
         frame_contract: FrameContract::AbiPrivateLocals,
-        initial_data: basis.writable(),
+        initial_data,
         layout_loader: loader,
         ..Default::default()
     };
     let mut pass = Pass {
-        basis,
+        state: TrialState { approved, refused },
         retiring,
         attempts: Ledger::new(),
-        resolutions: Vec::new(),
+        outcomes: Vec::new(),
     };
     whole::build_once(
-        &entries,
+        entries,
         abi,
         readonly,
         Limits::default(),
@@ -97,12 +151,9 @@ pub fn resolve_frames(
         None,
         None,
         Some(&mut pass),
-        |entry| {
-            let p = programs.get(&entry).ok_or("not a checked original")?;
-            Ok(Discovery::single(p.machine_original().ok_or("missing machine source")?))
-        },
+        load,
     )?;
-    Ok(pass.resolutions)
+    Ok(pass.outcomes)
 }
 
 impl Pass<'_> {
@@ -126,47 +177,34 @@ impl Pass<'_> {
                 }) else {
                     continue;
                 };
-                let Attempts {
-                    mut metrics,
-                    proofs,
-                } = self.attempts.remove(&(owner, block)).unwrap_or_default();
+                let attempts = self.attempts.remove(&(owner, block)).unwrap_or_default();
                 let remaining = trial
                     .losses
                     .get(&owner)
                     .and_then(|ls| FlowLoss::for_site(after, ls));
-                let success = initial.blocker == Blocker::InterveningCallClobber
+                let eligible_before = initial.blocker == Blocker::InterveningCallClobber
                     && initial.budget.is_none()
                     && before.evidence.full_writer_inventory()
-                    && before.targets.is_empty()
-                    && !proofs.is_empty()
-                    && metrics.rejected.is_empty()
-                    && remaining.is_none()
+                    && before.targets.is_empty();
+                let trial_eligible_after = remaining.is_none()
                     && after.completeness == Completeness::Corroborated
                     && !after.targets.is_empty()
                     && after.evidence.full_writer_inventory()
                     && after.evidence.installed.is_some()
                     && !after.evidence.conditions.observed_vptr_stability;
-                metrics.unlocked = usize::from(success);
-                self.resolutions.push(FrameResolution {
+                self.outcomes.push(FrameTrialOutcome {
                     owner,
                     site: before.source,
                     block,
                     initial: initial.clone(),
-                    metrics,
-                    proofs,
-                    remaining: (!success).then(|| remaining.unwrap_or(initial).clone()),
-                    targets: if success {
-                        after.targets.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    reason: after.reason.filter(|_| success),
-                    provider: success.then(|| after.evidence.clone()),
-                    completeness: if success {
-                        Completeness::Corroborated
-                    } else {
-                        Completeness::Open
-                    },
+                    remaining: remaining.cloned(),
+                    targets: after.targets.clone(),
+                    reason: after.reason,
+                    provider: Some(after.evidence.clone()),
+                    eligible_before,
+                    trial_eligible_after,
+                    precheck_rejected: attempts.precheck_rejected,
+                    pending: attempts.pending,
                 });
             }
         }
@@ -181,22 +219,18 @@ impl World<'_, '_, '_> {
         let Some(attempts) = &work.crossings else {
             return false;
         };
-        attempts
-            .proofs
-            .iter()
-            .filter_map(Preservation::crossing)
-            .any(|proof| {
-                proof.cells.iter().any(|cell| {
-                    let root = cell.root;
-                    base == Base::Result(root.definition, root.register)
-                        && offset == cell.displacement
-                        && u64::from(self.width.bits() / 8) == cell.bytes.get()
-                        && std::ptr::eq(
-                            call,
-                            &self.bodies[&root.owner].0.blocks[proof.block.0 as usize],
-                        )
-                })
+        attempts.approved.iter().any(|key| {
+            key.cells.iter().any(|cell| {
+                let root = cell.root;
+                base == Base::Result(root.definition, root.register)
+                    && offset == cell.displacement
+                    && u64::from(self.width.bits() / 8) == cell.bytes.get()
+                    && std::ptr::eq(
+                        call,
+                        &self.bodies[&root.owner].0.blocks[key.call_block.0 as usize],
+                    )
             })
+        })
     }
 
     pub(super) fn checked_crossing(
@@ -206,7 +240,7 @@ impl World<'_, '_, '_> {
         p: &crate::InstalledProducer,
         work: &mut Work,
     ) -> Option<bool> {
-        let basis = self.links.frames?;
+        let trial = self.links.frame_trial?;
         let call = &self.bodies[&d.owner].0.blocks[at.0 as usize];
         let target = call.callee?;
         let Base::Result(definition, register) = d.value.base else {
@@ -215,14 +249,15 @@ impl World<'_, '_, '_> {
         if work
             .crossings
             .as_ref()
-            .is_some_and(|a| a.metrics.examined >= 32)
+            .is_some_and(|a| a.examined >= 32)
         {
             return work.limit(BudgetKind::CallDepth, d, At::end(at));
         }
         work.charge(1 + p.stamps.len(), d, At::end(at))?;
-        let check = || -> Result<Preservation, Reject> {
+        let site_block = work.site_block?;
+        let build = || -> Result<CrossingDescriptor, CrossingPrecheck> {
             if self.links.retiring.contains(&target) {
-                return Err(Reject::Retirement);
+                return Err(CrossingPrecheck::Retirement);
             }
             if call.indirect_call
                 || call.clobber.is_some()
@@ -232,7 +267,7 @@ impl World<'_, '_, '_> {
                     .get(&target)
                     .is_some_and(|(_, row)| row.immutable_barrier())
             {
-                return Err(Reject::Control);
+                return Err(CrossingPrecheck::Control);
             }
             if self.bodies[&target]
                 .0
@@ -241,10 +276,10 @@ impl World<'_, '_, '_> {
                 .flat_map(|b| &b.stores)
                 .any(|s| matches!(s.address_loss, Some((SliceFailure::Budget(_), _))))
             {
-                return Err(Reject::Budget);
+                return Err(CrossingPrecheck::Budget);
             }
             let [arm] = p.origin.chain.as_slice() else {
-                return Err(Reject::UnknownGeneration);
+                return Err(CrossingPrecheck::UnknownGeneration);
             };
             if d.possible_alias_write
                 || p.origin.generation.publication.is_some()
@@ -260,51 +295,56 @@ impl World<'_, '_, '_> {
                         })
                 })
             {
-                return Err(Reject::UnknownGeneration);
+                return Err(CrossingPrecheck::UnknownGeneration);
             }
-            let root = ObjectIdentity {
+            let root = CrossingObject {
                 owner: d.owner,
                 definition,
                 register,
                 factory: arm.owner.into(),
                 generation: BlockId(p.origin.generation.block),
-                source: p.origin.generation.source.into(),
+                source: p.origin.generation.source,
             };
-            let bytes = NonZeroU64::new(u64::from(self.width.bits() / 8)).ok_or(Reject::Extent)?;
+            let bytes =
+                NonZeroU64::new(u64::from(self.width.bits() / 8)).ok_or(CrossingPrecheck::Extent)?;
             let cells: Vec<_> = p
                 .stamps
                 .iter()
-                .map(|s| ProtectedCell {
+                .map(|s| ProtectedCellDescriptor {
                     root,
                     displacement: s.offset,
                     bytes,
                 })
                 .collect();
-            let bindings = ActualBindings {
-                site: at,
-                source: call.call_source.ok_or(Reject::Subject)?,
-                target,
-                arguments: &call.arguments,
-            };
-            match basis.frames().preserves(PreservationRequest {
-                protected: &cells,
-                bindings,
-                basis,
-            }) {
-                PreservationResult::Preserved(proof) => Ok(proof),
-                PreservationResult::Refused(r) => Err(r),
-            }
+            let call_source = call.call_source.ok_or(CrossingPrecheck::Subject)?;
+            Ok(CrossingDescriptor {
+                key: CrossingKey {
+                    owner: d.owner,
+                    site_block,
+                    call_block: at,
+                    call_source: call_source.into(),
+                    target,
+                    cells,
+                },
+                arguments: call.arguments.clone(),
+            })
         };
         let attempts = work.crossings.get_or_insert_with(Default::default);
-        attempts.metrics.examined += 1;
-        match check() {
-            Ok(proof) => {
-                attempts.metrics.discharged += 1;
-                attempts.proofs.push(proof);
-                Some(true)
+        attempts.examined += 1;
+        match build() {
+            Ok(descriptor) => {
+                if trial.approved.contains(&descriptor.key) {
+                    attempts.approved.push(descriptor.key);
+                    Some(true)
+                } else if trial.refused.contains(&descriptor.key) {
+                    Some(false)
+                } else {
+                    attempts.pending.push(descriptor);
+                    Some(false)
+                }
             }
             Err(r) => {
-                *attempts.metrics.rejected.entry(r).or_default() += 1;
+                *attempts.precheck_rejected.entry(r).or_default() += 1;
                 Some(false)
             }
         }

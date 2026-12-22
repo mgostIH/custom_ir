@@ -19,7 +19,7 @@ ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }
 ir-image = { path = "../ir-image" }
-ir-index = { path = "../ir-index", features = ["checked-frames"] }
+ir-index = { path = "../ir-index" }
 ir-passes = { path = "../ir-passes" }
 ir-protocol = { path = "../ir-protocol" }
 ir-report = { path = "../ir-report" }

@@ -4,7 +4,7 @@
 mod pe_fixture;
 #[path = "support/ram_receipts.rs"]
 mod ram_receipts;
-#[path = "../../ir-index/tests/support/frame_crossing.rs"]
+#[path = "../../ir-workbench/tests/support/frame_crossing.rs"]
 mod frame_crossing;
 
 #[test]

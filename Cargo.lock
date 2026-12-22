@@ -1118,7 +1118,6 @@ dependencies = [
  "ir-core",
  "ir-eval",
  "ir-passes",
- "ir-sat",
  "serde",
  "serde_json",
  "tempfile",

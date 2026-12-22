@@ -5,9 +5,6 @@ edition.workspace = true
 
 [features]
 test-fixtures = []
-# Transient SAT-backed frame-preservation crossing check used only by CLI proof tools.
-# Query-only consumers (ir-index --no-default-features, ir-report) omit ir-sat and solvers.
-checked-frames = ["dep:ir-sat"]
 
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
@@ -18,7 +15,6 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 ir-analysis = { path = "../ir-analysis" }
 ir-core = { path = "../ir-core" }
 ir-passes = { path = "../ir-passes" }
-ir-sat = { path = "../ir-sat", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "=3.27.0"

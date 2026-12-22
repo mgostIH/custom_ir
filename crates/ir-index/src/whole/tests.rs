@@ -1080,7 +1080,7 @@ fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
     let initial_data = [(0x4000, &[0; 8][..]), (0x5000, source.as_slice())];
     let options = BuildOptions { initial_data: &initial_data, all_image_roots: Some(true), ..Default::default() };
     let (rows, _) = build_once(&entries, abi, &[], Limits::default(), options, cache::Cache::new(options.cache),
-        None, false, None, None, #[cfg(feature = "checked-frames")] None, |entry| {
+        None, false, None, None, None, |entry| {
             let instructions = match entry.pc {
                 0x100 => "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
                           call 0:bv32, %t, done

@@ -520,33 +520,18 @@ pub fn resolve_elf_frames(
     file: &[u8],
     base: Option<u64>,
     frames: &ir_sat::receipt::frame::CheckedFrames,
-) -> Result<Vec<ir_index::whole::FrameResolution>, String> {
-    use ir_index::whole::{FrameDestination, resolve_frames};
-    let image = ir_image::elf::Executable::load(file, base)?;
-    let basis = frames.elf_basis(file).map_err(|e| e.to_string())?;
-    resolve_frames(
-        &basis,
-        ir_image::LoadedExecutable::Elf(&image).static_dispatch().spans(),
-        None,
-        &BTreeSet::new(),
-        FrameDestination::Transient,
-    )
+) -> Result<Vec<ir_workbench::frames::FrameResolution>, String> {
+    ir_workbench::frames::resolve_elf_frames(file, base, frames)
 }
 
 /// Transient, single-image static resolution. Rebind every instruction
 /// to the loaded executable mapping before supplying loader data and
 /// DIR64-backed table words. Never import edges into the PE index.
-pub fn resolve_pe_frames(file:&[u8], frames:&ir_sat::receipt::frame::CheckedFrames)
-    -> Result<Vec<ir_index::whole::FrameResolution>,String> {
-    use ir_index::whole::{FrameDestination, LeafVtables, resolve_frames};
-    let image = ir_image::pe::Executable::load(file,None)?;
-    let basis = frames.pe_basis(file).map_err(|e| e.to_string())?;
-    if basis.writable() != image.initial_data_spans() {
-        return Err("frame storage differs from the loaded section inventory".into());
-    }
-    let loader = LeafVtables {word:&|pc| image.table_word(pc),leaf_end:&|_| None};
-    resolve_frames(&basis,ir_image::LoadedExecutable::Pe(&image).static_dispatch().spans(),
-        Some(loader),&BTreeSet::new(),FrameDestination::Transient)
+pub fn resolve_pe_frames(
+    file: &[u8],
+    frames: &ir_sat::receipt::frame::CheckedFrames,
+) -> Result<Vec<ir_workbench::frames::FrameResolution>, String> {
+    ir_workbench::frames::resolve_pe_frames(file, frames)
 }
 
 pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
