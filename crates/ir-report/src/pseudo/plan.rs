@@ -1,0 +1,1730 @@
+//! Borrowed, single-function presentation plan. Only L1 owns operations,
+//! operands and transfers; this layer selects views and their layout.
+#[path = "_expr.rs"]
+pub(super) mod expr;
+#[path = "render/region.rs"]
+mod region;
+#[path = "render/forward.rs"]
+mod forward;
+use super::{render::{field_name, identifier}, status::StatusRegisterModel};
+use super::{
+    PresentationOverlay, PseudoOptions, calls,
+    cfg::{Cfg, NaturalLoop, index},
+    facts::{
+        Def, FlagObservations, Values, abi_elisions, elide_producers, entry_read, flag_writes,
+        elide_status, register_unchanged, resolve_alias, scratch, unchanged_between, undefined_flags, value,
+    },
+    mechanics::{Mechanics, Preservation, ReturnValue, call_preservation, call_preserves},
+    predicate::{Guard, Match, Predicate},
+};
+use crate::dossier::Input;
+use ir_analysis::effects::Effects;
+use ir_core::{
+    ast::*,
+    provenance::{Address, Provenance, Site},
+};
+use ir_index::display::Offset;
+use ir_passes::ReadOnlyImage;
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+};
+
+pub(super) type GuardEdges<'a> = (Guard<'a>, &'a Edge, &'a Edge, Option<usize>);
+
+pub(super) struct FieldLabel<'a> {
+    pub(super) name: Cow<'a, str>,
+    pub(super) ty: Option<&'a str>,
+    pub(super) evidence: &'static str,
+    pub(super) alternatives: Option<String>,
+}
+
+impl FieldLabel<'_> {
+    pub(super) fn inferred(&self) -> bool {
+        matches!(self.evidence, "Retypd" | "indexed Retypd")
+    }
+}
+
+struct FrameCoordinates<'a, 'b> {
+    frame: &'a ir_analysis::frame::Frame,
+    adrift: Option<&'b [bool]>,
+}
+
+impl FrameCoordinates<'_, '_> {
+    pub(super) fn is_adrift(&self, n: usize) -> bool {
+        self.adrift.is_some_and(|adrift| adrift[n])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MemoryAddress<'a> {
+    Field(&'a Operand, i64),
+    Local(i64),
+    Stack(i64),
+}
+
+fn emitted_operands<'a>(
+    addresses: &HashMap<Site, MemoryAddress<'a>>, rewrites: &HashMap<Site, expr::Rewrite<'a>>,
+    site: Site, inst: &'a Inst,
+) -> impl Iterator<Item = &'a Operand> + use<'a> {
+    let rewrite = rewrites.get(&site).map(expr::Rewrite::operands);
+    let (base, skip) = if rewrite.is_some() {
+        (None, inst.args.len())
+    } else {
+        match addresses.get(&site) {
+            Some(MemoryAddress::Field(base, _)) => (Some(*base), 1),
+            Some(MemoryAddress::Local(_) | MemoryAddress::Stack(_)) => (None, 1),
+            None => (None, 0),
+        }
+    };
+    rewrite.into_iter().flatten().chain(base).chain(inst.args.iter().skip(skip))
+}
+
+pub(super) struct Dispatch<'body, 'label> {
+    pub(super) base: &'body Operand,
+    pub(super) vptr: Option<i64>,
+    pub(super) offset: i64,
+    pub(super) field: Option<FieldLabel<'label>>,
+    pub inline: bool,
+}
+
+/// A non-executable layout stream. Control actions borrow L1 edges; a bind
+/// is always a single parallel transfer, never a sequence of assignments.
+type Layout<'a> = Vec<Step<'a>>;
+#[derive(Clone, Copy)]
+pub(super) enum Step<'a> {
+    Block(usize, usize), Label(usize, usize), Instructions(usize, usize),
+    Term(usize, usize), Guard(usize, usize), Call(usize, usize),
+    Linear { n: usize, depth: usize, bind: bool },
+    Preheader(usize, &'a Edge),
+    Bind(&'a Edge, usize, Option<Site>), Goto(&'a Edge, usize, Option<Site>), Join(usize),
+    If(usize, &'a Operand, bool, usize), ElseIf(usize), Else(usize), Close(usize),
+    Switch((Option<&'a Operand>, &'a Operand), usize),
+    Case(usize, (Option<u64>, u64), usize), Default(usize), Break(usize),
+    While(usize, &'a Operand, bool), Do, DoWhile(usize, &'a Operand, bool, Option<usize>),
+    LoopTest(usize, usize, &'a Operand, bool), Continue(usize),
+}
+
+impl Step<'_> {
+    /// A switch-arm jump, preheader or split backedge can be represented
+    /// solely by a binding, a fallthrough or a loop test.
+    fn structured_jump(self) -> Option<usize> {
+        if let Self::Linear { n, .. } | Self::Preheader(n, _) | Self::DoWhile(_, _, _, Some(n)) = self {
+            return Some(n);
+        }
+        if let Self::Bind(_, _, Some(Site::Term(b))) | Self::Goto(_, _, Some(Site::Term(b))) = self {
+            return Some(index(b));
+        }
+        None
+    }
+}
+
+/// Inputs with their L1 widths and the existing open structural observations.
+#[derive(Default)]
+pub(super) struct Signature<'a> {
+    pub regs: Vec<RegId>,
+    pub open: bool,
+    pub capabilities: Option<&'a ir_analysis::Signature>,
+}
+
+/// Keep the original geometry even for an unprojected memory operand.
+pub(super) struct AccessView<'a> {
+    pub access: Access,
+    pub address: &'a Operand,
+    pub field: Option<FieldLabel<'a>>,
+}
+
+/// Orthogonal sources, bound to this exact selected body. Provenance is
+/// keyed by L1 Site, not just PC (multiple effects can share one PC).
+pub(super) struct Annotations<'a> {
+    pub provenance: Option<&'a Provenance>,
+    pub proofs: Option<&'a super::FunctionProofs>,
+    pub trace: Option<super::TracePresentation<'a>>,
+}
+
+pub(super) struct PseudoPlan<'a> {
+    pub input: &'a Input<'a>,
+    pub entry: Address,
+    pub opts: PseudoOptions<'a>,
+    pub overlay: Option<&'a dyn PresentationOverlay>,
+    pub annotations: Annotations<'a>,
+    pub effects: &'a BTreeMap<Address, Effects>,
+    pub(super) image: &'a ReadOnlyImage<'a>,
+    pub(super) body: &'a Function,
+    pub(super) cfg: Cfg,
+    pub(super) values: Values<'a>,
+    pub(super) dead: Vec<Vec<bool>>,
+    pub(super) folded: HashMap<ValueId, expr::Size>,
+    pub(super) return_joins: HashMap<usize, usize>,
+    pub(super) uses: HashMap<ValueId, (Site, usize)>,
+    pub(super) comparisons: Vec<Option<Predicate<'a>>>,
+    pub(super) guards: Vec<Option<GuardEdges<'a>>>,
+    pub(super) mechanics: Mechanics<'a>,
+    pub(super) rendered: Vec<Vec<&'a Operand>>,
+    pub(super) call_args: Vec<calls::CallArgs>,
+    pub(super) short_call_notes: bool,
+    pub(super) live_params: HashSet<ValueId>,
+    pub(super) addresses: HashMap<Site, MemoryAddress<'a>>,
+    pub(super) stack_reads: HashMap<ValueId, i64>,
+    pub(super) local_anchor: Option<i64>,
+    pub(super) aliases: HashMap<ValueId, &'a Operand>,
+    pub(super) rewrites: HashMap<Site, expr::Rewrite<'a>>,
+    pub(super) entry_params: BTreeMap<RegId, Option<Width>>,
+    pub(super) entry_aliases: HashMap<RegId, String>,
+    pub(super) elided_status: bool,
+    pub(super) folded_call_reads: bool,
+    pub(super) signature: Signature<'a>,
+    pub(super) accesses: HashMap<Site, AccessView<'a>>,
+    pub(super) layout: Layout<'a>,
+    pub(super) repeated: HashSet<usize>,
+    pub(super) elided_flags: bool,
+    pub(super) dispatches: HashMap<usize, Dispatch<'a, 'a>>,
+    pub(super) status_model: Option<StatusRegisterModel>,
+    pub(super) dominated_controls: usize,
+    pub(super) statements: Vec<Vec<Statement<'a>>>,
+    terms: Vec<PlanDisposition>,
+    pub(super) folded_assignments: HashSet<Site>,
+}
+
+impl<'a> PseudoPlan<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "borrowed report inputs and the selected body"
+    )]
+    pub(super) fn build(
+        input: &'a Input<'a>,
+        entry: Address,
+        body: &'a Function,
+        opts: &PseudoOptions<'a>,
+        overlay: Option<&'a dyn PresentationOverlay>,
+        image: &'a ReadOnlyImage<'a>,
+        effects: &'a BTreeMap<Address, Effects>,
+        register_names: &OnceCell<HashSet<&'static str>>,
+        observations: FlagObservations<'_>,
+    ) -> Result<Self, String> {
+        let cfg = Cfg::new(body);
+        let values = Values::new(body);
+        let matcher = Match {
+            values: &values,
+            body,
+            cfg: &cfg,
+            input,
+            entry,
+            adrift: observations.reads.adrift(entry),
+        };
+        let mut guards: Vec<_> = (0..body.blocks.len())
+            .map(|n| (!opts.strict).then(|| matcher.guard(n)).flatten())
+            .collect();
+        let repeated = if !opts.strict && abi_elisions(input) {
+            forward::dominated_guards(&matcher, &mut guards)
+        } else { HashSet::new() };
+        let mut hidden = vec![false; body.blocks.len()];
+        // Rendering an inline guard does not discharge the fault's reaching
+        // state, even for an empty trap_exit without a host callback.
+        let mut omitted = vec![false; body.blocks.len()];
+        for (guard, trap, _, _) in guards.iter().flatten() {
+            hidden[index(trap.block)] = true;
+            omitted[index(trap.block)] = guard.proved();
+        }
+        let callbacks: Vec<_> = body.blocks.iter().enumerate().map(|(n, b)| {
+            hidden[n] && !omitted[n] && observations.reads.hidden_callback(entry, BlockId(n as u32), &b.insts)
+        }).collect();
+        // Inline terminal control guards are not additional normal loop exits.
+        // Other terminating branches keep their original CFG geometry.
+        let folded_loop_guard = |n: usize| guards[n].is_some_and(|(guard, trap, _, _)| {
+            matches!(guard, Guard::Alignment { proved: true, .. } | Guard::ControlState { .. })
+                || matches!(body.blocks[index(trap.block)].term, Term::Jump(_))
+        });
+        let loop_cfg = (!opts.strict && cfg.loops.iter().any(Option::is_some)
+            && (0..body.blocks.len()).any(folded_loop_guard))
+            .then(|| Cfg::with_edges(body, |n, i| {
+                !folded_loop_guard(n) || guards[n].is_some_and(|(_, _, go, _)| {
+                    body.blocks[n].term.edges().nth(i).is_some_and(|e| std::ptr::eq(e, go))
+                })
+            }));
+        let tails = if opts.strict { Vec::new() } else {
+            let sites = observations.reads.tails(entry);
+            if sites.is_empty() { vec![false; body.blocks.len()] } else { sites.to_vec() }
+        };
+        let call_args = if opts.strict { Vec::new() } else { calls::call_evidence(input, entry, body, effects, observations.reads, &tails) };
+        let mut dead = if opts.strict {
+            body.blocks.iter().map(|b| vec![false; b.insts.len()]).collect()
+        } else {
+            flag_writes(body, input, &cfg, &values, effects, entry, observations, &omitted, &tails, &call_args)
+        };
+        let elided = !opts.strict && body.blocks.iter().enumerate().any(|(n, block)| {
+            !hidden[n] && block.insts.iter().zip(&dead[n]).any(|(i, &dead)| dead && matches!(i.op, Op::WriteReg(..)))
+        });
+        let comparisons: Vec<_> = body.blocks.iter().zip(&guards).map(|(b, guard)| {
+            if !opts.strict && guard.is_none() && let Term::BranchIf { cond, .. } = &b.term {
+                matcher.predicate(cond)
+            } else { None }
+        }).collect();
+        let mechanics = if opts.strict {
+            Mechanics::default()
+        } else {
+            Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.retains_state(entry),
+                tails, &call_args, observations.registers)
+        };
+        let rendered = if opts.strict { Vec::new() } else {
+            body.blocks.iter().enumerate().map(|(n, b)| {
+                let mut args = Vec::new();
+                if hidden[n] { return args; }
+                if let Some((guard, _, _, _)) = guards[n] {
+                    match guard {
+                        Guard::Alignment { ptr, proved: false, .. } | Guard::ControlState { capture: ptr, proved: false, .. } => args.push(ptr),
+                        Guard::Fault { cond, .. } => args.push(cond),
+                        Guard::Alignment { proved: true, .. } | Guard::ControlState { proved: true, .. } => {}
+                    }
+                } else if let Some(ret) = &mechanics.returns[n] {
+                    args.extend(ret.iter().filter_map(|r| r.operand()));
+                } else if let Some(p) = comparisons[n] {
+                    args.extend([p.lhs, p.rhs]);
+                } else {
+                    match &b.term {
+                        Term::BranchIf { cond, .. } => args.push(cond),
+                        Term::Call { context, target, .. } | Term::IndirectJump { context, target } =>
+                            args.extend([context, target]),
+                        Term::Return(values) => args.extend(values),
+                        Term::Jump(_) | Term::TrapExit(_) => {}
+                    }
+                }
+                args
+            }).collect()
+        };
+        let mut listing = Self {
+            input,
+            entry,
+            opts: *opts,
+            overlay,
+            image,
+            body,
+            cfg,
+            values,
+            dead,
+            folded: HashMap::new(),
+            return_joins: HashMap::new(),
+            uses: HashMap::new(),
+            comparisons,
+            guards,
+            annotations: Annotations {
+                provenance: input.provenance.get(&entry),
+                proofs: opts.proofs.and_then(|table| table.get(&entry)).filter(|proofs| {
+                    !opts.strict && proofs.subject_entry == Some(entry) && proofs.body_id.is_some()
+                        && proofs.body_id == input.functions.body_id(&entry) && proofs.authority.is_verified_sat()
+                }),
+                trace: input.supplements.trace,
+            },
+            effects,
+            mechanics,
+            rendered,
+            call_args,
+            short_call_notes: false,
+            live_params: HashSet::new(),
+            addresses: HashMap::new(),
+            stack_reads: HashMap::new(),
+            local_anchor: None,
+            aliases: HashMap::new(),
+            rewrites: HashMap::new(),
+            entry_params: BTreeMap::new(),
+            entry_aliases: HashMap::new(),
+            elided_status: false,
+            folded_call_reads: false,
+            signature: Signature::default(),
+            accesses: HashMap::new(),
+            layout: Vec::new(),
+            repeated,
+            elided_flags: elided,
+            dispatches: HashMap::new(),
+            status_model: StatusRegisterModel::fp(input),
+            dominated_controls: 0,
+            statements: Vec::new(),
+            terms: Vec::new(),
+            folded_assignments: HashSet::new(),
+        };
+        for (n, b) in body.blocks.iter().enumerate() {
+            for (i, inst) in b.insts.iter().enumerate() {
+                if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
+                    listing.accesses.insert(Site::Inst(BlockId(n as u32), i),
+                        AccessView { access, address: &inst.args[0], field: None });
+                }
+            }
+        }
+        if !opts.strict {
+            let host_observed = observations.reads.retains_state(entry);
+            let coordinates = listing.frame_coordinates(observations.reads);
+            listing.plan_memory_addresses(host_observed, coordinates.as_ref());
+            for (n, b) in body.blocks.iter().enumerate() {
+                if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
+                    listing.rendered[n].push(base);
+                }
+            }
+            listing.plan_calls();
+            listing.clean_producers(&hidden);
+            if StatusRegisterModel::fp(input).is_some() && abi_elisions(input) {
+                let controls: Vec<_> = listing.guards.iter().map(|g| match g {
+                    Some((Guard::ControlState { capture: control, .. }, ..)) => Some(*control),
+                    _ => None,
+                }).collect();
+                let edge_starts = listing.push_live_edges(&hidden);
+                let calls = &listing.call_args;
+                (listing.aliases, listing.elided_status) = elide_status(input, entry, body, &listing.cfg, &listing.values, &mut listing.dead,
+                    &listing.rendered, &controls, |n, reg| {
+                        let call = &calls[n];
+                        callbacks[n] || call.observation.retains_state() || observations.reads.observes_fp_status(entry, BlockId(n as u32), call.target)
+                            || call.target.is_none_or(|target| !input.functions.contains_key(&target))
+                                && call.extra_reads.contains(&reg)
+                    },
+                    &listing.mechanics.tails, &omitted, observations.reads.observes_fp_return(entry));
+                listing.pop_live_edges(edge_starts);
+                if listing.elided_status || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
+            }
+            if abi_elisions(input) {
+                listing.elide_register_writes(&omitted, observations.registers);
+                listing.clean_producers(&hidden);
+                listing.plan_call_outputs(observations, &hidden, &callbacks);
+                listing.fold_call_assignments();
+                listing.clean_producers(&hidden);
+                // Only rendered captures demand SP. Return-address mechanics and
+                // substituted entry-relative addresses have already been selected.
+                let sp = input.abi.stack_pointer;
+                if !host_observed && !input.analysis.unmodeled.contains(&entry)
+                    // A stack-return proof includes the pop. Link-register
+                    // returns prove the PC, not the caller's restored SP.
+                    && input.analysis.frames.get(&entry).is_some_and(|frame| frame.stack_pointer() == Some(sp)
+                        && (matches!(input.abi.return_address, arch_common::ReturnAddress::Stack { .. })
+                            || frame.preserved_registers.contains(&sp)))
+                    && !observations.registers.is_some_and(|regs| regs.contains_key(&sp))
+                {
+                    listing.elide_writes([sp], &omitted, observations.registers);
+                    listing.clean_producers(&hidden);
+                }
+            } else {
+                listing.plan_call_outputs(observations, &hidden, &callbacks);
+            }
+            for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
+                if let Some((base, _)) = arg { listing.rendered[n].push(base); }
+            }
+            let old_aliases = listing.aliases.len();
+            if let Some(coordinates) = coordinates { listing.forward_loads(&coordinates); }
+            listing.forward_parameters();
+            listing.compress_aliases();
+            listing.plan_expressions(&hidden);
+            listing.forward_status_projections();
+            if !listing.rewrites.is_empty() || listing.aliases.len() != old_aliases { listing.clean_producers(&hidden); }
+            listing.plan_entry_params();
+            listing.plan_entry_aliases(register_names);
+            listing.push_live_edges(&hidden);
+            listing.fold(!host_observed && abi_elisions(input));
+            listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
+                let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
+                listing.visible(index(block), i, &body.blocks[index(block)].insts[i]).then_some(*offset)
+            }).min();
+        }
+        listing.signature = Signature {
+            regs: calls::ordered_args(input.abi, |r| listing.entry_params.contains_key(&r)),
+            open: !opts.strict && (listing.entry_params.values().any(Option::is_none)
+                || effects.get(&entry).is_none_or(|e| !e.register_transfer_safe() || e.register_inputs_open || e.direct_inputs_incomplete)),
+            capabilities: input.analysis.signatures.get(&entry),
+        };
+        listing.dominated_controls = listing.repeated.iter()
+            .filter(|&&n| matches!(listing.guards[n], Some((Guard::ControlState { .. }, ..)))).count();
+        for (n, b) in body.blocks.iter().enumerate() {
+            if let Some(dispatch) = listing.call_dispatch(n, &b.term) {
+                listing.dispatches.insert(n, dispatch);
+            }
+        }
+        if !opts.strict && !opts.verbose {
+            listing.plan_return_joins(&mut hidden);
+            listing.plan_call_legend();
+        }
+        listing.layout = listing.structure(loop_cfg.as_ref().unwrap_or(&listing.cfg), hidden);
+        listing.account();
+        listing.verify_accounting(body)?;
+        Ok(listing)
+    }
+
+    fn structure(&self, structure: &Cfg, mut emitted: Vec<bool>) -> Layout<'a> {
+        let body = self.body;
+        let opts = self.opts;
+        let cfg = &self.cfg;
+        let mut steps = Vec::with_capacity(body.blocks.len() * 2);
+        let out = &mut steps;
+        let mut fallthrough = None;
+        for n in 0..body.blocks.len() {
+            if emitted[n] {
+                continue;
+            }
+            if !opts.strict && self.loop_at(out, structure, n, None, &mut emitted, &mut fallthrough) {
+                continue;
+            }
+            if fallthrough == Some(n) {
+                out.push(Step::Instructions(n, 2));
+                fallthrough = None;
+            } else {
+                out.push(Step::Block(n, 1));
+            }
+            emitted[n] = true;
+            let mut n = n;
+            if !opts.verbose {
+                while let Some((_, _, go, _)) = self.guards[n] {
+                    let next = index(go.block);
+                    if emitted[next] || cfg.pred[next].as_slice() != [n] || !go.args.is_empty() { break; }
+                    out.push(Step::Guard(n, 2));
+                    out.push(Step::Instructions(next, 2));
+                    emitted[next] = true;
+                    n = next;
+                }
+            }
+            if !opts.strict && !opts.verbose {
+                while let Term::Jump(edge) | Term::Call { continuation: edge, .. } = &body.blocks[n].term {
+                    let next = index(edge.block);
+                    if emitted[next] || cfg.pred[next].as_slice() != [n] || next == 0
+                        || self.edge_args(edge).next().is_some() || structure.loops[next].is_some()
+                        || self.guards[next].is_some()
+                    { break; }
+                    self.region_linear_term(out, n, 2, false);
+                    out.push(Step::Instructions(next, 2));
+                    emitted[next] = true;
+                    n = next;
+                }
+            }
+            // A unique adjacent preheader can initialize the loop's bindings
+            // directly, without a jump to the next printed label.
+            if !opts.strict && !opts.verbose && let Term::Jump(edge) = &body.blocks[n].term {
+                let header = index(edge.block);
+                if header > n && emitted[..header].iter().all(|&done| done)
+                    && let Some(lp) = &structure.loops[header]
+                    && structure.pred[header].iter().filter(|&&p| p != lp.latch).copied().eq([n])
+                    && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &mut fallthrough)
+                { continue; }
+            }
+            if !opts.strict
+                && (self.switch(out, n, &mut emitted) || self.if_at(out, n, &mut emitted, &mut fallthrough))
+            {
+                continue;
+            }
+            out.push(Step::Term(n, 2));
+        }
+        steps
+    }
+
+    /// Forward only projections proved identical on this path. An FP
+    /// completion can supply its new C bit on the success edge, never at the
+    /// trap or across a resuming callback. Repeated rounding conversions
+    /// must refer to the very same immutable SSA capture.
+    fn forward_status_projections(&mut self) {
+        let Some(model) = self.status_model else { return; };
+        if self.annotations.proofs.is_some() || self.rewrites.is_empty() { return; }
+        let mut modes = HashMap::new();
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if self.dead[n][i] { continue; }
+                if let Op::Extract { lo, width: Width::B1 } = inst.op
+                    && 1u64.checked_shl(lo.into()) == Some(model.condition)
+                    && let Some(Def { site: site @ Site::Inst(b, _), .. }) = self.values.def(&inst.args[0])
+                    && let Some(expr::Rewrite::FpStatus(update)) = self.rewrites.get(&site)
+                    && let Some(c) = update.condition
+                    && let Some((Guard::Fault { cond, trap_on_true: true }, trap, _, _)) = self.guards[index(b)]
+                    && cond == update.trap && n != index(b) && n != index(trap.block)
+                    && matches!(self.body.blocks[index(trap.block)].term, Term::TrapExit(_))
+                    && self.cfg.dominates(index(b), n)
+                {
+                    self.aliases.insert(inst.results[0].id, c);
+                }
+                if let Op::Fp(_) = inst.op && let Some(mode) = inst.args.last()
+                    && let Some(Def { site: site @ Site::Inst(b, _), .. }) = self.values.def(mode)
+                    && let Some(expr::Rewrite::Rounding(word)) = self.rewrites.get(&site)
+                {
+                    let capture = resolve_alias(&self.aliases, word);
+                    let (owner, prior) = *modes.entry(capture).or_insert((index(b), mode));
+                    if prior != mode && self.cfg.dominates(owner, index(b)) && owner != index(b) {
+                        self.aliases.insert(value(mode).expect("rounding definition"), prior);
+                    }
+                }
+            }
+        }
+        self.compress_aliases();
+    }
+}
+
+impl<'a> PseudoPlan<'a> {
+    /// Offset-based rendering and disjointness proofs both need the
+    /// recovered entry-SP coordinate to survive every path to the site.
+    fn frame_coordinates<'b>(&self, reads: &'b super::facts::CallFlagReads) -> Option<FrameCoordinates<'a, 'b>> {
+        let frame = self.input.analysis.frames.get(&self.entry)?;
+        let abi = self.input.abi;
+        if !abi_elisions(self.input) || frame.slots.is_empty() || frame.contract() != self.input.frame
+            || frame.stack_pointer() != Some(abi.stack_pointer) || frame.stack_pointer_width() != Some(abi.pointer_width)
+        { return None; }
+        Some(FrameCoordinates { frame, adrift: reads.adrift(self.entry) })
+    }
+
+    fn plan_memory_addresses(&mut self, host_observed: bool, coordinates: Option<&FrameCoordinates<'_, '_>>) {
+        if self.input.abi.pointer_displacement == arch_common::PointerDisplacement::Native
+            && let Some(coordinates) = coordinates
+        {
+            let frame = coordinates.frame;
+            use ir_analysis::frame::{SlotKind, SlotLifetime};
+            // Aliasing loses the history of the bytes, not their addresses.
+            // Only project those addresses through calls with recognized
+            // machine setup, and never through a host-observable function.
+            let stack = !host_observed && self.mechanics.call_pushes.iter().any(Option::is_some)
+                && self.body.blocks.iter().zip(&self.mechanics.call_pushes).all(|(block, push)| {
+                    !matches!(block.term, Term::Call { .. }) || push.is_some()
+                });
+            let sp = self.input.abi.stack_pointer;
+            let width = self.input.abi.pointer_width;
+            for slot in frame.slots.values().filter(|slot| {
+                let bytes = i64::from(slot.width.bits().div_ceil(8));
+                slot.kind == SlotKind::Local && (stack || slot.lifetime == SlotLifetime::NonEscaping)
+                    && slot.offset.checked_add(bytes).is_some_and(|end| end <= 0)
+            }) {
+                let address = if slot.lifetime == SlotLifetime::NonEscaping {
+                    MemoryAddress::Local(slot.offset)
+                } else {
+                    MemoryAddress::Stack(slot.offset)
+                };
+                for &site in slot.reads.iter().chain(&slot.writes) {
+                    if let Site::Inst(block, i) = site && !coordinates.is_adrift(index(block)) {
+                        self.addresses.insert(site, address);
+                        if !stack { continue; }
+                        // Recover the value of an actual SP capture from the
+                        // proved address and its exact, full-width affine chain.
+                        let inst = &self.body.blocks[index(block)].insts[i];
+                        let mut base = &inst.args[0];
+                        let mut offset = slot.offset;
+                        while self.values.width(base) == width {
+                            if let Some(def) = self.values.def(base) && def.inst.op == Op::ReadReg(sp, width) {
+                                self.stack_reads.insert(def.inst.results[0].id, offset);
+                                break;
+                            }
+                            let Some((arg, delta)) = self.values.base_offset(base) else { break; };
+                            let Some(next) = offset.checked_sub(delta) else { break; };
+                            (base, offset) = (arg, next);
+                        }
+                    }
+                }
+            }
+        }
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in b.insts.iter().enumerate() {
+                if !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_)) { continue; }
+                let site = Site::Inst(BlockId(n as u32), i);
+                if self.addresses.contains_key(&site) { continue; }
+                let addr = &inst.args[0];
+                let (base, offset) = self.values.base_offset(addr).unwrap_or((addr, 0));
+                if let Some(Def { inst, lane: 0, .. }) = self.values.def(addr)
+                    && matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub))
+                    && expr::split_constant(&self.values, inst).is_some()
+                    && self.affine_stack(inst).is_none()
+                { continue; }
+                let (Op::ReadMem(access) | Op::WriteMem(access)) = inst.op else { continue; };
+                if let Some(field) = self.field(base, offset, access) {
+                    self.accesses.get_mut(&site).expect("memory site").field = Some(field);
+                    self.addresses.insert(site, MemoryAddress::Field(base, offset));
+                }
+            }
+        }
+    }
+
+    fn push_live_edges(&mut self, hidden: &[bool]) -> Vec<usize> {
+        let body = self.body;
+        let starts = self.rendered.iter().map(Vec::len).collect();
+        for (n, b) in body.blocks.iter().enumerate() {
+            if hidden[n] { continue; }
+            let mut add_edge = |edge: &'a Edge| {
+                self.rendered[n].extend(edge.args.iter().zip(&body.blocks[index(edge.block)].params)
+                    .filter(|(_, param)| self.live_params.contains(&param.id)).map(|(arg, _)| arg));
+            };
+            if let Some((_, _, go, _)) = self.guards[n] { add_edge(go); }
+            else { b.term.edges().for_each(add_edge); }
+        }
+        starts
+    }
+
+    fn pop_live_edges(&mut self, starts: Vec<usize>) {
+        for (roots, start) in self.rendered.iter_mut().zip(starts) { roots.truncate(start); }
+    }
+
+    fn clean_producers(&mut self, hidden: &[bool]) {
+        for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
+            if !hidden[n] && let Some((base, _)) = arg { self.rendered[n].push(base); }
+        }
+        let undef = |def: Def<'_>| undefined_flags(self.input, self.entry, &def.inst.op)
+            && self.annotations.provenance.and_then(|p| p.get(&def.site))
+                .is_some_and(|b| b.iter().any(ir_index::display::x86_undefined_flags));
+        self.live_params = elide_producers(self.body, &self.values, &mut self.dead, &self.rendered, &self.aliases,
+            |site, inst| emitted_operands(&self.addresses, &self.rewrites, site, inst), |def| {
+                self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
+            }, undef, |reg, width| super::facts::flag(self.input, reg, width) != 0);
+        for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
+            if !hidden[n] && arg.is_some() { self.rendered[n].pop(); }
+        }
+    }
+
+    // Collapse only wrapping operations in one bitvector ring. The base must
+    // be a proved SP capture, never a converted pointer or a dynamic index.
+    fn affine_stack(&self, inst: &Inst) -> Option<i64> {
+        let abi = self.input.abi;
+        let width = abi.pointer_width;
+        if abi.pointer_displacement != arch_common::PointerDisplacement::Native
+            || width != Width::B64 || inst.results.first()?.width != width
+        { return None; }
+        let mut current = inst;
+        let mut offset = 0i64;
+        for depth in 0..32 {
+            if !matches!(current.op, Op::Binary(Binary::Add | Binary::Sub))
+                || !current.args.iter().all(|arg| self.values.width(arg) == width) { return None; }
+            let result = Operand::Value(current.results[0].id);
+            let (base, delta) = self.values.base_offset(&result)?;
+            offset = offset.wrapping_add(delta);
+            let def = self.values.def(base)?;
+            if def.inst.op == Op::ReadReg(abi.stack_pointer, width) {
+                if let Some(start) = self.stack_reads.get(&def.inst.results[0].id) {
+                    return Some(start.wrapping_add(offset));
+                }
+                return (depth != 0 && entry_read(self.input, self.body, &self.cfg, def.site, abi.stack_pointer)).then_some(offset);
+            }
+            current = def.inst;
+        }
+        None
+    }
+
+    fn plan_expressions(&mut self, hidden: &[bool]) {
+        // Only discard the two flag bindings if neither is demanded by
+        // instructions, projected terminators, or live parallel edge bindings.
+        let mut unused = HashSet::new();
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in b.insts.iter().enumerate() {
+                if !self.dead[n][i] && inst.op == Op::Sbb && inst.args[0] == inst.args[1] {
+                    unused.extend(inst.results[1..].iter().map(|b| b.id));
+                }
+            }
+        }
+        if !unused.is_empty() {
+            let starts = self.push_live_edges(hidden);
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                let args = b.insts.iter().zip(&self.dead[n]).filter(|(_, dead)| !**dead).flat_map(|(i, _)| &i.args);
+                for arg in args.chain(self.rendered[n].iter().copied()) {
+                    if let Some(id) = value(resolve_alias(&self.aliases, arg)) { unused.remove(&id); }
+                }
+            }
+            self.pop_live_edges(starts);
+        }
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if self.dead[n][i] { continue; }
+                let rewrite = if matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) {
+                    self.affine_stack(inst).map(expr::Rewrite::EntryStack)
+                        .or_else(|| expr::shift_add(&self.values, inst))
+                        .or_else(|| expr::split_constant(&self.values, inst))
+                } else if inst.op == Op::Sbb && inst.results[1..].iter().all(|b| unused.contains(&b.id)) {
+                    expr::borrow_mask(&self.values, inst)
+                } else if matches!(inst.op, Op::Binary(Binary::LShr | Binary::AShr)) {
+                    expr::shift_mask(&self.values, inst)
+                } else if matches!(inst.op, Op::Extract { width: Width::B1, .. } | Op::Binary(Binary::Or) | Op::Unary(Unary::Not)) {
+                    expr::signed_zero(&self.values, inst)
+                } else if let Some(model) = StatusRegisterModel::fp(self.input) {
+                    model.rounding(&self.values, inst).map(expr::Rewrite::Rounding)
+                        .or_else(|| model.completion(&self.values, inst).map(expr::Rewrite::FpStatus))
+                } else {
+                    None
+                };
+                if let Some(rewrite) = rewrite {
+                    self.rewrites.insert(Site::Inst(BlockId(n as u32), i), rewrite);
+                }
+            }
+        }
+    }
+
+    fn plan_entry_params(&mut self) {
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !self.dead[n][i] && let Op::ReadReg(_, width) = inst.op
+                    && let Some(reg) = self.param_origin(inst, Site::Inst(id, i))
+                {
+                    self.entry_params.entry(reg).and_modify(|previous| {
+                        if *previous != Some(width) { *previous = None; }
+                    }).or_insert(Some(width));
+                }
+            }
+        }
+        let ranges = self.input.analysis.ranges.get(&self.entry);
+        for (n, call) in self.call_args.iter().enumerate() {
+            for arg in &call.regs {
+                let Some(reg) = arg.entry else { continue; };
+                if self.entry_params.contains_key(&reg) || !call.witnesses_input(arg.reg) { continue; }
+                let width = ranges.and_then(|r| r.register(BlockId(n as u32), arg.reg)).map(|v| v.width())
+                    .or_else(|| {
+                        let callee = self.input.functions.get(&call.target?)?;
+                        callee.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {
+                            if let Op::ReadReg(r, w) = inst.op && r == arg.reg { Some(w) } else { None }
+                        })
+                    });
+                self.entry_params.insert(reg, width);
+            }
+        }
+    }
+
+    fn plan_entry_aliases(&mut self, register_names: &OnceCell<HashSet<&'static str>>) {
+        if self.overlay.is_none() { return; }
+        for &reg in self.entry_params.keys() {
+            let name = self.reg(reg);
+            let Some(label) = self.param_label(&name, false) else { continue; };
+            let alias = identifier(label);
+            let reserved = register_names.get_or_init(|| self.input.supplements.reg_names
+                .into_iter().flat_map(|names| (0..=u16::MAX).filter_map(move |id| names(RegId(id)))).collect());
+            if reserved.contains(alias.as_ref())
+                || label.strip_prefix("entry_") == Some(&*self.reg(self.input.abi.stack_pointer)) && self.has_entry_stack()
+                || self.input.abi.all_arg_registers().any(|other| other != reg && {
+                    let other = self.reg(other);
+                    self.param_label(&other, false) == Some(label) || label.strip_prefix("entry_") == Some(&*other)
+                })
+            {
+                continue;
+            }
+            self.entry_aliases.insert(reg, alias.into_owned());
+        }
+    }
+}
+
+impl<'a> PseudoPlan<'a> {
+
+    fn elide_register_writes(&mut self, omitted: &[bool], observed: Option<&super::facts::RegisterReturns>) {
+        let abi = self.input.abi;
+        let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
+            .filter(|r| !abi.callee_saved.contains(r)).collect();
+        regs.extend(&self.mechanics.spilled);
+        // No "not callee saved" complement: that would include control
+        // state, the link register and, on PIC ABIs, implicit call inputs.
+        // Track only documented scratch lanes and synthetic fetch commits.
+        for inst in self.body.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::WriteReg(reg, width) = inst.op && width == abi.pointer_width
+                && !abi.callee_saved.contains(&reg) && reg != abi.stack_pointer
+                && scratch(self.input, reg)
+            { regs.insert(reg); }
+        }
+        regs.extend(abi.program_counter.filter(|_| matches!(self.input.isa, "x86" | "mips")));
+        self.elide_writes(regs, omitted, observed);
+    }
+
+    fn elide_writes(&mut self, regs: impl IntoIterator<Item = RegId>, omitted: &[bool], observed: Option<&super::facts::RegisterReturns>) {
+        let abi = self.input.abi;
+        let fetch = abi.program_counter;
+        let exposed = |reg| observed.is_some_and(|outputs| outputs.contains_key(&reg));
+        let len = self.body.blocks.len();
+        let mut writes = Vec::new();
+        let mut live_in = vec![false; len];
+        let mut queued = vec![false; len];
+        let mut work = VecDeque::new();
+        for reg in regs {
+            let volatile = scratch(self.input, reg);
+            live_in.fill(false);
+            queued.fill(true);
+            work.extend((0..len).rev());
+            let before_term = |n: usize, live_in: &[bool]| {
+                let b = &self.body.blocks[n];
+                let after = b.term.edges().any(|e| live_in[index(e.block)]);
+                if omitted[n] { return false; }
+                if reg == abi.stack_pointer {
+                    return match &b.term {
+                        // An explicit call_stack assignment supplies the
+                        // pre-push value. Its operands are independent roots.
+                        Term::Call { .. } => self.mechanics.call_stack[n].is_none()
+                            || self.call_args[n].observation.retains_state(),
+                        // A proved frame-ready tail restores the entry SP
+                        // implicitly unless the call observes SP as data.
+                        Term::IndirectJump { .. } if self.mechanics.tails[n] =>
+                            self.call_args[n].reads(self.input, reg),
+                        Term::IndirectJump { .. } => self.mechanics.returns[n].is_none(),
+                        Term::TrapExit(_) | Term::Return(_) => true,
+                        Term::Jump(_) | Term::BranchIf { .. } => after,
+                    };
+                }
+                match &b.term {
+                    Term::Call { .. } => self.call_args[n].reads(self.input, reg)
+                        || volatile && !self.call_args[n].known && ir_analysis::extract::destination(&b.term).is_none()
+                        || after && !self.call_kills(n, reg),
+                    Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
+                        abi.is_result_register(reg) || exposed(reg),
+                    Term::IndirectJump { .. } if self.mechanics.tails[n] => {
+                        self.call_args[n].reads(self.input, reg)
+                            || volatile && !self.call_args[n].known
+                            || (abi.is_result_register(reg) || exposed(reg)) && !self.call_kills(n, reg)
+                    }
+                    Term::Return(_) => exposed(reg) || abi.is_result_register(reg),
+                    Term::TrapExit(_) | Term::IndirectJump { .. } => true,
+                    Term::Jump(_) | Term::BranchIf { .. } => after,
+                }
+            };
+            let transfer = |n: usize, mut live: bool, mut dead_write: Option<&mut Vec<(usize, usize)>>| {
+                let b = &self.body.blocks[n];
+                for (i, inst) in b.insts.iter().enumerate().rev() {
+                    if self.dead[n][i] { continue; }
+                    if let Op::ReadReg(r, _) = inst.op && r == reg {
+                        live |= reg == abi.stack_pointer || Some(reg) == fetch
+                            || self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
+                    } else if let Op::WriteReg(r, _) = inst.op && r == reg {
+                        if !live && let Some(writes) = dead_write.as_deref_mut() { writes.push((n, i)); }
+                        live = false;
+                    } else {
+                        live |= super::facts::observes_snapshot(self.input, &self.values, inst);
+                    }
+                }
+                live
+            };
+            while let Some(n) = work.pop_front() {
+                queued[n] = false;
+                let before = transfer(n, before_term(n, &live_in), None);
+                if std::mem::replace(&mut live_in[n], before) == before { continue; }
+                for &p in &self.cfg.pred[n] {
+                    if !std::mem::replace(&mut queued[p], true) { work.push_back(p); }
+                }
+            }
+            for n in 0..len {
+                transfer(n, before_term(n, &live_in), Some(&mut writes));
+            }
+        }
+        for (n, i) in writes { self.dead[n][i] = true; }
+    }
+
+    fn fold(&mut self, across_blocks: bool) {
+        let abi = self.input.abi;
+        let mut call_reads = HashMap::new();
+        if abi_elisions(self.input) && let Some(&result) = abi.results.first() {
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                let [pred] = self.cfg.pred[n].as_slice() else { continue; };
+                if !matches!(self.body.blocks[*pred].term, Term::Call { .. })
+                    || !self.call_args[*pred].outputs.contains(&result) { continue; }
+                for (i, inst) in b.insts.iter().enumerate() {
+                    if !self.dead[n][i] && inst.op == Op::ReadReg(result, abi.pointer_width) {
+                        call_reads.insert(inst.results[0].id, Vec::new());
+                    }
+                }
+            }
+        }
+        let mut note_use = |arg: &Operand, site| {
+            if let Some(id) = value(resolve_alias(&self.aliases, arg)) {
+                let uses = self.uses.entry(id).or_insert((site, 0));
+                if uses.1 != 0 && let Some(sites) = call_reads.get_mut(&id) {
+                    if sites.is_empty() { sites.push(uses.0); }
+                    sites.push(site);
+                }
+                uses.1 += 1;
+            }
+        };
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            for (i, inst) in b.insts.iter().enumerate() {
+                if !self.dead[n][i] {
+                    emitted_operands(&self.addresses, &self.rewrites, Site::Inst(id, i), inst)
+                        .for_each(|arg| note_use(arg, Site::Inst(id, i)));
+                }
+            }
+            let site = Site::Term(id);
+            for arg in &self.rendered[n] { note_use(arg, site); }
+        }
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            for (i, inst) in b.insts.iter().enumerate() {
+                let Some(result) = inst.results.first() else { continue; };
+                if self.dead[n][i] { continue; }
+                let site = Site::Inst(id, i);
+                if let Some(&offset) = self.stack_reads.get(&result.id) {
+                    let size = if offset == 0 { expr::Size::ATOM } else {
+                        expr::Size::expression([expr::Size::ATOM; 2].into_iter()).expect("two atoms fit")
+                    };
+                    self.folded.insert(result.id, size);
+                    continue;
+                }
+                let param = matches!(inst.op, Op::ReadReg(..)).then(|| self.param_origin(inst, site)).flatten();
+                if let Some(reg) = param && self.entry_params.get(&reg) == Some(&Some(result.width)) {
+                    // This is the immutable entry value, not a delayed register read.
+                    self.folded.insert(result.id, expr::Size::ATOM);
+                    continue;
+                }
+                if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_))) { continue; }
+                let carry = self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. }));
+                if !carry && (inst.results.len() != 1 || !(param.is_some() || inst.op.is_total_pure())) {
+                    continue;
+                }
+                let args = emitted_operands(&self.addresses, &self.rewrites, site, inst);
+                let factor = matches!(self.rewrites.get(&site), Some(expr::Rewrite::Multiply(..)));
+                let costs = args.map(|arg| {
+                    value(resolve_alias(&self.aliases, arg)).and_then(|id| self.folded.get(&id))
+                        .copied().unwrap_or(expr::Size::ATOM)
+                });
+                let Some(size) = expr::Size::expression(costs.chain(factor.then_some(expr::Size::ATOM))) else {
+                    continue;
+                };
+                let can_fold = match self.uses.get(&result.id) {
+                    Some((Site::Inst(block, user), 1)) => {
+                        *block == id && !matches!(b.insts[*user].op, Op::Fp(_))
+                    }
+                    Some((Site::Term(block), 1)) => *block == id
+                        && (!matches!(inst.op, Op::ReadReg(..)) || !self.capture_before_guard(n, result.id)),
+                    _ => false,
+                };
+                if can_fold {
+                    self.folded.insert(result.id, size);
+                }
+            }
+        }
+        if !self.opts.verbose && self.input.memory == ir_core::memory::MemoryContract::Normal {
+            self.fold_dispatches();
+        }
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            for (i, inst) in b.insts.iter().enumerate() {
+                let Op::ReadReg(reg, width) = inst.op else { continue; };
+                let [result] = inst.results.as_slice() else { continue; };
+                if width == Width::B1 || self.dead[n][i] || self.folded.contains_key(&result.id) { continue; }
+                let capture = Site::Inst(block, i);
+                let Some(&(first, count)) = self.uses.get(&result.id) else { continue; };
+                let assumed = if count == 1 {
+                    self.register_fold_use(capture, reg, result.id, first, across_blocks)
+                } else if let Some(sites) = call_reads.get(&result.id) {
+                    sites.iter().try_fold(false, |assumed, &use_site| {
+                        self.register_fold_use(capture, reg, result.id, use_site, across_blocks)
+                            .map(|preserved| assumed || preserved)
+                    })
+                } else {
+                    None
+                };
+                if let Some(assumed) = assumed {
+                    self.folded.insert(result.id, expr::Size::ATOM);
+                    self.folded_call_reads |= count > 1;
+                    if assumed { self.call_args[n].assume_preserved(reg); }
+                }
+            }
+        }
+    }
+
+    // Fold only the final, single-use suffix of a dispatch chain. A saved
+    // table pointer can have other uses even when the slot itself does not.
+    fn fold_dispatches(&mut self) {
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            let (Term::Call { context, target, .. } | Term::IndirectJump { context, target }) = &block.term else { continue; };
+            let site = Site::Term(BlockId(n as u32));
+            if !matches!(block.term, Term::Call { .. }) && !self.mechanics.tails[n]
+                || self.call_args[n].observation.retains_state() || self.annotations.proofs.is_some()
+                || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
+            { continue; }
+            let Some(slot_id) = self.foldable_load(n, target, site) else { continue; };
+            let Some(dispatch) = self.call_dispatch(n, &block.term) else {
+                // Global callback slots have no receiver; keep the explicit
+                // indirect transfer and the load's exact address.
+                if self.values.def(target).is_some_and(|d| matches!(d.inst.args[0], Operand::Imm(_))) {
+                    self.folded.insert(slot_id, expr::Size::ATOM);
+                }
+                continue;
+            };
+            // Overlay field names need not be unique. Keep the annotated
+            // capture so the byte displacement remains part of its identity.
+            if dispatch.field.as_ref().is_some_and(|field| field.evidence == "overlay" || field.alternatives.is_some()) { continue; }
+            let Some((ptr, _, slot, _)) = self.loaded_field(target) else { continue; };
+            let table_id = if dispatch.vptr.is_some() {
+                self.foldable_load(n, ptr, slot)
+            } else { None };
+            if (dispatch.vptr.is_none() || table_id.is_some()) && !self.register_current(dispatch.base, site) {
+                continue;
+            }
+            self.folded.insert(slot_id, expr::Size::ATOM);
+            if let Some(id) = table_id { self.folded.insert(id, expr::Size::ATOM); }
+        }
+    }
+
+    fn foldable_load(&self, n: usize, arg: &Operand, user: Site) -> Option<ValueId> {
+        let id = value(arg)?;
+        let Def { inst, site: Site::Inst(b, i), .. } = self.values.def(arg)? else { return None; };
+        let Op::ReadMem(access) = inst.op else { return None; };
+        if index(b) != n || access.width != self.input.abi.pointer_width || access.endian != Endian::Little || access.align != 1
+            || self.dead[n][i] || self.addresses.get(&Site::Inst(b, i)).is_some_and(|a| !matches!(a, MemoryAddress::Field(..)))
+        { return None; }
+        // Address arithmetic may have already been replaced by a field
+        // spelling, or may still be a single folded add.
+        let &(use_site, 1) = self.uses.get(&id)? else { return None; };
+        if use_site != user {
+            let Site::Inst(block, add) = use_site else { return None; };
+            if block != b { return None; }
+            let address = self.body.blocks[n].insts[add].results.first()?.id;
+            if !self.folded.contains_key(&address) || self.uses.get(&address) != Some(&(user, 1)) {
+                return None;
+            }
+        }
+        let block = &self.body.blocks[n];
+        let end = match user { Site::Inst(_, j) => j, Site::Term(_) => block.insts.len() };
+        for (j, inst) in block.insts.iter().enumerate().take(end).skip(i + 1) {
+            let op = &inst.op;
+            if op.is_total_pure() || matches!(op, Op::ReadReg(..) | Op::WriteReg(..)) { continue; }
+            // The target of a machine call is evaluated BEFORE its implicit
+            // return-address push. No other store, even a hidden spill, moves.
+            if matches!(user, Site::Term(_)) && self.mechanics.call_pushes[n] == Some(j) { continue; }
+            // Even a discarded ReadInput can fault before transfer.
+            return None;
+        }
+        Some(id)
+    }
+
+    fn register_fold_use(
+        &self, capture: Site, reg: RegId, mut id: ValueId, mut use_site: Site, across_blocks: bool,
+    ) -> Option<bool> {
+        let Site::Inst(origin, _) = capture else { return None; };
+        let mut assumed = false;
+        loop {
+            let block = match use_site { Site::Inst(block, _) | Site::Term(block) => block };
+            let n = index(block);
+            if block != origin && (!across_blocks || self.cfg.pred[n].as_slice() != [index(origin)]) {
+                return None;
+            }
+            let user = &self.body.blocks[n];
+            match use_site {
+                Site::Inst(_, i) if !matches!(user.insts[i].op, Op::Fp(_)) => {
+                    let Some(binding) = user.insts[i].results.first()
+                        .filter(|binding| self.folded.contains_key(&binding.id)) else { break; };
+                    id = binding.id;
+                    let &(next, 1) = self.uses.get(&id)? else { return None; };
+                    use_site = next;
+                }
+                Site::Term(_) => {
+                    if self.capture_before_guard(n, id)
+                        || reg == self.input.abi.stack_pointer && self.mechanics.call_stack[n].is_some()
+                    {
+                        return None;
+                    }
+                    // The continuation operands are evaluated before transfer in
+                    // L1 but printed after the call, including folded expressions.
+                    if let Term::Call { continuation, .. } = &user.term
+                        && self.edge_args(continuation).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(id))
+                    {
+                        if block != origin { return None; }
+                        match call_preservation(self.input, self.entry, block, &user.term, reg) {
+                            Preservation::Proved => {}
+                            Preservation::Assumed => assumed = true,
+                            Preservation::Clobbered | Preservation::Unknown => return None,
+                        }
+                    }
+                    break;
+                }
+                Site::Inst(..) => return None,
+            }
+        }
+        unchanged_between(self.body, &self.cfg, capture, use_site, |op| {
+            matches!(*op, Op::WriteReg(r, _) if r == reg)
+                || self.input.memory.register_effect(op) == ir_core::memory::RegisterEffect::Clobber
+        }, |_| true).then_some(assumed)
+    }
+
+    fn capture_before_guard(&self, n: usize, id: ValueId) -> bool {
+        self.guards[n].is_some_and(|(_, trap, go, callback)| {
+            callback.is_some() && matches!(self.body.blocks[index(trap.block)].term, Term::Jump(_))
+                && self.edge_args(go).any(|arg| value(resolve_alias(&self.aliases, arg)) == Some(id))
+        })
+    }
+
+    pub(super) fn visible(&self, n: usize, i: usize, inst: &Inst) -> bool {
+        !self.dead[n][i]
+            && !inst
+                .results
+                .first()
+                .is_some_and(|b| self.folded.contains_key(&b.id))
+    }
+
+    pub fn reg(&self, reg: RegId) -> Cow<'static, str> {
+        self.input
+            .supplements
+            .reg_names
+            .and_then(|names| names(reg))
+            .map_or_else(|| Cow::Owned(format!("r#{}", reg.0)), Cow::Borrowed)
+    }
+
+    pub(super) fn simple_carry(&self, inst: &Inst) -> bool {
+        !self.opts.strict && matches!(inst.op, Op::Adc | Op::Sbb)
+            && self.values.small(&inst.args[2]) == Some(0)
+            && inst.results[1..].iter().all(|b| !self.uses.contains_key(&b.id))
+    }
+
+    pub(super) fn has_entry_stack(&self) -> bool {
+        !self.stack_reads.is_empty() || self.addresses.values().any(|a| matches!(a, MemoryAddress::Stack(_)))
+            || self.rewrites.values().any(|r| matches!(r, expr::Rewrite::EntryStack(_)))
+    }
+
+    pub(super) fn entry_param(&self, base: &Operand) -> Option<RegId> {
+        if self.values.width(base) != self.input.abi.pointer_width { return None; }
+        let Def { inst, site, .. } = self.values.def(base)?;
+        self.param_origin(inst, site)
+    }
+
+    pub(super) fn param_origin(&self, inst: &Inst, site: Site) -> Option<RegId> {
+        let Op::ReadReg(reg, width) = inst.op else { return None; };
+        let Site::Inst(block, end) = site else { return None; };
+        self.reaching_param(block, end, reg, width, &mut 128)
+    }
+
+    fn reaching_param(&self, block: BlockId, end: usize, reg: RegId, width: Width, fuel: &mut usize) -> Option<RegId> {
+        *fuel = fuel.checked_sub(1)?;
+        let n = index(block);
+        for inst in self.body.blocks[n].insts[..end].iter().rev() {
+            if let Op::WriteReg(r, w) = inst.op && r == reg {
+                if w != width { return None; }
+                let Def { inst, site: Site::Inst(block, end), .. } = self.values.def(&inst.args[0])? else { return None; };
+                let Op::ReadReg(source, w) = inst.op else { return None; };
+                if w != width { return None; }
+                return self.reaching_param(block, end, source, width, fuel);
+            }
+            if self.input.memory.register_effect(&inst.op) == ir_core::memory::RegisterEffect::Clobber {
+                return None;
+            }
+        }
+        let preds = &self.cfg.pred[n];
+        if n == 0 { return (preds.is_empty() && self.input.abi.is_arg_register(reg)).then_some(reg); }
+        let from = |&p: &usize, fuel: &mut usize| {
+            let pred = &self.body.blocks[p];
+            let id = BlockId(p as u32);
+            if matches!(pred.term, Term::Call { .. }) && !call_preserves(self.input, self.entry, id, &pred.term, reg) {
+                return None;
+            }
+            self.reaching_param(id, pred.insts.len(), reg, width, fuel)
+        };
+        let (first, rest) = preds.split_first()?;
+        let origin = from(first, fuel)?;
+        rest.iter().all(|p| from(p, fuel) == Some(origin)).then_some(origin)
+    }
+
+    fn field(&self, base: &Operand, offset: i64, access: Access) -> Option<FieldLabel<'a>> {
+        let reg = self.entry_param(base);
+        let indexed_type = reg.and_then(|reg| {
+            self.input
+                .supplements
+                .index?
+                .summary(self.entry)?
+                .local().input_types
+                .get(&reg.0)
+        });
+        if let Some(reg) = reg
+            && let Some(overlay) = self.overlay
+        {
+            let name = self.reg(reg);
+            let explicit = self.param_label(&name, true);
+            let rendered_type = indexed_type.map(ToString::to_string);
+            let hint = explicit.or(rendered_type.as_deref()).unwrap_or(&name);
+            match overlay.struct_access(hint, offset, access.width.bits(), access.endian) {
+                Some(super::FieldMatch::Exact(field)) => {
+                    return Some(FieldLabel {
+                        name: field.name.into(),
+                        ty: field.type_hint,
+                        evidence: "overlay",
+                        alternatives: None,
+                    });
+                }
+                Some(super::FieldMatch::Overlapping { candidates, .. }) => {
+                    let alts = candidates
+                        .iter()
+                        .map(|c| {
+                            if c.width_bits > 0 {
+                                format!("{}@{}:bv{}", c.name, Offset(c.offset.into()), c.width_bits)
+                            } else {
+                                format!("{}@{}", c.name, Offset(c.offset.into()))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Some(FieldLabel {
+                        name: field_name("field", offset).into(),
+                        ty: None,
+                        evidence: "overlay alt, non-authoritative",
+                        alternatives: Some(alts),
+                    });
+                }
+                None => {}
+            }
+            if explicit.is_some() {
+                return Some(FieldLabel {
+                    name: field_name("field", offset).into(),
+                    ty: None,
+                    evidence: "overlay type",
+                    alternatives: None,
+                });
+            }
+        }
+        let inferred = value(base)
+            .and_then(|id| self.input.analysis.values.get(&(self.entry, id)))
+            .and_then(|node| self.input.analysis.types.get(node.0))
+            .is_some_and(|t| {
+                t.tags.contains(&ir_analysis::Tag::Pointer)
+                    && t.fields().any(|(f, _)| f.offset == offset)
+                    && (offset != 0 || t.fields().any(|(f, _)| f.offset != 0))
+            });
+        if inferred || indexed_type.is_some_and(|ty| ty.is_pointer() && ty.shape.is_some())
+        {
+            return Some(FieldLabel {
+                name: field_name("field", offset).into(),
+                ty: None,
+                evidence: if inferred { "Retypd" } else { "indexed Retypd" },
+                alternatives: None,
+            });
+        }
+        None
+    }
+
+    pub(super) fn register_current(&self, base: &Operand, use_site: Site) -> bool {
+        let Some(def) = self.values.def(base) else {
+            return true;
+        };
+        let Op::ReadReg(reg, _) = def.inst.op else {
+            return true;
+        };
+        register_unchanged(self.input, self.body, &self.cfg, def.site, use_site, reg)
+    }
+
+    pub(super) fn param_label(&self, name: &str, ty: bool) -> Option<&'a str> {
+        let overlay = self.overlay?;
+        if ty { overlay.param_type(self.entry, name) } else { overlay.param_name(self.entry, name) }
+    }
+
+    pub fn dispatch(
+        &self,
+        target: &Operand,
+        slot: Option<ir_index::DispatchSlot>,
+    ) -> Option<Dispatch<'a, 'a>> {
+        if self.opts.strict {
+            return None;
+        }
+        let (ptr, offset, _, access) = self.loaded_field(target)?;
+        let inline = self.folded.contains_key(&value(target)?);
+        if let Some((base, vptr, _, _)) = self.loaded_field(ptr)
+            && slot.is_none_or(|s| s.offset == offset && s.vptr.is_none_or(|off| off == vptr))
+        {
+            let captured = inline && !self.folded.contains_key(&value(ptr)?);
+            return Some(Dispatch {
+                base: if captured { ptr } else { base },
+                vptr: (!captured).then_some(vptr),
+                offset,
+                field: None,
+                inline,
+            });
+        }
+        let field = self.field(ptr, offset, access)?;
+        Some(Dispatch {
+            base: ptr,
+            vptr: None,
+            offset,
+            field: Some(field),
+            inline,
+        })
+    }
+
+    fn loaded_field(&self, target: &Operand) -> Option<(&'a Operand, i64, Site, Access)> {
+        let Def {
+            inst,
+            lane: 0,
+            site,
+        } = self.values.def(target)?
+        else {
+            return None;
+        };
+        let Op::ReadMem(access) = inst.op else {
+            return None;
+        };
+        if access.width != self.input.abi.pointer_width {
+            return None;
+        }
+        let addr = &inst.args[0];
+        let (base, offset) = self.values.base_offset(addr).unwrap_or((addr, 0));
+        value(base)?;
+        Some((base, offset, site, access))
+    }
+
+    // A return-only merge is an edge operation. Do this after liveness and
+    // frame recovery so visible restores, callbacks and even unused loads
+    // prevent the fold. A discharged alignment guard is not a second exit.
+    fn plan_return_joins(&mut self, emitted: &mut [bool]) {
+        for (start, block) in self.body.blocks.iter().enumerate().skip(1) {
+            let [param] = block.params.as_slice() else { continue; };
+            // A resuming trap and its bypass are one rendered predecessor.
+            if emitted[start] || self.cfg.pred[start].len() < 2
+                || self.cfg.pred[start].iter().any(|&p| emitted[p]) { continue; }
+            let Some(&(Site::Term(end), 1)) = self.uses.get(&param.id) else { continue; };
+            let end = index(end);
+            let result = match (&self.mechanics.returns[end], &self.body.blocks[end].term) {
+                (Some(results), _) => match results.as_slice() {
+                    [ReturnValue::Expr(arg)] => *arg,
+                    _ => continue,
+                },
+                (None, Term::Return(args)) => match args.as_slice() {
+                    [arg] => arg,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if value(result) != Some(param.id) { continue; }
+            let mut n = start;
+            loop {
+                let b = &self.body.blocks[n];
+                if self.has_visible_instructions(n)
+                    || b.insts.iter().flat_map(|i| &i.args).any(|arg| {
+                        value(arg) == Some(param.id) && !std::ptr::eq(arg, result)
+                    })
+                { break; }
+                if n == end {
+                    self.return_joins.insert(start, end);
+                    emitted[start] = true;
+                    while n != start {
+                        emitted[n] = true;
+                        n = self.cfg.pred[n][0];
+                    }
+                    break;
+                }
+                let Some((guard, _, go, _)) = self.guards[n] else { break; };
+                if !guard.proved() { break; }
+                let k = index(go.block);
+                if k == 0 || !go.args.is_empty() || self.cfg.pred[k].as_slice() != [n] { break; }
+                n = k;
+            }
+        }
+    }
+
+    pub(super) fn edge_args<'b>(&'b self, edge: &'b Edge) -> impl Iterator<Item = &'b Operand> + 'b {
+        edge.args.iter().zip(&self.body.blocks[index(edge.block)].params)
+            .filter(|(_, param)| self.opts.strict || self.live_params.contains(&param.id)).map(|(arg, _)| arg)
+    }
+
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ElisionReason {
+    DominatedControlGuard, DominatedAlignmentGuard, FrameAlignment, DeadStatusUpdate, DeadRegister, UnusedProducer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SummaryKind {
+    Frame, FpStatusUpdate, StructuredTransfer, ReturnJoin,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PlanDisposition {
+    Printed,
+    FoldedInto(Site),
+    Elided(ElisionReason),
+    Summarized(SummaryKind),
+    InlineGuard { trap_block: BlockId },
+    PreservedFallback,
+}
+
+/// The site is implicit in the dense (block, instruction) position. A folded
+/// definition can have multiple uses; FoldedInto names the first witness.
+pub(super) struct Statement<'a> {
+    pub inst: &'a Inst,
+    pub disposition: PlanDisposition,
+    pub verbatim: bool,
+    pub result_count: usize,
+}
+
+impl Statement<'_> {
+    pub fn visible(&self) -> bool {
+        matches!(self.disposition, PlanDisposition::Printed | PlanDisposition::PreservedFallback
+            | PlanDisposition::Summarized(SummaryKind::FpStatusUpdate))
+    }
+}
+
+impl<'a> PseudoPlan<'a> {
+    fn account(&mut self) {
+        use PlanDisposition::*;
+        let mut traps = vec![None; self.body.blocks.len()];
+        for (n, guard) in self.guards.iter().enumerate() {
+            if let Some((kind, trap, _, _)) = guard {
+                traps[index(trap.block)] = Some((n, kind.proved()));
+            }
+        }
+        let guard_reason = |n| if self.repeated.contains(&n) {
+            if matches!(self.guards[n], Some((Guard::ControlState { .. }, ..))) {
+                ElisionReason::DominatedControlGuard
+            } else {
+                ElisionReason::DominatedAlignmentGuard
+            }
+        } else { ElisionReason::FrameAlignment };
+        let mut joins = HashSet::new();
+        for (&start, &end) in &self.return_joins {
+            let mut n = end;
+            loop {
+                joins.insert(n);
+                if n == start { break; }
+                n = self.cfg.pred[n][0];
+            }
+        }
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            let term = if self.opts.strict { PreservedFallback }
+            else if let Some((owner, proved)) = traps[n] {
+                if proved { Elided(guard_reason(owner)) } else { FoldedInto(Site::Term(BlockId(owner as u32))) }
+            } else if let Some((kind, trap, _, _)) = self.guards[n] {
+                if kind.proved() { Elided(guard_reason(n)) } else { InlineGuard { trap_block: trap.block } }
+            } else if joins.contains(&n) { Summarized(SummaryKind::ReturnJoin) }
+            else { Printed };
+            self.terms.push(term);
+            let statements = block.insts.iter().enumerate().map(|(i, inst)| {
+                let site = Site::Inst(id, i);
+                let disposition = if self.opts.strict { PreservedFallback }
+                else if let Some((owner, true)) = traps[n] { Elided(guard_reason(owner)) }
+                else if self.folded_assignments.contains(&site) { FoldedInto(Site::Term(id)) }
+                else if self.dead[n][i] {
+                    match inst.op {
+                        Op::WriteReg(reg, w) if StatusRegisterModel::for_register(self.input, reg, w).is_some() =>
+                            Elided(ElisionReason::DeadStatusUpdate),
+                        Op::WriteReg(reg, _) if self.mechanics.spilled.contains(&reg) || reg == self.input.abi.stack_pointer =>
+                            Summarized(SummaryKind::Frame),
+                        Op::WriteReg(..) => Elided(ElisionReason::DeadRegister),
+                        Op::WriteMem(_) | Op::ReadMem(_) => Summarized(SummaryKind::Frame),
+                        Op::ReadInput(..) => Elided(ElisionReason::DeadStatusUpdate),
+                        Op::ReadReg(..) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                        | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                        | Op::LaneMap { .. } | Op::ByteSelect => Elided(ElisionReason::UnusedProducer),
+                        Op::Fp(_) | Op::Observe(_) | Op::Havoc(_) | Op::Barrier(_) | Op::Trap(_)
+                        | Op::DeviceRead(..) | Op::DeviceWrite(..) => unreachable!("undischarged L1 effect"),
+                    }
+                } else if let Some(binding) = inst.results.first().filter(|r| self.folded.contains_key(&r.id)) {
+                    FoldedInto(self.uses[&binding.id].0)
+                } else if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_))) {
+                    Summarized(SummaryKind::FpStatusUpdate)
+                } else { Printed };
+                let verbatim = self.opts.strict && !(self.opts.infix && matches!(inst.op, Op::Binary(_)))
+                    && !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
+                    || matches!(inst.op, Op::Fp(_)) && !inst.args.iter().any(|a| value(a).is_some_and(|id| self.aliases.contains_key(&id)));
+                let result_count = if self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. })) {
+                    1
+                } else { inst.results.len() };
+                Statement { inst, disposition, verbatim, result_count }
+            }).collect();
+            self.statements.push(statements);
+        }
+        if !self.opts.strict {
+            for step in &self.layout {
+                if let Some(n) = step.structured_jump()
+                    && matches!(self.body.blocks[n].term, Term::Jump(_))
+                { self.terms[n] = Summarized(SummaryKind::StructuredTransfer); }
+            }
+        }
+    }
+
+    /// Check both the dense accounting ledger and the independent layout.
+    /// A forgotten layout action must not pass just because it had a row.
+    pub fn verify_accounting(&self, body: &Function) -> Result<(), String> {
+        use PlanDisposition::*;
+        if !std::ptr::eq(body, self.body) || self.statements.len() != body.blocks.len() || self.terms.len() != body.blocks.len() {
+            return Err("body or block count mismatch".into());
+        }
+        let mut coverage = vec![(false, false); body.blocks.len()];
+        let mut claim = |n: usize, insts: bool, term: bool| {
+            let Some((a, b)) = coverage.get_mut(n) else { return Err(format!("unknown bb{n}")); };
+            if *a && insts || *b && term { return Err(format!("duplicate layout at bb{n}")); }
+            *a |= insts;
+            *b |= term;
+            Ok(())
+        };
+        let mut emitted_guards = vec![false; body.blocks.len()];
+        for step in &self.layout {
+            if let Some(n) = step.structured_jump() { claim(n, false, true)?; }
+            match *step {
+                Step::Block(n, _) | Step::Instructions(n, _) => claim(n, true, false)?,
+                Step::Term(n, _) | Step::Guard(n, _) => {
+                    claim(n, false, true)?;
+                    if self.guards[n].is_some() { emitted_guards[n] = true; }
+                }
+                Step::Call(n, _)
+                | Step::If(n, ..) | Step::Case(n, ..) | Step::While(n, ..) | Step::DoWhile(n, ..)
+                | Step::LoopTest(_, n, ..) => claim(n, false, true)?,
+                Step::Linear { .. } | Step::Preheader(..) |
+                Step::Bind(..) | Step::Goto(..) | Step::Join(_) | Step::Switch(..) | Step::Default(_)
+                | Step::Break(_) | Step::Close(_) | Step::Else(_) | Step::ElseIf(_) | Step::Label(..)
+                | Step::Do | Step::Continue(_) => {}
+            }
+        }
+        let mut proved_trap_blocks = vec![false; body.blocks.len()];
+        for (owner, guard) in self.guards.iter().enumerate() {
+            if let Some((kind, trap, _, _)) = guard
+                && emitted_guards[owner]
+            {
+                let trap_idx = index(trap.block);
+                claim(trap_idx, true, true)?;
+                if kind.proved() { proved_trap_blocks[trap_idx] = true; }
+            }
+        }
+        for (&start, &end) in &self.return_joins {
+            let mut n = end;
+            loop {
+                claim(n, true, true)?;
+                if n == start { break; }
+                n = self.cfg.pred[n][0];
+            }
+        }
+        let valid = |site: Site, d: PlanDisposition| {
+            if self.opts.strict && !matches!(d, Printed | PreservedFallback) { return false; }
+            match d {
+                FoldedInto(target) => site != target && match target {
+                    Site::Term(id) => index(id) < body.blocks.len(),
+                    Site::Inst(id, i) => body.blocks.get(index(id)).is_some_and(|b| i < b.insts.len()),
+                },
+                InlineGuard { trap_block } => index(trap_block) < body.blocks.len(),
+                Printed | Elided(_) | Summarized(_) | PreservedFallback => true,
+            }
+        };
+        for (n, b) in body.blocks.iter().enumerate() {
+            let id = BlockId(n as u32);
+            let (instructions, term) = coverage[n];
+            if !term || !valid(Site::Term(id), self.terms[n]) { return Err(format!("missing or invalid terminator bb{n}")); }
+            if self.statements[n].len() != b.insts.len() { return Err(format!("instruction count mismatch bb{n}")); }
+            for (i, stmt) in self.statements[n].iter().enumerate() {
+                if !std::ptr::eq(stmt.inst, &b.insts[i]) || !valid(Site::Inst(id, i), stmt.disposition)
+                    || stmt.visible() != self.visible(n, i, stmt.inst) || stmt.visible() && !instructions
+                { return Err(format!("missing or invalid instruction bb{n}:{i}")); }
+                if matches!(stmt.disposition, Elided(_) | Summarized(SummaryKind::Frame))
+                    && !proved_trap_blocks[n]
+                    && matches!(stmt.inst.op, Op::Fp(_) | Op::Observe(_) | Op::Havoc(_) | Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))
+                {
+                    return Err(format!("undischarged effect at bb{n}:{i}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn control_guards_need_dominance_and_unchanged_control_bits() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dossier::{Image, Supplements, ReadonlyContract};
+    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+    use ir_core::{memory::MemoryContract, text::parse};
+    use arch_common::abi::{WIN64, O32};
+
+    let entry = Address { pc: 0x1000, context: ContextId(0) };
+    for (isa, abi, model, mask, expected, sticky, control) in [
+        ("x86", &WIN64, StatusRegisterModel::MXCSR, 0xffff9fc0u32, 0x1f80, 1, 0x40),
+        ("mips", &O32, StatusRegisterModel::FCSR, 0xf80, 0, 4, 0x80),
+    ] {
+        for (change, bypass, redundant) in [(sticky, false, true), (control, false, false), (sticky, true, false)] {
+            let reg = model.reg.0;
+            let other = if bypass { "update" } else { "check" };
+            let body = parse(&format!("fn @guards(%branch: bv1) -> () {{
+entry:
+    %old: bv32 = read_reg[{reg}, bv32]
+    br_if %branch, check, {other}
+check:
+    %a: bv32 = and %old, {mask}:bv32
+    %ok: bv1 = eq %a, {expected}:bv32
+    br_if %ok, update, bad
+bad:
+    trap_exit[fp_control_state]
+update:
+    %new: bv32 = or %old, {change}:bv32
+    write_reg[{reg}, bv32] %new
+    %again: bv32 = read_reg[{reg}, bv32]
+    %b: bv32 = and %again, {mask}:bv32
+    %good: bv1 = eq %b, {expected}:bv32
+    br_if %good, done, snapshot
+snapshot:
+    write_reg[{reg}, bv32] %again
+    trap[fp_control_state]
+    trap_exit[fp_control_state]
+done:
+    ret
+}}"))?;
+            let functions = BTreeMap::from([(entry, body)]);
+            let provenance = BTreeMap::new();
+            let frame = FrameContract::AbiPrivateLocals;
+            let analysis = ir_analysis::analyze_with_options(&functions, abi, 100_000, &provenance, frame)?;
+            let discovery = Discovery::default();
+            let names = |r| (r == model.reg).then_some(model.name);
+            let input = Input {
+                module: "test", isa, abi_name: abi.name, abi,
+                image: Image { readonly_contract: ReadonlyContract::Supplied, placement: ir_index::ImagePlacement::Unmapped,
+                    origin: "test", digest: None, mappings: &[], readonly: &[] },
+                discovery: &discovery, view: IrView::Canonical, functions: &functions, provenance: &provenance,
+                analysis: &analysis, memory: MemoryContract::Normal, frame, limits: Limits::default(),
+                supplements: Supplements { reg_names: Some(&names), ..Default::default() },
+            };
+            for strict in [false, true] {
+                let listing = super::render_pseudo_to_string(&input, &PseudoOptions { strict, ..Default::default() }, None)?;
+                if strict {
+                    assert_eq!(listing.matches("trap_exit[fp_control_state]").count(), 2, "{listing}");
+                    assert!(listing.contains("trap[fp_control_state];"), "{listing}");
+                } else {
+                    assert_eq!(listing.contains("snapshot: {"), !redundant, "{listing}");
+                    assert_eq!(listing.contains("dominated"), redundant, "{listing}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn accounting_covers_folds_elisions_and_strict_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dossier::{Image, Supplements, ReadonlyContract};
+    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+    use ir_core::{memory::MemoryContract, text::parse};
+    use PlanDisposition::*;
+
+    let entry = Address { pc: 0x1000, context: ContextId(0) };
+    let body = parse("fn @ledger(%x: bv32) -> bv32 {
+        bb0:
+            %unused: bv32 = add %x, 1:bv32
+            %result: bv32 = sub %x, 2:bv32
+            ret %result
+    }")?;
+    let functions = BTreeMap::from([(entry, body)]);
+    let provenance = BTreeMap::new();
+    let frame = FrameContract::AbiPrivateLocals;
+    let analysis = ir_analysis::analyze_with_options(&functions, &arch_common::abi::AAPCS, 100_000, &provenance, frame)?;
+    let abi = arch_common::abi::AAPCS;
+    let discovery = Discovery::default();
+    let input = Input {
+        module: "fixture", isa: "gba", abi_name: abi.name, abi: &abi,
+        image: Image { readonly_contract: ReadonlyContract::Supplied, placement: ir_index::ImagePlacement::Unmapped,
+            origin: "fixture", digest: None, mappings: &[], readonly: &[] },
+        discovery: &discovery, view: IrView::Canonical, functions: &functions, provenance: &provenance,
+        analysis: &analysis, memory: MemoryContract::Normal, frame, limits: Limits::default(),
+        supplements: Supplements::default(),
+    };
+
+    let image = ReadOnlyImage::new(&[])?;
+    let effects = BTreeMap::new();
+    let reads = super::facts::CallFlagReads::default();
+    let body = &functions[&entry];
+    for strict in [false, true] {
+        let opts = PseudoOptions { strict, ..PseudoOptions::default() };
+        let mut plan = PseudoPlan::build(&input, entry, body, &opts, None, &image, &effects, &OnceCell::new(),
+            FlagObservations { callers: Default::default(), registers: None, reads: &reads })?;
+        plan.verify_accounting(body)?;
+        if strict {
+            assert!(plan.statements[0].iter().all(|s| s.disposition == PreservedFallback));
+            assert_eq!(plan.terms, [PreservedFallback]);
+            for invalid in [Elided(ElisionReason::UnusedProducer), Summarized(SummaryKind::Frame)] {
+                plan.terms[0] = invalid;
+                assert!(plan.verify_accounting(body).is_err());
+            }
+            plan.terms[0] = PreservedFallback;
+        } else {
+            assert_eq!(plan.statements[0][0].disposition, Elided(ElisionReason::UnusedProducer));
+            assert_eq!(plan.statements[0][1].disposition, FoldedInto(Site::Term(BlockId(0))));
+        }
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        super::render::function(&mut first, &plan)?;
+        super::render::function(&mut second, &plan)?;
+        assert_eq!(first, second);
+        plan.layout.push(Step::Term(0, 2));
+        assert!(plan.verify_accounting(body).is_err());
+        plan.layout.pop();
+        plan.layout.push(Step::Term(1, 2));
+        assert!(plan.verify_accounting(body).is_err());
+        plan.layout.pop();
+        plan.layout.pop();
+        assert!(plan.verify_accounting(body).is_err());
+    }
+    Ok(())
+}

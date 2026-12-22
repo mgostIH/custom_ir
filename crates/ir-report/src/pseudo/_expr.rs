@@ -1,25 +1,29 @@
+use super::super::status::FpUpdate;
 use super::super::facts::{Def, Values};
 use ir_core::ast::*;
 
-pub(super) enum Rewrite<'a> {
+pub(in crate::pseudo) enum Rewrite<'a> {
     Multiply(&'a Operand, Bits),
     BorrowMask { condition: &'a Operand, nonzero: bool },
     SignedZero(&'a Operand, &'static str),
     Extend { base: &'a Operand, bits: u16, signed: bool },
     Offset { base: &'a Operand, sext: bool, delta: Bits },
     Literal(Bits),
-    MxcsrRounding(&'a Operand),
+    Rounding(&'a Operand),
+    FpStatus(FpUpdate<'a>),
     EntryStack(i64),
 }
 
 impl<'a> Rewrite<'a> {
-    pub(super) fn operand(&self) -> Option<&'a Operand> {
-        match self {
-            Self::Multiply(base, _) | Self::MxcsrRounding(base) | Self::SignedZero(base, _)
+    pub(in crate::pseudo) fn operands(&self) -> impl Iterator<Item = &'a Operand> + use<'a> {
+        let operands = match self {
+            Self::Multiply(base, _) | Self::Rounding(base) | Self::SignedZero(base, _)
             | Self::Extend { base, .. } | Self::Offset { base, .. }
-            | Self::BorrowMask { condition: base, .. } => Some(base),
-            Self::EntryStack(_) | Self::Literal(_) => None,
-        }
+            | Self::BorrowMask { condition: base, .. } => [Some(*base), None, None, None],
+            Self::EntryStack(_) | Self::Literal(_) => [None; 4],
+            Self::FpStatus(u) => [Some(u.base), Some(u.flags), Some(u.trap), u.condition],
+        };
+        operands.into_iter().flatten()
     }
 }
 
@@ -116,7 +120,7 @@ pub(super) fn split_constant<'a>(values: &Values<'a>, root: &Inst) -> Option<Rew
 /// Count leaves as well as operations. A depth limit alone still allows a
 /// balanced tree to grow exponentially before it gets its own binding.
 #[derive(Clone, Copy)]
-pub(super) struct Size {
+pub(in crate::pseudo) struct Size {
     depth: u8,
     nodes: u8,
 }
@@ -178,46 +182,6 @@ pub(super) fn shift_add<'a>(values: &Values<'a>, root: &'a Inst) -> Option<Rewri
         Bits::from_biguint(width, a.as_biguint()? + b.as_biguint()?)
     };
     Some(Rewrite::Multiply(x, factor))
-}
-
-/// x86 RC bits 14:13 encode nearest/down/up/chop; the IR's bv3
-/// rounding mode needs the exact permutation 000/010/011/001.
-pub(super) fn mxcsr_rounding<'a>(
-    values: &Values<'a>, root: &'a Inst, is_mxcsr: impl Fn(RegId) -> bool,
-) -> Option<Rewrite<'a>> {
-    let [out] = root.results.as_slice() else { return None; };
-    if out.width != Width::B3 { return None; }
-    let mode = match (&root.op, root.args.as_slice()) {
-        (Op::Concat, [zero, mode]) if values.width(zero) == Width::B1 && values.small(zero) == Some(0) => mode,
-        (Op::ZExt(Width::B3), [mode]) => mode,
-        _ => return None,
-    };
-    if values.width(mode).bits() != 2 { return None; }
-    let mode = values.def(mode)?;
-    let (Op::Concat, [directed, high]) = (&mode.inst.op, mode.inst.args.as_slice()) else {
-        return None;
-    };
-    let polarity = |arg: &'a Operand, bit| {
-        let def = values.def(arg)?;
-        let (Op::Extract { lo, width: Width::B1 }, [capture]) = (&def.inst.op, def.inst.args.as_slice()) else {
-            return None;
-        };
-        (def.lane == 0 && *lo == bit && values.width(arg) == Width::B1 && values.width(capture) == Width::B32)
-            .then_some(capture)
-    };
-    let capture = polarity(high, 14)?;
-    let mut origin = capture;
-    while let Some(base) = values.sticky_or(origin) { origin = base; }
-    if !matches!(values.def(origin)?.inst.op, Op::ReadReg(reg, Width::B32) if is_mxcsr(reg)) { return None; }
-    if values.width(directed) != Width::B1 { return None; }
-    let directed = values.def(directed)?;
-    let (Op::Binary(Binary::Xor), [a, b]) = (&directed.inst.op, directed.inst.args.as_slice()) else { return None; };
-    for (low, high) in [(a, b), (b, a)] {
-        if polarity(low, 13) == Some(capture) && polarity(high, 14) == Some(capture) {
-            return Some(Rewrite::MxcsrRounding(capture));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -297,8 +261,8 @@ mod tests {
         let reg = RegId(23);
         let matches = |f: &Function| {
             let values = Values::new(f);
-            matches!(mxcsr_rounding(&values, &f.blocks[0].insts[6], |r| r == reg),
-                Some(Rewrite::MxcsrRounding(base)) if *base == val(0))
+            matches!(super::super::StatusRegisterModel::MXCSR.rounding(&values, &f.blocks[0].insts[6]),
+                Some(base) if *base == val(0))
         };
         let extract = |id, lo, from| inst(id, Width::B1, Op::Extract { lo, width: Width::B1 }, vec![val(from)]);
         let mut f = body(&[], vec![

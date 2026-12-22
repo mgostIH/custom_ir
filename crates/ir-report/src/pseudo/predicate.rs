@@ -1,3 +1,4 @@
+use super::status::StatusRegisterModel;
 use super::{
     cfg::{Cfg, index},
     facts::{Def, Values, entry_read, reaching},
@@ -93,8 +94,17 @@ pub(super) enum Guard<'a> {
         bytes: u64,
         proved: bool,
     },
-    Mxcsr(&'a Operand),
+    ControlState {
+        capture: &'a Operand, origin: &'a Operand, model: StatusRegisterModel,
+        mask: u64, expected: u64, proved: bool,
+    },
     Fault { cond: &'a Operand, trap_on_true: bool },
+}
+
+impl Guard<'_> {
+    pub fn proved(self) -> bool {
+        matches!(self, Self::Alignment { proved: true, .. } | Self::ControlState { proved: true, .. })
+    }
 }
 
 pub(super) struct Match<'a, 'f> {
@@ -312,7 +322,9 @@ impl<'a> Match<'a, '_> {
                     // A callback-free guard has no inline body in which to
                     // show the fault's explicit architectural commits.
                     if trap.is_none() && !flushes.is_empty() { continue; }
-                    if !flushes.iter().all(|i| matches!(i.op, Op::WriteReg(..))) { continue; }
+                    // A trap snapshot can compute the word it commits (e.g.
+                    // Cause.E). Never move a read, FP operation or callback.
+                    if !flushes.iter().all(|i| matches!(i.op, Op::WriteReg(..)) || i.op.is_total_pure()) { continue; }
                     (*reason, trap, false)
                 }
                 Term::Jump(e) if e == go => {
@@ -333,8 +345,11 @@ impl<'a> Match<'a, '_> {
     fn special_guard(&self, cond: &'a Operand, trap_on_true: bool, reason: TrapReason, success: BlockId) -> Option<Guard<'a>> {
         let (lhs, rhs, equal_on_trap) = self.guard_comparison(cond, trap_on_true)?;
         if equal_on_trap { return None; }
+        if matches!(reason, TrapReason::FpControlState | TrapReason::FpRoundingMode | TrapReason::Arch(_))
+            && let Some(control) = self.control(lhs, rhs).or_else(|| self.control(rhs, lhs))
+        { return Some(control); }
         match reason {
-            TrapReason::FpControlState => self.mxcsr(lhs, rhs).or_else(|| self.mxcsr(rhs, lhs)).map(Guard::Mxcsr),
+            TrapReason::FpControlState => None,
             TrapReason::Arch(_) => {
                 let Def { inst, lane: 0, .. } = self.values.def(self.values.zero_side(lhs, rhs)?)? else {
                     return None;
@@ -378,24 +393,25 @@ impl<'a> Match<'a, '_> {
         None
     }
 
-    fn mxcsr(&self, masked: &'a Operand, expected: &Operand) -> Option<&'a Operand> {
-        let Def { inst, lane: 0, .. } = self.values.def(masked)? else {
-            return None;
+    fn control(&self, masked: &'a Operand, expected: &Operand) -> Option<Guard<'a>> {
+        let model = StatusRegisterModel::fp(self.input)?;
+        let Def { inst, lane: 0, .. } = self.values.def(masked)? else { return None; };
+        let expected = self.values.small(expected)?;
+        let (capture, mask, expected) = match (&inst.op, inst.args.as_slice()) {
+            (Op::Binary(Binary::And), [a, b]) => {
+                let (capture, mask) = self.values.small(b).map(|k| (a, k)).or_else(|| self.values.small(a).map(|k| (b, k)))?;
+                (capture, mask, expected)
+            }
+            (Op::Extract { lo, width }, [arg]) if self.values.width(arg) == Width::B32 => {
+                (arg, ((1u64 << width.bits()) - 1) << lo, expected << lo)
+            }
+            _ => return None,
         };
-        let (Op::Binary(Binary::And), [a, b]) = (&inst.op, inst.args.as_slice()) else {
-            return None;
-        };
-        if self.values.small(expected) != Some(0x1f80) {
-            return None;
-        }
-        [(a, b), (b, a)].into_iter().find_map(|(arg, mask)| {
-            if self.values.small(mask) != Some(0xffff_9fc0) { return None; }
-            let mut base = arg;
-            while let Some(previous) = self.values.sticky_or(base) { base = previous; }
-            let Op::ReadReg(reg, Width::B32) = self.values.def(base)?.inst.op else { return None; };
-            super::facts::mxcsr(self.input, reg).then_some(arg)
-        })
+        if expected & !mask != 0 { return None; }
+        let origin = model.control_origin(self.values, capture, mask)?;
+        Some(Guard::ControlState { capture, origin, model, mask, expected, proved: false })
     }
+
 
     fn stack_aligned(&self, ptr: &'a Operand, bytes: u64, success: BlockId) -> bool {
         let abi = self.input.abi;

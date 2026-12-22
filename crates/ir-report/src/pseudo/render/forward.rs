@@ -7,38 +7,59 @@ fn success(body: &Function, cfg: &Cfg, guards: &[Option<GuardEdges<'_>>], n: usi
         && matches!(body.blocks[index(trap.block)].term, Term::TrapExit(_))).then_some(k)
 }
 
-/// A terminating guard establishes alignment on its sole success path.
-/// SSA identity, not merely identical register spellings, makes the earlier
-/// check reusable. A stronger mask still needs its own trap and snapshot.
-pub(super) fn repeated_alignment(body: &Function, cfg: &Cfg, guards: &mut [Option<GuardEdges<'_>>]) -> HashSet<usize> {
+
+/// Visit terminating checks in dominator preorder. Each key has a stack of
+/// still-dominating successes. The other edge leads to a private, terminal
+/// trap, so it cannot reach any subsequent check. Resuming callbacks never
+/// establish a fact. An immutable SSA test survives joins; a fresh register
+/// capture additionally needs an all-path proof for the checked bits.
+pub(super) fn dominated_guards(m: &Match<'_, '_>, guards: &mut [Option<GuardEdges<'_>>]) -> HashSet<usize> {
+    #[derive(Hash, Eq, PartialEq)]
+    enum Key<'a> { Alignment(&'a Operand), Control(RegId, u64, u64) }
+    let mut order: Vec<_> = guards.iter().enumerate().filter_map(|(n, g)| {
+        let (_, trap, _, _) = (*g)?;
+        if !matches!(m.body.blocks[index(trap.block)].term, Term::TrapExit(_)) { return None; }
+        let (start, end) = m.cfg.dominance_interval(n)?;
+        Some((start, end, n))
+    }).collect();
+    order.sort_unstable();
+    let mut checked = HashMap::<_, Vec<(usize, usize)>>::new();
     let mut repeated = HashSet::new();
-    let mut checked = HashMap::new();
-    for start in 0..guards.len() {
-        if guards[start].is_none() || matches!(cfg.pred[start].as_slice(), [p] if success(body, cfg, guards, *p) == Some(start)) {
-            continue;
-        }
-        checked.clear();
-        let mut n = start;
-        loop {
-            let next = success(body, cfg, guards, n);
-            if let Some((Guard::Alignment { ptr, bytes, proved }, trap, _, _)) = &mut guards[n]
-                && matches!(body.blocks[index(trap.block)].term, Term::TrapExit(_))
-            {
-                let prior = checked.entry(*ptr).or_insert(0);
-                if !*proved && *prior >= *bytes {
-                    *proved = true;
-                    repeated.insert(n);
+    for (start, end, n) in order {
+        let Some((guard, ..)) = guards[n] else { continue; };
+        let key = match guard {
+            Guard::Alignment { ptr, .. } => Key::Alignment(ptr),
+            Guard::ControlState { model, mask, expected, .. } => Key::Control(model.reg, mask, expected),
+            Guard::Fault { .. } => continue,
+        };
+        let stack = checked.entry(key).or_default();
+        while stack.last().is_some_and(|&(until, _)| until <= start) { stack.pop(); }
+        let established = stack.iter().rev().any(|&(_, prior)| {
+            let earlier = guards[prior].expect("prior invariant").0;
+            match (guard, earlier) {
+                (Guard::Alignment { bytes, .. }, Guard::Alignment { bytes: known, .. }) => known >= bytes,
+                (Guard::ControlState { model, mask, origin, .. }, Guard::ControlState { origin: old, .. }) => {
+                    old == origin || m.values.def(origin).is_some_and(|def| {
+                        let Site::Inst(b, i) = def.site else { return false; };
+                        super::super::facts::current_control(m.input, m.body, m.cfg, m.values, model, old, (index(b), i), mask)
+                    })
                 }
-                *prior = (*prior).max(*bytes);
+                _ => false,
             }
-            let Some(k) = next else { break; };
-            n = k;
+        });
+        if established && !guard.proved() {
+            match &mut guards[n].as_mut().expect("recognized guard").0 {
+                Guard::Alignment { proved, .. } | Guard::ControlState { proved, .. } => *proved = true,
+                Guard::Fault { .. } => unreachable!(),
+            }
+            repeated.insert(n);
         }
+        stack.push((end, n));
     }
     repeated
 }
 
-impl<'a> Listing<'a, '_, '_> {
+impl<'a> PseudoPlan<'a> {
     /// A self reference is neutral only on a dominated backedge. All
     /// remaining inputs must agree, including both arms of a parallel edge.
     /// Each successful step removes a parameter; the surviving SSA aliases
@@ -149,7 +170,7 @@ impl<'a> Listing<'a, '_, '_> {
             }
         }
         if offsets.is_empty() { return; }
-        let next = |n| success(self.body, self.cfg, &self.guards, n);
+        let next = |n| success(self.body, &self.cfg, &self.guards, n);
         let mut stores = BTreeMap::<i64, Slot<'a>>::new();
         for start in 0..self.body.blocks.len() {
             if let [p] = self.cfg.pred[start].as_slice() && next(*p) == Some(start) { continue; }

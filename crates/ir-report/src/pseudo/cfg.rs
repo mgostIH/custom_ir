@@ -105,6 +105,12 @@ impl Cfg {
         self.dom.dominates(a, b)
     }
 
+    /// Preorder interval of a reachable block in the dominator tree.
+    pub fn dominance_interval(&self, n: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.dom.interval[n];
+        (start < end).then_some((start, end))
+    }
+
     pub fn join(&self, block: usize) -> Option<usize> {
         self.post.parent[block].filter(|&j| j != block && j < self.pred.len())
     }

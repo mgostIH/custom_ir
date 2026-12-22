@@ -4,8 +4,8 @@ use super::{
     cfg::{Cfg, index},
     facts::{CallFlagReads, Demand, Observation, ObservationDecision, abi_elisions},
     mechanics::{call_preservation, call_preserves, Preservation},
-    render::Listing,
-    facts::{FlagObservations, flag, mxcsr, tail_target},
+    plan::PseudoPlan,
+    facts::{FlagObservations, flag, fp_status_register, tail_target},
 };
 use crate::dossier::Input;
 use arch_common::{Abi, ArgBankLayout};
@@ -309,7 +309,7 @@ fn modeled_fp_guard_leaf(input: &Input<'_>, entry: Address, body: &Function) -> 
             Term::Call { .. } => return false,
             Term::TrapExit(TrapReason::FpControlState) => {
                 return matches!(cfg.pred[n].as_slice(), [p] if matches!(matcher.guard(*p),
-                    Some((super::predicate::Guard::Mxcsr(_), trap, _, None)) if index(trap.block) == n));
+                    Some((super::predicate::Guard::ControlState { .. }, trap, _, None)) if index(trap.block) == n));
             }
             Term::TrapExit(_) => return false,
             Term::Return(_) | Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. } => {}
@@ -603,7 +603,7 @@ fn preparations(
     ports
 }
 
-impl<'a> Listing<'a, '_, '_> {
+impl<'a> PseudoPlan<'a> {
 
     fn indirect_records(&self, n: usize) -> impl Iterator<Item = &ir_index::IndirectRecord> {
         let block = BlockId(n as u32);
@@ -614,7 +614,7 @@ impl<'a> Listing<'a, '_, '_> {
             .chain((!strict).then(|| indirect_records(self.input, self.entry, block, tail)).into_iter().flatten())
     }
 
-    pub(super) fn call_dispatch(&self, n: usize, term: &Term) -> Option<super::render::Dispatch<'a, '_>> {
+    pub(super) fn call_dispatch(&self, n: usize, term: &Term) -> Option<super::plan::Dispatch<'a, 'a>> {
         let target = match term {
             Term::Call { target, .. } if destination(term).is_none() => target,
             Term::IndirectJump { target, .. } if self.mechanics.tails.get(n) == Some(&true) => target,
@@ -641,7 +641,7 @@ impl<'a> Listing<'a, '_, '_> {
             let call = &self.call_args[n];
             let known = call.known;
             let witnessed = &call.regs;
-            let preparations = preparations(self.input, self.entry, self.body, self.cfg, n, &self.dead);
+            let preparations = preparations(self.input, self.entry, self.body, &self.cfg, n, &self.dead);
             let prep = |reg| preparations.iter().find(|&&(r, _)| r == reg).map(|&(_, p)| p);
             let abi = self.input.abi;
             let later = |bank: &[RegId], slot| bank.iter().skip(slot + 1).any(|&r| prep(r) == Some(Preparation::Local));
@@ -690,7 +690,7 @@ impl<'a> Listing<'a, '_, '_> {
         const IMPLICIT: u8 = 4;
         let snapshots = self.call_args.iter().any(|call| call.observation.retains_state()) || self.body.blocks.iter().enumerate().any(|(n, b)| {
             !hidden[n] && matches!(b.term, Term::TrapExit(_))
-                || b.insts.iter().any(|inst| super::facts::observes_snapshot(self.input, self.values, inst))
+                || b.insts.iter().any(|inst| super::facts::observes_snapshot(self.input, &self.values, inst))
         });
         let regs: BTreeSet<_> = self.body.blocks.iter().enumerate().flat_map(|(n, b)| {
             b.insts.iter().zip(&self.dead[n]).filter_map(|(inst, &dead)| {
@@ -733,7 +733,7 @@ impl<'a> Listing<'a, '_, '_> {
                 let read = callbacks[n] || !hidden[n] && ((returns || tail_passes) && observed == Demand::Witnessed
                     || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, super::mechanics::ReturnValue::Reg(r, _) if *r == reg))
                     || transfer && (call.direct_reads.contains(&reg) || call.direct_host
-                        || mxcsr(self.input, reg) && target.is_some_and(|addr| observations.reads.witnesses_mxcsr_status(addr)))
+                        || fp_status_register(self.input, reg) && target.is_some_and(|addr| observations.reads.witnesses_fp_status(addr)))
                     || matches!(b.term, Term::TrapExit(_))
                     || matches!(b.term, Term::IndirectJump { .. }) && !returns && !self.mechanics.tails[n]);
                 let read = if read { DIRECT_WITNESSED }
@@ -749,7 +749,7 @@ impl<'a> Listing<'a, '_, '_> {
                         state.0 = DIRECT_WITNESSED;
                     } else if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
                         state = (0, true);
-                    } else if super::facts::observes_snapshot(self.input, self.values, inst) {
+                    } else if super::facts::observes_snapshot(self.input, &self.values, inst) {
                         state.0 |= DIRECT_WITNESSED;
                     }
                 }
@@ -823,6 +823,7 @@ impl<'a> Listing<'a, '_, '_> {
                             self.rendered[n].push(&inst.args[0]);
                         }
                         self.dead[n][i] = true;
+                        self.folded_assignments.insert(Site::Inst(BlockId(n as u32), i));
                         break;
                     }
                 }
@@ -890,15 +891,21 @@ impl CallNotes {
     }
 }
 
-impl Listing<'_, '_, '_> {
-    pub(super) fn call_legend(&mut self, out: &mut impl Write) -> io::Result<()> {
+impl PseudoPlan<'_> {
+    pub(super) fn plan_call_legend(&mut self) {
+        self.short_call_notes = self.call_args.iter().enumerate().filter(|(n, args)| {
+            (matches!(self.body.blocks[*n].term, Term::Call { .. }) || self.mechanics.tails[*n])
+                && (!args.known || !args.assumed_preserved.is_empty() || args.snapshot_args.is_some())
+        }).nth(1).is_some();
+    }
+
+    pub(super) fn call_legend(&self, out: &mut impl Write) -> io::Result<()> {
         let mut seen = BTreeSet::new();
-        let (mut sites, mut open, mut preserved, mut snapshot) = (0, false, false, false);
+        let (mut open, mut preserved, mut snapshot) = (false, false, false);
         for (n, b) in self.body.blocks.iter().enumerate() {
             if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
             let args = &self.call_args[n];
             if !args.known || !args.assumed_preserved.is_empty() || args.snapshot_args.is_some() {
-                sites += 1;
                 open |= !args.known;
                 preserved |= !args.assumed_preserved.is_empty();
                 snapshot |= args.snapshot_args.is_some();
@@ -925,7 +932,6 @@ impl Listing<'_, '_, '_> {
                 }
             }
         }
-        self.short_call_notes = sites > 1 && !self.opts.verbose;
         if self.short_call_notes {
             write!(out, "  //")?;
             if open { write!(out, " [open-call] arity unproved; suspected {}.", self.input.abi_name)?; }
@@ -976,7 +982,7 @@ impl Listing<'_, '_, '_> {
         let site = Site::Term(block);
         self.call_stack(out, n)?;
         let source = self
-            .provenance
+            .annotations.provenance
             .and_then(|p| p.get(&site))
             .and_then(|b| b.first())
             .map(|s| s.address);
@@ -1004,7 +1010,7 @@ impl Listing<'_, '_, '_> {
             .filter(|r| r.failure().is_none() && !r.authority().is_restricted());
         let signature = call.map(|c| &c.signature);
         let live = callee.and_then(|c| self.effects.get(&c));
-        let dispatch = self.call_dispatch(n, term);
+        let dispatch = self.dispatches.get(&n);
         let detailed = self.opts.strict || self.opts.verbose;
         let mut notes = CallNotes { strict: self.opts.strict, started: false };
         if !self.opts.strict {
@@ -1020,7 +1026,7 @@ impl Listing<'_, '_, '_> {
         }
         if let Some(direct) = direct {
             write!(out, "{}", name(self.input, self.overlay, direct))?;
-        } else if let Some(dispatch) = &dispatch {
+        } else if let Some(dispatch) = dispatch {
             if dispatch.inline {
                 self.dispatch_name(out, dispatch, true)?;
                 if self.opts.strict {
@@ -1141,7 +1147,7 @@ impl Listing<'_, '_, '_> {
         if self.opts.strict {
             write!(out, " /* L1: {term} */")?;
         }
-        if let Some(dispatch) = &dispatch {
+        if let Some(dispatch) = dispatch {
             if !dispatch.inline {
                 notes.field(out)?;
                 write!(out, "captured dispatch: ")?;

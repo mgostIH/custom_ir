@@ -1,3 +1,4 @@
+use super::status::StatusRegisterModel;
 use super::cfg::{Cfg, index};
 use crate::dossier::Input;
 use super::predicate::{Guard, Match};
@@ -113,30 +114,10 @@ impl<'a> Values<'a> {
         }
     }
 
-    fn sticky_parts(&self, arg: &Operand) -> Option<(&'a Operand, &'a Operand)> {
-        let Def { inst, lane: 0, .. } = self.def(arg)? else { return None; };
-        let (Op::Binary(Binary::Or), [a, b]) = (&inst.op, inst.args.as_slice()) else { return None; };
-        [ (a, b), (b, a) ].into_iter().find_map(|(base, status)| {
-            let low_bits = self.small(status).is_some_and(|bits| bits & !63 == 0)
-                || self.def(status).is_some_and(|def| def.inst.op == Op::ZExt(Width::B32)
-                    && self.width(&def.inst.args[0]).bits() <= 6);
-            (self.width(base) == Width::B32 && low_bits).then_some((base, status))
-        })
-    }
-
-    pub fn sticky_or(&self, arg: &Operand) -> Option<&'a Operand> {
-        self.sticky_parts(arg).map(|(base, _)| base)
-    }
-
-    pub fn mxcsr_base(&self, mut arg: &'a Operand, reg: RegId) -> Option<&'a Operand> {
-        while let Some(base) = self.sticky_or(arg) { arg = base; }
-        (self.def(arg)?.inst.op == Op::ReadReg(reg, Width::B32)).then_some(arg)
-    }
-
-    /// Walk SSA demands to MXCSR captures, transferring bit masks through
+    /// Walk SSA demands to status captures, transferring bit masks through
     /// exact projections. Unsupported operations and wide words are opaque.
-    fn mxcsr_demands(
-        &self, reg: RegId, work: &mut Vec<(&'a Operand, u64)>, demanded: &mut HashMap<ValueId, u64>,
+    fn fp_demands(
+        &self, model: StatusRegisterModel, work: &mut Vec<(&'a Operand, u64)>, demanded: &mut HashMap<ValueId, u64>,
         mut capture: impl FnMut(Def<'a>),
     ) {
         while let Some((arg, mask)) = work.pop() {
@@ -149,8 +130,8 @@ impl<'a> Values<'a> {
             *old |= new;
             let Some(def) = self.def(arg) else { continue; };
             let reads = match (&def.inst.op, def.inst.args.as_slice()) {
-                (Op::ReadReg(r, _), []) if *r == reg => {
-                    if new & MXCSR_STATUS != 0 { capture(def); }
+                (Op::ReadReg(r, _), []) if *r == model.reg => {
+                    if new & model.status() != 0 { capture(def); }
                     true
                 }
                 (Op::Extract { lo, .. }, [a]) if self.width(a).bits() <= 64 => {
@@ -200,17 +181,12 @@ pub(super) fn term_operands(term: &Term) -> impl Iterator<Item = &Operand> {
 }
 
 pub(super) fn flag(input: &Input<'_>, reg: RegId, width: Width) -> u8 {
-    if width != Width::B1 {
-        return 0;
-    }
-    input.abi.open_call_flags.iter().position(|&r| r == reg).map_or(0, |bit| 1 << bit)
+    StatusRegisterModel::for_register(input, reg, width).map_or(0, |model| model.flag_lane)
 }
 
-pub(super) fn mxcsr(input: &Input<'_>, reg: RegId) -> bool {
-    input.isa == "x86" && input.supplements.reg_names.and_then(|name| name(reg)) == Some("mxcsr")
+pub(super) fn fp_status_register(input: &Input<'_>, reg: RegId) -> bool {
+    StatusRegisterModel::fp(input).is_some_and(|model| model.reg == reg)
 }
-
-const MXCSR_STATUS: u64 = 0x3f;
 
 const ALL_FLAGS: u8 = u8::MAX;
 
@@ -338,7 +314,7 @@ impl CallFlagReads {
             Some((entry, adrift_frame_blocks(input, entry, body, effects, &candidates)?))
         }).collect();
         let observations = call_observations(input, &candidates, effects, &adrift);
-        let status_readers = mxcsr_status_readers(input, &candidates, &adrift);
+        let status_readers = fp_status_readers(input, &candidates, &adrift);
         let snapshots = input.functions.iter().map(|(&entry, body)| {
             let values = Values::new(body);
             let cfg = std::cell::OnceCell::new();
@@ -372,7 +348,7 @@ impl CallFlagReads {
             observations, candidates, adrift, status_readers, status_returns: BTreeMap::new(), tails,
             flag_returns: BTreeMap::new(), snapshots, indexed_writes, semantic_ports: Default::default(),
         };
-        reads.status_returns = mxcsr_register(input).map_or_else(BTreeMap::new, |reg| {
+        reads.status_returns = fp_register(input).map_or_else(BTreeMap::new, |reg| {
             observed_register_returns(input, effects, &reads, reg, Some(&reads.status_readers))
         });
         reads.flag_returns = caller_flags(input, effects, &reads);
@@ -457,16 +433,16 @@ impl CallFlagReads {
             && self.observes_at(owner, Site::Inst(block, i)))
     }
 
-    pub fn observes_mxcsr_status(&self, owner: Address, block: BlockId, callee: Option<Address>) -> bool {
+    pub fn observes_fp_status(&self, owner: Address, block: BlockId, callee: Option<Address>) -> bool {
         callee.is_some_and(|callee| self.status_readers.contains_key(&callee))
             || self.candidates_at(owner, block).any(|target| self.status_readers.contains_key(&target))
     }
 
-    pub fn witnesses_mxcsr_status(&self, callee: Address) -> bool {
+    pub fn witnesses_fp_status(&self, callee: Address) -> bool {
         self.status_readers.get(&callee) == Some(&Demand::Witnessed)
     }
 
-    pub fn observes_mxcsr_return(&self, owner: Address) -> bool {
+    pub fn observes_fp_return(&self, owner: Address) -> bool {
         self.status_returns.contains_key(&owner)
     }
 
@@ -516,7 +492,7 @@ impl CallFlagReads {
                 for reg in snapshot.continuation_reads(entry).map(RegId) {
                     if Some(reg) == input.abi.program_counter || interwork_mode(input, reg) || scratch(input, reg) {
                         regs.entry(reg).or_insert(Width::B1);
-                    } else if !abi_elisions(input) && flag(input, reg, Width::B1) == 0 && !mxcsr(input, reg)
+                    } else if !abi_elisions(input) && flag(input, reg, Width::B1) == 0 && !fp_status_register(input, reg)
                         && reg != input.abi.stack_pointer
                     {
                         returns.entry(entry).or_default().insert(reg, Demand::Possible);
@@ -535,7 +511,7 @@ impl CallFlagReads {
                 }
             } else {
                 let lanes;
-                let observed = if mxcsr(input, reg) { &self.status_returns } else {
+                let observed = if fp_status_register(input, reg) { &self.status_returns } else {
                     lanes = observed_register_returns(input, effects, self, reg, None);
                     &lanes
                 };
@@ -588,37 +564,38 @@ fn transitive_indexed_writes(input: &Input<'_>, candidates: &CallTargets, tails:
 type CallTargets = BTreeMap<(Address, BlockId), Vec<Address>>;
 
 
-fn mxcsr_register(input: &Input<'_>) -> Option<RegId> {
-    if !x86_flag_input_elisions(input) { return None; }
+fn fp_register(input: &Input<'_>) -> Option<RegId> {
+    if !abi_elisions(input) || StatusRegisterModel::fp(input).is_none() { return None; }
     input.functions.values().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).find_map(|inst| {
-        if let Op::ReadReg(reg, _) | Op::WriteReg(reg, _) = inst.op && mxcsr(input, reg) { Some(reg) } else { None }
+        if let Op::ReadReg(reg, _) | Op::WriteReg(reg, _) = inst.op && fp_status_register(input, reg) { Some(reg) } else { None }
     })
 }
 
 #[derive(Default)]
-struct MxcsrCaptures {
+struct StatusCaptures {
     status: HashSet<ValueId>,
     sticky_writes: HashSet<Site>,
 }
 
-fn mxcsr_status_captures<'a>(
+fn fp_status_captures<'a>(
     input: &Input<'_>, values: &Values<'a>, body: &'a Function, reg: RegId, cfg: &std::cell::OnceCell<Cfg>,
-) -> MxcsrCaptures {
+) -> StatusCaptures {
+    let model = StatusRegisterModel::fp(input).expect("identified FP register");
     let mut work = Vec::new();
-    let mut captures = MxcsrCaptures::default();
+    let mut captures = StatusCaptures::default();
     for (n, b) in body.blocks.iter().enumerate() {
         work.extend(term_operands(&b.term).map(|arg| (arg, u64::MAX)));
         for (i, inst) in b.insts.iter().enumerate() {
             if inst.op.is_total_pure() { continue; }
-            if inst.op == Op::WriteReg(reg, Width::B32) && values.sticky_or(&inst.args[0]).is_some()
-                && current_mxcsr_base(input, body, cfg.get_or_init(|| Cfg::new(body)), values, reg, (n, i))
+            if inst.op == Op::WriteReg(reg, Width::B32) && model.sticky_parts(values, &inst.args[0]).is_some()
+                && current_status_base(input, body, cfg.get_or_init(|| Cfg::new(body)), values, model, (n, i))
             {
                 captures.sticky_writes.insert(Site::Inst(BlockId(n as u32), i));
                 // Only the current architectural base is passed through. A
                 // newly ORed bit can come from an older capture across a reset.
                 let mut arg = &inst.args[0];
-                while let Some((base, status)) = values.sticky_parts(arg) {
-                    work.push((status, MXCSR_STATUS));
+                while let Some((base, status)) = model.sticky_parts(values, arg) {
+                    work.push((status, model.status()));
                     arg = base;
                 }
             } else {
@@ -626,7 +603,7 @@ fn mxcsr_status_captures<'a>(
             }
         }
     }
-    values.mxcsr_demands(reg, &mut work, &mut HashMap::new(), |def| {
+    values.fp_demands(model, &mut work, &mut HashMap::new(), |def| {
         captures.status.insert(def.inst.results[0].id);
     });
     captures
@@ -694,7 +671,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             }
         }
         if !body.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })) { continue; }
-        let captures = status_readers.map(|_| mxcsr_status_captures(
+        let captures = status_readers.map(|_| fp_status_captures(
             input, &Values::new(body), body, reg, &std::cell::OnceCell::new(),
         ));
         let frame = input.analysis.frames.get(&entry);
@@ -722,7 +699,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
                 let direct = target.is_some_and(|addr| {
                     if let Some(e) = effects.get(&addr) {
                         status_readers.map_or_else(|| !e.direct_inputs_incomplete && e.direct_inputs.contains(&reg),
-                            |_| reads.witnesses_mxcsr_status(addr))
+                            |_| reads.witnesses_fp_status(addr))
                     } else {
                         calls::indexed_witnesses(input, addr).contains(&reg.0)
                     }
@@ -790,9 +767,9 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
 
 /// A whole-register input summary cannot distinguish a status read from a
 /// control check. Classify uses of the captured word before following calls.
-fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BTreeMap<Address, Vec<bool>>) -> BTreeMap<Address, Demand> {
+fn fp_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BTreeMap<Address, Vec<bool>>) -> BTreeMap<Address, Demand> {
     let mut readers = BTreeMap::new();
-    let Some(reg) = mxcsr_register(input) else { return readers; };
+    let Some(reg) = fp_register(input) else { return readers; };
     let mut callers = BTreeMap::<Address, Vec<(Address, Demand)>>::new();
     for (&entry, body) in input.functions {
         let values = Values::new(body);
@@ -804,7 +781,7 @@ fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BT
                     input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values, adrift: block_adrift,
                 }, n)
         })
-            || !mxcsr_status_captures(input, &values, body, reg, &cfg).status.is_empty()
+            || !fp_status_captures(input, &values, body, reg, &cfg).status.is_empty()
         { readers.insert(entry, Demand::Witnessed); }
         for (n, b) in body.blocks.iter().enumerate() {
             let block = BlockId(n as u32);
@@ -1706,33 +1683,52 @@ pub(super) fn observes_snapshot(input: &Input<'_>, values: &Values<'_>, inst: &I
     input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
 }
 
-fn current_mxcsr_base(
-    input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, reg: RegId, (mut block, mut end): (usize, usize),
+/// A later capture (or a pending write) still has the same control bits
+/// on *every* incoming path. Joins are allowed, calls and clobbers are not.
+/// The visited set also bounds the proof on cyclic control flow.
+#[allow(clippy::too_many_arguments, reason = "borrowed CFG, model and exact capture/use coordinates")]
+pub(super) fn current_control(
+    input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, model: StatusRegisterModel,
+    root: &Operand, (block, end): (usize, usize), mask: u64,
 ) -> bool {
-    let Some(root) = values.mxcsr_base(&body.blocks[block].insts[end].args[0], reg) else { return false; };
     let Some(Def { site: Site::Inst(origin, capture), .. }) = values.def(root) else { return false; };
-    loop {
-        let start = if block == index(origin) { capture + 1 } else { 0 };
-        if start > end || body.blocks[block].insts[start..end].iter().any(|other| {
-            if matches!(other.op, Op::WriteReg(r, _) if r == reg) {
-                values.mxcsr_base(&other.args[0], reg) != Some(root)
+    if !cfg.dominates(index(origin), block) { return false; }
+    let mut seen = HashSet::new();
+    let mut work = vec![(block, end)];
+    while let Some((n, end)) = work.pop() {
+        let start = if n == index(origin) { capture + 1 } else { 0 };
+        if start > end || body.blocks[n].insts[start..end].iter().any(|other| {
+            if matches!(other.op, Op::WriteReg(r, _) if r == model.reg) {
+                if mask & !model.control != 0 {
+                    model.sticky_base(values, &other.args[0]) != Some(root)
+                } else {
+                    model.control_origin(values, &other.args[0], mask) != Some(root)
+                }
             } else {
                 input.memory.register_effect(&other.op) == RegisterEffect::Clobber
             }
         }) { return false; }
-        if block == index(origin) { return true; }
-        let [pred] = cfg.pred[block].as_slice() else { return false; };
-        if !cfg.dominates(index(origin), *pred) || cfg.dominates(block, *pred)
-            || matches!(body.blocks[*pred].term, Term::Call { .. }) { return false; }
-        block = *pred;
-        end = body.blocks[block].insts.len();
+        if n == index(origin) { continue; }
+        for &pred in &cfg.pred[n] {
+            if !seen.insert(pred) { continue; }
+            if !cfg.dominates(index(origin), pred) || matches!(body.blocks[pred].term, Term::Call { .. }) { return false; }
+            work.push((pred, body.blocks[pred].insts.len()));
+        }
     }
+    true
 }
 
-/// Elide only updates of bits 0..5 that leave the current control word intact.
+fn current_status_base(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &Values<'_>, model: StatusRegisterModel,
+    (n, i): (usize, usize),
+) -> bool {
+    let Some(root) = model.sticky_base(values, &body.blocks[n].insts[i].args[0]) else { return false; };
+    current_control(input, body, cfg, values, model, root, (n, i), u64::from(u32::MAX) & !model.sticky)
+}
+
+/// Elide only sticky updates that leave the current control word intact.
 /// A full-word save, status projection, or observed host call keeps the chain.
 #[allow(clippy::too_many_arguments, reason = "borrowed CFG, ABI and rendering facts")]
-pub(super) fn mxcsr_status<'a>(
+pub(super) fn elide_status<'a>(
     input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
     dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], guard_controls: &[Option<&'a Operand>],
     observes: impl Fn(usize, RegId) -> bool,
@@ -1742,10 +1738,8 @@ pub(super) fn mxcsr_status<'a>(
     if !abi_elisions(input) || input.discovery.is_declared(entry) {
         return (aliases, false);
     }
-    let reg = body.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {
-        if let Op::WriteReg(reg, Width::B32) = inst.op && mxcsr(input, reg) { Some(reg) } else { None }
-    });
-    let Some(reg) = reg else { return (aliases, false); };
+    let Some(model) = StatusRegisterModel::fp(input) else { return (aliases, false); };
+    let reg = model.reg;
     let mut updates = HashMap::new();
     let observes_status = |inst: &Inst| observes_snapshot(input, values, inst);
     let mut candidates = HashMap::new();
@@ -1753,9 +1747,9 @@ pub(super) fn mxcsr_status<'a>(
         for (i, inst) in b.insts.iter().enumerate() {
             if dead[n][i] || inst.op != Op::WriteReg(reg, Width::B32) { continue; }
             let mut arg = &inst.args[0];
-            if values.sticky_or(arg).is_none() || !current_mxcsr_base(input, body, cfg, values, reg, (n, i)) { continue; }
+            if model.sticky_parts(values, arg).is_none() || !current_status_base(input, body, cfg, values, model, (n, i)) { continue; }
             updates.insert((n, i), arg);
-            while let Some(base) = values.sticky_or(arg) {
+            while let Some((base, _)) = model.sticky_parts(values, arg) {
                 let def = values.def(arg).expect("sticky update has a definition");
                 candidates.insert(def.inst.results[0].id, (base, def.site));
                 arg = base;
@@ -1768,7 +1762,7 @@ pub(super) fn mxcsr_status<'a>(
     for (n, b) in body.blocks.iter().enumerate() {
         work.extend(rendered[n].iter().copied().map(|arg| {
             let mask = if guard_controls[n].is_some_and(|control| std::ptr::eq(arg, control)) {
-                !MXCSR_STATUS
+                !model.status()
             } else { u64::MAX };
             (arg, mask)
         }));
@@ -1783,7 +1777,7 @@ pub(super) fn mxcsr_status<'a>(
     let mut live = vec![false; body.blocks.len()];
     let mut kept = HashSet::new();
     loop {
-        values.mxcsr_demands(reg, &mut work, &mut demanded, |def| { reads.insert(def.site); });
+        values.fp_demands(model, &mut work, &mut demanded, |def| { reads.insert(def.site); });
         let before = |n: usize, live: &[bool], kept: &mut HashSet<_>, work: &mut Vec<_>| {
             let b = &body.blocks[n];
             let machine_return = input.analysis.frames.get(&entry)
@@ -1800,7 +1794,7 @@ pub(super) fn mxcsr_status<'a>(
                 }
                 if matches!(inst.op, Op::WriteReg(r, _) if r == reg) {
                     if let Some(&arg) = updates.get(&(n, i)) && status && kept.insert((n, i)) {
-                        work.push((arg, MXCSR_STATUS));
+                        work.push((arg, model.status()));
                     }
                     status = false;
                 } else {
@@ -1830,7 +1824,7 @@ pub(super) fn mxcsr_status<'a>(
         }
     }
     for (id, (base, site)) in candidates {
-        if demanded.get(&id).is_none_or(|mask| mask & MXCSR_STATUS == 0) && let Site::Inst(block, i) = site {
+        if demanded.get(&id).is_none_or(|mask| mask & model.status() == 0) && let Site::Inst(block, i) = site {
             // Record the exact replacement used by control-only operands.
             aliases.insert(id, base);
             // Peel the unused status operand in the regular producer sweep.

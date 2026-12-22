@@ -3,7 +3,9 @@ mod calls;
 mod cfg;
 mod facts;
 mod mechanics;
+mod plan;
 mod predicate;
+mod status;
 mod render;
 
 #[derive(Clone, Copy, Debug)]
@@ -514,8 +516,7 @@ pub fn render_pseudo(
             } else {
                 *opts
             };
-            render::function(
-                out,
+            let plan = plan::PseudoPlan::build(
                 input,
                 entry,
                 body,
@@ -529,7 +530,8 @@ pub fn render_pseudo(
                     registers: caller_registers.get(&entry),
                     reads: &flag_reads,
                 },
-            )?;
+            ).map_err(io::Error::other)?;
+            render::function(out, &plan)?;
         }
     }
     Ok(())
