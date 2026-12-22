@@ -295,23 +295,13 @@ impl StoreState {
         }
     }
 
-    fn lock_readonly(&self) -> Result<Option<LockGuard>, String> {
+    fn try_lock_existing_readonly(&self) -> Result<Option<LockGuard>, String> {
         let lock_path = self.parent.join(LOCK_FILE);
-        let file = loop {
-            Self::ensure_not_symlink(&lock_path)?;
-            match OpenOptions::new().read(true).open(&lock_path) {
-                Ok(f) => break f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    // Create the lock file atomically rather than proceeding unlocked,
-                    // closing the first-writer race window against a concurrent writer.
-                    match OpenOptions::new().create_new(true).read(true).write(true).open(&lock_path) {
-                        Ok(f) => break f,
-                        Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => continue,
-                        Err(ce) => return Err(format!("{}: {ce}", lock_path.display())),
-                    }
-                }
-                Err(e) => return Err(format!("{}: {e}", lock_path.display())),
-            }
+        Self::ensure_not_symlink(&lock_path)?;
+        let file = match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
         };
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let mut backoff = Duration::from_millis(1);
@@ -325,6 +315,27 @@ impl StoreState {
                 Err(e) => return Err(format!("{}: lock contention or error: {e}", lock_path.display())),
             }
         }
+    }
+
+    /// Run a strictly non-mutating read against a consistent store snapshot.
+    /// If `.presentation.lock` exists, acquires a shared lock. If absent, runs
+    /// optimistically and re-verifies absence afterwards, retrying under the
+    /// shared lock if a concurrent first writer created it. Never creates files
+    /// or directories, and fails on traversal/metadata errors.
+    fn with_consistent_read_lock<T>(&self, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let lock_path = self.parent.join(LOCK_FILE);
+        for _ in 0..8 {
+            if let Some(_guard) = self.try_lock_existing_readonly()? {
+                return f();
+            }
+            let result = f();
+            let appeared = lock_path.try_exists().map_err(|e| format!("{}: {e}", lock_path.display()))?;
+            if !appeared {
+                return result;
+            }
+            // A concurrent first writer materialized the lock; retry cleanly under shared lock.
+        }
+        Err(format!("{}: persistent first-writer lock contention during read", lock_path.display()))
     }
 
     fn ensure_no_pending_commit(&self) -> Result<(), String> {
@@ -600,32 +611,34 @@ pub fn read_consistent(
     Ok((ov, hyps))
 }
 
-/// Read a consistent `(overlay, hypotheses)` pair under the shared lock without
-/// replaying pending commits or mutating store files, validating optional
-/// identity and journal ownership.
+/// Read a consistent `(overlay, hypotheses)` pair under the shared lock when
+/// `.presentation.lock` exists (or via optimistic lock-absence recheck without
+/// creating files/directories or replaying pending commits), validating optional
+/// identity and journal ownership. Propagates filesystem metadata errors.
 pub fn read_consistent_shared(
     overlay_path: &Path,
     expected_sha1: Option<&str>,
     expected_base: Option<u64>,
 ) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
     let store = StoreState::new(overlay_path)?;
-    if !store.parent.exists() {
+    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         return Ok((None, Vec::new()));
     }
-    let _lock = store.lock_readonly()?;
-    store.check_owned_paths()?;
-    store.ensure_no_pending_commit()?;
-    let journal = store.read_journal()?;
-    store.check_journal_owner(&journal)?;
-    let ov = Overlay::read_optional(&store.overlay_path)?;
-    if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
-        o.check_image(sha1, false)?;
-    }
-    if let (Some(o), Some(base)) = (&ov, expected_base) {
-        o.check_base(Some(base))?;
-    }
-    let hyps = read_hypotheses_optional(&store.hyp_path)?;
-    Ok((ov, hyps))
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        let journal = store.read_journal()?;
+        store.check_journal_owner(&journal)?;
+        let ov = Overlay::read_optional(&store.overlay_path)?;
+        if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
+            o.check_image(sha1, false)?;
+        }
+        if let (Some(o), Some(base)) = (&ov, expected_base) {
+            o.check_base(Some(base))?;
+        }
+        let hyps = read_hypotheses_optional(&store.hyp_path)?;
+        Ok((ov, hyps))
+    })
 }
 
 /// Strictly read-only read of `(overlay, hypotheses)` without creating
@@ -710,24 +723,42 @@ pub fn preview(
     ops: &[EditOp],
 ) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
-    let _lock = if store.parent.exists() { store.lock_readonly()? } else { None };
-    store.check_owned_paths()?;
-    store.ensure_no_pending_commit()?;
-    let journal = store.read_journal()?;
-    store.check_journal_owner(&journal)?;
-    let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, expected_base)?;
-    if let Some(want) = expected_revision
-        && Revision(overlay.revision) != want
-    {
-        return Err(format!(
-            "stale presentation revision: expected {}, disk has {}",
-            want.get(),
-            overlay.revision
-        ));
+    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
+        let mut overlay = Overlay::new(expected_sha1)?;
+        overlay.image_base = expected_base;
+        let mut hyps = Vec::new();
+        let mut asms = Vec::new();
+        if let Some(want) = expected_revision
+            && want != Revision(0)
+        {
+            return Err(format!(
+                "stale presentation revision: expected {}, disk has 0",
+                want.get()
+            ));
+        }
+        let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, false, policy, ops)?;
+        overlay.canonicalize()?;
+        return Ok(report);
     }
-    let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, existed, policy, ops)?;
-    overlay.canonicalize()?;
-    Ok(report)
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        let journal = store.read_journal()?;
+        store.check_journal_owner(&journal)?;
+        let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, expected_base)?;
+        if let Some(want) = expected_revision
+            && Revision(overlay.revision) != want
+        {
+            return Err(format!(
+                "stale presentation revision: expected {}, disk has {}",
+                want.get(),
+                overlay.revision
+            ));
+        }
+        let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, existed, policy, ops)?;
+        overlay.canonicalize()?;
+        Ok(report)
+    })
 }
 
 /// Atomically apply typed edits under exclusive lock with revision recheck,
@@ -1028,24 +1059,25 @@ pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
             undo_depth: 0,
         });
     }
-    let _lock = store.lock_readonly()?;
-    store.check_owned_paths()?;
-    store.ensure_no_pending_commit()?;
-    let journal = store.read_journal()?;
-    store.check_journal_owner(&journal)?;
-    let ov = Overlay::read_optional(&store.overlay_path)?;
-    let hyps = read_hypotheses_optional(&store.hyp_path)?;
-    let asms = read_assumptions_optional(&store.asm_path)?;
-    let undo_depth = journal.len();
-    Ok(WorkspaceStatus {
-        overlay_exists: ov.is_some(),
-        revision: ov.as_ref().map_or(Revision(0), |o| Revision(o.revision)),
-        overlay_version: ov.as_ref().map(|o| o.overlay_version),
-        image_sha1: ov.as_ref().map(|o| o.image_sha1.clone()),
-        image_base: ov.as_ref().and_then(|o| o.image_base),
-        hypothesis_count: hyps.len(),
-        assumption_count: asms.len(),
-        undo_depth,
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        let journal = store.read_journal()?;
+        store.check_journal_owner(&journal)?;
+        let ov = Overlay::read_optional(&store.overlay_path)?;
+        let hyps = read_hypotheses_optional(&store.hyp_path)?;
+        let asms = read_assumptions_optional(&store.asm_path)?;
+        let undo_depth = journal.len();
+        Ok(WorkspaceStatus {
+            overlay_exists: ov.is_some(),
+            revision: ov.as_ref().map_or(Revision(0), |o| Revision(o.revision)),
+            overlay_version: ov.as_ref().map(|o| o.overlay_version),
+            image_sha1: ov.as_ref().map(|o| o.image_sha1.clone()),
+            image_base: ov.as_ref().and_then(|o| o.image_base),
+            hypothesis_count: hyps.len(),
+            assumption_count: asms.len(),
+            undo_depth,
+        })
     })
 }
 
@@ -1940,12 +1972,20 @@ mod tests {
         assert!(err.contains("duplicate stage"), "{err}");
         let _ = fs::remove_dir_all(&dir);
 
-        // lock_readonly must atomically create .presentation.lock and synchronize with an exclusive writer.
+        // Optimistic lock-absence read must NOT create .presentation.lock on a fresh dir,
+        // and must acquire a shared lock when a lock file already exists.
         let fresh = temp_dir("first_reader_lock");
         let fresh_ov = fresh.join("overlay.json");
         let store = StoreState::new(&fresh_ov)?;
-        let ro_guard = store.lock_readonly()?.expect("lock_readonly creates and locks file");
-        assert!(fresh.join(LOCK_FILE).exists());
+        assert!(store.try_lock_existing_readonly()?.is_none());
+        assert!(!fresh.join(LOCK_FILE).exists());
+        let st = status(&fresh_ov)?;
+        assert!(!st.overlay_exists);
+        assert!(!fresh.join(LOCK_FILE).exists());
+        let writer_guard = store.lock()?;
+        assert!(store.try_lock_existing_readonly().is_err());
+        drop(writer_guard);
+        let ro_guard = store.try_lock_existing_readonly()?.expect("shared lock when lock exists");
         let writer_file = OpenOptions::new().read(true).write(true).open(fresh.join(LOCK_FILE))
             .map_err(|e| e.to_string())?;
         assert!(matches!(writer_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),

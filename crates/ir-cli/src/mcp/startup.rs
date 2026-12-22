@@ -207,7 +207,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let overlay_source = sessions.overlay_output.clone()
             .or_else(|| overlay_path.as_deref().map(std::path::PathBuf::from))
             .or_else(|| project_overlay_path.clone());
-        let (overlay_val, hypotheses) = match overlay_source.as_deref() {
+        let (overlay_val, hypotheses, startup_sha1, startup_base) = match overlay_source.as_deref() {
             Some(path) if writable_overlay => {
                 let idx_hdr = active.as_ref().map(|a| match &a.archive {
                     Archive::Bound(p) => p.header(),
@@ -224,17 +224,30 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 if image.is_none() && want_base.is_none() && ov.as_ref().is_some_and(|o| o.image_base.is_some()) {
                     return Err("overlay image_base is set for an unmapped index placement".into());
                 }
-                (ov.or(sessions.overlay), hyps)
+                (ov.or(sessions.overlay), hyps, want_sha1.map(str::to_owned), want_base)
             }
             Some(path) => (
                 sessions.overlay,
                 ir_index::overlay::read_hypotheses_optional(
                     &ir_index::overlay::stores::hypotheses_path(path),
                 )?,
+                image.map(|i| i.digest().to_owned()),
+                image.map(|i| i.load_base()),
             ),
-            None => (sessions.overlay, Vec::new()),
+            None => (
+                sessions.overlay,
+                Vec::new(),
+                image.map(|i| i.digest().to_owned()),
+                image.map(|i| i.load_base()),
+            ),
         };
-        let mut overlay = overlay::State { value: overlay_val, hypotheses, output: sessions.overlay_output };
+        let mut overlay = overlay::State {
+            value: overlay_val,
+            hypotheses,
+            output: sessions.overlay_output,
+            startup_sha1,
+            startup_base,
+        };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });

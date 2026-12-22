@@ -33,6 +33,10 @@ pub(super) enum DisplayType {
 }
 
 impl DisplayType {
+    pub(super) fn is_pointer(&self) -> bool {
+        matches!(self, Self::Ptr(_))
+    }
+
     pub(super) fn struct_target(&self) -> Option<(&str, Option<u64>)> {
         match self {
             Self::Ptr(name) => Some((name.as_str(), None)),
@@ -73,9 +77,11 @@ impl DisplayType {
             }
             return None;
         }
-        // Fixed array-of-struct syntax: `struct Foo[N]` or `Foo[N]`.
+        // Fixed 1D array-of-struct syntax: `struct Foo[N]` or `Foo[N]` with a positive integer length.
         if let Some((base, rest)) = s.split_once('[')
-            && rest.ends_with(']')
+            && let Some(len_str) = rest.strip_suffix(']')
+            && !len_str.contains(['[', ']'])
+            && parse_positive_array_len(len_str.trim()).is_some()
         {
             let name = base.trim().strip_prefix("struct ").map(str::trim).unwrap_or(base.trim());
             if is_ident(name)
@@ -84,6 +90,9 @@ impl DisplayType {
             {
                 return Some(Self::ArrayPtr { elem: name.to_owned(), stride });
             }
+            return None;
+        }
+        if s.contains(['[', ']']) {
             return None;
         }
         // Named enum hint.
@@ -97,6 +106,15 @@ impl DisplayType {
         }
         None
     }
+}
+
+fn parse_positive_array_len(raw: &str) -> Option<u64> {
+    let n = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        raw.parse::<u64>().ok()?
+    };
+    (n > 0).then_some(n)
 }
 
 fn strip_trailing_qualifiers(mut s: &str) -> &str {
@@ -169,15 +187,17 @@ impl PropagatedTypes {
         values: &Values<'a>,
         aliases: &HashMap<ValueId, &'a Operand>,
         strided: &BTreeMap<(Address, Site), StridedAccess>,
-        node_values: &HashMap<Node, ValueId>,
+        node_values: &HashMap<Node, Vec<ValueId>>,
         overlay: &dyn PresentationOverlay,
         ptr_width: Width,
+        ptr_storage_width: Width,
         body_id: Option<&str>,
         param_reg: impl Fn(&Inst, Site) -> Option<RegId>,
         reg_name: impl Fn(RegId) -> String,
     ) -> Self {
         let mut slots: HashMap<ValueId, Slot> = HashMap::new();
         let mut steps = 0usize;
+        let storage_sext_needed = ptr_storage_width != ptr_width;
 
         let lookup = |slots: &HashMap<ValueId, Slot>, op: &Operand| -> Option<(DisplayType, u8)> {
             let op = resolve_alias(aliases, op);
@@ -200,11 +220,19 @@ impl PropagatedTypes {
             {
                 return Some((DisplayType::parse(raw, overlay)?, 0));
             }
-            let id = node_values.get(&sa.base)?;
-            match slots.get(id) {
-                Some(Slot::Known(ty, hop)) => Some((ty.clone(), *hop)),
-                Some(Slot::Conflicted) | None => None,
+            let ids = node_values.get(&sa.base)?;
+            let mut agreed: Option<(DisplayType, u8)> = None;
+            for id in ids {
+                let Some(Slot::Known(ty, hop)) = slots.get(id) else {
+                    return None;
+                };
+                match &mut agreed {
+                    None => agreed = Some((ty.clone(), *hop)),
+                    Some((prev, prev_hop)) if prev == ty => *prev_hop = (*prev_hop).max(*hop),
+                    Some(_) => return None,
+                }
             }
+            agreed
         };
 
         let is_conflicted = |slots: &HashMap<ValueId, Slot>, op: &Operand| -> bool {
@@ -307,7 +335,32 @@ impl PropagatedTypes {
                     }
                     steps += 1;
                     let [result] = inst.results.as_slice() else { continue; };
-                    if values.width(&Operand::Value(result.id)) != ptr_width {
+                    let res_width = values.width(&Operand::Value(result.id));
+                    // Seed pointer-width Op::Const global pointers consistently with Operand::Imm.
+                    if let Op::Const(bits) = &inst.op
+                        && res_width == ptr_width
+                        && bits.width().bits() <= 64
+                        && !slots.contains_key(&result.id)
+                        && let Some(raw) = overlay.global_type(bits.low_u64())
+                        && let Some(ty) = DisplayType::parse(raw, overlay)
+                        && ty.struct_target().is_some()
+                    {
+                        changed |= update_slot(&mut slots, result.id, Slot::Known(ty, 0));
+                        continue;
+                    }
+                    // Allow O32 sign-extension of an exact storage-width loaded pointer (`lw` -> `sext bv64`).
+                    if storage_sext_needed
+                        && let Op::SExt(dst_w) = inst.op
+                        && dst_w == ptr_width
+                        && values.width(&inst.args[0]) == ptr_storage_width
+                        && !slots.contains_key(&result.id)
+                        && let Some((ty, hop)) = lookup(&slots, &inst.args[0])
+                        && ty.is_pointer()
+                    {
+                        changed |= update_slot(&mut slots, result.id, Slot::Known(ty, hop));
+                        continue;
+                    }
+                    if res_width != ptr_width && !(storage_sext_needed && res_width == ptr_storage_width && matches!(inst.op, Op::ReadMem(_))) {
                         continue;
                     }
                     if matches!(slots.get(&result.id), Some(Slot::Known(_, _)) | Some(Slot::Conflicted)) {
@@ -315,16 +368,17 @@ impl PropagatedTypes {
                     }
                     let site = Site::Inst(b_id, i);
                     // Zero-offset pointer copy preserves the type without consuming a hop.
-                    if let Some((base, 0)) = values.base_offset(&Operand::Value(result.id))
+                    if res_width == ptr_width
+                        && let Some((base, 0)) = values.base_offset(&Operand::Value(result.id))
                         && base != &Operand::Value(result.id)
                         && let Some((ty, hop)) = lookup(&slots, base)
                     {
                         changed |= update_slot(&mut slots, result.id, Slot::Known(ty, hop));
                         continue;
                     }
-                    // Exact-width pointer load: `q = p->child` (no partial load or overlap promotion).
+                    // Exact-storage-width pointer load: `q = p->child` (no partial load, inline array, or overlap promotion).
                     let Op::ReadMem(access) = inst.op else { continue; };
-                    if access.width != ptr_width {
+                    if access.width != ptr_storage_width {
                         continue;
                     }
                     let addr = &inst.args[0];
@@ -350,7 +404,7 @@ impl PropagatedTypes {
                         && let Some(FieldMatch::Exact(field)) = overlay.struct_access(struct_name, offset, access.width.bits(), access.endian)
                         && let Some(raw_ty) = field.type_hint
                         && let Some(next_ty) = DisplayType::parse(raw_ty, overlay)
-                        && next_ty.struct_target().is_some()
+                        && next_ty.is_pointer()
                     {
                         changed |= update_slot(&mut slots, result.id, Slot::Known(next_ty, hop + 1));
                     }
@@ -364,8 +418,8 @@ impl PropagatedTypes {
         let values = slots
             .into_iter()
             .filter_map(|(id, slot)| match slot {
-                Slot::Known(ty, hop) if ty.struct_target().is_some() => Some((id, (ty, hop))),
-                _ => None,
+                Slot::Known(ty, hop) if ty.struct_target().is_some() && (!storage_sext_needed || values.width(&Operand::Value(id)) == ptr_width) => Some((id, (ty, hop))),
+                Slot::Known(..) | Slot::Conflicted => None,
             })
             .collect();
         Self { values }
@@ -376,7 +430,7 @@ impl PropagatedTypes {
         &self,
         overlay: &dyn PresentationOverlay,
         strided: &StridedAccess,
-        node_values: &HashMap<Node, ValueId>,
+        node_values: &HashMap<Node, Vec<ValueId>>,
         access: Access,
     ) -> Option<String> {
         if strided.stride <= 0 {
@@ -388,8 +442,17 @@ impl PropagatedTypes {
         {
             DisplayType::parse(raw, overlay)?
         } else {
-            let id = node_values.get(&strided.base)?;
-            self.get(*id)?.clone()
+            let ids = node_values.get(&strided.base)?;
+            let mut agreed: Option<DisplayType> = None;
+            for id in ids {
+                let ty = self.get(*id)?;
+                match &agreed {
+                    None => agreed = Some(ty.clone()),
+                    Some(prev) if prev == ty => {}
+                    Some(_) => return None,
+                }
+            }
+            agreed?
         };
         let (elem, declared_stride) = base_ty.struct_target()?;
         let struct_size = declared_stride.or_else(|| overlay.struct_size(elem))?;
@@ -451,7 +514,7 @@ fn strided_loaded_type(
         return None;
     };
     let next = DisplayType::parse(field.type_hint?, overlay)?;
-    next.struct_target().is_some().then_some(next)
+    next.is_pointer().then_some(next)
 }
 
 fn update_slot(slots: &mut HashMap<ValueId, Slot>, id: ValueId, next: Slot) -> bool {
@@ -544,8 +607,8 @@ mod tests {
         let node_values = HashMap::new();
         let entry = Address { context: ir_core::ast::ContextId(0), pc: 0x1000 };
         let prop = PropagatedTypes::compute(
-            entry, &body, &cfg, &values, &aliases, &strided, &node_values, &TestOverlay, Width::B64, None,
-            |inst, _| match inst.op { Op::ReadReg(r, _) => Some(r), _ => None },
+            entry, &body, &cfg, &values, &aliases, &strided, &node_values, &TestOverlay, Width::B64, Width::B64, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
             |r| format!("r{}", r.0),
         );
         // p (Root*) -> c (Child*) -> l (Leaf*)
@@ -570,8 +633,8 @@ mod tests {
             }"
         )?;
         let prop_m = PropagatedTypes::compute(
-            entry, &mismatch, &Cfg::new(&mismatch), &Values::new(&mismatch), &aliases, &strided, &node_values, &TestOverlay, Width::B64, None,
-            |inst, _| match inst.op { Op::ReadReg(r, _) => Some(r), _ => None },
+            entry, &mismatch, &Cfg::new(&mismatch), &Values::new(&mismatch), &aliases, &strided, &node_values, &TestOverlay, Width::B64, Width::B64, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
             |r| format!("r{}", r.0),
         );
         assert_eq!(prop_m.get(ValueId(3)), None);
@@ -590,8 +653,8 @@ mod tests {
             }"
         )?;
         let prop_c = PropagatedTypes::compute(
-            entry, &chain, &Cfg::new(&chain), &Values::new(&chain), &aliases, &strided, &node_values, &TestOverlay, Width::B64, None,
-            |inst, _| match inst.op { Op::ReadReg(r, _) => Some(r), _ => None },
+            entry, &chain, &Cfg::new(&chain), &Values::new(&chain), &aliases, &strided, &node_values, &TestOverlay, Width::B64, Width::B64, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
             |r| format!("r{}", r.0),
         );
         assert_eq!(prop_c.get(ValueId(4)), Some(&DisplayType::Ptr("Node".into())));
@@ -606,13 +669,13 @@ mod tests {
             }"
         )?;
         let prop_a = PropagatedTypes::compute(
-            entry, &arr_body, &Cfg::new(&arr_body), &Values::new(&arr_body), &aliases, &strided, &node_values, &TestOverlay, Width::B64, None,
-            |inst, _| match inst.op { Op::ReadReg(r, _) => Some(r), _ => None },
+            entry, &arr_body, &Cfg::new(&arr_body), &Values::new(&arr_body), &aliases, &strided, &node_values, &TestOverlay, Width::B64, Width::B64, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
             |r| format!("r{}", r.0),
         );
         let dummy_node = Node(42);
         let mut nv = HashMap::new();
-        nv.insert(dummy_node, ValueId(1));
+        nv.insert(dummy_node, vec![ValueId(1)]);
         let native_sa = StridedAccess {
             base: dummy_node,
             constant_base: None,
@@ -638,6 +701,39 @@ mod tests {
         let o32_note = prop_a.strided_note(&TestOverlay, &o32_sa, &nv, Access { width: Width::B16, endian: Endian::Big, align: 1 })
             .expect("o32 array note");
         assert!(o32_note.contains("Item[%0 * 0x2c sext].hp"), "{o32_note}");
+        // Inline array syntax validation rejects multi-dimensional, zero, empty, and symbolic lengths.
+        assert_eq!(DisplayType::parse("struct Item[4]", &TestOverlay), Some(DisplayType::ArrayPtr { elem: "Item".into(), stride: 0x2c }));
+        for bad in ["struct Item[4][4]", "struct Item[0]", "struct Item[]", "struct Item[N]", "struct Item * *"] {
+            assert_eq!(DisplayType::parse(bad, &TestOverlay), None, "{bad}");
+        }
+        assert!(!DisplayType::ArrayPtr { elem: "Item".into(), stride: 0x2c }.is_pointer());
+        // O32 pointer storage width (bv32 load followed by sext bv64) propagates cleanly.
+        let o32_body = parse(
+            "fn @o32() -> bv64 {
+            entry:
+                %p: bv64 = read_reg[2, bv64]
+                %raw: bv32 = read_mem[bv32, be, align=4] %p
+                %next: bv64 = sext[bv64] %raw
+                ret %next
+            }"
+        )?;
+        struct O32Ov;
+        impl PresentationOverlay for O32Ov {
+            fn param_type(&self, _e: Address, r: &str) -> Option<&str> { (r == "r2").then_some("struct Node *") }
+            fn has_struct(&self, h: &str) -> bool { h == "Node" }
+            fn struct_access(&self, h: &str, o: i64, b: u16, _e: Endian) -> Option<FieldMatch<'_>> {
+                (h == "Node" && o == 0 && b == 32).then_some(FieldMatch::Exact(FieldCandidate {
+                    name: "next", offset: 0, width_bits: 32, type_hint: Some("struct Node *"),
+                }))
+            }
+        }
+        let prop_o32 = PropagatedTypes::compute(
+            entry, &o32_body, &Cfg::new(&o32_body), &Values::new(&o32_body), &aliases, &strided, &node_values, &O32Ov, Width::B64, Width::B32, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
+            |r| format!("r{}", r.0),
+        );
+        assert_eq!(prop_o32.get(ValueId(2)), Some(&DisplayType::Ptr("Node".into())));
+        assert_eq!(prop_o32.get(ValueId(1)), None, "unextended bv32 load must not escape as bv64 pointer");
         Ok(())
     }
 }

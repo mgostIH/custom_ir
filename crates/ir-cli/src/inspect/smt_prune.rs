@@ -9,7 +9,6 @@ use ir_sat::{check::Scope, prune::{self, Budget}};
 
 /// Convert solver-neutral workbench [`EliminatedSiteNote`] values into
 /// dependency-free `ir-report` [`SiteReceiptAnnotation`] records.
-#[allow(dead_code, reason = "wired by proof-backed inspection callers and integration tests")]
 pub(crate) fn site_receipt_annotations(
     notes: Vec<ir_workbench::claim::EliminatedSiteNote>,
 ) -> Vec<SiteReceiptAnnotation> {
@@ -27,7 +26,11 @@ pub(crate) fn site_receipt_annotations(
                 ProofValidity::Conditional
             },
             premises: n.premises,
-            completeness: ProofCompleteness::Complete,
+            completeness: if n.proof_complete {
+                ProofCompleteness::Complete
+            } else {
+                ProofCompleteness::Partial
+            },
             guard_status: n.guard_status,
             termination: n.termination,
             reads: n.reads,
@@ -38,18 +41,24 @@ pub(crate) fn site_receipt_annotations(
 }
 
 /// Attach verified site-receipt elimination annotations to `proofs[entry]` only
-/// when `body_id` matches the exact analyzed body.
-#[allow(dead_code, reason = "wired by proof-backed inspection callers and integration tests")]
+/// when every note's `(caller_entry, caller_body)` matches the exact analyzed
+/// body. Deduplicates repeated notes and propagates annotation premises into
+/// `slot.authority`.
+#[cfg(test)]
 pub(crate) fn attach_receipt_annotations(
     proofs: &mut BTreeMap<Address, FunctionProofs>,
     entry: Address,
     body_id: ir_analysis::body::BodyId,
     notes: Vec<ir_workbench::claim::EliminatedSiteNote>,
 ) {
-    let converted = site_receipt_annotations(notes);
-    if converted.is_empty() {
+    let checked: Vec<_> = notes
+        .into_iter()
+        .filter(|n| n.caller_entry == entry && n.caller_body == Some(body_id))
+        .collect();
+    if checked.is_empty() {
         return;
     }
+    let converted = site_receipt_annotations(checked);
     let slot = proofs.entry(entry).or_insert_with(|| FunctionProofs {
         subject_entry: Some(entry),
         body_id: Some(body_id),
@@ -58,8 +67,30 @@ pub(crate) fn attach_receipt_annotations(
         branches: Vec::new(),
         site_receipts: Vec::new(),
     });
-    if slot.subject_entry == Some(entry) && slot.body_id == Some(body_id) {
-        slot.site_receipts.extend(converted);
+    if slot.subject_entry != Some(entry) || slot.body_id != Some(body_id) {
+        return;
+    }
+    for ann in converted {
+        if slot.site_receipts.iter().any(|existing| {
+            existing.call_block == ann.call_block
+                && existing.invocation == ann.invocation
+                && existing.observer == ann.observer
+                && existing.scope == ann.scope
+        }) {
+            continue;
+        }
+        if ann.completeness == ProofCompleteness::Partial {
+            slot.authority.completeness = ProofCompleteness::Partial;
+        }
+        for p in &ann.premises {
+            if !slot.authority.premises.contains(p) {
+                slot.authority.premises.push(p.clone());
+            }
+        }
+        if !slot.authority.premises.is_empty() {
+            slot.authority.validity = ProofValidity::Conditional;
+        }
+        slot.site_receipts.push(ann);
     }
 }
 
@@ -355,6 +386,52 @@ mod tests {
             true, ir_index::MxcsrAssumption::Checked)?;
         assert!(proofs.is_empty());
         assert_eq!(declared.bodies[&ENTRY].function(), &before);
+        Ok(())
+    }
+
+    #[test]
+    fn attach_receipt_annotations_checks_body_identity_dedups_and_propagates_premises() -> Result<(), String> {
+        let module = fixture(OPAQUE)?;
+        let body_id = module.bodies[&ENTRY].id();
+        let other_id = fixture("fn @other() -> bv32 { entry: ret 0:bv32 }")?.bodies[&ENTRY].id();
+        let note = |caller_body, call_block, premise: Option<&str>, complete| {
+            ir_workbench::claim::EliminatedSiteNote {
+                caller_body: Some(caller_body),
+                caller_entry: ENTRY,
+                call_block,
+                invocation: Address { pc: 0x3000, ..ENTRY },
+                claim: "eq_call".into(),
+                scope: ir_workbench::claim::ConclusionScope::Machine,
+                observer: "x86_canonical48".into(),
+                premises: premise.into_iter().map(str::to_owned).collect(),
+                proof_complete: complete,
+                guard_status: "always_satisfied".into(),
+                termination: "total".into(),
+                reads: "empty".into(),
+                writes: "preserve".into(),
+            }
+        };
+        let mut proofs = BTreeMap::new();
+        // Wrong caller_body must be ignored completely.
+        attach_receipt_annotations(&mut proofs, ENTRY, body_id, vec![note(other_id, BlockId(1), None, true)]);
+        assert!(proofs.is_empty());
+        // Matching caller_body attaches, deduplicates, and propagates partial + premises.
+        attach_receipt_annotations(
+            &mut proofs,
+            ENTRY,
+            body_id,
+            vec![
+                note(body_id, BlockId(1), Some("mxcsr"), false),
+                note(body_id, BlockId(1), Some("mxcsr"), false),
+            ],
+        );
+        assert_eq!(proofs[&ENTRY].site_receipts.len(), 1);
+        assert_eq!(proofs[&ENTRY].authority.completeness, ProofCompleteness::Partial);
+        assert_eq!(proofs[&ENTRY].authority.validity, ProofValidity::Conditional);
+        assert_eq!(proofs[&ENTRY].authority.premises, vec!["mxcsr".to_string()]);
+        let rendered = render(&module, Some(&proofs))?;
+        assert!(rendered.contains("receipt@0x3000/ctx0:") && rendered.contains("original_used=false"), "{rendered}");
+        assert!(rendered.contains("completeness=partial") && rendered.contains("validity=conditional"), "{rendered}");
         Ok(())
     }
 }

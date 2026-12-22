@@ -496,10 +496,27 @@ fn attempt(
     if planner.retry || !matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
         prover.engine.telemetry.eliminated_callee_activations = 0;
         prover.engine.applications.clear();
+        prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
+    } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. })) {
+        prover.engine.telemetry.applications = std::mem::take(&mut prover.engine.applications);
+        prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Equivalent);
     } else {
         prover.engine.telemetry.applications = std::mem::take(&mut prover.engine.applications);
+        prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Partial);
     }
+    prover.engine.telemetry.run_count = 1;
     if planner.retry {
+        for &(caller, block) in &planner.rejected {
+            let slot = prover
+                .engine
+                .telemetry
+                .site_refusals
+                .entry((caller, block))
+                .or_default()
+                .entry("uncovered_projection".to_owned())
+                .or_insert(0);
+            *slot = slot.saturating_add(1);
+        }
         prover.engine.telemetry.record_refusal("uncovered_projection");
     }
     if let Some(out) = telemetry {
@@ -927,19 +944,25 @@ impl Prover<'_> {
             && let StepReplay::Exited { binary, spec } = &replay
             && binary != spec
         {
+            let recorded = crate::spec::native::replay_with_undef_flags_recorded(
+                self.binary, self.spec_function, contract, &inputs, budget, &[],
+            )
+            .map(|(_, _, r)| r)
+            .unwrap_or_default();
             return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
                 inputs,
                 binary_outputs: binary.clone(),
                 spec_outputs: spec.clone(),
                 case: None,
-                undef_flags: Vec::new(),
+                undef_flags: recorded,
             })));
         }
-        if let Ok((binary_outputs, spec_outputs)) = crate::spec::replay(self.binary, self.spec_function, contract, &inputs, budget)
-            && binary_outputs != spec_outputs
+        if let Ok((binary_outputs, spec_outputs, recorded)) = crate::spec::native::replay_with_undef_flags_recorded(
+            self.binary, self.spec_function, contract, &inputs, budget, &[],
+        ) && binary_outputs != spec_outputs
         {
             return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
-                inputs, binary_outputs, spec_outputs, case: None, undef_flags: Vec::new(),
+                inputs, binary_outputs, spec_outputs, case: None, undef_flags: recorded,
             })));
         }
         Ok(Verdict::InvariantFailed(Box::new(InvariantFailure { obligation, inputs, from, case, replay })))

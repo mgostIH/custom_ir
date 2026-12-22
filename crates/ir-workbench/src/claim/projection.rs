@@ -6,7 +6,7 @@ use ir_analysis::body::BodyId;
 use ir_analysis::receipt::{AddressRule, ByteFootprint, Termination, WriteEffect};
 use ir_core::{ast::BlockId, provenance::Address};
 use ir_sat::receipt::{ApplicationRecord, GuardStatus};
-use ir_sat::spec::EliminationTelemetry;
+use ir_sat::spec::{EliminationTelemetry, ProofOutcome};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -86,14 +86,19 @@ pub struct CheckedApplicationProjection {
 
 /// Minimal solver-neutral payload eligible for adaptation into
 /// `ir_report::pseudo::SiteReceiptAnnotation` (without coupling `ir-workbench`
-/// to `ir-report`).
+/// to `ir-report`). Retains full caller/body/claim/target identity and proof
+/// completeness so attachment can verify exact provenance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EliminatedSiteNote {
+    pub caller_body: Option<BodyId>,
+    pub caller_entry: Address,
     pub call_block: BlockId,
     pub invocation: Address,
+    pub claim: String,
     pub scope: ConclusionScope,
     pub observer: String,
     pub premises: Vec<String>,
+    pub proof_complete: bool,
     pub guard_status: String,
     pub termination: String,
     pub reads: String,
@@ -155,18 +160,21 @@ impl CheckedApplicationProjection {
     pub fn eliminated_note(&self) -> Option<EliminatedSiteNote> {
         if self.stage != ApplicationStage::EliminatedInProof
             || self.originals_used
-            || self.guard_status == "unsatisfiable"
-            || self.guard_status == "Unsatisfiable"
+            || !matches!(self.guard_status.as_str(), "always_satisfied" | "guarded")
             || self.residual_complement.is_some()
         {
             return None;
         }
         Some(EliminatedSiteNote {
+            caller_body: self.caller_body,
+            caller_entry: self.caller_entry,
             call_block: self.call_block,
             invocation: self.invocation,
+            claim: self.claim.clone(),
             scope: self.scope,
             observer: self.observer.clone(),
             premises: self.premises.clone(),
+            proof_complete: true,
             guard_status: self.guard_status.clone(),
             termination: self.termination.clone(),
             reads: self.reads.clone(),
@@ -174,11 +182,12 @@ impl CheckedApplicationProjection {
         })
     }
 
-    /// Aggregate final records for one exact `(caller_body, caller_entry,
-    /// call_block, invocation, target, claim, observer, scope)` site and return
-    /// a static site-elimination note **only** when every activation eliminated
-    /// the original invocation without residual complement or any original-body
-    /// fallback/refusal (e.g. `live_clobber`, `false_guard`, `rejected`).
+    /// Aggregate final records for one exact static call site `(caller_body,
+    /// caller_entry, call_block, invocation, target, claim, observer, scope,
+    /// termination, reads, writes)` and return a static site-elimination note
+    /// **only** when every activation eliminated the original invocation without
+    /// residual complement or any original-body fallback/refusal. Guard status
+    /// folds conservatively (`always_satisfied` + `guarded` -> `guarded`).
     pub fn eliminated_note_for_site(
         records: &[Self],
         unrecorded_originals: bool,
@@ -196,9 +205,13 @@ impl CheckedApplicationProjection {
             first.claim.as_str(),
             first.observer.as_str(),
             first.scope,
+            first.termination.as_str(),
+            first.reads.as_str(),
+            first.writes.as_str(),
         );
-        if records.iter().any(|r| {
-            (
+        let mut any_guarded = false;
+        for r in records {
+            if (
                 r.caller_body,
                 r.caller_entry,
                 r.call_block,
@@ -207,23 +220,33 @@ impl CheckedApplicationProjection {
                 r.claim.as_str(),
                 r.observer.as_str(),
                 r.scope,
+                r.termination.as_str(),
+                r.reads.as_str(),
+                r.writes.as_str(),
             ) != site
                 || r.eliminated_note().is_none()
-        }) {
-            return None;
+            {
+                return None;
+            }
+            if r.guard_status == "guarded" {
+                any_guarded = true;
+            }
         }
         let mut premises: Vec<String> = records.iter().flat_map(|r| r.premises.iter().cloned()).collect();
         premises.sort();
         premises.dedup();
         let mut note = first.eliminated_note()?;
         note.premises = premises;
+        if any_guarded {
+            note.guard_status = "guarded".into();
+        }
         Some(note)
     }
 
-    /// Project verified, site-keyed elimination notes from a completed run's
-    /// [`EliminationTelemetry`]. Emits notes **only** when `proof_succeeded` is
-    /// `true`, the caller matches `caller_entry`, and the exact site had zero
-    /// original-body activations, zero refusals, and zero residual complements.
+    /// Project verified, site-keyed elimination notes from a **single** completed
+    /// proof run's [`EliminationTelemetry`]. Refuses multi-run merged telemetry
+    /// (`run_count > 1`) and non-proved outcomes. Groups by static site
+    /// `(caller_entry, call_block)` so disagreeing invocations suppress the site.
     pub fn site_receipt_annotations_from_telemetry(
         telemetry: &EliminationTelemetry,
         caller_body: BodyId,
@@ -232,11 +255,16 @@ impl CheckedApplicationProjection {
         scope: ConclusionScope,
         proof_succeeded: bool,
     ) -> Vec<EliminatedSiteNote> {
-        if !proof_succeeded {
+        if !proof_succeeded || telemetry.run_count > 1 {
             return Vec::new();
         }
+        let proof_complete = match telemetry.last_outcome {
+            Some(ProofOutcome::Equivalent) => true,
+            Some(ProofOutcome::Partial) => false,
+            Some(ProofOutcome::NotProved) | None => return Vec::new(),
+        };
         let claim = claim.into();
-        let mut grouped: BTreeMap<(Address, BlockId, Address), Vec<Self>> = BTreeMap::new();
+        let mut grouped: BTreeMap<(Address, BlockId), Vec<Self>> = BTreeMap::new();
         for rec in &telemetry.applications {
             if rec.caller_entry() != caller_entry {
                 continue;
@@ -244,21 +272,22 @@ impl CheckedApplicationProjection {
             let proj = Self::from_application_record(
                 rec,
                 Some(caller_body),
-                None,
+                Some(rec.invocation()),
                 claim.clone(),
                 scope,
                 None,
                 proof_succeeded,
             );
             grouped
-                .entry((rec.caller_entry(), rec.call_block(), rec.invocation()))
+                .entry((rec.caller_entry(), rec.call_block()))
                 .or_default()
                 .push(proj);
         }
         let mut out = Vec::new();
-        for ((site_caller, call_block, _), records) in grouped {
+        for ((site_caller, call_block), records) in grouped {
             let unrecorded = telemetry.site_had_original_or_refusal(site_caller, call_block);
-            if let Some(note) = Self::eliminated_note_for_site(&records, unrecorded) {
+            if let Some(mut note) = Self::eliminated_note_for_site(&records, unrecorded) {
+                note.proof_complete = proof_complete;
                 out.push(note);
             }
         }
@@ -281,7 +310,7 @@ mod tests {
             claim: "eq_ret".into(),
             scope: ConclusionScope::Machine,
             premises: vec![],
-            guard_status: "Unconditional".into(),
+            guard_status: "always_satisfied".into(),
             residual_complement: None,
             termination: "Total".into(),
             observer: "GbaPhysical".into(),
@@ -305,8 +334,11 @@ mod tests {
         }
         assert!(sample(ApplicationStage::EliminatedInProof, true).eliminated_note().is_none());
         let mut unsat = sample(ApplicationStage::EliminatedInProof, false);
-        unsat.guard_status = "Unsatisfiable".into();
+        unsat.guard_status = "unsatisfiable".into();
         assert!(unsat.eliminated_note().is_none());
+        let mut bogus_status = sample(ApplicationStage::EliminatedInProof, false);
+        bogus_status.guard_status = "unknown_status".into();
+        assert!(bogus_status.eliminated_note().is_none());
         let note = sample(ApplicationStage::EliminatedInProof, false)
             .eliminated_note()
             .expect("eliminated site note");
@@ -331,11 +363,26 @@ mod tests {
         let mut other_observer = elim.clone();
         other_observer.observer = "flat64".into();
         assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), other_observer], false).is_none());
-        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim], false).is_some());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim.clone()], false).is_some());
         assert_eq!(format_guard_status(GuardStatus::AlwaysSatisfied), "always_satisfied");
         assert_eq!(format_termination(Termination::Total), "total");
         assert_eq!(format_observer(AddressRule::GbaPhysical), "gba_physical");
         assert_eq!(format_footprint(&ByteFootprint::Empty), "empty");
         assert_eq!(format_write_effect(&WriteEffect::Preserve), "preserve");
+        // Guard folding is conservative: always_satisfied + guarded => guarded regardless of order.
+        let mut guarded = elim.clone();
+        guarded.guard_status = "guarded".into();
+        assert_eq!(
+            CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), guarded.clone()], false)
+                .expect("mixed guard folds conservatively")
+                .guard_status,
+            "guarded"
+        );
+        assert_eq!(
+            CheckedApplicationProjection::eliminated_note_for_site(&[guarded, elim], false)
+                .expect("mixed guard folds conservatively")
+                .guard_status,
+            "guarded"
+        );
     }
 }

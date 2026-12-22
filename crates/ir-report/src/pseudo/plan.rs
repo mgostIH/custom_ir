@@ -169,7 +169,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) live_params: HashSet<ValueId>,
     pub(super) addresses: HashMap<Site, MemoryAddress<'a>>,
     pub(super) display_types: super::display_types::PropagatedTypes,
-    pub(super) node_values: HashMap<ir_analysis::Node, ValueId>,
+    pub(super) node_values: HashMap<ir_analysis::Node, Vec<ValueId>>,
     pub(super) stack_reads: HashMap<ValueId, i64>,
     pub(super) local_anchor: Option<i64>,
     pub(super) aliases: HashMap<ValueId, &'a Operand>,
@@ -367,14 +367,22 @@ impl<'a> PseudoPlan<'a> {
             let host_observed = observations.reads.retains_state(entry);
             let coordinates = listing.frame_coordinates(observations.reads);
             if let Some(overlay) = listing.overlay {
-                for (&(addr, id), &node) in &input.analysis.values {
-                    if addr == entry {
-                        listing.node_values
-                            .entry(node)
-                            .and_modify(|cur| if id.0 < cur.0 { *cur = id; })
-                            .or_insert(id);
+                let has_strided = input.analysis.strided.keys().any(|(a, _)| *a == entry);
+                if has_strided {
+                    for (&(addr, id), &node) in &input.analysis.values {
+                        if addr == entry {
+                            listing.node_values.entry(node).or_default().push(id);
+                        }
+                    }
+                    for ids in listing.node_values.values_mut() {
+                        ids.sort_unstable_by_key(|v| v.0);
+                        ids.dedup();
                     }
                 }
+                let ptr_storage_width = match input.abi.pointer_displacement {
+                    arch_common::PointerDisplacement::Native => input.abi.pointer_width,
+                    arch_common::PointerDisplacement::SignExtended(w) => w,
+                };
                 let body_id_hex = input.functions.body_id(&entry).map(|id| {
                     let mut s = String::with_capacity(64);
                     for b in id.digest() {
@@ -393,6 +401,7 @@ impl<'a> PseudoPlan<'a> {
                     &listing.node_values,
                     overlay,
                     input.abi.pointer_width,
+                    ptr_storage_width,
                     body_id_hex.as_deref(),
                     |inst, site| listing.param_origin(inst, site),
                     |reg| listing.reg(reg).into_owned(),

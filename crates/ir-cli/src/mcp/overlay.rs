@@ -17,6 +17,9 @@ pub(super) struct State {
     pub value: Option<Overlay>,
     pub hypotheses: Vec<ir_index::overlay::HypothesisRecord>,
     pub(super) output: Option<PathBuf>,
+    /// Immutable startup-bound identity/placement (never derived from mutable overlay metadata).
+    pub(super) startup_sha1: Option<String>,
+    pub(super) startup_base: Option<u64>,
 }
 
 pub(super) enum Edit { Annotate, Define, Note, Undo, Status, Reload }
@@ -35,8 +38,8 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let EmptyArgs {} = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
-        let expected_sha1 = current.image_sha1.clone();
-        let expected_base = current.image_base;
+        let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
+        let expected_base = context.overlay.startup_base;
         let (ov, hyps) = tx::read_consistent_shared(&path, Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
         let next = match ov {
@@ -44,9 +47,21 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
                 if expected_base.is_none() && ov.image_base.is_some() {
                     return Err(invalid("overlay image_base is set for an unmapped index placement"));
                 }
+                if ov.revision < current.revision {
+                    return Err(invalid(format!(
+                        "refusing presentation revision regression on reload: disk has {}, retained has {}",
+                        ov.revision, current.revision
+                    )));
+                }
                 ov
             }
             None => {
+                if current.revision > 0 {
+                    return Err(invalid(format!(
+                        "presentation overlay disappeared on reload (retained revision {})",
+                        current.revision
+                    )));
+                }
                 let mut empty = Overlay::new(&expected_sha1).map_err(invalid)?;
                 empty.image_base = expected_base;
                 empty

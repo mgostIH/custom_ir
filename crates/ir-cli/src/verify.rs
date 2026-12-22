@@ -591,7 +591,7 @@ fn execute(
                 record["obligation_trace"] = serde_json::json!(trace.iter().map(|t| serde_json::json!({
                     "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"outcome":t.outcome,"micros":t.micros,"counted":t.counted,
                     "ticks":t.ticks,"gates":t.gates,"div_refinements":t.div_refinements,"mul_refinements":t.mul_refinements})).collect::<Vec<_>>());
-                record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program.entry()), Some(&binary), &result);
             }
             print_trace(&trace, out)?;
             print_telemetry("Verify", &telemetry, limits.force_original, out)?;
@@ -613,7 +613,7 @@ fn execute(
                     }
                 });
             if let Some(record) = record {
-                record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program.entry()), Some(&binary), &result);
             }
             print_telemetry("Verify", &telemetry, limits.force_original, out)?;
             (result, proof_dir, None)
@@ -775,7 +775,36 @@ fn execute(
     }
 }
 
-fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) -> serde_json::Value {
+fn telemetry_json(
+    t: &ir_sat::spec::EliminationTelemetry,
+    force_original: bool,
+    caller_entry: Option<ir_core::provenance::Address>,
+    binary: Option<&ir_core::ast::Function>,
+    result: &Result<ir_sat::spec::Verdict, String>,
+) -> serde_json::Value {
+    let proved = matches!(result, Ok(ir_sat::spec::Verdict::ProvedEquivalent { .. } | ir_sat::spec::Verdict::ProvedPartial { .. }));
+    let eliminated_sites: Vec<String> = if proved
+        && t.run_count <= 1
+        && !t.applications.is_empty()
+        && let (Some(entry), Some(binary)) = (caller_entry, binary)
+        && let Ok(verified) = ir_passes::VerifiedBody::canonical(binary.clone(), ir_core::provenance::Provenance::new())
+    {
+        let body_id = ir_analysis::CanonicalBody::standalone(entry, verified).id();
+        let notes = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+            t,
+            body_id,
+            entry,
+            "verify_exact",
+            ir_workbench::claim::ConclusionScope::Machine,
+            proved,
+        );
+        crate::inspect::smt_prune::site_receipt_annotations(notes)
+            .into_iter()
+            .map(|a| a.format_summary())
+            .collect()
+    } else {
+        Vec::new()
+    };
     serde_json::json!({
         "force_original": force_original,
         "original_callee_activations": t.original_callee_activations,
@@ -793,6 +822,15 @@ fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) 
         "recheck_calls": t.recheck_calls,
         "recheck_ticks": t.recheck_ticks,
         "recheck_micros": t.recheck_micros,
+        "run_count": t.run_count,
+        "last_outcome": t.last_outcome.map(|o| match o {
+            ir_sat::spec::ProofOutcome::Equivalent => "equivalent",
+            ir_sat::spec::ProofOutcome::Partial => "partial",
+            ir_sat::spec::ProofOutcome::NotProved => "not_proved",
+        }),
+        "site_refusals_sites": t.site_refusals.len(),
+        "site_original_activation_sites": t.site_original_activations.len(),
+        "eliminated_sites": eliminated_sites,
     })
 }
 

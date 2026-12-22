@@ -103,7 +103,7 @@ pub(super) fn publish(
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
                 if let Some(record) = record {
-                    record["recheck_telemetry"] = super::telemetry_json(&recheck_telemetry, force_original);
+                    record["recheck_telemetry"] = super::telemetry_json(&recheck_telemetry, force_original, None, None, &Err(String::new()));
                 }
                 super::print_telemetry("Recheck", &recheck_telemetry, force_original, out)?;
             }

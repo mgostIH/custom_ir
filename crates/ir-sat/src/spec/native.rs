@@ -154,7 +154,7 @@ pub(super) fn step(
                 preserved: Vec::new(),
                 stores,
             };
-            observe(c, Side::Binary, c.binary_exit, exit, &registers, &memory, entry, &mut observations)?;
+            observe(c, Side::Binary, c.binary_exit, exit, &registers, &memory, entry, &mut observations, true)?;
             Ok(StepEnd::Exit(observations))
         }
     }
@@ -333,6 +333,7 @@ fn observe(
     memory: &PhysicalMemory,
     entry: &Case,
     out: &mut Observations,
+    machine_side: bool,
 ) -> Result<(), String> {
     let returns = match (expected_exit, exit) {
         (BinaryExit::Return, Exit::Return(values)) => values,
@@ -391,6 +392,7 @@ fn observe(
     }
     let preserved = match side {
         Side::Binary => registers,
+        Side::Spec if machine_side => registers,
         Side::Spec => &entry.registers,
     };
     out.preserved.clear();
@@ -586,7 +588,7 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
         }
         let i = sampled;
         sampled += 1;
-        if let Some((binary, spec)) = &native {
+        let undef_flags = if let Some((binary, spec)) = &native {
             state
                 .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
                     run_native(binary, args, host, binary_windows, options.block_budget)
@@ -600,20 +602,24 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
             if actual == expected {
                 continue;
             }
-            let (left, right) = replay(originals.0, originals.1, c, &cases.input, options.block_budget)?;
+            let (left, right, recorded) = replay_with_undef_flags_recorded(originals.0, originals.1, c, &cases.input, options.block_budget, &[])?;
             if left != actual || right != expected {
                 return Err("native candidate did not reproduce on the original bodies".into());
             }
+            recorded
         } else {
-            (actual, expected) = replay(binary, spec, c, &cases.input, options.block_budget)?;
-        }
+            let (left, right, recorded) = replay_with_undef_flags_recorded(binary, spec, c, &cases.input, options.block_budget, &[])?;
+            actual = left;
+            expected = right;
+            recorded
+        };
         if actual != expected {
             return Ok(Verdict::Counterexample(Box::new(Counterexample {
                 inputs: cases.input,
                 binary_outputs: actual,
                 spec_outputs: expected,
                 case: Some(i),
-                undef_flags: Vec::new(),
+                undef_flags,
             })));
         }
     }
@@ -769,10 +775,10 @@ pub(super) fn replay_with_callees(
     right_undef_flags: &[(ChoiceKey, u16)],
     right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
-) -> Result<(Observations, Observations), String> {
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
     let left_plan = c.site_axioms.as_deref();
     if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
-        return replay_with_undef_flags(left, right, c, case, block_budget, left_undef_flags);
+        return replay_with_undef_flags_recorded(left, right, c, case, block_budget, left_undef_flags);
     }
     c.validate(left, right)?;
     c.validate_case(case)?;
@@ -781,12 +787,13 @@ pub(super) fn replay_with_callees(
     let mut state = State::new(c);
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
+    let mut recorded = Vec::new();
     let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
     let left_dead = host::dead_undef_flag_sites(left);
     state
-        .run_with_undef_flags_mode(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, &mut actual, |args, host| {
+        .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, false, true, &mut actual, |args, host| {
             host.set_dead_undef_sites(left_dead);
-            run_callee_frame(
+            let res = run_callee_frame(
                 None,
                 left,
                 left_plan,
@@ -796,7 +803,9 @@ pub(super) fn replay_with_callees(
                 &mut left_remaining,
                 0,
             )?
-            .ok_or_else(|| OUT_OF_FUEL.into())
+            .ok_or_else(|| OUT_OF_FUEL.into());
+            recorded.extend(host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)));
+            res
         })
         .map_err(|error| format!("left replay: {error}"))?;
     let right_bus = if compare_mode { c.binary_bus } else { c.spec_bus };
@@ -805,12 +814,12 @@ pub(super) fn replay_with_callees(
     let right_dead = compare_mode.then(|| host::dead_undef_flag_sites(right));
     let mut right_remaining = block_budget.saturating_mul(16).max(block_budget);
     state
-        .run_with_undef_flags_mode(case, Side::Spec, right_bus, right_exit, 0, right_undef, false, &mut expected, |args, host| {
+        .run_with_undef_flags_mode_explicit(case, Side::Spec, right_bus, right_exit, 0, right_undef, false, false, compare_mode, &mut expected, |args, host| {
             if compare_mode {
                 if let Some(dead) = right_dead {
                     host.set_dead_undef_sites(dead);
                 }
-                run_callee_frame(
+                let res = run_callee_frame(
                     None,
                     right,
                     right_plan,
@@ -819,7 +828,9 @@ pub(super) fn replay_with_callees(
                     host,
                     &mut right_remaining,
                     0,
-                )?
+                )?;
+                recorded.extend(host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)));
+                res
             } else {
                 let exec = Executable::new(right).map_err(|error| format!("spec: {error}"))?;
                 interpret(&exec, args, host, block_budget)?
@@ -827,7 +838,7 @@ pub(super) fn replay_with_callees(
             .ok_or_else(|| OUT_OF_FUEL.into())
         })
         .map_err(|error| format!("right replay: {error}"))?;
-    Ok((actual, expected))
+    Ok((actual, expected, recorded))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1162,23 +1173,7 @@ impl<'a> State<'a> {
     ) -> Result<(), String> {
         let bus = side.bus(self.contract);
         let expected_exit = side.exit(self.contract);
-        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, false, explicit_undef_flags, observations, execute)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_with_undef_flags_mode(
-        &mut self,
-        case: &Case,
-        side: Side,
-        bus: Bus,
-        expected_exit: BinaryExit,
-        fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
-        default_undef_flags: bool,
-        observations: &mut Observations,
-        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
-    ) -> Result<(), String> {
-        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, default_undef_flags, false, observations, execute)
+        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, false, explicit_undef_flags, side == Side::Binary, observations, execute)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1192,6 +1187,7 @@ impl<'a> State<'a> {
         undef_flags: &[(ChoiceKey, u16)],
         default_undef_flags: bool,
         explicit_undef_flags: bool,
+        machine_side: bool,
         observations: &mut Observations,
         execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
     ) -> Result<(), String> {
@@ -1229,6 +1225,7 @@ impl<'a> State<'a> {
             default_undef_flags,
         );
         host.set_explicit_undef_flags(explicit_undef_flags);
+        host.set_allow_dead_undef(machine_side);
         if matches!(side, Side::Binary) {
             host.protected.extend(active_slot(c, case));
             host.bind_return(case)?;
@@ -1243,6 +1240,7 @@ impl<'a> State<'a> {
             &self.memory,
             case,
             observations,
+            machine_side,
         )
     }
 }
@@ -1656,7 +1654,7 @@ mod tests {
         let mut c_dead = c_callee.clone();
         callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(dead_callee));
         c_dead.site_axioms = Some(std::sync::Arc::new(callee_plan.clone()));
-        let (out_dead, _) = replay_with_callees(&caller, &spec, &c_dead, &case_callee, 16, &[], &[], None, false)?;
+        let (out_dead, _, _) = replay_with_callees(&caller, &spec, &c_dead, &case_callee, 16, &[], &[], None, false)?;
         assert_eq!(out_dead.outputs[0].low_u64(), 0x10);
         let mut c_live = c_callee;
         callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(live_callee));

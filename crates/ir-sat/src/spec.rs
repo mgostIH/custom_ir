@@ -481,6 +481,16 @@ pub enum Verdict {
     InvariantFailed(Box<InvariantFailure>),
     DifferentialPassed { cases: usize, elapsed_ms: u128 },
 }
+/// Outcome of the most recent single verification run attached to
+/// [`EliminationTelemetry`]. Only `Equivalent` or `Partial` from a single
+/// unmerged run (`run_count <= 1`) can authorize descriptive site annotations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofOutcome {
+    Equivalent,
+    Partial,
+    NotProved,
+}
+
 /// Nonsemantic proof-cost and call-elimination telemetry. Excluded from all
 /// proof, receipt, and index digests; safe to emit after execution for paired
 /// force-original (A) vs. checked-elimination (B) comparisons.
@@ -506,26 +516,35 @@ pub struct EliminationTelemetry {
     pub recheck_ticks: u64,
     pub recheck_micros: u128,
     pub applications: Vec<crate::receipt::ApplicationRecord>,
+    /// Number of distinct proof runs merged into this accumulator.
+    /// Descriptive site projection refuses multi-run merged telemetry (`run_count > 1`)
+    /// so unrelated runs can never cross-attribute call-site notes.
+    pub run_count: u64,
+    /// Outcome recorded by the producing verification run (when single-run).
+    pub last_outcome: Option<ProofOutcome>,
 }
 
 impl EliminationTelemetry {
     pub fn record_refusal(&mut self, reason: &str) {
-        *self.elimination_refusals.entry(reason.to_owned()).or_insert(0) += 1;
+        let slot = self.elimination_refusals.entry(reason.to_owned()).or_insert(0);
+        *slot = slot.saturating_add(1);
     }
 
     pub fn record_site_refusal(&mut self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId, reason: &str) {
         self.record_refusal(reason);
-        *self
+        let slot = self
             .site_refusals
             .entry((caller, block))
             .or_default()
             .entry(reason.to_owned())
-            .or_insert(0) += 1;
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
     }
 
     pub fn record_site_original_activation(&mut self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId) {
         self.original_callee_activations = self.original_callee_activations.saturating_add(1);
-        *self.site_original_activations.entry((caller, block)).or_insert(0) += 1;
+        let slot = self.site_original_activations.entry((caller, block)).or_insert(0);
+        *slot = slot.saturating_add(1);
     }
 
     pub fn site_had_original_or_refusal(&self, caller: ir_core::provenance::Address, block: ir_core::ast::BlockId) -> bool {
@@ -550,7 +569,8 @@ impl EliminationTelemetry {
         for (site, reasons) in &other.site_refusals {
             let entry = self.site_refusals.entry(*site).or_default();
             for (k, v) in reasons {
-                *entry.entry(k.clone()).or_insert(0) += *v;
+                let slot = entry.entry(k.clone()).or_insert(0);
+                *slot = slot.saturating_add(*v);
             }
         }
         for (site, count) in &other.site_original_activations {
@@ -567,7 +587,15 @@ impl EliminationTelemetry {
         self.recheck_calls = self.recheck_calls.saturating_add(other.recheck_calls);
         self.recheck_ticks = self.recheck_ticks.saturating_add(other.recheck_ticks);
         self.recheck_micros = self.recheck_micros.saturating_add(other.recheck_micros);
-        self.applications.extend(other.applications.iter().cloned());
+        let inc_runs = other.run_count.max(1);
+        self.run_count = self.run_count.saturating_add(inc_runs);
+        if self.run_count == inc_runs {
+            self.last_outcome = other.last_outcome;
+            self.applications = other.applications.clone();
+        } else {
+            self.last_outcome = None;
+            self.applications.clear();
+        }
     }
 }
 

@@ -1014,5 +1014,13 @@ fn x86_two_calls_with_canonical_traps_and_scratch_clobber_eliminate_both() -> Re
         &t_mixed, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, true,
     );
     assert_eq!(notes_mixed.len(), 1, "refused site must be suppressed while clean site survives: {notes_mixed:?}");
+    // Multi-run merged telemetry must refuse to project site annotations.
+    let mut t_merged = t_b.clone();
+    t_merged.merge(&t_b);
+    assert!(t_merged.run_count > 1);
+    let notes_merged = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+        &t_merged, caller_body_id, ps[0].entry(), "eq_caller", ir_workbench::claim::ConclusionScope::Machine, true,
+    );
+    assert!(notes_merged.is_empty(), "multi-run merged telemetry must emit zero annotations");
     Ok(())
 }

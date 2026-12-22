@@ -266,15 +266,34 @@ fn miter(
     *planner = engine.planning.take().expect("owning miter");
     if planner.retry || retry_concrete || result.is_err() {
         // Keep the work and attempted projections, but only completed
-        // verdicts can earn elimination credit.
+        // verdicts can earn elimination credit or site annotations.
         engine.telemetry.eliminated_callee_activations = 0;
-        engine.applications.clear();
-    } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
+        engine.telemetry.applications.clear();
+        engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
+    } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. })) {
         engine.telemetry.applications = std::mem::take(&mut engine.applications);
+        engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Equivalent);
+    } else if matches!(result, Ok(Verdict::ProvedPartial { .. })) {
+        engine.telemetry.applications = std::mem::take(&mut engine.applications);
+        engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Partial);
     } else {
-        engine.applications.clear();
+        engine.telemetry.applications.clear();
+        engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
     }
-    if planner.retry { engine.telemetry.record_refusal("uncovered_projection"); }
+    engine.telemetry.run_count = 1;
+    if planner.retry {
+        for &(caller, block) in &planner.rejected {
+            let slot = engine
+                .telemetry
+                .site_refusals
+                .entry((caller, block))
+                .or_default()
+                .entry("uncovered_projection".to_owned())
+                .or_insert(0);
+            *slot = slot.saturating_add(1);
+        }
+        engine.telemetry.record_refusal("uncovered_projection");
+    }
     if let Some(out) = telemetry.as_deref_mut() {
         out.merge(&engine.telemetry);
         let stats = engine.s.stats().clone();
@@ -481,7 +500,7 @@ pub(super) fn miter_with_axioms(
     // Concrete replay against the real original bodies (and authenticated callee
     // bodies): only emit ReplayedCounterexample when the concrete witness
     // genuinely reproduces the mismatch.
-    if let Ok((binary_outputs, spec_outputs)) = replay_with_callees(
+    if let Ok((binary_outputs, spec_outputs, recorded_choices)) = replay_with_callees(
         left,
         right,
         contract,
@@ -498,7 +517,7 @@ pub(super) fn miter_with_axioms(
             binary_outputs,
             spec_outputs,
             case: None,
-            undef_flags: left_undef.iter().map(|(k, v)| k.to_entry(*v)).collect(),
+            undef_flags: recorded_choices,
         })));
     }
     Ok(AxiomVerdict::AbstractCountermodel {
@@ -1932,6 +1951,8 @@ impl<'a> Engine<'a> {
                                 }
                             }
                         }
+                    } else {
+                        self.telemetry.record_site_refusal(at, id.1, "no_planner");
                     }
                     // Execute the unmodified callee from the identical post-setup state.
                     let saved = std::mem::take(&mut state.values);

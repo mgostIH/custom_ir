@@ -353,18 +353,38 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
 
     fn abi_local_type(&self, entry: Address, reg_name: &str, body_id: Option<&str>) -> Option<&str> {
         let note = self.function(entry.into())?;
-        note.locals.iter().find_map(|local| {
-            let ir_index::overlay::LocalAnchor::AbiParam(p) = &local.anchor else { return None; };
+        let mut exact: Option<&str> = None;
+        let mut exact_conflict = false;
+        let mut unbound: Option<&str> = None;
+        let mut unbound_conflict = false;
+        for local in &note.locals {
+            let ir_index::overlay::LocalAnchor::AbiParam(p) = &local.anchor else { continue; };
             if p.reg != reg_name {
-                return None;
+                continue;
             }
-            if let (Some(want), Some(active)) = (local.body_id.as_deref(), body_id)
-                && want != active
-            {
-                return None;
+            let Some(ty) = local.type_hint.as_ref().map(|s| s.value.as_str()) else { continue; };
+            match local.body_id.as_deref() {
+                Some(want) => {
+                    // Fail closed when active body_id is unknown; match hex case-insensitively.
+                    if body_id.is_some_and(|active| want.eq_ignore_ascii_case(active)) {
+                        match exact {
+                            None => exact = Some(ty),
+                            Some(prev) if prev == ty => {}
+                            Some(_) => exact_conflict = true,
+                        }
+                    }
+                }
+                None => match unbound {
+                    None => unbound = Some(ty),
+                    Some(prev) if prev == ty => {}
+                    Some(_) => unbound_conflict = true,
+                },
             }
-            local.type_hint.as_ref().map(|s| s.value.as_str())
-        })
+        }
+        if exact.is_some() {
+            return (!exact_conflict).then_some(exact).flatten();
+        }
+        (!unbound_conflict).then_some(unbound).flatten()
     }
 
     fn struct_field(&self, hint: &str, offset: i64) -> Option<(&str, Option<&str>)> {

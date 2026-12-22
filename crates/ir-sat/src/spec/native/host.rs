@@ -504,6 +504,7 @@ pub(super) struct Host<'a> {
     undef_flags: BTreeMap<ChoiceKey, u16>,
     default_undef_flags: bool,
     explicit_undef_flags: bool,
+    allow_dead_undef: bool,
     dead_undef_sites: std::collections::BTreeSet<Site>,
     call_stack: Vec<(ChoiceCursor, bool, std::collections::BTreeSet<Site>)>,
     side: super::Side,
@@ -589,6 +590,7 @@ impl<'a> Host<'a> {
             undef_flags,
             default_undef_flags,
             explicit_undef_flags: false,
+            allow_dead_undef: side == super::Side::Binary,
             dead_undef_sites: std::collections::BTreeSet::new(),
             call_stack: Vec::new(),
             side,
@@ -653,6 +655,10 @@ impl<'a> Host<'a> {
 
     pub(super) fn set_explicit_undef_flags(&mut self, explicit: bool) {
         self.explicit_undef_flags = explicit;
+    }
+
+    pub(super) fn set_allow_dead_undef(&mut self, allow: bool) {
+        self.allow_dead_undef = allow;
     }
 
     pub(super) fn recorded_choices(&self) -> &[(ChoiceKey, u16)] {
@@ -780,7 +786,7 @@ impl MachineEnv for Host<'_> {
                 // tape) may default to zero. Record the actual dynamic key.
                 let allow_dead_default = !self.explicit_undef_flags
                     && self.contract.symbolic_undefined_flags
-                    && self.side == super::Side::Binary
+                    && self.allow_dead_undef
                     && self.dead_undef_sites.contains(&self.active_site);
                 let val = self.undef_flags.remove(&key)
                     .or_else(|| (self.default_undef_flags || allow_dead_default).then_some(0))

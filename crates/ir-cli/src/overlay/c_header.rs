@@ -125,6 +125,23 @@ fn field<'a>(mut decl: &[&'a str], ptr_bytes: u64, abi: Option<Abi>, known: &BTr
     Ok(Field { name, size, align, type_hint })
 }
 
+fn skip_balanced_braces<'a>(body: &'a [&'a str], label: &str) -> Result<&'a [&'a str], String> {
+    let mut depth = 1usize;
+    for (idx, &token) in body.iter().enumerate() {
+        match token {
+            "{" => depth = depth.checked_add(1).ok_or_else(|| format!("enum nesting overflow in {label}"))?,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&body[idx + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("unterminated {label}"))
+}
+
 pub(super) fn parse_with_warnings(text: &str, ptr_bytes: u64, abi: Option<Abi>) -> Result<(BTreeMap<String, StructDef>, Vec<String>), String> {
     let tokens = tokens(text)?;
     let mut structs = BTreeMap::new();
@@ -133,15 +150,13 @@ pub(super) fn parse_with_warnings(text: &str, ptr_bytes: u64, abi: Option<Abi>) 
     let mut rest = tokens.as_slice();
     while !rest.is_empty() {
         if let ["enum", name, "{", body @ ..] = rest && identifier(name) {
-            let close = body.iter().position(|&token| token == "}").ok_or_else(|| format!("unterminated enum {name}"))?;
+            rest = skip_balanced_braces(body, &format!("enum {name}"))?;
             warnings.push(format!("skipped C enum declaration `{name}` (enum definitions are not imported from C headers)"));
-            rest = &body[close + 1..];
             continue;
         }
         if let ["enum", "{", body @ ..] = rest {
-            let close = body.iter().position(|&token| token == "}").ok_or("unterminated anonymous C enum")?;
+            rest = skip_balanced_braces(body, "anonymous C enum")?;
             warnings.push("skipped anonymous C enum declaration (enum definitions are not imported from C headers)".into());
-            rest = &body[close + 1..];
             continue;
         }
         let ["struct", name, "{", body @ ..] = rest else { rest = &rest[1..]; continue; };
@@ -246,10 +261,10 @@ fn directives_fail_closed_and_abi_controls_long_layout() {
         assert!(parse(&format!("/* ??{symbol} */\n{header}"), 8, None).expect_err("trigraph").contains("trigraph"));
     }
     let (structs, warnings) = parse_with_warnings(
-        "enum Mode { MODE_A = 0, MODE_B = 1 };\nenum { ANON = 2 };\nstruct Pair { uint32_t a; uint32_t b; };",
+        "enum Mode { MODE_A = sizeof(struct { int x; }), MODE_B = sizeof((int[1]){0}) };\nenum { ANON = 2 };\nstruct Pair { uint32_t a; uint32_t b; };",
         8,
         None,
-    ).expect("struct imported with enum warnings");
+    ).expect("struct imported with balanced enum warnings");
     assert!(structs.contains_key("Pair"));
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings[0].contains("Mode") && warnings[1].contains("anonymous"));

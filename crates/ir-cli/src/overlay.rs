@@ -577,7 +577,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", header.display()))?;
             let (structs, warnings) = c_header::parse_with_warnings(text, ptr_bytes, layout).map_err(|e| format!("{}: {e}", header.display()))?;
             for warning in warnings {
-                writeln!(out, "warning: {warning}").map_err(|e| e.to_string())?;
+                if dry_run {
+                    eprintln!("warning: {warning}");
+                } else {
+                    writeln!(out, "warning: {warning}").map_err(|e| e.to_string())?;
+                }
             }
             let mut ops = Vec::new();
             if let Some(b) = base { ops.push(EditOp::SetImageBase { base: b }); }
