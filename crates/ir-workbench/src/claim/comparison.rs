@@ -379,7 +379,13 @@ pub fn compare_axioms(
                 "witness_provenance": "Abstract",
                 "failure_kind": "AbstractCountermodel",
                 "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
-                "assignments": assignments.into_iter().map(|(k, v)| (k, json!(format!("{:#x}", v.low_u64())))).collect::<serde_json::Map<_, _>>(),
+                "assignments": assignments.into_iter().map(|(k, v)| {
+                    let text = match v.as_biguint() {
+                        Some(u) => format!("0x{u:x}"),
+                        None => format!("{:#x}", v.low_u64()),
+                    };
+                    (k, json!(text))
+                }).collect::<serde_json::Map<_, _>>(),
                 "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
                 "axioms": all_descs,
             }),

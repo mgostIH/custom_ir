@@ -2200,8 +2200,8 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     assert!(query(&cold, "--function", Some("NoSuchFunction")).is_err());
 
     let failures = query(&cold, "--failures", None)?;
-    assert!(failures.contains("Failed functions: 2 of 5 in 1 reasons"), "{failures}");
-    assert!(failures.contains("  2 x SCC analysis: field closure exceeds analysis relation budget"), "{failures}");
+    assert!(failures.contains("Failed functions: 2 failed, 0 unsupported, 0 skipped_by_budget (2 of 5 in 1 reasons)"), "{failures}");
+    assert!(failures.contains("  2 x [failed] SCC analysis: field closure exceeds analysis relation budget"), "{failures}");
     assert!(failures.contains("    Broken@0x400/ctx0\n    Shattered@0x480/ctx0"), "{failures}");
     assert!(query(&cold, "--failures", Some("x")).is_err());
     Ok(())

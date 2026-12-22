@@ -173,7 +173,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     assert!(built.status.success(), "{}", text(&built.stderr));
     for (args, wanted) in [
         (&["--find", "FIXTURE"][..], "Matches for \"FIXTURE\" (case-insensitive)"),
-        (&["--failures"], "Failed functions: 0 of"),
+        (&["--failures"], "Failed functions: 0 failed, 0 unsupported, 0 skipped_by_budget (0 of"),
         (&["--stats"], "delegation-truncated functions: 0"),
     ] {
         let run = custom_ir(&[&["query", index_arg][..], args].concat());
@@ -205,7 +205,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     assert_eq!(no_argument.status.code(), Some(1));
     assert!(text(&no_argument.stderr).contains("--explain-unknown requires a value"));
     for (args, reason) in [
-        (&["--failures", "--format", "json"][..], "--format json requires"),
+        (&["--unknown-causes", "--format", "json"][..], "--format json requires"),
         (&["--function", &entry, "--format", "xml"], "an index query prints text or json"),
         (&["--function", &entry, "--max-functions", "1"], "takes no lifting, indexing or display option (--max-functions)"),
         (&["--stats", "--search"], "unknown option --search"),

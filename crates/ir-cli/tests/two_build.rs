@@ -116,7 +116,7 @@ fn refuse_unmatched_contract(build: &Build, caller_spec: &Path, contract: &Path,
             "--format","json","--require","exact-total","--callee-summary",path(&build.receipt),"--proof-dir",path(&rejected_proof)]].concat(), 2)?;
         let verdict: Value = serde_json::from_str(&report)?;
         assert_eq!(verdict["verdict"], "inconclusive");
-        assert!(verdict["error"].as_str().is_some_and(|e| e.contains(reason)), "{name}: {report}");
+        assert!(verdict["refusal"]["kind"].as_str() == Some(reason) || verdict["error"].as_str().is_some_and(|e| e.contains(reason)), "{name}: {report}");
         assert!(!manifest.exists(), "an incomplete run cannot leave a valid proof manifest");
         fs::write(build.dir.join(format!("{name}-refusal.json")), report)?;
     }

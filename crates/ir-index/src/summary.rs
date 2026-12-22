@@ -346,6 +346,25 @@ struct DispatchFacts { body: Body, sites: StaticSites }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CandidateFacts { body: Body, sites: StaticSites }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FunctionOutcome {
+    Analyzed,
+    SkippedByBudget,
+    Unsupported,
+    Failed,
+}
+
+impl FunctionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Analyzed => "analyzed",
+            Self::SkippedByBudget => "skipped_by_budget",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AnalysisFailure(String);
 
@@ -643,6 +662,16 @@ impl PublishedSummary {
     pub(crate) fn component(&self) -> &ComponentSummary { &self.component }
     pub fn authority(&self) -> ReadAuthority { self.component.authority() }
     pub fn failure(&self) -> Option<&str> { self.component.failure() }
+    pub fn outcome(&self) -> FunctionOutcome {
+        match self.failure() {
+            None => FunctionOutcome::Analyzed,
+            Some("whole-image function limit") => FunctionOutcome::SkippedByBudget,
+            Some(msg) if msg.starts_with("unsupported") || msg.starts_with("unmodeled") => {
+                FunctionOutcome::Unsupported
+            }
+            Some(_) => FunctionOutcome::Failed,
+        }
+    }
     pub fn machine(&self) -> &RetainedMachineEvidence { self.component.machine() }
     pub fn local(&self) -> &LocalFacts { self.component.local() }
     pub fn transfers(&self) -> &Transfers { self.component.transfers() }

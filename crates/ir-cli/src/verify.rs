@@ -19,7 +19,6 @@ mod load;
 mod parametric;
 mod proofs;
 mod scaffold;
-mod stack_return;
 
 use cli::{Check, Guest, Input};
 
@@ -100,6 +99,13 @@ pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reaso
     writeln!(out).map_err(|e| e.to_string())
 }
 
+fn format_bits_hex(bits: &ir_core::ast::Bits) -> String {
+    match bits.as_biguint() {
+        Some(u) => format!("0x{u:x}"),
+        None => format!("{:#x}", bits.low_u64()),
+    }
+}
+
 fn execute(
     options: cli::Options<'_>,
     out: &mut impl Write,
@@ -117,40 +123,6 @@ fn execute(
     if proof_dir.is_some() && options.aligned {
         return Err("machine proof packages require the lossless lift".into());
     }
-    if let Input::Files {
-        guest: Guest::StackElf { elf, entry },
-        spec,
-        contract: contract_path,
-    } = &options.input
-    {
-        // Retain the scalar ELF proof-reporting path; both routes use the
-        // same live return contract and physical memory semantics.
-        let use_stack_return = matches!(options.check, Check::Exact { .. })
-            && options.callee_summary.is_none()
-            && options.axioms.is_none()
-            && options.counterexample.is_none()
-            && !options.houdini
-            && !options.trace_obligations
-            && !matches!(options.check, Check::Exact { limits, .. } if limits.force_original)
-            && contract::read(contract_path, None, options.max_bytes, Some(&arch_common::abi::SYSV))
-                .is_ok_and(|c| {
-                    c.binary_exit == ir_sat::spec::BinaryExit::Return
-                        && c.regions.is_empty()
-                        && c.binary_args.is_empty()
-                });
-        if use_stack_return {
-            let task = stack_return::Input {
-                elf,
-                entry: match *entry {
-                    cli::StackEntry::Symbol(s) => cli::StackEntry::Symbol(s),
-                    cli::StackEntry::Pc(pc) => cli::StackEntry::Pc(pc),
-                },
-                spec,
-                contract: contract_path,
-            };
-            return stack_return::run(task, &options, out, record, decision);
-        }
-    }
     let view = if options.aligned {
         "assume-aligned-loads (dynamic specialized word/halfword CPU addresses must be naturally aligned)"
     } else {
@@ -166,7 +138,7 @@ fn execute(
     let package = (options.callee_summary.is_some() || proof_dir.is_some()
         || (options.export_summary.is_some() && matches!(options.check, Check::Exact { .. })))
     .then_some(options.callee_summary);
-    let (binary, spec, mut contract, samples, summary, axiom_lift_ctx) = match options.input {
+    let (binary, spec, mut contract, samples, summary, axiom_lift_ctx, is_stack_elf_return) = match options.input {
         Input::Files { guest, spec, contract } => {
             let view = if matches!(guest, Guest::Ir(_)) {
                 "supplied mnemonic guest IR"
@@ -177,7 +149,7 @@ fn execute(
             // One snapshot of every input: what is proved is what a receipt seals.
             let spec_text = load::read_text(spec)?;
             let spec = ir_core::text::parse(&spec_text).map_err(|error| format!("{}: {error}", spec.display()))?;
-            let (contract, binary, summary, axiom_ctx) = match guest {
+            let (contract, binary, summary, axiom_ctx, is_stack_elf_return) = match guest {
                 Guest::Elf { elf, rom, entry, mode } => {
                     let elf_bytes = load::read_elf(elf)?;
                     let image = load::read_rom(rom)?;
@@ -203,27 +175,37 @@ fn execute(
                         Some(p) => p.program.original().function().clone(),
                         None => load::elf_guest(&load::executable_map(&cartridge)?, at, aligned, options.lift_budget)?,
                     };
-                    (contract, binary, prepared, None)
+                    (contract, binary, prepared, None, false)
                 }
                 guest @ (Guest::Raw { .. } | Guest::Fixture) if proof_dir.is_some() => {
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::AAPCS))?;
                     let program = load::raw_program(guest, options.lift_budget)?;
                     let binary = program.original().function().clone();
                     writeln!(out, "View: {layer}{view}")?;
-                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None)
+                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None, false)
                 }
                 Guest::StackElf { elf, entry } => {
                     let raw = load::read_elf(elf)?;
                     let image = ir_image::elf::Executable::load(&raw, None)?;
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
-                    let at = stack_return::resolve_entry(&image, entry)?;
+                    let is_stack_elf_return = matches!(options.check, Check::Exact { .. })
+                        && contract.binary_exit == ir_sat::spec::BinaryExit::Return
+                        && contract.regions.is_empty()
+                        && contract.binary_args.is_empty();
+                    let at = match entry {
+                        cli::StackEntry::Symbol(name) => crate::inspect::executable::elf_symbol(&image, name)?,
+                        cli::StackEntry::Pc(pc) => ir_core::provenance::Address {
+                            context: arch_common::registers::x86::LONG,
+                            pc,
+                        },
+                    };
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
                     let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.mxcsr, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
                     let ctx = options.axioms.map(|_| (raw, image));
-                    (contract, binary, Some(prepared), ctx)
+                    (contract, binary, Some(prepared), ctx, is_stack_elf_return)
                 }
                 Guest::Pe { pe, entry } => {
                     let raw = load::read_elf(pe)?;
@@ -242,7 +224,7 @@ fn execute(
                     let binary = prepared.program.original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
-                    (contract, binary, Some(prepared), None)
+                    (contract, binary, Some(prepared), None, false)
                 }
                 Guest::N64 { n64, entry } => {
                     let rom = ir_core::io::read_file(n64, ir_image::n64::MAX_ROM_BYTES)
@@ -256,7 +238,7 @@ fn execute(
                     writeln!(out, "View: {layer}N64 O32")?;
                     let prepared = export::prepare_n64(&image, at, options.callee_summary, options.lift_budget)?;
                     let binary = prepared.program.original().function().clone();
-                    (contract, binary, Some(prepared), None)
+                    (contract, binary, Some(prepared), None, false)
                 }
                 guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
                     let abi = match guest {
@@ -272,13 +254,13 @@ fn execute(
                         if aligned { return Err("machine return requires the lossless lift".into()); }
                         let program = load::raw_program(guest, options.lift_budget)?;
                         let binary = program.original().function().clone();
-                        (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None)
+                        (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None, false)
                     } else {
-                        (contract, load::guest(guest, aligned, options.lift_budget)?, None, None)
+                        (contract, load::guest(guest, aligned, options.lift_budget)?, None, None, false)
                     }
                 }
             };
-            (binary, spec, contract, demo::SamplePlan::Default, summary, axiom_ctx)
+            (binary, spec, contract, demo::SamplePlan::Default, summary, axiom_ctx, is_stack_elf_return)
         }
         Input::Demo {
             name,
@@ -376,7 +358,7 @@ fn execute(
                 let what = if houdini { "core relations" } else { "invariants" };
                 writeln!(out, "Loops: built-in {what} at cut points {}", heads.join(", "))?;
             }
-            (binary, spec, contract, samples, export, None)
+            (binary, spec, contract, samples, export, None, false)
         }
     };
     if let Some(claim) = options.guarded_return {
@@ -502,7 +484,7 @@ fn execute(
                 let reasons_json: Vec<String> = reasons.iter().map(|r| format!("{r:?}")).collect();
                 let assign_json: serde_json::Map<String, serde_json::Value> = assignments
                     .into_iter()
-                    .map(|(k, v)| (k, serde_json::json!(format!("{:#x}", v.low_u64()))))
+                    .map(|(k, v)| (k, serde_json::json!(format_bits_hex(&v))))
                     .collect();
                 writeln!(
                     out,
@@ -533,6 +515,7 @@ fn execute(
     )?;
     let (result, proof_dir, seed) = match options.check {
         Check::Exact { limits, proof_dir } if houdini => {
+            let limits = if is_stack_elf_return { ir_sat::spec::ExactLimits { drat: true, ..limits } } else { limits };
             let result = match synthesize(&binary, &spec, &contract, limits, HoudiniOptions::default()) {
                 Ok(found) => {
                     let s = &found.stats;
@@ -571,32 +554,61 @@ fn execute(
                     }
                     Ok(found.verdict)
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(if is_stack_elf_return {
+                    match ir_analysis::frame::check_stack_return(&binary, &arch_common::abi::SYSV) {
+                        Err(frame) => format!("{frame}: {error}"),
+                        Ok(_) => error,
+                    }
+                } else {
+                    error
+                }),
             };
             (result, proof_dir, None)
         }
         Check::Exact { limits, proof_dir } if trace_obligations => {
+            let limits = if is_stack_elf_return { ir_sat::spec::ExactLimits { drat: true, ..limits } } else { limits };
             let mut trace = Vec::new();
             let mut telemetry = ir_sat::spec::EliminationTelemetry::default();
-            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry));
+            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry))
+                .map_err(|why| {
+                    if is_stack_elf_return {
+                        match ir_analysis::frame::check_stack_return(&binary, &arch_common::abi::SYSV) {
+                            Err(frame) => format!("{frame}: {why}"),
+                            Ok(_) => why,
+                        }
+                    } else {
+                        why
+                    }
+                });
             if let Some(record) = record {
                 record["obligation_trace"] = serde_json::json!(trace.iter().map(|t| serde_json::json!({
-                    "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"micros":t.micros,"counted":t.counted,
+                    "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"outcome":t.outcome,"micros":t.micros,"counted":t.counted,
                     "ticks":t.ticks,"gates":t.gates,"div_refinements":t.div_refinements,"mul_refinements":t.mul_refinements})).collect::<Vec<_>>());
                 record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
             }
             print_trace(&trace, out)?;
-            print_telemetry(&telemetry, limits.force_original, out)?;
+            print_telemetry("Verify", &telemetry, limits.force_original, out)?;
             (result, proof_dir, None)
         }
         Check::Exact { limits, proof_dir } => {
+            let limits = if is_stack_elf_return { ir_sat::spec::ExactLimits { drat: true, ..limits } } else { limits };
             let mut trace = Vec::new();
             let mut telemetry = ir_sat::spec::EliminationTelemetry::default();
-            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry));
+            let result = ir_sat::spec::exact_with_telemetry(&binary, &spec, &contract, limits, &mut trace, Some(&mut telemetry))
+                .map_err(|why| {
+                    if is_stack_elf_return {
+                        match ir_analysis::frame::check_stack_return(&binary, &arch_common::abi::SYSV) {
+                            Err(frame) => format!("{frame}: {why}"),
+                            Ok(_) => why,
+                        }
+                    } else {
+                        why
+                    }
+                });
             if let Some(record) = record {
                 record["telemetry"] = telemetry_json(&telemetry, limits.force_original);
             }
-            print_telemetry(&telemetry, limits.force_original, out)?;
+            print_telemetry("Verify", &telemetry, limits.force_original, out)?;
             (result, proof_dir, None)
         }
         Check::Differential(test) => {
@@ -674,12 +686,25 @@ fn execute(
             } else {
                 "every completing input matches; termination is not proved"
             };
-            writeln!(
-                out,
-                "{}: {detail}\nCertificate: {}",
-                decision.heading(),
-                proofs::describe(&certificate)
-            )?;
+            if is_stack_elf_return && total {
+                if let Some(record) = record {
+                    record["stack_return_adjust"] = arch_common::abi::SYSV.call_return_stack_adjust.into();
+                }
+                writeln!(
+                    out,
+                    "{}: normal stack return, intact return slot, exit SP = entry SP + {}\nCertificate: {}",
+                    decision.heading(),
+                    arch_common::abi::SYSV.call_return_stack_adjust,
+                    proofs::describe(&certificate)
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{}: {detail}\nCertificate: {}",
+                    decision.heading(),
+                    proofs::describe(&certificate)
+                )?;
+            }
             Ok(Outcome::Success)
         }
         Verdict::InvariantFailed(failure) => {
@@ -764,10 +789,10 @@ fn telemetry_json(t: &ir_sat::spec::EliminationTelemetry, force_original: bool) 
     })
 }
 
-fn print_telemetry(t: &ir_sat::spec::EliminationTelemetry, force_original: bool, out: &mut impl Write) -> Result<()> {
+fn print_telemetry(phase: &str, t: &ir_sat::spec::EliminationTelemetry, force_original: bool, out: &mut impl Write) -> Result<()> {
     writeln!(
         out,
-        "Telemetry (nonsemantic, force_original={force_original}): original_callee_activations={} projected_callee_activations={} eliminated_callee_activations={} guarded_original_activations={} terms_created={} gates={} clauses={} solver_ticks={} array_stores={} physical_store_bytes={}",
+        "{phase} telemetry (nonsemantic, force_original={force_original}): original_callee_activations={} projected_callee_activations={} eliminated_callee_activations={} guarded_original_activations={} terms_created={} gates={} clauses={} solver_ticks={} array_stores={} physical_store_bytes={}",
         t.original_callee_activations,
         t.projected_callee_activations,
         t.eliminated_callee_activations,

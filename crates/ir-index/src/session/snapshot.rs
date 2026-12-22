@@ -18,7 +18,7 @@ use arch_common::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, PublishedSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x0e\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x0f\0";
 pub(super) const PREFIX_LEN: u64 = 84;
 const ROW_ENTRY_LEN: usize = 40;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;

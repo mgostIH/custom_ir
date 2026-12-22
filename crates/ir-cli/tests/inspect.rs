@@ -1736,7 +1736,7 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
         assert_eq!(result.status.code(),Some(if mismatched { 2 } else { 0 }),"{result:?}");
         let report:Value = serde_json::from_slice(&result.stdout)?;
         if mismatched {
-            assert!(report["error"].as_str().is_some_and(|e|e.contains("ImageMismatch")),"{report}");
+            assert_eq!(report["refusal"]["kind"], "ImageMismatch", "{report}");
             assert_eq!(report["receipt_applications"],json!([]));
             continue;
         }
@@ -2225,7 +2225,7 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     }
     manifest["code"] = json!([{"context":1,"start":ROOT,"end":ROOT+8}]);
     fs::write(&file,manifest.to_string())?;
-    assert!(why().expect_err("callee outside project code").contains("MappingMismatch"));
+    assert!(why().expect_err("callee outside project code").contains("executable mapping does not match receipt"));
     Ok(())
 }
 

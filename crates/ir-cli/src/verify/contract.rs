@@ -35,6 +35,8 @@ Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
 For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
 Unlisted registers and addresses are not initialized to zero. A mismatch exits 1;
 invalid inputs, unsupported behavior, and exhausted budgets exit 2, not a proof.
+Optional "requires" lists pure entry preconditions (same {"ir", "args"} shape as
+"invariant", with {"entry": REG} or {"entry_memory": WORD} arguments).
 Optional "loops" prove the guest inductively at cut-point blocks instead of unrolling:
 [{"header": 2, "invariant": {"ir": "fn @inv(%n: bv32, %i: bv32) -> bv1 {...}",
   "args": [{"entry": 0}, {"register": 3}]},
@@ -83,6 +85,7 @@ struct JsonContract {
     binary_exit: JsonExit,
     binary_bus: JsonBus,
     spec_bus: JsonBus,
+    #[serde(default)] requires: Vec<JsonFunction>,
     #[serde(default)] loops: Vec<JsonLoop>,
 }
 
@@ -269,10 +272,45 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
         }
     };
     let mut budget = max_bytes;
-    let regions = input.regions.into_iter().map(|r| region(r, rom, &mut budget, max_bytes, abi)).collect::<Result<_, _>>()?;
+    let regions: Vec<Region> = input.regions.into_iter().map(|r| region(r, rom, &mut budget, max_bytes, abi)).collect::<Result<_, _>>()?;
+    let requires = if input.requires.is_empty() {
+        None
+    } else {
+        use ir_sat::receipt::{Moment, Precondition, Predicate as ReceiptPredicate, Requirement, ValueSource};
+        let widths = registers.iter().map(|(&r, v)| (r, v.width())).collect();
+        let mapped: Vec<_> = regions.iter().filter(|r| r.kind != RegionKind::MmioWrite).map(|r| r.span).collect();
+        let mut conjuncts = Vec::with_capacity(input.requires.len());
+        for req in input.requires {
+            let body = std::sync::Arc::new(
+                ir_core::verified::OwnedVerifiedFunction::verify(
+                    ir_core::text::parse(&req.ir).map_err(|e| format!("requires: {e}"))?,
+                )
+                .map_err(|e| format!("requires: {e}"))?,
+            );
+            let mut sources = Vec::with_capacity(req.args.len());
+            for arg in req.args {
+                let src = match cut_value(arg, abi)? {
+                    CutValue::Entry(reg) => ValueSource::Register { when: Moment::Entry, reg },
+                    CutValue::EntryMemory(word) => ValueSource::Bytes {
+                        when: Moment::Entry,
+                        range: word.span,
+                        endian: word.endian,
+                    },
+                    other @ (CutValue::Register(_) | CutValue::Param(_) | CutValue::Memory(_)) => {
+                        return Err(format!("requires only supports entry register/memory arguments, got {other:?}"));
+                    }
+                };
+                sources.push(src);
+            }
+            let pred = ReceiptPredicate::check_mapped(body, sources.into(), Moment::Entry, &widths, &[], &mapped)?;
+            conjuncts.push(Requirement::Predicate(pred));
+        }
+        Some(Precondition { conjuncts: conjuncts.into() })
+    };
     Ok(Contract {
         registers,
         regions,
+        requires,
         binary_args: input.binary_args.into_iter().map(|s| source(s, abi)).collect::<Result<_, _>>()?,
         spec_args: input.spec_args.into_iter().map(|s| source(s, abi)).collect::<Result<_, _>>()?,
         outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary, abi)?, output(pair.spec, abi)?)))

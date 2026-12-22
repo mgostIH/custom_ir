@@ -26,16 +26,13 @@ pub(super) fn report_queries(
     write_subject(out, options, subject, ranges)?;
     if let Some(machine) = subject.machine() {
         for row in receipts::binding_report(machine, limits, None)? {
-            if let Some(guards) = output.guards.as_deref_mut() {
-                writeln!(
-                    out,
-                    "  application {}: {} ({}; {})",
-                    row["block"], row["binding"], row["discharge"], row["proof_scope"]
-                )
+            let binding = row["binding"].as_str().unwrap_or("?");
+            let discharge = row["discharge"].as_str().unwrap_or("?");
+            let scope = row["proof_scope"].as_str().unwrap_or("?");
+            writeln!(out, "  application bb{}: {binding} ({discharge}; {scope})", row["block"])
                 .map_err(|e| e.to_string())?;
+            if let Some(guards) = output.guards.as_deref_mut() {
                 guards.push(row);
-            } else {
-                writeln!(out, "  application: {row}").map_err(|e| e.to_string())?;
             }
         }
     }

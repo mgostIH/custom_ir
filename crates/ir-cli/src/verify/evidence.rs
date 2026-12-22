@@ -289,13 +289,29 @@ pub(super) fn contract(c: &Contract) -> Value {
             "extra":l.extra.iter().map(predicate).collect::<Vec<_>>(),
             "variant":l.variant.as_ref().map(|m|json!({"ir":m.function.to_string(),"args":m.args.iter().copied().map(cut).collect::<Vec<_>>(),"signed":m.signed})),
             "split":l.split.as_ref().map(|s|json!({"value":cut(s.value),"cases":s.cases}))})).collect::<Vec<_>>()});
+    let pred_json = |p: &ir_sat::receipt::Predicate| json!({"ir":p.body().function().to_string(),"arguments":p.arguments().iter().map(|arg| match arg {
+        ir_sat::receipt::ValueSource::Register { when,reg } => json!({"snapshot":format!("{when:?}"),"register":reg.0}),
+        ir_sat::receipt::ValueSource::Bytes { when,range,endian } => json!({"snapshot":format!("{when:?}"),"range":range,"endian":endian}),
+        ir_sat::receipt::ValueSource::Parameter(n) => json!({"parameter":n}),
+        ir_sat::receipt::ValueSource::Constant(v) => json!({"constant":format!("{v}:{}",v.width())}),
+    }).collect::<Vec<_>>()});
+    if let Some(req) = &c.requires {
+        let items: Vec<_> = req.conjuncts.iter().filter_map(|r| match r {
+            ir_sat::receipt::Requirement::Predicate(p) => Some(pred_json(p)),
+            ir_sat::receipt::Requirement::Mapped { .. }
+            | ir_sat::receipt::Requirement::Aligned { .. }
+            | ir_sat::receipt::Requirement::NonWrapping(_)
+            | ir_sat::receipt::Requirement::Disjoint(..)
+            | ir_sat::receipt::Requirement::StackCongruent
+            | ir_sat::receipt::Requirement::ValidReturnToken
+            | ir_sat::receipt::Requirement::Immutable { .. } => None,
+        }).collect();
+        if !items.is_empty() {
+            value["requires"] = json!(items);
+        }
+    }
     if let Some(p) = &c.postcondition {
-        value["postcondition"] = json!({"ir":p.body().function().to_string(),"arguments":p.arguments().iter().map(|arg| match arg {
-            ir_sat::receipt::ValueSource::Register { when,reg } => json!({"snapshot":format!("{when:?}"),"register":reg.0}),
-            ir_sat::receipt::ValueSource::Bytes { when,range,endian } => json!({"snapshot":format!("{when:?}"),"range":range,"endian":endian}),
-            ir_sat::receipt::ValueSource::Parameter(n) => json!({"parameter":n}),
-            ir_sat::receipt::ValueSource::Constant(v) => json!({"constant":format!("{v}:{}",v.width())}),
-        }).collect::<Vec<_>>()});
+        value["postcondition"] = pred_json(p);
     }
     value.sort_all_objects();
     value
@@ -312,11 +328,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 pub(crate) fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
     let (kind, detail) = match reason {
-        Some(Refusal::Invalid(s)) => ("Invalid".into(), s.as_str()),
-        Some(Refusal::Io(s)) => ("Io".into(), s.as_str()),
-        Some(Refusal::Budget(s)) => ("Budget".into(), *s),
-        Some(other) => (format!("{other:?}"), message),
-        None => ("Invalid".into(), message),
+        Some(Refusal::Invalid(s)) => ("Invalid".into(), s.clone()),
+        Some(Refusal::Io(s)) => ("Io".into(), s.clone()),
+        Some(Refusal::Budget(s)) => ("Budget".into(), (*s).to_string()),
+        Some(other) => (format!("{other:?}"), other.to_string()),
+        None => ("Invalid".into(), message.to_string()),
     };
     json!({"kind":kind,"detail":detail})
 }

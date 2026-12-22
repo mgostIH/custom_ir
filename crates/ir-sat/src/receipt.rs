@@ -169,7 +169,27 @@ pub enum Refusal {
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::ImageMismatch => write!(f, "image digest or placement does not match receipt"),
+            Self::MappingMismatch => write!(f, "executable mapping does not match receipt"),
+            Self::BodyMismatch => write!(f, "decoded function body does not match receipt"),
+            Self::AbiMismatch => write!(f, "ABI or register bank does not match receipt"),
+            Self::HostMismatch => write!(f, "host contract or observation policy does not match receipt"),
+            Self::UnprovedGuard => write!(f, "application guard is not proved"),
+            Self::UnavailableComplement => write!(f, "original fallback body is unavailable for guard complement"),
+            Self::UnresolvedTarget => write!(f, "call target could not be resolved"),
+            Self::OpenControl => write!(f, "control flow is open"),
+            Self::Overlap => write!(f, "protected range overlaps a write"),
+            Self::Capture => write!(f, "protected value escapes or is captured"),
+            Self::Retirement => write!(f, "protected generation is retired or invalidated"),
+            Self::UnsupportedOperation => write!(f, "operation is unsupported by receipt verification"),
+            Self::UnsupportedObservation => write!(f, "observation is unsupported by receipt verification"),
+            Self::UnavailableProof => write!(f, "required proof is unavailable"),
+            Self::CyclicDependency => write!(f, "cyclic receipt dependency"),
+            Self::Budget(what) => write!(f, "receipt budget exhausted: {what}"),
+            Self::Invalid(msg) => write!(f, "invalid receipt: {msg}"),
+            Self::Io(msg) => write!(f, "receipt I/O error: {msg}"),
+        }
     }
 }
 impl std::error::Error for Refusal {}

@@ -825,23 +825,86 @@ impl Index {
         Ok(())
     }
 
-    /// Failed functions grouped by failure reason, largest group first.
-    pub(super) fn failures(&self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
-        let mut groups = BTreeMap::<&str, Vec<&PublishedSummary>>::new();
+    /// Non-analyzed functions grouped by typed outcome and reason, largest group first.
+    /// Samples per bucket are bounded by `limit` (pass `usize::MAX` for `--all-witnesses`).
+    pub(super) fn failures(
+        &self,
+        names: &Names<'_>,
+        json: bool,
+        limit: usize,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        use crate::summary::FunctionOutcome;
+        let mut counts = BTreeMap::<FunctionOutcome, usize>::new();
+        let mut groups = BTreeMap::<(FunctionOutcome, &str), Vec<&PublishedSummary>>::new();
         for f in &self.functions {
+            let outcome = f.outcome();
+            *counts.entry(outcome).or_default() += 1;
             if let Some(failure) = f.failure() {
-                groups.entry(failure).or_default().push(f);
+                groups.entry((outcome, failure)).or_default().push(f);
             }
         }
-        let total: usize = groups.values().map(Vec::len).sum();
-        writeln!(out, "Failed functions: {total} of {} in {} reasons", self.functions.len(), groups.len())?;
+        let non_analyzed: usize = groups.values().map(Vec::len).sum();
         let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then(a.cmp(b)));
-        for (reason, mut functions) in groups {
+        groups.sort_by(|((oa, ra), x), ((ob, rb), y)| {
+            oa.cmp(ob).then_with(|| y.len().cmp(&x.len())).then_with(|| ra.cmp(rb))
+        });
+        for (_, functions) in &mut groups {
             functions.sort_unstable_by_key(|f| f.entry);
-            writeln!(out, "  {} x {reason}", functions.len())?;
-            for f in functions {
+        }
+        if json {
+            let buckets: Vec<_> = groups
+                .iter()
+                .map(|((outcome, reason), functions)| {
+                    let shown: Vec<_> = functions
+                        .iter()
+                        .take(limit)
+                        .map(|f| format!("{}", FnName(names, Some(f), f.entry)))
+                        .collect();
+                    let truncated = functions.len().saturating_sub(shown.len());
+                    serde_json::json!({
+                        "outcome": outcome.as_str(),
+                        "reason": reason,
+                        "count": functions.len(),
+                        "samples": shown,
+                        "truncated": truncated,
+                    })
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "total_functions": self.functions.len(),
+                "non_analyzed": non_analyzed,
+                "outcomes": {
+                    "analyzed": counts.get(&FunctionOutcome::Analyzed).copied().unwrap_or(0),
+                    "skipped_by_budget": counts.get(&FunctionOutcome::SkippedByBudget).copied().unwrap_or(0),
+                    "unsupported": counts.get(&FunctionOutcome::Unsupported).copied().unwrap_or(0),
+                    "failed": counts.get(&FunctionOutcome::Failed).copied().unwrap_or(0),
+                },
+                "buckets": buckets,
+            });
+            serde_json::to_writer(&mut *out, &doc).map_err(io::Error::other)?;
+            return writeln!(out);
+        }
+        let skipped = counts.get(&FunctionOutcome::SkippedByBudget).copied().unwrap_or(0);
+        let unsupported = counts.get(&FunctionOutcome::Unsupported).copied().unwrap_or(0);
+        let failed = counts.get(&FunctionOutcome::Failed).copied().unwrap_or(0);
+        writeln!(
+            out,
+            "Failed functions: {failed} failed, {unsupported} unsupported, {skipped} skipped_by_budget ({non_analyzed} of {} in {} reasons)",
+            self.functions.len(),
+            groups.len()
+        )?;
+        for ((outcome, reason), functions) in groups {
+            writeln!(out, "  {} x [{}] {reason}", functions.len(), outcome.as_str())?;
+            for f in functions.iter().take(limit) {
                 writeln!(out, "    {}", FnName(names, Some(f), f.entry))?;
+            }
+            if functions.len() > limit {
+                writeln!(
+                    out,
+                    "    ... and {} more (use --witness-limit N or --all-witnesses)",
+                    functions.len() - limit
+                )?;
             }
         }
         Ok(())

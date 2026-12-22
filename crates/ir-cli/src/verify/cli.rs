@@ -15,7 +15,7 @@ Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
   --elf GAME.elf --rom GAME.gba (--symbol NAME | --entry ADDRESS) [--mode arm|thumb]\n\
                                            independently checked ELF/ROM pair\n\
-  --elf FILE --symbol NAME                 x86-64 ELF leaf receipt; requires --export-summary\n\
+  --elf FILE (--symbol NAME | --entry ADDR) x86-64 ELF64 target (supports --export-summary, --assume-default-mxcsr)\n\
   --pe FILE (--symbol NAME | --entry ADDR) Win64 PE32+ receipt target\n\
   --n64 FILE --entry ADDRESS               N64 O32 ROM receipt target\n\
   --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
@@ -28,7 +28,7 @@ Choose one source:\n\
 Options:\n\
   --format text|json                       versioned machine-readable evidence; text is the default\n\
   --require exact-total                    exit 2 unless exact equivalence with termination was proved\n\
-  --scaffold-contract                      print editable AAPCS starter JSON (no proof)\n\
+  --scaffold-contract                      print editable AAPCS or SysV starter JSON (no proof)\n\
                                            --real [DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --force-original                         force original callee bodies (disable elimination; baseline A)\n\
@@ -245,8 +245,12 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 Guest::Elf { elf, rom, entry: ElfEntry::Address(ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel)?), mode },
             (None, Some(elf), None, None, None, None, Some(symbol), None, false) =>
                 Guest::StackElf { elf, entry: StackEntry::Symbol(symbol) },
-            (None, Some(elf), None, None, None, Some(sel), None, None, false) =>
-                Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) },
+            (None, Some(elf), None, None, None, Some(sel), None, None, false) => {
+                if sel.context.is_some_and(|c| c != arch_common::registers::x86::LONG.0) {
+                    return Err("--elf entry context must be omitted or match x86-64 long mode".into());
+                }
+                Guest::StackElf { elf, entry: StackEntry::Pc(sel.pc) }
+            }
             (None, None, Some(pe), None, None, None, Some(symbol), None, false) =>
                 Guest::Pe { pe, entry: StackEntry::Symbol(symbol) },
             (None, None, Some(pe), None, None, Some(sel), None, None, false) => {

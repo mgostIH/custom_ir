@@ -377,7 +377,11 @@ fn json_diagnostic_advertises_only_working_queries() {
         super::assert_tool_bytes(&client.tool("query_index", request, false), &cli);
     }
     client.finish();
-    let run = eval_elf::invoke(&["query",archive,"--failures","--format","json"]);
+    let failures_json = eval_elf::invoke(&["query",archive,"--failures","--format","json"]);
+    assert!(failures_json.status.success(), "{failures_json:?}");
+    let failures_doc: serde_json::Value = serde_json::from_slice(&failures_json.stdout).expect("failures json");
+    assert!(failures_doc["outcomes"].is_object() && failures_doc["buckets"].is_array(), "{failures_doc}");
+    let run = eval_elf::invoke(&["query",archive,"--unknown-causes","--format","json"]);
     assert!(!run.status.success());
     let error = String::from_utf8(run.stderr).expect("diagnostic");
     let (_, list) = error.split_once("--format json requires ").expect("query list");
@@ -389,7 +393,7 @@ fn json_diagnostic_advertises_only_working_queries() {
         let flag = words.next().expect("query");
         let mut args = vec!["query", archive, flag];
         match flag {
-            "--stats" | "--list-functions" | "--open-breakdown" | "--top-globals" | "--indirect-tables" => (),
+            "--stats" | "--list-functions" | "--open-breakdown" | "--top-globals" | "--indirect-tables" | "--failures" => (),
             "--address" => args.push("0x4010c0"),
             "--global-struct" | "--who-touches" | "--field-accesses" | "--field-writers" | "--layout" | "--field-deps" => args.push("0x403000"),
             _ => args.push("decrypt"),

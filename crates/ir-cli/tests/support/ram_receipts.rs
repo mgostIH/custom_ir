@@ -62,7 +62,7 @@ fn check_frame(kind: &str, image: &Path, package: &Path, entry: Address, displac
     if kind == "pe" {
         // The PE helper commits one byte in the caller's home area.
         let missed = run(displacement + 1)?;
-        assert!(!missed.status.success() && String::from_utf8_lossy(&missed.stderr).contains("Overlap"), "{missed:?}");
+        assert!(!missed.status.success() && String::from_utf8_lossy(&missed.stderr).contains("overlaps"), "{missed:?}");
     }
     Ok(())
 }

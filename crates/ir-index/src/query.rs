@@ -97,7 +97,7 @@ fn json_queries(selector_breakdown: bool) -> impl Iterator<Item = (&'static str,
     ["--function", "--list-functions", "--address", "--symbol", "--find", "--explain-unknown",
         "--field-accesses", "--field-writers", "--field-deps", "--layout", "--touches", "--xrefs",
         "--refs-from", "--call-sites", "--global-struct", "--open-breakdown", "--indirect-tables",
-        "--stats", "--top-globals"].into_iter().map(|flag| (flag, true))
+        "--stats", "--top-globals", "--failures"].into_iter().map(|flag| (flag, true))
         .chain([("--who-touches", selector_breakdown)])
 }
 
@@ -121,7 +121,7 @@ pub(super) fn json_requirement() -> String {
 }
 
 pub(super) const WITNESS_QUERIES: &[&str] = &["--who-touches", "--global-struct", "--indirect-sites",
-    "--indirect-tables", "--transitive-effects", "--call-paths", "--open-breakdown", "--xrefs"];
+    "--indirect-tables", "--transitive-effects", "--call-paths", "--open-breakdown", "--xrefs", "--failures"];
 
 pub(super) fn supports_witness_limit(option: &str) -> bool {
     WITNESS_QUERIES.contains(&option)
@@ -303,7 +303,7 @@ impl Index {
                 if arg.is_some() {
                     return Err("--failures takes no argument".into());
                 }
-                self.failures(&names, &mut out)
+                self.failures(&names, options.json, options.witnesses.cap(5), &mut out)
             }
             _ => return Err(format!("unknown index query {option}")),
         };

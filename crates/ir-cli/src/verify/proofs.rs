@@ -105,7 +105,7 @@ pub(super) fn publish(
                 if let Some(record) = record {
                     record["recheck_telemetry"] = super::telemetry_json(&recheck_telemetry, force_original);
                 }
-                super::print_telemetry(&recheck_telemetry, force_original, out)?;
+                super::print_telemetry("Recheck", &recheck_telemetry, force_original, out)?;
             }
             previous = Some(dir.canonicalize()?);
         }

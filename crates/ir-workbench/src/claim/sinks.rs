@@ -43,7 +43,7 @@ pub(super) fn run(
         if calls != 0 {
             let _ = write!(
                 line,
-                "\n  0 local sites; {calls} un-inlined calls — use --inline-depth or inspect callees for transitive effects"
+                "\n  0 local sites; {calls} un-inlined calls — inspect callees for transitive effects (or pass --inline-depth N on --real)"
             );
         }
     }

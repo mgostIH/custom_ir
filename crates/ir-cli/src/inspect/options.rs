@@ -56,7 +56,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 corroboration only, never exhaustive or fresh
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
-  --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
+  --emit-ir                     Text: list the selected L1 before type inference. Report formats (pseudo, brief, dossier): include annotated IR
   --export-ir FILE              Write one canonical root as standalone parseable ir-core text
   --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
   --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
@@ -79,7 +79,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   With --hardware, capture replay and bus correlation are separate from selected report views.
   A project can restrict report code/readonly bytes, not replay or the choice of trace roots.
   The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).
-  For checked v3 call bindings use why --l3-projection; inspection keeps original calls.";
+  For checked v5 call bindings use why --l3-projection; inspection keeps original calls.";
 
 
 

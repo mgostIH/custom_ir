@@ -3,10 +3,10 @@
 # asserts exact agreement.
 
 [schema]
-index_version = 31
+index_version = 32
 
 [qidx]
-version = 14
+version = 15
 magic_prefix = "IRQIDX"
 
 [receipt]

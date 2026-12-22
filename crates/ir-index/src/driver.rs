@@ -446,8 +446,10 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
-            QueryRequest::Failures => {
+            QueryRequest::Failures { witness_limit } => {
                 options.queries.push(("--failures".into(), None));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
             }
             QueryRequest::Xrefs { selector, witness_limit } => {
                 options.queries.push(("--xrefs".into(), Some(check_selector("--xrefs", &selector)?)));

@@ -49,7 +49,7 @@ Queries (repeatable):
                            Report reachability, an entry witness, and operand sets or bounds.
                            The indirect selector excludes explicit and proved machine returns.
                            With --real it includes direct calls to recognized pure register trampolines.
-                           Only local sites are counted; use --inline-depth or inspect callees for transitive effects.
+                           Only local sites are counted; inspect callees for transitive effects (or pass --inline-depth N on --real).
   --depends-on bbN:%V:INPUT
                            VALUE DEPENDENT (exit 1): two runs reach bbN with different values.
                            EXECUTION DEPENDENT (exit 1): one reaches bbN, one returns without it.
@@ -70,7 +70,7 @@ Inputs:
                            --checkout DIR selects the image directory. --entry ADDR also accepts a Thumb bit or ELF mapping.
   --n64 PATH --entry ADDR  canonical O32 root (registers $v0, $a0, $sp, etc.); optional
                            --assume-aligned-loads is a precondition for --n64; --project DIR clips its code.
-  --private-stack          (--real) assume the proved private stack frame of the AAPCS locals contract
+  --private-stack          (--real, --elf, --pe) assume the proved private stack frame of the ABI locals contract
                            (which includes --ram)
   --ram                    assume ordinary byte RAM on all queries; single-run queries model
                            symbolic addresses, including aliasing stores, and replay initial bytes
