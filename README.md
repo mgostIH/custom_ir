@@ -65,7 +65,7 @@ graph LR
 | `ir-passes` | L0→L1 canonicalization, CSE/DCE, egglog saturation with per-ISA rule packs |
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), Schema V32 gzipped NDJSON index, QIDX v15 typed `StatsSummary` cache (`IRQIDX\x0f\0`), closed typed `QueryRequest`/`ValidatedQuery` API, optional default-off `checked-frames` SAT frame-preservation feature (enabled only by `ir-cli`) |
-| `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
+| `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays, borrowed `PseudoPlan` pseudocode planner/renderer |
 | `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x06` binary framing/codec (depends only on `arch-common` and `ir-core`) |
 | `ir-image` | Verified ELF (including bounded `ir-image::dwarf` notes), PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
 | `ir-workbench` | Sealed machine claims (`ir-workbench::claim`), `evidence` selection/proposals (`custom-ir-proof-propose-v2`), index/trace bridges, and evaluation status |
