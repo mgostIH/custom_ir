@@ -976,6 +976,9 @@ entry:
         let contract: serde_json::Value = serde_json::from_str(&scaffold)?;
         assert_eq!(contract["binary_exit"], "machine_return");
         assert_eq!(contract["outputs"][0]["binary"]["register"], "r0");
+        let regs = contract["registers"].as_array().ok_or("scaffold registers array")?;
+        assert!(!regs.is_empty());
+        assert!(regs.iter().all(|r| r["id"].is_string()), "expected consistent string register names: {regs:?}");
         fs::remove_file(rom_path)?;
         let err = run(&[&args[..], &["--real", "--checkout", checkout]].concat())
             .expect_err("missing checkout ROM must be rejected")

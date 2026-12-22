@@ -137,12 +137,18 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         prior_end = prior_end.max(base + count);
         if start < prior_end { regions.push(json!({"kind":"read_only","base":start,"from_rom":prior_end-start})); }
     }
-    let mut registers: Vec<_> = (0..13).map(|id| json!({"id":id,"init":{"range":{"width":32,"lo":0,"hi":"0xffffffff"}}})).collect();
+    let bank = &arch_common::registers::gba::BANK;
+    let reg_name = |id: u16| bank.name(ir_core::ast::RegId(id)).expect("GBA register name");
+    let mut registers: Vec<_> = (0..13)
+        .map(|id| json!({"id": reg_name(id), "init": {"range": {"width": 32, "lo": 0, "hi": "0xffffffff"}}}))
+        .collect();
     let thumb = entry.context == THUMB;
     for (r, value, width) in [(SP, 0x0300_7f00, 32), (LR, 0x0300_7e00 | u64::from(thumb), 32), (PC, entry.pc, 32), (T, u64::from(thumb), 1)] {
-        registers.push(json!({"id":r.0,"init":{"fixed":format!("{value:#x}:bv{width}")}}));
+        registers.push(json!({"id": reg_name(r.0), "init": {"fixed": format!("{value:#x}:bv{width}")}}));
     }
-    for r in [N, Z, C, V] { registers.push(json!({"id":r.0,"init":{"range":{"width":1,"lo":0,"hi":1}}})); }
+    for r in [N, Z, C, V] {
+        registers.push(json!({"id": reg_name(r.0), "init": {"range": {"width": 1, "lo": 0, "hi": 1}}}));
+    }
     let contract = json!({"registers":registers,"regions":regions,"binary_args":[],"spec_args":[{"register":"r0"}],
         "outputs":[{"binary":{"register":"r0"},"spec":{"return":0}}],"preserved":["r4","r5","r6","r7","r8","r9","r10","r11","sp"],
         "binary_exit":"machine_return","binary_bus":"gba","spec_bus":"flat"});

@@ -890,11 +890,11 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V30. Each function includes direct and transitive global
+Indexes use Schema V32. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v13 sidecar (`IRQIDX\x0d\0`) bound to the archive's exact bytes, schema,
+QIDX v15 sidecar (`IRQIDX\x0f\0`) bound to the archive's exact bytes, schema,
 source-derived `ReadAuthority`, and typed `SemanticContract`. It does not rewrite
 the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
