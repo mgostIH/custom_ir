@@ -237,7 +237,7 @@ fn lookup_queries_and_brief_modes_report_exit_status() {
     assert_eq!(text_format.status.code(), Some(1));
     assert!(text(&text_format.stderr).contains("requires --format brief"), "{}", text(&text_format.stderr));
     let n64 = custom_ir(&["n64", "--fixture", "--format", "brief", "--summary-only", "--slice-only", "--slice", "return"]);
-    assert_eq!(n64.status.code(), Some(1));
+    assert_eq!(n64.status.code(), Some(2));
     let n64 = custom_ir(&["n64", "--fixture", "--format", "brief", "--summary-only"]);
     assert!(n64.status.success() && text(&n64.stdout).contains("L1 blocks omitted"), "{}", text(&n64.stderr));
 }
@@ -255,11 +255,12 @@ fn help_and_unknown_commands() {
     }
     let body = text(&help.stdout);
     assert!(body.contains("matched cartridge ELF and ROM") && body.contains("--checkout DIR"), "{body}");
-    assert!(!body.to_ascii_lowercase().contains("emerald"), "{body}");
+    assert!(!body.replace(gba_image::CHECKOUT_ENV, "").to_ascii_lowercase().contains("emerald"), "{body}");
     for command in ["inspect", "check", "eval", "audit", "mcp", "learn", "read-bytes", "verify"] {
         let usage = custom_ir(&["help", command]);
         assert!(usage.status.success() && !text(&usage.stdout).contains(gba_image::CHECKOUT_ENV), "{command}");
     }
+    assert!(body.contains(gba_image::CHECKOUT_ENV), "{body}");
     for args in [&["frobnicate"][..], &["help", "frobnicate"]] {
         let unknown = custom_ir(args);
         assert_eq!(unknown.status.code(), Some(1));
@@ -325,8 +326,8 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
             "--export-summary DIR", "v5 receipt DAG", "--callee-summary DIR"], &["--who-touches"]),
         ("check", &["Usage: custom-ir check", "--reach bbN", "--assert bbN:%V[OP RHS]",
             "inspect callees for transitive effects"], &["--demo"]),
-        ("n64", &["custom-ir n64", "--n64 PATH", "--index-all --index-out FILE", "--query-index FILE",
-            "--who-touches SELECTOR"], &[]),
+        ("n64", &["custom-ir n64", "--n64 PATH", "--project DIR", "custom-ir inspect --help"],
+            &["--index-private-stack-values"]),
         ("mcp", &["Usage: custom-ir mcp", "--writable-overlay"], &[]),
         ("overlay", &["Usage: custom-ir overlay init", "import-c", "import-dwarf"], &[]),
     ];

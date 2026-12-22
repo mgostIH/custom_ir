@@ -22,6 +22,22 @@ pub(super) fn run(
             d["pc"] = json!(format!("{pc:#x}"));
         }
         (at, site)
+    } else if at_text == "return" {
+        let literal = ctx.subject.names.as_ref().and_then(|n| n.blocks.get("return")).copied();
+        let exits = match return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), None) {
+            Ok(exits) => exits,
+            Err(e) if literal.is_some() && e.starts_with("no explicit or frame-proved machine return") => {
+                vec![literal.expect("checked literal")]
+            }
+            Err(e) => return Err(e),
+        };
+        if aligned {
+            check_alignment(scope, exits.iter().copied())?;
+        }
+        if exits.len() > 1 {
+            return run_any_return(ctx, scope, &exits, obs);
+        }
+        (exits[0], Site::Term(exits[0]))
     } else {
         let at = ctx.block(scope, at_text)?;
         (at, Site::Term(at))
@@ -77,4 +93,88 @@ pub(super) fn run(
         }
     };
     Ok((format!("reach {}: {text}", shown_block(at, at_text)), result, evidence))
+}
+
+fn run_any_return(
+    ctx: &solve::QueryContext<'_, '_>,
+    scope: &Scope<'_, '_>,
+    exits: &[BlockId],
+    obs: &mut solve::Observation,
+) -> Result<(String, Outcome, Evidence), String> {
+    let options = &ctx.limits;
+    let mut first_unknown = None;
+    let mut all_invariants = Vec::new();
+    let mut total_calls = 0usize;
+    let mut any_loop = false;
+    for &at in exits {
+        let site = Site::Term(at);
+        let report = check::reach_site_with_options(
+            scope,
+            site,
+            CheckOptions {
+                require_reachable: options.require_reachable,
+            },
+        )?;
+        obs.sites.push(site);
+        match (report.verdict, report.loop_proof) {
+            (Verdict::Witnessed(witness), _) => {
+                obs.reachability = report.site_reachability;
+                obs.labels = ("reachable", "witness");
+                if let Some(d) = &mut obs.data {
+                    d["witness"] = witness_json(&witness);
+                    d["replayed"] = true.into();
+                    d["return_block"] = json!(format!("bb{}", at.0));
+                }
+                let text = format!("REACHABLE (via bb{}); witness {}", at.0, ctx.entry(&witness));
+                return Ok((
+                    format!("reach return (any of {}): {text}", exits.len()),
+                    Outcome::Holds,
+                    Evidence::Replayed(Property::Reachable, vec![witness.into_candidate()]),
+                ));
+            }
+            (Verdict::Unknown(why), _) => {
+                if first_unknown.is_none() {
+                    obs.reachability = report.site_reachability;
+                    first_unknown = Some((at, why));
+                }
+            }
+            (Verdict::Proved, Some(proof)) => {
+                any_loop = true;
+                total_calls += proof.calls;
+                all_invariants.extend(proof.invariants);
+            }
+            (Verdict::Proved, None) => {}
+        }
+    }
+    if let Some((at, why)) = first_unknown {
+        let text = format!("UNKNOWN ({why}) at bb{}", at.0);
+        obs.reachability_unknown = Some(why.clone());
+        return Ok((
+            format!("reach return (any of {}): {text}", exits.len()),
+            Outcome::Unknown,
+            Evidence::Incomplete(Failure::Solver(why)),
+        ));
+    }
+    let blocks: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
+    obs.reachability = SiteReachability::Unreachable;
+    if any_loop {
+        obs.labels = ("unreachable", "inductive_proof");
+        obs.facts["invariants"] = json!(all_invariants);
+        Ok((
+            format!(
+                "reach return ({}): UNREACHABLE (Houdini; {total_calls} solver calls); {}",
+                blocks.join(", "),
+                all_invariants.join("; ")
+            ),
+            Outcome::Refuted,
+            Evidence::Universal(Property::Unreachable),
+        ))
+    } else {
+        obs.labels = ("unreachable", "bounded_proof");
+        Ok((
+            format!("reach return ({}): UNREACHABLE (proved)", blocks.join(", ")),
+            Outcome::Refuted,
+            Evidence::Universal(Property::Unreachable),
+        ))
+    }
 }

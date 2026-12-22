@@ -339,7 +339,15 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         for (symbol, export) in [("leaf", &conditional), ("sse_leaf", &sse), ("wrapper", &nested)] {
             let mut args = vec!["verify", "--elf", path_arg(&path), "--symbol", symbol,
                 "--spec", path_arg(&spec), "--contract", path_arg(&interface), "--assume-default-mxcsr",
-                "--export-summary", path_arg(export), "--format", "json", "--require", "exact-total"];
+                "--export-summary", path_arg(export), "--format", "json", "--require", "exact-total-conditional"];
+            if symbol == "leaf" {
+                // --require exact-total rejects Conditional proofs (exit 2).
+                let strict_args = ["verify", "--elf", path_arg(&path), "--symbol", symbol,
+                    "--spec", path_arg(&spec), "--contract", path_arg(&interface), "--assume-default-mxcsr",
+                    "--format", "json", "--require", "exact-total"];
+                let strict_out = invoke(&strict_args);
+                assert_eq!(strict_out.status.code(), Some(2), "{strict_out:?}");
+            }
             if symbol == "wrapper" {
                 // A call, unlike the leaf, needs an explicit outgoing stack
                 // area and an entry width for the result produced by the callee.

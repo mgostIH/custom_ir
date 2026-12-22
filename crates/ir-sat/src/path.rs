@@ -181,7 +181,7 @@ impl std::fmt::Display for Budget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Blocks => "block limit",
-            Self::Ops => "op limit",
+            Self::Ops => "op limit (raise with --max-ops N)",
             Self::Gates => "gate limit",
             Self::TableBytes => "table byte limit",
             Self::Calls => "call limit",

@@ -444,7 +444,13 @@ pub(super) fn run_probe(
     let machine = proc.machine();
     let contract = machine.contract().clone();
     for spec in &specs {
-        machine.install(spec.clone()).map_err(|e| format!("installing {:?}: {e}", spec.trigger))?;
+        let trigger = match spec.trigger {
+            Trigger::Exec(c) => format!("exec {}:{:#x}", c.context, c.addr),
+            Trigger::CallBoundary(c) => format!("call {}:{:#x}", c.context, c.addr),
+            Trigger::Transfer { at, kind } => format!("{} {}:{:#x}", fmt_transfer_kind(kind), at.context, at.addr),
+            Trigger::MemAccess { span, access } => format!("watch {} {:#x}+{}", fmt_access_kind(access), span.start, span.len),
+        };
+        machine.install(spec.clone()).map_err(|e| format!("installing {trigger}: {e}"))?;
     }
     let stop = machine.run(RunUntil::Steps(max_steps)).map_err(|e| e.to_string())?;
     let events = machine.drain_events().map_err(|e| e.to_string())?;
@@ -471,30 +477,83 @@ pub(super) fn run_probe(
     write_gba_probe(&recording, target, format, out)
 }
 
+fn fmt_target(target: &GbaTarget, dst: TargetAddr) -> String {
+    match dst {
+        TargetAddr::Module(c) => match target.symbol_name(c) {
+            Some(name) => format!("{}:{:#x} ({name})", c.context, c.addr),
+            None => format!("{}:{:#x}", c.context, c.addr),
+        },
+        TargetAddr::External { context, addr } => format!("ext:{context}:{addr:#x}"),
+    }
+}
+
+fn fmt_transfer_kind(kind: TransferKind) -> &'static str {
+    match kind {
+        TransferKind::DirectCall => "direct_call",
+        TransferKind::IndirectCall => "indirect_call",
+        TransferKind::IndirectJump => "indirect_jump",
+    }
+}
+
+fn fmt_access_kind(kind: AccessKind) -> &'static str {
+    match kind {
+        AccessKind::Read => "read",
+        AccessKind::Write => "write",
+        AccessKind::ReadWrite => "read_write",
+    }
+}
+
+fn fmt_divergence_kind(kind: ir_runtime::engines::DivergenceKind) -> &'static str {
+    use ir_runtime::engines::DivergenceKind;
+    match kind {
+        DivergenceKind::EventKind => "event_kind",
+        DivergenceKind::CausalGrouping => "causal_grouping",
+        DivergenceKind::Coord => "coord",
+        DivergenceKind::ControlTarget => "control_target",
+        DivergenceKind::WriteDelta => "write_delta",
+        DivergenceKind::RegDelta => "reg_delta",
+        DivergenceKind::MissingInA => "missing_in_a",
+        DivergenceKind::MissingInB => "missing_in_b",
+        DivergenceKind::TerminalOutcome => "terminal_outcome",
+        DivergenceKind::ImageIdentity => "image_identity",
+    }
+}
+
+fn fmt_bytes_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 fn write_gba_probe(rec: &Recording, target: &GbaTarget, format: Format, out: &mut impl Write) -> Result<(), String> {
     if format == Format::Json {
         let events: Vec<Value> = rec.events.iter().map(|e| {
-            let p = match &e.payload {
-                EventPayload::Transfer { src, dst, kind, .. } => {
-                    let dst_sym = match dst {
-                        TargetAddr::Module(c) => target.symbol_name(*c),
-                        TargetAddr::External { .. } => None,
-                    };
-                    json!({
-                        "kind": "Transfer",
-                        "src": { "context": src.context, "addr": src.addr, "symbol": target.symbol_name(*src) },
-                        "dst": { "target": format!("{dst:?}"), "symbol": dst_sym },
-                        "transfer_kind": format!("{kind:?}"),
-                    })
+            let mut p = super::render::payload(MachineTarget::GBA, &e.payload);
+            match &e.payload {
+                EventPayload::Transfer { src, dst, .. } => {
+                    if let Some(sym) = target.symbol_name(*src) {
+                        p["src_symbol"] = json!(sym);
+                    }
+                    if let TargetAddr::Module(c) = dst
+                        && let Some(sym) = target.symbol_name(*c)
+                    {
+                        p["dst_symbol"] = json!(sym);
+                    }
                 }
-                EventPayload::WatchHit { stop_location, watched, trigger, delta } => json!({
-                    "kind": "WatchHit",
-                    "stop": format!("{stop_location:?}"),
-                    "watched": { "start": watched.start, "len": watched.len },
-                    "trigger": format!("{trigger:?}"),
-                    "delta": delta.as_ref().map(|d| json!({ "old": d.old_bytes, "new": d.new_bytes })),
-                }),
-                other @ (EventPayload::Hit { .. }
+                EventPayload::Hit { coord, .. } => {
+                    if let Some(sym) = target.symbol_name(*coord) {
+                        p["symbol"] = json!(sym);
+                    }
+                }
+                EventPayload::WatchHit { stop_location: TargetAddr::Module(c), .. } => {
+                    if let Some(sym) = target.symbol_name(*c) {
+                        p["stop_symbol"] = json!(sym);
+                    }
+                }
+                EventPayload::WatchHit { stop_location: TargetAddr::External { .. }, .. }
                 | EventPayload::RegCapture { .. }
                 | EventPayload::MemAccess { .. }
                 | EventPayload::CallSample { .. }
@@ -502,51 +561,119 @@ fn write_gba_probe(rec: &Recording, target: &GbaTarget, format: Format, out: &mu
                 | EventPayload::Snapshot { .. }
                 | EventPayload::Stop { .. }
                 | EventPayload::ProjectionOmitted { .. }
-                | EventPayload::ObjectMapped { .. }) => json!({ "kind": format!("{other:?}") }),
-            };
+                | EventPayload::ObjectMapped { .. } => {}
+            }
             json!({ "epoch": e.epoch.0, "probe_id": e.probe_id.0, "payload": p })
         }).collect();
         let obj = json!({
             "arch": "gba",
             "image_sha1": rec.contract.sha1.to_string(),
             "steps": rec.stop.steps,
-            "stop_reason": format!("{:?}", rec.stop.reason),
+            "stop_reason": super::render::stop_reason_label(rec.stop.reason),
+            "stop_detail": super::render::stop(MachineTarget::GBA, rec.stop.reason),
             "event_count": rec.events.len(),
             "events": events,
         });
         serde_json::to_writer(&mut *out, &obj).map_err(|e| e.to_string())?;
         return writeln!(out).map_err(|e| e.to_string());
     }
-    writeln!(out, "GBA probe: {} events, {} steps, stop={:?}", rec.events.len(), rec.stop.steps, rec.stop.reason)
-        .map_err(|e| e.to_string())?;
+    writeln!(
+        out,
+        "GBA probe: {} events, {} steps, stop={}",
+        rec.events.len(),
+        rec.stop.steps,
+        super::render::stop_reason_label(rec.stop.reason),
+    )
+    .map_err(|e| e.to_string())?;
     for e in rec.events.iter().take(32) {
         match &e.payload {
             EventPayload::Transfer { src, dst, kind, .. } => {
-                let sname = target.symbol_name(*src).unwrap_or_default();
-                let dstr = match dst {
-                    TargetAddr::Module(c) => {
-                        let dname = target.symbol_name(*c).unwrap_or_default();
-                        format!("{}:{:#x} ({dname})", c.context, c.addr)
-                    }
-                    TargetAddr::External { context, addr } => format!("ext:{context}:{addr:#x}"),
+                let sname = target.symbol_name(*src).map(|s| format!(" ({s})")).unwrap_or_default();
+                let dstr = fmt_target(target, *dst);
+                writeln!(out, "  [ep={}] {} {}:{:#x}{sname} -> {dstr}", e.epoch.0, fmt_transfer_kind(*kind), src.context, src.addr)
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::Hit { coord, regs } => {
+                let sym = target.symbol_name(*coord).map(|s| format!(" ({s})")).unwrap_or_default();
+                let reg_str = if regs.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<_> = regs.iter().map(|(r, v)| {
+                        let name = MachineTarget::GBA.bank().name(*r).unwrap_or("?");
+                        format!("{name}={v}")
+                    }).collect();
+                    format!(" [{}]", parts.join(", "))
                 };
-                writeln!(out, "  [ep={}] {kind:?} {}:{:#x} ({sname}) -> {dstr}", e.epoch.0, src.context, src.addr)
+                writeln!(out, "  [ep={}] hit {}:{:#x}{sym}{reg_str}", e.epoch.0, coord.context, coord.addr)
                     .map_err(|err| err.to_string())?;
             }
-            EventPayload::WatchHit { watched, trigger, delta, .. } => {
-                writeln!(out, "  [ep={}] watch {trigger:?} {:#x}+{} delta={delta:?}", e.epoch.0, watched.start, watched.len)
+            EventPayload::WatchHit { stop_location, watched, trigger, delta } => {
+                let delta_str = match delta {
+                    Some(d) => format!(" {}->{}", fmt_bytes_hex(&d.old_bytes), fmt_bytes_hex(&d.new_bytes)),
+                    None => String::new(),
+                };
+                writeln!(
+                    out,
+                    "  [ep={}] watch {} {:#x}+{} at {}{delta_str}",
+                    e.epoch.0,
+                    fmt_access_kind(*trigger),
+                    watched.start,
+                    watched.len,
+                    fmt_target(target, *stop_location),
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            EventPayload::Stop { location, reason } => {
+                writeln!(out, "  [ep={}] stop {} at {}", e.epoch.0, super::render::stop_reason_label(*reason), fmt_target(target, *location))
                     .map_err(|err| err.to_string())?;
             }
-            other @ (EventPayload::Hit { .. }
-            | EventPayload::RegCapture { .. }
-            | EventPayload::MemAccess { .. }
-            | EventPayload::CallSample { .. }
-            | EventPayload::VptrSample { .. }
-            | EventPayload::Snapshot { .. }
-            | EventPayload::Stop { .. }
-            | EventPayload::ProjectionOmitted { .. }
-            | EventPayload::ObjectMapped { .. }) => {
-                writeln!(out, "  [ep={}] {other:?}", e.epoch.0).map_err(|err| err.to_string())?;
+            EventPayload::RegCapture { location, regs } => {
+                let parts: Vec<_> = regs.iter().map(|(r, v)| {
+                    let name = MachineTarget::GBA.bank().name(*r).unwrap_or("?");
+                    format!("{name}={v}")
+                }).collect();
+                writeln!(out, "  [ep={}] regs at {} [{}]", e.epoch.0, fmt_target(target, *location), parts.join(", "))
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::MemAccess { coord, addr, width, kind, .. } => {
+                let op = match kind {
+                    ir_protocol::MemoryOp::Read => "read",
+                    ir_protocol::MemoryOp::Write => "write",
+                };
+                writeln!(out, "  [ep={}] {op} {width} bytes at {addr:#x} from {}:{:#x}", e.epoch.0, coord.context, coord.addr)
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::CallSample { site, callee, .. } => {
+                writeln!(out, "  [ep={}] call {}:{:#x} -> {}", e.epoch.0, site.context, site.addr, fmt_target(target, *callee))
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::VptrSample { site, receiver_addr, vptr_offset, .. } => {
+                let off = vptr_offset.map_or_else(|| "-".into(), |v| format!("{v:#x}"));
+                writeln!(out, "  [ep={}] vptr {}:{:#x} receiver={receiver_addr:#x} off={off}", e.epoch.0, site.context, site.addr)
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::Snapshot { id, state, .. } => {
+                writeln!(out, "  [ep={}] snapshot {id} at {}", e.epoch.0, fmt_target(target, state.location))
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::ProjectionOmitted { location, failure } => {
+                use ir_protocol::ProjectionFailure;
+                let reason = match failure {
+                    ProjectionFailure::MissingRegister(r) => {
+                        let name = MachineTarget::GBA.bank().name(*r).unwrap_or("?");
+                        format!("missing register {name}")
+                    }
+                    ProjectionFailure::MissingMemorySpan(s) => format!("missing memory {:#x}+{}", s.start, s.len),
+                    ProjectionFailure::InvalidAddress(a) => format!("invalid address {a:#x}"),
+                    ProjectionFailure::CaptureTooLarge => "capture too large".into(),
+                };
+                writeln!(out, "  [ep={}] projection omitted at {}: {reason}", e.epoch.0, fmt_target(target, *location))
+                    .map_err(|err| err.to_string())?;
+            }
+            EventPayload::ObjectMapped { object } => {
+                let name = object.name.as_deref().unwrap_or("<unnamed>");
+                writeln!(out, "  [ep={}] mapped {name} at {:#x}", e.epoch.0, object.runtime_base)
+                    .map_err(|err| err.to_string())?;
             }
         }
     }
@@ -575,7 +702,13 @@ pub(super) fn run_diverge(
     let (mut proc, max_steps) = open_adapter(target, session_args)?;
     let machine = proc.machine();
     for spec in &specs {
-        machine.install(spec.clone()).map_err(|e| format!("installing {:?}: {e}", spec.trigger))?;
+        let trigger = match spec.trigger {
+            Trigger::Exec(c) => format!("exec {}:{:#x}", c.context, c.addr),
+            Trigger::CallBoundary(c) => format!("call {}:{:#x}", c.context, c.addr),
+            Trigger::Transfer { at, kind } => format!("{} {}:{:#x}", fmt_transfer_kind(kind), at.context, at.addr),
+            Trigger::MemAccess { span, access } => format!("watch {} {:#x}+{}", fmt_access_kind(access), span.start, span.len),
+        };
+        machine.install(spec.clone()).map_err(|e| format!("installing {trigger}: {e}"))?;
     }
     let delta_a = StateDelta {
         inputs: BTreeMap::from([(PRIMARY_INPUT_PORT, mask_a)]),
@@ -591,27 +724,39 @@ pub(super) fn run_diverge(
     if format == Format::Json {
         let val = match outcome {
             Comparison::Equal => json!({ "status": "NoDivergence", "keys_a": mask_a, "keys_b": mask_b, "steps": max_steps }),
-            Comparison::Inconclusive(reason) => json!({
-                "status": "Inconclusive",
-                "truncated": format!("{reason:?}"),
-                "keys_a": mask_a,
-                "keys_b": mask_b,
-                "steps": max_steps,
-            }),
+            Comparison::Inconclusive(reason) => {
+                let reason = match reason {
+                    ir_protocol::TruncationReason::StepLimit => "step_limit",
+                    ir_protocol::TruncationReason::EventLimit => "event_limit",
+                };
+                json!({
+                    "status": "Inconclusive",
+                    "truncated": reason,
+                    "keys_a": mask_a,
+                    "keys_b": mask_b,
+                    "steps": max_steps,
+                })
+            }
             Comparison::Diverged(d) => {
-                let loc_sym = match d.location {
-                    TargetAddr::Module(c) => target.symbol_name(c),
-                    TargetAddr::External { .. } => None,
+                let (loc_json, loc_sym) = match d.location {
+                    TargetAddr::Module(c) => (
+                        json!({"kind":"Module","context":c.context,"addr":c.addr,"addr_hex":format!("{:#x}", c.addr)}),
+                        target.symbol_name(c),
+                    ),
+                    TargetAddr::External { context, addr } => (
+                        json!({"kind":"External","context":context,"addr":addr,"addr_hex":format!("{addr:#x}")}),
+                        None,
+                    ),
                 };
                 json!({
                     "status": "Divergence",
                     "keys_a": mask_a,
                     "keys_b": mask_b,
-                    "kind": format!("{:?}", d.kind),
+                    "kind": fmt_divergence_kind(d.kind),
                     "index": d.index,
                     "epoch_a": d.epoch_a.map(|e| e.0),
                     "epoch_b": d.epoch_b.map(|e| e.0),
-                    "location": format!("{:?}", d.location),
+                    "location": loc_json,
                     "symbol": loc_sym,
                 })
             }
@@ -622,13 +767,18 @@ pub(super) fn run_diverge(
 
     match outcome {
         Comparison::Equal => writeln!(out, "No divergence (keys_a={mask_a:#x} vs keys_b={mask_b:#x}, steps={max_steps})"),
-        Comparison::Inconclusive(reason) => writeln!(out, "No divergence within {max_steps} steps ({reason:?}; keys_a={mask_a:#x} vs keys_b={mask_b:#x})"),
-        Comparison::Diverged(d) => {
-            let loc = match d.location {
-                TargetAddr::Module(c) => format!("{}:{:#x} ({})", c.context, c.addr, target.symbol_name(c).unwrap_or_default()),
-                TargetAddr::External { context, addr } => format!("ext:{context}:{addr:#x}"),
+        Comparison::Inconclusive(reason) => {
+            let label = match reason {
+                ir_protocol::TruncationReason::StepLimit => "step limit",
+                ir_protocol::TruncationReason::EventLimit => "event limit",
             };
-            writeln!(out, "Divergence [{:?}] at event #{} ({loc}) ep_a={:?} ep_b={:?}", d.kind, d.index, d.epoch_a.map(|e| e.0), d.epoch_b.map(|e| e.0))
+            writeln!(out, "No divergence within {max_steps} steps ({label}; keys_a={mask_a:#x} vs keys_b={mask_b:#x})")
+        }
+        Comparison::Diverged(d) => {
+            let loc = fmt_target(target, d.location);
+            let ea = d.epoch_a.map_or_else(|| "-".into(), |e| e.0.to_string());
+            let eb = d.epoch_b.map_or_else(|| "-".into(), |e| e.0.to_string());
+            writeln!(out, "Divergence [{}] at event #{} ({loc}) ep_a={ea} ep_b={eb}", fmt_divergence_kind(d.kind), d.index)
         }
     }
     .map_err(|e| e.to_string())
@@ -689,7 +839,7 @@ pub(super) fn run_diff(
     diff_args: GbaDiffArgs,
     format: Format,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<std::process::ExitCode, String> {
     let entry = match (diff_args.symbol.as_deref(), diff_args.entry.as_deref()) {
         (Some(sym), None) => target.symbol_addr(sym)?,
         (None, Some(hex)) => {
@@ -745,7 +895,12 @@ pub(super) fn run_diff(
         let _ = machine.remove(hit);
         let _ = machine.drain_events();
         if stop.reason != StopReason::ProbeHit(hit) {
-            return Err(format!("target entry {}:{:#x} was not reached within {max_steps} steps (stop={:?})", entry.context, entry.addr, stop.reason));
+            return Err(format!(
+                "target entry {}:{:#x} was not reached within {max_steps} steps (stop={})",
+                entry.context,
+                entry.addr,
+                super::render::stop_reason_label(stop.reason),
+            ));
         }
         if !reg_overrides.is_empty() {
             machine.apply(&StateDelta { regs: reg_overrides, ..StateDelta::default() }).map_err(|e| e.to_string())?;
@@ -802,9 +957,10 @@ pub(super) fn run_diff(
     .map_err(|e| e.to_string())?;
 
     super::render::write_diff_with(
-        &super::DiffRun { arch: MachineTarget::GBA, report },
+        &super::DiffRun { arch: MachineTarget::GBA, report: report.clone() },
         &|at| target.symbol_offset(at),
         format,
         out,
-    )
+    )?;
+    Ok(super::render::diff_exit_code(&report))
 }

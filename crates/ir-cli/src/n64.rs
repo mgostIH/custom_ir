@@ -53,9 +53,9 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --specialize [REG=VAL] [--closed-image] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
-/// The full `custom-ir n64` usage, including the shared index flags.
+/// The `custom-ir n64` usage. Shared indexing flags live in `custom-ir inspect --help`.
 pub fn usage(out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "{USAGE}\n{}", driver::USAGE)
+    writeln!(out, "{USAGE}\nFor shared indexing flags (--index-all, --project, ...), see `custom-ir inspect --help`.")
 }
 
 enum Boot {
@@ -558,7 +558,7 @@ pub fn run(
                 if machine { usage(err)?; } else { usage(out)?; }
                 return Ok(());
             }
-            _ => return Err(USAGE.into()),
+            _ => return Err(format!("unknown option {:?}", a.to_string_lossy()).into()),
         }
     }
     let mut limits = discovery_limits(max_functions, index.index_out.is_some());
@@ -972,15 +972,12 @@ mod tests {
         assert_eq!(cli(&["-h"])?.0, text);
         for token in ["--n64", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
             "--view", "--mem2reg", "--slice", "--slice-only", "--max-functions",
-            "--index-private-stack-values", "--query-index", "--who-touches", "--global-struct",
-            "--index-seed-parameter-tables",
-            "--callers", "--callees", "--reads-only", "--writes-only", "--offset", "--include-possible",
-            "--all-witnesses", "--witness-limit", "--project", "--index-out", "--index-all",
-            "--top-globals", "--stats", "--profile-out", "START..END", "NAME", "+0x",
-            "--summary-only", "--find", "--function", "--failures",
+            "--index-seed-parameter-tables", "--project", "--index-all",
+            "START..END", "NAME", "--summary-only", "custom-ir inspect --help",
         ] {
             assert!(text.contains(token), "missing {token}: {text}");
         }
+        assert!(!text.contains("--index-private-stack-values"), "duplicated driver::USAGE should be removed: {text}");
         Ok(())
     }
 
@@ -1453,7 +1450,7 @@ mod tests {
         assert_eq!(rows, plain_rows);
         assert_eq!(
             cli(&["--help", "--format", "dossier"])?,
-            (String::new(), format!("{USAGE}\n{}\n", driver::USAGE)),
+            (String::new(), format!("{USAGE}\nFor shared indexing flags (--index-all, --project, ...), see `custom-ir inspect --help`.\n")),
         );
         Ok(())
     }

@@ -5,7 +5,8 @@ use arch_common::registers::gba::{C, LR, N, PC, SP, T, THUMB, V, Z};
 use super::{cli, demo, load};
 
 pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Result<()> {
-    let (mut elf, mut rom, mut symbol, mut address, mut mode, mut demo, mut checkout) = (None, None, None, None, None, None, None);
+    let (mut elf, mut pe, mut n64, mut rom, mut symbol, mut address, mut mode, mut demo, mut checkout) =
+        (None, None, None, None, None, None, None, None, None);
     let mut real_dir = None;
     let mut args = args.iter().map(AsRef::as_ref).peekable();
     let mut seen = BTreeSet::new();
@@ -17,27 +18,59 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             "--real" => real_dir = crate::image_bytes::optional_path(&mut args)?.map(Path::new),
             "--format" if matches!(value()?, "json" | "text") => (),
             "--format" => return Err("--format expects text or json".into()),
-            "--elf" => elf = Some(Path::new(value()?)), "--rom" => rom = Some(Path::new(value()?)),
+            "--elf" => elf = Some(Path::new(value()?)),
+            "--pe" => pe = Some(Path::new(value()?)),
+            "--n64" => n64 = Some(Path::new(value()?)),
+            "--rom" => rom = Some(Path::new(value()?)),
             "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::guest_entry(value()?)?),
             "--mode" => mode = Some(cli::gba_mode(value()?)?), "--demo" => demo = Some(value()?),
             "--checkout" => checkout = Some(Path::new(crate::image_bytes::checkout_path(&mut args)?)),
             _ => return Err(format!("{flag} does not apply to a scaffold (no proof is run)").into()),
         }
     }
-    let (address, mode) = match (&elf, &rom, address, mode) {
-        (Some(_), None, Some(sel), None) => (Some(sel), None),
+    let (address, mode) = match (&elf, &pe, &n64, &rom, address, mode) {
+        (Some(_), None, None, None, Some(sel), None)
+        | (None, Some(_), None, None, Some(sel), None)
+        | (None, None, Some(_), None, Some(sel), None) => (Some(sel), None),
         _ => {
             let (site, resolved_mode) = cli::resolve_entry(address, mode)?;
             (site.map(|s| s.selector()), resolved_mode)
         }
     };
-    if let (None, Some(e), None, target_sym, target_addr) = (demo, elf, rom, symbol, address)
+    if let (None, Some(e), None, None, None, target_sym, target_addr) = (demo, elf, pe, n64, rom, symbol, address)
         && !seen.contains("--real")
         && checkout.is_none()
         && mode.is_none()
         && target_sym.is_some() != target_addr.is_some()
     {
+        if target_addr.is_some_and(|sel| sel.context.is_some_and(|c| c != arch_common::registers::x86::LONG.0)) {
+            return Err("--elf entry context must be omitted or match x86-64 long mode".into());
+        }
         return scaffold_x86_elf(e, target_sym, target_addr.map(|s| s.pc), out);
+    }
+    if let (None, None, Some(p), None, None, target_sym, target_addr) = (demo, elf, pe, n64, rom, symbol, address)
+        && !seen.contains("--real")
+        && checkout.is_none()
+        && mode.is_none()
+        && target_sym.is_some() != target_addr.is_some()
+    {
+        if target_addr.is_some_and(|sel| sel.context.is_some_and(|c| c != arch_common::registers::x86::LONG.0)) {
+            return Err("--pe entry context must be omitted or match x86-64 long mode".into());
+        }
+        return scaffold_win64_pe(p, target_sym, target_addr.map(|s| s.pc), out);
+    }
+    if let (None, None, None, Some(r), None, None, Some(target_addr)) = (demo, elf, pe, n64, rom, symbol, address)
+        && !seen.contains("--real")
+        && checkout.is_none()
+        && mode.is_none()
+    {
+        if target_addr.context.is_some_and(|c| c != arch_common::registers::mips::MIPS.0) {
+            return Err("--n64 entry context must be omitted or match MIPS context".into());
+        }
+        return scaffold_n64(r, target_addr.pc, out);
+    }
+    if pe.is_some() || n64.is_some() {
+        return Err("--scaffold-contract requires --pe with one --symbol/--entry or --n64 with --entry (without conflicting source flags)".into());
     }
     let address = address
         .map(|sel| ir_index::GuestSite::resolve(&arch_common::abi::AAPCS, sel))
@@ -71,7 +104,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             raw_elf = load::read_elf(e)?; raw_rom = load::read_rom(r)?;
             (raw_elf.as_slice(), raw_rom.as_slice())
         }
-        _ => return Err("--scaffold-contract requires --real [DIR] --symbol NAME, --demo NAME [--real], paired --elf/--rom with one --symbol/--entry, or x86-64 --elf with one --symbol/--entry".into()),
+        _ => return Err("--scaffold-contract requires --real [DIR] --symbol NAME, --demo NAME [--real], paired --elf/--rom with one --symbol/--entry, x86-64 --elf or --pe with one --symbol/--entry, or --n64 with --entry".into()),
     };
     let elf = gba_image::parse_elf(elf_bytes)?;
     let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;
@@ -110,9 +143,9 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
         registers.push(json!({"id":r.0,"init":{"fixed":format!("{value:#x}:bv{width}")}}));
     }
     for r in [N, Z, C, V] { registers.push(json!({"id":r.0,"init":{"range":{"width":1,"lo":0,"hi":1}}})); }
-    let contract = json!({"registers":registers,"regions":regions,"binary_args":[],"spec_args":[{"register":0}],
-        "outputs":[{"binary":{"register":0},"spec":{"return":0}}],"preserved":[4,5,6,7,8,9,10,11,13],
-        "binary_exit":{"indirect":{"address":"0x03007e00","mode":if thumb {"thumb"} else {"arm"}}},"binary_bus":"gba","spec_bus":"flat"});
+    let contract = json!({"registers":registers,"regions":regions,"binary_args":[],"spec_args":[{"register":"r0"}],
+        "outputs":[{"binary":{"register":"r0"},"spec":{"return":0}}],"preserved":["r4","r5","r6","r7","r8","r9","r10","r11","sp"],
+        "binary_exit":"machine_return","binary_bus":"gba","spec_bus":"flat"});
     serde_json::to_writer_pretty(&mut *out, &contract)?;
     writeln!(out)?;
     Ok(())
@@ -172,6 +205,108 @@ fn scaffold_x86_elf(
         "spec_bus": "flat"
     });
     let _ = entry;
+    serde_json::to_writer_pretty(&mut *out, &contract)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn scaffold_win64_pe(
+    path: &Path,
+    symbol: Option<&str>,
+    entry_pc: Option<u64>,
+    out: &mut impl Write,
+) -> super::Result<()> {
+    let raw = load::read_elf(path)?;
+    let image = ir_image::pe::Executable::load(&raw, None)?;
+    let _entry = match (symbol, entry_pc) {
+        (Some(name), None) => crate::inspect::executable::pe_symbol(&image, name)?,
+        (None, Some(pc)) => {
+            let at = ir_core::provenance::Address { context: arch_common::registers::x86::LONG, pc };
+            if image.extent(at).is_none() {
+                return Err(format!("Win64 PE entry {pc:#x} has no executable function extent").into());
+            }
+            at
+        }
+        _ => return Err("select a single Win64 PE scaffold entry".into()),
+    };
+    let bank = &arch_common::registers::x86::BANK;
+    let reg_name = |r| bank.name(r).unwrap_or("rax");
+    let mut registers = vec![
+        // Win64 ABI guarantees rsp % 16 == 8 on function entry (return slot at [rsp..rsp+8]).
+        json!({"id": "rsp", "init": {"fixed": "0x7ff8:bv64"}}),
+    ];
+    for name in ["rcx", "rdx", "r8", "r9", "rax"] {
+        registers.push(json!({"id": name, "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}));
+    }
+    let preserved: Vec<_> = arch_common::abi::WIN64
+        .callee_saved
+        .iter()
+        .copied()
+        .filter(|&r| r.0 < 16 && r != arch_common::abi::WIN64.stack_pointer)
+        .map(reg_name)
+        .collect();
+    // Contiguous 40-byte ABI stack window: 8-byte return slot [rsp..rsp+8] + 32-byte home space [rsp+8..rsp+40].
+    let regions = json!([
+        {"kind": "ram", "base": {"entry_sp": 0}, "bytes": [{"fill": {"count": 40, "value": 0, "free": 255}}]},
+    ]);
+    let contract = json!({
+        "registers": registers,
+        "regions": regions,
+        "binary_args": [],
+        "spec_args": [{"register": "rcx"}],
+        "outputs": [{"binary": {"register": "rax"}, "spec": {"return": 0}}],
+        "preserved": preserved,
+        "binary_exit": "machine_return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    });
+    serde_json::to_writer_pretty(&mut *out, &contract)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn scaffold_n64(
+    path: &Path,
+    entry_pc: u64,
+    out: &mut impl Write,
+) -> super::Result<()> {
+    let rom = ir_core::io::read_file(path, ir_image::n64::MAX_ROM_BYTES)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let image = ir_image::n64::Image::parse(rom)?;
+    let resolved = ir_index::GuestCodePc::resolve(
+        &arch_common::abi::O32,
+        ir_index::overlay::PcSelector {
+            pc: entry_pc,
+            context: Some(arch_common::registers::mips::MIPS.0),
+        },
+    )?;
+    if !image.kernel_range().contains(&resolved.address().pc) {
+        return Err(format!("N64 entry {:#x} lies outside the mapped boot payload", resolved.address().pc).into());
+    }
+    let mut registers = Vec::new();
+    for name in ["$a0", "$a1", "$a2", "$a3", "$v0", "$ra"] {
+        registers.push(json!({"id": name, "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}));
+    }
+    registers.push(json!({"id": "$sp", "init": {"fixed": "0xffffffff803ffff0:bv64"}}));
+    let bank = &arch_common::registers::mips::BANK;
+    let preserved: Vec<_> = arch_common::abi::O32
+        .callee_saved
+        .iter()
+        .copied()
+        .filter(|&r| r != arch_common::abi::O32.stack_pointer)
+        .filter_map(|r| bank.name(r))
+        .collect();
+    let contract = json!({
+        "registers": registers,
+        "regions": [],
+        "binary_args": [],
+        "spec_args": [{"register": "$a0"}],
+        "outputs": [{"binary": {"register": "$v0"}, "spec": {"return": 0}}],
+        "preserved": preserved,
+        "binary_exit": "machine_return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    });
     serde_json::to_writer_pretty(&mut *out, &contract)?;
     writeln!(out)?;
     Ok(())

@@ -33,7 +33,7 @@ mod startup;
 pub(super) use startup::run;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH])] [--max-output-bytes N]
+Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH] | --rom PATH)] [--max-output-bytes N]
                      [--project PATH] [--assume-default-mxcsr] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
                      [--allow-live-runtime]
 
@@ -53,8 +53,11 @@ file-backed bodies are forbidden. These analysis tools accept no filesystem path
 an ELF, PE, GBA or N64 startup image. N64 immutable-boot-ranges require inspection.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 runtime_plan_probes uses only a startup --index and does not run an executable.
+--assume-default-mxcsr binds the startup Receipt v5 session policy only; per-call tools
+(check_*, proof_compare, decompile_pseudo, eval_*) still require explicit assume_default_mxcsr: true.
 --allow-live-runtime executes the startup --elf as a real Linux x86-64 OS process
-with supplied arguments. This is not a filesystem sandbox. Trust the executable and arguments.
+(with supplied arguments) or boots the startup --rom / --real cartridge under ir-mgba-adapter.
+This is not a filesystem sandbox. Trust the executable and arguments.
 Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
@@ -75,7 +78,8 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 #[allow(clippy::too_many_arguments)]
 fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project_data: Option<&Project>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, cap: usize,
 ) -> Result<(), String> {
     let mut sessions = crate::runtime::session::SessionManager::new();
     let mut line = Vec::new();
@@ -92,7 +96,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, active, bound, project_data, overlay, trace, live, &mut sessions, cap)
+            respond(content, active, bound, project_data, overlay, trace, live, gba_rom, &mut sessions, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -198,7 +202,7 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
 fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
-    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
@@ -236,9 +240,10 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(schema::tools(&StartupCapabilities {
-            indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(), live: live.is_some(),
+            indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(),
+            live: live.is_some() || gba_rom.is_some(), live_linux: live.is_some(),
         })),
-        "tools/call" => call(params, active, bound, project, overlay, trace, live, sessions, cap),
+        "tools/call" => call(params, active, bound, project, overlay, trace, live, gba_rom, sessions, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -345,6 +350,7 @@ struct ToolContext<'a, 'guest, 'elf> {
     overlay: &'a mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
     live: Option<crate::runtime::LiveImage<'a>>,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'a>>,
     sessions: &'a mut crate::runtime::session::SessionManager,
     cap: usize,
     out: Bounded,
@@ -356,7 +362,7 @@ struct ToolContext<'a, 'guest, 'elf> {
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
-    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
     let spec = registry::specs().iter().find(|spec| spec.name == name);
@@ -367,7 +373,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
-    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, sessions, cap, out: Bounded::new(cap),
+    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, sessions, cap, out: Bounded::new(cap),
         query_error: false, index_metadata };
     let result = spec.invoke(arguments, &mut context)?;
     let ToolContext { active, mut out, query_error, index_metadata, .. } = context;

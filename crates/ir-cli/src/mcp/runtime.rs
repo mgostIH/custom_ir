@@ -52,38 +52,43 @@ fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_
     }))
 }
 
+fn live_session(arguments: &Value, context: &ToolContext<'_, '_, '_>) -> Result<(), InvalidParams> {
+    reject_null(arguments)?;
+    context.spec.live_session(context.live, context.gba_rom)
+}
+
 pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let linux = live(&arguments, context)?;
+    live_session(&arguments, context)?;
     if context.cap < 256 {
         return Err(invalid("runtime_session_start requires --max-output-bytes >= 256 so session_id cannot be truncated"));
     }
     let req: runtime::session::StartRequest = parse(arguments)?;
-    let res = context.sessions.start(Some(linux), None, req);
+    let res = context.sessions.start(context.live, context.gba_rom, req);
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let _ = live(&arguments, context)?;
+    live_session(&arguments, context)?;
     let req: runtime::session::InspectRequest = parse(arguments)?;
     let res = context.sessions.inspect(req);
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let _ = live(&arguments, context)?;
+    live_session(&arguments, context)?;
     let res = context.sessions.control_json(arguments);
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let _ = live(&arguments, context)?;
+    live_session(&arguments, context)?;
     let req: runtime::session::CloseRequest = parse(arguments)?;
     let res = context.sessions.close(req.session_id);
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_extract_observations(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let _ = live(&arguments, context)?;
+    live_session(&arguments, context)?;
     let req: runtime::session::ExtractRequest = parse(arguments)?;
     let res = context.sessions.extract_observations(req);
     emit_json(res, context)

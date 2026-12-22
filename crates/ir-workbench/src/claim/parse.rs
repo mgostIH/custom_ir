@@ -85,6 +85,16 @@ fn register_digits(text: &str) -> Option<&str> {
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn x86_subreg_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "eax" => "rax", "ebx" => "rbx", "ecx" => "rcx", "edx" => "rdx",
+        "esi" => "rsi", "edi" => "rdi", "ebp" => "rbp", "esp" => "rsp",
+        "r8d" => "r8", "r9d" => "r9", "r10d" => "r10", "r11d" => "r11",
+        "r12d" => "r12", "r13d" => "r13", "r14d" => "r14", "r15d" => "r15",
+        _ => return None,
+    })
+}
+
 /// A register as a query names it: `regN`, or with `--real` a GBA name (`r0`..`r12`,
 /// `sp`, `lr`, `pc`, `n`, `z`, `c`, `v`, `t`).
 pub fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> {
@@ -105,8 +115,16 @@ pub fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> 
             .map(|r| r.id)
     };
     match arch {
-        Some(lifter) => named(lifter)
-            .ok_or_else(|| format!("unknown register {text:?} for this architecture; expected regN or an ABI name")),
+        Some(lifter) => named(lifter).ok_or_else(|| {
+            if let Some(full) = x86_subreg_hint(text)
+                && named(lifter).is_none()
+                && (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).any(|r| r.name == full)
+            {
+                format!("unknown register {text:?} (x86-64 tracks architectural 64-bit registers); did you mean {full:?}?")
+            } else {
+                format!("unknown register {text:?} for this architecture; expected regN or an ABI name")
+            }
+        }),
         None if named(&Gba).is_some() => Err(format!("register name {text:?} needs --real (with --ir write regN)")),
         None => Err(format!("unknown register {text:?}: expected regN")),
     }
@@ -338,4 +356,18 @@ pub fn parameter(f: &Function, names: &Names, key: &str) -> Option<usize> {
         *names.values.get(key)?
     };
     f.params.iter().position(|p| p.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_subregister_gives_64bit_hint() {
+        let lifter = arch_x86::X86;
+        let err = register("eax", Some(&lifter)).expect_err("32-bit subreg");
+        assert!(err.contains("did you mean \"rax\"?"), "{err}");
+        let err_d = register("r8d", Some(&lifter)).expect_err("r8d subreg");
+        assert!(err_d.contains("did you mean \"r8\"?"), "{err_d}");
+    }
 }

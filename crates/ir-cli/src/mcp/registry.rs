@@ -12,6 +12,7 @@ pub(super) enum Capability {
     RequiresTarget,
     RequiresWritableOverlay,
     RequiresLiveRuntime,
+    RequiresLiveLinux,
 }
 use Capability::*;
 
@@ -20,6 +21,7 @@ pub(super) struct StartupCapabilities {
     pub targeted: bool,
     pub writable: bool,
     pub live: bool,
+    pub live_linux: bool,
 }
 
 impl StartupCapabilities {
@@ -29,6 +31,7 @@ impl StartupCapabilities {
             RequiresTarget => self.targeted,
             RequiresWritableOverlay => self.writable,
             RequiresLiveRuntime => self.live,
+            RequiresLiveLinux => self.live_linux,
         }
     }
 }
@@ -99,7 +102,16 @@ impl ToolSpec {
     }
 
     pub fn live<'a>(&self, live: Option<LiveImage<'a>>) -> Result<LiveImage<'a>, InvalidParams> {
-        self.require(RequiresLiveRuntime, live).ok_or_else(|| invalid(TargetBindError::LiveRuntimeRequired.to_string()))
+        self.require(RequiresLiveLinux, live).ok_or_else(|| invalid(TargetBindError::LiveRuntimeRequired.to_string()))
+    }
+
+    pub fn live_session(&self, live: Option<LiveImage<'_>>, gba_rom: Option<crate::runtime::GbaLiveImage<'_>>) -> Result<(), InvalidParams> {
+        assert!(self.capabilities.contains(&RequiresLiveRuntime), "{} uses an undeclared startup requirement", self.name);
+        if live.is_some() || gba_rom.is_some() {
+            Ok(())
+        } else {
+            Err(invalid("live runtime session requires --elf, --rom, or --real with --allow-live-runtime at startup"))
+        }
     }
 }
 
@@ -157,6 +169,7 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         check_tool!(check_bounds, Bounds, "Check bounds and known bits: query is BLOCK:OPERAND. return:REG joins every return."),
         check_tool!(check_assert, Assert, "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
         check_tool!(check_depends_on, DependsOn, "Check dependence: query is BLOCK:OPERAND:INPUT."),
+        check_tool!(check_sink, Sink, "Check sink reachability: query is trap, device, indirect, or block:bbN."),
         tool!(annotate_symbol, |args, ctx| overlay::write(overlay::Edit::Annotate, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(define_struct, |args, ctx| overlay::write(overlay::Edit::Define, args, ctx))
@@ -164,9 +177,9 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(add_site_note, |args, ctx| overlay::write(overlay::Edit::Note, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(runtime_plan_probes, runtime::runtime_plan_probes).requires(&[RequiresIndex]).startup_only(),
-        tool!(runtime_probe, runtime::runtime_probe).requires(&[RequiresLiveRuntime]).startup_only(),
-        tool!(runtime_diff_exec, runtime::runtime_diff_exec).requires(&[RequiresLiveRuntime]).startup_only(),
-        tool!(runtime_diverge, runtime::runtime_diverge).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(runtime_probe, runtime::runtime_probe).requires(&[RequiresLiveLinux]).startup_only(),
+        tool!(runtime_diff_exec, runtime::runtime_diff_exec).requires(&[RequiresLiveLinux]).startup_only(),
+        tool!(runtime_diverge, runtime::runtime_diverge).requires(&[RequiresLiveLinux]).startup_only(),
         tool!(runtime_session_start, runtime::runtime_session_start).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_inspect, runtime::runtime_session_inspect).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_control, runtime::runtime_session_control).requires(&[RequiresLiveRuntime]).startup_only(),
@@ -188,7 +201,7 @@ mod tests {
     #[test]
     fn registry_is_complete() {
         let mut names = BTreeSet::new();
-        let all = StartupCapabilities { indexed: true, targeted: true, writable: true, live: true };
+        let all = StartupCapabilities { indexed: true, targeted: true, writable: true, live: true, live_linux: true };
         let listed = schema::tools(&all);
         let listed = listed["tools"].as_array().expect("tool definitions");
         assert_eq!(listed.len(), specs().len());
@@ -209,7 +222,7 @@ mod tests {
         let mut sessions = crate::runtime::session::SessionManager::new();
         let mut call = |name, arguments| {
             let request = json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}});
-            respond(request.to_string().as_bytes(), &mut None, None, None, &mut overlay, None, None, &mut sessions, 4096)
+            respond(request.to_string().as_bytes(), &mut None, None, None, &mut overlay, None, None, None, &mut sessions, 4096)
                 .expect("JSON-RPC response")
         };
         let no_index = "no active index; use --index at startup";

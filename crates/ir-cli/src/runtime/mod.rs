@@ -35,7 +35,7 @@ pub(crate) mod session {
     pub(crate) struct ExtractRequest;
     impl SessionManager {
         pub(crate) fn new() -> Self { Self }
-        pub(crate) fn start(&mut self, _l: Option<crate::runtime::LiveImage<'_>>, _g: Option<&std::path::Path>, _r: StartRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn start(&mut self, _l: Option<crate::runtime::LiveImage<'_>>, _g: Option<crate::runtime::GbaLiveImage<'_>>, _r: StartRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn control_json(&mut self, _v: Value) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn close(&mut self, _id: u64) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
@@ -98,6 +98,13 @@ pub(crate) struct LiveImage<'a> {
     pub path: &'a Path,
     pub elf: &'a elf::Executable,
     pub target: ExecutionTarget<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GbaLiveImage<'a> {
+    pub path: &'a Path,
+    pub sha1: [u8; 20],
+    pub len: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -273,12 +280,16 @@ fn run_plan(mut args: std::iter::Peekable<impl Iterator<Item = String>>, out: &m
     write_plan(&mut session, options, format.unwrap_or_default(), out)
 }
 
-pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
+pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::process::ExitCode, String> {
+    use std::process::ExitCode;
     let mut args = args.into_iter().peekable();
     let command = args.next().ok_or(USAGE)?;
-    if args.peek().is_some_and(|s| s == "--help" || s == "-h") { return writeln!(out, "{USAGE}").map_err(|e| e.to_string()); }
+    if args.peek().is_some_and(|s| s == "--help" || s == "-h") {
+        writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == "plan" {
-        return run_plan(args, out);
+        return run_plan(args, out).map(|()| ExitCode::SUCCESS);
     }
     let observing = matches!(command.as_str(), "probe" | "diverge");
     if !observing && command != "diff-exec" { return Err(format!("unknown runtime command {command}\n{USAGE}")); }
@@ -394,11 +405,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let mut index = index.map(WorkspaceSession::open).transpose()?;
             let format = format.unwrap_or(Format::Text);
             return match command.as_str() {
-                "probe" => gba::run_probe(&target, &session_args, index.as_mut(), observe, trace_out.as_deref(), format, out),
+                "probe" => gba::run_probe(&target, &session_args, index.as_mut(), observe, trace_out.as_deref(), format, out)
+                    .map(|()| ExitCode::SUCCESS),
                 "diverge" => {
                     let ka = keys_a.ok_or("GBA diverge requires --keys-a MASK")?;
                     let kb = keys_b.ok_or("GBA diverge requires --keys-b MASK")?;
                     gba::run_diverge(&target, &session_args, index.as_mut(), observe, &ka, &kb, format, out)
+                        .map(|()| ExitCode::SUCCESS)
                 }
                 "diff-exec" => gba::run_diff(
                     &target,
@@ -440,16 +453,16 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
                 writeln!(file, "{text}").map_err(|e| e.to_string())?;
             }
-            write_probe(&report, &elf, format, out)
+            write_probe(&report, &elf, format, out).map(|()| ExitCode::SUCCESS)
         }
         "diff-exec" => {
             diff_args.args = target_args;
-            write_diff(&diff(image, diff_args, adapter.as_deref())?, &elf, format, out)
+            write_diff(&diff(image, diff_args, adapter.as_deref())?, &elf, format, out).map(|()| ExitCode::SUCCESS)
         }
         _ => {
             let second_args = second_args.expect("validated run arguments");
             let report = diverge(image, index.as_mut(), observe, &target_args, &second_args, adapter.as_deref())?;
-            write_divergence(&report, &elf, format, out)
+            write_divergence(&report, &elf, format, out).map(|()| ExitCode::SUCCESS)
         }
     }
 }

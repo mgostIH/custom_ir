@@ -996,3 +996,33 @@ fn numeric_check_targets_and_bounded_challenges_match_cli() {
     }
     mcp.finish();
 }
+
+#[test]
+fn check_sink_parity_missing_query_and_typed_proof_compare_schema() {
+    let dir = TempDir::new();
+    let elf_path = dir.join("sink.elf");
+    fs::write(&elf_path, eval_elf::image()).expect("ELF fixture");
+    let elf = path_text(&elf_path);
+    let mut mcp = Client::start(&["--elf", elf]);
+    let listed = mcp.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|t| t["name"] == "check_sink"), "check_sink missing");
+    let compare = tools.iter().find(|t| t["name"] == "proof_compare").expect("proof_compare");
+    assert_eq!(compare["inputSchema"]["properties"]["left"]["additionalProperties"], false);
+    assert_eq!(compare["inputSchema"]["properties"]["right"]["additionalProperties"], false);
+    assert_eq!(compare["inputSchema"]["properties"]["options"]["additionalProperties"], false);
+
+    // Omitting query reports a clear missing-field error instead of selector validation text.
+    for tool in ["check_reach", "check_bounds", "check_assert", "check_depends_on", "check_sink"] {
+        let reply = mcp.request("tools/call", json!({"name": tool, "arguments": {"target": "masked_result"}}));
+        assert_eq!(reply["error"]["code"], -32602, "{tool}: {reply}");
+        let msg = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("missing required field 'query'"), "{tool}: {msg}");
+    }
+
+    // Exact CLI == MCP parity for check_sink.
+    let cli = cli_output(&["check", "--elf", elf, "--symbol", "masked_result", "--sink", "indirect", "--private-stack", "--format", "json"]);
+    let body = mcp.tool("check_sink", json!({"target": "masked_result", "query": "indirect", "private_stack": true, "format": "json"}), false);
+    assert_tool_bytes(&body, &cli);
+    mcp.finish();
+}

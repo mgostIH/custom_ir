@@ -58,7 +58,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     };
     let mut record = options.json.then(|| evidence::header(&options));
     let mut decision = evidence::VerificationResult::default();
-    let required = options.exact_total;
+    let required = options.require_total;
     let result = if record.is_some() {
         execute(options, &mut std::io::sink(), &mut record, &mut decision)
     } else {
@@ -75,13 +75,20 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         writeln!(out)?;
     }
     let status = result?;
-    Ok(
-        if required && status == Outcome::Success && !matches!(decision, evidence::VerificationResult::Total(..)) {
-            Outcome::NotProved
-        } else {
-            status
-        },
-    )
+    let satisfies = match required {
+        None => true,
+        Some(cli::RequireTotal::Closed) => {
+            matches!(&decision, evidence::VerificationResult::Total(_, premises) if premises.is_empty())
+        }
+        Some(cli::RequireTotal::Conditional) => {
+            matches!(&decision, evidence::VerificationResult::Total(..))
+        }
+    };
+    Ok(if status == Outcome::Success && !satisfies {
+        Outcome::NotProved
+    } else {
+        status
+    })
 }
 
 fn argument_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, error: Box<dyn Error>) -> Result<Outcome> {
@@ -967,7 +974,8 @@ entry:
             assert!(error.to_string().contains("conflicting image directories"), "{error}");
         }
         let contract: serde_json::Value = serde_json::from_str(&scaffold)?;
-        assert_eq!(contract["binary_exit"]["indirect"]["mode"], "thumb");
+        assert_eq!(contract["binary_exit"], "machine_return");
+        assert_eq!(contract["outputs"][0]["binary"]["register"], "r0");
         fs::remove_file(rom_path)?;
         let err = run(&[&args[..], &["--real", "--checkout", checkout]].concat())
             .expect_err("missing checkout ROM must be rejected")

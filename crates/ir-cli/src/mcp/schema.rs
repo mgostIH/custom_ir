@@ -273,7 +273,7 @@ pub(super) fn eval_call_sites(name: &str) -> Value {
 }
 
 pub(super) fn decompile_pseudo(name: &str) -> Value {
-    inspection_tool(name, "Render a function from the startup-bound guest image and active index/overlay.",
+    inspection_tool(name, "Render a function from the startup-bound guest image and active index/overlay. Startup --assume-default-mxcsr only binds Receipt v5 session policy; pass assume_default_mxcsr: true explicitly per call if desired.",
         json!({"strict": boolean(), "verbose": boolean(), "smt_prune": boolean()}), &[], true)
 }
 
@@ -341,7 +341,7 @@ pub(super) fn explain_why(name: &str) -> Value {
 }
 
 pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Value {
-    let mut check = proof_tool(name, &format!("{description} Machine queries use the immutable startup proof session. Alternatively pass inline IR instead of a function selector."),
+    let mut check = proof_tool(name, &format!("{description} Machine queries use the immutable startup proof session. Startup --assume-default-mxcsr does not auto-enable per-call checks; pass assume_default_mxcsr: true explicitly. Alternatively pass inline IR instead of a function selector."),
         json!({"ir": inline_ir(), "query": string(),
         "format": text_format(), "require_reachable": boolean(),
         "max_steps": count(DEFAULT_REPLAY_STEPS),
@@ -357,10 +357,10 @@ pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Valu
     if matches!(kind, CheckKind::Reach) {
         check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
             "description":"Include a replayed guest witness seed inline (JSON output only)."});
-    } else {
+    } else if !matches!(kind, CheckKind::Sink) {
         check["inputSchema"]["properties"]["block"] = string();
     }
-    if !matches!(kind, CheckKind::DependsOn) {
+    if matches!(kind, CheckKind::Reach | CheckKind::Bounds | CheckKind::Assert) {
         check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",
             "description":"Refine residual loop queries and return tactic outcomes inline; no output path."});
     }
@@ -555,14 +555,60 @@ pub(super) fn proof_propose(name: &str) -> Value {
 }
 
 pub(super) fn proof_compare(name: &str) -> Value {
-    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v5 callee receipts and ReplayedCounterexample vs AbstractCountermodel output.",
-        json!({"left":{"type":"object"},"right":{"type":"object"},"options":{"type":"object"}}),
+    let side = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "ir": string(),
+            "elf": string(),
+            "pe": string(),
+            "base": string(),
+            "gba_elf": string(),
+            "gba_rom": string(),
+            "mode": {"type": "string", "enum": ["arm", "thumb"]},
+            "symbol": string(),
+            "entry": string(),
+            "receipts": string(),
+        },
+        "oneOf": [
+            {"required": ["ir"], "not": {"anyOf": [{"required": ["elf"]}, {"required": ["pe"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["symbol"]}, {"required": ["entry"]}, {"required": ["base"]}, {"required": ["mode"]}, {"required": ["receipts"]}]}},
+            {"required": ["elf"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["pe"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["mode"]}]}},
+            {"required": ["pe"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["elf"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["mode"]}]}},
+            {"required": ["gba_elf", "gba_rom"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["elf"]}, {"required": ["pe"]}, {"required": ["base"]}]}}
+        ]
+    });
+    let options = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "canonical_inputs": boolean(),
+            "assume_default_mxcsr": boolean(),
+            "observe": {"type": "string", "enum": ["return", "events", "ram"]},
+            "registers": {"type": "array", "items": string()},
+            "zero_extend": {"type": "array", "items": string()},
+            "private_stack": string(),
+            "left_table": string(),
+            "right_table": string(),
+            "assert": string(),
+            "bounds": string(),
+            "reach": string(),
+            "max_blocks": {"type": "integer", "minimum": 1, "maximum": 256},
+            "axioms": string(),
+            "left_axioms": string(),
+            "right_axioms": string(),
+            "ram": {"type": "array", "items": string()},
+            "init_reg": {"type": "array", "items": string()},
+            "format": {"type": "string", "enum": ["json"]},
+        }
+    });
+    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v5 callee receipts and ReplayedCounterexample vs AbstractCountermodel output. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
+        json!({"left": side, "right": side, "options": options}),
         &["left", "right"])
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable and default colocated adapter.",
-        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0},"timeout_ms":count(MAX_TIMEOUT_MS)}),
+    tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable (--elf for linux, --rom/--real for gba) and default colocated adapter.",
+        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000)}),
         &[])
 }
 

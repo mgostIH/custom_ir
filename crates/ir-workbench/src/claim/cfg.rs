@@ -14,7 +14,8 @@ pub(super) fn query_block(
     let literal = names.and_then(|n| n.blocks.get("return")).copied();
     let exits = return_blocks(scope, returns, inlined, literal)?;
     if exits.len() != 1 {
-        return Err("ambiguous return target; select the desired bbN".to_owned());
+        let list: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
+        return Err(format!("ambiguous return target ({}); select the desired bbN", list.join(", ")));
     }
     Ok(exits[0])
 }
@@ -55,7 +56,8 @@ pub(super) fn return_blocks(
         }
     }
     if literal.is_some_and(|label| label != at || exits.len() > 1) {
-        return Err("ambiguous return target; select the desired bbN".to_owned());
+        let list: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
+        return Err(format!("ambiguous return target ({}); select the desired bbN", list.join(", ")));
     }
     Ok(exits)
 }

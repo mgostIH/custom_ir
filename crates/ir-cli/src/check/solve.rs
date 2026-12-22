@@ -47,15 +47,12 @@ pub(super) fn report_queries(
         let result = batch.check(query);
         *output.extra_work = batch.extra_work();
         let result = result?;
-        if let (Some(seed), Some(machine), CheckQuery::Reach { block }, Decision::Witnessed(claim)) =
-            (options.seed, subject.machine(), query, result.decision())
-        {
-            let payload = reach_seed(options, machine, block, &claim.witnesses()[0])?;
-            if let SeedOutput::File(path) = seed {
-                publish_seed(path, &payload)?;
+        let witness = match (options.seed, subject.machine(), query, result.decision()) {
+            (Some(_), Some(_), CheckQuery::Reach { block }, Decision::Witnessed(claim)) => {
+                Some((block, claim.witnesses()[0].clone()))
             }
-            *output.seed = Some(payload);
-        }
+            _ => None,
+        };
         if let Some(file) = &mut telemetry {
             for step in result.telemetry().steps() {
                 serde_json::to_writer(&mut *file, step).map_err(|e| e.to_string())?;
@@ -66,8 +63,23 @@ pub(super) fn report_queries(
         if options.queries.len() == 1 {
             summary = Some(result.summary());
         }
+        let record = result.into_record();
+        if let (Some(seed), Some(machine), Some((block, w))) =
+            (options.seed, subject.machine(), witness)
+        {
+            let seed_target = if *block == "return" {
+                record.get("return_block").and_then(serde_json::Value::as_str).unwrap_or(block)
+            } else {
+                block
+            };
+            let payload = reach_seed(options, machine, seed_target, &w)?;
+            if let SeedOutput::File(path) = seed {
+                publish_seed(path, &payload)?;
+            }
+            *output.seed = Some(payload);
+        }
         if let Some(rows) = output.records.as_deref_mut() {
-            rows.push(result.into_record());
+            rows.push(record);
         }
     }
     Ok((batch.outcome(), summary))

@@ -142,8 +142,9 @@ def build(binary, target, root, jobs, links, *, reusable=False, reuse=None):
                        reused_sccs=reused, reanalyzed_sccs=analyzed, misses=misses, argv=list(map(str, command)))
 
 
-def inventory(path):
+def inventory(path, expected_version=None):
     """Stream the plain gzip JSONL index. Keep context, owner and individual site identities."""
+    want = INDEX_VERSION if expected_version is None else expected_version
     states = {name: 0 for name in ('exhaustive', 'corroborated', 'open')}
     transfers = {}
     returns, counts = Counter(), Counter()
@@ -151,8 +152,8 @@ def inventory(path):
     with gzip.open(path, 'rb') as stream:
         header = json.loads(stream.readline())
         version = header['version']
-        require(header['kind'] == 'header' and type(version) is int and version == INDEX_VERSION,
-                f'{path}: invalid header (expected schema V{INDEX_VERSION}, got {version!r})')
+        require(header['kind'] == 'header' and type(version) is int and version == want,
+                f'{path}: invalid header (expected schema V{want}, got {version!r})')
         image = header['header']['semantic_contract']['sha1']
         require(len(bytes.fromhex(image)) == 20, f'{path}: invalid image identity')
         end = None
@@ -204,9 +205,9 @@ def inventory(path):
     return states, transfers, returns, counts, frozenset(failed_entries), frozenset(truncated_entries)
 
 
-def soundness(baseline, candidate):
-    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline)
-    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate)
+def soundness(baseline, candidate, baseline_version=None):
+    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, baseline_version)
+    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, INDEX_VERSION)
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
     lost, promoted = [], []
     for key, (state, targets, _) in before.items():
@@ -360,7 +361,7 @@ def certify(args):
             print('B.2', name, flush=True)
             baseline[name], a = build(args.baseline, target, out / 'baseline', args.jobs, baseline)
             candidate[name], b = build(args.candidate, target, out / 'candidate', args.jobs, candidate)
-            check = soundness(baseline[name], candidate[name])
+            check = soundness(baseline[name], candidate[name], args.baseline_version)
             archive, cold = build(args.candidate, target, out / 'cold', args.jobs, candidate, reusable=True)
             _, warm = build(args.candidate, target, out / 'warm', args.jobs, candidate, reusable=True, reuse=archive)
             require(cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
@@ -390,6 +391,8 @@ def main():
     parser.add_argument('--skip-b1', action='store_true', help='skip candidate j1/j12 determinism')
     parser.add_argument('--full-serial', action='store_true', help='run sequential j1==j12 on every target including giants (release mode)')
     parser.add_argument('--jobs', type=int, default=12, help='parallelism within each serial B.2 invocation')
+    parser.add_argument('--baseline-version', type=int, default=INDEX_VERSION,
+                        help=f'expected schema version of --baseline archives (default: {INDEX_VERSION})')
     parser.add_argument('--nonpe-out', type=Path, help='export only the B.1 non-PE left archives (j1 in --full-serial, j4 on Emerald in fast mode)')
     parser.add_argument('--pe-dir', type=Path, default=Path.home() / '.local/share/Steam/steamapps/common/Geometry Dash')
     parser.add_argument('--elf-dir', type=Path, default=desktop / 'Coding/ir_benchmarks/bin')

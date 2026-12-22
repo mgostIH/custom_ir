@@ -31,9 +31,8 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     // stay on the CLI; --scaffold selects a distinct, index-bound tool.
     ("learn", "learn_machine", "elf pe real n64 base checkout project"),
     ("learn", "scaffold_machine", "scaffold index"),
-    ("check", "check_reach check_bounds check_assert check_depends_on", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
+    ("check", "check_reach check_bounds check_assert check_depends_on check_sink", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
-    ("check", "", "sink"),
     ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts ram init-reg canonical-inputs assume-default-mxcsr"),
 ];
 
@@ -66,6 +65,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("check", "check_bounds", "bounds:query use-caller-ranges synthesize"),
     ("check", "check_assert", "assert:query synthesize"),
     ("check", "check_depends_on", "depends-on:query"),
+    ("check", "check_sink", "sink:query"),
     ("compare", "compare_functions", "left-ir right-ir format observe register:registers zero-extend private-stack left-table right-table max-blocks assert reach bounds axioms left-axioms right-axioms"),
 ];
 

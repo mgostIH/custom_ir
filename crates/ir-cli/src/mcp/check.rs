@@ -15,7 +15,8 @@ struct Check {
     target: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     ir: Option<String>,
-    query: String,
+    #[serde(default, deserialize_with = "present_string")]
+    query: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     block: Option<String>,
     emit_seed: bool,
@@ -43,7 +44,7 @@ impl Default for Check {
         Self {
             target: None,
             ir: None,
-            query: String::new(),
+            query: None,
             block: None,
             emit_seed: false,
             use_caller_ranges: false,
@@ -92,7 +93,7 @@ impl Check {
 
 fn wire_fields(kind: CheckKind, arguments: &Value) -> Result<(), InvalidParams> {
     for (field, supported) in [
-        ("synthesize", !matches!(kind, CheckKind::DependsOn)),
+        ("synthesize", matches!(kind, CheckKind::Reach | CheckKind::Bounds | CheckKind::Assert)),
         ("emit_seed", matches!(kind, CheckKind::Reach)),
         ("use_caller_ranges", matches!(kind, CheckKind::Reach | CheckKind::Bounds)),
     ] {
@@ -106,11 +107,12 @@ fn wire_fields(kind: CheckKind, arguments: &Value) -> Result<(), InvalidParams> 
 pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     wire_fields(kind, &arguments)?;
     let mut wire: Check = parse(arguments)?;
-    selector(&wire.query)?;
+    let query_text = wire.query.as_deref().ok_or_else(|| invalid("missing required field 'query'"))?;
+    selector(query_text)?;
     if let Some(block) = &wire.block {
         selector(block)?;
-        if matches!(kind, CheckKind::Reach) || block.contains(':') {
-            return Err(invalid("use query alone for reach, or a single block selector"));
+        if matches!(kind, CheckKind::Reach | CheckKind::Sink) || block.contains(':') {
+            return Err(invalid("use query alone for reach/sink, or a single block selector"));
         }
     }
     let source = if let Some(ir) = wire.ir.as_deref() {
@@ -136,7 +138,7 @@ pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'
         telemetry: None,
     };
     config.validate(mode, ProofPolicy::Bounded, std::iter::once(kind)).map_err(invalid)?;
-    let query = match kind.parse(wire.block.as_deref(), &wire.query) {
+    let query = match kind.parse(wire.block.as_deref(), query_text) {
         Ok(query) => query,
         Err(reason) => return Ok(render_status(context, wire.format, Err(reason.into()))),
     };

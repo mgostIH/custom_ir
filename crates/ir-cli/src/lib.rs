@@ -59,7 +59,7 @@ Commands:
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   trace-diff   Isolate runtime witnesses across captures of the same image
-  runtime      Plan probes from an index or observe and replay a Linux x86-64 executable
+  runtime      Plan probes from an index or observe and replay Linux x86-64 or GBA/mGBA executables
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
@@ -75,7 +75,7 @@ Commands:
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
 Use --real DIR or --real --checkout DIR for a matched cartridge ELF and ROM.
-With --real alone the directory comes from the environment. For inspect
+With --real alone the directory comes from $POKEEMERALD_DIR. For inspect
 --hardware use --checkout DIR. Missing images are an error.";
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
@@ -115,7 +115,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         None | Some((Some("help" | "--help" | "-h"), _)) => help(rest.first()),
         Some((Some("inspect"), _)) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
         Some((Some("elf" | "pe"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
-        Some((Some(command @ ("elf" | "pe")), _)) => finish(command, strings(rest).and_then(|args| {
+        Some((Some(command @ ("elf" | "pe")), _)) => finish_code(command, 2, strings(rest).and_then(|args| {
             stdout(|out| inspect::run_to(std::iter::once(format!("--{command}")).chain(args), out))
         })),
         Some((Some("query"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
@@ -139,7 +139,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("trace-diff"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-diff"), _)) => finish("trace-diff", strings(rest).and_then(|args| stdout(|out| trace_diff::run(args, out)))),
         Some((Some("runtime"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
-        Some((Some("runtime"), _)) => finish("runtime", strings(rest).and_then(|args| stdout(|out| runtime::run(args, out)))),
+        Some((Some("runtime"), _)) => match strings(rest).and_then(|args| {
+            CliOutput::run_to_verdict(io::stdout().lock(), |out| runtime::run(args, out))
+        }) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("custom-ir runtime: {error}");
+                ExitCode::from(2)
+            }
+        },
         Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
@@ -158,7 +166,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
         }
         Some((Some("overlay"), _)) => finish("overlay", strings(rest).and_then(|args| stdout(|out| overlay::run(args, out)))),
-        Some((Some("n64"), _)) => finish("n64", stdout(|out| {
+        Some((Some("n64"), _)) => finish_code("n64", 2, stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
         })),
         Some((Some("verify"), _)) => {
@@ -298,12 +306,16 @@ fn stdout(render: impl FnOnce(&mut CliOutput<io::StdoutLock<'static>>) -> Result
 }
 
 fn finish(command: &str, result: Result<(), String>) -> ExitCode {
+    finish_code(command, 1, result)
+}
+
+fn finish_code(command: &str, err_code: u8, result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let prefix = if command.is_empty() { String::new() } else { format!(" {command}") };
             eprintln!("custom-ir{prefix}: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(err_code)
         }
     }
 }

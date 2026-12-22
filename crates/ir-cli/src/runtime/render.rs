@@ -15,7 +15,41 @@ mod text;
 fn name(arch: MachineTarget, reg: RegId) -> &'static str { arch.bank().name(reg).expect("validated register") }
 fn tag(kind: impl std::fmt::Debug) -> String { format!("{kind:?}") }
 fn coord(at: Coord) -> Value { json!({"context":at.context,"addr":at.addr}) }
-fn span(s: AddrSpan) -> Value { json!({"start":s.start,"len":s.len}) }
+fn span(s: AddrSpan) -> Value { json!({"start":s.start,"start_hex":format!("{:#x}", s.start),"len":s.len}) }
+pub(super) fn arch_json(arch: MachineTarget) -> Value {
+    let profile = arch.profile();
+    json!({
+        "isa": profile.isa().as_str(),
+        "format": profile.format().as_str(),
+        "abi": arch.abi_id().as_str(),
+        "endian": match profile.endian() {
+            ir_core::ast::Endian::Little => "le",
+            ir_core::ast::Endian::Big => "be",
+        },
+        "pointer_width": profile.register_pointer_width().bits(),
+    })
+}
+pub(super) fn stop_reason_label(reason: StopReason) -> String {
+    match reason {
+        StopReason::Returned(_) => "returned".into(),
+        StopReason::ExternalBoundary(_) => "external_boundary".into(),
+        StopReason::Fault(FaultKind::Signal(sig)) => format!("signal:{sig}"),
+        StopReason::Fault(FaultKind::Trap(ir_core::ast::TrapReason::Arch(code))) => format!("trap_arch:{code}"),
+        StopReason::Fault(FaultKind::Trap(_)) => "trap".into(),
+        StopReason::Fault(FaultKind::MissingRegister(_)) => "missing_register".into(),
+        StopReason::Fault(FaultKind::RegisterWidth(_)) => "register_width".into(),
+        StopReason::Fault(FaultKind::ReadOnlyMemory(_)) => "read_only_memory".into(),
+        StopReason::Fault(FaultKind::MisalignedMemory(_)) => "misaligned_memory".into(),
+        StopReason::Fault(FaultKind::Syscall) => "syscall".into(),
+        StopReason::Fault(FaultKind::UnmodeledOp) => "unmodeled_op".into(),
+        StopReason::Fault(FaultKind::InvalidAddress) => "invalid_address".into(),
+        StopReason::Fault(FaultKind::ReturnAddressMismatch) => "return_address_mismatch".into(),
+        StopReason::MissingMemorySpan(_) => "missing_memory_span".into(),
+        StopReason::Exited(code) => format!("exited:{code}"),
+        StopReason::StepLimit => "step_limit".into(),
+        StopReason::ProbeHit(_) => "probe_hit".into(),
+    }
+}
 fn target(t: TargetAddr) -> Value {
     match t {
         TargetAddr::Module(at) => json!({"kind":"Module","coord":coord(at)}),
@@ -83,7 +117,7 @@ fn stop_detail(reason: StopReason) -> StopDetail {
     })
 }
 
-fn stop(arch: MachineTarget, reason: StopReason) -> Value {
+pub(super) fn stop(arch: MachineTarget, reason: StopReason) -> Value {
     match stop_detail(reason) {
         StopDetail::Returned(t) => json!({"kind":"Returned","target":target(t)}),
         StopDetail::Boundary(kind) if matches!(reason, StopReason::ExternalBoundary(_)) =>
@@ -196,6 +230,14 @@ fn chase_json(ends: &[ir_protocol::ChaseEnd]) -> Vec<Value> {
     }).collect()
 }
 
+pub(super) fn diff_exit_code(report: &DifferentialReport) -> std::process::ExitCode {
+    match report {
+        DifferentialReport::ExactMatch { .. } => std::process::ExitCode::SUCCESS,
+        DifferentialReport::Mismatch { .. } => std::process::ExitCode::from(1),
+        DifferentialReport::StoppedAtBoundary { .. } => std::process::ExitCode::from(2),
+    }
+}
+
 pub(crate) fn write_diff_with(
     run: &DiffRun,
     symbol: &dyn Fn(Coord) -> Option<(String, u64)>,
@@ -211,7 +253,7 @@ pub(crate) fn write_diff_with(
                     "checked_spans":checked_spans.iter().copied().map(span).collect::<Vec<_>>(),"mem_bytes_checked":mem_bytes_checked,"native_single_steps":live_steps,"ir_steps":ir_steps}),
             DifferentialReport::Mismatch { chase_ends, reg_diffs, mem_diffs } => json!({"status":"Mismatch","chase_ends":chase_json(chase_ends),
                 "reg_diffs":reg_diffs.iter().map(|r| json!({"reg":name(arch,r.reg),"live":r.live.to_string(),"ir":r.ir.to_string()})).collect::<Vec<_>>(),
-                "mem_diffs":mem_diffs.iter().map(|m| json!({"addr":m.addr,"live":m.live,"ir":m.ir})).collect::<Vec<_>>()}),
+                "mem_diffs":mem_diffs.iter().map(|m| json!({"addr":m.addr,"addr_hex":format!("{:#x}", m.addr),"live":m.live,"ir":m.ir})).collect::<Vec<_>>()}),
             DifferentialReport::StoppedAtBoundary { side, kind } => json!({"status":"StoppedAtBoundary","side":tag(side),"boundary":boundary(arch,*kind)}),
         };
         return json_line(out, &value);

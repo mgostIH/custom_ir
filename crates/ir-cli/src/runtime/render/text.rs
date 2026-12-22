@@ -194,7 +194,13 @@ impl Context<'_> {
 
     fn boundary(&self, kind: BoundaryKind) -> impl Display {
         fmt::from_fn(move |f| match kind {
-            BoundaryKind::MissingMemorySpan(s) => write!(f, "missing memory {}", span(s)),
+            BoundaryKind::MissingMemorySpan(s) => write!(
+                f,
+                "missing memory {} (rerun with --mem-abs {:#x}:{})",
+                span(s),
+                s.start,
+                s.len
+            ),
             BoundaryKind::ExternalCall(t) => write!(f, "external call to {}", self.target(t)),
             BoundaryKind::ExternalJump(t) => write!(f, "external jump to {}", self.target(t)),
             BoundaryKind::UnmappedCode(t) => write!(f, "unmapped code at {}", self.target(t)),

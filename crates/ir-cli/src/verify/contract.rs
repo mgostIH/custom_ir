@@ -33,6 +33,9 @@ sections matched against the ROM (literal pools, tables); raw --rom, --guest-ir 
 Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
 {"indirect": {"address": "0x03007f00", "mode": "thumb"}}. Declare guest LR separately.
 For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
+Register references (registers[].id, binary_args/spec_args/outputs "register",
+preserved, loops entry/register, entry_reg) accept either an integer register ID
+or an ISA/ABI register name string (e.g. "rax", "rcx", "rsp", "xmm0", "r0", "$a0").
 Unlisted registers and addresses are not initialized to zero. A mismatch exits 1;
 invalid inputs, unsupported behavior, and exhausted budgets exit 2, not a proof.
 Optional "requires" lists pure entry preconditions (same {"ir", "args"} shape as
@@ -74,6 +77,36 @@ impl Number {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonReg { Id(u16), Name(String) }
+
+impl JsonReg {
+    fn resolve(self, abi: GuestAbi) -> Result<RegId, String> {
+        match self {
+            Self::Id(id) => Ok(RegId(id)),
+            Self::Name(name) => resolve_reg_name(&name, abi),
+        }
+    }
+}
+
+fn resolve_reg_name(name: &str, abi: GuestAbi) -> Result<RegId, String> {
+    let abi = abi.ok_or_else(|| format!("register name {name:?} requires a target binary ABI (use an integer register ID for --guest-ir)"))?;
+    let bank = match abi.name {
+        "sysv" | "win64" => &arch_common::registers::x86::BANK,
+        "aapcs" => &arch_common::registers::gba::BANK,
+        "o32" => &arch_common::registers::mips::BANK,
+        other => return Err(format!("register name lookup is not available for ABI {other:?}")),
+    };
+    if matches!(abi.name, "sysv" | "win64") && name == "rflags" {
+        return Err("register name \"rflags\" is a synthetic aggregate and not a contract register cell; specify individual flags (cf, pf, af, zf, sf, of, df)".into());
+    }
+    bank.physical()
+        .map(|(reg, _)| reg)
+        .find(|&reg| bank.name(reg) == Some(name))
+        .ok_or_else(|| format!("unknown {} register name {name:?}", abi.name))
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JsonContract {
     #[serde(default)] registers: Vec<Register>,
@@ -81,7 +114,7 @@ struct JsonContract {
     binary_args: Vec<JsonSource>,
     spec_args: Vec<JsonSource>,
     outputs: Vec<OutputPair>,
-    #[serde(default)] preserved: Vec<u16>,
+    #[serde(default)] preserved: Vec<JsonReg>,
     binary_exit: JsonExit,
     binary_bus: JsonBus,
     spec_bus: JsonBus,
@@ -117,11 +150,11 @@ struct JsonSplit {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum JsonCutValue { Entry(u16), Register(u16), Param(usize), Memory(JsonWord), EntryMemory(JsonWord) }
+enum JsonCutValue { Entry(JsonReg), Register(JsonReg), Param(usize), Memory(JsonWord), EntryMemory(JsonWord) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Register { id: u16, init: Init }
+struct Register { id: JsonReg, init: Init }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,7 +197,7 @@ struct Fill { count: usize, value: Number, free: Number }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum JsonSource { Constant(String), Register(u16), Memory(JsonWord) }
+enum JsonSource { Constant(String), Register(JsonReg), Memory(JsonWord) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +205,7 @@ struct OutputPair { binary: JsonOutput, spec: JsonOutput }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum JsonOutput { Return(usize), Register(u16), Memory(JsonWord) }
+enum JsonOutput { Return(usize), Register(JsonReg), Memory(JsonWord) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,7 +215,7 @@ struct JsonWord { address: Coordinate, width: u16, endian: JsonEndian }
 #[serde(untagged, deny_unknown_fields)]
 enum Coordinate {
     Absolute(Number),
-    Register { entry_reg: u16, #[serde(default)] displacement: i64 },
+    Register { entry_reg: JsonReg, #[serde(default)] displacement: i64 },
     Stack { entry_sp: i64 },
 }
 impl Coordinate {
@@ -196,7 +229,7 @@ impl Coordinate {
                 if let Some(abi) = abi { a = ir_index::GuestDataAddr::span(abi, a, len.get())?.get(); }
                 (Base::Absolute(a), 0)
             }
-            Self::Register { entry_reg, displacement } => (Base::EntryReg(RegId(entry_reg)), displacement),
+            Self::Register { entry_reg, displacement } => (Base::EntryReg(entry_reg.resolve(abi)?), displacement),
             Self::Stack { entry_sp } => (Base::EntrySp, entry_sp),
         };
         Ok(ByteSpan { base, displacement, len })
@@ -241,6 +274,7 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
     let input: JsonContract = serde_json::from_slice(text).map_err(|error| error.to_string())?;
     let mut registers = BTreeMap::new();
     for Register { id, init } in input.registers {
+        let reg = id.resolve(abi)?;
         let init = match init {
             Init::Full(width) => WordInit::Full(word_width(width)?),
             Init::Fixed(value) => WordInit::Fixed(parse_bits(&value)?),
@@ -251,8 +285,8 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
                 WordInit::range(lo, hi)?
             }
         };
-        if registers.insert(RegId(id), init).is_some() {
-            return Err(format!("duplicate entry register {id}"));
+        if registers.insert(reg, init).is_some() {
+            return Err(format!("duplicate entry register {}", reg.0));
         }
     }
     let binary_exit = match input.binary_exit {
@@ -315,7 +349,7 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAb
         spec_args: input.spec_args.into_iter().map(|s| source(s, abi)).collect::<Result<_, _>>()?,
         outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary, abi)?, output(pair.spec, abi)?)))
             .collect::<Result<_, String>>()?,
-        preserved: input.preserved.into_iter().map(RegId).collect(),
+        preserved: input.preserved.into_iter().map(|r| r.resolve(abi)).collect::<Result<_, _>>()?,
         binary_exit,
         binary_bus: bus(input.binary_bus),
         spec_bus: bus(input.spec_bus),
@@ -348,8 +382,8 @@ fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop, abi
 
 fn cut_value(value: JsonCutValue, abi: GuestAbi) -> Result<CutValue, String> {
     Ok(match value {
-        JsonCutValue::Entry(id) => CutValue::Entry(RegId(id)),
-        JsonCutValue::Register(id) => CutValue::Register(RegId(id)),
+        JsonCutValue::Entry(id) => CutValue::Entry(id.resolve(abi)?),
+        JsonCutValue::Register(id) => CutValue::Register(id.resolve(abi)?),
         JsonCutValue::Param(index) => CutValue::Param(index),
         JsonCutValue::Memory(w) => CutValue::Memory(word(w, abi)?),
         JsonCutValue::EntryMemory(w) => CutValue::EntryMemory(word(w, abi)?),
@@ -448,7 +482,7 @@ fn word(JsonWord { address, width, endian }: JsonWord, abi: GuestAbi) -> Result<
 fn source(source: JsonSource, abi: GuestAbi) -> Result<Source, String> {
     Ok(match source {
         JsonSource::Constant(value) => Source::Constant(parse_bits(&value)?),
-        JsonSource::Register(id) => Source::Register(RegId(id)),
+        JsonSource::Register(id) => Source::Register(id.resolve(abi)?),
         JsonSource::Memory(memory) => Source::Memory(word(memory, abi)?),
     })
 }
@@ -456,7 +490,7 @@ fn source(source: JsonSource, abi: GuestAbi) -> Result<Source, String> {
 fn output(output: JsonOutput, abi: GuestAbi) -> Result<Output, String> {
     Ok(match output {
         JsonOutput::Return(index) => Output::Return(index),
-        JsonOutput::Register(id) => Output::Register(RegId(id)),
+        JsonOutput::Register(id) => Output::Register(id.resolve(abi)?),
         JsonOutput::Memory(memory) => Output::Memory(word(memory, abi)?),
     })
 }
@@ -793,5 +827,46 @@ mod tests {
         }
         let one = with(&format!(r#""regions":[{}]"#, fill(40_000)));
         assert!(decode(one.as_bytes(), None, BUDGET, None).is_ok());
+    }
+
+    #[test]
+    fn abi_register_names_resolve_and_reject_unknown_or_untargeted() {
+        let sysv_json = r#"{
+            "registers": [
+                {"id": "rdi", "init": {"full": 64}},
+                {"id": "rsp", "init": {"fixed": "0x7ff8:bv64"}}
+            ],
+            "regions": [],
+            "binary_args": [{"register": "rdi"}],
+            "spec_args": [{"register": "rdi"}],
+            "outputs": [{"binary": {"register": "rax"}, "spec": {"return": 0}}],
+            "preserved": ["rbx", "r12"],
+            "binary_exit": "return",
+            "binary_bus": "flat",
+            "spec_bus": "flat"
+        }"#;
+        let parsed = decode(sysv_json.as_bytes(), None, BUDGET, Some(&arch_common::abi::SYSV)).expect("SysV names");
+        assert!(parsed.registers.contains_key(&arch_common::abi::SYSV.args[0]));
+        assert!(parsed.registers.contains_key(&arch_common::registers::x86::RSP));
+        assert_eq!(parsed.preserved.len(), 2);
+        let untargeted = decode(sysv_json.as_bytes(), None, BUDGET, None).map(|_| ()).expect_err("no ABI");
+        assert!(untargeted.contains("requires a target binary ABI"), "{untargeted}");
+
+        let o32_json = r#"{
+            "registers": [{"id": "$a0", "init": {"full": 64}}],
+            "regions": [],
+            "binary_args": [{"register": "$a0"}],
+            "spec_args": [{"register": "$a0"}],
+            "outputs": [{"binary": {"register": "$v0"}, "spec": {"return": 0}}],
+            "preserved": ["$s0"],
+            "binary_exit": "machine_return",
+            "binary_bus": "flat",
+            "spec_bus": "flat"
+        }"#;
+        assert!(decode(o32_json.as_bytes(), None, BUDGET, Some(&arch_common::abi::O32)).is_ok());
+
+        let bad_name = sysv_json.replace("\"rax\"", "\"bogus_reg\"");
+        let err = decode(bad_name.as_bytes(), None, BUDGET, Some(&arch_common::abi::SYSV)).map(|_| ()).expect_err("bad name");
+        assert!(err.contains("unknown sysv register name"), "{err}");
     }
 }

@@ -18,6 +18,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut writable_overlay = false;
     let mut allow_live_runtime = false;
     let mut assume_default_mxcsr = false;
+    let mut rom_path: Option<std::path::PathBuf> = None;
     let mut image = ImageOptions::default();
     let mut auto = false;
     let mut args = args.into_iter().peekable();
@@ -26,7 +27,18 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             if std::mem::replace(&mut auto,true) { return Err("repeated --base".into()); }
             continue;
         }
-        if image.take(&flag, &mut args)? { continue; }
+        if flag == "--rom" {
+            if rom_path.is_some() { return Err("repeated --rom".into()); }
+            if image.is_set() { return Err("--rom cannot be combined with --pe, --elf, --n64, or --real".into()); }
+            let val = args.next().filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or("--rom requires a value")?;
+            rom_path = Some(std::path::PathBuf::from(val));
+            continue;
+        }
+        if image.take(&flag, &mut args)? {
+            if rom_path.is_some() { return Err("--rom cannot be combined with --pe, --elf, --n64, or --real".into()); }
+            continue;
+        }
         if flag == "--writable-overlay" {
             if std::mem::replace(&mut writable_overlay, true) { return Err("repeated --writable-overlay".into()); }
             continue;
@@ -68,10 +80,16 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     if auto && (!image.executable() || image.base().is_some() || trace_path.is_none()) {
         return Err("--base auto requires a relocatable image and --trace, without another --base".into());
     }
-    let live_path = if allow_live_runtime {
-        if !crate::runtime::LIVE_SUPPORTED { return Err("--allow-live-runtime requires Linux x86-64".into()); }
-        let path = image.elf_path().ok_or("--allow-live-runtime requires --elf at startup")?;
-        Some(std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    if rom_path.is_some() && !allow_live_runtime {
+        return Err("--rom requires --allow-live-runtime (use --real PATH for static cartridge inspection)".into());
+    }
+    let live_path = if allow_live_runtime && rom_path.is_none() {
+        if let Some(path) = image.elf_path() {
+            if !crate::runtime::LIVE_SUPPORTED { return Err("--allow-live-runtime with --elf requires Linux x86-64".into()); }
+            Some(std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?)
+        } else {
+            None
+        }
     } else { None };
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let header = active.as_ref().map(|a| a.session.header());
@@ -134,6 +152,28 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         loaded.check_placement(contract.placement.load_base())?;
         Some(loaded)
     } else { None };
+    let gba_rom = if allow_live_runtime && live_path.is_none() {
+        if !cfg!(unix) {
+            return Err("--allow-live-runtime with --rom/--real requires a Unix host".into());
+        }
+        let (path, sha1, len) = if let Some(rom) = rom_path.as_deref() {
+            let canon = std::fs::canonicalize(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+            let bytes = ir_core::io::read_file(&canon, gba_image::MAX_ROM_BYTES)
+                .map_err(|e| format!("{}: {e}", canon.display()))?;
+            if bytes.is_empty() { return Err("ROM file is empty".into()); }
+            (canon, arch_common::image_sha1(&bytes), bytes.len() as u64)
+        } else if let Some(img) = image.as_ref() && let ImageBytes::Gba { rom, .. } = img.bytes() {
+            let candidate = if img.path.is_dir() { img.path.join("pokeemerald.gba") } else { img.path.clone() };
+            let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("{}: {e}", candidate.display()))?;
+            if rom.is_empty() { return Err("ROM file is empty".into()); }
+            (canon, arch_common::image_sha1(rom), rom.len() as u64)
+        } else {
+            return Err("--allow-live-runtime requires --elf, --rom, or --real at startup".into());
+        };
+        Some((path, sha1, len))
+    } else {
+        None
+    };
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
         if let Some(bound) = bound
             && let Some(project) = bound.project_data
@@ -148,7 +188,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
         let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), project, writable_overlay, image,
             active.as_ref().map(|active| &active.session))?;
-        serve_requests(&mut input, &mut out, &mut active, bound, project_data, &mut overlay, trace, live, cap)
+        let gba = gba_rom.as_ref().map(|(path, sha1, len)| crate::runtime::GbaLiveImage { path, sha1: *sha1, len: *len });
+        serve_requests(&mut input, &mut out, &mut active, bound, project_data, &mut overlay, trace, live, gba, cap)
     };
     match image.as_ref() {
         Some(image) => guest::with_image_policy(image, source, project, assume_default_mxcsr, |bound| serve(Some(bound))),

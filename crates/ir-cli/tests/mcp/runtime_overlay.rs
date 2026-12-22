@@ -42,7 +42,7 @@ fn assert_runtime_plans(elf: &str, archive: &str) {
     assert_tool_bytes(&client.tool("runtime_plan_probes", json!({"include_global_writes":true}), false), &writes);
     let plan: Value = serde_json::from_str(&writes).expect("global plan");
     let watch = json!({
-        "trigger":{"kind":"MemAccess","span":{"start":symbol("state"),"len":8},"access":"Write"},
+        "trigger":{"kind":"MemAccess","span":{"start":symbol("state"),"start_hex":format!("{:#x}", symbol("state")),"len":8},"access":"Write"},
         "projections":[{"kind":"WriteDelta"}],
         "mode":"Stream"
     });
@@ -176,7 +176,10 @@ fn runtime_startup_opt_in_and_cli_parity() {
         assert_eq!(value["status"], "ExactMatch");
         // The freshly spawned processes have independently randomized stacks.
         for span in value["checked_spans"].as_array_mut().expect("checked spans") {
-            if span["start"].as_u64().expect("runtime start") >= (1 << 40) { span["start"] = json!("stack"); }
+            if span["start"].as_u64().expect("runtime start") >= (1 << 40) {
+                span["start"] = json!("stack");
+                span["start_hex"] = json!("stack");
+            }
         }
         value
     };
@@ -489,4 +492,70 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
     assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
     assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004204/ctx1"].comment.as_deref(), Some("inherited"));
     assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004208/ctx2"].comment.as_deref(), Some("explicit"));
+}
+
+#[cfg(unix)]
+#[test]
+fn gba_live_mcp_session_starts_inspects_and_closes() {
+    let cli_bin = std::path::Path::new(env!("CARGO_BIN_EXE_custom-ir"));
+    let adapter = std::env::var_os("CUSTOM_IR_MGBA_ADAPTER")
+        .map(std::path::PathBuf::from)
+        .or_else(|| cli_bin.parent().map(|d| d.join("ir-mgba-adapter")));
+    let Some(adapter) = adapter.filter(|p| p.is_file()) else {
+        eprintln!("skipping gba_live_mcp_session_starts_inspects_and_closes: ir-mgba-adapter not built");
+        return;
+    };
+    let dir = TempDir::new();
+    let rom_path = dir.join("synthetic.gba");
+    let mut rom = vec![0u8; 0x200];
+    rom[0..4].copy_from_slice(&0xea00_002eu32.to_le_bytes()); // b 0x0800_00c0
+    rom[0xa0..0xac].copy_from_slice(b"IRMGBA_MCP  ");
+    rom[0xb2] = 0x96;
+    rom[0xc0..0xc4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes()); // b .
+    let sum = rom[0xa0..0xbd].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    rom[0xbd] = 0u8.wrapping_sub(sum.wrapping_add(0x19));
+    fs::write(&rom_path, &rom).expect("write synthetic rom");
+
+    // Detect the no-libmgba stub before launching MCP so real startup failures still fail hard.
+    let probe = std::process::Command::new(&adapter)
+        .args(["--rom", path_text(&rom_path), "--max-steps", "1"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    if let Ok(out) = &probe {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("without libmgba") || stderr.contains("mGBA support is not compiled") || stderr.contains("not available") {
+            eprintln!("skipping gba_live_mcp_session_starts_inspects_and_closes: {stderr}");
+            return;
+        }
+    }
+
+    let mut client = Client::start(&["--rom", path_text(&rom_path), "--allow-live-runtime"]);
+    let listed = client.request("tools/list", json!({}));
+    let names: std::collections::BTreeSet<_> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains("runtime_session_start"), "{names:?}");
+    assert!(names.contains("runtime_session_inspect"), "{names:?}");
+    assert!(names.contains("runtime_session_close"), "{names:?}");
+    assert!(!names.contains("runtime_probe"), "Linux-only tool should be hidden on GBA startup");
+
+    let start_resp = client.tool("runtime_session_start", json!({"backend": "gba", "max_steps": 1000}), false);
+    let started: Value = serde_json::from_str(output(&start_resp)).expect("session start json");
+    let sid = started["session_id"].as_u64().unwrap_or_else(|| panic!("expected session_id: {started}"));
+    assert_eq!(started["backend"], "gba");
+    assert_eq!(started["arch"]["isa"], "gba");
+    assert_eq!(started["arch"]["abi"], "aapcs");
+    assert_eq!(started["arch"]["endian"], "le");
+
+    let insp_resp = client.tool("runtime_session_inspect", json!({"session_id": sid, "registers": ["r0", "pc"]}), false);
+    let insp: Value = serde_json::from_str(output(&insp_resp)).expect("inspect json");
+    assert!(insp["registers"].is_object(), "{insp}");
+
+    let close_resp = client.tool("runtime_session_close", json!({"session_id": sid}), false);
+    let closed: Value = serde_json::from_str(output(&close_resp)).expect("close json");
+    assert_eq!(closed["closed"], true, "{closed}");
+    client.finish();
 }

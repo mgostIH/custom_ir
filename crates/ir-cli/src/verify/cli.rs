@@ -27,12 +27,15 @@ Choose one source:\n\
 \n\
 Options:\n\
   --format text|json                       versioned machine-readable evidence; text is the default\n\
-  --require exact-total                    exit 2 unless exact equivalence with termination was proved\n\
-  --scaffold-contract                      print editable AAPCS or SysV starter JSON (no proof)\n\
-                                           --real [DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
+  --require exact-total|exact-total-conditional\n\
+                                           exact-total exits 2 unless unconditional (Closed) total equivalence;\n\
+                                           exact-total-conditional also accepts Conditional total proofs\n\
+  --scaffold-contract                      print editable AAPCS, SysV, Win64 (--pe), or O32 (--n64) starter JSON (no proof)\n\
+                                           --real [DIR] --symbol NAME, --elf/--pe/--n64 entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --force-original                         force original callee bodies (disable elimination; baseline A)\n\
   --assume-default-mxcsr                   ELF/PE only: conditional on masked exceptions, DAZ/FTZ off at each modeled SSE operation\n\
+                                           (conservatively stamps proofs Conditional; rejected by --require exact-total)\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
                                            for every check, default 65536)\n\
@@ -102,11 +105,17 @@ pub(super) enum Check<'a> {
     Replay { file: &'a Path, block_budget: u64, limits: ExactLimits },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequireTotal {
+    Closed,
+    Conditional,
+}
+
 pub(super) struct Options<'a> {
     pub input: Input<'a>,
     pub check: Check<'a>,
     pub json: bool,
-    pub exact_total: bool,
+    pub require_total: Option<RequireTotal>,
     pub aligned: bool,
     pub mxcsr: bool,
     pub lift_budget: usize,
@@ -141,6 +150,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let mut diff = DifferentialOptions::default();
     let mut lift_budget = DEFAULT_LIFT_BUDGET;
     let mut json = false;
+    let mut require_total = None;
     while let Some(arg) = args.next() {
         let flag = match arg {
             "--guest" => "--guest-ir",
@@ -156,7 +166,11 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             .ok_or_else(|| format!("{flag} requires a value"));
         match flag {
             "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format expects text or json".into()) },
-            "--require" => if value()? != "exact-total" { return Err("--require expects exact-total".into()); },
+            "--require" => require_total = Some(match value()? {
+                "exact-total" => RequireTotal::Closed,
+                "exact-total-conditional" => RequireTotal::Conditional,
+                _ => return Err("--require expects exact-total or exact-total-conditional".into()),
+            }),
             "--guest-ir" => guest_ir = Some(Path::new(value()?)),
             "--spec" => spec = Some(Path::new(value()?)),
             "--contract" => contract = Some(Path::new(value()?)),
@@ -360,7 +374,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         callee_summary,
         axioms,
         guarded_return,
-        json, exact_total: seen.contains("--require"),
+        json, require_total,
     }))
 }
 

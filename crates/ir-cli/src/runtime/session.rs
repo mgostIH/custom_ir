@@ -8,7 +8,6 @@
 //! selects a clipped execution lineage and yields only untrusted v2 evidence.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -212,7 +211,7 @@ impl SessionManager {
     pub(crate) fn start(
         &mut self,
         linux: Option<LiveImage<'_>>,
-        gba_rom: Option<&Path>,
+        gba_rom: Option<crate::runtime::GbaLiveImage<'_>>,
         request: StartRequest,
     ) -> Result<Value, String> {
         if self.sessions.len() >= MAX_SESSIONS {
@@ -273,19 +272,23 @@ impl SessionManager {
                 if request.max_events.is_some() {
                     return Err("max_events does not apply to GBA runtime sessions".into());
                 }
-                let rom_path = gba_rom.ok_or("GBA session requires --rom or --real with --allow-live-runtime at startup")?;
-                let rom_bytes = ir_core::io::read_file(rom_path, GBA_MAX_ROM_BYTES as usize)
-                    .map_err(|e| format!("{}: {e}", rom_path.display()))?;
+                let gba = gba_rom.ok_or("GBA session requires --rom or --real with --allow-live-runtime at startup")?;
+                let rom_bytes = ir_core::io::read_file(gba.path, GBA_MAX_ROM_BYTES as usize)
+                    .map_err(|e| format!("{}: {e}", gba.path.display()))?;
                 if rom_bytes.is_empty() {
                     return Err("ROM file is empty".into());
                 }
+                let actual_sha1 = arch_common::image_sha1(&rom_bytes);
+                if rom_bytes.len() as u64 != gba.len || actual_sha1 != gba.sha1 {
+                    return Err(format!("{}: ROM changed since MCP startup; refusing to boot mismatched image", gba.path.display()));
+                }
                 let expected = ImageContract {
                     target: MachineTarget::GBA,
-                    sha1: ir_protocol::ImageDigest(arch_common::image_sha1(&rom_bytes)),
+                    sha1: ir_protocol::ImageDigest(gba.sha1),
                     placement: Placement {
                         static_base: GBA_ROM_BASE,
                         runtime_base: GBA_ROM_BASE,
-                        mapping_spans: vec![AddrSpan::new(GBA_ROM_BASE, rom_bytes.len() as u64).map_err(|e| e.to_string())?],
+                        mapping_spans: vec![AddrSpan::new(GBA_ROM_BASE, gba.len).map_err(|e| e.to_string())?],
                     },
                 };
                 let max_steps = request.max_steps.unwrap_or(200_000);
@@ -301,7 +304,7 @@ impl SessionManager {
                 let deadline = Instant::now() + op_timeout;
                 let adapter = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", None)?;
                 let mut cmd = Command::new(&adapter);
-                cmd.arg("--rom").arg(rom_path);
+                cmd.arg("--rom").arg(gba.path);
                 if boot_frames > 0 {
                     cmd.arg("--boot-frames").arg(boot_frames.to_string());
                 }
@@ -350,7 +353,7 @@ impl SessionManager {
             "session_id": id,
             "backend": backend.as_str(),
             "state": "live",
-            "arch": format!("{:?}", contract.target),
+            "arch": super::render::arch_json(contract.target),
             "sha1": contract.sha1.to_string(),
             "objects": objects,
             "provenance": "Observed",
@@ -527,7 +530,12 @@ impl SessionManager {
                     }
                 };
                 session.probes.insert(pid.0);
-                Ok(json!({"session_id": id, "action": "install_transfer_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx, "transfer_kind": format!("{transfer_kind:?}")}))
+                let transfer_label = match transfer_kind {
+                    TransferKind::DirectCall => "direct_call",
+                    TransferKind::IndirectCall => "indirect_call",
+                    TransferKind::IndirectJump => "indirect_jump",
+                };
+                Ok(json!({"session_id": id, "action": "install_transfer_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx, "transfer_kind": transfer_label}))
             }
             ControlAction::InstallWatch { addr, len, access } => {
                 if session.probes.len() >= MAX_PROBES {
@@ -600,7 +608,7 @@ impl SessionManager {
                 if session.process.is_some()
                     && let Err(e) = session.machine(id)?.machine().remove(pid)
                 {
-                    session.terminate(format!("failed to remove temp breakpoint {pid:?}: {e}"));
+                    session.terminate(format!("failed to remove temp breakpoint {}: {e}", pid.0));
                     return Err(format!("session {id} cleanup failed (terminated): {e}"));
                 }
                 res
@@ -729,12 +737,15 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
     let events = session.events_json(first);
     let loc = target_addr_json(report.location);
     let terminal = matches!(report.reason, StopReason::Exited(_) | StopReason::Fault(_));
+    let arch = session.journal.contract().target;
+    let reason_label = super::render::stop_reason_label(report.reason);
     if terminal {
-        session.terminate(format!("{:?}", report.reason));
+        session.terminate(reason_label.clone());
     }
     Ok(json!({
         "session_id": id,
-        "stop_reason": format!("{:?}", report.reason),
+        "stop_reason": reason_label,
+        "stop_detail": super::render::stop(arch, report.reason),
         "location": loc,
         "epoch": report.epoch.0,
         "steps": report.steps,
@@ -760,7 +771,7 @@ fn parse_reg(arch: MachineTarget, name: &str) -> Result<RegId, String> {
         if arch.bank().width(reg).is_some() {
             return Ok(reg);
         }
-        return Err(format!("register ID {id} is not valid for {arch:?}"));
+        return Err(format!("register ID {id} is not valid for {}", arch.profile().isa()));
     }
     if arch.profile().isa() == arch_common::Isa::X86_64 && name == "rflags" {
         return Ok(arch_common::registers::x86::RFLAGS);

@@ -987,9 +987,59 @@ pub(crate) fn check_entry(contract: &Contract, config: &Config) -> Result<(), St
     }
     check.s.assert(domain);
     match check.s.check_sat() {
-        SolveResult::Unsat(_) => Err("unsatisfiable entry precondition or physical layout".into()),
+        SolveResult::Unsat(_) => Err(diagnose_unsat_entry(contract, config)),
         SolveResult::Unknown(reason) => Err(inconclusive(reason)),
         SolveResult::Sat(model) => entry.decode(&check.s, &model, contract).map(drop),
+    }
+}
+
+fn diagnose_unsat_entry(contract: &Contract, config: &Config) -> String {
+    let mut hints = Vec::new();
+    let requires_conflict = if contract.requires.is_some() {
+        let mut relaxed = contract.clone();
+        relaxed.requires = None;
+        let mut check = Engine::new(Solver::with_config(config.clone()), &relaxed, None, false);
+        match check.entry() {
+            Ok((_, domain)) => {
+                if !check.incompatible.is_empty() {
+                    let overlap = check.s.or(&check.incompatible);
+                    match check.s.check_sat_assuming(&[domain, overlap]) {
+                        SolveResult::Sat(_) => return "incompatible overlapping physical policies".into(),
+                        SolveResult::Unknown(_) => return "unsatisfiable entry precondition or physical layout (overlap check inconclusive)".into(),
+                        SolveResult::Unsat(_) => {}
+                    }
+                }
+                check.s.assert(domain);
+                match check.s.check_sat() {
+                    SolveResult::Sat(_) => true,
+                    SolveResult::Unsat(_) => false,
+                    SolveResult::Unknown(_) => return "unsatisfiable entry precondition or physical layout (relaxed check inconclusive)".into(),
+                }
+            }
+            Err(_) => return "unsatisfiable entry precondition or physical layout".into(),
+        }
+    } else {
+        false
+    };
+    if requires_conflict {
+        return "unsatisfiable entry precondition: contract 'requires' conflicts with the declared entry registers or regions".into();
+    }
+    if contract.binary_exit == BinaryExit::MachineReturn {
+        hints.push("machine_return ABI entry stack/return-slot alignment (e.g. Win64/SysV rsp % 16 == 8 or mapped return slot)");
+    }
+    if !contract.dynamic_layout() && contract.has_overlaps() {
+        hints.push("overlapping physical memory regions");
+    }
+    if contract.dynamic_layout() {
+        hints.push("dynamic entry-register/entry-sp region bounds or non-wrapping address range");
+    }
+    if contract.address_rule() == super::AddressRule::MipsSignExtended32 {
+        hints.push("MIPS sign-extended 32-bit address rule");
+    }
+    if hints.is_empty() {
+        "unsatisfiable entry precondition or physical layout".into()
+    } else {
+        format!("unsatisfiable physical layout: check {}", hints.join(", "))
     }
 }
 
