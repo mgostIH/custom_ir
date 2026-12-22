@@ -439,7 +439,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             for kv in members {
                 let (k, v) = parse_kv(&kv, "--member")?;
                 let val = parse_address(&k).ok_or_else(|| format!("invalid enum member value {k:?}"))?;
-                map.insert(val, Stamped::new(v, OverlayProvenance::Analyst));
+                if map.insert(val, Stamped::new(v, OverlayProvenance::Analyst)).is_some() {
+                    return Err(format!("duplicate enum member key {val:#x} ({k:?})"));
+                }
             }
             let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;

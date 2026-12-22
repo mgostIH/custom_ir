@@ -26,7 +26,7 @@ use ir_image::n64 as image;
 pub(crate) mod learning;
 mod report;
 
-pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-json | --dossier] [--emit-ir] \
+pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|pseudo-json|dossier|ir-json | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--project DIR] \
                      [PATH | --n64 PATH | --fixture] [--entry HEX[/ctx0]] [--max-functions N]\n\
                      --help, -h: print usage.\n\
@@ -488,7 +488,7 @@ pub fn run(
             Some("--dossier") => format = Some(Format::Dossier),
             Some("--format") => {
                 format = Some(value().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
-                    .ok_or("--format needs text, brief, pseudo, dossier, ir-json, json or ir")?);
+                    .ok_or("--format needs text, brief, pseudo, pseudo-json, dossier, ir-json, json or ir")?);
             }
             Some("--emit-ir") => emit_ir = true,
             Some("--export-ir") => export_ir = Some(PathBuf::from(value().ok_or("--export-ir requires a path")?)),

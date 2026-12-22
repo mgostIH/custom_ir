@@ -29,7 +29,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 (export names are indexed by default)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
-  --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
+  --format text|brief|pseudo|pseudo-json|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
   --receipts DIR                Annotate --format pseudo|pseudo-json with admitted v5 receipt provenance (incompatible with --pseudo-strict)
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
@@ -268,7 +268,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
                     let name = value()?;
-                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, dossier, ir-json, json or ir"))?
+                    Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, pseudo-json, dossier, ir-json, json or ir"))?
                 };
                 options.format = selected;
             }

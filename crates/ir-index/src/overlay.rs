@@ -552,7 +552,7 @@ impl Overlay {
         }
         for (name, def) in &self.enums {
             if !named(name) || !matches!(def.width, 8 | 16 | 32 | 64) {
-                return Err(format!("invalid overlay enum {name:?}"));
+                return Err(format!("invalid overlay enum {name:?} (expected valid identifier and width 8, 16, 32, or 64)"));
             }
             let mask = if def.width == 64 { u64::MAX } else { (1u64 << def.width) - 1 };
             for (&val, label) in &def.members {

@@ -16,7 +16,7 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
     let mut result = Vec::new();
     let mut warnings = Vec::new();
     let mut at_line_start = true;
-    let mut ifndef_depth = 0usize;
+    let mut ifndef_guards: Vec<String> = Vec::new();
     let mut rest = input;
     while !rest.is_empty() {
         let ws = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
@@ -39,14 +39,21 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
             let line = rest.lines().next().unwrap_or("");
             let trimmed = line[1..].trim_start();
             let kw = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-            if kw == "ifndef" || kw == "endif" {
+            let arg_text = trimmed[kw.len()..].split_once("/*").map_or(&trimmed[kw.len()..], |(b, _)| b).trim();
+            let is_guard_define = kw == "define"
+                && identifier(arg_text)
+                && ifndef_guards.iter().any(|g| g == arg_text);
+            if kw == "ifndef" || kw == "endif" || is_guard_define {
                 if kw == "ifndef" {
-                    ifndef_depth = ifndef_depth.checked_add(1).ok_or("C #ifndef nesting overflow")?;
-                } else {
-                    if ifndef_depth == 0 {
-                        return Err("unmatched #endif without preceding #ifndef".into());
+                    if ifndef_guards.len() >= 64 {
+                        return Err("C #ifndef nesting overflow".into());
                     }
-                    ifndef_depth -= 1;
+                    let guard = arg_text.split_whitespace().next().unwrap_or("");
+                    ifndef_guards.push(guard.to_string());
+                } else if kw == "endif"
+                    && ifndef_guards.pop().is_none()
+                {
+                    return Err("unmatched #endif without preceding #ifndef".into());
                 }
                 let warn_line = line.split_once("/*").map_or(line, |(before, _)| before.trim_end());
                 warnings.push(format!("skipped preprocessor directive: {}", warn_line.chars().take(80).collect::<String>()));
@@ -91,7 +98,7 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
         if result.len() > MAX_TOKENS { return Err("C header exceeds token limit".into()); }
         rest = &rest[take..];
     }
-    if ifndef_depth != 0 {
+    if !ifndef_guards.is_empty() {
         return Err("unterminated #ifndef without matching #endif".into());
     }
     Ok((result, warnings))

@@ -72,6 +72,9 @@ impl AdapterProcess {
         let reader = BufReader::new(DeadlineIo { stream: stream.try_clone()?, deadline });
         let writer = BufWriter::new(DeadlineIo { stream, deadline });
         let child = cmd.stdin(stdin).stdout(stdout).stderr(Stdio::inherit()).spawn()?;
+        // Release the parent's `peer` stdio handles immediately so an early child
+        // exit delivers EOF to `TransportMachine::connect` instead of timing out.
+        drop(cmd);
         let mut process = Self { child, machine: None };
         process.machine = Some(TransportMachine::connect(reader, writer, expected)?);
         Ok(process)

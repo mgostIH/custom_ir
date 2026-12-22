@@ -246,7 +246,7 @@ impl SessionManager {
         let (process, op_timeout, image) = match backend {
             Backend::Linux => {
                 if request.gdb_endpoint.is_some() || request.runtime_base.is_some() {
-                    return Err("gdb_endpoint/runtime_base require backend=\"gdb\"".into());
+                    return Err("gdb_endpoint/runtime_base apply only to the gdb backend".into());
                 }
                 if request.max_steps.is_some() {
                     return Err("max_steps does not apply to Linux runtime sessions; use step/continue limits".into());
@@ -288,7 +288,7 @@ impl SessionManager {
             }
             Backend::Gba => {
                 if request.gdb_endpoint.is_some() || request.runtime_base.is_some() {
-                    return Err("gdb_endpoint/runtime_base require backend=\"gdb\"".into());
+                    return Err("gdb_endpoint/runtime_base apply only to the gdb backend".into());
                 }
                 if !request.args.is_empty() {
                     return Err("args apply only to Linux runtime sessions".into());

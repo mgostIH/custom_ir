@@ -114,12 +114,47 @@ impl From<io::Error> for RuntimeError {
 }
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes } = self {
-            write!(f, "checkpoint budget exceeded: {active_checkpoints}/{limit_checkpoints} checkpoints, {active_bytes}/{limit_bytes} bytes active; requested {requested_bytes} bytes")
-        } else if let Self::NonMonotonicEventEpoch { previous, current } = self {
-            write!(f, "event epoch {} precedes previous epoch {}", current.0, previous.0)
-        } else {
-            write!(f, "{self:?}")
+        match self {
+            Self::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes } => {
+                write!(f, "checkpoint budget exceeded: {active_checkpoints}/{limit_checkpoints} checkpoints, {active_bytes}/{limit_bytes} bytes active; requested {requested_bytes} bytes")
+            }
+            Self::NonMonotonicEventEpoch { previous, current } => {
+                write!(f, "event epoch {} precedes previous epoch {}", current.0, previous.0)
+            }
+            Self::Io(error) => write!(f, "runtime I/O error: {error}"),
+            Self::RemoteIo => f.write_str("remote adapter I/O error"),
+            Self::Protocol(ProtocolError::Closed) => f.write_str("adapter closed connection before replying"),
+            Self::Protocol(error) => write!(f, "adapter protocol error: {error:?}"),
+            Self::EventQueueFull => f.write_str("adapter event queue limit reached"),
+            Self::DrainPageLimit => f.write_str("adapter drain page limit exceeded"),
+            Self::UnknownProbe(id) => write!(f, "unknown probe id {}", id.0),
+            Self::UnknownCheckpoint(id) => write!(f, "unknown checkpoint id {}", id.0),
+            Self::InvalidAddress(addr) => write!(f, "invalid target address {addr:#x}"),
+            Self::MissingRegister(reg) => write!(f, "missing or unavailable register r{}", reg.0),
+            Self::MissingMemorySpan(span) => write!(f, "missing memory span {:#x}..{:#x}", span.start, span.start.saturating_add(span.len)),
+            Self::UnsupportedCapability(cap) => write!(f, "unsupported adapter capability: {cap:?}"),
+            Self::InvalidDigest
+            | Self::ArchitectureMismatch { .. }
+            | Self::DigestMismatch { .. }
+            | Self::StaticPlacementMismatch { .. }
+            | Self::RuntimePlacementMismatch { .. }
+            | Self::InvalidSpan(_)
+            | Self::ReadOnlyMemory(_)
+            | Self::MisalignedMemory(_)
+            | Self::ExternalBoundary(_)
+            | Self::RegisterWidth { .. }
+            | Self::UnknownRegister(_)
+            | Self::ContradictoryFlags(_)
+            | Self::UnsupportedInputPort(_)
+            | Self::InvalidProbe
+            | Self::EpochExhausted
+            | Self::IdExhausted
+            | Self::InvalidProgram(..)
+            | Self::Trace(_)
+            | Self::UnexportableEvent { .. }
+            | Self::FrameTooLarge(_)
+            | Self::StepBudgetExceeded { .. }
+            | Self::InconsistentPosition(_) => write!(f, "{self:?}"),
         }
     }
 }
