@@ -46,6 +46,16 @@ int mgba_shim_open(
 	char* err,
 	size_t err_cap
 );
+int mgba_shim_open_buffer(
+	const uint8_t* rom_data,
+	size_t rom_len,
+	const char* save_path,
+	const char* state_path,
+	int skip_bios,
+	MgbaShim** out,
+	char* err,
+	size_t err_cap
+);
 void mgba_shim_close(MgbaShim* shim);
 
 void mgba_shim_read_cpu(const MgbaShim* shim, MgbaCpuState* out);

@@ -279,8 +279,8 @@ impl MgbaMachine {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
         }
         let digest = ImageDigest(image_sha1(&rom_bytes));
-        let mut core = MgbaCore::open(
-            &config.rom_path,
+        let mut core = MgbaCore::open_buffer(
+            &rom_bytes,
             config.save_path.as_deref(),
             config.state_path.as_deref(),
             config.skip_bios,

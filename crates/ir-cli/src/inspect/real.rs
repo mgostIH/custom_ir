@@ -148,6 +148,13 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         let map = cartridge_map(&cartridge, catalog, scoped)?;
         let fn_scopes = cartridge_scopes(catalog);
         let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
+        let receipt_session = if matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson)
+            && !options.pseudo_strict
+            && let Some(dir) = receipts
+        {
+            Some(crate::check::Session::load(dir, &loaded, None, options.project.as_ref(), false)
+                .map_err(|e| format!("receipt admission failed: {e}"))?)
+        } else { None };
         let r = super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: MachineTarget::GBA, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
@@ -163,9 +170,17 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
             same_function: Some(&same_function),
-            resources: None,
+            resources: receipt_session.as_ref().map(|session| super::bound::Resources {
+                index: callee_index.as_ref(),
+                project: options.project.as_ref(),
+                overlay: options.sidecar.as_ref(),
+                trace: None,
+                receipts: Some(&session.checked),
+            }),
         }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
-        if r.is_ok() && let Some(receipts) = receipts {
+        if r.is_ok() && let Some(session) = receipt_session {
+            session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+        } else if r.is_ok() && let Some(receipts) = receipts {
             let session = crate::check::Session::load(receipts, &loaded, None, options.project.as_ref(), false)
                 .map_err(|e| format!("receipt admission failed: {e}"))?;
             session.write_pseudo_notes(out).map_err(|e| e.to_string())?;

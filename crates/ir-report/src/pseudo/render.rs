@@ -1307,6 +1307,16 @@ impl<'a> PseudoPlan<'a> {
         } else {
             None
         };
+        if let Some(fp) = self.fp_comparisons[n] {
+            let effective = if inverted { fp.negate() } else { fp };
+            if let Some(op) = effective.operator() {
+                write!(out, "{op}(")?;
+                self.operand(out, effective.lhs, false)?;
+                write!(out, ", ")?;
+                self.operand(out, effective.rhs, false)?;
+                return write!(out, ")");
+            }
+        }
         let inverted = inverted && complement.is_none();
         if inverted {
             write!(out, "!(")?;

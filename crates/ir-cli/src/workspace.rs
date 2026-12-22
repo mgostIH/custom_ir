@@ -12,9 +12,19 @@ pub(super) const USAGE: &str = "\
 Usage: custom-ir workspace status --dir DIR [--overlay PATH]
        custom-ir workspace plan --dir DIR --index PATH [--qidx PATH] --image-sha1 HEX
                                 [--placement-digest HEX] [--project PATH] [--overlay PATH]
-       custom-ir workspace premise accept --dir DIR --overlay PATH --id PROPOSAL_ID
-       custom-ir workspace premise revoke --dir DIR --premise default_mxcsr
-       custom-ir workspace premise list --dir DIR";
+       custom-ir workspace refresh --dir DIR --index PATH [--qidx PATH] --image-sha1 HEX
+                                   [--placement-digest HEX] [--project PATH] [--overlay PATH] [--dry-run]
+       custom-ir workspace premise accept --dir DIR --overlay PATH --id PROPOSAL_ID [--format text|json]
+       custom-ir workspace premise revoke --dir DIR --premise default_mxcsr [--format text|json]
+       custom-ir workspace premise list --dir DIR [--format text|json]
+       custom-ir workspace assumption add --overlay PATH --id ID --statement TEXT
+                                          [--entry 0xPC/ctx0] [--rationale TEXT]
+                                          [--provenance analyst|agent|imported|observed_hypothesis]
+                                          [--image-sha1 HEX] [--base HEX]
+                                          [--conflict fail|skip|merge|replace] [--expected-rev N]
+       custom-ir workspace assumption list --overlay PATH
+       custom-ir workspace assumption delete --overlay PATH --id ID
+                                             [--image-sha1 HEX] [--base HEX] [--expected-rev N]";
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter();
@@ -91,34 +101,225 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             writeln!(out, "{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())
         }
+        "refresh" => {
+            let (mut dir, mut index, mut qidx, mut sha1, mut placement, mut project, mut overlay, mut dry_run) =
+                (None, None, None, None, None, None, None, false);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir requires PATH")?)),
+                    "--index" => index = Some(PathBuf::from(args.next().ok_or("--index requires PATH")?)),
+                    "--qidx" => qidx = Some(PathBuf::from(args.next().ok_or("--qidx requires PATH")?)),
+                    "--image-sha1" => sha1 = Some(args.next().ok_or("--image-sha1 requires HEX")?),
+                    "--placement-digest" => placement = Some(args.next().ok_or("--placement-digest requires HEX")?),
+                    "--project" => project = Some(PathBuf::from(args.next().ok_or("--project requires PATH")?)),
+                    "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
+                    "--dry-run" => dry_run = true,
+                    other => return Err(format!("unknown workspace refresh argument {other:?}\n{USAGE}")),
+                }
+            }
+            let dir = dir.ok_or("workspace refresh requires --dir")?;
+            let index = index.ok_or("workspace refresh requires --index")?;
+            let image_sha1 = sha1.ok_or("workspace refresh requires --image-sha1")?;
+            let project_semantic_sha256 = project_semantic_digest(project.as_deref())?;
+            let placement_digest = placement.unwrap_or_else(|| "unspecified".into());
+            let accepted_premises = refresh::read_accepted_premises(&dir)?;
+            let archive_bytes = std::fs::read(&index)
+                .map_err(|e| format!("{}: {e}", index.display()))?;
+            let qidx_bytes = match qidx.as_deref() {
+                Some(p) => Some((p.to_path_buf(), std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)),
+                None => None,
+            };
+            let pres_rev = match overlay.as_deref() {
+                Some(p) => ir_workbench::workspace::tx::status(p)?.revision.get(),
+                None => 0,
+            };
+            let inputs = SemanticInputs {
+                image_sha1,
+                placement_digest,
+                project_semantic_sha256,
+                accepted_premises: accepted_premises.clone(),
+                schema_version: ir_index::CURRENT_SCHEMA_VERSION,
+                qidx_version: ir_index::QIDX_VERSION,
+            };
+            let qidx_ref = qidx_bytes.as_ref().map(|(p, b)| (p.as_path(), b.as_slice()));
+            let prov = refresh::stage_and_publish_archive(
+                &dir,
+                &index,
+                &archive_bytes,
+                qidx_ref,
+                &inputs,
+                pres_rev,
+                dry_run,
+            )?;
+            let report = serde_json::json!({
+                "published": !dry_run,
+                "accepted_premises": accepted_premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                "build_provenance": prov,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())
+        }
+        "assumption" => {
+            let Some(action) = args.next() else {
+                return Err(USAGE.into());
+            };
+            match action.as_str() {
+                "list" => {
+                    let mut overlay = None;
+                    while let Some(arg) = args.next() {
+                        match arg.as_str() {
+                            "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
+                            other => return Err(format!("unknown workspace assumption list argument {other:?}\n{USAGE}")),
+                        }
+                    }
+                    let overlay = overlay.ok_or("workspace assumption list requires --overlay")?;
+                    let records = ir_workbench::workspace::tx::read_assumptions_consistent_shared(&overlay)?;
+                    let report = serde_json::json!({
+                        "assumptions": records,
+                    });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let (mut overlay, mut id, mut statement, mut entry, mut rationale, mut prov_raw) =
+                        (None, None, None, None, None, None);
+                    let (mut sha1, mut base_raw, mut conflict_raw, mut expected_rev) =
+                        (None, None, None, None);
+                    while let Some(arg) = args.next() {
+                        match arg.as_str() {
+                            "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
+                            "--id" => id = Some(args.next().ok_or("--id requires ID")?),
+                            "--statement" => statement = Some(args.next().ok_or("--statement requires TEXT")?),
+                            "--entry" => entry = Some(args.next().ok_or("--entry requires 0xPC/ctxN")?),
+                            "--rationale" => rationale = Some(args.next().ok_or("--rationale requires TEXT")?),
+                            "--provenance" => prov_raw = Some(args.next().ok_or("--provenance requires VALUE")?),
+                            "--image-sha1" => sha1 = Some(args.next().ok_or("--image-sha1 requires HEX")?),
+                            "--base" => base_raw = Some(args.next().ok_or("--base requires HEX")?),
+                            "--conflict" => conflict_raw = Some(args.next().ok_or("--conflict requires POLICY")?),
+                            "--expected-rev" => {
+                                let raw = args.next().ok_or("--expected-rev requires N")?;
+                                expected_rev = Some(ir_workbench::workspace::tx::Revision(
+                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}"))?,
+                                ));
+                            }
+                            other => return Err(format!("unknown workspace assumption add argument {other:?}\n{USAGE}")),
+                        }
+                    }
+                    let overlay = overlay.ok_or("workspace assumption add requires --overlay")?;
+                    let id = id.ok_or("workspace assumption add requires --id")?;
+                    let statement = statement.ok_or("workspace assumption add requires --statement")?;
+                    let provenance = parse_provenance(prov_raw.as_deref())?;
+                    let policy = parse_conflict_policy(conflict_raw.as_deref(), ir_workbench::workspace::tx::ConflictPolicy::Replace)?;
+                    let base = base_raw.as_deref().map(parse_hex_u64).transpose()?;
+                    let (expected_sha1, expected_base) = resolve_overlay_binding(&overlay, sha1.as_deref(), base)?;
+                    let proposal = ir_index::overlay::AssumptionProposal {
+                        format_version: ir_index::overlay::ASSUMPTIONS_VERSION,
+                        id: id.clone(),
+                        entry,
+                        statement,
+                        rationale,
+                        provenance,
+                    };
+                    proposal.validate()?;
+                    let op = ir_workbench::workspace::tx::EditOp::UpsertAssumption { proposal };
+                    let res = ir_workbench::workspace::tx::commit(
+                        &overlay,
+                        &expected_sha1,
+                        expected_base,
+                        expected_rev,
+                        policy,
+                        &[op],
+                    )?;
+                    let report = serde_json::json!({
+                        "id": id,
+                        "revision": res.revision.get(),
+                        "changed": res.changed,
+                    });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())
+                }
+                "delete" => {
+                    let (mut overlay, mut id, mut sha1, mut base_raw, mut expected_rev) =
+                        (None, None, None, None, None);
+                    while let Some(arg) = args.next() {
+                        match arg.as_str() {
+                            "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
+                            "--id" => id = Some(args.next().ok_or("--id requires ID")?),
+                            "--image-sha1" => sha1 = Some(args.next().ok_or("--image-sha1 requires HEX")?),
+                            "--base" => base_raw = Some(args.next().ok_or("--base requires HEX")?),
+                            "--expected-rev" => {
+                                let raw = args.next().ok_or("--expected-rev requires N")?;
+                                expected_rev = Some(ir_workbench::workspace::tx::Revision(
+                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}"))?,
+                                ));
+                            }
+                            other => return Err(format!("unknown workspace assumption delete argument {other:?}\n{USAGE}")),
+                        }
+                    }
+                    let overlay = overlay.ok_or("workspace assumption delete requires --overlay")?;
+                    let id = id.ok_or("workspace assumption delete requires --id")?;
+                    let base = base_raw.as_deref().map(parse_hex_u64).transpose()?;
+                    let (expected_sha1, expected_base) = resolve_overlay_binding(&overlay, sha1.as_deref(), base)?;
+                    let op = ir_workbench::workspace::tx::EditOp::DeleteAssumption { id: id.clone() };
+                    let res = ir_workbench::workspace::tx::commit(
+                        &overlay,
+                        &expected_sha1,
+                        expected_base,
+                        expected_rev,
+                        ir_workbench::workspace::tx::ConflictPolicy::Replace,
+                        &[op],
+                    )?;
+                    let report = serde_json::json!({
+                        "id": id,
+                        "revision": res.revision.get(),
+                        "changed": res.changed,
+                    });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())
+                }
+                other => Err(format!("unknown workspace assumption action {other:?}\n{USAGE}")),
+            }
+        }
         "premise" => {
             let Some(action) = args.next() else {
                 return Err(USAGE.into());
             };
             match action.as_str() {
                 "list" => {
-                    let mut dir = None;
+                    let (mut dir, mut format) = (None, None);
                     while let Some(arg) = args.next() {
                         match arg.as_str() {
                             "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir requires PATH")?)),
+                            "--format" => format = Some(args.next().ok_or("--format requires text|json")?),
                             other => return Err(format!("unknown workspace premise list argument {other:?}\n{USAGE}")),
                         }
                     }
                     let dir = dir.ok_or("workspace premise list requires --dir")?;
                     let premises = refresh::read_accepted_premises(&dir)?;
-                    let report = serde_json::json!({
-                        "accepted_premises": premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                    });
-                    writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())
+                    let list: Vec<&str> = premises.iter().map(|p| p.as_str()).collect();
+                    match format.as_deref() {
+                        None | Some("json") => {
+                            let report = serde_json::json!({ "accepted_premises": list });
+                            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                                .map_err(|e| e.to_string())
+                        }
+                        Some("text") => {
+                            for p in list {
+                                writeln!(out, "{p}").map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        }
+                        Some(other) => Err(format!("unknown --format {other:?}; expected text or json")),
+                    }
                 }
                 "accept" => {
-                    let (mut dir, mut overlay, mut id) = (None, None, None);
+                    let (mut dir, mut overlay, mut id, mut format) = (None, None, None, None);
                     while let Some(arg) = args.next() {
                         match arg.as_str() {
                             "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir requires PATH")?)),
                             "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
                             "--id" => id = Some(args.next().ok_or("--id requires PROPOSAL_ID")?),
+                            "--format" => format = Some(args.next().ok_or("--format requires text|json")?),
                             other => return Err(format!("unknown workspace premise accept argument {other:?}\n{USAGE}")),
                         }
                     }
@@ -126,25 +327,42 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     let overlay = overlay.ok_or("workspace premise accept requires --overlay")?;
                     let id = id.ok_or("workspace premise accept requires --id")?;
                     let (changed, premise, file) = refresh::accept_premise_by_proposal_id(&overlay, &dir, &id)?;
-                    let status = if changed {
-                        "semantic_rebuild required on next refresh"
-                    } else {
-                        "unchanged (0 rebuilds needed)"
-                    };
-                    writeln!(
-                        out,
-                        "accepted typed premise {} ({} total; {status})",
-                        premise.as_str(),
-                        file.premises.len()
-                    )
-                    .map_err(|e| e.to_string())
+                    match format.as_deref() {
+                        Some("json") => {
+                            let report = serde_json::json!({
+                                "action": "accept",
+                                "premise": premise.as_str(),
+                                "changed": changed,
+                                "rebuild_required": changed,
+                                "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                            });
+                            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                                .map_err(|e| e.to_string())
+                        }
+                        None | Some("text") => {
+                            let status = if changed {
+                                "semantic_rebuild required on next refresh"
+                            } else {
+                                "unchanged (0 rebuilds needed)"
+                            };
+                            writeln!(
+                                out,
+                                "accepted typed premise {} ({} total; {status})",
+                                premise.as_str(),
+                                file.premises.len()
+                            )
+                            .map_err(|e| e.to_string())
+                        }
+                        Some(other) => Err(format!("unknown --format {other:?}; expected text or json")),
+                    }
                 }
                 "revoke" => {
-                    let (mut dir, mut premise_raw) = (None, None);
+                    let (mut dir, mut premise_raw, mut format) = (None, None, None);
                     while let Some(arg) = args.next() {
                         match arg.as_str() {
                             "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir requires PATH")?)),
                             "--premise" => premise_raw = Some(args.next().ok_or("--premise requires NAME")?),
+                            "--format" => format = Some(args.next().ok_or("--format requires text|json")?),
                             other => return Err(format!("unknown workspace premise revoke argument {other:?}\n{USAGE}")),
                         }
                     }
@@ -152,18 +370,34 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     let premise_raw = premise_raw.ok_or("workspace premise revoke requires --premise")?;
                     let premise = AcceptedPremise::parse_supported(&premise_raw)?;
                     let (changed, file) = refresh::revoke_premise(&dir, premise)?;
-                    let status = if changed {
-                        "semantic_rebuild required on next refresh"
-                    } else {
-                        "unchanged (0 rebuilds needed)"
-                    };
-                    writeln!(
-                        out,
-                        "revoked typed premise {} ({} remaining; {status})",
-                        premise.as_str(),
-                        file.premises.len()
-                    )
-                    .map_err(|e| e.to_string())
+                    match format.as_deref() {
+                        Some("json") => {
+                            let report = serde_json::json!({
+                                "action": "revoke",
+                                "premise": premise.as_str(),
+                                "changed": changed,
+                                "rebuild_required": changed,
+                                "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                            });
+                            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
+                                .map_err(|e| e.to_string())
+                        }
+                        None | Some("text") => {
+                            let status = if changed {
+                                "semantic_rebuild required on next refresh"
+                            } else {
+                                "unchanged (0 rebuilds needed)"
+                            };
+                            writeln!(
+                                out,
+                                "revoked typed premise {} ({} remaining; {status})",
+                                premise.as_str(),
+                                file.premises.len()
+                            )
+                            .map_err(|e| e.to_string())
+                        }
+                        Some(other) => Err(format!("unknown --format {other:?}; expected text or json")),
+                    }
                 }
                 other => Err(format!("unknown workspace premise action {other:?}\n{USAGE}")),
             }
@@ -322,4 +556,52 @@ pub(crate) fn project_semantic_digest(project: Option<&Path>) -> Result<String, 
         let _ = write!(out, "{b:02x}");
     }
     Ok(out)
+}
+
+fn parse_provenance(raw: Option<&str>) -> Result<ir_index::overlay::OverlayProvenance, String> {
+    use ir_index::overlay::OverlayProvenance;
+    match raw {
+        None | Some("analyst") => Ok(OverlayProvenance::Analyst),
+        Some("agent") => Ok(OverlayProvenance::Agent),
+        Some("imported") => Ok(OverlayProvenance::Imported),
+        Some("observed_hypothesis") => Ok(OverlayProvenance::ObservedHypothesis),
+        Some(other) => Err(format!(
+            "unknown provenance {other:?}; expected analyst, agent, imported, or observed_hypothesis"
+        )),
+    }
+}
+
+fn parse_conflict_policy(
+    raw: Option<&str>,
+    default: ir_workbench::workspace::tx::ConflictPolicy,
+) -> Result<ir_workbench::workspace::tx::ConflictPolicy, String> {
+    use ir_workbench::workspace::tx::ConflictPolicy;
+    match raw {
+        None => Ok(default),
+        Some("fail") => Ok(ConflictPolicy::Fail),
+        Some("skip") => Ok(ConflictPolicy::Skip),
+        Some("merge") => Ok(ConflictPolicy::Merge),
+        Some("replace") => Ok(ConflictPolicy::Replace),
+        Some(other) => Err(format!("unknown conflict policy {other:?}; expected fail, skip, merge, or replace")),
+    }
+}
+
+fn parse_hex_u64(raw: &str) -> Result<u64, String> {
+    ir_index::overlay::parse_address(raw).ok_or_else(|| format!("expected hexadecimal address, got {raw:?}"))
+}
+
+fn resolve_overlay_binding(
+    overlay_path: &Path,
+    explicit_sha1: Option<&str>,
+    explicit_base: Option<u64>,
+) -> Result<(String, Option<u64>), String> {
+    let (ov, _) = ir_workbench::workspace::tx::read_consistent_shared(overlay_path, explicit_sha1, explicit_base)?;
+    match (ov, explicit_sha1) {
+        (Some(ov), _) => Ok((ov.image_sha1, explicit_base.or(ov.image_base))),
+        (None, Some(sha1)) => Ok((sha1.to_owned(), explicit_base)),
+        (None, None) => Err(format!(
+            "{}: overlay does not exist yet; initialize it first or pass --image-sha1",
+            overlay_path.display()
+        )),
+    }
 }

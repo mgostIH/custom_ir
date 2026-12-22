@@ -56,13 +56,24 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let encoding = if row.completeness == Completeness::Open { function.site_return_encoding(row) } else { None };
     let missing = match encoding {
         Some(ReturnEncoding::Native { link_bit: Some(true) }) =>
-            Some("Establish that the caller returns to Thumb mode (incoming link bit 1)."),
+            Some("Establish that the caller returns to Thumb mode (incoming link bit 1).".to_owned()),
         Some(ReturnEncoding::Native { link_bit: Some(false) }) =>
-            Some("Establish that the caller returns to ARM mode (incoming link bit 0)."),
+            Some("Establish that the caller returns to ARM mode (incoming link bit 0).".to_owned()),
         Some(ReturnEncoding::Native { link_bit: None }) =>
-            Some("Prove the return frame is intact and the saved return address or link register is restored."),
+            Some("Prove the return frame is intact and the saved return address or link register is restored.".to_owned()),
         Some(ReturnEncoding::Machine) => None,
-        None => loss.map(|l| premise(l.blocker)),
+        None => loss.map(|l| {
+            let base = premise(l.blocker);
+            let is_n64 = snapshot.header.semantic_contract.isa == "mips"
+                && snapshot.header.semantic_contract.placement == ir_index::ImagePlacement::Unmapped;
+            if is_n64 && l.blocker == Blocker::UnvalidatedTablePrefix {
+                format!(
+                    "{base} N64 boot RDRAM is mutable by default; if this jump table resides in immutable rodata, re-index with --immutable-boot-rodata START..END or project.json \"immutable-boot-ranges\"."
+                )
+            } else {
+                base.to_owned()
+            }
+        }),
     };
     let contract = &snapshot.header.semantic_contract;
     let library_for = |pc| contract.library_for(pc);

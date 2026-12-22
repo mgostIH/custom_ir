@@ -258,7 +258,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 .map_err(|e| e.to_string())?;
             Some(crate::runtime::LiveImage { path, elf, target: live_target.for_execution(ExecutionPermission::opt_in()) })
         } else { None };
-        let gba = gba_rom.as_ref().map(|(path, sha1, len)| crate::runtime::GbaLiveImage { path, sha1: *sha1, len: *len });
+        let gba = gba_rom.as_ref().map(|(path, sha1, len)| {
+            let symbols = image.and_then(|img| match img.bytes() {
+                ImageBytes::Gba { symbols: Some(elf_bytes), .. } => Some(elf_bytes.as_slice()),
+                ImageBytes::Gba { symbols: None, .. } | ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::N64(_) => None,
+            });
+            crate::runtime::GbaLiveImage { path, sha1: *sha1, len: *len, symbols }
+        });
         let mut serve = |bound: Option<&BoundImage<'_, '_>>| serve_requests(&mut input, &mut out, generation.id(),
             &mut active, bound, project, &mut overlay, trace, live, gba, cap);
         match image {

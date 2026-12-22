@@ -3,7 +3,7 @@ use crate::verify::evidence::{hex, node, refusal};
 use ir_sat::receipt::{self, Admission, Refusal};
 
 pub(crate) struct Session<'a> {
-    pub(super) checked: claim::receipts::Session<'a>,
+    pub(crate) checked: claim::receipts::Session<'a>,
 }
 impl<'a> From<claim::receipts::Session<'a>> for Session<'a> {
     fn from(checked: claim::receipts::Session<'a>) -> Self { Self { checked } }

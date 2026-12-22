@@ -105,6 +105,8 @@ pub(crate) struct GbaLiveImage<'a> {
     pub path: &'a Path,
     pub sha1: [u8; 20],
     pub len: u64,
+    /// Optional paired ELF symbol image from `--real`, retaining checked GBA function extents.
+    pub symbols: Option<&'a [u8]>,
 }
 
 #[derive(Default, Deserialize)]

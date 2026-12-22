@@ -517,6 +517,34 @@ pub(super) fn workspace_premise_revoke(name: &str) -> Value {
         json!({"premise": string()}), &["premise"])
 }
 
+pub(super) fn assumption_add(name: &str) -> Value {
+    tool(name, "Record a typed assumption proposal in assumptions.jsonl through the locked workspace transaction engine. Proposals never take effect until explicitly accepted via workspace_premise_accept.",
+        json!({
+            "id": string(),
+            "statement": string(),
+            "entry": string(),
+            "rationale": string(),
+            "provenance": {"type": "string", "enum": ["analyst", "agent", "imported", "observed_hypothesis"]},
+        }),
+        &["id", "statement"])
+}
+
+pub(super) fn assumption_list(name: &str) -> Value {
+    tool(name, "List assumption proposals currently recorded in assumptions.jsonl under a shared lock.",
+        json!({}), &[])
+}
+
+pub(super) fn overlay_apply_batch(name: &str) -> Value {
+    tool(name, "Atomically apply a batch of typed Overlay v2 EditOp items (structs, enums, globals, functions, locals, site notes, hypotheses, assumption proposals) through the locked transaction engine with undo journal support. Non-authoritative presentation only.",
+        json!({
+            "ops": {"type": "array", "minItems": 1, "maxItems": 4096, "items": {"type": "object"}},
+            "policy": {"type": "string", "enum": ["fail", "skip", "merge", "replace"]},
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "dry_run": {"type": "boolean"},
+        }),
+        &["ops"])
+}
+
 fn strings(max: usize) -> Value { json!({"type":"array","maxItems":max,"items":{"type":"string"}}) }
 
 fn runtime_args() -> Value {

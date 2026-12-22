@@ -175,6 +175,8 @@ pub(super) fn specs() -> &'static [ToolSpec] {
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(add_site_note, |args, ctx| overlay::write(overlay::Edit::Note, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
+        tool!(overlay_apply_batch, |args, ctx| overlay::write(overlay::Edit::Batch, args, ctx))
+            .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(workspace_status, |args, ctx| overlay::write(overlay::Edit::Status, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(workspace_undo, |args, ctx| overlay::write(overlay::Edit::Undo, args, ctx))
@@ -186,6 +188,10 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(workspace_premise_accept, |args, ctx| overlay::write(overlay::Edit::PremiseAccept, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(workspace_premise_revoke, |args, ctx| overlay::write(overlay::Edit::PremiseRevoke, args, ctx))
+            .requires(&[RequiresWritableOverlay]).startup_only(),
+        tool!(assumption_add, |args, ctx| overlay::write(overlay::Edit::AssumptionAdd, args, ctx))
+            .requires(&[RequiresWritableOverlay]).startup_only(),
+        tool!(assumption_list, |args, ctx| overlay::write(overlay::Edit::AssumptionList, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(runtime_plan_probes, runtime::runtime_plan_probes).requires(&[RequiresIndex]).startup_only(),
         tool!(runtime_probe, runtime::runtime_probe).requires(&[RequiresLiveLinux]).startup_only(),
@@ -253,7 +259,7 @@ mod tests {
         }
         for (names, message) in [
             (&["runtime_plan_probes"][..], "runtime_plan_probes requires --index at startup"),
-            (&["proof_frame", "annotate_symbol", "define_struct", "add_site_note", "workspace_status", "workspace_undo", "workspace_reload", "workspace_refresh", "workspace_premise_accept", "workspace_premise_revoke"][..], "unknown tool"),
+            (&["proof_frame", "annotate_symbol", "define_struct", "add_site_note", "overlay_apply_batch", "workspace_status", "workspace_undo", "workspace_reload", "workspace_refresh", "workspace_premise_accept", "workspace_premise_revoke", "assumption_add", "assumption_list"][..], "unknown tool"),
             (&["runtime_probe", "runtime_diff_exec", "runtime_diverge"][..], "live runtime requires --elf and --allow-live-runtime at startup"),
         ] {
             for name in names {

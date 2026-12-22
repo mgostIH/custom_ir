@@ -15,7 +15,7 @@ use super::{
         elide_status, register_unchanged, resolve_alias, scratch, unchanged_between, undefined_flags, value,
     },
     mechanics::{Mechanics, Preservation, ReturnValue, call_preservation, call_preserves},
-    predicate::{Guard, Match, Predicate},
+    predicate::{FpPredicate, Guard, Match, Predicate},
 };
 use crate::dossier::Input;
 use ir_analysis::effects::Effects;
@@ -161,6 +161,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) return_joins: HashMap<usize, usize>,
     pub(super) uses: HashMap<ValueId, (Site, usize)>,
     pub(super) comparisons: Vec<Option<Predicate<'a>>>,
+    pub(super) fp_comparisons: Vec<Option<FpPredicate<'a>>>,
     pub(super) guards: Vec<Option<GuardEdges<'a>>>,
     pub(super) mechanics: Mechanics<'a>,
     pub(super) rendered: Vec<Vec<&'a Operand>>,
@@ -265,6 +266,11 @@ impl<'a> PseudoPlan<'a> {
                 matcher.predicate(cond)
             } else { None }
         }).collect();
+        let fp_comparisons: Vec<_> = body.blocks.iter().zip(&guards).zip(&comparisons).map(|((b, guard), cmp)| {
+            if !opts.strict && guard.is_none() && cmp.is_none() && let Term::BranchIf { cond, .. } = &b.term {
+                matcher.fp_predicate(cond)
+            } else { None }
+        }).collect();
         let mechanics = if opts.strict {
             Mechanics::default()
         } else {
@@ -285,6 +291,8 @@ impl<'a> PseudoPlan<'a> {
                     args.extend(ret.iter().filter_map(|r| r.operand()));
                 } else if let Some(p) = comparisons[n] {
                     args.extend([p.lhs, p.rhs]);
+                } else if let Some(fp) = fp_comparisons[n] {
+                    args.extend([fp.lhs, fp.rhs]);
                 } else {
                     match &b.term {
                         Term::BranchIf { cond, .. } => args.push(cond),
@@ -311,6 +319,7 @@ impl<'a> PseudoPlan<'a> {
             return_joins: HashMap::new(),
             uses: HashMap::new(),
             comparisons,
+            fp_comparisons,
             guards,
             annotations: Annotations {
                 provenance: input.provenance.get(&entry),

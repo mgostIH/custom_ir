@@ -44,7 +44,6 @@ pub(crate) fn site_receipt_annotations(
 /// when every note's `(caller_entry, caller_body)` matches the exact analyzed
 /// body. Deduplicates repeated notes and propagates annotation premises into
 /// `slot.authority`.
-#[cfg(test)]
 pub(crate) fn attach_receipt_annotations(
     proofs: &mut BTreeMap<Address, FunctionProofs>,
     entry: Address,

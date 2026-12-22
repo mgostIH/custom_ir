@@ -407,9 +407,26 @@ fn report_discovery(
         return crate::emit::export(path, *root, &prepared);
     }
     let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
-    let proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
+    let mut proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
         options.root_only.then_some(roots), !declared.contracts.is_empty()
             || discovered.bodies.keys().any(|&entry| discovered.is_declared(entry)), mxcsr)).transpose()?;
+    if matches!(options.format, Format::Pseudo | Format::PseudoJson)
+        && !options.pseudo_strict
+        && let Some(receipts) = module.resources.and_then(|r| r.receipts)
+    {
+        let mut attached = proofs.take().unwrap_or_default();
+        for &entry in roots {
+            if let Some(body) = prepared.bodies.get(&entry) {
+                let notes = receipts.site_notes(entry, body.id());
+                if !notes.is_empty() {
+                    smt_prune::attach_receipt_annotations(&mut attached, entry, body.id(), notes);
+                }
+            }
+        }
+        if !attached.is_empty() {
+            proofs = Some(attached);
+        }
+    }
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, declared_contracts: &declared.contracts,
         assume_default_mxcsr: mxcsr,
@@ -465,11 +482,18 @@ fn emit(
     };
     let input = Input { supplements, ..input };
     if let Some(resources) = resources {
-        let input = Input { supplements: Supplements { trace: resources.trace, ..input.supplements }, ..input };
+        let trace_fallback = options.trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
+            trace, classes: &options.trace_classes,
+        });
+        let overlay = resources.overlay.or(options.sidecar.as_ref());
+        let input = Input { supplements: Supplements { trace: resources.trace.or(trace_fallback), ..input.supplements }, ..input };
         return match options.format {
             Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
                 strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
-            }, resources.overlay),
+            }, overlay),
+            Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
+                strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+            }, overlay),
             Format::IrJson => ir_report::ir_json::write(out, &input).map_err(|error| error.to_string()),
             Format::Text | Format::Brief | Format::Dossier | Format::Json | Format::Ir => Err("unsupported bound report format".into()),
         };
@@ -488,6 +512,9 @@ fn emit(
     let overlay = &options.sidecar;
     match options.format {
         Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
+            strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+        }, overlay.as_ref())?,
+        Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
             strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
         }, overlay.as_ref())?,
         Format::IrJson => ir_report::ir_json::write(out, &input).map_err(|error| error.to_string())?,
@@ -525,6 +552,13 @@ pub(crate) fn write_pseudo(out: &mut impl Write, input: &Input<'_>, options: ir_
 ) -> Result<(), String> {
     ir_report::pseudo::render_pseudo(out, input, &options, overlay.map(|o| o as &dyn ir_report::pseudo::PresentationOverlay))
         .and_then(|()| overlay.map_or(Ok(()), |overlay| write_overlay_notes(out, input, overlay)))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_pseudo_json(out: &mut impl Write, input: &Input<'_>, options: ir_report::pseudo::PseudoOptions<'_>,
+    overlay: Option<&ir_index::overlay::Overlay>,
+) -> Result<(), String> {
+    ir_report::pseudo::render_pseudo_json(out, input, &options, overlay.map(|o| o as &dyn ir_report::pseudo::PresentationOverlay))
         .map_err(|e| e.to_string())
 }
 

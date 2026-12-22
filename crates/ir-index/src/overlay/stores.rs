@@ -147,7 +147,10 @@ impl AssumptionProposal {
         if let Some(entry) = &self.entry
             && !canonical_pc(entry)
         {
-            return Err(format!("invalid entry {entry:?} on assumption {:?}", self.id));
+            return Err(format!(
+                "invalid entry {entry:?} on assumption {:?}; expected canonical PC/context format like 0x1000/ctx0",
+                self.id
+            ));
         }
         Ok(())
     }

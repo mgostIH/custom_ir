@@ -336,7 +336,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
 
     let (isa, abi_name) = abi_name(image.image);
     let (mut summaries, mut immutable) = (Vec::new(), false);
-    let resources = Resources { index: None, project: image.project_data, overlay: None, trace: None };
+    let resources = Resources { index: None, project: image.project_data, overlay: None, trace: None, receipts: image.receipts.map(|r| &r.checked) };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
     let mut output = None;

@@ -22,9 +22,97 @@ pub(super) struct State {
     pub(super) startup_base: Option<u64>,
 }
 
-pub(super) enum Edit { Annotate, Define, Note, Undo, Status, Reload, Refresh, PremiseAccept, PremiseRevoke }
+pub(super) enum Edit { Annotate, Define, Note, Batch, Undo, Status, Reload, Refresh, PremiseAccept, PremiseRevoke, AssumptionAdd, AssumptionList }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    if matches!(edit, Edit::Batch) {
+        const MAX_BATCH_OPS: usize = 4096;
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let BatchArgs { ops, policy, expected_revision, dry_run } = parse(arguments)?;
+        if ops.is_empty() {
+            return Err(invalid("overlay_apply_batch requires at least one op"));
+        }
+        if ops.len() > MAX_BATCH_OPS {
+            return Err(invalid(format!("overlay_apply_batch exceeds {MAX_BATCH_OPS} ops")));
+        }
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
+        let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
+        let expected_base = context.overlay.startup_base;
+        if expected_base.is_none() && current.image_base.is_some() {
+            return Err(invalid("overlay image_base is set for an unmapped index placement"));
+        }
+        let rev = expected_revision.map(Revision).unwrap_or(Revision(current.revision));
+        let policy = match policy.as_deref() {
+            None | Some("fail") => ConflictPolicy::Fail,
+            Some("skip") => ConflictPolicy::Skip,
+            Some("merge") => ConflictPolicy::Merge,
+            Some("replace") => ConflictPolicy::Replace,
+            Some(other) => return Err(invalid(format!("invalid policy {other:?}; expected fail, skip, merge, or replace"))),
+        };
+        if dry_run.unwrap_or(false) {
+            let preview = tx::preview(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
+                .map_err(invalid)?;
+            let text = serde_json::to_string_pretty(&preview).map_err(|e| invalid(e.to_string()))?;
+            return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+        }
+        let (res, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
+            .map_err(invalid)?;
+        let next_ov = ov.ok_or_else(|| invalid("overlay missing after batch commit"))?;
+        context.overlay.value = Some(next_ov);
+        context.overlay.hypotheses = hyps;
+        let text = serde_json::to_string_pretty(&res).map_err(|e| invalid(e.to_string()))?;
+        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::AssumptionList) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let EmptyArgs {} = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let records = tx::read_assumptions_consistent_shared(&path).map_err(invalid)?;
+        let text = serde_json::to_string_pretty(&serde_json::json!({ "assumptions": records }))
+            .map_err(|e| invalid(e.to_string()))?;
+        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::AssumptionAdd) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let AssumptionAddArgs { id, statement, entry, rationale, provenance } = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
+        let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
+        let expected_base = context.overlay.startup_base;
+        if expected_base.is_none() && current.image_base.is_some() {
+            return Err(invalid("overlay image_base is set for an unmapped index placement"));
+        }
+        let proposal = ir_index::overlay::AssumptionProposal {
+            format_version: ir_index::overlay::ASSUMPTIONS_VERSION,
+            id: id.clone(),
+            entry,
+            statement,
+            rationale,
+            provenance: provenance.unwrap_or(OverlayProvenance::Agent),
+        };
+        proposal.validate().map_err(invalid)?;
+        let op = EditOp::UpsertAssumption { proposal };
+        let (res, ov, hyps) = tx::commit_returning_state(
+            &path,
+            &expected_sha1,
+            expected_base,
+            Some(Revision(current.revision)),
+            ConflictPolicy::Replace,
+            &[op],
+        )
+        .map_err(invalid)?;
+        let next_ov = ov.ok_or_else(|| invalid("overlay missing after commit"))?;
+        context.overlay.value = Some(next_ov);
+        context.overlay.hypotheses = hyps;
+        let report = serde_json::json!({
+            "id": id,
+            "revision": res.revision.get(),
+            "changed": res.changed,
+        });
+        let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
+        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
     if matches!(edit, Edit::Refresh) {
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let EmptyArgs {} = parse(arguments)?;
@@ -315,7 +403,7 @@ impl State {
                 };
                 EditOp::SetSiteNote { key: site_key(entry, source).to_string(), note }
             }
-            Edit::Status | Edit::Undo | Edit::Reload | Edit::Refresh | Edit::PremiseAccept | Edit::PremiseRevoke => unreachable!("handled in write()"),
+            Edit::Batch | Edit::Status | Edit::Undo | Edit::Reload | Edit::Refresh | Edit::PremiseAccept | Edit::PremiseRevoke | Edit::AssumptionAdd | Edit::AssumptionList => unreachable!("handled in write()"),
         };
         let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
@@ -411,8 +499,27 @@ struct PremiseAcceptArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BatchArgs {
+    ops: Vec<EditOp>,
+    policy: Option<String>,
+    expected_revision: Option<u64>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PremiseRevokeArgs {
     premise: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssumptionAddArgs {
+    id: String,
+    statement: String,
+    entry: Option<String>,
+    rationale: Option<String>,
+    provenance: Option<OverlayProvenance>,
 }
 
 #[derive(Deserialize)]

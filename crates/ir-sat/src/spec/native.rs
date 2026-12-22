@@ -759,6 +759,23 @@ fn replay_with_undef_flags_inner(
     Ok((actual, expected, recorded))
 }
 
+/// Replay a concrete witness with persisted choice tape and authenticated
+/// `site_axioms.callee_bodies` (concrete-only callee replay; zero SMT trust).
+/// The choice tape is always explicit: any executed `read_input[0, bv16]` site
+/// absent from `choices` fails closed.
+pub fn replay_with_axioms_and_choices(
+    binary: &Function,
+    spec: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    choices: &[crate::spec::ChoiceEntry],
+) -> Result<(Observations, Observations), String> {
+    let keyed: Vec<(ChoiceKey, u16)> = choices.iter().map(ChoiceKey::from_entry).collect::<Result<_, _>>()?;
+    let (actual, expected, _) = replay_with_callees_inner(binary, spec, c, case, block_budget, &keyed, &[], None, false, true)?;
+    Ok((actual, expected))
+}
+
 /// Replay both sides concretely for `miter_with_axioms`, following direct and
 /// indirect `Term::Call`s into authenticated real machine `callee_bodies` on a
 /// bounded call stack. Returns `Err` if any target body is missing, a return
@@ -776,9 +793,25 @@ pub(super) fn replay_with_callees(
     right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
+    replay_with_callees_inner(left, right, c, case, block_budget, left_undef_flags, right_undef_flags, right_plan, compare_mode, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_with_callees_inner(
+    left: &Function,
+    right: &Function,
+    c: &Contract,
+    case: &Case,
+    block_budget: u64,
+    left_undef_flags: &[(ChoiceKey, u16)],
+    right_undef_flags: &[(ChoiceKey, u16)],
+    right_plan: Option<&super::SiteAxiomPlan>,
+    compare_mode: bool,
+    explicit_choices: bool,
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
     let left_plan = c.site_axioms.as_deref();
     if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
-        return replay_with_undef_flags_recorded(left, right, c, case, block_budget, left_undef_flags);
+        return replay_with_undef_flags_inner(left, right, c, case, block_budget, left_undef_flags, explicit_choices);
     }
     c.validate(left, right)?;
     c.validate_case(case)?;
@@ -791,7 +824,7 @@ pub(super) fn replay_with_callees(
     let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
     let left_dead = host::dead_undef_flag_sites(left);
     state
-        .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, false, true, &mut actual, |args, host| {
+        .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, explicit_choices, true, &mut actual, |args, host| {
             host.set_dead_undef_sites(left_dead);
             let res = run_callee_frame(
                 None,

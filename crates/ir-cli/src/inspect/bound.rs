@@ -18,6 +18,7 @@ pub(crate) struct Resources<'a> {
     pub project: Option<&'a Project>,
     pub overlay: Option<&'a Overlay>,
     pub trace: Option<TracePresentation<'a>>,
+    pub receipts: Option<&'a ir_workbench::claim::receipts::Session<'a>>,
 }
 
 pub(crate) fn render(out: &mut impl Write, image: &Image, session: Option<&mut WorkspaceSession>,

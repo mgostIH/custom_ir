@@ -386,6 +386,9 @@ fn inspect(
         Format::Pseudo => crate::inspect::write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
             strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(), ..Default::default()
         }, scan.overlay)?,
+        Format::PseudoJson => crate::inspect::write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
+            strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(), ..Default::default()
+        }, scan.overlay)?,
         Format::Text => {
             report::show(out, &input)?;
             if output.emit_ir {

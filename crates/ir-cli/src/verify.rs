@@ -454,6 +454,7 @@ fn execute(
             record["spec_ir"] = evidence::hex(receipt::ir_key(&spec).bytes()).into();
             record["axioms"] = serde_json::json!(descriptors);
         }
+        if !matches!(options.check, Check::Replay { .. }) {
         let outcome = ir_sat::spec::axioms::exact_with_axioms(&binary, &spec, &contract, exact_limits)
             .map_err(|e| format!("INCONCLUSIVE: {e}"))?;
         match outcome {
@@ -513,6 +514,7 @@ fn execute(
                 }
                 return Ok(Outcome::NotProved);
             }
+        }
         }
     }
     if let Some(record) = record {
@@ -648,8 +650,12 @@ fn execute(
             if let Some(record) = record {
                 record["artifacts"]["replay"] = serde_json::json!(file);
             }
-            let (binary_outputs, spec_outputs) = ir_sat::spec::replay_with_choices(&binary, &spec, &contract, &inputs, block_budget, &undef_flags)
-                .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
+            let (binary_outputs, spec_outputs) = if contract.site_axioms.is_some() {
+                ir_sat::spec::replay_with_axioms_and_choices(&binary, &spec, &contract, &inputs, block_budget, &undef_flags)
+            } else {
+                ir_sat::spec::replay_with_choices(&binary, &spec, &contract, &inputs, block_budget, &undef_flags)
+            }
+            .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
             if binary_outputs == spec_outputs {
                 *decision = evidence::VerificationResult::Replay;
                 writeln!(out, "{}: this concrete case agrees (not a proof)", decision.heading())?;

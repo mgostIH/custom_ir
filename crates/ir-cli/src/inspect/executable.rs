@@ -244,6 +244,7 @@ struct Loaded<'a> {
     initial_data: Vec<(u64, &'a [u8])>,
     leaf_loader: Option<(&'a PeDecoder<'a>, bool)>,
     local_tables: Option<ir_analysis::discover::LocalTables<'a>>,
+    receipts: Option<&'a ir_workbench::claim::receipts::Session<'a>>,
 }
 
 fn elf_rtti(image: &elf::Executable, readonly: &[(u64, &[u8])]) -> Result<ir_index::whole::rtti::RttiObjects, String> {
@@ -300,8 +301,26 @@ pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract 
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let assume_mxcsr = options.assume_default_mxcsr;
     let indexing = options.index.index_out.is_some();
+    let assume_mxcsr = if indexing
+        && !options.assume_default_mxcsr
+        && let Some(out_path) = options.index.index_out.as_deref()
+    {
+        let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok() {
+            let premises = ir_workbench::workspace::refresh::read_accepted_premises(parent)?;
+            if premises.contains(&ir_workbench::workspace::refresh::AcceptedPremise::DefaultMxcsr) {
+                options.assume_default_mxcsr = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        options.assume_default_mxcsr
+    };
     let source = match kind {
         Kind::Elf => ir_image::ImageSource::Elf(&bytes),
         Kind::Pe => ir_image::ImageSource::Pe(&bytes),
@@ -360,6 +379,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 data_range: &|base, stop| image.table_data_range(base, stop),
             };
             let scopes = if scoped { loaded.executable().scopes() } else { &[] };
+            let receipt_session = if !indexing
+                && matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson)
+                && !options.pseudo_strict
+                && let Some(dir) = receipts
+            {
+                Some(crate::check::Session::load(dir, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
+                    .map_err(|e| format!("receipt admission failed: {e}"))?)
+            } else { None };
             let r = run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: loaded.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges, scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
@@ -368,8 +395,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
+                receipts: receipt_session.as_ref().map(|s| &s.checked),
             }, elf_listing_decoder(image, &lifter, options, scoped));
-            if r.is_ok() && let Some(receipts) = receipts {
+            if r.is_ok() && let Some(session) = receipt_session {
+                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+            } else if r.is_ok() && let Some(receipts) = receipts {
                 let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
@@ -432,7 +462,15 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 }).collect();
                 let scopes = loaded.executable().scopes();
                 let thunk = |stub| decoder.bound_thunk(None, stub);
-                run_loaded(out, options, Loaded {
+                let receipt_session = if !indexing
+                    && matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson)
+                    && !options.pseudo_strict
+                    && let Some(dir) = receipts
+                {
+                    Some(crate::check::Session::load(dir, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
+                        .map_err(|e| format!("receipt admission failed: {e}"))?)
+                } else { None };
+                let r = run_loaded(out, options, Loaded {
                     kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: loaded.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                     decode_admission: super::DecodeAdmission { ranges, scopes, guard_dispatch: image.guard_dispatch,
                         numeric_readonly: numeric.as_deref(), executable: Some(executable),
@@ -443,9 +481,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                     local_tables: None,
                     leaf_loader: Some((&decoder, leaf_enabled)), rtti_truncated,
                     initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
-                }, |root, at| decoder.decode(root, at, purpose))
+                    receipts: receipt_session.as_ref().map(|s| &s.checked),
+                }, |root, at| decoder.decode(root, at, purpose));
+                (r, receipt_session)
             };
-            if r.is_ok() && let Some(receipts) = receipts {
+            let (r, receipt_session) = r;
+            if r.is_ok() && let Some(session) = receipt_session {
+                session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
+            } else if r.is_ok() && let Some(receipts) = receipts {
                 let session = crate::check::Session::load(receipts, &loaded, Some(&bytes), options.project.as_ref(), assume_mxcsr)
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
@@ -490,7 +533,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, decode_admission, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables, entry_coverage } = loaded;
+    let Loaded { kind, image, decode_admission, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables, entry_coverage, receipts } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let names = names(functions, imports);
@@ -529,7 +572,13 @@ fn run_loaded(
         starts: &|at| starts.contains(&at),
         local_tables,
         same_function: None,
-        resources: None,
+        resources: receipts.map(|receipts| super::bound::Resources {
+            index: callee_index.as_ref(),
+            project: options.project.as_ref(),
+            overlay: options.sidecar.as_ref(),
+            trace: None,
+            receipts: Some(receipts),
+        }),
     }, decode, true, false)
 }
 

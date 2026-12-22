@@ -773,6 +773,13 @@ def check_versions_manifest(root: Path, present: set[str]) -> None:
         expected = f"pub const ACCEPTED_PREMISES_VERSION: u32 = {versions['accepted_premises']['version']};"
         if expected not in text:
             raise ValueError(f"versions.toml: accepted_premises.version disagrees with {refresh}")
+    pseudo_json = root / "crates/ir-report/src/pseudo/json.rs"
+    if pseudo_json.is_file():
+        if "pseudo_json" not in versions:
+            raise ValueError("versions.toml: missing [pseudo_json] version declaration")
+        expected = f"pub const PSEUDO_JSON_VERSION: u32 = {versions['pseudo_json']['version']};"
+        if expected not in pseudo_json.read_text(encoding="utf-8"):
+            raise ValueError(f"versions.toml: pseudo_json.version disagrees with {pseudo_json}")
 
 
 def check_query_only_graphs(root: Path, present: set[str]) -> None:

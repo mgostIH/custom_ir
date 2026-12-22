@@ -11,7 +11,108 @@ use ir_core::{ast::*, provenance::Address};
 const LT: u8 = 1;
 const EQ: u8 = 2;
 const GT: u8 = 4;
+const UNORD: u8 = 8;
 const ALL: u8 = LT | EQ | GT;
+const FP_ALL: u8 = LT | EQ | GT | UNORD;
+
+/// Exact IEEE-754 floating-point predicate over `{LT, EQ, GT, UNORD}`,
+/// preserving NaN semantics verbatim (never collapsing ordered and unordered).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FpPredicate<'a> {
+    pub lhs: &'a Operand,
+    pub rhs: &'a Operand,
+    pub format: FpFormat,
+    pub mask: u8,
+}
+
+impl FpPredicate<'_> {
+    pub fn operator(self) -> Option<&'static str> {
+        let prefix = match self.format {
+            FpFormat::F32 => "f32",
+            FpFormat::F64 => "f64",
+        };
+        let suffix = match self.mask {
+            m if m == LT => "lt",
+            m if m == EQ => "eq",
+            m if m == GT => "gt",
+            m if m == (LT | EQ) => "le",
+            m if m == (GT | EQ) => "ge",
+            m if m == (LT | GT) => "ne_ordered",
+            m if m == UNORD => "unordered",
+            m if m == (LT | EQ | GT) => "ordered",
+            m if m == (LT | UNORD) => "lt_or_unordered",
+            m if m == (EQ | UNORD) => "eq_or_unordered",
+            m if m == (GT | UNORD) => "gt_or_unordered",
+            m if m == (LT | EQ | UNORD) => "le_or_unordered",
+            m if m == (GT | EQ | UNORD) => "ge_or_unordered",
+            m if m == (LT | GT | UNORD) => "ne",
+            _ => return None,
+        };
+        // Static strings without allocation.
+        match (self.format, suffix) {
+            (FpFormat::F32, "lt") => Some("f32.lt"),
+            (FpFormat::F32, "eq") => Some("f32.eq"),
+            (FpFormat::F32, "gt") => Some("f32.gt"),
+            (FpFormat::F32, "le") => Some("f32.le"),
+            (FpFormat::F32, "ge") => Some("f32.ge"),
+            (FpFormat::F32, "ne_ordered") => Some("f32.ne_ordered"),
+            (FpFormat::F32, "unordered") => Some("f32.unordered"),
+            (FpFormat::F32, "ordered") => Some("f32.ordered"),
+            (FpFormat::F32, "lt_or_unordered") => Some("f32.lt_or_unordered"),
+            (FpFormat::F32, "eq_or_unordered") => Some("f32.eq_or_unordered"),
+            (FpFormat::F32, "gt_or_unordered") => Some("f32.gt_or_unordered"),
+            (FpFormat::F32, "le_or_unordered") => Some("f32.le_or_unordered"),
+            (FpFormat::F32, "ge_or_unordered") => Some("f32.ge_or_unordered"),
+            (FpFormat::F32, "ne") => Some("f32.ne"),
+            (FpFormat::F64, "lt") => Some("f64.lt"),
+            (FpFormat::F64, "eq") => Some("f64.eq"),
+            (FpFormat::F64, "gt") => Some("f64.gt"),
+            (FpFormat::F64, "le") => Some("f64.le"),
+            (FpFormat::F64, "ge") => Some("f64.ge"),
+            (FpFormat::F64, "ne_ordered") => Some("f64.ne_ordered"),
+            (FpFormat::F64, "unordered") => Some("f64.unordered"),
+            (FpFormat::F64, "ordered") => Some("f64.ordered"),
+            (FpFormat::F64, "lt_or_unordered") => Some("f64.lt_or_unordered"),
+            (FpFormat::F64, "eq_or_unordered") => Some("f64.eq_or_unordered"),
+            (FpFormat::F64, "gt_or_unordered") => Some("f64.gt_or_unordered"),
+            (FpFormat::F64, "le_or_unordered") => Some("f64.le_or_unordered"),
+            (FpFormat::F64, "ge_or_unordered") => Some("f64.ge_or_unordered"),
+            (FpFormat::F64, "ne") => Some("f64.ne"),
+            _ => {
+                let _ = prefix;
+                None
+            }
+        }
+    }
+
+    pub fn negate(mut self) -> Self {
+        self.mask ^= FP_ALL;
+        self
+    }
+
+    fn combine(mut self, other: Self, op: Binary) -> Option<Self> {
+        if self.format != other.format {
+            return None;
+        }
+        let mask = if self.lhs == other.lhs && self.rhs == other.rhs {
+            other.mask
+        } else if self.rhs == other.lhs && self.lhs == other.rhs {
+            ((other.mask & LT) << 2) | (other.mask & EQ) | ((other.mask & GT) >> 2) | (other.mask & UNORD)
+        } else {
+            return None;
+        };
+        self.mask = match op {
+            Binary::And => self.mask & mask,
+            Binary::Or => self.mask | mask,
+            Binary::Xor => self.mask ^ mask,
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::UDiv | Binary::SDiv
+            | Binary::URem | Binary::SRem | Binary::Shl | Binary::LShr | Binary::AShr
+            | Binary::Rol | Binary::Ror | Binary::Eq | Binary::Ne | Binary::ULt
+            | Binary::ULe | Binary::SLt | Binary::SLe => return None,
+        };
+        Some(self)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
@@ -121,6 +222,53 @@ impl<'a> Match<'a, '_> {
         let p = self.recognize(cond, 12)?;
         p.operator()?;
         Some(p)
+    }
+
+    pub fn fp_predicate(&self, cond: &'a Operand) -> Option<FpPredicate<'a>> {
+        let p = self.recognize_fp(cond, 12)?;
+        p.operator()?;
+        Some(p)
+    }
+
+    fn recognize_fp(&self, arg: &'a Operand, budget: u8) -> Option<FpPredicate<'a>> {
+        let budget = budget.checked_sub(1)?;
+        let def = self.values.def(arg)?;
+        if self.values.width(arg) != Width::B1 {
+            return None;
+        }
+        let inst = def.inst;
+        if def.lane == 0 {
+            if let Op::Fp(fp) = inst.op {
+                let mask = match fp.kind {
+                    FpKind::Unordered => UNORD,
+                    FpKind::Lt => LT,
+                    FpKind::Eq => EQ,
+                    FpKind::Add | FpKind::Sub | FpKind::Mul | FpKind::Div | FpKind::Sqrt
+                    | FpKind::Fma | FpKind::Le | FpKind::ToInt { .. } | FpKind::FromInt { .. }
+                    | FpKind::Convert(_) => return None,
+                };
+                if inst.args.len() >= 2 && matches!(fp.format, FpFormat::F32 | FpFormat::F64) {
+                    return Some(FpPredicate {
+                        lhs: &inst.args[0],
+                        rhs: &inst.args[1],
+                        format: fp.format,
+                        mask,
+                    });
+                }
+            }
+            return match (&inst.op, inst.args.as_slice()) {
+                (Op::ReadReg(reg, width), []) => self.recognize_fp(
+                    reaching(self.input, self.body, self.cfg, def.site, *reg, *width)?,
+                    budget,
+                ),
+                (Op::Unary(Unary::Not), [inner]) => self.recognize_fp(inner, budget).map(FpPredicate::negate),
+                (Op::Binary(op @ (Binary::And | Binary::Or | Binary::Xor)), [a, b]) => {
+                    self.recognize_fp(a, budget)?.combine(self.recognize_fp(b, budget)?, *op)
+                }
+                _ => None,
+            };
+        }
+        None
     }
 
     fn recognize(&self, arg: &'a Operand, budget: u8) -> Option<Predicate<'a>> {

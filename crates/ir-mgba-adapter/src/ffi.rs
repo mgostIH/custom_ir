@@ -62,6 +62,16 @@ unsafe extern "C" {
         err: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn mgba_shim_open_buffer(
+        rom_data: *const u8,
+        rom_len: usize,
+        save_path: *const c_char,
+        state_path: *const c_char,
+        skip_bios: c_int,
+        out: *mut *mut MgbaShim,
+        err: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
     fn mgba_shim_close(shim: *mut MgbaShim);
     fn mgba_shim_read_cpu(shim: *const MgbaShim, out: *mut RawCpuState);
     fn mgba_shim_write_cpu(shim: *mut MgbaShim, input: *const RawCpuState) -> c_int;
@@ -112,6 +122,51 @@ impl Drop for MgbaCore {
 
 #[cfg(has_mgba)]
 impl MgbaCore {
+    /// Open an mGBA core directly from an already-read, immutable ROM buffer
+    /// so the exact SHA-1-verified bytes are loaded without any path reopen (zero TOCTOU).
+    pub fn open_buffer(
+        rom_data: &[u8],
+        save_path: Option<&Path>,
+        state_path: Option<&Path>,
+        skip_bios: bool,
+    ) -> Result<Self, RuntimeError> {
+        if rom_data.is_empty() {
+            return Err(RuntimeError::Trace("ROM buffer is empty".into()));
+        }
+        let save_c = save_path.map(path_to_cstring).transpose()?;
+        let state_c = state_path.map(path_to_cstring).transpose()?;
+        let mut raw: *mut MgbaShim = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        // SAFETY: `rom_data` is a live immutable slice for the call, all CString
+        // pointers stay alive, and `raw`/`err_buf` match their declared sizes.
+        let rc = unsafe {
+            mgba_shim_open_buffer(
+                rom_data.as_ptr(),
+                rom_data.len(),
+                save_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                state_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_int::from(skip_bios),
+                &mut raw,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || raw.is_null() {
+            // SAFETY: `vsnprintf` always NUL-terminates `err_buf` when cap > 0.
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(RuntimeError::Trace(if msg.is_empty() {
+                "mgba_shim_open_buffer failed".into()
+            } else {
+                msg
+            }));
+        }
+        let ptr = NonNull::new(raw).ok_or_else(|| RuntimeError::Trace("null mGBA handle".into()))?;
+        Ok(Self { ptr })
+    }
+
+    #[allow(dead_code)]
     pub fn open(
         rom_path: &Path,
         save_path: Option<&Path>,
@@ -289,6 +344,17 @@ pub struct MgbaCore;
 
 #[cfg(not(has_mgba))]
 impl MgbaCore {
+    pub fn open_buffer(
+        _rom_data: &[u8],
+        _save_path: Option<&Path>,
+        _state_path: Option<&Path>,
+        _skip_bios: bool,
+    ) -> Result<Self, RuntimeError> {
+        Err(RuntimeError::Trace(
+            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)".into(),
+        ))
+    }
+
     pub fn open(
         _rom_path: &Path,
         _save_path: Option<&Path>,

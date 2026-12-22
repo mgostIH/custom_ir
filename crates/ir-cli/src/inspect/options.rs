@@ -31,7 +31,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
   --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
   --pseudo-strict               Keep the selected L1 statements and control flow verbatim
-  --receipts DIR                Annotate --format pseudo with admitted v5 receipt provenance (incompatible with --pseudo-strict)
+  --receipts DIR                Annotate --format pseudo|pseudo-json with admitted v5 receipt provenance (incompatible with --pseudo-strict)
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
   --verbose                     Full brief details or full pseudo modeled-callee lists
@@ -349,7 +349,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.summary_only && options.format != Format::Brief {
         return Err("--summary-only requires --format brief".into());
     }
-    let presentation = matches!(options.format, Format::Brief | Format::Pseudo);
+    let presentation = matches!(options.format, Format::Brief | Format::Pseudo | Format::PseudoJson);
     let directional = options.direction_slice.is_some();
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
@@ -367,20 +367,20 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.verbose && !presentation && source.as_deref() != Some("--help") {
         return Err("--verbose requires --format brief or pseudo".into());
     }
-    if options.pseudo_strict && options.format != Format::Pseudo {
-        return Err("--pseudo-strict requires --format pseudo".into());
+    if options.pseudo_strict && !matches!(options.format, Format::Pseudo | Format::PseudoJson) {
+        return Err("--pseudo-strict requires --format pseudo or pseudo-json".into());
     }
-    if options.smt_prune && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some()) {
-        return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    if options.smt_prune && (!matches!(options.format, Format::Pseudo | Format::PseudoJson) || options.pseudo_strict || options.index.index_out.is_some()) {
+        return Err("--smt-prune requires --format pseudo or pseudo-json without --pseudo-strict or indexing".into());
     }
-    if options.receipts.is_some() && (options.format != Format::Pseudo || options.pseudo_strict || options.index.index_out.is_some() || options.export_ir.is_some()) {
-        return Err("--receipts requires --format pseudo without --pseudo-strict, indexing, or --export-ir".into());
+    if options.receipts.is_some() && (!matches!(options.format, Format::Pseudo | Format::PseudoJson) || options.pseudo_strict || options.index.index_out.is_some() || options.export_ir.is_some()) {
+        return Err("--receipts requires --format pseudo or pseudo-json without --pseudo-strict, indexing, or --export-ir".into());
     }
     if options.trace_path.is_some() && (options.format != Format::Pseudo || options.export_ir.is_some()) {
         return Err("--trace requires live --format pseudo (or --query-index)".into());
     }
-    if options.format == Format::Pseudo && (options.emit_ir || !options.slices.is_empty()) {
-        return Err("--format pseudo does not take --emit-ir or --slice".into());
+    if matches!(options.format, Format::Pseudo | Format::PseudoJson) && (options.emit_ir || !options.slices.is_empty()) {
+        return Err("--format pseudo/pseudo-json does not take --emit-ir or --slice".into());
     }
     if options.format == Format::IrJson && (options.emit_ir || !options.slices.is_empty()) {
         return Err("--format ir-json does not take --emit-ir or --slice".into());

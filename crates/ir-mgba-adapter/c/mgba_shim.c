@@ -26,6 +26,7 @@ struct MgbaShim {
 	struct mCore* core;
 	struct GBA* gba;
 	struct ARMCore* cpu;
+	uint8_t* rom_buf;
 	struct ARMMemory orig_mem;
 	bool hooks_installed;
 	struct ARMInterruptHandler orig_irqh;
@@ -385,8 +386,10 @@ static void remove_irq_hooks(MgbaShim* shim) {
 	shim->irqh_installed = false;
 }
 
-int mgba_shim_open(
-	const char* rom_path,
+static int mgba_shim_open_vfs(
+	struct VFile* rom_vf,
+	uint8_t* rom_buf,
+	const char* rom_label,
 	const char* save_path,
 	const char* state_path,
 	int skip_bios,
@@ -394,8 +397,9 @@ int mgba_shim_open(
 	char* err,
 	size_t err_cap
 ) {
-	if (!rom_path || !out) {
-		set_err(err, err_cap, "missing rom path or out pointer");
+	if (!rom_vf || !out) {
+		free(rom_buf);
+		set_err(err, err_cap, "missing rom source or out pointer");
 		return -1;
 	}
 	*out = NULL;
@@ -403,19 +407,26 @@ int mgba_shim_open(
 
 	MgbaShim* shim = calloc(1, sizeof(*shim));
 	if (!shim) {
+		rom_vf->close(rom_vf);
+		free(rom_buf);
 		set_err(err, err_cap, "out of memory");
 		return -1;
 	}
+	shim->rom_buf = rom_buf;
 
 	struct mCore* core = mCoreCreate(mPLATFORM_GBA);
 	if (!core) {
+		rom_vf->close(rom_vf);
+		free(shim->rom_buf);
 		free(shim);
 		set_err(err, err_cap, "mCoreCreate(mPLATFORM_GBA) failed");
 		return -1;
 	}
 	if (!core->init(core)) {
 		/* _GBACoreInit may fail before initializing core->cpu / core->board; do not call deinit. */
+		rom_vf->close(rom_vf);
 		free(core);
+		free(shim->rom_buf);
 		free(shim);
 		set_err(err, err_cap, "mCore init failed");
 		return -1;
@@ -425,24 +436,19 @@ int mgba_shim_open(
 	core->opts.audioBuffers = 0;
 	core->loadConfig(core, &core->config);
 
-	struct VFile* rom_vf = VFileOpen(rom_path, O_RDONLY);
-	if (!rom_vf) {
-		core->deinit(core);
-		free(shim);
-		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
-		return -1;
-	}
 	if (!core->loadROM(core, rom_vf)) {
 		rom_vf->close(rom_vf);
 		core->deinit(core);
+		free(shim->rom_buf);
 		free(shim);
-		set_err(err, err_cap, "mCore loadROM rejected: %s", rom_path);
+		set_err(err, err_cap, "mCore loadROM rejected: %s", rom_label);
 		return -1;
 	}
 
 	if (save_path && save_path[0] != '\0') {
 		if (!mCoreLoadSaveFile(core, save_path, false)) {
 			core->deinit(core);
+			free(shim->rom_buf);
 			free(shim);
 			set_err(err, err_cap, "failed to load save file: %s", save_path);
 			return -1;
@@ -460,6 +466,7 @@ int mgba_shim_open(
 		struct VFile* state_vf = VFileOpen(state_path, O_RDONLY);
 		if (!state_vf) {
 			core->deinit(core);
+			free(shim->rom_buf);
 			free(shim);
 			set_err(err, err_cap, "failed to open state file: %s", state_path);
 			return -1;
@@ -468,6 +475,7 @@ int mgba_shim_open(
 		state_vf->close(state_vf);
 		if (!ok) {
 			core->deinit(core);
+			free(shim->rom_buf);
 			free(shim);
 			set_err(err, err_cap, "mCoreLoadStateNamed failed: %s", state_path);
 			return -1;
@@ -476,6 +484,58 @@ int mgba_shim_open(
 
 	*out = shim;
 	return 0;
+}
+
+int mgba_shim_open(
+	const char* rom_path,
+	const char* save_path,
+	const char* state_path,
+	int skip_bios,
+	MgbaShim** out,
+	char* err,
+	size_t err_cap
+) {
+	if (!rom_path || !out) {
+		set_err(err, err_cap, "missing rom path or out pointer");
+		return -1;
+	}
+	*out = NULL;
+	struct VFile* rom_vf = VFileOpen(rom_path, O_RDONLY);
+	if (!rom_vf) {
+		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
+		return -1;
+	}
+	return mgba_shim_open_vfs(rom_vf, NULL, rom_path, save_path, state_path, skip_bios, out, err, err_cap);
+}
+
+int mgba_shim_open_buffer(
+	const uint8_t* rom_data,
+	size_t rom_len,
+	const char* save_path,
+	const char* state_path,
+	int skip_bios,
+	MgbaShim** out,
+	char* err,
+	size_t err_cap
+) {
+	if (!rom_data || rom_len == 0 || !out) {
+		set_err(err, err_cap, "missing or empty ROM buffer");
+		return -1;
+	}
+	*out = NULL;
+	uint8_t* rom_buf = malloc(rom_len);
+	if (!rom_buf) {
+		set_err(err, err_cap, "out of memory copying ROM buffer");
+		return -1;
+	}
+	memcpy(rom_buf, rom_data, rom_len);
+	struct VFile* rom_vf = VFileFromConstMemory(rom_buf, rom_len);
+	if (!rom_vf) {
+		free(rom_buf);
+		set_err(err, err_cap, "VFileFromConstMemory failed");
+		return -1;
+	}
+	return mgba_shim_open_vfs(rom_vf, rom_buf, "<memory>", save_path, state_path, skip_bios, out, err, err_cap);
 }
 
 void mgba_shim_close(MgbaShim* shim) {
@@ -487,6 +547,7 @@ void mgba_shim_close(MgbaShim* shim) {
 	if (shim->core) {
 		shim->core->deinit(shim->core);
 	}
+	free(shim->rom_buf);
 	free(shim);
 }
 

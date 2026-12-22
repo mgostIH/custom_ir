@@ -3,11 +3,14 @@ mod calls;
 mod cfg;
 mod display_types;
 mod facts;
+mod json;
 mod mechanics;
 mod plan;
 mod predicate;
 mod status;
 mod render;
+
+pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_to_string};
 
 #[derive(Clone, Copy, Debug)]
 pub enum EffectAvailability<'a> {

@@ -646,7 +646,7 @@ pub(super) fn run(
         Format::Json | Format::Ir => unreachable!("analysis-only formats require static inspection"),
         Format::Dossier => structured::write(out, &captures, &digest, &discovered, &observations, &module, &memory)
             .map_err(io_err),
-        Format::Brief | Format::Pseudo => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
+        Format::Brief | Format::Pseudo | Format::PseudoJson => writeln!(out, "Recorded hardware evidence (capture-correlated canonical GBA L1): {} CPU bus events, {} correlated; {} DMA transactions; IRQ enter/return {}/{}",
                 memory.cpu_total, memory.correlated, memory.dma.values().map(|entry| entry.0).sum::<usize>(),
                 memory.irq_enter, memory.irq_return)
             .map_err(io_err),

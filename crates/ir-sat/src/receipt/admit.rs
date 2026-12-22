@@ -17,6 +17,7 @@ pub struct Plan {
     pub(super) contracts: BTreeMap<Address, (Observation, wire::Domain)>,
     pub(super) interfaces: BTreeMap<Address, Arc<interface::Interface>>,
     pub(super) producers: BTreeMap<Address, Arc<bind::Producer>>,
+    site_telemetry: BTreeMap<Address, crate::spec::EliminationTelemetry>,
     declarations: BTreeMap<PremiseId, Declared>,
     roots: Vec<Key<ProofTag>>,
 }
@@ -55,6 +56,12 @@ impl Plan {
     }
     pub fn receipt(&self, at: Address) -> Option<&Admission> {
         self.receipts.get(&at)
+    }
+    pub fn site_telemetry(&self, at: Address) -> Option<&crate::spec::EliminationTelemetry> {
+        self.site_telemetry.get(&at)
+    }
+    pub fn program(&self, at: Address) -> Option<&Program> {
+        self.programs.get(&at)
     }
     pub fn receipts(&self) -> impl Iterator<Item = (&Address, &Admission)> {
         self.receipts.iter()
@@ -669,6 +676,7 @@ fn run(store: &mut Store<'_>, requests: &[Request], force_original: bool) -> Res
         interfaces: BTreeMap::new(),
         producers: BTreeMap::new(),
         receipts: BTreeMap::new(),
+        site_telemetry: BTreeMap::new(),
         declarations: BTreeMap::new(),
         roots: Vec::new(),
     };
@@ -750,7 +758,10 @@ fn run(store: &mut Store<'_>, requests: &[Request], force_original: bool) -> Res
         }
         store.ir(r.program.original().function())?;
         store.ir(r.model.function())?;
-        let proof = task.check(store, files.as_ref().map(|s| &s.proof), links, &premises, force_original, &mut telemetry)?;
+        let mut req_telemetry = crate::spec::EliminationTelemetry::default();
+        let proof = task.check(store, files.as_ref().map(|s| &s.proof), links, &premises, force_original, &mut req_telemetry)?;
+        telemetry.merge(&req_telemetry);
+        plan.site_telemetry.insert(at, req_telemetry);
         if files.as_ref().is_some_and(|s| s.proof != proof) {
             return Err(Refusal::UnavailableProof);
         }

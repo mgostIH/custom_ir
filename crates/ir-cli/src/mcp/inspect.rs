@@ -155,6 +155,7 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
         let mut resources = inspection::Resources {
             index: None, project: *project,
             overlay: overlay.value.as_ref(), trace: *trace,
+            receipts: bound.and_then(|b| b.receipts.map(|r| &r.checked)),
         };
         if let Some(active) = active {
             image.check_index(active.header())?;

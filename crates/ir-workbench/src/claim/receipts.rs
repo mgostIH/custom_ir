@@ -501,6 +501,56 @@ impl<'a> Session<'a> {
     }
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
 
+    /// Project verified, site-keyed elimination notes for `entry` from this
+    /// session's re-checked receipt proof run. Returns empty if `entry` has no
+    /// verified receipt, if `telemetry` wasn't a single proved run, or if
+    /// `body_id` does not match the caller's exact analyzed body.
+    pub fn site_notes(&self, entry: Address, body_id: ir_analysis::body::BodyId) -> Vec<EliminatedSiteNote> {
+        use ir_sat::receipt::Admission;
+        let Some(admission) = self.plan.receipt(entry) else { return Vec::new(); };
+        let Some(program) = self.plan.program(entry) else { return Vec::new(); };
+        let Some(telemetry) = self.plan.site_telemetry(entry) else { return Vec::new(); };
+        let orig = program.original().function();
+        let expected_ir_key = *ir_sat::receipt::ir_key(orig).bytes();
+        let claim = match admission {
+            Admission::Closed(_) => "receipt_closed",
+            Admission::Conditional(_) => "receipt_conditional",
+        };
+        let mut notes = CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+            telemetry,
+            expected_ir_key,
+            body_id,
+            entry,
+            claim,
+            ConclusionScope::Machine,
+            true,
+        );
+        if let Admission::Conditional(cond) = admission {
+            let premise_tags: Vec<String> = cond
+                .evidence()
+                .premises()
+                .iter()
+                .map(|p| {
+                    let mut s = String::from("premise:");
+                    for b in &p.key().bytes()[..6] {
+                        use std::fmt::Write;
+                        let _ = write!(s, "{b:02x}");
+                    }
+                    s
+                })
+                .collect();
+            for note in &mut notes {
+                for tag in &premise_tags {
+                    if !note.premises.contains(tag) {
+                        note.premises.push(tag.clone());
+                    }
+                }
+                note.premises.sort();
+            }
+        }
+        notes
+    }
+
     fn root(&self, image: &AdmittedImage, entry: Address) -> Result<Program, Refusal> {
         if !std::ptr::eq(image, self.image) {
             return Err(Refusal::ImageMismatch);

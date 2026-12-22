@@ -39,6 +39,8 @@ pub(crate) const USAGE: &str = "Usage: custom-ir overlay init --output PATH (--p
   custom-ir overlay import-dwarf --elf PATH --overlay PATH [--base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
   custom-ir overlay import-trace --trace FILE --overlay PATH [--index INDEX | --image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
       [--base HEX] [--overlay-base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
+  custom-ir overlay apply-batch --batch FILE --overlay PATH [--image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
+      [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
 Overlay v2 data is presentation-only; hypotheses live in hypotheses.jsonl and never supply proof premises.";
 
 #[derive(Default)]
@@ -231,7 +233,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut dry_run, mut bitflags) = (false, false);
     let mut image = ImageOptions::default();
-    let (mut trace_path, mut index_path) = (None, None);
+    let (mut trace_path, mut index_path, mut batch_path) = (None, None, None);
     let mut overlay_base = None;
     while let Some(flag) = args.next() {
         match (command.as_str(), flag.as_str()) {
@@ -252,7 +254,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             (
                 "undo" | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "delete-struct"
                 | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note"
-                | "import-c" | "import-dwarf" | "import-trace",
+                | "import-c" | "import-dwarf" | "import-trace" | "apply-batch",
                 "--revision",
             ) => &mut revision,
             ("set-fn" | "delete-fn" | "set-site-note" | "delete-site-note", "--entry") => &mut entry_arg,
@@ -265,12 +267,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("set-fn" | "set-global" | "set-enum" | "delete-struct" | "delete-enum", "--name") => &mut name_arg,
             ("set-fn" | "set-global" | "set-site-note", "--comment") => &mut comment_arg,
             ("set-enum", "--width") => &mut width_arg,
-            ("set-fn" | "set-global" | "set-enum" | "set-site-note" | "import-c" | "import-dwarf" | "import-trace", "--conflict") => &mut conflict,
+            ("set-fn" | "set-global" | "set-enum" | "set-site-note" | "import-c" | "import-dwarf" | "import-trace" | "apply-batch", "--conflict") => &mut conflict,
+            ("apply-batch", "--batch") => &mut batch_path,
+            ("apply-batch", "--image-sha1") => &mut sha1,
             ("import-c", "--header") => &mut header,
             ("import-c", "--ptr-bits") => &mut ptr_bits,
             ("import-c", "--abi") => &mut abi,
             (
-                "import-c" | "import-dwarf" | "import-trace" | "migrate" | "undo"
+                "import-c" | "import-dwarf" | "import-trace" | "apply-batch" | "migrate" | "undo"
                 | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "delete-struct"
                 | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note",
                 "--overlay",
@@ -283,7 +287,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("import-trace", "--image-sha1") => &mut sha1,
             ("import-trace", "--base") => &mut base,
             ("import-trace", "--overlay-base") => &mut overlay_base,
-            ("init" | "import-c" | "import-trace", _) if image.take(&flag, &mut args)? => continue,
+            ("init" | "import-c" | "import-trace" | "apply-batch", _) if image.take(&flag, &mut args)? => continue,
             _ => return Err(format!("unknown overlay command or option {command} {flag}\n{USAGE}")),
         };
         if slot.replace(argument(&flag, &mut args)?).is_some() { return Err(format!("repeated {flag}")); }
@@ -575,7 +579,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             let bytes = read_regular(&header, c_header::MAX_BYTES)?;
             let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", header.display()))?;
-            let (structs, warnings) = c_header::parse_with_warnings(text, ptr_bytes, layout).map_err(|e| format!("{}: {e}", header.display()))?;
+            let (structs, enums, warnings) = c_header::parse_all_with_warnings(text, ptr_bytes, layout).map_err(|e| format!("{}: {e}", header.display()))?;
             for warning in warnings {
                 if dry_run {
                     eprintln!("warning: {warning}");
@@ -586,10 +590,50 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let mut ops = Vec::new();
             if let Some(b) = base { ops.push(EditOp::SetImageBase { base: b }); }
             ops.extend(structs.into_iter().map(|(name, def)| EditOp::SetStruct { name, def }));
+            ops.extend(enums.into_iter().map(|(name, def)| EditOp::SetEnum { name, def }));
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Merge)?;
             let req = TxRequest { path: &path, sha1: &overlay.image_sha1, base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &ops, out)? {
                 format_tx_summary("imported C header", &res, out)?;
+            }
+            Ok(())
+        }
+        "apply-batch" => {
+            const MAX_BATCH_BYTES: usize = 16 << 20;
+            const MAX_BATCH_OPS: usize = 4096;
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BatchFile {
+                #[serde(default)]
+                format_version: Option<u32>,
+                ops: Vec<EditOp>,
+            }
+            let path = PathBuf::from(path.ok_or("overlay apply-batch requires --overlay")?);
+            let batch_file = PathBuf::from(batch_path.ok_or("overlay apply-batch requires --batch")?);
+            if image.is_set() && sha1.is_some() { return Err("--image-sha1 and a guest image are mutually exclusive".into()); }
+            let image = image.load()?;
+            let digest = image.as_ref().map(|i| i.digest()).or(sha1.as_deref());
+            let overlay = update_recovered(&path, digest, dry_run)?;
+            let base = image.as_ref().map(|i| i.load_base()).or(overlay.image_base);
+            if let Some(image) = &image {
+                overlay.check_base(Some(image.load_base()))?;
+            }
+            let bytes = read_regular(&batch_file, MAX_BATCH_BYTES)?;
+            let batch: BatchFile = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{}: invalid batch JSON: {e}", batch_file.display()))?;
+            if let Some(v) = batch.format_version && v != 1 {
+                return Err(format!("{}: unsupported batch format_version {v}; expected 1", batch_file.display()));
+            }
+            if batch.ops.is_empty() {
+                return Err(format!("{}: batch ops array is empty", batch_file.display()));
+            }
+            if batch.ops.len() > MAX_BATCH_OPS {
+                return Err(format!("{}: batch exceeds {MAX_BATCH_OPS} ops", batch_file.display()));
+            }
+            let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Fail)?;
+            let req = TxRequest { path: &path, sha1: &overlay.image_sha1, base, expected_rev, policy, dry_run };
+            if let Some(res) = run_tx(req, &batch.ops, out)? {
+                format_tx_summary("applied overlay batch", &res, out)?;
             }
             Ok(())
         }

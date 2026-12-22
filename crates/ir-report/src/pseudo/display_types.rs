@@ -24,6 +24,10 @@ const MAX_STEPS: usize = 2048;
 pub(super) enum DisplayType {
     /// Pointer to a named overlay struct (e.g. `struct Foo *` or `Foo*`).
     Ptr(String),
+    /// Double pointer to a named overlay struct (e.g. `struct Foo **` or `Foo**`).
+    /// Cannot be dereferenced for struct fields directly; an exact pointer-width
+    /// load at offset 0 resolves to `Ptr(name)`.
+    PtrPtr(String),
     /// Pointer/base to an element sequence of a named overlay struct with known byte stride.
     ArrayPtr { elem: String, stride: u64 },
     /// Named overlay enum hint (never dereferenced).
@@ -37,11 +41,15 @@ impl DisplayType {
         matches!(self, Self::Ptr(_))
     }
 
+    pub(super) fn is_pointer_like(&self) -> bool {
+        matches!(self, Self::Ptr(_) | Self::PtrPtr(_))
+    }
+
     pub(super) fn struct_target(&self) -> Option<(&str, Option<u64>)> {
         match self {
             Self::Ptr(name) => Some((name.as_str(), None)),
             Self::ArrayPtr { elem, stride } => Some((elem.as_str(), Some(*stride))),
-            Self::Enum(_) | Self::Scalar => None,
+            Self::PtrPtr(_) | Self::Enum(_) | Self::Scalar => None,
         }
     }
 
@@ -60,9 +68,22 @@ impl DisplayType {
                 break;
             }
         }
-        // Pointer syntax: single `*` only; never guess multi-level indirection.
+        // Pointer syntax: single `*` (`Foo*`) or double `**` (`Foo**`) only;
+        // never guess triple+ indirection.
         let star_count = s.bytes().filter(|&b| b == b'*').count();
-        if star_count > 1 {
+        if star_count > 2 {
+            return None;
+        }
+        if star_count == 2 {
+            let without_outer = strip_trailing_qualifiers(s.strip_suffix('*')?.trim());
+            let trimmed = strip_trailing_qualifiers(without_outer.strip_suffix('*')?.trim());
+            let name = trimmed.strip_prefix("struct ").map(str::trim).unwrap_or(trimmed);
+            if !is_ident(name) {
+                return None;
+            }
+            if overlay.has_struct(name) {
+                return Some(Self::PtrPtr(name.to_owned()));
+            }
             return None;
         }
         if star_count == 1 {
@@ -250,9 +271,13 @@ impl PropagatedTypes {
         };
 
         // Seed entry parameter reads from Overlay v2 param_types or body-bound ABI local anchors.
-        for (n, block) in body.blocks.iter().enumerate() {
+        'seed: for (n, block) in body.blocks.iter().enumerate() {
             let b_id = BlockId(n as u32);
             for (i, inst) in block.insts.iter().enumerate() {
+                if steps >= MAX_STEPS {
+                    break 'seed;
+                }
+                steps += 1;
                 let site = Site::Inst(b_id, i);
                 if let Some(reg) = param_reg(inst, site)
                     && let [result] = inst.results.as_slice()
@@ -275,8 +300,15 @@ impl PropagatedTypes {
             .iter()
             .map(|b| vec![Vec::new(); b.params.len()])
             .collect();
-        for block in &body.blocks {
+        'edges: for block in &body.blocks {
+            if steps >= MAX_STEPS {
+                break 'edges;
+            }
             for edge in block.term.edges() {
+                if steps >= MAX_STEPS {
+                    break 'edges;
+                }
+                steps += 1;
                 let dst = index(edge.block);
                 for (slot, arg) in incoming[dst].iter_mut().zip(&edge.args) {
                     slot.push(arg);
@@ -285,7 +317,7 @@ impl PropagatedTypes {
         }
 
         // Monotonic fixed-point iteration: Unset -> Known -> Conflicted (never flips back).
-        loop {
+        while steps < MAX_STEPS {
             let mut changed = false;
             for (n, block) in body.blocks.iter().enumerate() {
                 if steps >= MAX_STEPS {
@@ -304,6 +336,11 @@ impl PropagatedTypes {
                     let mut reject = false;
                     let mut incomplete = false;
                     for arm in arms {
+                        if steps >= MAX_STEPS {
+                            incomplete = true;
+                            break;
+                        }
+                        steps += 1;
                         if is_conflicted(&slots, arm) {
                             reject = true;
                             break;
@@ -333,7 +370,6 @@ impl PropagatedTypes {
                     if let Some(new_slot) = next {
                         changed |= update_slot(&mut slots, param.id, new_slot);
                     }
-                    steps += 1;
                 }
 
                 // Instruction transfer.
@@ -364,7 +400,7 @@ impl PropagatedTypes {
                         && values.width(&inst.args[0]) == ptr_storage_width
                         && !slots.contains_key(&result.id)
                         && let Some((ty, hop)) = lookup(&slots, &inst.args[0])
-                        && ty.is_pointer()
+                        && ty.is_pointer_like()
                     {
                         changed |= update_slot(&mut slots, result.id, Slot::Known(ty, hop));
                         continue;
@@ -412,11 +448,18 @@ impl PropagatedTypes {
                     if hop >= MAX_HOPS {
                         continue;
                     }
+                    // Exact pointer-width dereference of `Foo**` resolves to `Foo*` at offset 0 only.
+                    if let DisplayType::PtrPtr(name) = base_ty {
+                        if offset == 0 {
+                            changed |= update_slot(&mut slots, result.id, Slot::Known(DisplayType::Ptr(name), hop + 1));
+                        }
+                        continue;
+                    }
                     if let Some((struct_name, _)) = base_ty.struct_target()
                         && let Some(FieldMatch::Exact(field)) = overlay.struct_access(struct_name, offset, access.width.bits(), access.endian)
                         && let Some(raw_ty) = field.type_hint
                         && let Some(next_ty) = DisplayType::parse(raw_ty, overlay)
-                        && next_ty.is_pointer()
+                        && next_ty.is_pointer_like()
                     {
                         changed |= update_slot(&mut slots, result.id, Slot::Known(next_ty, hop + 1));
                     }
@@ -715,10 +758,48 @@ mod tests {
         assert!(o32_note.contains("Item[%0 * 0x2c sext].hp"), "{o32_note}");
         // Inline array syntax validation rejects multi-dimensional, zero, empty, and symbolic lengths.
         assert_eq!(DisplayType::parse("struct Item[4]", &TestOverlay), Some(DisplayType::ArrayPtr { elem: "Item".into(), stride: 0x2c }));
-        for bad in ["struct Item[4][4]", "struct Item[0]", "struct Item[]", "struct Item[N]", "struct Item * *"] {
+        assert_eq!(DisplayType::parse("struct Item * *", &TestOverlay), Some(DisplayType::PtrPtr("Item".into())));
+        assert_eq!(DisplayType::parse("struct Item **", &TestOverlay), Some(DisplayType::PtrPtr("Item".into())));
+        assert_eq!(DisplayType::parse("struct Item ***", &TestOverlay), None);
+        for bad in ["struct Item[4][4]", "struct Item[0]", "struct Item[]", "struct Item[N]", "struct Item * * *"] {
             assert_eq!(DisplayType::parse(bad, &TestOverlay), None, "{bad}");
         }
         assert!(!DisplayType::ArrayPtr { elem: "Item".into(), stride: 0x2c }.is_pointer());
+        assert!(!DisplayType::PtrPtr("Item".into()).is_pointer());
+        assert_eq!(DisplayType::PtrPtr("Item".into()).struct_target(), None);
+        // Double-pointer `struct Root **` resolves to `Root*` only via exact pointer-width load at offset 0.
+        struct PtrPtrOv;
+        impl PresentationOverlay for PtrPtrOv {
+            fn param_type(&self, _e: Address, r: &str) -> Option<&str> { (r == "r0").then_some("struct Root **") }
+            fn has_struct(&self, h: &str) -> bool { matches!(h, "Root" | "Child") }
+            fn struct_access(&self, h: &str, o: i64, b: u16, _e: Endian) -> Option<FieldMatch<'_>> {
+                (h == "Root" && o == 0 && b == 64).then_some(FieldMatch::Exact(FieldCandidate {
+                    name: "child", offset: 0, width_bits: 64, type_hint: Some("struct Child *"),
+                }))
+            }
+        }
+        let pp_body = parse(
+            "fn @pp() -> bv64 {
+            entry:
+                %pp: bv64 = read_reg[0, bv64]
+                %p: bv64 = read_mem[bv64, le, align=8] %pp
+                %c: bv64 = read_mem[bv64, le, align=8] %p
+                %part: bv32 = read_mem[bv32, le, align=4] %pp
+                %off_addr: bv64 = add %pp, 8:bv64
+                %off: bv64 = read_mem[bv64, le, align=8] %off_addr
+                ret %c
+            }"
+        )?;
+        let prop_pp = PropagatedTypes::compute(
+            entry, &pp_body, &Cfg::new(&pp_body), &Values::new(&pp_body), &aliases, &strided, &node_values, &PtrPtrOv, Width::B64, Width::B64, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
+            |r| format!("r{}", r.0),
+        );
+        assert_eq!(prop_pp.get(ValueId(0)), None, "Foo** must not expose struct_target directly");
+        assert_eq!(prop_pp.get(ValueId(1)), Some(&DisplayType::Ptr("Root".into())));
+        assert_eq!(prop_pp.get(ValueId(2)), Some(&DisplayType::Ptr("Child".into())));
+        assert_eq!(prop_pp.get(ValueId(3)), None, "partial-width load from Foo** must not promote");
+        assert_eq!(prop_pp.get(ValueId(5)), None, "non-zero offset load from Foo** must not promote");
         // O32 pointer storage width (bv32 load followed by sext bv64) propagates cleanly.
         let o32_body = parse(
             "fn @o32() -> bv64 {

@@ -37,6 +37,7 @@ mod standalone;
 pub mod target;
 mod trace_audit;
 mod trace_diff;
+mod trace_import;
 pub mod verify;
 mod why;
 mod workspace;
@@ -60,6 +61,7 @@ Commands:
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   trace-diff   Isolate runtime witnesses across captures of the same image
+  trace        Import external JSONL observations into image-bound ir-trace v2
   runtime      Plan probes from an index or observe and replay Linux x86-64 or GBA/mGBA executables
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
@@ -140,6 +142,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         Some((Some("trace-diff"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-diff"), _)) => finish("trace-diff", strings(rest).and_then(|args| stdout(|out| trace_diff::run(args, out)))),
+        Some((Some("trace"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("trace"), _)) => finish("trace", strings(rest).and_then(|args| stdout(|out| trace_import::run(args, out)))),
         Some((Some("runtime"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("runtime"), _)) => match strings(rest).and_then(|args| {
             CliOutput::run_to_verdict(io::stdout().lock(), |out| runtime::run(args, out))
@@ -250,6 +254,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("opt"), _)) => opt::USAGE,
         Some((Some("trace-audit"), _)) => trace_audit::USAGE,
         Some((Some("trace-diff"), _)) => trace_diff::USAGE,
+        Some((Some("trace"), _)) => trace_import::USAGE,
         Some((Some("runtime"), _)) => runtime::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,

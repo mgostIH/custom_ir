@@ -658,16 +658,54 @@ pub(super) fn build(
         reuse: reuse.fingerprint.map(|fingerprint| ReuseTable { fingerprint, schedule: products.schedule, evicted: products.evicted,
             evaluations_refused: products.evaluations_refused, components: products.components, leaf: leaf_reuse }),
     };
-    options.index.publish(
-        &index,
-        &profile,
-        DriverTiming {
-            load_us,
-            decode_us: decode_time.load(Ordering::Relaxed) / 1000,
-            canonical_us: canonical_time.load(Ordering::Relaxed) / 1000,
-        },
-        out,
-    )
+    let timing = DriverTiming {
+        load_us,
+        decode_us: decode_time.load(Ordering::Relaxed) / 1000,
+        canonical_us: canonical_time.load(Ordering::Relaxed) / 1000,
+    };
+    let index_out = options.index.index_out.as_deref().ok_or("missing index destination")?;
+    let parent = index_out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let managed = std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::BUILD_PROVENANCE_FILE)).is_ok()
+        || std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok();
+    if !managed {
+        return options.index.publish(&index, &profile, timing, out);
+    }
+    let stage_path = parent.join(format!(".stage-index-{}-{}.tmp", std::process::id(), load_us));
+    let mut staged_opts = options.index.clone();
+    staged_opts.index_out = Some(stage_path.clone());
+    let pub_res = staged_opts.publish(&index, &profile, timing, out);
+    if let Err(e) = pub_res {
+        let _ = std::fs::remove_file(&stage_path);
+        return Err(e);
+    }
+    let archive_bytes = std::fs::read(&stage_path)
+        .map_err(|e| format!("{}: {e}", stage_path.display()));
+    let _ = std::fs::remove_file(&stage_path);
+    let archive_bytes = archive_bytes?;
+    let accepted_premises = ir_workbench::workspace::refresh::read_accepted_premises(parent)?;
+    let pres_rev = options.overlay.path.as_deref()
+        .map(|p| ir_workbench::workspace::tx::status(p).map(|s| s.revision.get()))
+        .transpose()?
+        .unwrap_or(0);
+    let project_semantic_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
+    let inputs = ir_workbench::workspace::refresh::SemanticInputs {
+        image_sha1: index.header.semantic_contract.sha1.clone(),
+        placement_digest: format!("{:?}", index.header.semantic_contract.placement),
+        project_semantic_sha256,
+        accepted_premises,
+        schema_version: ir_index::CURRENT_SCHEMA_VERSION,
+        qidx_version: ir_index::QIDX_VERSION,
+    };
+    ir_workbench::workspace::refresh::stage_and_publish_archive(
+        parent,
+        index_out,
+        &archive_bytes,
+        None,
+        &inputs,
+        pres_rev,
+        false,
+    )?;
+    Ok(())
 }
 
 // Structural roots are tentative until the separate leaf pass succeeds.

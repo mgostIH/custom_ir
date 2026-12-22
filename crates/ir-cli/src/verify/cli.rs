@@ -359,8 +359,8 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             return Err("--callee-summary needs a lossless real ELF symbol or entry".into());
         }
     }
-    if axioms.is_some() && !matches!(check, Check::Exact { .. }) {
-        return Err("--axioms requires --sat".into());
+    if axioms.is_some() && !matches!(check, Check::Exact { .. } | Check::Replay { .. }) {
+        return Err("--axioms requires --sat or --replay".into());
     }
     if axioms.is_some() && (houdini || export_summary.is_some() || proof_dir.is_some()) {
         return Err("--axioms yields Conditional verification verdicts and cannot export Closed receipts".into());

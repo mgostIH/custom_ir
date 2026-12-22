@@ -327,8 +327,13 @@ impl SessionManager {
                     cmd.arg("--boot-frames").arg(boot_frames.to_string());
                 }
                 cmd.arg("--max-steps").arg(max_steps.to_string());
-                let admitted = ir_image::admit_cartridge(rom_bytes, None, PlacementRequest::default(), AdmissionPolicy::AllowRawCartridge)
-                    .map_err(|e| e.to_string())?;
+                let admitted = ir_image::admit_cartridge(
+                    rom_bytes,
+                    gba.symbols.map(<[u8]>::to_vec),
+                    PlacementRequest::default(),
+                    AdmissionPolicy::AllowRawCartridge,
+                )
+                .map_err(|e| e.to_string())?;
                 let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
                 (proc, op_timeout, admitted)
             }
