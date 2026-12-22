@@ -92,6 +92,17 @@ pub enum Premise {
     },
     CallerRanges(Vec<(RegId, AbsVal)>),
     PrivateStack,
+    DefaultMxcsr,
+}
+
+impl Premise {
+    /// Canonical receipt-domain premise identity when one exists.
+    pub fn premise_id(&self) -> Option<ir_sat::receipt::PremiseId> {
+        match self {
+            Self::DefaultMxcsr => Some(ir_sat::receipt::PremiseId::default_mxcsr()),
+            Self::MatchedCallee { .. } | Self::CallerRanges(_) | Self::PrivateStack => None,
+        }
+    }
 }
 
 pub(super) type PremiseSet = Vec<Premise>;

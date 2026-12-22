@@ -182,8 +182,11 @@ pub fn compare<'a>(
                         Subject::Machine(s), format!("paired {:?} {:?}", c.observe, c.registers),
                         vec![], Property::Equivalent, &[],
                     );
-                    if matches!(decide(stmt, "paired_projection", json!({}),
-                        Evidence::Universal(Property::Equivalent), &control)?, Decision::Machine(_)) {
+                    let decision = decide(stmt, "paired_projection", json!({}),
+                        Evidence::Universal(Property::Equivalent), &control)?;
+                    if matches!(decision, Decision::Machine(_))
+                        || matches!(&decision, Decision::Conditional(cond) if cond.premises().all(|p| matches!(p, Premise::DefaultMxcsr)))
+                    {
                         return Ok(None);
                     }
                 } else if control.issue().is_none() {

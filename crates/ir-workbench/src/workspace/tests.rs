@@ -99,3 +99,15 @@ fn raw_source_and_query_capabilities_cannot_override_the_image() {
     let error = WorkspaceGeneration::open(Some(cartridge()), None, options, |_, _| ()).expect_err("contradictory access");
     assert!(error.to_string().contains("query-only"));
 }
+
+#[test]
+fn overlay_hypothesis_statuses_never_become_authority() {
+    use ir_index::overlay::HypothesisStatus::*;
+    for status in [ProvedReceipt, DeclaredContract, Hypothesis, Refuted] {
+        assert!(reject_overlay_hypothesis_authority(status).is_err(), "{status:?}");
+    }
+    let err = reject_overlay_hypothesis_authority(ProvedReceipt).expect_err("proved-receipt rejected");
+    assert!(err.contains("proved-receipt") && err.contains("never checked proof authority"), "{err}");
+    let err = reject_overlay_hypothesis_authority(DeclaredContract).expect_err("declared-contract rejected");
+    assert!(err.contains("declared-contract") && err.contains("never admitted declaration authority"), "{err}");
+}

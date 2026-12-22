@@ -758,17 +758,17 @@ fn trap_a_all_image_roots_separates_annotations_from_restrictions() {
     use ir_analysis::project::{CodeRange, Project};
     let dir = std::env::temp_dir().join(format!("ir-cli-trap-a-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("facts")).unwrap();
+    std::fs::create_dir_all(dir.join("facts")).expect("facts dir");
     let sha = "a".repeat(40);
     std::fs::write(
         dir.join("manifest.json"),
         serde_json::json!({"version": 1, "sha1": sha, "isa": "x86", "abi": "sysv", "load_base": 0}).to_string(),
-    ).unwrap();
+    ).expect("manifest");
     std::fs::write(
         dir.join("facts/annotations.jsonl"),
         serde_json::json!({"type": "global", "base": 0x402000, "name": "g_demo"}).to_string() + "\n",
-    ).unwrap();
-    let ann_project = Project::load(&dir).unwrap();
+    ).expect("annotations");
+    let ann_project = Project::load(&dir).expect("load project");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, None), Some(true));
     assert_eq!(all_image_roots_allowed(Isa::X86_64, true, true, Some(&ann_project)), Some(true));

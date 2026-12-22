@@ -227,7 +227,13 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
     row["zero_possible"] = guard.zero_possible.into();
     row["open_cfg_reason"] = json!(control.issue().map(|issue|issue.to_string()));
     row["proof_scope"] = if control.issue().is_some() {"lifted_cfg_only"} else {"closed_cfg"}.into();
-    row["complement"] = if matches!(decision,Decision::Machine(_)) {"unreachable"} else {"original_body"}.into();
+    row["complement"] = if matches!(decision, Decision::Machine(_))
+        || matches!(&decision, Decision::Conditional(cond) if cond.premises().all(|p| matches!(p, Premise::DefaultMxcsr)))
+    {
+        "unreachable"
+    } else {
+        "original_body"
+    }.into();
     Ok(row)
 }
 

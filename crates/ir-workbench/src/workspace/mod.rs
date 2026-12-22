@@ -147,6 +147,25 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
     }
 }
 
+/// Reject writable overlay hypothesis status strings as checked proof or
+/// declaration authority. Overlay statuses are presentation labels only.
+pub fn reject_overlay_hypothesis_authority(
+    status: ir_index::overlay::HypothesisStatus,
+) -> Result<(), String> {
+    use ir_index::overlay::HypothesisStatus;
+    match status {
+        HypothesisStatus::ProvedReceipt => Err(
+            "overlay hypothesis status 'proved-receipt' is a presentation label, never checked proof authority".into(),
+        ),
+        HypothesisStatus::DeclaredContract => Err(
+            "overlay hypothesis status 'declared-contract' is a presentation label, never admitted declaration authority".into(),
+        ),
+        HypothesisStatus::Hypothesis | HypothesisStatus::Refuted => Err(
+            "overlay hypothesis status is untrusted presentation metadata, never checked proof authority".into(),
+        ),
+    }
+}
+
 /// `--project` historically accepts a standalone v5 package on proof commands.
 /// Query-only opening never probes a package, including a project reference.
 fn is_package(dir: &Path) -> Result<bool, String> {

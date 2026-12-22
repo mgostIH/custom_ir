@@ -377,6 +377,7 @@ fn finish(
         reachability,
         telemetry: QueryTelemetry { steps, work: (0, 0) },
         outcome,
+        machine: subject.machine().is_some(),
         detail: line,
         record: row,
     })

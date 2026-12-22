@@ -106,6 +106,7 @@ mod explain;
 mod format;
 pub mod parse;
 mod prepare;
+pub mod projection;
 mod reach;
 pub mod receipts;
 mod sinks;
@@ -129,6 +130,7 @@ use parse::{AssertionAtom, Operand2, assertion, dependence_input, register, regi
 pub use prepare::{
     AuditMemory, MachineMemory, MachinePreparation, PreparationError, audit_boot_ranges, index_placement, prepare_machine,
 };
+pub use projection::{ApplicationStage, CheckedApplicationProjection, EliminatedSiteNote};
 use solve::complete_reachability;
 pub use solve::{CheckError, QueryBatch, QueryLimits, check_ir, check_machine, check_registers, entry_domains};
 

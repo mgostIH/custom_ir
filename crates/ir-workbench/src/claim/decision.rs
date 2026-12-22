@@ -49,6 +49,11 @@ impl BoundStatement {
         ranges: &[(RegId, AbsVal)],
     ) -> Self {
         let mut premises = subject.machine().map(|s| s.premises.clone()).unwrap_or_default();
+        if subject.machine().is_some_and(|s| s.mxcsr)
+            && !premises.iter().any(|p| matches!(p, Premise::DefaultMxcsr))
+        {
+            premises.push(Premise::DefaultMxcsr);
+        }
         if !ranges.is_empty() {
             premises.push(Premise::CallerRanges(ranges.to_vec()));
         }
@@ -389,12 +394,16 @@ pub struct CheckResult {
     pub(super) reachability: ReachabilityResult,
     pub(super) telemetry: QueryTelemetry,
     pub(super) outcome: Outcome,
+    pub(super) machine: bool,
     pub(super) detail: String,
     pub(super) record: Value,
 }
 impl CheckResult {
     pub fn decision(&self) -> &Decision {
         &self.decision
+    }
+    pub fn conclusion(&self) -> CheckedConclusion {
+        self.decision.conclusion(&self.reachability, self.machine)
     }
     pub fn reachability(&self) -> &ReachabilityResult {
         &self.reachability
@@ -427,8 +436,9 @@ pub(super) fn record(decision: &Decision, reach: &ReachabilityResult, machine: b
 pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool) -> Value {
     let scope = match decision {
         Decision::Witnessed(w) => w.scope(),
-        Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Unknown(_) if machine => "machine",
-        Decision::Machine(_) | Decision::Conditional(_) | Decision::Lifted(_) | Decision::Unknown(_) => "lifted_cfg",
+        Decision::Lifted(_) => "lifted_cfg",
+        Decision::Machine(_) | Decision::Conditional(_) | Decision::Unknown(_) if machine => "machine",
+        Decision::Machine(_) | Decision::Conditional(_) | Decision::Unknown(_) => "lifted_cfg",
     };
     let mut row =
         json!({"status":decision.status(),"scope":scope,"reasons":[],"lifted_cfg":null,"reachability":reach});
@@ -454,7 +464,195 @@ pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool
                 "machine_target":ir_analysis::Pc::from(call.original_target),"linked_target":ir_analysis::Pc::from(call.linked_target)}),
             Premise::CallerRanges(_) => json!({"kind":"caller_ranges"}),
             Premise::PrivateStack => json!({"kind":"private_stack"}),
+            Premise::DefaultMxcsr => json!({"kind":"default_mxcsr","id":super::format::digest_hex(ir_sat::receipt::PremiseId::default_mxcsr().key().bytes())}),
         }).collect();
     }
     row
+}
+
+/// Explicit scope distinguishing machine-level proofs from lifted-CFG proofs
+/// and concrete replays. Internal consumers must never conflate these under a
+/// bare `"proved"` string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConclusionScope {
+    Machine,
+    LiftedCfg,
+    OriginalBodyReplay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConclusionStatus {
+    Proved,
+    Conditional,
+    Witnessed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct PremiseSummary {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct LocalProofSummary {
+    pub scope: ConclusionScope,
+    pub proposition: Property,
+    pub method: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DomainSummary {
+    pub ordinary_ram: bool,
+    pub private_stack: bool,
+    pub aligned_loads: bool,
+    pub default_mxcsr: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ReachabilitySummary {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Structured, self-contained proof conclusion summary for workspace and
+/// downstream consumers. Does NOT replace checked capability tokens (`Decision`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CheckedConclusion {
+    pub status: ConclusionStatus,
+    pub scope: ConclusionScope,
+    pub proposition: Option<Property>,
+    pub query: String,
+    pub sites: Vec<Site>,
+    pub domain: Option<DomainSummary>,
+    pub premises: Vec<PremiseSummary>,
+    pub observation_policy: &'static str,
+    pub control_coverage: &'static str,
+    pub proof_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_proof: Option<LocalProofSummary>,
+    pub reachability: ReachabilitySummary,
+    pub evidence_refs: Vec<String>,
+}
+
+impl Decision {
+    pub fn conclusion(&self, reachability: &ReachabilityResult, machine: bool) -> CheckedConclusion {
+        let status = match self {
+            Self::Machine(_) | Self::Lifted(_) => ConclusionStatus::Proved,
+            Self::Conditional(_) => ConclusionStatus::Conditional,
+            Self::Witnessed(_) => ConclusionStatus::Witnessed,
+            Self::Unknown(_) => ConclusionStatus::Unknown,
+        };
+        let scope = match self {
+            Self::Witnessed(w) if w.scope() == "original_body_replay" => ConclusionScope::OriginalBodyReplay,
+            Self::Witnessed(_) | Self::Lifted(_) => ConclusionScope::LiftedCfg,
+            Self::Machine(_) | Self::Conditional(_) | Self::Unknown(_) if machine => ConclusionScope::Machine,
+            Self::Machine(_) | Self::Conditional(_) | Self::Unknown(_) => ConclusionScope::LiftedCfg,
+        };
+        let observation_policy = match scope {
+            ConclusionScope::Machine => "machine",
+            ConclusionScope::LiftedCfg => "lifted_cfg",
+            ConclusionScope::OriginalBodyReplay => "original_body_replay",
+        };
+        let control_coverage = match self {
+            Self::Machine(_) => "closed",
+            Self::Conditional(_) => "conditional",
+            Self::Lifted(_) => "standalone",
+            Self::Witnessed(_) => "replay",
+            Self::Unknown(c) if matches!(c.reason(), Failure::Control(_)) => "open",
+            Self::Unknown(_) => "undetermined",
+        };
+        let local_proof = match self {
+            Self::Unknown(c) => c.local().map(|l| LocalProofSummary {
+                scope: ConclusionScope::LiftedCfg,
+                proposition: l.statement().observation(),
+                method: l.method(),
+            }),
+            Self::Machine(_) | Self::Conditional(_) | Self::Lifted(_) | Self::Witnessed(_) => None,
+        };
+        let statement = match self {
+            Self::Machine(m) => Some(m.local().statement()),
+            Self::Conditional(c) => Some(c.local().statement()),
+            Self::Lifted(l) => Some(l.statement()),
+            Self::Witnessed(w) => Some(w.statement()),
+            Self::Unknown(_) => None,
+        };
+        let (proposition, query, sites, domain, premises) = if let Some(stmt) = statement {
+            let a = stmt.assumptions();
+            let premises = a
+                .premises
+                .iter()
+                .map(|p| {
+                    let (kind, detail) = match p {
+                        Premise::MatchedCallee { block, call, .. } => (
+                            "matched_callee_no_reentry",
+                            Some(format!("bb{}:machine={:#x}/ctx{}:linked={:#x}/ctx{}",
+                                block.0, call.original_target.pc, call.original_target.context.0,
+                                call.linked_target.pc, call.linked_target.context.0)),
+                        ),
+                        Premise::CallerRanges(_) => ("caller_ranges", None),
+                        Premise::PrivateStack => ("private_stack", None),
+                        Premise::DefaultMxcsr => ("default_mxcsr", None),
+                    };
+                    PremiseSummary {
+                        kind,
+                        id: p.premise_id().map(|id| super::format::digest_hex(id.key().bytes())),
+                        detail,
+                    }
+                })
+                .collect();
+            (
+                Some(stmt.observation()),
+                stmt.query().to_owned(),
+                stmt.sites().to_vec(),
+                Some(DomainSummary {
+                    ordinary_ram: a.ordinary_ram,
+                    private_stack: a.private_stack,
+                    aligned_loads: a.aligned_loads,
+                    default_mxcsr: a.default_mxcsr,
+                }),
+                premises,
+            )
+        } else {
+            (None, String::new(), Vec::new(), None, Vec::new())
+        };
+        let proof_method = match self {
+            Self::Machine(m) => Some(m.local().method()),
+            Self::Conditional(c) => Some(c.local().method()),
+            Self::Lifted(l) => Some(l.method()),
+            Self::Witnessed(_) | Self::Unknown(_) => None,
+        };
+        let evidence_refs = match self {
+            Self::Witnessed(w) => w.witnesses().iter().enumerate().map(|(i, _)| format!("replay:{i}")).collect(),
+            Self::Unknown(c) => vec![format!("inconclusive:{}", c.reason())],
+            Self::Machine(_) | Self::Conditional(_) | Self::Lifted(_) => proof_method.map(|m| vec![format!("method:{m}")]).unwrap_or_default(),
+        };
+        CheckedConclusion {
+            status,
+            scope,
+            proposition,
+            query,
+            sites,
+            domain,
+            premises,
+            observation_policy,
+            control_coverage,
+            proof_method,
+            local_proof,
+            reachability: ReachabilitySummary {
+                status: reachability.status().as_str(),
+                requirement: reachability.requirement(),
+                reason: reachability.reason().map(str::to_owned),
+            },
+            evidence_refs,
+        }
+    }
 }

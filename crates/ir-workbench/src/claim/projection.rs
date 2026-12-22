@@ -1,0 +1,180 @@
+//! Solver-neutral projection DTO separating the 5 distinct receipt-application
+//! claims so `ir-report` never imports `ir-sat` and never renders non-eliminated
+//! receipts as `"eliminated using receipt X"`.
+use super::ConclusionScope;
+use ir_analysis::body::BodyId;
+use ir_core::{ast::BlockId, provenance::Address};
+use ir_sat::receipt::{ApplicationRecord, GuardStatus};
+use serde::Serialize;
+
+/// Five strictly distinct claims about a receipt and a call site.
+/// Only [`ApplicationStage::EliminatedInProof`] with `originals_used == false`
+/// supports an `"eliminated using receipt X"` presentation annotation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationStage {
+    Exists,
+    Admitted,
+    BoundToSite,
+    GuardsDischarged,
+    EliminatedInProof,
+}
+
+/// Solver-neutral descriptive projection of one receipt-application record.
+/// Carries no proof capability and cannot be converted back into a checked token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedApplicationProjection {
+    pub caller_body: Option<BodyId>,
+    pub caller_entry: Address,
+    pub call_block: BlockId,
+    pub invocation: Address,
+    pub target: Option<Address>,
+    pub claim: String,
+    pub scope: ConclusionScope,
+    pub premises: Vec<String>,
+    pub guard_status: String,
+    pub residual_complement: Option<String>,
+    pub termination: String,
+    pub observer: String,
+    pub reads: String,
+    pub writes: String,
+    pub originals_used: bool,
+    pub stage: ApplicationStage,
+}
+
+/// Minimal solver-neutral payload eligible for adaptation into
+/// `ir_report::pseudo::SiteReceiptAnnotation` (without coupling `ir-workbench`
+/// to `ir-report`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EliminatedSiteNote {
+    pub call_block: BlockId,
+    pub invocation: Address,
+    pub scope: ConclusionScope,
+    pub observer: String,
+    pub premises: Vec<String>,
+    pub guard_status: String,
+    pub termination: String,
+    pub reads: String,
+    pub writes: String,
+}
+
+impl CheckedApplicationProjection {
+    /// Construct a descriptive projection from an immutable `ir-sat`
+    /// [`ApplicationRecord`]. `proof_succeeded` must be `true` only when the
+    /// enclosing verification actually proved the claim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_application_record(
+        record: &ApplicationRecord,
+        caller_body: Option<BodyId>,
+        target: Option<Address>,
+        claim: impl Into<String>,
+        scope: ConclusionScope,
+        residual_complement: Option<String>,
+        proof_succeeded: bool,
+    ) -> Self {
+        let originals_used = record.original_used();
+        let guard_status = record.guard_status();
+        let stage = match (proof_succeeded, originals_used, guard_status) {
+            (true, false, GuardStatus::AlwaysSatisfied | GuardStatus::Guarded) => {
+                ApplicationStage::EliminatedInProof
+            }
+            (_, _, GuardStatus::AlwaysSatisfied) => ApplicationStage::GuardsDischarged,
+            (_, _, GuardStatus::Guarded | GuardStatus::Unsatisfiable) => ApplicationStage::BoundToSite,
+        };
+        Self {
+            caller_body,
+            caller_entry: record.caller_entry(),
+            call_block: record.call_block(),
+            invocation: record.invocation(),
+            target,
+            claim: claim.into(),
+            scope,
+            premises: record
+                .premises()
+                .iter()
+                .map(|id| super::format::digest_hex(id.key().bytes()))
+                .collect(),
+            guard_status: format!("{guard_status:?}"),
+            residual_complement,
+            termination: format!("{:?}", record.termination()),
+            observer: format!("{:?}", record.observer()),
+            reads: format!("{:?}", record.reads()),
+            writes: format!("{:?}", record.writes()),
+            originals_used,
+            stage,
+        }
+    }
+
+    /// Returns a site-elimination annotation **only** when the final successful
+    /// proof actually eliminated the original invocation (`EliminatedInProof`,
+    /// `originals_used == false`, and guard not `Unsatisfiable`).
+    pub fn eliminated_note(&self) -> Option<EliminatedSiteNote> {
+        if self.stage != ApplicationStage::EliminatedInProof
+            || self.originals_used
+            || self.guard_status == "Unsatisfiable"
+        {
+            return None;
+        }
+        Some(EliminatedSiteNote {
+            call_block: self.call_block,
+            invocation: self.invocation,
+            scope: self.scope,
+            observer: self.observer.clone(),
+            premises: self.premises.clone(),
+            guard_status: self.guard_status.clone(),
+            termination: self.termination.clone(),
+            reads: self.reads.clone(),
+            writes: self.writes.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::ast::ContextId;
+
+    fn sample(stage: ApplicationStage, originals_used: bool) -> CheckedApplicationProjection {
+        CheckedApplicationProjection {
+            caller_body: None,
+            caller_entry: Address { context: ContextId(0), pc: 0x1000 },
+            call_block: BlockId(2),
+            invocation: Address { context: ContextId(0), pc: 0x1010 },
+            target: Some(Address { context: ContextId(0), pc: 0x2000 }),
+            claim: "eq_ret".into(),
+            scope: ConclusionScope::Machine,
+            premises: vec![],
+            guard_status: "Unconditional".into(),
+            residual_complement: None,
+            termination: "Total".into(),
+            observer: "GbaPhysical".into(),
+            reads: "Empty".into(),
+            writes: "Preserve".into(),
+            originals_used,
+            stage,
+        }
+    }
+
+    #[test]
+    fn only_eliminated_in_proof_without_originals_emits_annotation() {
+        for stage in [
+            ApplicationStage::Exists,
+            ApplicationStage::Admitted,
+            ApplicationStage::BoundToSite,
+            ApplicationStage::GuardsDischarged,
+        ] {
+            assert!(sample(stage, false).eliminated_note().is_none(), "{stage:?}");
+            assert!(sample(stage, true).eliminated_note().is_none(), "{stage:?}");
+        }
+        assert!(sample(ApplicationStage::EliminatedInProof, true).eliminated_note().is_none());
+        let mut unsat = sample(ApplicationStage::EliminatedInProof, false);
+        unsat.guard_status = "Unsatisfiable".into();
+        assert!(unsat.eliminated_note().is_none());
+        let note = sample(ApplicationStage::EliminatedInProof, false)
+            .eliminated_note()
+            .expect("eliminated site note");
+        assert_eq!(note.call_block, BlockId(2));
+        assert_eq!(note.invocation.pc, 0x1010);
+        assert_eq!(note.scope, ConclusionScope::Machine);
+    }
+}

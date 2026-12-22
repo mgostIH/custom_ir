@@ -379,7 +379,7 @@ pub(super) fn prepare<'i>(
         body,
         control,
         owner,
-        premises: vec![],
+        premises: if r.mxcsr { vec![Premise::DefaultMxcsr] } else { vec![] },
         aligned: r.aligned,
         mxcsr: r.mxcsr,
         canonical_inputs: matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
