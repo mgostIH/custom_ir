@@ -15,6 +15,11 @@ pub enum Format {
 }
 
 impl Format {
+    /// True for both human-readable pseudo output and structured `pseudo-json`.
+    pub const fn is_pseudo_family(self) -> bool {
+        matches!(self, Self::Pseudo | Self::PseudoJson)
+    }
+
     /// The `--format` value, or `None` for an unknown name.
     pub fn parse(name: &str) -> Option<Self> {
         match name {

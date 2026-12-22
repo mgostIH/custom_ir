@@ -57,3 +57,25 @@ fn malformed_images_and_json_fail_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn overlay_batch_set_enum_persists_numeric_keys() {
+    let dir = std::env::temp_dir().join(format!("ir-cli-ov-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let ov = dir.join("ov.json");
+    let batch = dir.join("batch.json");
+    std::fs::write(
+        &ov,
+        format!(r#"{{"overlay_version":2,"revision":0,"image_sha1":"{sha1}"}}"#),
+    ).expect("write ov");
+    std::fs::write(
+        &batch,
+        r#"{"format_version":1,"ops":[{"op":"set-enum","name":"Mode","def":{"width":32,"members":{"0":{"value":"OFF","provenance":"analyst"}}}}]}"#,
+    ).expect("write batch");
+    let apply = bin().args(["overlay", "apply-batch", "--batch"]).arg(&batch).arg("--overlay").arg(&ov).args(["--image-sha1", sha1]).output().expect("apply");
+    assert!(apply.status.success(), "{}", String::from_utf8_lossy(&apply.stderr));
+    let saved = std::fs::read_to_string(&ov).expect("read ov");
+    assert!(saved.contains("Mode") && saved.contains("OFF"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

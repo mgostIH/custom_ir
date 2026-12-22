@@ -121,27 +121,18 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     qemu-x86_64 -g "$PORT" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
     QEMU_PID=$!
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-    python3 -c '
-import socket, sys, time
-port = int(sys.argv[1])
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
-        s.close()
-        sys.exit(0)
-    except OSError:
-        time.sleep(0.05)
-sys.exit(1)
-' "$PORT"
+    sleep 0.25
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT" --elf "$TMP/demo04.elf" \
         --probe exec:dispatch --trace-out "$TMP/demo05.trace.json" \
-        --adapter "$GDB_ADAPTER" --on-close kill --format json >"$TMP/demo05.probe.json"
+        --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.probe.json"
+    kill "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true
     python3 -c '
 import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["event_count"] >= 1, doc
+assert doc["complete"] is True, doc
+assert doc["stop"]["reason"]["kind"] == "Exited", doc
 print("  demo05 OK: GDB RSP probe events=", doc["event_count"])
 ' "$TMP/demo05.probe.json"
 else

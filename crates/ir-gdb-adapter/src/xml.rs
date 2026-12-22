@@ -60,10 +60,13 @@ fn iter_tags(xml: &str) -> Vec<&str> {
     tags
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum XmlNode {
+enum RawNode {
     Include(String),
-    Reg(XmlReg),
+    Reg {
+        name: String,
+        bitsize: u16,
+        regnum: Option<usize>,
+    },
 }
 
 fn valid_include_href(href: &str) -> bool {
@@ -74,7 +77,7 @@ fn valid_include_href(href: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn parse_target_nodes(xml: &str, next_regnum: &mut usize) -> Result<Vec<XmlNode>, String> {
+fn parse_raw_nodes(xml: &str) -> Result<Vec<RawNode>, String> {
     if xml.len() > MAX_XML_BYTES {
         return Err("target.xml exceeds size limit".into());
     }
@@ -93,7 +96,7 @@ fn parse_target_nodes(xml: &str, next_regnum: &mut usize) -> Result<Vec<XmlNode>
             if includes > MAX_XML_INCLUDES {
                 return Err("target.xml exceeds maximum xi:include count".into());
             }
-            nodes.push(XmlNode::Include(href.to_string()));
+            nodes.push(RawNode::Include(href.to_string()));
         } else if let Some(rest) = tag.strip_prefix("reg")
             && rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace)
         {
@@ -116,18 +119,15 @@ fn parse_target_nodes(xml: &str, next_regnum: &mut usize) -> Result<Vec<XmlNode>
                     rn.parse()
                 }
                 .map_err(|_| format!("invalid regnum {rn:?} for reg {name:?}"))?;
-                *next_regnum = parsed.saturating_add(1);
-                parsed
+                Some(parsed)
             } else {
-                let n = *next_regnum;
-                *next_regnum = n.saturating_add(1);
-                n
+                None
             };
-            nodes.push(XmlNode::Reg(XmlReg {
+            nodes.push(RawNode::Reg {
                 name: name.to_string(),
                 bitsize,
                 regnum,
-            }));
+            });
         }
     }
     Ok(nodes)
@@ -136,10 +136,23 @@ fn parse_target_nodes(xml: &str, next_regnum: &mut usize) -> Result<Vec<XmlNode>
 pub fn parse_target_xml_bytes(xml: &str, next_regnum: &mut usize) -> Result<(Vec<XmlReg>, Vec<String>), String> {
     let mut regs = Vec::new();
     let mut includes = Vec::new();
-    for node in parse_target_nodes(xml, next_regnum)? {
+    for node in parse_raw_nodes(xml)? {
         match node {
-            XmlNode::Include(h) => includes.push(h),
-            XmlNode::Reg(r) => regs.push(r),
+            RawNode::Include(h) => includes.push(h),
+            RawNode::Reg { name, bitsize, regnum } => {
+                let rn = match regnum {
+                    Some(parsed) => {
+                        *next_regnum = parsed.saturating_add(1);
+                        parsed
+                    }
+                    None => {
+                        let n = *next_regnum;
+                        *next_regnum = n.saturating_add(1);
+                        n
+                    }
+                };
+                regs.push(XmlReg { name, bitsize, regnum: rn });
+            }
         }
     }
     Ok((regs, includes))
@@ -165,61 +178,28 @@ fn fetch_xml_dfs(
     };
     let xml = std::str::from_utf8(&bytes)
         .map_err(|e| format!("target XML {annex:?} is not valid UTF-8: {e}"))?;
-    let mut local_next = *next_regnum;
-    // Parse raw nodes in document order so `<xi:include/>` registers precede later `<reg/>` entries.
-    if xml.len() > MAX_XML_BYTES {
-        return Err("target.xml exceeds size limit".into());
-    }
-    let mut include_count = 0usize;
-    for tag in iter_tags(xml) {
-        if let Some(rest) = tag.strip_prefix("xi:include")
-            && rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace)
-            && let Some(href) = find_attr(rest, "href")
-        {
-            if !valid_include_href(href) {
-                return Err(format!("invalid xi:include href {href:?}"));
-            }
-            include_count += 1;
-            if include_count > MAX_XML_INCLUDES {
-                return Err("target.xml exceeds maximum xi:include count".into());
-            }
-            fetch_xml_dfs(client, href, &mut local_next, seen, fetched, out)?;
-        } else if let Some(rest) = tag.strip_prefix("reg")
-            && rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace)
-        {
-            if out.len() >= MAX_XML_REGS {
-                return Err("target.xml total register count exceeded".into());
-            }
-            let name = find_attr(rest, "name").ok_or("target.xml <reg> missing name")?;
-            let bitsize_str = find_attr(rest, "bitsize").ok_or("target.xml <reg> missing bitsize")?;
-            let bitsize: u16 = bitsize_str
-                .parse()
-                .map_err(|_| format!("invalid bitsize {bitsize_str:?} for reg {name:?}"))?;
-            if bitsize == 0 || bitsize > 1024 {
-                return Err(format!("out-of-range bitsize {bitsize} for reg {name:?}"));
-            }
-            let regnum = if let Some(rn) = find_attr(rest, "regnum") {
-                let parsed = if let Some(hex) = rn.strip_prefix("0x").or_else(|| rn.strip_prefix("0X")) {
-                    usize::from_str_radix(hex, 16)
-                } else {
-                    rn.parse()
+    for node in parse_raw_nodes(xml)? {
+        match node {
+            RawNode::Include(href) => fetch_xml_dfs(client, &href, next_regnum, seen, fetched, out)?,
+            RawNode::Reg { name, bitsize, regnum } => {
+                if out.len() >= MAX_XML_REGS {
+                    return Err("target.xml total register count exceeded".into());
                 }
-                .map_err(|_| format!("invalid regnum {rn:?} for reg {name:?}"))?;
-                local_next = parsed.saturating_add(1);
-                parsed
-            } else {
-                let n = local_next;
-                local_next = n.saturating_add(1);
-                n
-            };
-            out.push(XmlReg {
-                name: name.to_string(),
-                bitsize,
-                regnum,
-            });
+                let rn = match regnum {
+                    Some(parsed) => {
+                        *next_regnum = parsed.saturating_add(1);
+                        parsed
+                    }
+                    None => {
+                        let n = *next_regnum;
+                        *next_regnum = n.saturating_add(1);
+                        n
+                    }
+                };
+                out.push(XmlReg { name, bitsize, regnum: rn });
+            }
         }
     }
-    *next_regnum = local_next;
     Ok(())
 }
 

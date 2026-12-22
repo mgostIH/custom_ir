@@ -36,6 +36,10 @@ struct MockState {
     after_step_pc: Option<u64>,
     after_cont_pc: Option<u64>,
     exit_on_cont: Option<i32>,
+    send_async_before_g: bool,
+    step_sequence: Vec<u64>,
+    cont_sequence: Vec<u64>,
+    last_step_removed: bool,
 }
 
 fn spawn_mock(state: Arc<Mutex<MockState>>) -> (String, thread::JoinHandle<()>) {
@@ -54,9 +58,19 @@ fn spawn_mock(state: Arc<Mutex<MockState>>) -> (String, thread::JoinHandle<()>) 
             if send_bad {
                 st.corrupt_first_reply = false;
             }
+            let send_async = cmd == "g" && st.send_async_before_g;
+            if send_async {
+                st.send_async_before_g = false;
+            }
             drop(st);
             if cmd == "D" || cmd == "k" {
                 break;
+            }
+            if send_async {
+                let mut notif = frame_packet(b"Stop:T05");
+                notif[0] = b'%';
+                let _ = stream.write_all(&notif);
+                let _ = stream.flush();
             }
             if send_bad && !no_ack {
                 let _ = stream.write_all(b"$OK#00");
@@ -205,10 +219,16 @@ fn handle_cmd(cmd: &str, state: &Arc<Mutex<MockState>>) -> String {
     }
     if cmd == "s" || cmd == "vCont;s" {
         st.step_count += 1;
-        if let Some(pc) = st.after_step_pc {
+        let next_pc = if !st.step_sequence.is_empty() {
+            Some(st.step_sequence.remove(0))
+        } else {
+            st.after_step_pc
+        };
+        if let Some(pc) = next_pc {
             let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
             let _ = layout.encode_single(&mut st.regs, registers::x86::RIP, &Bits::from_u64(Width::B64, pc));
         }
+        st.last_step_removed = true;
         return if st.multi_thread_stop {
             "T05thread:p1.2;swbreak:;".into()
         } else {
@@ -216,10 +236,14 @@ fn handle_cmd(cmd: &str, state: &Arc<Mutex<MockState>>) -> String {
         };
     }
     if cmd == "c" || cmd == "vCont;c" {
-        if let Some(pc) = st.after_cont_pc {
+        let next_cont = if !st.cont_sequence.is_empty() {
+            Some(st.cont_sequence.remove(0))
+        } else {
+            st.after_cont_pc.take()
+        };
+        if let Some(pc) = next_cont {
             let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
             let _ = layout.encode_single(&mut st.regs, registers::x86::RIP, &Bits::from_u64(Width::B64, pc));
-            st.after_cont_pc = None;
             return "T05swbreak:;".into();
         }
         if let Some(code) = st.exit_on_cont {
@@ -270,6 +294,10 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
         after_step_pc: None,
         after_cont_pc: None,
         exit_on_cont: None,
+        send_async_before_g: false,
+        step_sequence: vec![],
+        cont_sequence: vec![],
+        last_step_removed: false,
     }));
     let (addr_bad, h_bad) = spawn_mock(Arc::clone(&st_bad));
     let mut c_bad = RspClient::connect(&addr_bad, Duration::from_secs(2)).expect("connect");
@@ -305,6 +333,10 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
         after_step_pc: Some(0x5555_0006),
         after_cont_pc: Some(0x5555_0004),
         exit_on_cont: Some(0),
+        send_async_before_g: false,
+        step_sequence: vec![],
+        cont_sequence: vec![],
+        last_step_removed: false,
     }));
     let (addr_ok, h_ok) = spawn_mock(Arc::clone(&st_ok));
     let mut c_ok = RspClient::connect(&addr_ok, Duration::from_secs(2)).expect("connect");
@@ -376,4 +408,176 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
     let _ = h_ok.join();
     assert!(st_ok.lock().expect("lock").detached);
     let _ = std::fs::remove_file(&img_path);
+}
+
+#[test]
+fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits() {
+    let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
+    let base = 0x4000_0000u64;
+    let code = b"\x55\x48\x89\xe5\xff\xd0\x5d\xc3\x90\x90";
+    let mut mem = BTreeMap::new();
+    for (i, &b) in code.iter().enumerate() {
+        mem.insert(base + i as u64, b);
+    }
+    // Return address slot at rsp = 0x7000_0000 pointing to base + 0x06.
+    let rsp_val = 0x7000_0000u64;
+    for (i, &b) in (base + 6).to_le_bytes().iter().enumerate() {
+        mem.insert(rsp_val + i as u64, b);
+    }
+    let mut init_regs = vec![0u8; layout.packet_bytes];
+    // Start just off probe A so the first continue hits A cleanly.
+    layout.encode_single(&mut init_regs, registers::x86::RIP, &Bits::from_u64(Width::B64, base + 9)).expect("rip");
+    layout.encode_single(&mut init_regs, registers::x86::RSP, &Bits::from_u64(Width::B64, rsp_val)).expect("rsp");
+
+    let st = Arc::new(Mutex::new(MockState {
+        mem,
+        regs: init_regs,
+        no_ack: false,
+        step_count: 0,
+        breakpoints: vec![],
+        detached: false,
+        qoffsets: None,
+        use_vcont: true,
+        xml_root: None,
+        xml_inc: None,
+        libraries_xml: None,
+        multi_thread_stop: false,
+        corrupt_first_reply: false,
+        after_step_pc: None,
+        after_cont_pc: None,
+        exit_on_cont: Some(0),
+        send_async_before_g: true,
+        // 1) step past Exec probe A (base+0x00) -> lands at base+0x01
+        // 2) Transfer probe B at base+0x04 single-steps directly onto Exec probe C at base+0x06
+        // 3) step past Exec probe C -> lands at base+0x07
+        // 4) RunUntil::Steps(1) -> lands at base+0x08
+        step_sequence: vec![base + 1, base + 6, base + 7, base + 8],
+        // 1) continue hits Exec probe A (base+0x00)
+        // 2) continue hits Transfer probe B (base+0x04)
+        // 3) after stepping past C, continue hits Exit(0)
+        cont_sequence: vec![base, base + 4],
+        last_step_removed: false,
+    }));
+    let (addr, handle) = spawn_mock(Arc::clone(&st));
+    let client = RspClient::connect(&addr, Duration::from_secs(2)).expect("connect");
+    let contract = ImageContract {
+        target: MachineTarget::X86_SYSV,
+        sha1: ImageDigest(image_sha1(code)),
+        placement: ir_protocol::Placement {
+            static_base: base,
+            runtime_base: base,
+            mapping_spans: vec![ir_protocol::AddrSpan::new(base, code.len() as u64).expect("span")],
+        },
+    };
+    let mut machine = GdbMachine::new(client, GdbConfig {
+        contract,
+        objects: vec![],
+        layout,
+        max_events: 32,
+        close_mode: CloseMode::Detach,
+    });
+
+    // delta.inputs must fail closed.
+    let mut inputs = BTreeMap::new();
+    inputs.insert(ir_protocol::PRIMARY_INPUT_PORT, 1u64);
+    let inp_err = machine.apply(&StateDelta { regs: BTreeMap::new(), mem: vec![], inputs }).expect_err("inputs rejected");
+    assert!(matches!(inp_err, RuntimeError::UnsupportedCapability(_)), "{inp_err:?}");
+
+    // Unknown register in snapshot must fail closed rather than silently dropping.
+    let bad_reg_err = machine.snapshot(&StateQuery { regs: vec![ir_protocol::RegId(999)], mem_spans: vec![] }).expect_err("bad reg");
+    assert!(matches!(bad_reg_err, RuntimeError::MissingRegister(_)), "{bad_reg_err:?}");
+
+    // Install Exec probe A (Stream), Transfer probe B (Stream), Exec probe C (Stream).
+    let pa = machine.install(ProbeSpec {
+        trigger: Trigger::Exec(Coord { context: 0, addr: base }),
+        projections: vec![],
+        mode: ProbeMode::Stream,
+    }).expect("probe A");
+    let pb = machine.install(ProbeSpec {
+        trigger: Trigger::Transfer { at: Coord { context: 0, addr: base + 4 }, kind: TransferKind::IndirectCall },
+        projections: vec![Projection::TransferTarget],
+        mode: ProbeMode::Stream,
+    }).expect("probe B");
+    let pc = machine.install(ProbeSpec {
+        trigger: Trigger::Exec(Coord { context: 0, addr: base + 6 }),
+        projections: vec![],
+        mode: ProbeMode::Stream,
+    }).expect("probe C");
+
+    // 1) RunUntil::Exit exercises async %...#xx notification skip on first `g`,
+    //    Exec A continuing past step_past_current_probe (SIGTRAP),
+    //    Transfer B stepping directly onto Exec C and emitting C's event, then Exit(0).
+    let stop = machine.run(RunUntil::Exit).expect("run exit");
+    assert_eq!(stop.reason, StopReason::Exited(0));
+    let events = machine.drain_events().expect("drain");
+    let ids: Vec<_> = events.iter().map(|e| e.probe_id).collect();
+    assert_eq!(ids, vec![pa, pb, pc, ir_protocol::ProbeId(0)], "expected A -> B -> C -> Stop events, got {events:?}");
+
+    // 2) ReturnGoal::Abi on a separate machine must preserve user probe C at ret_pc (base+6).
+    drop(machine);
+    let _ = handle.join();
+
+    let mut ret_regs = vec![0u8; RegLayout::canonical(MachineTarget::X86_SYSV).packet_bytes];
+    let layout2 = RegLayout::canonical(MachineTarget::X86_SYSV);
+    layout2.encode_single(&mut ret_regs, registers::x86::RIP, &Bits::from_u64(Width::B64, base)).expect("rip");
+    layout2.encode_single(&mut ret_regs, registers::x86::RSP, &Bits::from_u64(Width::B64, rsp_val)).expect("rsp");
+    let mut mem2 = BTreeMap::new();
+    for (i, &b) in code.iter().enumerate() {
+        mem2.insert(base + i as u64, b);
+    }
+    for (i, &b) in (base + 6).to_le_bytes().iter().enumerate() {
+        mem2.insert(rsp_val + i as u64, b);
+    }
+    let st2 = Arc::new(Mutex::new(MockState {
+        mem: mem2,
+        regs: ret_regs,
+        no_ack: false,
+        step_count: 0,
+        breakpoints: vec![],
+        detached: false,
+        qoffsets: None,
+        use_vcont: true,
+        xml_root: None,
+        xml_inc: None,
+        libraries_xml: None,
+        multi_thread_stop: false,
+        corrupt_first_reply: false,
+        after_step_pc: None,
+        after_cont_pc: None,
+        exit_on_cont: Some(0),
+        send_async_before_g: false,
+        step_sequence: vec![base + 7],
+        cont_sequence: vec![base + 6],
+        last_step_removed: false,
+    }));
+    let (addr2, h2) = spawn_mock(Arc::clone(&st2));
+    let client2 = RspClient::connect(&addr2, Duration::from_secs(2)).expect("connect2");
+    let mut m2 = GdbMachine::new(client2, GdbConfig {
+        contract: ImageContract {
+            target: MachineTarget::X86_SYSV,
+            sha1: ImageDigest(image_sha1(code)),
+            placement: ir_protocol::Placement {
+                static_base: base,
+                runtime_base: base,
+                mapping_spans: vec![ir_protocol::AddrSpan::new(base, code.len() as u64).expect("span")],
+            },
+        },
+        objects: vec![],
+        layout: layout2,
+        max_events: 16,
+        close_mode: CloseMode::Detach,
+    });
+    let _user_ret = m2.install(ProbeSpec {
+        trigger: Trigger::Exec(Coord { context: 0, addr: base + 6 }),
+        projections: vec![],
+        mode: ProbeMode::Stream,
+    }).expect("user probe at ret");
+    let rstop = m2.run(RunUntil::Return(ir_protocol::ReturnGoal::Abi)).expect("return");
+    assert!(matches!(rstop.reason, StopReason::Returned(_)), "{rstop:?}");
+    assert!(st2.lock().expect("lock").breakpoints.iter().any(|&(a, _)| a == base + 6), "user probe at ret_pc must be preserved");
+    let sstop = m2.run(RunUntil::Steps(1)).expect("steps 1");
+    assert_eq!(sstop.reason, StopReason::StepLimit);
+    assert_eq!(sstop.steps, 1);
+    drop(m2);
+    let _ = h2.join();
 }

@@ -6,7 +6,11 @@ use std::{fs::File, io::{self, Read}, path::Path};
 pub fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let too_large = || io::Error::new(io::ErrorKind::InvalidData, format!("file exceeds {limit}-byte limit"));
-    let len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    let len = meta.len();
     if len > limit as u64 { return Err(too_large()); }
     let mut bytes = Vec::with_capacity(len as usize);
     (&mut file).take(limit as u64).read_to_end(&mut bytes)?;

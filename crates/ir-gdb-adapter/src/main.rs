@@ -110,10 +110,13 @@ fn run() -> Result<(), String> {
                 timeout_ms = parsed;
             }
             "--max-events" => {
-                max_events = next()?
+                let parsed = next()?
                     .parse::<usize>()
-                    .map_err(|_| "--max-events expects integer")?
-                    .clamp(1, 65_536);
+                    .map_err(|_| "--max-events expects integer")?;
+                if !(1..=65_536).contains(&parsed) {
+                    return Err(format!("--max-events must be in 1..=65536 (got {parsed})"));
+                }
+                max_events = parsed;
             }
             "--on-close" => {
                 close_mode = match next()?.as_str() {
@@ -144,7 +147,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut client = RspClient::connect(&connect, Duration::from_millis(timeout_ms))?;
-    let xml_regs = fetch_target_xml(&mut client).unwrap_or(None);
+    let xml_regs = fetch_target_xml(&mut client)?;
     let layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
 
     // Mandatory remote executable-byte attestation using the exact same fd BEFORE IRPB Hello.

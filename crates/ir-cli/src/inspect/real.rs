@@ -148,7 +148,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         let map = cartridge_map(&cartridge, catalog, scoped)?;
         let fn_scopes = cartridge_scopes(catalog);
         let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
-        let receipt_session = if matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson)
+        let receipt_session = if options.format.is_pseudo_family()
             && !options.pseudo_strict
             && let Some(dir) = receipts
         {

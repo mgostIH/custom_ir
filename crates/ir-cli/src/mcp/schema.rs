@@ -657,7 +657,7 @@ pub(super) fn runtime_session_start(name: &str) -> Value {
     def["inputSchema"]["allOf"] = json!([
         {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}}},
         {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}}},
-        {"if": {"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}, "required": ["gdb_endpoint"]}}
+        {"if": {"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}, "args": false, "max_steps": false, "boot_frames": false}, "required": ["gdb_endpoint"]}}
     ]);
     def
 }

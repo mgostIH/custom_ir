@@ -60,10 +60,6 @@ pub(super) fn is_loopback_endpoint(endpoint: &str) -> bool {
 const MAX_IMAGE_BYTES: usize = 512 << 20;
 
 fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{}: expected a regular image file", path.display()));
-    }
     ir_core::io::read_file(path, MAX_IMAGE_BYTES).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -304,8 +300,8 @@ impl GdbTarget {
         let mut transfer_kind = TransferKind::IndirectCall;
         for modifier in parts {
             match modifier {
-                "arm" => ctx = 0,
-                "thumb" => ctx = 1,
+                "arm" if self.target.profile().isa() == arch_common::Isa::Gba => ctx = 0,
+                "thumb" if self.target.profile().isa() == arch_common::Isa::Gba => ctx = 1,
                 "jump" if kind == "transfer" => transfer_kind = TransferKind::IndirectJump,
                 "direct" if kind == "transfer" => transfer_kind = TransferKind::DirectCall,
                 "call" if kind == "transfer" => transfer_kind = TransferKind::IndirectCall,
@@ -502,7 +498,7 @@ pub(super) fn run_diverge(
     };
     if let Some(elf) = target.elf.as_ref() {
         render::write_divergence(&run, elf, format, out)
-    } else {
+    } else if format == Format::Json {
         writeln!(
             out,
             "{}",
@@ -517,6 +513,21 @@ pub(super) fn run_diverge(
                 "stop_a": render::stop(run.arch, run.stop_a.reason),
                 "stop_b": render::stop(run.arch, run.stop_b.reason),
             })
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        let status = match comparison {
+            ir_runtime::engines::Comparison::Diverged(_) => "Divergence",
+            ir_runtime::engines::Comparison::Equal => "NoDivergence",
+            ir_runtime::engines::Comparison::Inconclusive(_) => "Inconclusive",
+        };
+        writeln!(
+            out,
+            "GDB diverge {status} events_a={} events_b={} stop_a={} stop_b={}",
+            run.events_a,
+            run.events_b,
+            render::stop_reason_label(run.stop_a.reason),
+            render::stop_reason_label(run.stop_b.reason),
         )
         .map_err(|e| e.to_string())
     }

@@ -350,7 +350,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.summary_only && options.format != Format::Brief {
         return Err("--summary-only requires --format brief".into());
     }
-    let presentation = matches!(options.format, Format::Brief | Format::Pseudo | Format::PseudoJson);
+    let presentation = options.format == Format::Brief || options.format.is_pseudo_family();
     let directional = options.direction_slice.is_some();
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
@@ -368,19 +368,19 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.verbose && !presentation && source.as_deref() != Some("--help") {
         return Err("--verbose requires --format brief or pseudo".into());
     }
-    if options.pseudo_strict && !matches!(options.format, Format::Pseudo | Format::PseudoJson) {
+    if options.pseudo_strict && !options.format.is_pseudo_family() {
         return Err("--pseudo-strict requires --format pseudo or pseudo-json".into());
     }
-    if options.smt_prune && (!matches!(options.format, Format::Pseudo | Format::PseudoJson) || options.pseudo_strict || options.index.index_out.is_some()) {
+    if options.smt_prune && (!options.format.is_pseudo_family() || options.pseudo_strict || options.index.index_out.is_some()) {
         return Err("--smt-prune requires --format pseudo or pseudo-json without --pseudo-strict or indexing".into());
     }
-    if options.receipts.is_some() && (!matches!(options.format, Format::Pseudo | Format::PseudoJson) || options.pseudo_strict || options.index.index_out.is_some() || options.export_ir.is_some()) {
+    if options.receipts.is_some() && (!options.format.is_pseudo_family() || options.pseudo_strict || options.index.index_out.is_some() || options.export_ir.is_some()) {
         return Err("--receipts requires --format pseudo or pseudo-json without --pseudo-strict, indexing, or --export-ir".into());
     }
-    if options.trace_path.is_some() && (options.format != Format::Pseudo || options.export_ir.is_some()) {
-        return Err("--trace requires live --format pseudo (or --query-index)".into());
+    if options.trace_path.is_some() && (!options.format.is_pseudo_family() || options.export_ir.is_some()) {
+        return Err("--trace requires live --format pseudo or pseudo-json (or --query-index)".into());
     }
-    if matches!(options.format, Format::Pseudo | Format::PseudoJson) && (options.emit_ir || !options.slices.is_empty()) {
+    if options.format.is_pseudo_family() && (options.emit_ir || !options.slices.is_empty()) {
         return Err("--format pseudo/pseudo-json does not take --emit-ir or --slice".into());
     }
     if options.format == Format::IrJson && (options.emit_ir || !options.slices.is_empty()) {

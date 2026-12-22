@@ -278,7 +278,7 @@ struct SpecializationLift {
 
 impl SpecializationLift {
     fn new(module: Inspection<'_>, options: &Options) -> Self {
-        let presentation = options.format == Format::Pseudo && !options.pseudo_strict
+        let presentation = options.format.is_pseudo_family() && !options.pseudo_strict
             && module.frame == FrameContract::AbiPrivateLocals;
         Self {
             x86: (module.target.profile().isa() == arch_common::Isa::X86_64),
@@ -410,7 +410,7 @@ fn report_discovery(
     let mut proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
         options.root_only.then_some(roots), !declared.contracts.is_empty()
             || discovered.bodies.keys().any(|&entry| discovered.is_declared(entry)), mxcsr)).transpose()?;
-    if matches!(options.format, Format::Pseudo | Format::PseudoJson)
+    if options.format.is_pseudo_family()
         && !options.pseudo_strict
         && let Some(receipts) = module.resources.and_then(|r| r.receipts)
     {
@@ -430,7 +430,7 @@ fn report_discovery(
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, declared_contracts: &declared.contracts,
         assume_default_mxcsr: mxcsr,
-        register_admission: callee_index.filter(|_| matches!(options.format, Format::Pseudo | Format::PseudoJson))
+        register_admission: callee_index.filter(|_| options.format.is_pseudo_family())
             .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
         register_declarations: &declared.identities,
         assume_aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba), ..Default::default() };

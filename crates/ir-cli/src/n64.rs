@@ -297,7 +297,7 @@ fn inspect(
             bodies: &bodies, limits, tails, resolve_indirect: false, restrict_support: false,
         }, |_, at| decode(at))?);
     }
-    let executable = output.specialize.enabled() && !(output.format == Format::Pseudo && !output.strict
+    let executable = output.specialize.enabled() && !(output.format.is_pseudo_family() && !output.strict
         && frame == ir_analysis::frame::FrameContract::AbiPrivateLocals);
     let widths = if executable { crate::eval_lift::token_widths(&O32, &arch_mips::Vr4300) } else { vec![] };
     let observation = crate::eval_status::replay(crate::eval_status::layout(false, &widths));
@@ -593,26 +593,26 @@ pub fn run(
         return Err("--index-seed-parameter-tables requires --index-all, --n64 and a project with code and immutable-boot-ranges".into());
     }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
-    if verbose && !matches!(output.format, Format::Brief | Format::Pseudo | Format::PseudoJson) {
+    if verbose && !(output.format == Format::Brief || output.format.is_pseudo_family()) {
         return Err("--verbose requires --format brief, pseudo or pseudo-json".into());
     }
-    if (root_only || index_file.is_some()) && !directional && !matches!(output.format, Format::Brief | Format::Pseudo | Format::PseudoJson | Format::IrJson)
+    if (root_only || index_file.is_some()) && !directional && !(output.format == Format::Brief || output.format.is_pseudo_family() || output.format == Format::IrJson)
         && !(root_only && special) {
         return Err("--root-only and --index require --format brief, pseudo, pseudo-json or ir-json".into());
     }
-    if trace_path.is_some() && !matches!(output.format, Format::Pseudo | Format::PseudoJson) {
+    if trace_path.is_some() && !output.format.is_pseudo_family() {
         return Err("--trace requires --format pseudo or pseudo-json".into());
     }
-    if strict && !matches!(output.format, Format::Pseudo | Format::PseudoJson) {
+    if strict && !output.format.is_pseudo_family() {
         return Err("--pseudo-strict requires --format pseudo or pseudo-json".into());
     }
-    if smt_prune && (!matches!(output.format, Format::Pseudo | Format::PseudoJson) || strict || index.index_out.is_some()) {
+    if smt_prune && (!output.format.is_pseudo_family() || strict || index.index_out.is_some()) {
         return Err("--smt-prune requires --format pseudo or pseudo-json without --pseudo-strict or indexing".into());
     }
     if output.format == Format::IrJson && (emit_ir || !output.slices.is_empty()) {
         return Err("--format ir-json does not take --emit-ir or --slice".into());
     }
-    if matches!(output.format, Format::Pseudo | Format::PseudoJson) && emit_ir {
+    if output.format.is_pseudo_family() && emit_ir {
         return Err("--format pseudo/pseudo-json does not take --emit-ir".into());
     }
     if output.export_ir.is_some() && output.view != IrView::Canonical {

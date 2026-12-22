@@ -225,6 +225,9 @@ impl RegLayout {
         if !regs.contains_key(&self.target.bank().pc) {
             return Err("truncated GDB register packet: missing PC register".into());
         }
+        if isa == Isa::Gba && !regs.contains_key(&registers::gba::T) {
+            return Err("truncated GDB register packet: missing CPSR register".into());
+        }
         validate_regs(self.target, &regs).map_err(|e| e.to_string())?;
         Ok((regs, cpsr_or_flags))
     }

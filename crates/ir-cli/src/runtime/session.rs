@@ -341,6 +341,15 @@ impl SessionManager {
                 (proc, op_timeout, admitted)
             }
             Backend::Gdb => {
+                if !request.args.is_empty() {
+                    return Err("args does not apply to GDB runtime sessions; launch the target under your GDB stub with its arguments".into());
+                }
+                if request.max_steps.is_some() {
+                    return Err("max_steps does not apply to GDB runtime sessions; use step/continue limits".into());
+                }
+                if request.boot_frames.is_some() {
+                    return Err("boot_frames does not apply to GDB runtime sessions".into());
+                }
                 let endpoint = request
                     .gdb_endpoint
                     .as_deref()
