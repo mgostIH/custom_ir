@@ -140,48 +140,88 @@ impl Target {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SideRequest {
-    #[serde(default)]
-    pub ir: Option<String>,
-    #[serde(default)]
-    pub elf: Option<String>,
-    #[serde(default)]
-    pub pe: Option<String>,
-    #[serde(default)]
-    pub base: Option<String>,
-    #[serde(default)]
-    pub gba_elf: Option<String>,
-    #[serde(default)]
-    pub gba_rom: Option<String>,
-    #[serde(default)]
-    pub mode: Option<String>,
+pub(crate) struct BoundSideRequest {
     #[serde(default)]
     pub symbol: Option<String>,
     #[serde(default)]
     pub entry: Option<String>,
     #[serde(default)]
-    pub receipts: Option<String>,
+    pub mode: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BoundOptionsRequest {
+    canonical_inputs: bool,
+    assume_default_mxcsr: bool,
+    #[serde(deserialize_with = "present")]
+    observe: Option<String>,
+    registers: Vec<String>,
+    zero_extend: Vec<String>,
+    #[serde(deserialize_with = "present")]
+    private_stack: Option<String>,
+    #[serde(deserialize_with = "present")]
+    left_table: Option<String>,
+    #[serde(deserialize_with = "present")]
+    right_table: Option<String>,
+    #[serde(deserialize_with = "present")]
+    assert: Option<String>,
+    #[serde(deserialize_with = "present")]
+    bounds: Option<String>,
+    #[serde(deserialize_with = "present")]
+    reach: Option<String>,
+    #[serde(deserialize_with = "present")]
+    max_blocks: Option<usize>,
+    ram: Vec<String>,
+    init_reg: Vec<String>,
+    pub(crate) format: TextFormat,
+}
+
+impl BoundOptionsRequest {
+    fn into_options(self) -> Options {
+        Options {
+            canonical_inputs: self.canonical_inputs,
+            assume_default_mxcsr: self.assume_default_mxcsr,
+            observe: self.observe,
+            registers: self.registers,
+            zero_extend: self.zero_extend,
+            private_stack: self.private_stack,
+            left_table: self.left_table,
+            right_table: self.right_table,
+            assert: self.assert,
+            bounds: self.bounds,
+            reach: self.reach,
+            max_blocks: self.max_blocks,
+            axioms: None,
+            left_axioms: None,
+            right_axioms: None,
+            ram: self.ram,
+            init_reg: self.init_reg,
+            format: self.format,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CompareRequest {
-    pub left: SideRequest,
-    pub right: SideRequest,
-    #[serde(default, deserialize_with = "options_object")]
-    pub options: Options,
+pub(crate) struct BoundCompareRequest {
+    pub left: BoundSideRequest,
+    pub right: BoundSideRequest,
+    #[serde(default, deserialize_with = "bound_options_object")]
+    pub options: BoundOptionsRequest,
 }
 
-impl SideRequest {
-    fn into_input(self) -> Result<Input, String> {
-        let mut image = image_bytes::Options::default();
-        if let Some(elf) = self.elf { image.take("--elf", &mut std::iter::once(elf).peekable())?; }
-        if let Some(pe) = self.pe { image.take("--pe", &mut std::iter::once(pe).peekable())?; }
-        if let Some(base) = self.base { image.take("--base", &mut std::iter::once(base).peekable())?; }
+fn bound_options_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BoundOptionsRequest, D::Error> {
+    let map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
+}
+
+impl BoundSideRequest {
+    fn into_source<'b, 'e>(self, bound: &'b BoundImage<'b, 'e>) -> Result<Source<'b, 'e>, String> {
         let target = match (self.symbol, self.entry) {
-            (Some(s), None) => Some(Target::Symbol(s)),
-            (None, Some(e)) => Some(Target::Entry(ir_index::overlay::PcSelector::parse(&e).ok_or("expected hexadecimal entry")?)),
-            (None, None) => None,
+            (Some(s), None) => Target::Symbol(s),
+            (None, Some(e)) => Target::Entry(ir_index::overlay::PcSelector::parse(&e).ok_or("expected hexadecimal entry")?),
+            (None, None) => return Err("each side requires a symbol or entry".into()),
             (Some(_), Some(_)) => return Err("choose symbol or entry, not both".into()),
         };
         let mode = self.mode.as_deref().map(|m| match m {
@@ -189,19 +229,19 @@ impl SideRequest {
             "thumb" => Ok(arch_common::registers::gba::THUMB),
             _ => Err(format!("expected arm or thumb, got {m:?}")),
         }).transpose()?;
-        Ok(Input { ir: self.ir, image, gba_elf: self.gba_elf, gba_rom: self.gba_rom, mode, target, receipts: self.receipts, keep_raw: false })
+        if mode.is_some() && bound.cartridge.is_none() {
+            return Err("mode applies only to paired GBA ELF/ROM images".into());
+        }
+        Ok(Source::Bound(bound, target, mode))
     }
 }
 
-pub(crate) fn run_request(request: CompareRequest, out: &mut impl Write) -> Result<u8, String> {
-    let any_ax = request.options.left_axioms.is_some()
-        || request.options.right_axioms.is_some()
-        || request.options.axioms.is_some();
-    let mut l_in = request.left.into_input()?;
-    let mut r_in = request.right.into_input()?;
-    l_in.keep_raw = any_ax;
-    r_in.keep_raw = any_ax;
-    run([l_in.load()?, r_in.load()?], request.options, out)
+pub(crate) fn run_bound(bound: &BoundImage<'_, '_>, request: BoundCompareRequest, out: &mut impl Write) -> Result<u8, String> {
+    let left = request.left.into_source(bound)?;
+    let right = request.right.into_source(bound)?;
+    let mut options = request.options.into_options();
+    options.format = TextFormat::Json;
+    run([left, right], options, out)
 }
 
 #[derive(Default)]
@@ -217,7 +257,7 @@ struct Input {
 }
 
 impl Input {
-    fn load(self) -> Result<Source, String> {
+    fn load(self) -> Result<Source<'static, 'static>, String> {
         match (self.ir, self.image.is_set(), self.gba_elf, self.gba_rom, self.target) {
             (Some(path), false, None, None, None) if self.receipts.is_none() && self.mode.is_none() => {
                 Ok(Source::Ir(standalone::load(Path::new(&path))?))
@@ -239,10 +279,11 @@ impl Input {
     }
 }
 
-enum Source {
+enum Source<'b, 'e> {
     Ir((Function, Names)),
     Machine(Box<Image>, Target, Option<String>, Option<Vec<u8>>),
     Gba(Box<Image>, Target, Option<ir_core::ast::ContextId>, Option<String>),
+    Bound(&'b BoundImage<'b, 'e>, Target, Option<ir_core::ast::ContextId>),
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
@@ -281,7 +322,7 @@ impl QuerySide {
     }
 }
 
-impl Source {
+impl<'b, 'e> Source<'b, 'e> {
     fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<QuerySide, String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
@@ -321,6 +362,18 @@ impl Source {
                 bound.receipts = session.as_ref();
                 let root = resolve_gba_root(&cart, &target, mode)?;
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                match BoundImage::check(&mut bytes, root, request, None) {
+                    Ok(result) => result,
+                    Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
+                    Err(check::AnalysisError::Message(reason)) => return Err(reason),
+                }
+            }
+            Self::Bound(bound, target, mode) => {
+                let root = match bound.cartridge {
+                    Some(cart) => resolve_gba_root(cart, &target, mode)?,
+                    None => target.root(bound.image)?,
+                };
+                let request = request.validate_image(bound, ProofPolicy::Local)?;
                 match BoundImage::check(&mut bytes, root, request, None) {
                     Ok(result) => result,
                     Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
@@ -382,6 +435,31 @@ impl Source {
                         f(Subject { label: &subject.label, body:ComparisonBody::Originals(&calls),side, applications }, contract)
                     } else {
                         f(Subject { label: &subject.label, body:ComparisonBody::Machine(subject),side, applications: json!([]) }, contract)
+                    }
+                })
+            }
+            Self::Bound(bound, target, mode) => {
+                let root = match bound.cartridge {
+                    Some(cart) => resolve_gba_root(cart, &target, mode)?,
+                    None => target.root(bound.image)?,
+                };
+                let settings = if bound.cartridge.is_some() {
+                    settings()
+                } else {
+                    BoundOptions { mxcsr, include_exceptions: !contract.canonical_48, ..settings() }
+                };
+                bound.with_subject(root, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
+                    let readonly = subject.prepared.readonly();
+                    let side = Side { table: overlay(table, Some((bound.abi(), readonly)))?, image: readonly.into() };
+                    if let Some(session) = bound.receipts {
+                        let entry = subject.entry.ok_or("missing machine entry")?;
+                        let (calls, applications) = match session.ram(bound.image, entry, ir_sat::receipt::RamHost::Comparison(&contract, &side)) {
+                            Ok(value) => value,
+                            Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
+                        };
+                        f(Subject { label: &subject.label, body: ComparisonBody::Originals(&calls), side, applications }, contract)
+                    } else {
+                        f(Subject { label: &subject.label, body: ComparisonBody::Machine(subject), side, applications: json!([]) }, contract)
                     }
                 })
             }
@@ -515,7 +593,7 @@ fn unknown(kind: &str, reason: &str) -> Value {
     json!({"verdict":"Unknown","blocker":{"kind":kind,"reason":reason}})
 }
 
-fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
+fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
     let mut queries = [(CheckKind::Assert, &o.assert), (CheckKind::Bounds, &o.bounds), (CheckKind::Reach, &o.reach)].into_iter()
         .filter_map(|(kind, query)| query.as_deref().map(|query| (kind, query)));
     let property = queries.next();
@@ -530,16 +608,21 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     let matched = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
         [Source::Machine(a, ..), Source::Machine(b, ..)] => bound(a).abi().name == bound(b).abi().name,
-        [Source::Gba(..), Source::Gba(..)] => true,
+        [Source::Gba(..), Source::Gba(..)] | [Source::Bound(..), Source::Bound(..)] => true,
         _ => false,
     };
+    let x86_machine = matches!(sources, [Source::Machine(..), Source::Machine(..)])
+        || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if b.cartridge.is_none()));
     if (o.canonical_inputs || o.assume_default_mxcsr)
-        && (property.is_some() || left_ax.is_some() || right_ax.is_some()
-            || !matches!(sources, [Source::Machine(..), Source::Machine(..)]))
+        && (property.is_some() || left_ax.is_some() || right_ax.is_some() || !x86_machine)
     {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
     }
-    if o.canonical_inputs && sources.iter().any(|s| matches!(s, Source::Machine(_, _, Some(_), _))) {
+    if o.canonical_inputs && sources.iter().any(|s| match s {
+        Source::Machine(_, _, Some(_), _) => true,
+        Source::Bound(b, ..) => b.receipts.is_some(),
+        Source::Ir(_) | Source::Machine(_, _, None, _) | Source::Gba(..) => false,
+    }) {
         return Err("receipt packages require exception-inclusive comparison".into());
     }
     let comparison = if !matched {
@@ -577,7 +660,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     Ok(code)
 }
 
-fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> claim::Comparison {
+fn property_report(sources: [Source<'_, '_>; 2], kind: CheckKind, expression: &str) -> claim::Comparison {
     let widths = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => match compare::register_widths([a, b]) {
             Ok(bank) => Some(bank),
@@ -619,7 +702,7 @@ fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> c
 }
 
 fn compare_with_axioms_cli(
-    sources: [Source; 2],
+    sources: [Source<'_, '_>; 2],
     o: &Options,
     left_ax: Option<&str>,
     right_ax: Option<&str>,
@@ -799,7 +882,7 @@ fn compare_with_axioms_cli(
     claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits)
 }
 
-fn behavioral(sources: [Source; 2], o: &Options) -> Result<claim::Comparison, String> {
+fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Comparison, String> {
     if !o.ram.is_empty() || !o.init_reg.is_empty() {
         return Err("--ram and --init-reg are currently supported with --axioms comparisons only".into());
     }
@@ -807,6 +890,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<claim::Comparison, St
         Source::Ir(_) => None,
         Source::Machine(img, ..) => Some(bound(img).abi()),
         Source::Gba(..) => Some(&arch_common::abi::AAPCS),
+        Source::Bound(bound, ..) => Some(bound.abi()),
     };
     let arch = abi.map(|a| if a.name == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter });
     let reg = |name| check::register(name, arch);

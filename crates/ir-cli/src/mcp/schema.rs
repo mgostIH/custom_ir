@@ -553,22 +553,13 @@ pub(super) fn proof_compare(name: &str) -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "ir": string(),
-            "elf": string(),
-            "pe": string(),
-            "base": string(),
-            "gba_elf": string(),
-            "gba_rom": string(),
             "mode": {"type": "string", "enum": ["arm", "thumb"]},
             "symbol": string(),
             "entry": string(),
-            "receipts": string(),
         },
         "oneOf": [
-            {"required": ["ir"], "not": {"anyOf": [{"required": ["elf"]}, {"required": ["pe"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["symbol"]}, {"required": ["entry"]}, {"required": ["base"]}, {"required": ["mode"]}, {"required": ["receipts"]}]}},
-            {"required": ["elf"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["pe"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["mode"]}]}},
-            {"required": ["pe"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["elf"]}, {"required": ["gba_elf"]}, {"required": ["gba_rom"]}, {"required": ["mode"]}]}},
-            {"required": ["gba_elf", "gba_rom"], "oneOf": [{"required": ["symbol"]}, {"required": ["entry"]}], "not": {"anyOf": [{"required": ["ir"]}, {"required": ["elf"]}, {"required": ["pe"]}, {"required": ["base"]}]}}
+            {"required": ["symbol"], "not": {"required": ["entry"]}},
+            {"required": ["entry"], "not": {"required": ["symbol"]}}
         ]
     });
     let options = json!({
@@ -587,15 +578,12 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "bounds": string(),
             "reach": string(),
             "max_blocks": {"type": "integer", "minimum": 1, "maximum": 256},
-            "axioms": string(),
-            "left_axioms": string(),
-            "right_axioms": string(),
             "ram": {"type": "array", "items": string()},
             "init_reg": {"type": "array", "items": string()},
             "format": {"type": "string", "enum": ["json"]},
         }
     });
-    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v5 callee receipts and ReplayedCounterexample vs AbstractCountermodel output. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
+    tool(name, "Compare two symbols/entries inside the startup-bound image (reusing startup-bound --project receipts when configured; zero request-supplied paths). Use compare_functions for inline IR. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
         json!({"left": side, "right": side, "options": options}),
         &["left", "right"])
 }

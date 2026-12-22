@@ -745,6 +745,7 @@ def check_query_only_graphs(root: Path, present: set[str]) -> None:
         ("ir-protocol", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-linux-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-mgba-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-sat", ["--all-features"], frozenset({"ir-workbench"}), frozenset()),
     )
     for crate, extra, forbidden_set, required_set in checks:
         if crate not in present:

@@ -156,20 +156,26 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
             index: None, project: *project,
             overlay: overlay.value.as_ref(), trace: *trace,
         };
-        let mut session = None;
         if let Some(active) = active {
-            image.check_index(active.session.header())?;
+            image.check_index(active.header())?;
             if !options.directional_or_specialized() {
                 if active.callees.is_none() {
-                    let snapshot = active.session.report_snapshot()?;
+                    let snapshot = active.report_snapshot()?;
                     let header = &snapshot.header;
                     active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
                         snapshot, image.digest(), &header.semantic_contract.isa, &header.semantic_contract.abi)?);
                 }
                 resources.index = active.callees.as_ref();
             }
-            session = Some(&mut *active.session);
+            return match &mut active.archive {
+                super::Archive::Bound(pinned) => pinned.with_session(|session| {
+                    inspection::render(out, image, Some(session), &target, options, resources)
+                }),
+                super::Archive::Independent(_) | super::Archive::PieRuntime(_) => {
+                    Err(super::INDEPENDENT_REJECT.into())
+                }
+            };
         }
-        inspection::render(out, image, session, &target, options, resources)
+        inspection::render(out, image, None, &target, options, resources)
     }))
 }

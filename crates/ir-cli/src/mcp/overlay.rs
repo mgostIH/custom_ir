@@ -21,7 +21,16 @@ pub(super) enum Edit { Annotate, Define, Note }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let image = context.bound.map(|bound| bound.image);
-    context.overlay.write(edit, arguments, context.active.as_mut().map(|active| &mut *active.session), image)?;
+    match context.active.as_mut() {
+        Some(active) => {
+            let outcome = active.with_bound_session(|session| context.overlay.write(edit, arguments, Some(session), image));
+            match outcome {
+                Ok(result) => result?,
+                Err(message) => return Ok(Err(message)),
+            }
+        }
+        None => context.overlay.write(edit, arguments, None, image)?,
+    }
     Ok(writeln!(context.out, "overlay updated").map_err(|e| e.to_string()))
 }
 

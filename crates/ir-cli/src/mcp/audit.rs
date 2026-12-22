@@ -8,7 +8,11 @@ pub(super) fn trace_diff(arguments: Value, context: &mut ToolContext<'_, '_, '_>
     let ToolContext { active, out, cap, .. } = context;
     let request: crate::trace_diff::Inline = parse(arguments)?;
     request.validate().map_err(invalid)?;
-    Ok(request.write(active.as_mut().map(|a| &mut *a.session), *cap, out))
+    let result = match active.as_mut() {
+        Some(active) => active.with_bound_session(|session| request.write(Some(session), *cap, out)).unwrap_or_else(Err),
+        None => request.write(None, *cap, out),
+    };
+    Ok(result)
 }
 
 pub(super) fn trace_audit(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
@@ -19,7 +23,7 @@ pub(super) fn trace_audit(arguments: Value, context: &mut ToolContext<'_, '_, '_
     let request: TraceAudit = parse(arguments)?;
     Ok(spec.with_index(active, |active| {
         let trace = (*trace).ok_or("trace_audit requires a startup trace")?;
-        *query_error = !crate::trace_audit::write(active.session.report_snapshot()?, trace.trace,
+        *query_error = !crate::trace_audit::write(active.report_snapshot()?, trace.trace,
             request.format == Format::Json, out)?;
         Ok(())
     }))
@@ -30,5 +34,5 @@ pub(super) fn audit(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> 
     let request: audit::AuditRequest = parse(arguments)?;
     request.validate().map_err(invalid)?;
     for target in &request.functions { selector(target)?; }
-    Ok(spec.with_index(active, |active| request.execute(active.session, *bound, out)))
+    Ok(spec.with_index(active, |active| active.with_bound_session(|session| request.execute(session, *bound, out))?))
 }

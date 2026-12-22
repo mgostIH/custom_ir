@@ -32,7 +32,10 @@ pub(super) fn eval_function(arguments: Value, context: &mut ToolContext<'_, '_, 
     let image = bound.map(|bound| bound.image);
     let request = parse::<eval::SingleOptions>(arguments)?.validate().map_err(invalid)?;
     Ok(spec.target(image).map_err(str::to_owned)
-        .and_then(|image| request.evaluate(image, active.as_mut().map(|active| &mut *active.session)))
+        .and_then(|image| match active.as_mut() {
+            Some(active) => active.with_bound_session(|session| request.evaluate(image, Some(session)))?,
+            None => request.evaluate(image, None),
+        })
         .and_then(|result| eval::write_json(out, &result)))
 }
 
@@ -41,7 +44,10 @@ pub(super) fn eval_snapshot(arguments: Value, context: &mut ToolContext<'_, '_, 
     let image = bound.map(|bound| bound.image);
     let request = parse::<eval::SnapshotOptions>(arguments)?.validate().map_err(invalid)?;
     Ok(match (spec.target(image), *trace) {
-        (Ok(image), Some(trace)) => request.evaluate(image, active.as_mut().map(|a| &mut *a.session), trace.trace)
+        (Ok(image), Some(trace)) => match active.as_mut() {
+            Some(active) => active.with_bound_session(|session| request.evaluate(image, Some(session), trace.trace)).and_then(|r| r),
+            None => request.evaluate(image, None, trace.trace),
+        }
             .and_then(|result| eval::write_json(out, &result)),
         _ => Err("no trace and guest image were bound at MCP startup".into()),
     })
@@ -53,7 +59,7 @@ pub(super) fn eval_call_sites(arguments: Value, context: &mut ToolContext<'_, '_
     let request = parse::<eval::BatchOptions>(arguments)?.validate().map_err(invalid)?;
     Ok(spec.target(image).map_err(str::to_owned)
         .and_then(|image| spec.with_index(active, |active| {
-            let result = request.evaluate(image, active.session)?;
+            let result = active.with_bound_session(|session| request.evaluate(image, session))??;
             eval::write_json(out, &result)
         })))
 }

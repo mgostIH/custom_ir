@@ -1015,6 +1015,27 @@ fn check_sink_parity_missing_query_and_typed_proof_compare_schema() {
     assert_eq!(compare["inputSchema"]["properties"]["left"]["additionalProperties"], false);
     assert_eq!(compare["inputSchema"]["properties"]["right"]["additionalProperties"], false);
     assert_eq!(compare["inputSchema"]["properties"]["options"]["additionalProperties"], false);
+    for forbidden in ["ir", "elf", "pe", "base", "gba_elf", "gba_rom", "receipts"] {
+        assert!(compare["inputSchema"]["properties"]["left"]["properties"].get(forbidden).is_none(), "{forbidden}");
+        let bad = mcp.request("tools/call", json!({
+            "name": "proof_compare",
+            "arguments": {"left": {forbidden: elf, "symbol": "masked_result"}, "right": {"symbol": "masked_result"}}
+        }));
+        assert_eq!(bad["error"]["code"], -32602, "{forbidden}: {bad}");
+    }
+    for forbidden_opt in ["axioms", "left_axioms", "right_axioms"] {
+        assert!(compare["inputSchema"]["properties"]["options"]["properties"].get(forbidden_opt).is_none(), "{forbidden_opt}");
+        let bad = mcp.request("tools/call", json!({
+            "name": "proof_compare",
+            "arguments": {"left": {"symbol": "masked_result"}, "right": {"symbol": "masked_result"}, "options": {forbidden_opt: elf}}
+        }));
+        assert_eq!(bad["error"]["code"], -32602, "{forbidden_opt}: {bad}");
+    }
+    // Positive capability: compare two functions inside the startup-bound image with CLI == MCP JSON parity.
+    let cli_cmp = cli_output(&["proof", "compare", "--left-elf", elf, "--left-symbol", "masked_result",
+        "--right-elf", elf, "--right-symbol", "masked_result", "--format", "json"]);
+    let mcp_cmp = mcp.tool("proof_compare", json!({"left": {"symbol": "masked_result"}, "right": {"symbol": "masked_result"}}), false);
+    assert_tool_bytes(&mcp_cmp, &cli_cmp);
 
     // Omitting query reports a clear missing-field error instead of selector validation text.
     for tool in ["check_reach", "check_bounds", "check_assert", "check_depends_on", "check_sink"] {

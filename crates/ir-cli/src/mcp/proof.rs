@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    compare::{self, CompareRequest},
+    compare::{self, BoundCompareRequest},
     proof::{self, LemmaRequest, ProposeRequest},
 };
 
@@ -32,7 +32,7 @@ pub(super) fn proof_propose(arguments: Value, context: &mut ToolContext<'_, '_, 
 }
 
 pub(super) fn proof_compare(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let mut request: CompareRequest = parse(arguments)?;
-    request.options.format = crate::format::TextFormat::Json;
-    Ok(compare::run_request(request, &mut context.out).map(|_| ()))
+    let request: BoundCompareRequest = parse(arguments)?;
+    let bound = context.spec.target(context.bound).map_err(super::invalid)?;
+    Ok(compare::run_bound(bound, request, &mut context.out).map(|_| ()))
 }

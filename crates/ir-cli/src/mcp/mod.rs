@@ -3,7 +3,7 @@ use std::{fs, io::{self, BufRead, Write}};
 
 use ir_analysis::project::Project;
 use ir_index::{Header, WorkspaceSession, display::contracts_sha256};
-use ir_workbench::workspace::GenerationId;
+use ir_workbench::workspace::{GenerationId, IndependentIndex, PinnedIndex};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -107,12 +107,24 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
     }
 }
 
+pub(super) enum Archive<'a> {
+    /// Generation-pinned archive matching the workspace image (or standalone index).
+    Bound(PinnedIndex<'a>),
+    /// Explicitly independent query-only archive; ineligible for editing or mixed analysis.
+    Independent(IndependentIndex),
+    /// Same-target PIE runtime archive with independent placement base (runtime probes only).
+    PieRuntime(&'a mut WorkspaceSession),
+}
+
 struct Active<'a> {
-    session: &'a mut WorkspaceSession,
+    archive: Archive<'a>,
     contracts_sha256: String,
     scorecard: Option<Vec<u8>>,
     callees: Option<ir_report::brief::CalleeIndex>,
 }
+
+const INDEPENDENT_REJECT: &str =
+    "independent query-only archive does not match the index binding for the active image; cannot be used for editing or mixed image analysis";
 
 impl<'a> Active<'a> {
     fn open(path: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
@@ -128,23 +140,76 @@ impl<'a> Active<'a> {
         crate::query::open(path, cache)
     }
 
-    fn new(session: &'a mut WorkspaceSession) -> Result<Self, String> {
-        let contracts_sha256 = contracts_sha256(session.header()).map_err(|error| error.to_string())?;
-        Ok(Self { session, scorecard: None, callees: None, contracts_sha256 })
+    fn new(archive: Archive<'a>) -> Result<Self, String> {
+        let contracts_sha256 = contracts_sha256(archive_header(&archive)).map_err(|error| error.to_string())?;
+        Ok(Self { archive, scorecard: None, callees: None, contracts_sha256 })
+    }
+
+    pub(super) fn header(&self) -> &Header {
+        archive_header(&self.archive)
+    }
+
+    pub(super) fn report_snapshot(&mut self) -> Result<&ir_index::Index, String> {
+        match &mut self.archive {
+            Archive::Bound(pinned) => pinned.report_snapshot(),
+            Archive::Independent(_) => Err(INDEPENDENT_REJECT.into()),
+            Archive::PieRuntime(session) => session.report_snapshot(),
+        }
+    }
+
+    pub(super) fn execute_bound(
+        &mut self,
+        query: &ir_index::ValidatedQuery,
+        presentation: ir_index::QueryPresentation<'_>,
+        out: impl Write,
+    ) -> Result<(), String> {
+        match &mut self.archive {
+            Archive::Bound(pinned) => pinned.execute_bound(query, presentation, out),
+            Archive::Independent(independent) => independent.execute_bound(query, presentation, out),
+            Archive::PieRuntime(session) => session.execute_bound(query, presentation, out),
+        }
+    }
+
+    pub(super) fn with_bound_session<R>(&mut self, f: impl FnOnce(&mut WorkspaceSession) -> R) -> Result<R, String> {
+        match &mut self.archive {
+            Archive::Bound(pinned) => Ok(pinned.with_session(f)),
+            Archive::Independent(_) | Archive::PieRuntime(_) => Err(INDEPENDENT_REJECT.into()),
+        }
+    }
+
+    pub(super) fn with_runtime_session<R>(&mut self, f: impl FnOnce(&mut WorkspaceSession) -> R) -> Result<R, String> {
+        match &mut self.archive {
+            Archive::Bound(pinned) => Ok(pinned.with_session(f)),
+            Archive::PieRuntime(session) => Ok(f(session)),
+            Archive::Independent(_) => Err(INDEPENDENT_REJECT.into()),
+        }
     }
 
     fn metadata(&self, full: bool) -> IndexMetadata<'_> {
-        IndexMetadata::new(self.session.header(), &self.contracts_sha256, full)
+        IndexMetadata::new(self.header(), &self.contracts_sha256, full)
     }
 
     fn write_scorecard(&mut self, out: &mut impl Write) -> Result<(), String> {
         // Retain the encoded summary for repeated requests.
         if self.scorecard.is_none() {
             let mut bytes = Vec::new();
-            crate::scorecard::emit(&self.session.scorecard()?, &mut bytes).map_err(|e| e.to_string())?;
+            let card = match &mut self.archive {
+                Archive::Bound(pinned) => pinned.scorecard()?,
+                Archive::Independent(independent) => independent.scorecard()?,
+                Archive::PieRuntime(session) => session.scorecard()?,
+            };
+            crate::scorecard::emit(&card, &mut bytes).map_err(|e| e.to_string())?;
             self.scorecard = Some(bytes);
         }
         out.write_all(self.scorecard.as_deref().unwrap_or_default()).map_err(|e| e.to_string())
+    }
+}
+
+fn archive_header<'a>(archive: &'a Archive<'_>) -> &'a Header {
+    match archive {
+        Archive::Bound(pinned) => pinned.header(),
+        Archive::Independent(independent) => independent.header(),
+        Archive::PieRuntime(session) => session.header(),
     }
 }
 

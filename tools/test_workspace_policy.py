@@ -770,3 +770,22 @@ class DependencyAllowlistTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, r"ir-mgba-adapter.*forbidden.*dev-dependency"):
             check_dependency_allowlist(md_tdev)
+
+    def test_check_query_only_graphs_checks_ir_sat_all_features(self):
+        from unittest import mock
+        from pathlib import Path
+        from tools.check_workspace_policy import check_query_only_graphs
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if "ir-sat" in cmd:
+                return mock.Mock(returncode=0, stdout="ir-sat v0.1.0\nir-workbench v0.1.0\n", stderr="")
+            return mock.Mock(returncode=0, stdout="ir-core v0.1.0\n", stderr="")
+
+        with mock.patch("tools.check_workspace_policy.check_versions_manifest"), \
+             mock.patch("tools.check_workspace_policy.subprocess.run", side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, r"ir-sat.*ir-workbench"):
+                check_query_only_graphs(Path("."), {"ir-sat"})
+        self.assertTrue(any("-p" in c and "ir-sat" in c and "--all-features" in c for c in calls))

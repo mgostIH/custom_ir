@@ -170,7 +170,7 @@ fn check_image(
     let request = request.validate_image(bound, ProofPolicy::Bounded)?;
     let callers = if use_caller_ranges {
         let active = context.active.as_mut().ok_or("no active index; use --index at startup")?;
-        Some(CallerSource::Bound(active.session.report_snapshot()?))
+        Some(CallerSource::Bound(active.report_snapshot()?))
     } else {
         None
     };

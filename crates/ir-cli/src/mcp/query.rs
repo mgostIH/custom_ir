@@ -124,8 +124,8 @@ fn run_validated_query(context: &mut ToolContext<'_, '_, '_>, query: ValidatedQu
     }
     let ToolContext { active, out, overlay, trace, project, spec, .. } = context;
     Ok(spec.with_index(active, |active| {
-        let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
-        active.session.execute_bound(&query, QueryPresentation {
+        let hardware = crate::inspect::indexed_hardware(&active.header().semantic_contract.isa);
+        active.execute_bound(&query, QueryPresentation {
             hardware, json: format == Format::Json, overlay: overlay.value.as_ref(),
             trace: trace.map(|t| t.trace), project: *project, ..Default::default()
         }, out)

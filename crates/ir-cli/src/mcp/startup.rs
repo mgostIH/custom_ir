@@ -1,9 +1,9 @@
 //! Resolve all filesystem-backed resources before accepting requests.
 use ir_image::ImageBytes;
 use std::{io::{BufRead, Write}, path::Path};
-use ir_workbench::workspace::{Capabilities, Capability, Identity, OpenOptions, Package, WorkspaceGeneration};
+use ir_workbench::workspace::{Capabilities, Capability, Identity, IndependentIndex, OpenOptions, Package, WorkspaceGeneration};
 use crate::{guest, image_bytes::Options as ImageOptions, target::{BoundTarget, ExecutionPermission}};
-use super::{Active, BoundImage, USAGE, overlay, serve_requests};
+use super::{Active, Archive, BoundImage, USAGE, overlay, serve_requests};
 
 const MAX_OUTPUT: usize = 4 << 20;
 const DEFAULT_OUTPUT: usize = 64 << 10;
@@ -154,8 +154,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     // A standalone archive may still serve archive-only queries alongside a
     // different guest. Never bind its coordinates to that guest. Mixed tools
-    // check the full mapping; PIE runtime probes independently normalize RVAs.
+    // require a generation-pinned Bound archive; PIE runtime probes keep an
+    // explicit same-target session that independently normalizes RVAs.
     let mut independent = None;
+    let mut pie_runtime = None;
     if let (Some(image), Some(header)) = (&image, header) {
         let identity = Identity::image(image);
         let contract = &header.semantic_contract;
@@ -168,7 +170,11 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         if standalone && (unmapped_boot || (live_path.is_some() || !image.digest().eq_ignore_ascii_case(&contract.sha1))
             && identity.check_index(contract).is_err())
         {
-            independent = index.take();
+            if live_path.is_some() && identity.same_target(contract) {
+                pie_runtime = index.take();
+            } else {
+                independent = index.take().map(IndependentIndex::new);
+            }
         }
     }
     let mut capabilities = Capabilities::default().with(Capability::Presentation);
@@ -180,9 +186,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     if writable_overlay { capabilities = capabilities.with(Capability::WritableOverlay); }
     if allow_live_runtime { capabilities = capabilities.with(Capability::LiveRuntime); }
-    let index_header = index.as_ref().map(|s| s.header().clone());
     let options = OpenOptions { capabilities, input: project.map(Package::Project), mxcsr: assume_default_mxcsr,
-        index: None, index_header: index_header.as_ref(), overlay: overlay_path.as_deref().map(Path::new) };
+        index, overlay: overlay_path.as_deref().map(Path::new) };
     WorkspaceGeneration::open(image, source, options, |generation, sessions| {
         let image = generation.image();
         let project = generation.project();
@@ -191,7 +196,13 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
             return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
         }
-        let mut active = index.as_mut().or(independent.as_mut()).map(Active::new).transpose()?;
+        let archive = match (sessions.index, independent, pie_runtime.as_mut()) {
+            (Some(pinned), _, _) => Some(Archive::Bound(pinned)),
+            (None, Some(indep), _) => Some(Archive::Independent(indep)),
+            (None, None, Some(pie)) => Some(Archive::PieRuntime(pie)),
+            (None, None, None) => None,
+        };
+        let mut active = archive.map(Active::new).transpose()?;
         let mut overlay = overlay::State { value: sessions.overlay, output: sessions.overlay_output };
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();

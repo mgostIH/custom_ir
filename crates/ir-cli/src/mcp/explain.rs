@@ -116,14 +116,27 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
         return Err(invalid("a function selector is required except for an indirect site PC"));
     }
     let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
-    let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
+    let result = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
         active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
-            .and_then(|active| why::indirect::report(active.session, target.as_deref(),
-                request.site.expect("validated site"), trace.map(|t| t.trace), verify))
+            .and_then(|active| active.with_bound_session(|session| {
+                let report = why::indirect::report(session, target.as_deref(),
+                    request.site.expect("validated site"), trace.map(|t| t.trace), verify)?;
+                why::write(out, report, format, Some(session))
+            })?)
     } else {
         bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-            .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut *a.session), target.as_deref().map(Into::into), request, settings,
-                trace.map(|t| t.trace)))
+            .and_then(|bound| match active.as_mut() {
+                Some(active) => active.with_bound_session(|session| {
+                    let report = why::bound(bound, Some(session), target.as_deref().map(Into::into), request, settings,
+                        trace.map(|t| t.trace))?;
+                    why::write(out, report, format, Some(session))
+                })?,
+                None => {
+                    let report = why::bound(bound, None, target.as_deref().map(Into::into), request, settings,
+                        trace.map(|t| t.trace))?;
+                    why::write(out, report, format, None)
+                }
+            })
     };
-    Ok(report.and_then(|report| why::write(out, report, format, active.as_ref().map(|a| &*a.session))))
+    Ok(result)
 }

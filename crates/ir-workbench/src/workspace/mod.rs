@@ -40,14 +40,46 @@ pub struct OpenOptions<'a> {
     pub input: Option<Package<'a>>,
     pub mxcsr: bool,
     pub index: Option<WorkspaceSession>,
-    /// Pre-validated header when the caller retains ownership of its query
-    /// session (e.g. MCP internal handlers) rather than transferring it.
-    pub index_header: Option<&'a ir_index::Header>,
     pub overlay: Option<&'a Path>,
 }
 
+/// Explicitly independent, query-only archive handle. Retained solely for
+/// archive-only queries alongside another guest or standalone; ineligible for
+/// editing, snapshots, or mixed image analysis.
+pub struct IndependentIndex(WorkspaceSession);
+
+impl IndependentIndex {
+    pub fn new(session: WorkspaceSession) -> Self { Self(session) }
+    pub fn header(&self) -> &ir_index::Header { self.0.header() }
+    pub fn scorecard(&mut self) -> Result<ir_index::scorecard::Scorecard<'_>, String> { self.0.scorecard() }
+    pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl std::io::Write) -> Result<(), String> {
+        self.0.query(option, arg, out)
+    }
+    pub fn execute_bound(
+        &mut self,
+        query: &ir_index::ValidatedQuery,
+        presentation: ir_index::QueryPresentation<'_>,
+        out: impl std::io::Write,
+    ) -> Result<(), String> {
+        self.0.execute_bound(query, presentation, out)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bound_query(
+        &mut self,
+        options: &ir_index::driver::IndexOptions,
+        out: &mut impl std::io::Write,
+        hardware: Option<ir_index::driver::HardwareNames<'_>>,
+        image: Option<&ir_index::display::ImageReader<'_>>,
+        overlay: Option<&Overlay>,
+        trace: Option<&ir_index::trace::Trace>,
+        project: Option<&Project>,
+    ) -> Result<(), String> {
+        options.run_bound_query(&mut self.0, out, hardware, image, overlay, trace, project)
+    }
+}
+
 /// Non-swappable borrow of a generation-pinned archive session. Exposes lazy
-/// queries and caches without allowing `std::mem::replace` to swap archives.
+/// queries and caches without allowing callers to swap archives.
 pub struct PinnedIndex<'a>(&'a mut WorkspaceSession);
 
 impl PinnedIndex<'_> {
@@ -64,6 +96,17 @@ impl PinnedIndex<'_> {
         out: impl std::io::Write,
     ) -> Result<(), String> {
         self.0.execute_bound(query, presentation, out)
+    }
+    /// Lend the pinned session to an internal workbench/CLI helper while
+    /// asserting its semantic contract identity cannot be swapped.
+    pub fn with_session<R>(&mut self, f: impl FnOnce(&mut WorkspaceSession) -> R) -> R {
+        let before = self.0.header().semantic_contract.clone();
+        let result = f(self.0);
+        assert_eq!(
+            self.0.header().semantic_contract, before,
+            "generation-pinned WorkspaceSession semantic contract was swapped"
+        );
+        result
     }
     #[allow(clippy::too_many_arguments)]
     pub fn run_bound_query(
@@ -121,7 +164,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
         use_generation: impl FnOnce(&Self, Sessions<'_>) -> R,
     ) -> Result<R, PreparationError> {
         use Capability::*;
-        let OpenOptions { capabilities, input, mxcsr, mut index, index_header, overlay } = options;
+        let OpenOptions { capabilities, input, mxcsr, mut index, overlay } = options;
         let proof = capabilities.contains(Proof);
         let analysis = capabilities.contains(ImageAnalysis) || proof;
         if capabilities.contains(QueryOnly) && (analysis || capabilities.contains(LiveRuntime) || capabilities.contains(WritableOverlay)) {
@@ -135,7 +178,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
                 return Err("source bytes do not match the admitted image SHA-1".into());
             }
         }
-        let header = index.as_ref().map(WorkspaceSession::header).or(index_header);
+        let header = index.as_ref().map(WorkspaceSession::header);
         let identity = admitted.map(Identity::image).or_else(|| header.map(Identity::index));
         if let (Some(image), Some(header)) = (admitted, header) {
             Identity::image(image).check_index(&header.semantic_contract)?;
