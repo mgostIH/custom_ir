@@ -135,6 +135,7 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
 import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["event_count"] >= 1, doc
+assert any(e["payload"]["kind"] == "Hit" for e in doc["events"]), doc
 assert doc["complete"] is True, doc
 assert doc["stop"]["reason"]["kind"] == "Exited", doc
 print("  demo05 OK: GDB RSP probe events=", doc["event_count"])

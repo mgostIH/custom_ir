@@ -241,8 +241,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 format!("{}: {e}", tmp.display())
             })?;
     }
-    // Fail-closed round-trip validation through the real ir-trace v2 loader.
-    if let Err(e) = Trace::load(&tmp, &sha1, module_base) {
+    // Fail-closed round-trip validation through the real ir-trace v2 loader AND ISA binding.
+    if let Err(e) = Trace::load(&tmp, &sha1, module_base).and_then(|t| t.bind_isa(arch)) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("generated trace failed ir-trace v2 validation: {e}"));
     }

@@ -42,12 +42,18 @@ fn malformed_images_and_json_fail_cleanly() {
         { let mut c = bin(); c.args(["overlay", "apply-batch", "--batch"]).arg(&bad_json).arg("--overlay").arg(&bad_json).args(["--image-sha1", "0000000000000000000000000000000000000000"]); c },
         "corrupt batch json",
     );
+    // Use a real tiny ELF for trace/GDB cases so image admission succeeds and the target parser runs.
+    let valid_src = dir.join("tiny.c");
+    let valid_elf = dir.join("tiny.elf");
+    std::fs::write(&valid_src, b"int main(void) { return 0; }\n").expect("write src");
+    let cc_ok = Command::new("/usr/bin/cc").args(["-O0", "-no-pie"]).arg(&valid_src).arg("-o").arg(&valid_elf).status().is_ok_and(|s| s.success());
+    let elf_arg = if cc_ok { &valid_elf } else { &bad_elf };
     assert_clean_failure(
-        { let mut c = bin(); c.args(["trace", "import", "--input"]).arg(&bad_json).arg("--output").arg(dir.join("out.json")).arg("--elf").arg(&bad_elf); c },
+        { let mut c = bin(); c.args(["trace", "import", "--input"]).arg(&bad_json).arg("--output").arg(dir.join("out.json")).arg("--elf").arg(elf_arg); c },
         "corrupt trace import",
     );
     assert_clean_failure(
-        { let mut c = bin(); c.args(["runtime", "probe", "--gdb", "not-a-host", "--elf"]).arg(&bad_elf); c },
+        { let mut c = bin(); c.args(["runtime", "probe", "--gdb", "not-a-host", "--elf"]).arg(elf_arg); c },
         "invalid gdb endpoint",
     );
     assert_clean_failure(

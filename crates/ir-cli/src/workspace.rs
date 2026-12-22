@@ -79,7 +79,16 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let index = index.ok_or("workspace plan requires --index")?;
             let image_sha1 = sha1.ok_or("workspace plan requires --image-sha1")?;
             let project_semantic_sha256 = project_semantic_digest(project.as_deref())?;
-            let placement_digest = placement.unwrap_or_else(|| "unspecified".into());
+            let placement_digest = match placement {
+                Some(p) => p,
+                None => {
+                    let parsed = ir_index::WorkspaceSession::open(&index)
+                        .map_err(|e| format!("{}: invalid index archive: {e}", index.display()))?;
+                    let json = serde_json::to_vec(&parsed.header().semantic_contract.placement)
+                        .map_err(|e| e.to_string())?;
+                    arch_common::sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect()
+                }
+            };
             let overlay_ref = overlay.as_deref();
             let plan = refresh::plan_refresh_snapshot(
                 &dir,
@@ -161,33 +170,25 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let archive_has_mxcsr = parsed_index.header.semantic_contract.assumptions.assume_default_mxcsr
                 == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
             let premise_has_mxcsr = accepted_premises.contains(&refresh::AcceptedPremise::DefaultMxcsr);
-            if premise_has_mxcsr && !archive_has_mxcsr {
+            if premise_has_mxcsr != archive_has_mxcsr {
                 return Err(format!(
-                    "{}: accepted premises require default-mxcsr, but archive was built without assume_default_mxcsr",
+                    "{}: archive default_mxcsr={archive_has_mxcsr} disagrees with accepted premises default_mxcsr={premise_has_mxcsr}; semantic rebuild required",
                     index.display()
+                ));
+            }
+            if let Some(prev) = refresh::read_build_provenance(&dir)?
+                && prev.project_semantic_sha256 != project_semantic_sha256
+            {
+                return Err(format!(
+                    "{}: project semantic digest changed since last build; semantic rebuild required instead of refresh",
+                    dir.display()
                 ));
             }
             let qidx_bytes = match qidx.as_deref() {
                 Some(p) => {
                     let bytes = read_bounded(p, "qidx")?;
-                    if bytes.len() < 84 {
-                        return Err(format!("{}: qidx file is truncated", p.display()));
-                    }
-                    let expected_magic = [b'I', b'R', b'Q', b'I', b'D', b'X', ir_index::QIDX_VERSION as u8, 0];
-                    if bytes[..8] != expected_magic {
-                        return Err(format!("{}: qidx magic/version mismatch (expected QIDX v{})", p.display(), ir_index::QIDX_VERSION));
-                    }
-                    let qidx_schema = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-                    if qidx_schema != ir_index::CURRENT_SCHEMA_VERSION {
-                        return Err(format!(
-                            "{}: qidx schema version {qidx_schema} does not match V{}",
-                            p.display(), ir_index::CURRENT_SCHEMA_VERSION
-                        ));
-                    }
-                    let archive_sha256 = arch_common::sha256::digest(&archive_bytes);
-                    if bytes[20..52] != archive_sha256 {
-                        return Err(format!("{}: qidx archive digest does not match {}", p.display(), index.display()));
-                    }
+                    let _ = ir_index::WorkspaceSession::open_with_cache(&index, p)
+                        .map_err(|e| format!("{}: invalid qidx cache: {e}", p.display()))?;
                     Some((p.to_path_buf(), bytes))
                 }
                 None => None,
@@ -393,34 +394,35 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     let dir = dir.ok_or("workspace premise accept requires --dir")?;
                     let overlay = overlay.ok_or("workspace premise accept requires --overlay")?;
                     let id = id.ok_or("workspace premise accept requires --id")?;
+                    let json_out = match format.as_deref() {
+                        Some("json") => true,
+                        None | Some("text") => false,
+                        Some(other) => return Err(format!("unknown --format {other:?}; expected text or json")),
+                    };
                     let (changed, premise, file) = refresh::accept_premise_by_proposal_id(&overlay, &dir, &id)?;
-                    match format.as_deref() {
-                        Some("json") => {
-                            let report = serde_json::json!({
-                                "action": "accept",
-                                "premise": premise.as_str(),
-                                "changed": changed,
-                                "rebuild_required": changed,
-                                "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                            });
-                            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
-                                .map_err(|e| e.to_string())
-                        }
-                        None | Some("text") => {
-                            let status = if changed {
-                                "semantic_rebuild required on next refresh"
-                            } else {
-                                "unchanged (0 rebuilds needed)"
-                            };
-                            writeln!(
-                                out,
-                                "accepted typed premise {} ({} total; {status})",
-                                premise.as_str(),
-                                file.premises.len()
-                            )
+                    if json_out {
+                        let report = serde_json::json!({
+                            "action": "accept",
+                            "premise": premise.as_str(),
+                            "changed": changed,
+                            "rebuild_required": changed,
+                            "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                        });
+                        writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())
-                        }
-                        Some(other) => Err(format!("unknown --format {other:?}; expected text or json")),
+                    } else {
+                        let status = if changed {
+                            "semantic_rebuild required on next refresh"
+                        } else {
+                            "unchanged (0 rebuilds needed)"
+                        };
+                        writeln!(
+                            out,
+                            "accepted typed premise {} ({} total; {status})",
+                            premise.as_str(),
+                            file.premises.len()
+                        )
+                        .map_err(|e| e.to_string())
                     }
                 }
                 "revoke" => {
@@ -435,35 +437,36 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     }
                     let dir = dir.ok_or("workspace premise revoke requires --dir")?;
                     let premise_raw = premise_raw.ok_or("workspace premise revoke requires --premise")?;
+                    let json_out = match format.as_deref() {
+                        Some("json") => true,
+                        None | Some("text") => false,
+                        Some(other) => return Err(format!("unknown --format {other:?}; expected text or json")),
+                    };
                     let premise = AcceptedPremise::parse_supported(&premise_raw)?;
                     let (changed, file) = refresh::revoke_premise(&dir, premise)?;
-                    match format.as_deref() {
-                        Some("json") => {
-                            let report = serde_json::json!({
-                                "action": "revoke",
-                                "premise": premise.as_str(),
-                                "changed": changed,
-                                "rebuild_required": changed,
-                                "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                            });
-                            writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
-                                .map_err(|e| e.to_string())
-                        }
-                        None | Some("text") => {
-                            let status = if changed {
-                                "semantic_rebuild required on next refresh"
-                            } else {
-                                "unchanged (0 rebuilds needed)"
-                            };
-                            writeln!(
-                                out,
-                                "revoked typed premise {} ({} remaining; {status})",
-                                premise.as_str(),
-                                file.premises.len()
-                            )
+                    if json_out {
+                        let report = serde_json::json!({
+                            "action": "revoke",
+                            "premise": premise.as_str(),
+                            "changed": changed,
+                            "rebuild_required": changed,
+                            "accepted_premises": file.premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                        });
+                        writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())
-                        }
-                        Some(other) => Err(format!("unknown --format {other:?}; expected text or json")),
+                    } else {
+                        let status = if changed {
+                            "semantic_rebuild required on next refresh"
+                        } else {
+                            "unchanged (0 rebuilds needed)"
+                        };
+                        writeln!(
+                            out,
+                            "revoked typed premise {} ({} remaining; {status})",
+                            premise.as_str(),
+                            file.premises.len()
+                        )
+                        .map_err(|e| e.to_string())
                     }
                 }
                 other => Err(format!("unknown workspace premise action {other:?}\n{USAGE}")),

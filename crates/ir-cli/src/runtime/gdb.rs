@@ -128,8 +128,13 @@ impl GdbTarget {
         for seg in obj.segments() {
             let (file_off, file_sz) = seg.file_range();
             let seg_size = seg.size();
+            let seg_va = if arch == object::Architecture::Mips {
+                sign_extend_mips_selector(seg.address())
+            } else {
+                seg.address()
+            };
             if seg_size > 0 {
-                map_spans.push(AddrSpan::new(seg.address(), seg_size).map_err(|e| e.to_string())?);
+                map_spans.push(AddrSpan::new(seg_va, seg_size).map_err(|e| e.to_string())?);
             }
             let is_exec = match seg.flags() {
                 object::SegmentFlags::Elf { p_flags, .. } => {
@@ -141,7 +146,7 @@ impl GdbTarget {
             if is_exec && file_sz > 0 {
                 exec_spans.push(ExecSpanArg {
                     file_offset: file_off,
-                    static_va: seg.address(),
+                    static_va: seg_va,
                     len: file_sz,
                 });
             }
@@ -152,7 +157,7 @@ impl GdbTarget {
         let static_base = if obj.architecture() == object::Architecture::X86_64 {
             elf_opt.as_ref().map_or(0, |e| e.base)
         } else {
-            exec_spans[0].static_va
+            map_spans.iter().map(|s| s.start).min().unwrap_or(exec_spans[0].static_va)
         };
         Ok(Self {
             image_path: path.to_path_buf(),
@@ -175,7 +180,6 @@ impl GdbTarget {
         let parsed = pe::Executable::load(&bytes, None)?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let mut exec_spans = Vec::new();
-        let mut map_spans = Vec::new();
         for m in parsed.mappings() {
             if m.len > 0 {
                 exec_spans.push(ExecSpanArg {
@@ -183,9 +187,13 @@ impl GdbTarget {
                     static_va: m.guest.pc,
                     len: m.len,
                 });
-                map_spans.push(AddrSpan::new(m.guest.pc, m.len).map_err(|e| e.to_string())?);
             }
         }
+        let map_spans: Vec<AddrSpan> = parsed
+            .section_spans()
+            .into_iter()
+            .map(|(va, len)| AddrSpan::new(va, len).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
         if exec_spans.is_empty() {
             return Err(format!("{}: PE has no executable file-backed sections for attestation", path.display()));
         }
@@ -474,6 +482,14 @@ pub(super) fn run_probe(
     if let Some(session) = index.as_deref() {
         target.verify_index(session)?;
     }
+    // Parse and validate every probe BEFORE launching the adapter (especially for --on-close kill).
+    let mut specs = Vec::new();
+    for raw in &observe.probes {
+        specs.push(target.parse_probe(raw, index.as_deref_mut())?);
+    }
+    if specs.len() > MAX_PROBES {
+        return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
+    }
     let timeout_ms = bounded_gdb_timeout(gdb.timeout_ms)?;
     let max_events = bounded(observe.max_events, 1024, MAX_EVENTS, "max_events")?;
     let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", gdb.adapter.as_deref())?;
@@ -488,13 +504,6 @@ pub(super) fn run_probe(
     );
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
-    let mut specs = Vec::new();
-    for raw in &observe.probes {
-        specs.push(target.parse_probe(raw, index.as_deref_mut())?);
-    }
-    if specs.len() > MAX_PROBES {
-        return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
-    }
     for spec in specs {
         proc.machine().install(spec).map_err(|e| e.to_string())?;
     }
@@ -565,7 +574,10 @@ pub(super) fn run_diverge(
     let comparison = ir_runtime::engines::find_divergence(&rec_a, &rec_b);
     let divergence = match comparison {
         ir_runtime::engines::Comparison::Diverged(d) => Some(d),
-        ir_runtime::engines::Comparison::Equal | ir_runtime::engines::Comparison::Inconclusive(_) => None,
+        ir_runtime::engines::Comparison::Equal => None,
+        ir_runtime::engines::Comparison::Inconclusive(reason) => {
+            return Err(format!("{reason:?} reached before divergence could be decided"));
+        }
     };
     let event_a = divergence.and_then(|d| rec_a.events.get(d.raw_index_a.unwrap_or(d.index)).cloned());
     let event_b = divergence.and_then(|d| rec_b.events.get(d.raw_index_b.unwrap_or(d.index)).cloned());

@@ -545,6 +545,15 @@ impl Executable {
         }).collect()
     }
 
+    /// All mapped section virtual intervals `(static_va, len)`, including `.rdata`/`.data`.
+    pub fn section_spans(&self) -> Vec<(u64, u64)> {
+        self.sections
+            .iter()
+            .filter(|s| !s.bytes.is_empty())
+            .map(|s| (at(self.base, s.start).pc, s.bytes.len() as u64))
+            .collect()
+    }
+
     pub fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
         self.sections.iter().filter(|section| section.flags & EXECUTE != 0).map(|section| ir_analysis::project::CodeRange {
             context: LONG.0, start: at(self.base, section.start).pc, end: at(self.base, section.end()).pc,

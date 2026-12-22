@@ -617,6 +617,11 @@ impl ObservableMachine for GdbMachine {
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
         spec.validate_for_arch(self.contract.target)?;
+        if matches!(spec.trigger, Trigger::Exec(_) | Trigger::CallBoundary(_))
+            && spec.projections.iter().any(|p| matches!(p, Projection::ReceiverVptr { .. }))
+        {
+            return Err(RuntimeError::InvalidProbe);
+        }
         let coord = match spec.trigger {
             Trigger::Exec(c) | Trigger::CallBoundary(c) | Trigger::Transfer { at: c, .. } => c,
             Trigger::MemAccess { .. } => {
@@ -686,10 +691,6 @@ impl ObservableMachine for GdbMachine {
         let return_watch = match until {
             RunUntil::Return(goal) => {
                 let (regs, _, loc) = self.read_state()?;
-                // Use the actual runtime PC so routines outside the main image
-                // (e.g. GBA IWRAM) resolve link-register/stack returns cleanly.
-                let (runtime_pc, ctx) = self.loc_runtime(loc);
-                let coord = Coord { context: ctx, addr: runtime_pc };
                 let mut mem = ir_protocol::MemoryMap::default();
                 let expanded = goal.source(self.contract.target)?;
                 let mut stack_slot = None;
@@ -704,11 +705,46 @@ impl ObservableMachine for GdbMachine {
                         stack_slot = Some((sp, span));
                     }
                 }
-                let (ret_addr, _) = resolve_return(&self.contract, goal, coord, &mem, |r| {
-                    regs.get(&r)
-                        .map(Bits::low_u64)
-                        .ok_or(RuntimeError::MissingRegister(r))
-                })?;
+                let ret_addr = match loc {
+                    // `resolve_return` translates static module coordinates to runtime once.
+                    TargetAddr::Module(static_coord) => {
+                        let (addr, _) = resolve_return(&self.contract, goal, static_coord, &mem, |r| {
+                            regs.get(&r)
+                                .map(Bits::low_u64)
+                                .ok_or(RuntimeError::MissingRegister(r))
+                        })?;
+                        addr
+                    }
+                    // For routines outside the main image (e.g. GBA IWRAM), decode directly
+                    // against the runtime PC without calling placement.static_to_runtime.
+                    TargetAddr::External { context, addr: runtime_pc } => {
+                        let entry = ir_protocol::Address {
+                            context: ContextId(context),
+                            pc: runtime_pc,
+                        };
+                        match expanded {
+                            ReturnGoal::Abi => unreachable!("expanded by goal.source"),
+                            ReturnGoal::Address(at) => {
+                                let (addr, _) = resolve_return(&self.contract, ReturnGoal::Address(at), at, &mem, |r| {
+                                    regs.get(&r)
+                                        .map(Bits::low_u64)
+                                        .ok_or(RuntimeError::MissingRegister(r))
+                                })?;
+                                addr
+                            }
+                            ReturnGoal::Register { reg, encoding } => {
+                                let raw = regs.get(&reg).map(Bits::low_u64).ok_or(RuntimeError::MissingRegister(reg))?;
+                                encoding.decode(self.contract.target, entry, raw)?
+                            }
+                            ReturnGoal::StackSlot { sp, offset, width, endian, encoding } => {
+                                let sp_val = regs.get(&sp).map(Bits::low_u64).ok_or(RuntimeError::MissingRegister(sp))?;
+                                let start = sp_val.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(sp_val))?;
+                                let raw = ir_protocol::read_word(&mem, start, width, endian)?;
+                                encoding.decode(self.contract.target, entry, raw)?
+                            }
+                        }
+                    }
+                };
                 let kind = self.layout.sw_breakpoint_kind(ret_addr.context.0);
                 // Do not clobber an existing user probe at ret_pc.
                 let owns_bp = self.find_probe_at(ret_addr.pc, ret_addr.context.0).is_none();
@@ -949,7 +985,11 @@ impl ObservableMachine for GdbMachine {
         }
         match result {
             Err(RuntimeError::EventQueueFull) if self.capped => {
-                let (_, _, loc) = self.read_state()?;
+                // Never query registers from an already-terminated inferior.
+                let loc = match self.exited {
+                    Some(done) => done.location,
+                    None => self.read_state()?.2,
+                };
                 Ok(StopReport {
                     location: loc,
                     epoch: self.epoch,
