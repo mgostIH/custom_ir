@@ -9,6 +9,51 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 59 freeze and live certification
+
+Frozen Rust commit on `master`: `d22487de` (`d22487de75887b284235cb0a112bbc6121ddf8e9`;
+preceded by `3a55c817` Checkpoint B fixes, `21230171` `59.6` polish, `89d1c612` warm-cache
+Astra follow-up, `95b937aa` `59.5` blind review fixes, `2cf0a686` `59.5`, `e417f87a`
+Checkpoint A fixes, `e15b9ffa` `59.4`, `55448bd8` `59.3`, `7e25102c` `59.2`, and
+`da595e5b` `59.1`), completing **"Authority & Workspace Foundations + Multi-Call
+Elimination"** from `5db68f36` (R58 docs freeze; frozen R58 Rust `b4608b8d`).
+Release binaries built from `d22487de` (clean workspace release rebuild):
+- `custom-ir`: `09b759b9261128f4060740d340d36ce3c86a34a8afde65e94210bfefea867e96`
+- `ir-linux-adapter`: `9015eae726dc35691a7ace42a0c094155925de40c144bd43ca3b8bc89ede7cee`
+- `ir-mgba-adapter`: untouched since R58 (`0` files changed under `crates/ir-mgba-adapter`)
+
+Sibling `../sat_solver` pin (`sat_solver.rev`): `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`
+(`tools/check_solver_pin.sh` exit `0`, untouched). Workspace crate count: **24**.
+`Cargo.lock` diff vs. `b4608b8d`: **1 line deleted** (`- "ir-sat",` under `ir-index`;
+**`184/184` external tuples identical**). `versions.toml` diff vs. `5db68f36`: **`0` lines
+changed** (**Schema V32**, **QIDX v15** `IRQIDX\x0f\0`, **Receipt v5**, **IRPB v6**,
+**Trace v2**, `custom-ir-proof-propose-v2`, and **Overlay v1** all frozen). `checked-frames`
+matches across `crates/` and `tools/`: **`0`**. Audited `unsafe_code`: `forbid` in all
+**21** ordinary crates (only the **3** existing audited exceptions remain). All 5
+query-only roots (`ir-index`, `ir-report`, `ir-protocol`, `ir-linux-adapter`,
+`ir-mgba-adapter`) are free of `ir-sat`, `sat-smt`, `sat-cdcl`, and `ir-cranelift` under
+`--all-features`; `ir-sat` is free of `ir-workbench` across normal/build edges (policy
+gate covers normal/build edges, not dev-only or `--all-features`, though `ir-sat` currently
+declares no features or optional dependencies).
+
+Verified non-PE/non-ROM/non-ELF/non-index/non-qidx evidence archive:
+`/home/dennis/.cache/custom_ir-round59-d22487de-evidence.tar.gz` (`123,640` B; SHA-256
+`0cb841a1aeb2e303a7cb577f330a08b3a46f9fa9fba4be8c74a743cabb819602`; fresh extraction passed
+`sha256sum -c SHA256SUMS` **`13/13` OK**, `0` forbidden files).
+
+Summary of Round 59 outcomes (`5db68f36..d22487de`, `81` files, `+3,660 / -1,174`):
+- **`59.1` (`da595e5b`) + `59.2` (`7e25102c`) + `59.3` (`55448bd8`) + `59.4` (`e15b9ffa`) + Sol Max Checkpoint A (`e417f87a`):** deleted `ir-index/checked-frames` and moved frame-crossing orchestration to `ir-workbench::frames`; unified admission and added `ir-workbench::workspace` (`Identity`, `Binding`, `Capabilities`, `WorkspaceGeneration`, `GenerationId`, `Sessions`, `Project::load_with`); preserved `all_image_roots_allowed` and added `static_project()` decoupling `receipt_package` from V32 builds while keeping `ir-index/src/driver.rs::header_preflight` fail-closed; unified `Premise::DefaultMxcsr`, `CheckedConclusion`/`ConclusionScope`, `reject_overlay_hypothesis_authority`, and `CheckedApplicationProjection`.
+- **`59.5` Helium-implemented flip test (`2cf0a686`, `95b937aa`, `89d1c612`):** backward may-read-before-write interprocedural demand summaries keyed by `Address` (`(reads, exit_pass, fault_pass)`) in `crates/ir-sat/src/spec/exact/live.rs` with `Op::Trap(_)`/`Term::TrapExit(_)` narrowed and `is_full_width_write` preserved; persistent `reg_states`/`val_states` and unified backedge call meets in `producer.rs`; `may_omit_projected` in `inductive.rs`; `ram.rs:328` safe `regs.get(r)`. Real lifted x86-64 two-call regression (`receipt_machine_replay.rs`) proves `ProvedEquivalent` (**A: `2` orig / `0` elim → B: `0` orig / `2` elim / `2` proj / `{}` refusals**). On `proof_medium.elf::issue_challenge_pair`: A (`--force-original`) `2` orig / `0` proj / `1,487` terms vs. B (default) `0` orig / `2` proj / `841` terms (**`-43.4%`**; both `inconclusive` at `999,999,255` tick limit, `eliminated: 0` on non-proved verdict per `exact.rs:270`). Emerald `GetItemHoldEffect` honestly refuses with `ineligible_producer: 1` (`proved_equivalent`). Flip-test `omp` cost: Astra `high` review **`$2.770`** (Turn 1 + warm Turn 2, ~4.4m) + Sol `max` review **`$0.670`** (~8.3m) vs. Astra `high` implementing `59.2` (**`$7.703`**, 52 steps).
+- **`59.6` polish + Checkpoint B (`21230171`, `3a55c817`):** consistent `gba::BANK` string register names in `scaffold.rs`; `Identity::load_static_project` (`ReceiptAccess::Ignore`) for `index_out.is_some()`; `eliminated_note_for_site(records, unrecorded_originals)`; non-swappable `PinnedIndex<'a>` wrapper on `Sessions.index`; updated `README.md` V30→V32 / QIDX v13→v15 / Receipt v3→v5.
+- **Blind Read-Only `Gemini Helium (High)` RE QA + Astra `high` R59→R60 Roadmap Review + Pre-Freeze Fixes (`d22487de`):**
+  - Blind QA passed A.1/A.2/A.5/A.6 and reversed `obf_medium.elf` (`init_masked_table`, `dispatch_masked_table`, `cff_checksum_transform`) bit-for-bit, but caught **HIGH-1**: targeted MCP `proof_frame` still accepted request-supplied `elf`/`pe`/`receipts_dir` paths off disk.
+  - Astra `high` R59→R60 review (`r59-astra-roadmap-turn-0001.md`, 5m26s; 12/12 load-bearing citations independently verified) blocked freezing `3a55c817` on HIGH-1 and recommended fixing stale PE-only `proof frame --help` and automating the reverse `ir-sat -> ir-workbench` policy check.
+  - `d22487de` (`7` files, `+10 / -17`) disabled/removed MCP `proof_frame` (standalone CLI `custom-ir proof frame` intact; negative `-32602 "unknown tool"` tests in both untargeted `registry.rs` and targeted `--elf` `tests/mcp/check.rs`), fixed `proof.rs` `USAGE` to name PE32+ and SysV ELF64, and added `"ir-sat": frozenset({"ir-workbench"})` to `FORBIDDEN_NORMAL_TRANSITIVE` in `tools/check_workspace_policy.py` (+ unit test). Fresh Astra `high` fixcheck (`r59-astra-fixcheck-turn-0001.md`, 43s) returned **PASS** (note: `r59-astra-roadmap` had already exited cleanly, so fixcheck ran fresh; `omp-bridge` was subsequently updated to persist `session_id`/`session_file` and support `resume`/auto-resume).
+- **Certification:**
+  - Full workspace baseline on `3a55c817` (all PASS): `check_solver_pin.sh`; `check_workspace_policy.py`; workspace `clippy --all-targets -- -D warnings` (`0` workspace warnings); unfiltered `cargo test --locked --workspace --no-fail-fast` **`3,582/3,582`** (`35` ignored) + **`72/72` doctests**; Python suites (`test_cert_round.py`, `test_pseudo_scorecard.py`, `tools.test_workspace_policy` `48/48`, `test_make_project.py` `11/11`, `test_adapters.py` `17/17`); extended/ignored `ir-lean --ignored`, `arch-x86 native_differential`, `arch-mips qemu_differential`, Z3 `ir-core smt` `3/3` & `arch-mips control` `1/1`, `real_emerald_regions` `1/1`, `emerald_receipt` debug `3/3` & release `3/3`, `x86_benchmarks` `3/3`, `emerald-save --ignored`, `o32_fixture` `3/3`, `ir-linux-adapter attestation` `1/1`, `ir-mgba-adapter mgba_conformance` `4/4`; release `ir-fuzz --test oracles` `44/44` + `2/2` deep Z3/Lean; release `ir-cli --test mcp` `119/119`.
+  - Re-certification on exact frozen `d22487de` (all PASS): `check_workspace_policy.py`; `tools.test_workspace_policy` **`48/48`**; `ir-cli --lib` **`213/213`**; `ir-cli --test mcp` debug **`119/119`** & release **`119/119`**; `ir-cli --all-targets` `clippy -D warnings` (`0` workspace warnings); release `ir-fuzz --test oracles` **`44/44`**; release `emerald_receipt -- --ignored` **`3/3`** (`17.24s`); **`tools/cert_round.py --jobs 12`** (`16m07s` incl. `emerald_receipt`, B.1 wall `360.248 s`, vs. R58 `b4608b8d`): **`21/21` `j1 == j12` (`j4 == j12` on giants) bit-identical V32 archives**, **`21/21` byte-for-byte V32 parity to R58 `b4608b8d`**, **`21/21` `cold == warm` (`0` warm misses)**, **`0` lost exhaustive / `0` open → exhaustive / `0` lost return PCs / `0` lost returns**, **`4/4` live `trace-audit` v2 clean** (`c_sys_easy` 10 closed, `c_sys_medium` 18 corr, `cpp_hard` 8 newly observed open, `rust_hard` 239 corr + 2 newly observed open; `0` ambiguous, `0` discrepancies). Emerald QIDX v15 bit-identical to R58 (`160e4d29bc7eb2b1837c4610cf03ff3a967e23f90fdab6d3cee33b8a6ea571c7`, `99,365,225` B). See [PROFILE §61](PROFILE.md#61--round-59) for full tables.
+- **Deferred items for Round 60 / pre-release:** (1) `60.1` ownership & invariants (bound vs. independent query-only archive handles; immutable semantic generation + durable presentation revision; baseline-separate `--target-dir` in cert scripts so R58/R59 release artifacts never collide); (2) `60.2` Overlay v2 + separate hypotheses/assumption proposals (property-level provenance, stable hypothesis IDs replacing ordinal selection in `challenge.rs`, typed anchors using `BodyId`/`provenance`/`FrameContract`, explicit legacy import keeping V32 `facts/annotations.jsonl` as read-only baseline = **MEDIUM-2**); (3) `60.3–60.4` single transaction engine (lock/recheck, durable commit point, inverse journal, undo) migrating CLI, MCP, C, DWARF, trace import, and `eval --write-overlay`; (4) `60.5` rendering (typed local/stack/SSA/ABI names, graded Retypd conflicts, exact-width enum/bitflag hints, clean overlay footer replacing raw Debug `comment=Some(...)`, **MEDIUM-3** only where selector-to-case mapping is exact); (5) `MEDIUM-1` (`cff_checksum_transform` dead `read_input[0, bv16]` replay check without blanket-defaulting missing choices) and pre-existing MCP `proof_compare` request-supplied path surface alignment (`README.md:403-404`).
+
 ## Round 58 freeze and live certification
 
 Frozen Rust commit on `master`: `b4608b8d` (`b4608b8da9b578d450fc4de06579211e4ad7f32c`;
