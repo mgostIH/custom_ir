@@ -211,18 +211,42 @@ pub fn encode_jsonl<T: Serialize>(records: &[T], label: &str) -> Result<Vec<u8>,
     Ok(out)
 }
 
-fn read_jsonl_optional<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<Vec<T>, String> {
-    let error = |message: &dyn fmt::Display| format!("{}: {message}", path.display());
+/// Open an existing regular file without following symlinks or blocking on FIFOs
+/// (uses `O_NOFOLLOW | O_NONBLOCK` on Linux x86/x86_64, plus `symlink_metadata`
+/// and post-open `fstat` verification on all platforms).
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(error(&format!("refusing symlink {label} file")));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink path"));
         }
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Err(error(&format!("expected a regular {label} file"))),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux x86/x86_64 ABI constants: O_NOFOLLOW = 0o400000, O_NONBLOCK = 0o4000.
+        opts.custom_flags(0o400000 | 0o4000);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_jsonl_optional<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<Vec<T>, String> {
+    let error = |message: &dyn fmt::Display| format!("{}: {message}", path.display());
+    let file = match open_regular_nofollow(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(error(&e)),
-    }
-    let file = File::open(path).map_err(|e| error(&e))?;
+    };
     let mut reader = BufReader::new(file.take(MAX_OVERLAY_BYTES as u64 + 1));
     let mut total = 0usize;
     let mut line = String::new();

@@ -44,7 +44,7 @@ Subcommands:
 const LEMMA_FORMAT: &str = "custom-ir-proof-lemma-v1";
 const FRAME_FORMAT: &str = "custom-ir-proof-frame-v1";
 mod proposal;
-pub(crate) use proposal::{Coordinate, ProposeRequest, render_proposal, run_propose};
+pub(crate) use proposal::{Coordinate, GbaScope, ProposeRequest, render_proposal, run_propose};
 
 fn parse_u64(text: &str, what: &str) -> Result<u64, String> {
     let (radix, digits) = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {

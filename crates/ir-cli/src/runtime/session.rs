@@ -98,15 +98,16 @@ struct LiveSession {
 }
 
 fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
-    json!({
-        "boot_frames": boot_frames,
-        "max_steps": max_steps,
-        "skip_bios": true,
-        "interrupts_suppressed": false,
-        "swi_suppressed_on_return": true,
-        "savestate_bound": false,
-        "rom_sha1": rom_sha1,
-    })
+    let scope = crate::proof::GbaScope {
+        boot_frames,
+        max_steps,
+        skip_bios: true,
+        interrupts_suppressed: false,
+        swi_suppressed_on_return: true,
+        savestate_bound: false,
+        rom_sha1: rom_sha1.to_string(),
+    };
+    serde_json::to_value(scope).expect("GbaScope serializes cleanly")
 }
 
 fn target_addr_json(loc: TargetAddr) -> Value {

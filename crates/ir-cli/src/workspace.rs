@@ -168,9 +168,20 @@ pub(crate) fn project_semantic_digest(project: Option<&Path>) -> Result<String, 
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
     };
     let manifest = if path.is_dir() { path.join("manifest.json") } else { path.to_path_buf() };
+    let manifest_bytes = {
+        let file = ir_index::overlay::stores::open_regular_nofollow(&manifest)
+            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, (16 << 20) + 1), &mut buf)
+            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+        if buf.len() > (16 << 20) {
+            return Err(format!("{}: exceeds 16 MiB manifest limit", manifest.display()));
+        }
+        buf
+    };
     let mut h = arch_common::sha256::Sha256::new();
     h.update(b"custom-ir-project-semantic-v1\0");
-    h.update(refresh::file_sha256(&manifest)?.as_bytes());
+    h.update(&arch_common::sha256::digest(&manifest_bytes));
     h.update(b"\0");
     let facts_dir = root.join("facts");
     let facts_exists = match std::fs::symlink_metadata(&facts_dir) {
@@ -190,16 +201,85 @@ pub(crate) fn project_semantic_digest(project: Option<&Path>) -> Result<String, 
             let entry = entry.map_err(|e| format!("{}: {e}", facts_dir.display()))?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                names.push(path);
+                names.push((entry.file_name(), path));
             }
         }
-        names.sort();
-        for fact in names {
-            let fname = fact.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            h.update(fname.as_bytes());
+        names.sort_by(|(a, _), (b, _)| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+        for (fname, fact) in names {
+            h.update(fname.as_encoded_bytes());
             h.update(b"=");
             h.update(refresh::file_sha256(&fact)?.as_bytes());
             h.update(b"\0");
+        }
+    }
+    // Include referenced receipt_package and linked_libraries indexes from manifest.json.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) {
+        let canon_root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let check_under_root = |path: &Path| -> Result<(), String> {
+            let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !canon.starts_with(&canon_root) {
+                return Err(format!("{}: escapes project root {}", path.display(), root.display()));
+            }
+            Ok(())
+        };
+        if let Some(pkg_path) = map
+            .get("receipt_package")
+            .and_then(|v| v.get("path"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let pkg_dir = root.join(pkg_path);
+            let pkg_meta = std::fs::symlink_metadata(&pkg_dir)
+                .map_err(|e| format!("{}: {e}", pkg_dir.display()))?;
+            if pkg_meta.file_type().is_symlink() || !pkg_meta.file_type().is_dir() {
+                return Err(format!("{}: receipt_package path must be a regular directory", pkg_dir.display()));
+            }
+            check_under_root(&pkg_dir)?;
+            let mut stack = vec![pkg_dir.clone()];
+            let mut pkg_files = Vec::new();
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                    let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+                    let p = entry.path();
+                    let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("{}: refusing symlink in receipt_package", p.display()));
+                    } else if meta.file_type().is_dir() {
+                        stack.push(p);
+                    } else if meta.file_type().is_file() {
+                        let rel = p.strip_prefix(&pkg_dir).unwrap_or(&p).as_os_str().as_encoded_bytes().to_vec();
+                        pkg_files.push((rel, p));
+                    }
+                }
+            }
+            pkg_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (rel, p) in pkg_files {
+                h.update(b"receipt:");
+                h.update(&rel);
+                h.update(b"=");
+                h.update(refresh::file_sha256(&p)?.as_bytes());
+                h.update(b"\0");
+            }
+        }
+        if let Some(serde_json::Value::Array(libs)) = map.get("linked_libraries") {
+            let mut lib_entries = Vec::new();
+            for lib in libs {
+                if let (Some(name), Some(index)) = (
+                    lib.get("name").and_then(serde_json::Value::as_str),
+                    lib.get("index").and_then(serde_json::Value::as_str),
+                ) {
+                    lib_entries.push((name, index));
+                }
+            }
+            lib_entries.sort();
+            for (name, index) in lib_entries {
+                let lib_path = root.join(index);
+                check_under_root(&lib_path)?;
+                h.update(b"lib:");
+                h.update(name.as_bytes());
+                h.update(b"=");
+                h.update(refresh::file_sha256(&lib_path)?.as_bytes());
+                h.update(b"\0");
+            }
         }
     }
     let mut out = String::with_capacity(64);

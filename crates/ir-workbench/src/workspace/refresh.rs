@@ -109,13 +109,23 @@ fn lock_build_exclusive(dir: &Path) -> Result<LockGuard, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let lock_path = dir.join(BUILD_LOCK_FILE);
     ensure_regular_or_missing(&lock_path)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux x86/x86_64 ABI constants: O_NOFOLLOW = 0o400000, O_NONBLOCK = 0o4000.
+        opts.custom_flags(0o400000 | 0o4000);
+    }
+    let file = opts.open(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(format!("{}: expected a regular lock file", lock_path.display()));
+    }
     let deadline = Instant::now() + LOCK_TIMEOUT;
     let mut backoff = Duration::from_millis(1);
     loop {
@@ -130,9 +140,40 @@ fn lock_build_exclusive(dir: &Path) -> Result<LockGuard, String> {
     }
 }
 
-fn read_capped_regular(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    ensure_regular_or_missing(path)?;
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn with_build_read_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let lock_path = dir.join(BUILD_LOCK_FILE);
+    let file = match ir_index::overlay::stores::open_regular_nofollow(&lock_path) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+    };
+    let _guard = if let Some(file) = file {
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => break Some(LockGuard(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!("{}: shared build lock error: {e}", lock_path.display()));
+                }
+            }
+        }
+    } else {
+        None
+    };
+    f()
+}
+
+fn read_capped_regular_optional(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    let file = match ir_index::overlay::stores::open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let mut buf = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
@@ -140,7 +181,7 @@ fn read_capped_regular(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     if buf.len() as u64 > max_bytes {
         return Err(format!("{}: exceeds {max_bytes}-byte metadata limit", path.display()));
     }
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 fn sync_parent_dir(dir: &Path) -> io::Result<()> {
@@ -192,11 +233,9 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub fn read_accepted_premises(dir: &Path) -> Result<BTreeSet<AcceptedPremise>, String> {
     let path = dir.join(ACCEPTED_PREMISES_FILE);
-    ensure_regular_or_missing(&path)?;
-    if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
+    let Some(bytes) = read_capped_regular_optional(&path, MAX_METADATA_BYTES)? else {
         return Ok(BTreeSet::new());
-    }
-    let bytes = read_capped_regular(&path, MAX_METADATA_BYTES)?;
+    };
     let file: AcceptedPremisesFile =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     file.validate()?;
@@ -242,10 +281,10 @@ pub fn accept_premise_by_proposal_id(
     dir: &Path,
     proposal_id: &str,
 ) -> Result<(AcceptedPremise, AcceptedPremisesFile), String> {
-    let _lock = lock_build_exclusive(dir)?;
+    // Read assumptions under shared `.presentation.lock` BEFORE taking
+    // `.workspace.build.lock` so locks never nest and pending commits fail closed.
+    let proposals = super::tx::read_assumptions_consistent_shared(overlay_path)?;
     let asm_path = ir_index::overlay::stores::assumptions_path(overlay_path);
-    ensure_regular_or_missing(&asm_path)?;
-    let proposals = ir_index::overlay::read_assumptions_optional(&asm_path)?;
     let proposal = proposals
         .iter()
         .find(|p| p.id == proposal_id)
@@ -258,6 +297,7 @@ pub fn accept_premise_by_proposal_id(
         ));
     }
     let premise = AcceptedPremise::parse_supported(&proposal.statement)?;
+    let _lock = lock_build_exclusive(dir)?;
     let mut premises = read_accepted_premises(dir)?;
     premises.insert(premise);
     let file = write_accepted_premises(dir, premises)?;
@@ -402,8 +442,8 @@ pub struct RefreshPlan {
 }
 
 pub fn file_sha256(path: &Path) -> Result<String, String> {
-    ensure_regular_or_missing(path)?;
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file = ir_index::overlay::stores::open_regular_nofollow(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -418,11 +458,9 @@ pub fn file_sha256(path: &Path) -> Result<String, String> {
 
 pub fn read_build_provenance(dir: &Path) -> Result<Option<BuildProvenance>, String> {
     let path = dir.join(BUILD_PROVENANCE_FILE);
-    ensure_regular_or_missing(&path)?;
-    if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
+    let Some(bytes) = read_capped_regular_optional(&path, MAX_METADATA_BYTES)? else {
         return Ok(None);
-    }
-    let bytes = read_capped_regular(&path, MAX_METADATA_BYTES)?;
+    };
     let prov: BuildProvenance =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     prov.validate()?;
@@ -433,12 +471,23 @@ pub fn write_build_provenance_atomic(dir: &Path, prov: &BuildProvenance) -> Resu
     prov.validate()?;
     let mut bytes = serde_json::to_vec_pretty(prov).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
+    let _lock = lock_build_exclusive(dir)?;
     atomic_write_bytes(&dir.join(BUILD_PROVENANCE_FILE), &bytes)
 }
 
 /// Produce an explainable refresh plan distinguishing `up_to_date`,
 /// `presentation_only` (`0` static rebuilds), and `semantic_rebuild`.
 pub fn plan_refresh(
+    dir: &Path,
+    archive_path: &Path,
+    qidx_path: Option<&Path>,
+    inputs: &SemanticInputs,
+    presentation_revision: u64,
+) -> Result<RefreshPlan, String> {
+    with_build_read_lock(dir, || plan_refresh_inner(dir, archive_path, qidx_path, inputs, presentation_revision))
+}
+
+fn plan_refresh_inner(
     dir: &Path,
     archive_path: &Path,
     qidx_path: Option<&Path>,
@@ -553,9 +602,28 @@ fn target_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString), String> {
         .file_name()
         .ok_or_else(|| format!("invalid target filename: {}", path.display()))?
         .to_os_string();
-    let parent = parent_dir(path);
-    let canon_parent = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    Ok((canon_parent, name))
+    let mut cur = parent_dir(path).to_path_buf();
+    let mut tail = Vec::new();
+    let canon_ancestor = loop {
+        match fs::canonicalize(&cur) {
+            Ok(c) => break c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(comp) = cur.file_name() {
+                    tail.push(comp.to_os_string());
+                }
+                if !cur.pop() || cur.as_os_str().is_empty() {
+                    cur = PathBuf::from(".");
+                    break fs::canonicalize(&cur).map_err(|ce| format!("{}: {ce}", cur.display()))?;
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        }
+    };
+    let mut resolved = canon_ancestor;
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok((resolved, name))
 }
 
 fn sync_unique_parents(items: &[(PathBuf, PathBuf)]) -> Result<(), String> {
@@ -640,17 +708,34 @@ pub fn stage_and_publish_archive(
             cleanup_stages(&items);
             format!("{}: {e}", target.display())
         })? {
-            let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let parent = parent_dir(target);
             let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("target");
-            let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-            let bak = parent.join(format!(".bak-{}-{nonce:x}-{name}", std::process::id()));
-            if let Err(e) = fs::hard_link(target, &bak) {
+            let mut linked = None;
+            let mut last_err = None;
+            for _ in 0..16 {
+                let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+                let bak = parent.join(format!(".bak-{}-{nonce:x}-{name}", std::process::id()));
+                match fs::hard_link(target, &bak) {
+                    Ok(()) => {
+                        linked = Some(bak);
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        last_err = Some(format!("backup hard_link {} -> {}: {e}", target.display(), bak.display()));
+                        break;
+                    }
+                }
+            }
+            let Some(bak) = linked else {
                 for (_, old_bak) in &backups {
                     if let Some(p) = old_bak { let _ = fs::remove_file(p); }
                 }
                 cleanup_stages(&items);
-                return Err(format!("backup hard_link {} -> {}: {e}", target.display(), bak.display()));
-            }
+                return Err(last_err.unwrap_or_else(|| {
+                    format!("{}: could not allocate unique backup filename", target.display())
+                }));
+            };
             backups.push((target.clone(), Some(bak)));
         } else {
             backups.push((target.clone(), None));
@@ -670,7 +755,7 @@ pub fn stage_and_publish_archive(
     if let Some(err) = publish_err {
         cleanup_stages(&items[installed..]);
         let mut rollback_errs = Vec::new();
-        for (target, bak) in backups.iter().rev() {
+        for (target, bak) in backups[..installed].iter().rev() {
             match bak {
                 Some(bak_path) => {
                     if let Err(e) = fs::rename(bak_path, target) {
@@ -688,17 +773,27 @@ pub fn stage_and_publish_archive(
                 }
             }
         }
+        for (_, bak) in &backups[installed..] {
+            if let Some(bak_path) = bak {
+                let _ = fs::remove_file(bak_path);
+            }
+        }
         let _ = sync_unique_parents(&items);
         if !rollback_errs.is_empty() {
             return Err(format!("{err}; rollback incomplete: {}", rollback_errs.join("; ")));
         }
         return Err(err);
     }
-    sync_unique_parents(&items)?;
+    let sync_result = sync_unique_parents(&items);
     for (_, bak) in backups {
         if let Some(bak_path) = bak {
             let _ = fs::remove_file(bak_path);
         }
+    }
+    if let Err(e) = sync_result {
+        return Err(format!(
+            "committed rename succeeded but parent directory fsync failed (durability unconfirmed): {e}"
+        ));
     }
     let _ = sync_unique_parents(&items);
     Ok(prov)
@@ -824,6 +919,28 @@ mod tests {
 
         let alias = dir.join(".").join(BUILD_PROVENANCE_FILE);
         assert!(stage_and_publish_archive(&dir, &alias, b"bad", None, &inputs, 1, false).is_err());
+
+        // Publishing into a not-yet-created subdirectory works cleanly without mutating on fail_before_publish.
+        let nested = dir.join("nested").join("out").join("image.index");
+        assert!(stage_and_publish_archive(&dir, &nested, b"v1", None, &inputs, 1, true).is_err());
+        assert!(!dir.join("nested").exists());
+        stage_and_publish_archive(&dir, &nested, b"v1", None, &inputs, 1, false)?;
+        assert_eq!(plan_refresh(&dir, &nested, None, &inputs, 1)?.action, RefreshAction::UpToDate);
+
+        // Symlinked provenance / accepted_premises files fail closed.
+        #[cfg(unix)]
+        {
+            let real_target = dir.join("real.json");
+            fs::write(&real_target, b"{}").map_err(|e| e.to_string())?;
+            let link_premises = dir.join(ACCEPTED_PREMISES_FILE);
+            let _ = fs::remove_file(&link_premises);
+            std::os::unix::fs::symlink(&real_target, &link_premises).map_err(|e| e.to_string())?;
+            assert!(read_accepted_premises(&dir).is_err());
+            let link_prov = dir.join(BUILD_PROVENANCE_FILE);
+            let _ = fs::remove_file(&link_prov);
+            std::os::unix::fs::symlink(&real_target, &link_prov).map_err(|e| e.to_string())?;
+            assert!(read_build_provenance(&dir).is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

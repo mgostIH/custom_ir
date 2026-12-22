@@ -650,6 +650,24 @@ pub fn read_consistent_readonly(overlay_path: &Path) -> Result<(Option<Overlay>,
     read_consistent_shared(overlay_path, None, None)
 }
 
+/// Read `assumptions.jsonl` consistently under the shared `.presentation.lock`
+/// when it exists (refusing pending commits and symlinks, without creating
+/// directories or lock files).
+pub fn read_assumptions_consistent_shared(
+    overlay_path: &Path,
+) -> Result<Vec<ir_index::overlay::AssumptionProposal>, String> {
+    let store = StoreState::new(overlay_path)?;
+    let _ = store.overlay_name()?;
+    if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
+        return Ok(Vec::new());
+    }
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        read_assumptions_optional(&store.asm_path)
+    })
+}
+
 /// Commit edits and return the newly persisted `(overlay, hypotheses)` snapshot
 /// read under the same exclusive lock (no post-commit race window).
 pub fn commit_returning_state(

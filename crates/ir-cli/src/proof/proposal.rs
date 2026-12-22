@@ -322,7 +322,10 @@ impl ProposeRequest {
             if contract.target != MachineTarget::GBA {
                 return Err("gba_scope is valid only for GBA proposals".into());
             }
-            if scope.rom_sha1 != contract.sha1.to_string() {
+            if scope.max_steps == 0 {
+                return Err("gba_scope.max_steps must be > 0".into());
+            }
+            if !scope.rom_sha1.eq_ignore_ascii_case(&contract.sha1.to_string()) {
                 return Err("gba_scope.rom_sha1 does not match proposal image sha1".into());
             }
         }

@@ -246,7 +246,7 @@ fn propose_inner<'j>(
     if let Some(s) = seed && !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
         return Err(EvidenceError::IneligibleSeed);
     }
-    let rows = journal.occurrences().iter().filter(|o| {
+    let rows: Vec<_> = journal.occurrences().iter().filter(|o| {
         let c = o.cursor;
         c.sequence > lineage.interval.after.sequence && lineage.ancestry.binary_search_by_key(&c.branch, |(_, tip)| tip.branch)
             .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence)
@@ -278,11 +278,11 @@ fn propose_inner<'j>(
             None => (None, None, None),
         };
         Some((o.cursor, e.probe_id, site, dst, owner, owner_source, attr_err, kind))
-    }));
+    })).collect();
     // Check negative evidence before admitting any subset, including an
     // external sample with no owner at an otherwise authenticated call site.
     let mut sites = BTreeMap::<Coord, SiteFacts>::new();
-    for (cursor, _, site, dst, owner, _, _, kind) in rows.clone() {
+    for &(cursor, _, site, dst, owner, _, _, kind) in &rows {
         let facts = sites.entry(site).or_default();
         if let TargetAddr::External { .. } = dst { facts.external = true; }
         if kind != Some(TransferKind::IndirectCall) { continue; }
