@@ -247,16 +247,19 @@ fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>) -> Result<Widt
 ///
 /// Retains `inline_call`'s guarded fallback `IndirectJump` unless exact forward
 /// constant propagation (including exact saved-link-register memory round-trips
-/// strictly inside a proved private stack frame below `private_sp` under
-/// ordinary RAM, with zero intervening stores, calls, or host events) proves
-/// the guard condition is identically `true` on every reaching path.
+/// strictly inside `[entry_sp - frame_bytes, entry_sp)` with zero wrap, natural
+/// slot alignment, and zero intervening stores, calls, traps, or host events)
+/// proves the guard condition is identically `true` on every reaching path.
 ///
 /// Returns `(discharged_guards, block_remap)` so callers can remap provenance.
 pub fn discharge_return_guards(
     f: &mut Function,
-    private_sp: Option<ir_core::ast::RegId>,
+    private_frame: Option<(ir_core::ast::RegId, u64)>,
 ) -> Result<(usize, Vec<Option<BlockId>>), String> {
     use ir_core::ast::{Access, RegId, Unary};
+    let private_frame = private_frame.filter(|&(_, bytes)| bytes > 0 && bytes <= i64::MAX as u64);
+    let private_sp = private_frame.map(|(sp, _)| sp);
+    let max_frame = private_frame.map_or(0i64, |(_, bytes)| bytes as i64);
 
     #[derive(Clone, Default, Eq, PartialEq)]
     struct Facts {
@@ -431,7 +434,11 @@ pub fn discharge_return_guards(
                             } else {
                                 base_off.checked_sub(delta)
                             };
-                            if let Some(off) = next {
+                            if let Some(off) = next
+                                && delta.unsigned_abs() <= max_frame as u64
+                                && off >= -max_frame
+                                && off <= 0
+                            {
                                 sp_derived.insert(res.id, off);
                             }
                         }
@@ -445,9 +452,14 @@ pub fn discharge_return_guards(
                     // arbitrary pointers may alias. Only an exact private stack address
                     // strictly below `private_sp` with a constant payload is retained.
                     facts.slots.clear();
-                    if private_sp.is_some()
+                    let w_bytes = i64::from(access.width.bits() / 8);
+                    if let Some((_, _)) = private_frame
+                        && w_bytes > 0
                         && let (Some(Operand::Value(addr)), Some(val_op)) = (inst.args.first(), inst.args.get(1))
-                        && sp_derived.get(addr).is_some_and(|&off| off < 0)
+                        && let Some(&off) = sp_derived.get(addr)
+                        && off >= -max_frame
+                        && off.checked_add(w_bytes).is_some_and(|end| end <= 0)
+                        && off.rem_euclid(w_bytes) == 0
                     {
                         let val = match val_op {
                             Operand::Imm(bits) => Some(bits.clone()),
@@ -458,7 +470,7 @@ pub fn discharge_return_guards(
                         }
                     }
                 }
-                Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) => {
+                Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) | Op::Trap(_) => {
                     facts.regs.clear();
                     facts.slots.clear();
                     facts.sp_regs.clear();
@@ -466,7 +478,7 @@ pub fn discharge_return_guards(
                 Op::Const(_) | Op::ReadMem(_) | Op::Extract { .. } | Op::ZExt(_)
                 | Op::SExt(_) | Op::Trunc(_) | Op::Unary(_) | Op::Binary(_) | Op::Select
                 | Op::LaneMap { .. } | Op::ByteSelect | Op::Concat | Op::Adc | Op::Sbb | Op::Fp(_)
-                | Op::Observe(_) | Op::Trap(_) => {
+                | Op::Observe(_) => {
                     if let [res] = inst.results.as_slice()
                         && let Some(bits) = eval_op(&inst.op, &inst.args, &vals, &facts.regs, &facts.slots)
                     {

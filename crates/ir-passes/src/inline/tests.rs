@@ -136,7 +136,7 @@ fn discharge_return_guards_folds_intact_slot_and_retains_clobbered_slot() -> Res
         indirect_jump %ctx, %pc
     }")?;
     let mut folded = intact.clone();
-    let (count, _remap) = super::discharge_return_guards(&mut folded, Some(RegId(13)))?;
+    let (count, _remap) = super::discharge_return_guards(&mut folded, Some((RegId(13), 4096)))?;
     assert_eq!(count, 1, "intact saved-lr guard must fold");
     assert_eq!(
         folded.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count(),
@@ -169,12 +169,62 @@ fn discharge_return_guards_folds_intact_slot_and_retains_clobbered_slot() -> Res
       bb3:
         indirect_jump %ctx, %pc
     }")?;
-    let (count_mut, _) = super::discharge_return_guards(&mut clobbered, Some(RegId(13)))?;
+    let (count_mut, _) = super::discharge_return_guards(&mut clobbered, Some((RegId(13), 4096)))?;
     assert_eq!(count_mut, 0, "aliasing write must retain fallback guard");
     assert_eq!(
         clobbered.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count(),
         2
     );
+
+    // Checkpoint B regression: bv32 wrap past 0 (two large negative adds) MUST retain fallback.
+    let mut wrapped = parse("fn @wrapped() -> () {
+      bb0:
+        write_reg[14, bv32] 0x080d74e9:bv32
+        %sp: bv32 = read_reg[13, bv32]
+        %a: bv32 = add %sp, 0x80000000:bv32
+        %slot: bv32 = add %a, 0x8b000000:bv32
+        %lr: bv32 = read_reg[14, bv32]
+        write_mem[bv32, le, align=1] %slot, %lr
+        %ret: bv32 = read_mem[bv32, le, align=1] %slot
+        %t: bv1 = extract[0, bv1] %ret
+        %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %pc: bv32 = and %ret, %mask
+        %ctx: bv32 = zext[bv32] %t
+        %ok_c: bv1 = eq %ctx, 1:bv32
+        %ok_p: bv1 = eq %pc, 0x080d74e8:bv32
+        %ok: bv1 = and %ok_c, %ok_p
+        br_if %ok, bb1, bb2
+      bb1:
+        indirect_jump 1:bv32, 0x08001000:bv32
+      bb2:
+        indirect_jump %ctx, %pc
+    }")?;
+    assert_eq!(super::discharge_return_guards(&mut wrapped, Some((RegId(13), 4096)))?.0, 0);
+
+    // Checkpoint B regression: resumable Op::Trap between saved-lr store and reload MUST retain fallback.
+    let mut trapped = parse("fn @trapped() -> () {
+      bb0:
+        write_reg[14, bv32] 0x080d74e9:bv32
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = add %sp, 0xfffffffc:bv32
+        %lr: bv32 = read_reg[14, bv32]
+        write_mem[bv32, le, align=1] %slot, %lr
+        trap arch(1)
+        %ret: bv32 = read_mem[bv32, le, align=1] %slot
+        %t: bv1 = extract[0, bv1] %ret
+        %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %pc: bv32 = and %ret, %mask
+        %ctx: bv32 = zext[bv32] %t
+        %ok_c: bv1 = eq %ctx, 1:bv32
+        %ok_p: bv1 = eq %pc, 0x080d74e8:bv32
+        %ok: bv1 = and %ok_c, %ok_p
+        br_if %ok, bb1, bb2
+      bb1:
+        indirect_jump 1:bv32, 0x08001000:bv32
+      bb2:
+        indirect_jump %ctx, %pc
+    }")?;
+    assert_eq!(super::discharge_return_guards(&mut trapped, Some((RegId(13), 4096)))?.0, 0);
     Ok(())
 }
 

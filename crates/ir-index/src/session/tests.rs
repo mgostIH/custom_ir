@@ -271,7 +271,7 @@ fn session_json_rejects_text_only_queries() {
         assert_eq!(stats["direct_calls"], 3);
         assert_eq!(stats["external_calls"], 2);
         assert_eq!(stats["partial_types"], 1);
-        for (flag, arg) in [("--callers", Some("Scope::method")), ("--failures", None)] {
+        for (flag, arg) in [("--callers", Some("Scope::method")), ("--unknown-causes", None)] {
             let (status, out) = result(|out| session.query_json(flag, arg, out));
             assert!(status.expect_err(flag).contains("does not support JSON"), "{flag}");
             assert!(out.is_empty(), "{flag} wrote output before rejecting JSON");
@@ -360,11 +360,11 @@ fn previous_archive_is_rejected_by_index_and_workspace_readers() -> Result<(), B
     let cache = dir.path().join("cache.qidx");
     let mut json = Vec::new();
     fixture().write(&mut json)?;
-    let old = std::str::from_utf8(&json)?.replacen("\"version\":31", "\"version\":30", 1);
+    let old = std::str::from_utf8(&json)?.replacen("\"version\":32", "\"version\":31", 1);
     let mut gzip = GzBuilder::new().write(fs::File::create(&source)?, Compression::fast());
     std::io::Write::write_all(&mut gzip, old.as_bytes())?;
     gzip.finish()?;
-    let expected = "unsupported index version 30 (expected 31)";
+    let expected = "unsupported index version 31 (expected 32)";
     assert_eq!(Index::read(old.as_bytes()).expect_err("V30 JSON"), expected);
     assert_eq!(Index::read(std::io::BufReader::new(fs::File::open(&source)?)).expect_err("V30 archive"), expected);
     assert!(WorkspaceSession::open(&source).err().expect("V30 session").contains(expected));

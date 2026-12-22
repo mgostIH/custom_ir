@@ -215,14 +215,32 @@ pub(super) fn lift_original<'i>(
         (discovered.proof_function(root, 100_000, contract)?, canonical.shared_provenance())
     } else if let Some((mut function, mut provenance)) = expansion && !inlined.is_empty() {
         // Safe with `private_stack` alone: `discharge_return_guards` only forwards
-        // constant writes strictly inside the proved private frame below SP.
-        if private_stack {
-            let (discharged, remap) = ir_passes::inline::discharge_return_guards(&mut function, Some(AAPCS.stack_pointer))?;
-            if discharged > 0 {
-                provenance = provenance.remap(|site| match site {
-                    Site::Inst(at, i) => Some(Site::Inst(remap.get(at.0 as usize).copied().flatten()?, i)),
-                    Site::Term(at) => Some(Site::Term(remap.get(at.0 as usize).copied().flatten()?)),
-                });
+        // constant writes strictly inside the proved non-wrapping private frame
+        // below SP (`[entry_sp - frame_bytes, entry_sp)`), clearing on traps/calls.
+        if private_stack
+            && let Ok(frame) = ir_analysis::frame::recover_with_contract(
+                &function,
+                &AAPCS,
+                FrameContract::AbiPrivateLocals,
+            )
+        {
+            let frame_bytes = frame
+                .slots
+                .keys()
+                .filter(|&&(off, _)| off < 0)
+                .map(|&(off, _)| off.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+                .min(4096);
+            if frame_bytes > 0 {
+                let (discharged, remap) =
+                    ir_passes::inline::discharge_return_guards(&mut function, Some((AAPCS.stack_pointer, frame_bytes)))?;
+                if discharged > 0 {
+                    provenance = provenance.remap(|site| match site {
+                        Site::Inst(at, i) => Some(Site::Inst(remap.get(at.0 as usize).copied().flatten()?, i)),
+                        Site::Term(at) => Some(Site::Term(remap.get(at.0 as usize).copied().flatten()?)),
+                    });
+                }
             }
         }
         let prepared = PreparedFunction::new(

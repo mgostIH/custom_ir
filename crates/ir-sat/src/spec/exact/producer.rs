@@ -65,8 +65,23 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
     let mut poisoned_indirect_call = false;
     let children: Vec<_> = c.calls.iter().flat_map(|plan| plan.bodies.programs().iter()
         .filter(|(at, _)| **at != plan.root()).map(|(at, p)| (Some(at.pc), p.original().function()))).collect();
-    for (entry_pc, f) in std::iter::once((None, binary)).chain(children) {
-        let is_root = entry_pc.is_none();
+    let funcs: Vec<_> = std::iter::once((None, binary)).chain(children).collect();
+    // Phase 1: meet all direct call-site facts to a fixed point before emitting bounds
+    // so child footprints never depend on address ordering. Any indirect call poisons all.
+    let mut passes = vec![false; funcs.len() + 1];
+    passes.push(true);
+    let mut converged = false;
+    for emit in passes {
+        if emit && !converged {
+            poisoned_indirect_call = true;
+            forwarded.clear();
+        }
+        if !emit && converged {
+            continue;
+        }
+        let mut changed = false;
+        for &(entry_pc, f) in &funcs {
+            let is_root = entry_pc.is_none();
         let n = f.blocks.len();
         let mut backedge = vec![false; n];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -180,7 +195,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                             }
                         }
                     }
-                    Op::ReadMem(access) | Op::WriteMem(access) => {
+                        Op::ReadMem(access) | Op::WriteMem(access) if emit => {
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let len = u64::from(access.width.bits() / 8);
                         let addr_track = match &inst.args[0] {
@@ -212,25 +227,35 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                             None => dynamic[usize::from(write)] = true,
                         }
                     }
-                    Op::Observe(_) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                    Op::ReadMem(_) | Op::WriteMem(_) | Op::Observe(_) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
                     | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
                     | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }
-            if let ast::Term::Call { target, .. } = &b.term {
+            if !emit && let ast::Term::Call { target, .. } = &b.term {
                 match target {
-                    Operand::Imm(bits) if bits.width().bits() <= 64 => {
+                    Operand::Imm(bits) if bits.width().bits() <= 64 && !poisoned_indirect_call => {
                         let callee_pc = bits.low_u64();
-                        forwarded
-                            .entry(callee_pc)
-                            .and_modify(|prev| prev.retain(|k, v| regs.get(k) == Some(v)))
-                            .or_insert_with(|| regs.clone());
+                        match forwarded.get_mut(&callee_pc) {
+                            Some(prev) => {
+                                let before = prev.len();
+                                prev.retain(|k, v| regs.get(k) == Some(v));
+                                changed |= prev.len() != before;
+                            }
+                            None => {
+                                forwarded.insert(callee_pc, regs.clone());
+                                changed = true;
+                            }
+                        }
                     }
                     Operand::Value(_) | Operand::Imm(_) => {
-                        poisoned_indirect_call = true;
-                        forwarded.clear();
+                        if !poisoned_indirect_call {
+                            poisoned_indirect_call = true;
+                            forwarded.clear();
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -248,6 +273,10 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 }
             }
         }
+        if !emit && !changed {
+            converged = true;
+        }
+    }
     }
     for (write, spans) in [(false, &mut bounds.reads), (true, &mut bounds.writes)] {
         if dynamic[usize::from(write)] {

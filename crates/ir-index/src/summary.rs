@@ -665,7 +665,9 @@ impl PublishedSummary {
     pub fn outcome(&self) -> FunctionOutcome {
         match self.failure() {
             None => FunctionOutcome::Analyzed,
-            Some("whole-image function limit") => FunctionOutcome::SkippedByBudget,
+            Some("whole-image function limit" | "canonical function exceeds block limit") => {
+                FunctionOutcome::SkippedByBudget
+            }
             Some(msg) if msg.starts_with("unsupported") || msg.starts_with("unmodeled") => {
                 FunctionOutcome::Unsupported
             }
