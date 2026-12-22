@@ -1020,6 +1020,9 @@ impl<'a> PseudoPlan<'a> {
             }
             write!(out, " */")?;
         }
+        if !self.opts.strict && let Some(note) = &view.array_note {
+            write!(out, " /* overlay-array: {} */", note_text(note))?;
+        }
         Ok(())
     }
 

@@ -134,6 +134,7 @@ pub(super) struct AccessView<'a> {
     pub address: &'a Operand,
     pub field: Option<FieldLabel<'a>>,
     pub strided: Option<&'a ir_analysis::StridedAccess>,
+    pub array_note: Option<String>,
 }
 
 /// Orthogonal sources, bound to this exact selected body. Provenance is
@@ -167,6 +168,8 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) short_call_notes: bool,
     pub(super) live_params: HashSet<ValueId>,
     pub(super) addresses: HashMap<Site, MemoryAddress<'a>>,
+    pub(super) display_types: super::display_types::PropagatedTypes,
+    pub(super) node_values: HashMap<ir_analysis::Node, ValueId>,
     pub(super) stack_reads: HashMap<ValueId, i64>,
     pub(super) local_anchor: Option<i64>,
     pub(super) aliases: HashMap<ValueId, &'a Operand>,
@@ -324,6 +327,8 @@ impl<'a> PseudoPlan<'a> {
             short_call_notes: false,
             live_params: HashSet::new(),
             addresses: HashMap::new(),
+            display_types: super::display_types::PropagatedTypes::default(),
+            node_values: HashMap::new(),
             stack_reads: HashMap::new(),
             local_anchor: None,
             aliases: HashMap::new(),
@@ -353,6 +358,7 @@ impl<'a> PseudoPlan<'a> {
                         address: &inst.args[0],
                         field: None,
                         strided: input.analysis.strided.get(&(entry, site)),
+                        array_note: None,
                     });
                 }
             }
@@ -360,6 +366,38 @@ impl<'a> PseudoPlan<'a> {
         if !opts.strict {
             let host_observed = observations.reads.retains_state(entry);
             let coordinates = listing.frame_coordinates(observations.reads);
+            if let Some(overlay) = listing.overlay {
+                for (&(addr, id), &node) in &input.analysis.values {
+                    if addr == entry {
+                        listing.node_values
+                            .entry(node)
+                            .and_modify(|cur| if id.0 < cur.0 { *cur = id; })
+                            .or_insert(id);
+                    }
+                }
+                let body_id_hex = input.functions.body_id(&entry).map(|id| {
+                    let mut s = String::with_capacity(64);
+                    for b in id.digest() {
+                        use std::fmt::Write;
+                        let _ = write!(s, "{b:02x}");
+                    }
+                    s
+                });
+                listing.display_types = super::display_types::PropagatedTypes::compute(
+                    entry,
+                    body,
+                    &listing.cfg,
+                    &listing.values,
+                    &listing.aliases,
+                    &input.analysis.strided,
+                    &listing.node_values,
+                    overlay,
+                    input.abi.pointer_width,
+                    body_id_hex.as_deref(),
+                    |inst, site| listing.param_origin(inst, site),
+                    |reg| listing.reg(reg).into_owned(),
+                );
+            }
             listing.plan_memory_addresses(host_observed, coordinates.as_ref());
             for (n, b) in body.blocks.iter().enumerate() {
                 if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
@@ -625,6 +663,12 @@ impl<'a> PseudoPlan<'a> {
                 if self.addresses.contains_key(&site) { continue; }
                 let addr = &inst.args[0];
                 let (base, offset) = self.values.base_offset(addr).unwrap_or((addr, 0));
+                if let (Some(overlay), Op::ReadMem(access) | Op::WriteMem(access)) = (self.overlay, &inst.op)
+                    && let Some(strided) = self.accesses.get(&site).and_then(|v| v.strided)
+                    && let Some(note) = self.display_types.strided_note(overlay, strided, &self.node_values, *access)
+                {
+                    self.accesses.get_mut(&site).expect("memory site").array_note = Some(note);
+                }
                 if let Some(Def { inst, lane: 0, .. }) = self.values.def(addr)
                     && matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub))
                     && expr::split_constant(&self.values, inst).is_some()
@@ -1258,6 +1302,42 @@ impl<'a> PseudoPlan<'a> {
                     evidence: "overlay type",
                     alternatives: None,
                 });
+            }
+        }
+        // Transitive display-only type propagation (e.g., q = p->child; q->hp).
+        if let Some(overlay) = self.overlay
+            && let Some(base_ty) = self.display_types.operand_type(base, overlay, self.input.abi.pointer_width)
+            && let Some((struct_name, _)) = base_ty.struct_target()
+        {
+            match overlay.struct_access(struct_name, offset, access.width.bits(), access.endian) {
+                Some(super::FieldMatch::Exact(field)) => {
+                    return Some(FieldLabel {
+                        name: field.name.into(),
+                        ty: field.type_hint,
+                        evidence: "overlay (propagated)",
+                        alternatives: None,
+                    });
+                }
+                Some(super::FieldMatch::Overlapping { candidates, .. }) => {
+                    let alts = candidates
+                        .iter()
+                        .map(|c| {
+                            if c.width_bits > 0 {
+                                format!("{}@{}:bv{}", c.name, Offset(c.offset.into()), c.width_bits)
+                            } else {
+                                format!("{}@{}", c.name, Offset(c.offset.into()))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Some(FieldLabel {
+                        name: field_name("field", offset).into(),
+                        ty: None,
+                        evidence: "overlay alt, non-authoritative",
+                        alternatives: Some(alts),
+                    });
+                }
+                None => {}
             }
         }
         let inferred = value(base)

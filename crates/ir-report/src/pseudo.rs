@@ -1,6 +1,7 @@
 //! Structured, read-only presentation of the supplied L1 view.
 mod calls;
 mod cfg;
+mod display_types;
 mod facts;
 mod mechanics;
 mod plan;
@@ -250,6 +251,21 @@ pub trait PresentationOverlay {
     fn global_name(&self, _addr: u64) -> Option<&str> {
         None
     }
+    fn global_type(&self, _addr: u64) -> Option<&str> {
+        None
+    }
+    fn has_struct(&self, _struct_hint: &str) -> bool {
+        false
+    }
+    fn struct_size(&self, _struct_hint: &str) -> Option<u64> {
+        None
+    }
+    fn has_enum(&self, _enum_name: &str) -> bool {
+        false
+    }
+    fn abi_local_type(&self, _entry: Address, _reg_name: &str, _body_id: Option<&str>) -> Option<&str> {
+        None
+    }
     fn struct_field(&self, _struct_hint: &str, _offset: i64) -> Option<(&str, Option<&str>)> {
         None
     }
@@ -313,6 +329,42 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
 
     fn global_name(&self, addr: u64) -> Option<&str> {
         self.global(addr)?.name_str()
+    }
+
+    fn global_type(&self, addr: u64) -> Option<&str> {
+        self.global(addr)?.type_hint.as_ref().map(|s| s.value.as_str())
+    }
+
+    fn has_struct(&self, hint: &str) -> bool {
+        let hint = hint.trim_end_matches('*').trim();
+        let hint = hint.strip_prefix("struct ").unwrap_or(hint);
+        self.structs.contains_key(hint)
+    }
+
+    fn struct_size(&self, hint: &str) -> Option<u64> {
+        let hint = hint.trim_end_matches('*').trim();
+        let hint = hint.strip_prefix("struct ").unwrap_or(hint);
+        self.structs.get(hint)?.size.as_ref().map(|s| s.value)
+    }
+
+    fn has_enum(&self, enum_name: &str) -> bool {
+        self.enums.contains_key(enum_name)
+    }
+
+    fn abi_local_type(&self, entry: Address, reg_name: &str, body_id: Option<&str>) -> Option<&str> {
+        let note = self.function(entry.into())?;
+        note.locals.iter().find_map(|local| {
+            let ir_index::overlay::LocalAnchor::AbiParam(p) = &local.anchor else { return None; };
+            if p.reg != reg_name {
+                return None;
+            }
+            if let (Some(want), Some(active)) = (local.body_id.as_deref(), body_id)
+                && want != active
+            {
+                return None;
+            }
+            local.type_hint.as_ref().map(|s| s.value.as_str())
+        })
     }
 
     fn struct_field(&self, hint: &str, offset: i64) -> Option<(&str, Option<&str>)> {
