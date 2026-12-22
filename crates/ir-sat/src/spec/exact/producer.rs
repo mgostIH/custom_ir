@@ -311,6 +311,13 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 }
                 let b = &f.blocks[block_idx];
                 if backedge[block_idx] || reg_states[func_idx][block_idx].is_none() {
+                    // Never trust incoming facts across a backedge, but still
+                    // capture and forward constants established inside this block.
+                    let mut regs = BTreeMap::new();
+                    let mut vals = HashMap::new();
+                    for inst in &b.insts {
+                        transfer_inst(inst, &mut regs, &mut vals);
+                    }
                     if let ast::Term::Call { context, target, .. } = &b.term {
                         match call_address(context, target) {
                             Some(callee_addr) if !poisoned_indirect_call => {
@@ -342,13 +349,15 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                             Some(_) => {}
                         }
                     }
+                    let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty_regs } else { &regs };
+                    let out_vals = if matches!(b.term, ast::Term::Call { .. }) { &empty_vals } else { &vals };
                     for edge in b.term.edges() {
                         let target = edge.block.0 as usize;
                         if target <= block_idx || backedge[target] {
                             continue;
                         }
-                        changed |= meet_reg(&mut reg_states[func_idx][target], &empty_regs);
-                        changed |= meet_val(&mut val_states[func_idx][target], &empty_vals);
+                        changed |= meet_reg(&mut reg_states[func_idx][target], out_regs);
+                        changed |= meet_val(&mut val_states[func_idx][target], out_vals);
                     }
                     continue;
                 }
@@ -414,12 +423,13 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
         let backedge = &backedges[func_idx];
         let reach = &reachables[func_idx];
         for (block_idx, b) in f.blocks.iter().enumerate() {
-            let mut regs = if reach[block_idx] && !backedge[block_idx] && !poisoned_indirect_call {
+            let keep_state = reach[block_idx] && !backedge[block_idx] && (func_idx == 0 || !poisoned_indirect_call);
+            let mut regs = if keep_state {
                 reg_states[func_idx][block_idx].clone().unwrap_or_default()
             } else {
                 BTreeMap::new()
             };
-            let mut vals = if reach[block_idx] && !backedge[block_idx] && !poisoned_indirect_call {
+            let mut vals = if keep_state {
                 val_states[func_idx][block_idx].clone().unwrap_or_default()
             } else {
                 HashMap::new()

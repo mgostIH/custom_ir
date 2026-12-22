@@ -186,6 +186,11 @@ impl CallPlan {
         self.sites.values().map(|b| &b.decision)
     }
     pub(crate) fn observed_registers(&self) -> &[RegId] { &self.bodies.observation.registers }
+    pub(crate) fn site_materializes(&self, at: Address, block: BlockId, reg: RegId) -> bool {
+        self.site(at, block)
+            .and_then(|b| b.producer.as_ref())
+            .is_none_or(|p| p.materializes(reg))
+    }
     pub(crate) fn all_guard_registers(&self) -> impl Iterator<Item = RegId> + '_ {
         self.sites
             .values()

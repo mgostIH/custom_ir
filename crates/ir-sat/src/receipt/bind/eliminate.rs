@@ -19,13 +19,13 @@ pub(in crate::receipt) struct Producer {
     input_events: bool,
 }
 
-/// Conservative backward may-read-before-full-write over a producer's own CFG.
-/// For any `Term::Call`, conservatively unions all `Op::ReadReg`s present in
-/// nested callee bodies so no hidden read can be dropped.
+/// Conservative backward may-read-before-full-write over one function's CFG.
+/// At each `Term::Call`, looks up the callee's summarized read-before-write set
+/// via `call_reads`, or falls back to `fallback_reads` if the site is unbound.
 fn may_read_before_full_write(
     f: &Function,
     widths: Option<&BTreeMap<RegId, Width>>,
-    nested_reads: &BTreeSet<RegId>,
+    mut call_reads: impl FnMut(BlockId) -> BTreeSet<RegId>,
 ) -> BTreeSet<RegId> {
     let n = f.blocks.len();
     if n == 0 {
@@ -41,7 +41,7 @@ fn may_read_before_full_write(
         let reads = &mut block_reads[idx];
         let kills = &mut block_kills[idx];
         if matches!(b.term, ir_core::ast::Term::Call { .. }) {
-            reads.extend(nested_reads);
+            reads.extend(call_reads(BlockId(idx as u32)));
         }
         for inst in b.insts.iter().rev() {
             match inst.op {
@@ -105,6 +105,56 @@ fn may_read_before_full_write(
     live_in.into_iter().next().unwrap_or_default()
 }
 
+/// Compute per-callee may-read-before-full-write sets excluding `plan.root()`.
+fn compute_read_before_write(
+    root: &Function,
+    root_widths: Option<&BTreeMap<RegId, Width>>,
+    calls: Option<&CallPlan>,
+) -> BTreeSet<RegId> {
+    let Some(plan) = calls else {
+        return may_read_before_full_write(root, root_widths, |_| BTreeSet::new());
+    };
+    let plan_root = plan.root();
+    let mut fallback_reads = BTreeSet::new();
+    for (&at, p) in &plan.bodies.programs {
+        if at == plan_root {
+            continue;
+        }
+        for i in p.original().function().blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::ReadReg(r, _) = i.op {
+                fallback_reads.insert(r);
+            }
+        }
+    }
+    let mut callee_reads: BTreeMap<Address, BTreeSet<RegId>> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for (&at, p) in &plan.bodies.programs {
+            if at == plan_root {
+                continue;
+            }
+            let widths = p.machine_body().map(|m| &m.registers);
+            let next = may_read_before_full_write(p.original().function(), widths, |block| {
+                plan.site(at, block)
+                    .and_then(|s| callee_reads.get(&s.program.entry()).cloned())
+                    .unwrap_or_else(|| fallback_reads.clone())
+            });
+            if callee_reads.get(&at) != Some(&next) {
+                callee_reads.insert(at, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    may_read_before_full_write(root, root_widths, |block| {
+        plan.site(plan_root, block)
+            .and_then(|s| callee_reads.get(&s.program.entry()).cloned())
+            .unwrap_or_else(|| fallback_reads.clone())
+    })
+}
+
 impl Producer {
     pub(in crate::receipt) fn checked(
         source: &Checked<Executable, Closed>, interface: &Arc<interface::Interface>,
@@ -128,16 +178,11 @@ impl Producer {
         // Non-writes are preservation by construction, including across nested
         // calls. A Defined effect by itself is never an equality theorem.
         let mut omitted = BTreeSet::new();
-        let mut nested_reads = BTreeSet::new();
         let mut input_events = false;
-        let nested = contract.calls.iter().flat_map(|plan| plan.bodies.programs.values().map(|p| p.original().function()));
-        for f in nested.clone() {
-            for i in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Op::ReadReg(r, _) = i.op {
-                    nested_reads.insert(r);
-                }
-            }
-        }
+        let nested = contract.calls.iter().flat_map(|plan| {
+            let root = plan.root();
+            plan.bodies.programs.iter().filter(move |&(&at, _)| at != root).map(|(_, p)| p.original().function())
+        });
         for f in std::iter::once(claim.model.function()).chain(nested) {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 match i.op {
@@ -152,7 +197,7 @@ impl Producer {
             }
         }
         let widths = contract.machine.as_ref().and_then(Program::machine_body).map(|m| &m.registers);
-        let read_before_write = may_read_before_full_write(claim.model.function(), widths, &nested_reads);
+        let read_before_write = compute_read_before_write(claim.model.function(), widths, contract.calls.as_deref());
         for r in &contract.preserved { omitted.remove(r); }
         for (out, _) in &contract.outputs {
             if let Output::Register(r) = out { omitted.remove(r); }
@@ -168,6 +213,12 @@ impl Producer {
             read_before_write,
             input_events,
         })
+    }
+
+    pub(super) fn materializes(&self, reg: RegId) -> bool {
+        let c = &self.interface.contract;
+        c.outputs.iter().any(|(out, _)| matches!(out, Output::Register(r) if *r == reg))
+            || c.machine.as_ref().and_then(Program::machine_body).is_some_and(|m| m.sp == reg)
     }
 
     pub(super) fn required_entry_registers(&self) -> BTreeSet<RegId> {

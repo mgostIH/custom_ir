@@ -325,7 +325,10 @@ impl RamPlan {
         // On this subdomain, completion excludes all alignment/wrap faults.
         if call.machine() || c.binary_bus != Bus::Flat || c.address_rule() != AddressRule::Flat64
             || c.requires.is_some() || c.dynamic_layout()
-            || c.registers.iter().any(|(r, v)| !matches!(v, WordInit::Full(_)) || s.width(regs[r]) != u32::from(v.width().bits()))
+            || c.registers.iter().any(|(r, v)| {
+                !matches!(v, WordInit::Full(_))
+                    || regs.get(r).is_none_or(|&t| s.width(t) != u32::from(v.width().bits()))
+            })
             || c.regions.iter().any(|r| r.kind != RegionKind::Ram || r.bytes.iter().any(|b| b.free != 255))
             || e.footprint(true).iter().any(|span| !c.outputs.iter().any(|(o, _)|
                 matches!(o, Output::Memory(m) if m.span == *span))) {

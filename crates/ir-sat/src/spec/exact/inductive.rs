@@ -81,8 +81,11 @@ fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, 
                 // Entry-block writes dominate every successful continuation.
                 // Other writes may be conditional, never definite assignments.
                 for inst in &body.blocks[0].insts {
-                    if let Op::WriteReg(reg,_) = inst.op && calls.site(calls.root(),ast::BlockId(index as u32))
-                        .is_some_and(|site| std::ptr::eq(site.program.original().function(), body)) {
+                    if let Op::WriteReg(reg,_) = inst.op
+                        && calls.site(calls.root(),ast::BlockId(index as u32))
+                            .is_some_and(|site| std::ptr::eq(site.program.original().function(), body))
+                        && calls.site_materializes(calls.root(), ast::BlockId(index as u32), reg)
+                    {
                         writes[index].insert(reg);
                     }
                 }
