@@ -485,9 +485,11 @@ fn attempt(
         })
     })();
     *planner = prover.engine.planning.take().expect("owning induction");
-    if planner.retry || result.is_err() {
+    if planner.retry || !matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
         prover.engine.telemetry.eliminated_callee_activations = 0;
         prover.engine.applications.clear();
+    } else {
+        prover.engine.telemetry.applications = std::mem::take(&mut prover.engine.applications);
     }
     if planner.retry {
         prover.engine.telemetry.record_refusal("uncovered_projection");

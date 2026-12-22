@@ -199,6 +199,59 @@ impl Fixture {
         self.render_abi(opts, memory, overlay, index, (frame, &ABI))
     }
 
+    fn render_with_body_id(
+        &self,
+        opts: &PseudoOptions<'_>,
+        memory: MemoryContract,
+        overlay: Option<&dyn PresentationOverlay>,
+        index: Option<&CalleeIndex>,
+    ) -> (ir_analysis::body::BodyId, String) {
+        let abi = &arch_common::abi::WIN64;
+        let frame = FrameContract::AbiPrivateLocals;
+        let module = ir_analysis::view::PreparedModule::single(
+            ENTRY,
+            self.functions[&ENTRY].clone(),
+            self.provenance.get(&ENTRY).cloned().unwrap_or_default(),
+        )
+        .unwrap();
+        let body_id = module.bodies[&ENTRY].id();
+        let analysis = module.analyze(abi, 1000, frame, FIXTURE_READONLY).unwrap();
+        let text = render_pseudo_to_string(
+            &Input {
+                module: "fixture",
+                isa: fixture_isa(abi),
+                abi_name: abi.name,
+                abi,
+                image: Image {
+                    origin: "fixture",
+                    digest: Some(DIGEST),
+                    placement: self.placement,
+                    readonly_contract: self.readonly_contract,
+                    mappings: &[],
+                    readonly: FIXTURE_READONLY,
+                },
+                discovery: &self.discovery,
+                view: self.view,
+                functions: &module,
+                provenance: &module,
+                analysis: &analysis,
+                memory,
+                frame,
+                limits: Limits::default(),
+                supplements: Supplements {
+                    reg_names: Some(&reg_name),
+                    register_admission: Some(ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY)),
+                    index,
+                    ..Supplements::default()
+                },
+            },
+            opts,
+            overlay,
+        )
+        .unwrap();
+        (body_id, text)
+    }
+
     fn render_abi(
         &self,
         opts: &PseudoOptions,
@@ -6438,9 +6491,16 @@ entry:
 done:
     ret
 }");
+    let module = ir_analysis::view::PreparedModule::single(
+        ENTRY,
+        f.functions[&ENTRY].clone(),
+        f.provenance.get(&ENTRY).cloned().unwrap_or_default(),
+    )
+    .unwrap();
+    let body_id = module.bodies[&ENTRY].id();
     let proofs = BTreeMap::from([(ENTRY, ir_report::pseudo::FunctionProofs {
         subject_entry: Some(ENTRY),
-        body_id: None,
+        body_id: Some(body_id),
         authority: ir_report::pseudo::ProofAuthority::sat_smt(
             None,
             ir_report::pseudo::ProofCompleteness::Complete,
@@ -6450,7 +6510,7 @@ done:
         branches: Vec::new(),
     })]);
     let options = PseudoOptions { proofs: Some(&proofs), verbose: true, ..Default::default() };
-    let text = f.render(&options, MemoryContract::Normal, Some(&Overlay), None);
+    let (_, text) = f.render_with_body_id(&options, MemoryContract::Normal, Some(&Overlay), None);
     let site = text.lines().find(|line| line.contains("captured context=")).unwrap();
     assert_eq!(site.matches("/*").count(), 1, "{text}");
     assert_eq!(site.matches("*/").count(), 1, "{text}");
@@ -6936,22 +6996,34 @@ entry:
     ret %x
 }");
     let other_entry = Address { context: ENTRY.context, pc: ENTRY.pc + 0x100 };
+    let (body_id, _) = f.render_with_body_id(&PseudoOptions::default(), MemoryContract::Normal, None, None);
 
     // Mismatched subject_entry is ignored.
     let wrong_subject = BTreeMap::from([(ENTRY, FunctionProofs {
         subject_entry: Some(other_entry),
+        body_id: Some(body_id),
+        authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
+        constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
+        branches: vec!["stale branch".into()],
+    })]);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&wrong_subject), ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(!text.contains("proved by sat-smt") && !text.contains("stale branch"), "{text}");
+
+    // None == None body_id on a raw table is rejected (never accepts missing BodyIds).
+    let none_body = BTreeMap::from([(ENTRY, FunctionProofs {
+        subject_entry: Some(ENTRY),
         body_id: None,
         authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["stale branch".into()],
     })]);
-    let text = f.render(&PseudoOptions { proofs: Some(&wrong_subject), ..Default::default() }, MemoryContract::Normal, None, None);
+    let text = f.render(&PseudoOptions { proofs: Some(&none_body), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt") && !text.contains("stale branch"), "{text}");
 
     // Unverified / External authority is never stamped as proved.
     let unverified = BTreeMap::from([(ENTRY, FunctionProofs {
         subject_entry: Some(ENTRY),
-        body_id: None,
+        body_id: Some(body_id),
         authority: ProofAuthority {
             source: ProofSource::External,
             scope: None,
@@ -6962,36 +7034,36 @@ entry:
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["unverified branch".into()],
     })]);
-    let text = f.render(&PseudoOptions { proofs: Some(&unverified), ..Default::default() }, MemoryContract::Normal, None, None);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&unverified), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt") && !text.contains("unverified branch"), "{text}");
 
     // Conditional SatSmt proof explicitly surfaces its premises (including on branches).
     let conditional = BTreeMap::from([(ENTRY, FunctionProofs {
         subject_entry: Some(ENTRY),
-        body_id: None,
+        body_id: Some(body_id),
         authority: ProofAuthority::sat_smt(Some("test".into()), ProofCompleteness::Partial, vec!["default-mxcsr".into()]),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: vec!["pruned branch".into()],
     })]);
-    let text = f.render(&PseudoOptions { proofs: Some(&conditional), ..Default::default() }, MemoryContract::Normal, None, None);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&conditional), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(text.contains("proved by sat-smt (partial; conditional: default-mxcsr)"), "{text}");
     assert!(text.contains("pruned branch (partial; conditional: default-mxcsr)"), "{text}");
 
     // Missing subject_entry is rejected.
     let no_subject = BTreeMap::from([(ENTRY, FunctionProofs {
         subject_entry: None,
-        body_id: None,
+        body_id: Some(body_id),
         authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new()),
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: Vec::new(),
     })]);
-    let text = f.render(&PseudoOptions { proofs: Some(&no_subject), ..Default::default() }, MemoryContract::Normal, None, None);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&no_subject), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!text.contains("proved by sat-smt"), "{text}");
 
     // Empty conditional premises cannot print "(conditional: )".
     let empty_premises = BTreeMap::from([(ENTRY, FunctionProofs {
         subject_entry: Some(ENTRY),
-        body_id: None,
+        body_id: Some(body_id),
         authority: ProofAuthority {
             source: ProofSource::SatSmt,
             scope: None,
@@ -7002,6 +7074,6 @@ entry:
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 7))]),
         branches: Vec::new(),
     })]);
-    let text = f.render(&PseudoOptions { proofs: Some(&empty_premises), ..Default::default() }, MemoryContract::Normal, None, None);
+    let (_, text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&empty_premises), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(text.contains("conditional: unspecified premises"), "{text}");
 }

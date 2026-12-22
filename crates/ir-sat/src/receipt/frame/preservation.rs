@@ -122,6 +122,149 @@ fn mapped(p: &Program) -> Result<&MappedBody, Refusal> {
     }
 }
 
+fn trap_sink(b: &ir_core::ast::Block) -> bool {
+    matches!(b.term, ExitTerm::TrapExit(ir_core::ast::TrapReason::Arch(_)))
+        && b.insts.iter().all(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Arch(_))))
+}
+
+/// Validate an acyclic chain of x86 canonical-address guards (`rsp`, `rsp + 7`,
+/// and `ret_pc`) terminating at the unique ordinary machine `RET` block `end`.
+/// Returns `guard_block -> trap_sink_block`.
+fn canonical_ret_guards(
+    p: &Program,
+    machine: &MachineBody,
+    end: BlockId,
+) -> BTreeMap<BlockId, BlockId> {
+    let blocks = &p.original().function().blocks;
+    let Some(normal) = blocks.get(end.0 as usize) else {
+        return BTreeMap::new();
+    };
+    if !machine.ordinary_ret(Site::Term(end)) {
+        return BTreeMap::new();
+    }
+    let ExitTerm::IndirectJump { target: Operand::Value(ret_pc), .. } = &normal.term else {
+        return BTreeMap::new();
+    };
+    let end_prov = machine.provenance.get(&Site::Term(end));
+    let all_defs: BTreeMap<_, _> = blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| (i.results.len() == 1).then_some((i.results[0].id, i)))
+        .collect();
+    let is_sp_load = |id| {
+        all_defs.get(&id).is_some_and(|i| {
+            matches!(i.op, Op::ReadReg(r, Width::B64) if r == machine.sp)
+        })
+    };
+    let is_sp_or_last = |id| {
+        if is_sp_load(id) {
+            return true;
+        }
+        all_defs.get(&id).is_some_and(|i| {
+            let Op::Binary(Binary::Add) = i.op else { return false };
+            matches!(
+                i.args.as_slice(),
+                [Operand::Value(base), Operand::Imm(k)] if is_sp_load(*base) && k.width() == Width::B64 && k.low_u64() == 7
+            ) || matches!(
+                i.args.as_slice(),
+                [Operand::Imm(k), Operand::Value(base)] if is_sp_load(*base) && k.width() == Width::B64 && k.low_u64() == 7
+            )
+        })
+    };
+    let is_sext48_eq = |cond_id| -> Option<ir_core::ast::ValueId> {
+        let eq_inst = all_defs.get(&cond_id)?;
+        let Op::Binary(Binary::Eq) = eq_inst.op else { return None };
+        let [Operand::Value(lhs), Operand::Value(rhs)] = eq_inst.args.as_slice() else { return None };
+        let check = |sext_id, full_id| {
+            let Some(sext_inst) = all_defs.get(&sext_id) else { return false };
+            if !matches!(sext_inst.op, Op::SExt(Width::B64)) {
+                return false;
+            }
+            let [Operand::Value(ext_id)] = sext_inst.args.as_slice() else { return false };
+            let Some(ext_inst) = all_defs.get(ext_id) else { return false };
+            matches!(ext_inst.op, Op::Extract { lo: 0, width } if width.bits() == 48)
+                && ext_inst.args.as_slice() == [Operand::Value(full_id)]
+        };
+        if check(*lhs, *rhs) {
+            Some(*rhs)
+        } else if check(*rhs, *lhs) {
+            Some(*lhs)
+        } else {
+            None
+        }
+    };
+    let block_ok = |idx: usize, b: &ir_core::ast::Block| {
+        b.insts.iter().enumerate().all(|(i, inst)| {
+            if !inst.op.is_total_pure()
+                && machine.provenance.get(&Site::Inst(BlockId(idx as u32), i)) != end_prov
+            {
+                return false;
+            }
+            match inst.op {
+                Op::ReadReg(r, Width::B64) => r == machine.sp,
+                Op::ReadMem(a) => a.width == Width::B64 && a.endian == Endian::Little,
+                Op::WriteReg(r, Width::B64) => r == machine.sp || p.stack_abi().and_then(|a| a.program_counter) == Some(r),
+                Op::Binary(Binary::Add | Binary::Sub | Binary::Eq)
+                | Op::Const(_)
+                | Op::SExt(Width::B64) => true,
+                Op::Extract { lo: 0, width } => width.bits() == 48,
+                Op::Observe(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
+                | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
+                | Op::ReadReg(..) | Op::WriteReg(..) | Op::WriteMem(_)
+                | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
+                | Op::DeviceRead(..) | Op::DeviceWrite(..) => false,
+            }
+        })
+    };
+    let mut candidates: BTreeMap<BlockId, (BlockId, BlockId)> = BTreeMap::new();
+    for (idx, b) in blocks.iter().enumerate() {
+        let ExitTerm::BranchIf { cond: Operand::Value(cond_id), yes, no } = &b.term else {
+            continue;
+        };
+        if !yes.args.is_empty() || !no.args.is_empty() {
+            continue;
+        }
+        let Some(trap) = blocks.get(no.block.0 as usize) else { continue };
+        if !trap_sink(trap) || !block_ok(idx, b) {
+            continue;
+        }
+        let Some(checked) = is_sext48_eq(*cond_id) else { continue };
+        if checked != *ret_pc && !is_sp_or_last(checked) {
+            continue;
+        }
+        candidates.insert(BlockId(idx as u32), (yes.block, no.block));
+    }
+    let mut verified = BTreeMap::new();
+    for (&start, &(_, trap_id)) in &candidates {
+        let mut cur = start;
+        let mut seen = BTreeSet::new();
+        let ok = loop {
+            if cur == end {
+                break true;
+            }
+            if !seen.insert(cur) {
+                break false;
+            }
+            if let Some(&(next, _)) = candidates.get(&cur) {
+                cur = next;
+            } else if let Some(blk) = blocks.get(cur.0 as usize)
+                && let ExitTerm::Jump(edge) = &blk.term
+                && edge.args.is_empty()
+                && block_ok(cur.0 as usize, blk)
+            {
+                cur = edge.block;
+            } else {
+                break false;
+            }
+        };
+        if ok {
+            verified.insert(start, trap_id);
+        }
+    }
+    verified
+}
+
 // A straight-line leaf. In particular SP participates *only* in the actual
 // near RET, and its load can flow only into the return PC. Thus relocating
 // the token and home area to another disjoint ABI stack preserves the entire
@@ -131,14 +274,35 @@ pub(super) fn leaf(p: &Program) -> Result<(), Refusal> {
     let abi = p.stack_abi().ok_or(Refusal::AbiMismatch)?;
     let machine = p.machine_body().ok_or(Refusal::BodyMismatch)?;
     let pc = abi.program_counter.ok_or(Refusal::AbiMismatch)?;
+    let blocks = &p.original().function().blocks;
+    let ret_blocks: Vec<BlockId> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(n, b)| {
+            let id = BlockId(n as u32);
+            (matches!(b.term, ExitTerm::IndirectJump { .. }) && machine.ordinary_ret(Site::Term(id))).then_some(id)
+        })
+        .collect();
+    let (guard_blocks, guard_traps) = if let [end] = ret_blocks.as_slice() {
+        let guards = canonical_ret_guards(p, machine, *end);
+        let traps: BTreeSet<_> = guards.values().copied().collect();
+        (guards, traps)
+    } else {
+        (BTreeMap::new(), BTreeSet::new())
+    };
     let mut exits = 0;
     let mut roots = BTreeSet::new();
-    for (n, b) in p.original().function().blocks.iter().enumerate() {
+    for (n, b) in blocks.iter().enumerate() {
         let id = BlockId(n as u32);
-        let ret = machine.ordinary_ret(Site::Term(id));
+        if guard_traps.contains(&id) {
+            continue;
+        }
+        let is_guard = guard_blocks.contains_key(&id);
+        let ret = machine.ordinary_ret(Site::Term(id)) || is_guard;
         match &b.term {
-            ExitTerm::Jump(_) if !ret => (),
-            ExitTerm::IndirectJump { .. } if ret => exits += 1,
+            ExitTerm::Jump(_) if !machine.ordinary_ret(Site::Term(id)) => (),
+            ExitTerm::IndirectJump { .. } if machine.ordinary_ret(Site::Term(id)) => exits += 1,
+            ExitTerm::BranchIf { .. } if is_guard => (),
             ExitTerm::Jump(_)
             | ExitTerm::IndirectJump { .. }
             | ExitTerm::Call { .. }
@@ -152,6 +316,10 @@ pub(super) fn leaf(p: &Program) -> Result<(), Refusal> {
                 && !inst.op.is_total_pure()
                 && machine.provenance.get(&Site::Inst(id, i))
                     != machine.provenance.get(&Site::Term(id))
+                && !(is_guard
+                    && ret_blocks.len() == 1
+                    && machine.provenance.get(&Site::Inst(id, i))
+                        == machine.provenance.get(&Site::Term(ret_blocks[0])))
             {
                 return Err(Refusal::OpenControl);
             }
@@ -172,6 +340,8 @@ pub(super) fn leaf(p: &Program) -> Result<(), Refusal> {
                 Op::WriteMem(a)
                     if !ret && a.align == 1 && matches!(inst.args[1], Operand::Imm(_)) => {}
                 Op::Binary(Binary::Add | Binary::Sub) | Op::Const(_) => (),
+                Op::Binary(Binary::Eq) | Op::SExt(Width::B64) if is_guard => (),
+                Op::Extract { lo: 0, width } if is_guard && width.bits() == 48 => (),
                 Op::WriteReg(..) | Op::WriteMem(_) => return Err(Refusal::Capture),
                 Op::Barrier(_) | Op::DeviceWrite(..) | Op::DeviceRead(..) | Op::ReadInput(..) => {
                     return Err(Refusal::Retirement);
@@ -591,50 +761,6 @@ impl CheckedFrames {
         let storage = self.direct(root.factory, root.generation)?;
         let provider = self.body(storage)?;
         let result = flow::Base::Result(root.generation, root.register);
-        let trap_sink = |b: &ir_core::ast::Block| {
-            matches!(b.term, ExitTerm::TrapExit(ir_core::ast::TrapReason::Arch(_)))
-                && b.insts.iter().all(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Arch(_))))
-        };
-        let canonical_ret_guard = |owner: Address,
-                                   p: &Program,
-                                   machine: &MachineBody,
-                                   end: BlockId,
-                                   b: &ir_core::ast::Block|
-         -> Option<BlockId> {
-            let ExitTerm::BranchIf { cond: Operand::Value(cond_id), yes, no } = &b.term else {
-                return None;
-            };
-            let blocks = &p.original().function().blocks;
-            if yes.block != end || !yes.args.is_empty() || !no.args.is_empty() {
-                return None;
-            }
-            let (normal, trap) = (blocks.get(yes.block.0 as usize)?, blocks.get(no.block.0 as usize)?);
-            if !trap_sink(trap)
-                || !machine.ordinary_ret(Site::Term(end))
-                || !self.returns.contains(&(owner, end))
-            {
-                return None;
-            }
-            let ExitTerm::IndirectJump { target: Operand::Value(ret_pc), .. } = &normal.term else {
-                return None;
-            };
-            let defs: BTreeMap<_, _> = b.insts.iter().filter_map(|i| {
-                (i.results.len() == 1).then_some((i.results[0].id, i))
-            }).collect();
-            let eq_inst = defs.get(cond_id)?;
-            let Op::Binary(Binary::Eq) = eq_inst.op else { return None };
-            let [Operand::Value(lhs), Operand::Value(rhs)] = eq_inst.args.as_slice() else { return None };
-            let is_sext48 = |sext_id, full_id| {
-                if full_id != *ret_pc { return false; }
-                let Some(sext_inst) = defs.get(&sext_id) else { return false };
-                if !matches!(sext_inst.op, Op::SExt(Width::B64)) { return false; }
-                let [Operand::Value(ext_id)] = sext_inst.args.as_slice() else { return false };
-                let Some(ext_inst) = defs.get(ext_id) else { return false };
-                matches!(ext_inst.op, Op::Extract { lo: 0, width } if width.bits() == 48)
-                    && ext_inst.args.as_slice() == [Operand::Value(*ret_pc)]
-            };
-            (is_sext48(*lhs, *rhs) || is_sext48(*rhs, *lhs)).then_some(no.block)
-        };
         let exit =
             |owner: Address, body: &Body, calls: usize| -> Result<BlockId, Reject> {
                 let p = &self.programs[&owner];
@@ -642,19 +768,24 @@ impl CheckedFrames {
                 let [end] = body.exits.as_slice() else {
                     return Err(Reject::UnknownGeneration);
                 };
+                if !self.returns.contains(&(owner, *end)) {
+                    return Err(Reject::UnknownGeneration);
+                }
                 let blocks = &p.original().function().blocks;
-                let mut guarded_traps = BTreeSet::new();
+                let guards = canonical_ret_guards(p, machine, *end);
+                let guarded_traps: BTreeSet<_> = guards.values().copied().collect();
                 for (idx, b) in blocks.iter().enumerate() {
-                    if let Some(trap_id) = canonical_ret_guard(owner, p, machine, *end, b) {
-                        guarded_traps.insert(trap_id);
-                    } else if matches!(b.term, ExitTerm::BranchIf { .. })
+                    let id = BlockId(idx as u32);
+                    if guards.contains_key(&id) || guarded_traps.contains(&id) {
+                        continue;
+                    }
+                    if matches!(b.term, ExitTerm::BranchIf { .. })
                         || (matches!(b.term, ExitTerm::TrapExit(_)) && (idx == 0 || !trap_sink(b)))
                     {
                         return Err(Reject::UnknownGeneration);
                     }
                 }
                 if machine.calls.len() != calls
-                    || !self.returns.contains(&(owner, *end))
                     || !body.direct_tails.is_empty()
                     || body.blocks.iter().any(|b| {
                         b.clobber.is_some()

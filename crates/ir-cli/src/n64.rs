@@ -353,7 +353,7 @@ fn inspect(
     }
     let proofs = output.smt_prune.then(|| crate::inspect::smt_prune::prepare(&mut prepared, &O32, view, frame,
         scan.image.readonly, output.root_only.then_some(roots), !declared_contracts.is_empty()
-            || d.bodies.keys().any(|&entry| d.is_declared(entry)))).transpose()?;
+            || d.bodies.keys().any(|&entry| d.is_declared(entry)), ir_index::MxcsrAssumption::Checked)).transpose()?;
     let supplements = ir_report::dossier::Supplements {
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,

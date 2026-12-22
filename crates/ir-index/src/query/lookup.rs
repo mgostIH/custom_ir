@@ -50,9 +50,12 @@ pub(super) fn flags(f: &PublishedSummary) -> impl Iterator<Item = &'static str> 
 
 /// Compact, deterministic status tags for one function row.
 fn tags(f: &PublishedSummary) -> String {
-    let mut tags = vec![match f.failure() {
-        Some(_) => "failed".to_owned(),
-        None => "analyzed".to_owned(),
+    use crate::summary::FunctionOutcome;
+    let mut tags = vec![match f.outcome() {
+        FunctionOutcome::Analyzed => "analyzed".to_owned(),
+        FunctionOutcome::SkippedByBudget => "skipped_by_budget".to_owned(),
+        FunctionOutcome::Unsupported => "unsupported".to_owned(),
+        FunctionOutcome::Failed => "failed".to_owned(),
     }];
     if f.local().machine_returns != 0 {
         tags.push(format!("returns {}", f.local().machine_returns));

@@ -122,11 +122,20 @@ impl Engine<'_> {
                         let visible = HostEvent::Request.visible(h.events).ok_or(Refusal::UnsupportedOperation)?;
                         let ordinal = c.state.host_ordinal;
                         c.state.host_ordinal += 1;
-                        let v = *self.inputs.entry((ordinal, *w)).or_insert_with(|| {
-                            self.s.declare_bv(
-                                &format!("input_{ordinal}_{}", w.bits()),
-                                u32::from(w.bits()),
-                            )
+                        let key = if matches!(h.events, EventPolicy::TrapNotifications | EventPolicy::HiddenHost) {
+                            (None, ordinal, *w)
+                        } else {
+                            let src_ord = c.state.source_ordinals.entry(*source).or_insert(0);
+                            let idx = *src_ord;
+                            *src_ord += 1;
+                            (Some(*source), idx, *w)
+                        };
+                        let v = *self.inputs.entry(key).or_insert_with(|| {
+                            let name = match key.0 {
+                                None => format!("input_{}_{}", key.1, w.bits()),
+                                Some(src) => format!("input_s{src}_{}_{}", key.1, w.bits()),
+                            };
+                            self.s.declare_bv(&name, u32::from(w.bits()))
                         });
                         if let Some(host) = &mut self.path_host {
                             host.inputs.push(((c.block,index), *source, v, c.state.path, InvocationPath(host.stack.clone().into())));

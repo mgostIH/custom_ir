@@ -398,12 +398,13 @@ fn report_discovery(
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
         return crate::emit::export(path, *root, &prepared);
     }
+    let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
     let proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
         options.root_only.then_some(roots), !declared.contracts.is_empty()
-            || discovered.bodies.keys().any(|&entry| discovered.is_declared(entry)))).transpose()?;
+            || discovered.bodies.keys().any(|&entry| discovered.is_declared(entry)), mxcsr)).transpose()?;
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, declared_contracts: &declared.contracts,
-        assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
+        assume_default_mxcsr: mxcsr,
         register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
             .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
         register_declarations: &declared.identities,

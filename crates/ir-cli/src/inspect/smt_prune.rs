@@ -7,11 +7,17 @@ use ir_passes::ReadOnlyImage;
 use ir_report::pseudo::{FunctionProofs, ProofAuthority, ProofCompleteness};
 use ir_sat::{check::Scope, prune::{self, Budget}};
 
+#[allow(clippy::too_many_arguments, reason = "view contract and MXCSR premise for presentation pruning")]
 pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_>, view: IrView,
     frame: FrameContract, readonly: &[(u64, &[u8])], roots: Option<&[Address]>, declared: bool,
+    mxcsr: ir_index::MxcsrAssumption,
 ) -> Result<BTreeMap<Address, FunctionProofs>, String> {
     let mut notes = BTreeMap::new();
     if declared { return Ok(notes); }
+    let premises: Vec<String> = match mxcsr {
+        ir_index::MxcsrAssumption::DefaultControlsAtOpSites => vec!["assume-default-mxcsr".into()],
+        ir_index::MxcsrAssumption::Checked => Vec::new(),
+    };
     let readonly = ReadOnlyImage::new(readonly)?;
     let budget = Budget::default();
     let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
@@ -37,7 +43,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
             notes.insert(entry, FunctionProofs {
                 subject_entry: Some(entry),
                 body_id: Some(body.id()),
-                authority: ProofAuthority::sat_smt(Some(scope), ProofCompleteness::Complete, Vec::new()),
+                authority: ProofAuthority::sat_smt(Some(scope), ProofCompleteness::Complete, premises.clone()),
                 constants,
                 branches: Vec::new(),
             });
@@ -64,7 +70,7 @@ pub(crate) fn prepare(module: &mut PreparedModule<'_>, abi: &arch_common::Abi<'_
             notes.insert(entry, FunctionProofs {
                 subject_entry: Some(entry),
                 body_id: Some(body_id),
-                authority: ProofAuthority::sat_smt(Some(contract.clone()), ProofCompleteness::Complete, Vec::new()),
+                authority: ProofAuthority::sat_smt(Some(contract.clone()), ProofCompleteness::Complete, premises.clone()),
                 branches,
                 constants: applied.constants,
             });
@@ -118,7 +124,7 @@ mod tests {
         let mut module = fixture(OPAQUE)?;
         let original = render(&module, None)?;
         assert!(original.contains("dead_call("), "{original}");
-        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         let output = render(&module, Some(&proofs))?;
         assert!(output.contains("sat-smt pruned: branch @0x1000 -> pre-prune bb1 @0x1001 unreachable (UNSAT")
             && !output.contains("dead_call("), "{output}");
@@ -139,7 +145,7 @@ mod tests {
           exit(%ret: bv32):
             ret %ret
         }")?;
-        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         let f = module.bodies[&ENTRY].function();
         assert_eq!(f.blocks.len(), 3);
         assert!(matches!(f.blocks[0].term, Term::BranchIf { .. }));
@@ -162,7 +168,7 @@ mod tests {
             %value: bv32 = add %zero, 42:bv32
             ret %value
         }")?;
-        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         let output = render(&module, Some(&proofs))?;
         assert!(output.contains("return (0x2a:bv32 /* proved by sat-smt */)"), "{output}");
         Ok(())
@@ -220,11 +226,11 @@ mod tests {
         }";
         let mut open = fixture(text)?;
         let before = open.bodies[&ENTRY].function().clone();
-        let proofs = prepare(&mut open, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut open, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         assert!(proofs.is_empty());
         assert_eq!(open.bodies[&ENTRY].function(), &before);
         let mut closed = fixture(&text.replace("indirect_jump 0:bv32, %rdi", "ret 1:bv32"))?;
-        let proofs = prepare(&mut closed, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut closed, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         Ok(())
     }
@@ -249,12 +255,12 @@ mod tests {
             for trap in [format!("trap_exit[{reason}]"), format!("trap[{reason}]\nret 7:bv32")] {
                 let mut module = fixture(&text.replace("TRAP", &trap))?;
                 let before = module.bodies[&ENTRY].function().clone();
-                let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+                let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
                 assert!(proofs.is_empty() && module.bodies[&ENTRY].function() == &before, "{trap}");
             }
         }
         let mut closed = fixture(&text.replace("TRAP", "trap_exit[42]"))?;
-        let proofs = prepare(&mut closed, ABI, IrView::Canonical, FRAME, &[], None, false)?;
+        let proofs = prepare(&mut closed, ABI, IrView::Canonical, FRAME, &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         Ok(())
     }
@@ -277,7 +283,7 @@ mod tests {
             indirect_jump %mode, %pc
         }")?;
         let proofs = prepare(&mut module, &arch_common::abi::AAPCS, IrView::Canonical, FrameContract::StrictFlatMemory,
-            &[], None, false)?;
+            &[], None, false, ir_index::MxcsrAssumption::Checked)?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         assert!(matches!(module.bodies[&ENTRY].function().blocks[1].term, Term::IndirectJump { .. }));
         Ok(())
@@ -288,7 +294,7 @@ mod tests {
         let mut declared = fixture(OPAQUE)?;
         let before = declared.bodies[&ENTRY].function().clone();
         let proofs = prepare(&mut declared, ABI, IrView::Canonical, FRAME, &[], None,
-            true)?;
+            true, ir_index::MxcsrAssumption::Checked)?;
         assert!(proofs.is_empty());
         assert_eq!(declared.bodies[&ENTRY].function(), &before);
         Ok(())

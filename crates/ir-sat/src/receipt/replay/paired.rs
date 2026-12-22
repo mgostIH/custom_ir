@@ -57,7 +57,7 @@ fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun, host: &HostContract) -> boo
             }
         })
     }
-    let inputs_ok = if host.events == EventPolicy::TrapNotifications {
+    let inputs_ok = if matches!(host.events, EventPolicy::TrapNotifications | EventPolicy::HiddenHost) {
         coupled_draws(draws_by_ordinal(a), draws_by_ordinal(b))
     } else {
         coupled_draws(draws_by_source(a), draws_by_source(b))

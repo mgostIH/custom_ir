@@ -264,10 +264,14 @@ fn miter(
         })))
     })();
     *planner = engine.planning.take().expect("owning miter");
-    if planner.retry || retry_concrete || !matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
+    if planner.retry || retry_concrete || result.is_err() {
         // Keep the work and attempted projections, but only completed
-        // equivalence verdicts can earn elimination credit or post-solve records.
+        // verdicts can earn elimination credit.
         engine.telemetry.eliminated_callee_activations = 0;
+        engine.applications.clear();
+    } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
+        engine.telemetry.applications = std::mem::take(&mut engine.applications);
+    } else {
         engine.applications.clear();
     }
     if planner.retry { engine.telemetry.record_refusal("uncovered_projection"); }

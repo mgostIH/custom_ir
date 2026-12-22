@@ -97,6 +97,7 @@ pub(super) struct State {
     pub accesses: Vec<Touch>,
     /// Includes hidden requests and notifications, never memory stores.
     pub(super) host_ordinal: usize,
+    pub(super) source_ordinals: BTreeMap<u32, usize>,
     pub(super) events: Vec<Event>,
 }
 #[derive(Clone, Copy)]
@@ -153,7 +154,7 @@ pub(super) struct Engine<'a> {
     pub path_host: Option<PathHost<'a>>,
     pub fresh: u64,
     work: usize,
-    inputs: BTreeMap<(usize, Width), Term>,
+    inputs: BTreeMap<(Option<u32>, usize, Width), Term>,
 }
 pub(super) fn low(s: &mut Terms, t: Term, width: u32) -> Term {
     let n = s.width(t);
@@ -261,6 +262,7 @@ impl<'a> Engine<'a> {
             ram: self.s.declare_array("entry_ram", 64, 8),
             accesses: vec![],
             host_ordinal: 0,
+            source_ordinals: BTreeMap::new(),
             events: vec![],
         };
         st.path = self.domain(&st, d)?;

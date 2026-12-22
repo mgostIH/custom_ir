@@ -1269,9 +1269,8 @@ impl<'a> Listing<'a, '_, '_> {
     fn proofs(&self) -> Option<&super::FunctionProofs> {
         if self.opts.strict { return None; }
         let proofs = self.opts.proofs?.get(&self.entry)?;
-        if proofs.subject_entry != Some(self.entry)
-            || proofs.body_id != self.input.functions.body_id(&self.entry)
-        {
+        let actual = self.input.functions.body_id(&self.entry)?;
+        if proofs.subject_entry != Some(self.entry) || proofs.body_id != Some(actual) {
             return None;
         }
         proofs.authority.is_verified_sat().then_some(proofs)

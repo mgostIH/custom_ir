@@ -66,22 +66,197 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
     let children: Vec<_> = c.calls.iter().flat_map(|plan| plan.bodies.programs().iter()
         .filter(|(at, _)| **at != plan.root()).map(|(at, p)| (Some(at.pc), p.original().function()))).collect();
     let funcs: Vec<_> = std::iter::once((None, binary)).chain(children).collect();
-    // Phase 1: meet all direct call-site facts to a fixed point before emitting bounds
-    // so child footprints never depend on address ordering. Any indirect call poisons all.
-    let mut passes = vec![false; funcs.len() + 1];
-    passes.push(true);
+    // Phase 1: reachability-gated worklist meeting all direct call-site facts to a
+    // fixed point before emitting bounds, so unvisited callees never seed empty maps
+    // and child footprints never depend on address ordering. Any indirect call poisons all.
+    let pc_to_idx: BTreeMap<u64, usize> = funcs.iter().enumerate()
+        .filter_map(|(i, &(pc, _))| pc.map(|pc| (pc, i)))
+        .collect();
+    let mut reached = vec![false; funcs.len()];
+    reached[0] = true;
+    let max_rounds = funcs.len().saturating_mul(funcs.len()).saturating_add(2);
     let mut converged = false;
-    for emit in passes {
-        if emit && !converged {
-            poisoned_indirect_call = true;
-            forwarded.clear();
-        }
-        if !emit && converged {
-            continue;
-        }
+    for _ in 0..max_rounds {
         let mut changed = false;
-        for &(entry_pc, f) in &funcs {
+        for (func_idx, &(entry_pc, f)) in funcs.iter().enumerate() {
+            if !reached[func_idx] {
+                continue;
+            }
             let is_root = entry_pc.is_none();
+            let n = f.blocks.len();
+            let mut backedge = vec![false; n];
+            for (i, b) in f.blocks.iter().enumerate() {
+                for edge in b.term.edges() {
+                    let target = edge.block.0 as usize;
+                    if target <= i {
+                        backedge[target] = true;
+                    }
+                }
+            }
+            let mut reg_in: Vec<Option<BTreeMap<RegId, Track>>> = vec![None; n];
+            if is_root && !backedge[0] {
+                let mut init = BTreeMap::new();
+                for &r in c.registers.keys() {
+                    init.insert(r, Track::Entry(r, 0));
+                }
+                reg_in[0] = Some(init);
+            } else if let Some(pc) = entry_pc && !backedge[0] && !poisoned_indirect_call
+                && let Some(init) = forwarded.get(&pc)
+            {
+                reg_in[0] = Some(init.clone());
+            }
+            for block_idx in 0..n {
+                if backedge[block_idx] || reg_in[block_idx].is_none() {
+                    continue;
+                }
+                let b = &f.blocks[block_idx];
+                let mut regs = reg_in[block_idx].clone().unwrap_or_default();
+                let mut vals: HashMap<ValueId, Track> = HashMap::new();
+                for inst in &b.insts {
+                    match &inst.op {
+                        Op::WriteReg(r, _) => {
+                            let next = match inst.args.first() {
+                                Some(Operand::Imm(bits)) if bits.width().bits() <= 64 => {
+                                    Some(Track::Const(bits.low_u64(), bits.width()))
+                                }
+                                Some(Operand::Value(id)) => vals.get(id).copied(),
+                                _ => None,
+                            };
+                            match next {
+                                Some(t) => { regs.insert(*r, t); }
+                                None => { regs.remove(r); }
+                            }
+                        }
+                        Op::ReadReg(r, _) => {
+                            if let [res] = inst.results.as_slice()
+                                && let Some(&t) = regs.get(r)
+                            {
+                                vals.insert(res.id, t);
+                            }
+                        }
+                        Op::Const(bits) if bits.width().bits() <= 64 => {
+                            if let [res] = inst.results.as_slice() {
+                                vals.insert(res.id, Track::Const(bits.low_u64(), bits.width()));
+                            }
+                        }
+                        Op::Binary(op @ (Binary::Add | Binary::Sub)) => {
+                            if let [res] = inst.results.as_slice()
+                                && let [lhs, rhs] = inst.args.as_slice()
+                            {
+                                let rhs_const = match rhs {
+                                    Operand::Imm(bits) if matches!(bits.width(), ast::Width::B32 | ast::Width::B64) => {
+                                        Some(if bits.width() == ast::Width::B32 {
+                                            i64::from(bits.low_u64() as i32)
+                                        } else {
+                                            bits.low_u64() as i64
+                                        })
+                                    }
+                                    Operand::Value(id) => match vals.get(id) {
+                                        Some(Track::Const(k, w)) if matches!(*w, ast::Width::B32 | ast::Width::B64) => {
+                                            Some(if *w == ast::Width::B32 {
+                                                i64::from(*k as i32)
+                                            } else {
+                                                *k as i64
+                                            })
+                                        }
+                                        Some(Track::Const(k, _)) => Some(*k as i64),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                let lhs_track = match lhs {
+                                    Operand::Value(id) => vals.get(id).copied(),
+                                    Operand::Imm(bits) if bits.width().bits() <= 64 => {
+                                        Some(Track::Const(bits.low_u64(), bits.width()))
+                                    }
+                                    _ => None,
+                                };
+                                if let (Some(lt), Some(delta)) = (lhs_track, rhs_const) {
+                                    let derived = match lt {
+                                        Track::Entry(r, old) => {
+                                            let next = if *op == Binary::Add { old.checked_add(delta) } else { old.checked_sub(delta) };
+                                            next.map(|d| Track::Entry(r, d))
+                                        }
+                                        Track::Const(base, w) => {
+                                            let next = if *op == Binary::Add {
+                                                base.wrapping_add(delta as u64)
+                                            } else {
+                                                base.wrapping_sub(delta as u64)
+                                            };
+                                            let masked = ir_core::ast::Bits::from_u64(w, next).low_u64();
+                                            Some(Track::Const(masked, w))
+                                        }
+                                    };
+                                    if let Some(t) = derived {
+                                        vals.insert(res.id, t);
+                                    }
+                                }
+                            }
+                        }
+                        Op::ReadMem(_) | Op::WriteMem(_) | Op::Observe(_) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
+                        | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
+                        | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
+                        | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
+                        | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                    }
+                }
+                if let ast::Term::Call { target, .. } = &b.term {
+                    match target {
+                        Operand::Imm(bits) if bits.width().bits() <= 64 && !poisoned_indirect_call => {
+                            let callee_pc = bits.low_u64();
+                            if let Some(&callee_idx) = pc_to_idx.get(&callee_pc) && !reached[callee_idx] {
+                                reached[callee_idx] = true;
+                                changed = true;
+                            }
+                            match forwarded.get_mut(&callee_pc) {
+                                Some(prev) => {
+                                    let before = prev.len();
+                                    prev.retain(|k, v| regs.get(k) == Some(v));
+                                    changed |= prev.len() != before;
+                                }
+                                None => {
+                                    forwarded.insert(callee_pc, regs.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Operand::Value(_) | Operand::Imm(_) => {
+                            if !poisoned_indirect_call {
+                                poisoned_indirect_call = true;
+                                forwarded.clear();
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                let empty = BTreeMap::new();
+                let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty } else { &regs };
+                for edge in b.term.edges() {
+                    let target = edge.block.0 as usize;
+                    if target <= block_idx || backedge[target] {
+                        continue;
+                    }
+                    match &mut reg_in[target] {
+                        None => reg_in[target] = Some(out_regs.clone()),
+                        Some(existing) => existing.retain(|k, v| out_regs.get(k) == Some(v)),
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        poisoned_indirect_call = true;
+        forwarded.clear();
+    }
+    // Phase 2: emit proposed footprint bounds using the converged forwarded facts.
+    for &(entry_pc, f) in &funcs {
+        let emit = true;
+        {
+        let is_root = entry_pc.is_none();
         let n = f.blocks.len();
         let mut backedge = vec![false; n];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -104,8 +279,6 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
         {
             reg_in[0] = Some(init.clone());
         }
-        // Single deterministic forward pass over blocks without backedges:
-        // blocks reachable only from higher-indexed backedges stay conservative.
         for block_idx in 0..n {
             let b = &f.blocks[block_idx];
             let mut regs = if !backedge[block_idx] && let Some(incoming) = &reg_in[block_idx] {
@@ -195,7 +368,7 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                             }
                         }
                     }
-                        Op::ReadMem(access) | Op::WriteMem(access) if emit => {
+                    Op::ReadMem(access) | Op::WriteMem(access) if emit => {
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let len = u64::from(access.width.bits() / 8);
                         let addr_track = match &inst.args[0] {
@@ -234,31 +407,6 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
                 }
             }
-            if !emit && let ast::Term::Call { target, .. } = &b.term {
-                match target {
-                    Operand::Imm(bits) if bits.width().bits() <= 64 && !poisoned_indirect_call => {
-                        let callee_pc = bits.low_u64();
-                        match forwarded.get_mut(&callee_pc) {
-                            Some(prev) => {
-                                let before = prev.len();
-                                prev.retain(|k, v| regs.get(k) == Some(v));
-                                changed |= prev.len() != before;
-                            }
-                            None => {
-                                forwarded.insert(callee_pc, regs.clone());
-                                changed = true;
-                            }
-                        }
-                    }
-                    Operand::Value(_) | Operand::Imm(_) => {
-                        if !poisoned_indirect_call {
-                            poisoned_indirect_call = true;
-                            forwarded.clear();
-                            changed = true;
-                        }
-                    }
-                }
-            }
             let empty = BTreeMap::new();
             let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty } else { &regs };
             for edge in b.term.edges() {
@@ -272,9 +420,6 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     Some(existing) => existing.retain(|k, v| out_regs.get(k) == Some(v)),
                 }
             }
-        }
-        if !emit && !changed {
-            converged = true;
         }
     }
     }

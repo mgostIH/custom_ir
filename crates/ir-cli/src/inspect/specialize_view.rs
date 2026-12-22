@@ -218,7 +218,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     let report_roots = [render_entry];
     let mut module_view = PreparedModule { bodies: Cow::Owned(bodies) };
     let proofs = smt_prune.then(|| super::smt_prune::prepare(&mut module_view, abi, IrView::Canonical,
-        FrameContract::StrictFlatMemory, &[], Some(&report_roots), false)).transpose()?;
+        FrameContract::StrictFlatMemory, &[], Some(&report_roots), false, assume_default_mxcsr)).transpose()?;
     let functions = &module_view;
     let provenance = &module_view;
     // Do not feed entry-only bytes or the original CFG's computed-transfer

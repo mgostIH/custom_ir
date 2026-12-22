@@ -503,6 +503,7 @@ pub struct EliminationTelemetry {
     pub recheck_calls: u64,
     pub recheck_ticks: u64,
     pub recheck_micros: u128,
+    pub applications: Vec<crate::receipt::ApplicationRecord>,
 }
 
 impl EliminationTelemetry {
@@ -534,6 +535,7 @@ impl EliminationTelemetry {
         self.recheck_calls = self.recheck_calls.saturating_add(other.recheck_calls);
         self.recheck_ticks = self.recheck_ticks.saturating_add(other.recheck_ticks);
         self.recheck_micros = self.recheck_micros.saturating_add(other.recheck_micros);
+        self.applications.extend(other.applications.iter().cloned());
     }
 }
 

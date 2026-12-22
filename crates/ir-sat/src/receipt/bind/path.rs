@@ -375,7 +375,7 @@ impl PathPlan {
         e.path_host = Some(transition::PathHost { solve: &mut solve, readonly: image.ranges(), reads: vec![], losses: vec![], inputs: vec![], stack: vec![CallOccurrence { site: *site.invocation.site(), occurrence: 0 }] });
         std::mem::swap(&mut e.s, solver);
         let entry = State { path: state.path, regs: std::mem::take(&mut state.regs), ram: state.ram,
-            accesses: vec![], host_ordinal: 0, events: vec![] };
+            accesses: vec![], host_ordinal: 0, source_ordinals: BTreeMap::new(), events: vec![] };
         let result = e.path_application(&self.plan,site, &entry);
         std::mem::swap(&mut e.s, solver);
         let host = e.path_host.take().expect("path host");

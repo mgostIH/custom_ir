@@ -1951,7 +1951,7 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     Ok(())
 }
 
-/// Typed whole-index census stored directly in QIDX v14 so no pre-rendered
+/// Typed whole-index census stored directly in QIDX v15 so no pre-rendered
 /// presentation string is frozen inside certified cache metadata.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1961,6 +1961,8 @@ pub(crate) struct StatsSummary {
     pub ops: u64,
     pub machine_returns: u64,
     pub failed: usize,
+    pub skipped_by_budget: usize,
+    pub unsupported: usize,
     pub unresolved: usize,
     pub unknown_callers: usize,
     pub unknown_calls: usize,
@@ -2069,7 +2071,13 @@ impl StatsSummary {
             s.blocks += u64::from(function.blocks);
             s.ops += u64::from(function.ops);
             s.machine_returns += u64::from(function.local().machine_returns);
-            s.failed += usize::from(function.failure().is_some());
+use crate::summary::FunctionOutcome;
+            match function.outcome() {
+                FunctionOutcome::Analyzed => {}
+                FunctionOutcome::SkippedByBudget => s.skipped_by_budget += 1,
+                FunctionOutcome::Unsupported => s.unsupported += 1,
+                FunctionOutcome::Failed => s.failed += 1,
+            }
             s.unresolved += usize::from(function.machine().local_unresolved || function.machine().effects.unknown_call || function.machine().effects.unresolved_indirect || function.failure().is_some());
             s.unknown_callers += usize::from(function.joined().unknown_callers);
             s.unknown_calls += usize::from(function.machine().effects.unknown_call);
@@ -2139,7 +2147,7 @@ impl StatsSummary {
     pub(crate) fn render_json(&self, header: &Header) -> serde_json::Value {
         let mut report = serde_json::json!({
             "query":"stats", "image":crate::display::HeaderMetadata::from(header),
-            "functions":self.functions, "failed":self.failed, "unresolved":self.unresolved,
+            "functions":self.functions, "failed":self.failed, "skipped_by_budget":self.skipped_by_budget, "unsupported":self.unsupported, "unresolved":self.unresolved,
             "blocks":self.blocks, "ops":self.ops, "partial_types":self.partial_types,
             "unmodeled_here":self.unmodeled_here, "unmodeled":self.unmodeled,
             "mxcsr_guard_sites":self.mxcsr_sites, "mxcsr_functions":self.mxcsr_functions,
@@ -2176,7 +2184,7 @@ impl StatsSummary {
 
     pub(crate) fn render_text(&self, header: &Header, out: &mut impl Write) -> io::Result<()> {
         let initial_data_edges = self.indirect_edges.get(&EdgeKind::IndirectInitialData).copied().unwrap_or(0);
-        writeln!(out, "functions: {} (failed {}, unresolved {}); blocks: {}; ops: {}", self.functions, self.failed, self.unresolved, self.blocks, self.ops)?;
+        writeln!(out, "functions: {} (failed {}, skipped_by_budget {}, unsupported {}, unresolved {}); blocks: {}; ops: {}", self.functions, self.failed, self.skipped_by_budget, self.unsupported, self.unresolved, self.blocks, self.ops)?;
         writeln!(out, "unmodeled instructions: {} functions; MXCSR-control guards: {} sites in {} functions", self.unmodeled_here, self.mxcsr_sites, self.mxcsr_functions)?;
         writeln!(out, "partial types: {} functions", self.partial_types)?;
         if self.mxcsr_sites != 0 {
