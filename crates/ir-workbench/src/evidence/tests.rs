@@ -93,3 +93,45 @@ fn excluded_kinds_missing_owner_and_non_call_instruction_stay_visible() {
     let wrong = EventJournal::from_events(wrong, vec![], Completeness::Complete).expect("valid other placement");
     assert!(matches!(propose(select(&wrong, Default::default()).expect("path"), &image), Err(EvidenceError::ImageMismatch)));
 }
+
+#[test]
+fn static_owner_attribution_resolves_unique_owner_without_mutating_journal() {
+    let (image, mut j) = fixture();
+    append(&mut j, vec![row(1, DEST.into(), None, TransferKind::IndirectCall)]);
+    // Strict propose keeps owner: None excluded.
+    let strict = selected(&j, &image);
+    assert!(strict.dispatches().is_empty());
+    assert_eq!(strict.excluded()[0].reason, Exclusion::MissingOwner);
+    // Attributed propose resolves unique N64 boot-entry owner and tags provenance.
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert_eq!(p.dispatches().len(), 1);
+    assert_eq!(p.dispatches()[0].owner, SITE);
+    assert_eq!(p.dispatches()[0].owner_source, OwnerSource::StaticallyAttributed);
+    assert_eq!(&*p.dispatches()[0].targets, &[DEST]);
+    // Raw EventJournal must remain untouched with owner: None.
+    if let EventPayload::Transfer { owner, .. } = j.occurrences()[0].projections[0].payload {
+        assert_eq!(owner, None);
+    } else {
+        panic!("expected transfer");
+    }
+    // Unowned site outside any scope stays MissingOwner even with attribution.
+    let (image, mut j) = fixture();
+    let mut unscoped = row(2, DEST.into(), None, TransferKind::IndirectCall);
+    if let EventPayload::Transfer { src, .. } = &mut unscoped.payload { *src = Coord { addr: 0x1008, ..SITE }; }
+    append(&mut j, vec![unscoped]);
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert!(p.dispatches().is_empty());
+    assert_eq!(p.excluded()[0].reason, Exclusion::MissingOwner);
+    // External destination stays ExternalDestination and is never attributed.
+    let (image, mut j) = fixture();
+    append(&mut j, vec![row(3, TargetAddr::External { context: 0, addr: DEST.addr }, None, TransferKind::IndirectCall)]);
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert!(p.dispatches().is_empty());
+    assert_eq!(p.excluded()[0].reason, Exclusion::ExternalDestination);
+    // Conflicting adapter-supplied vs statically-attributed owner at the same site fails closed.
+    let (image, mut j) = fixture();
+    append(&mut j, vec![row(4, DEST.into(), None, TransferKind::IndirectCall), row(5, DEST.into(), Some(DEST), TransferKind::IndirectCall)]);
+    let p = propose_attributed(select(&j, SelectionRequest::default()).expect("selection"), &image).expect("proposal");
+    assert!(p.dispatches().is_empty());
+    assert!(p.excluded().iter().all(|e| e.reason == Exclusion::AmbiguousOwner));
+}

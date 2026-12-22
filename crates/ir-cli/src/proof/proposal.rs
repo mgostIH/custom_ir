@@ -6,7 +6,7 @@ use ir_protocol::{
     MachineTarget, MemSpanQuery, Placement, RegId, StateQuery, TargetAddr, TransferKind, TruncationReason,
 };
 use ir_runtime::journal::{BranchCause, Gap};
-use ir_workbench::evidence::{Exclusion, UntrustedProposal};
+use ir_workbench::evidence::{Exclusion, OwnerSource, UntrustedProposal};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64};
@@ -183,7 +183,15 @@ struct LossRecord { through: u64, reason: Loss, omitted_projections: usize }
 struct Coverage { complete: bool, losses: Vec<LossRecord> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Dispatch { branch: u64, owner: Coordinate, site: Coordinate, targets: Vec<Coordinate>, occurrences: Vec<u64> }
+struct Dispatch {
+    branch: u64,
+    owner: Coordinate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_source: Option<OwnerSource>,
+    site: Coordinate,
+    targets: Vec<Coordinate>,
+    occurrences: Vec<u64>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind { DirectCall, IndirectCall, IndirectJump, CallSample }
@@ -211,6 +219,8 @@ pub(crate) struct ProposeRequest {
     #[serde(default)] dispatches: Vec<Dispatch>,
     #[serde(default)] excluded: Vec<Excluded>,
     completeness: Option<Coverage>, seed: Option<Seed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gba_scope: Option<Value>,
 }
 
 pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) -> Result<Value, String> {
@@ -241,8 +251,14 @@ pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) 
         };
         Some(LossRecord { through: s.through.sequence.get(), reason, omitted_projections: s.omitted_projections })
     }).collect();
-    let dispatches = p.dispatches().iter().map(|d| Dispatch { branch: d.branch.get(), owner: d.owner.into(), site: d.site.into(),
-        targets: d.targets.iter().copied().map(Into::into).collect(), occurrences: d.occurrences.iter().map(|c| c.sequence.get()).collect() }).collect();
+    let dispatches = p.dispatches().iter().map(|d| Dispatch {
+        branch: d.branch.get(),
+        owner: d.owner.into(),
+        owner_source: (d.owner_source == OwnerSource::StaticallyAttributed).then_some(OwnerSource::StaticallyAttributed),
+        site: d.site.into(),
+        targets: d.targets.iter().copied().map(Into::into).collect(),
+        occurrences: d.occurrences.iter().map(|c| c.sequence.get()).collect(),
+    }).collect();
     let excluded = p.excluded().iter().map(|e| {
         let (destination, external) = match e.destination {
             TargetAddr::Module(c) => (c.into(), false), TargetAddr::External { context, addr } => (Coordinate { context, addr }, true),
@@ -274,7 +290,7 @@ pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) 
     run_propose(ProposeRequest { format: Format::V2, epistemic_status: Status::UntrustedProposal, label, candidate_spec_ir: None,
         image: Some(image), session: NonZeroU64::new(tip.session.get()), branch: NonZeroU64::new(tip.branch.get()),
         interval: Some(Interval { after: l.interval.after.sequence.get(), through: tip.sequence.get() }), ancestry, dispatches,
-        excluded, completeness: Some(Coverage { complete: p.complete(), losses }), seed })
+        excluded, completeness: Some(Coverage { complete: p.complete(), losses }), seed, gba_scope: None })
 }
 
 impl ProposeRequest {

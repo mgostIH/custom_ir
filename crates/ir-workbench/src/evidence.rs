@@ -53,10 +53,18 @@ pub struct EvidenceSelection<'j> {
     seed: Option<&'j CapturedSnapshot>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerSource {
+    AdapterSupplied,
+    StaticallyAttributed,
+}
+
 #[derive(Debug)]
 pub struct ObservedDispatch {
     pub branch: BranchId,
     pub owner: Coord,
+    pub owner_source: OwnerSource,
     pub site: Coord,
     pub targets: Box<[Coord]>,
     pub occurrences: Box<[Cursor]>,
@@ -156,6 +164,32 @@ fn executable(image: &AdmittedImage, coord: Coord) -> bool {
         && image.executable().ranges().iter().any(|r| r.context == coord.context && (r.start..r.end).contains(&coord.addr))
 }
 
+/// Derive the unique verified owning function for `site` from the admitted
+/// static image's executable function extents without mutating any journal.
+/// Fails closed with `MissingOwner` (0 owners or unmapped/non-executable site)
+/// or `AmbiguousOwner` (>= 2 distinct overlapping owners).
+pub fn attribute_owner(image: &AdmittedImage, site: Coord) -> Result<Coord, Exclusion> {
+    if !executable(image, site) {
+        return Err(Exclusion::MissingOwner);
+    }
+    let mut scope = None;
+    for &(ir_analysis::Pc(context, addr), start, end) in image.executable().scopes() {
+        if context == site.context && (start..end).contains(&site.addr) {
+            let root = Coord { context, addr };
+            if scope.replace(root).is_some_and(|prior| prior != root) {
+                return Err(Exclusion::AmbiguousOwner);
+            }
+        }
+    }
+    if let ir_image::ImageBytes::N64(boot) = image.bytes()
+        && boot.entry == site.into()
+        && scope.replace(boot.entry.into()).is_some_and(|prior| prior != boot.entry.into())
+    {
+        return Err(Exclusion::AmbiguousOwner);
+    }
+    scope.ok_or(Exclusion::MissingOwner)
+}
+
 fn authenticate(image: &AdmittedImage, owner: Coord, site: Coord) -> Result<(), Exclusion> {
     if !executable(image, owner) || !executable(image, site) { return Err(Exclusion::UnauthenticatedSource); }
     let mut scope = None;
@@ -186,6 +220,23 @@ struct SiteFacts {
 }
 
 pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> Result<UntrustedProposal<'j>, EvidenceError> {
+    propose_inner(selection, image, false)
+}
+
+/// Like [`propose`], but derives owners for live-adapter observations whose
+/// adapter-emitted `owner` is `None` via [`attribute_owner`] against the bound
+/// static image. Raw journal events remain untouched and derived ownership is
+/// labeled [`OwnerSource::StaticallyAttributed`]. Ambiguous or unmapped sites
+/// fail closed as `AmbiguousOwner` / `MissingOwner`.
+pub fn propose_attributed<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> Result<UntrustedProposal<'j>, EvidenceError> {
+    propose_inner(selection, image, true)
+}
+
+fn propose_inner<'j>(
+    selection: EvidenceSelection<'j>,
+    image: &AdmittedImage,
+    attribute_missing_owners: bool,
+) -> Result<UntrustedProposal<'j>, EvidenceError> {
     let EvidenceSelection { journal, lineage, seed } = selection;
     if !matches_image(journal.contract(), image) { return Err(EvidenceError::ImageMismatch); }
     if let Some(s) = seed && !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
@@ -196,7 +247,7 @@ pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> R
         c.sequence > lineage.interval.after.sequence && lineage.ancestry.binary_search_by_key(&c.branch, |(_, tip)| tip.branch)
             .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence)
     }).flat_map(|o| o.projections.iter().filter_map(move |e| {
-        let (site, dst, owner, kind) = match e.payload {
+        let (site, dst, raw_owner, kind) = match e.payload {
             EventPayload::Transfer { src, dst, owner, kind, .. } => (src, dst, owner, Some(kind)),
             EventPayload::CallSample { site, callee, owner, .. } => (site, callee, owner, None),
             EventPayload::Hit { .. }
@@ -209,12 +260,25 @@ pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> R
             | EventPayload::ProjectionOmitted { .. }
             | EventPayload::ObjectMapped { .. } => return None,
         };
-        Some((o.cursor, e.probe_id, site, dst, owner, kind))
+        let (owner, owner_source, attr_err) = match raw_owner {
+            Some(o) => (Some(o), Some(OwnerSource::AdapterSupplied), None),
+            None if attribute_missing_owners
+                && kind == Some(TransferKind::IndirectCall)
+                && matches!(dst, TargetAddr::Module(_)) =>
+            {
+                match attribute_owner(image, site) {
+                    Ok(o) => (Some(o), Some(OwnerSource::StaticallyAttributed), None),
+                    Err(reason) => (None, None, Some(reason)),
+                }
+            }
+            None => (None, None, None),
+        };
+        Some((o.cursor, e.probe_id, site, dst, owner, owner_source, attr_err, kind))
     }));
     // Check negative evidence before admitting any subset, including an
     // external sample with no owner at an otherwise authenticated call site.
     let mut sites = BTreeMap::<Coord, SiteFacts>::new();
-    for (cursor, _, site, dst, owner, kind) in rows.clone() {
+    for (cursor, _, site, dst, owner, _, _, kind) in rows.clone() {
         let facts = sites.entry(site).or_default();
         if let TargetAddr::External { .. } = dst { facts.external = true; }
         if kind != Some(TransferKind::IndirectCall) { continue; }
@@ -228,16 +292,16 @@ pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> R
         facts.conflict |= facts.last.replace((cursor, dst)).is_some_and(|(c, d)| c == cursor && d != dst);
     }
     let mut checked = BTreeMap::new();
-    let mut groups = BTreeMap::<(BranchId, Coord, Coord), (BTreeSet<Coord>, BTreeSet<Cursor>)>::new();
+    let mut groups = BTreeMap::<(BranchId, Coord, Coord), (BTreeSet<Coord>, BTreeSet<Cursor>, bool)>::new();
     let mut excluded = Vec::new();
-    for (cursor, probe, site, destination, owner, kind) in rows {
+    for (cursor, probe, site, destination, owner, owner_source, attr_err, kind) in rows {
         let facts = &sites[&site];
         let reason = match (kind, destination, owner) {
             (None, ..) => Exclusion::CallSample,
             (Some(TransferKind::DirectCall), ..) => Exclusion::DirectCall,
             (Some(TransferKind::IndirectJump), ..) => Exclusion::IndirectJump,
             (_, TargetAddr::External { .. }, _) => Exclusion::ExternalDestination,
-            (_, _, None) => Exclusion::MissingOwner,
+            (_, _, None) => attr_err.unwrap_or(Exclusion::MissingOwner),
             (_, TargetAddr::Module(target), Some(owner)) => {
                 if facts.external { Exclusion::MixedDomain }
                 else if facts.owners.len() > 1 { Exclusion::AmbiguousOwner }
@@ -245,17 +309,23 @@ pub fn propose<'j>(selection: EvidenceSelection<'j>, image: &AdmittedImage) -> R
                 else if facts.conflict { Exclusion::ConflictingProjection }
                 else if let Err(reason) = *checked.entry((owner, site)).or_insert_with(|| authenticate(image, owner, site)) { reason }
                 else {
-                    let (targets, occurrences) = groups.entry((cursor.branch, owner, site)).or_default();
+                    let (targets, occurrences, any_static) = groups.entry((cursor.branch, owner, site)).or_default();
                     targets.insert(target);
                     occurrences.insert(cursor);
+                    *any_static |= owner_source == Some(OwnerSource::StaticallyAttributed);
                     continue;
                 }
             }
         };
         excluded.push(ExcludedOccurrence { cursor, probe, owner, site, destination, kind, reason });
     }
-    let dispatches = groups.into_iter().map(|((branch, owner, site), (targets, occurrences))| ObservedDispatch {
-        branch, owner, site, targets: targets.into_iter().collect(), occurrences: occurrences.into_iter().collect(),
+    let dispatches = groups.into_iter().map(|((branch, owner, site), (targets, occurrences, any_static))| ObservedDispatch {
+        branch,
+        owner,
+        owner_source: if any_static { OwnerSource::StaticallyAttributed } else { OwnerSource::AdapterSupplied },
+        site,
+        targets: targets.into_iter().collect(),
+        occurrences: occurrences.into_iter().collect(),
     }).collect();
     Ok(UntrustedProposal { image: journal.contract(), lineage, dispatches, excluded: excluded.into(), seed })
 }
