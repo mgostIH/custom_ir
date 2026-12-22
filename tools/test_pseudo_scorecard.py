@@ -89,7 +89,11 @@ class ScorecardTests(unittest.TestCase):
             md, data = Path(temp, 'result.md'), Path(temp, 'result.json')
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                status = card.main(['--baseline', 'old', '--candidate', 'new', '--json-out', str(data), '--md-out', str(md)])
+                status = card.main([
+                    '--baseline', 'old', '--candidate', 'new',
+                    '--bench-dir', 'bench', '--pe-dir', 'pe', '--emerald-dir', 'gba', '--sm64-rom', 'sm64.n64',
+                    '--json-out', str(data), '--md-out', str(md),
+                ])
             report = json.loads(data.read_text(encoding='utf-8'))
             table = md.read_text(encoding='utf-8')
         self.assertEqual(report['functions']['one']['candidate']['strict_sha256'], hashlib.sha256(b'strict\n').hexdigest())
@@ -113,7 +117,10 @@ class ScorecardTests(unittest.TestCase):
     def test_single_binary_excludes_pe(self):
         out = io.StringIO()
         with patch.object(card, 'render', return_value=b'return;'), contextlib.redirect_stdout(out):
-            self.assertEqual(card.main(['--binary', 'one', '--non-pe-only']), 0)
+            self.assertEqual(card.main([
+                '--binary', 'one', '--non-pe-only',
+                '--bench-dir', 'bench', '--emerald-dir', 'gba', '--sm64-rom', 'sm64.n64',
+            ]), 0)
         self.assertIn('SM64::', out.getvalue())
         self.assertNotIn('sqlite3::', out.getvalue())
         self.assertNotIn('libcocos2d::', out.getvalue())
