@@ -57,9 +57,23 @@ pub(super) fn is_loopback_endpoint(endpoint: &str) -> bool {
         .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
 }
 
+const MAX_IMAGE_BYTES: usize = 512 << 20;
+
+fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: expected a regular image file", path.display()));
+    }
+    ir_core::io::read_file(path, MAX_IMAGE_BYTES).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl GdbTarget {
     pub(super) fn load_elf(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_regular_bounded(path)?;
+        Self::from_elf_bytes(path, bytes)
+    }
+
+    pub(super) fn from_elf_bytes(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
         let obj = object::File::parse(&*bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let arch = obj.architecture();
@@ -114,7 +128,7 @@ impl GdbTarget {
     }
 
     pub(super) fn load_pe(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_regular_bounded(path)?;
         let parsed = pe::Executable::load(&bytes, None)?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let mut exec_spans = Vec::new();
@@ -145,7 +159,11 @@ impl GdbTarget {
     }
 
     pub(super) fn load_rom(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_regular_bounded(path)?;
+        Self::from_rom_bytes(path, bytes)
+    }
+
+    pub(super) fn from_rom_bytes(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
         if bytes.is_empty() {
             return Err("ROM file is empty".into());
         }
@@ -170,9 +188,9 @@ impl GdbTarget {
     }
 
     pub(super) fn load_n64(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if bytes.len() < 0x1000 {
-            return Err(format!("{}: N64 image is too small", path.display()));
+        let bytes = read_regular_bounded(path)?;
+        if bytes.len() < 0x1000 || bytes[..4] != [0x80, 0x37, 0x12, 0x40] {
+            return Err(format!("{}: invalid or truncated big-endian N64 image (expected 0x80371240)", path.display()));
         }
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let entry = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as i32 as i64 as u64;
@@ -253,8 +271,9 @@ impl GdbTarget {
     }
 
     fn resolve_addr(&self, selector: &str, index: Option<&mut WorkspaceSession>) -> Result<u64, String> {
-        if let Some(addr) = ir_index::overlay::parse_address(selector) {
-            return Ok(addr);
+        if let Some(hex) = selector.strip_prefix("0x").or_else(|| selector.strip_prefix("0X")) {
+            return u64::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex address {selector:?}"));
         }
         if let Ok(obj) = object::File::parse(&*self.raw_bytes) {
             for sym in obj.symbols().chain(obj.dynamic_symbols()) {
@@ -280,15 +299,16 @@ impl GdbTarget {
         let mut parts = rest.split(':');
         let selector = parts.next().filter(|p| !p.is_empty()).ok_or("probe missing selector")?;
         let addr = self.resolve_addr(selector, index)?;
-        let ctx = 0u32;
-        let coord = Coord { context: ctx, addr };
+        let mut ctx = 0u32;
         let mut projections = Vec::new();
         let mut transfer_kind = TransferKind::IndirectCall;
         for modifier in parts {
             match modifier {
-                "jump" => transfer_kind = TransferKind::IndirectJump,
-                "direct" => transfer_kind = TransferKind::DirectCall,
-                "call" => transfer_kind = TransferKind::IndirectCall,
+                "arm" => ctx = 0,
+                "thumb" => ctx = 1,
+                "jump" if kind == "transfer" => transfer_kind = TransferKind::IndirectJump,
+                "direct" if kind == "transfer" => transfer_kind = TransferKind::DirectCall,
+                "call" if kind == "transfer" => transfer_kind = TransferKind::IndirectCall,
                 m if m.starts_with("regs=") => {
                     let names = &m[5..];
                     let mut regs = Vec::new();
@@ -304,6 +324,7 @@ impl GdbTarget {
                 other => return Err(format!("unsupported GDB probe modifier {other:?}")),
             }
         }
+        let coord = Coord { context: ctx, addr };
         let trigger = match kind {
             "exec" => Trigger::Exec(coord),
             "call" => Trigger::CallBoundary(coord),
@@ -442,6 +463,9 @@ pub(super) fn run_diverge(
     let mut specs = Vec::new();
     for raw in &observe.probes {
         specs.push(target.parse_probe(raw, index.as_deref_mut())?);
+    }
+    if specs.len() > MAX_PROBES {
+        return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
     }
     let collect = |ep: &str| -> Result<Recording, String> {
         let cmd = target.command(&adapter, ep, gdb.runtime_base, timeout_ms, max_events, &gdb.on_close);

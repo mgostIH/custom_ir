@@ -137,14 +137,26 @@ fn parse_error_reply(text: &str) -> Option<String> {
 
 impl RspClient {
     pub fn connect(addr: &str, timeout: Duration) -> Result<Self, String> {
-        let mut addrs = addr
+        let addrs: Vec<_> = addr
             .to_socket_addrs()
-            .map_err(|e| format!("invalid GDB endpoint {addr:?}: {e}"))?;
-        let sock_addr = addrs
-            .next()
-            .ok_or_else(|| format!("GDB endpoint {addr:?} resolved to no address"))?;
-        let stream = TcpStream::connect_timeout(&sock_addr, timeout)
-            .map_err(|e| format!("connecting to GDB stub {addr}: {e}"))?;
+            .map_err(|e| format!("invalid GDB endpoint {addr:?}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("GDB endpoint {addr:?} resolved to no address"));
+        }
+        let mut last_err = String::new();
+        let mut connected = None;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let stream = connected
+            .ok_or_else(|| format!("connecting to GDB stub {addr}: {last_err}"))?;
         stream
             .set_nodelay(true)
             .map_err(|e| format!("set_nodelay failed: {e}"))?;
@@ -297,8 +309,12 @@ impl RspClient {
                     continue;
                 }
                 if b == b'%' {
-                    // Async notification packet (%...#xx): drain and skip safely.
+                    // Async notification packet (%...#xx): drain payload AND its 2-byte checksum.
                     let _ = self.read_until_checksum()?;
+                    let mut sum_hex = [0u8; 2];
+                    self.reader
+                        .read_exact(&mut sum_hex)
+                        .map_err(|e| format!("RSP notification checksum read failed: {e}"))?;
                     continue;
                 }
                 return Err(format!("unexpected byte {b:#04x} before RSP packet start"));
@@ -538,7 +554,7 @@ impl RspClient {
     pub fn qxfer_read(&mut self, object: &str, annex: &str) -> Result<Option<Vec<u8>>, String> {
         let mut out = Vec::new();
         let mut offset = 0usize;
-        let chunk_len = self.features.packet_size.saturating_sub(32).clamp(64, MAX_MEMORY_CHUNK);
+        let chunk_len = self.features.packet_size.saturating_sub(32).clamp(16, MAX_MEMORY_CHUNK);
         for _ in 0..MAX_XFER_CHUNKS {
             let cmd = format!("qXfer:{object}:read:{annex}:{offset:x},{chunk_len:x}");
             let raw = self.exchange(cmd.as_bytes())?;
@@ -550,7 +566,11 @@ impl RspClient {
                 };
             }
             if raw[0] == b'E' {
-                return Ok(None);
+                return if offset == 0 {
+                    Ok(None)
+                } else {
+                    Err(format!("qXfer:{object}:{annex} error mid-transfer at offset {offset:#x}"))
+                };
             }
             let prefix = raw[0];
             if prefix != b'm' && prefix != b'l' {
@@ -573,11 +593,13 @@ impl RspClient {
     }
 
     pub fn detach(&mut self) -> Result<(), String> {
+        let _ = self.set_timeout(Duration::from_millis(500));
         let _ = self.send_raw(b"D");
         Ok(())
     }
 
     pub fn kill(&mut self) -> Result<(), String> {
+        let _ = self.set_timeout(Duration::from_millis(500));
         let _ = self.send_raw(b"k");
         Ok(())
     }
@@ -624,12 +646,14 @@ pub fn parse_stop_reply(reply: &str) -> Result<StopReply, String> {
         });
     }
     if let Some(rest) = reply.strip_prefix('W') {
-        let code = i32::from_str_radix(rest.trim(), 16)
+        let code_str = rest.split(';').next().unwrap_or(rest).trim();
+        let code = i32::from_str_radix(code_str, 16)
             .map_err(|_| format!("invalid W exit code {reply:?}"))?;
         return Ok(StopReply::Exited(code));
     }
     if let Some(rest) = reply.strip_prefix('X') {
-        let sig = u8::from_str_radix(rest.trim(), 16)
+        let sig_str = rest.split(';').next().unwrap_or(rest).trim();
+        let sig = u8::from_str_radix(sig_str, 16)
             .map_err(|_| format!("invalid X signal {reply:?}"))?;
         return Ok(StopReply::Terminated(sig));
     }
@@ -662,7 +686,9 @@ mod tests {
             }
         );
         assert_eq!(parse_stop_reply("W00").expect("exit"), StopReply::Exited(0));
+        assert_eq!(parse_stop_reply("W07;process:1234").expect("mp exit"), StopReply::Exited(7));
         assert_eq!(parse_stop_reply("X09").expect("term"), StopReply::Terminated(9));
+        assert_eq!(parse_stop_reply("X0b;process:42").expect("mp term"), StopReply::Terminated(11));
         assert!(parse_stop_reply("T0").is_err());
         assert!(parse_stop_reply("E01").is_err());
     }

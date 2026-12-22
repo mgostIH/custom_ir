@@ -222,6 +222,9 @@ impl RegLayout {
                 }
             }
         }
+        if !regs.contains_key(&self.target.bank().pc) {
+            return Err("truncated GDB register packet: missing PC register".into());
+        }
         validate_regs(self.target, &regs).map_err(|e| e.to_string())?;
         Ok((regs, cpsr_or_flags))
     }
@@ -278,9 +281,10 @@ impl RegLayout {
             return Ok(None);
         };
         let enc = encode_bits(value, slot.byte_len, self.endian);
-        if let Some(dst) = raw.get_mut(slot.offset..slot.offset + slot.byte_len) {
-            dst.copy_from_slice(&enc);
-        }
+        let Some(dst) = raw.get_mut(slot.offset..slot.offset + slot.byte_len) else {
+            return Err(format!("GDB register packet truncated at {}", slot.name));
+        };
+        dst.copy_from_slice(&enc);
         Ok(Some((slot.gdb_regnum, enc)))
     }
 
@@ -457,5 +461,8 @@ mod tests {
         gba.encode_single(&mut gbuf, registers::gba::T, &t).expect("enc t");
         let (gdec, _) = gba.decode_bytes(&gbuf).expect("dec gba");
         assert_eq!(gdec[&registers::gba::T].low_u64(), 1);
+        assert!(x86.decode_bytes(&[]).is_err(), "truncated g packet must fail closed");
+        let mut short = vec![0u8; 4];
+        assert!(x86.encode_single(&mut short, registers::x86::RIP, &rip).is_err());
     }
 }

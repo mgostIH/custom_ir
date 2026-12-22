@@ -55,6 +55,11 @@ pub struct GdbMachine {
 
 type RawState = (Vec<u8>, BTreeMap<RegId, Bits>, Option<u64>, TargetAddr);
 
+enum ProbeOutcome {
+    Continued(TargetAddr),
+    Stopped(StopReport),
+}
+
 impl GdbMachine {
     pub fn new(client: RspClient, config: GdbConfig) -> Self {
         Self {
@@ -158,7 +163,8 @@ impl GdbMachine {
         loc: TargetAddr,
         regs: &BTreeMap<RegId, Bits>,
         steps: &mut u64,
-    ) -> Result<TargetAddr, RuntimeError> {
+        step_budget: Option<u64>,
+    ) -> Result<ProbeOutcome, RuntimeError> {
         let coord = match loc {
             TargetAddr::Module(c) => c,
             TargetAddr::External { context, addr } => Coord { context, addr },
@@ -179,6 +185,9 @@ impl GdbMachine {
                 self.push_event(probe_id, EventPayload::Hit { coord, regs: captured })?;
             }
             Trigger::Transfer { at, kind } => {
+                if let Some(limit) = step_budget && *steps >= limit {
+                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps)?));
+                }
                 let mut vptr = None;
                 let mut vptr_offset = None;
                 for proj in &spec.projections {
@@ -217,12 +226,20 @@ impl GdbMachine {
                 }
                 let rt_addr = self.static_to_runtime(at.addr).unwrap_or(at.addr);
                 let bp_kind = self.layout.sw_breakpoint_kind(at.context);
-                let _ = self.client.remove_sw_breakpoint(rt_addr, bp_kind);
+                self.client
+                    .remove_sw_breakpoint(rt_addr, bp_kind)
+                    .map_err(|_| RuntimeError::RemoteIo)?;
                 let step_reply = self.client.single_step();
                 *steps = steps.saturating_add(1);
-                let _ = self.client.set_sw_breakpoint(rt_addr, bp_kind);
+                let rearm = self.client.set_sw_breakpoint(rt_addr, bp_kind);
+                if rearm.is_err() && !matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+                    return Err(RuntimeError::RemoteIo);
+                }
                 match step_reply {
-                    Ok(StopReply::Signal { .. }) => {
+                    Ok(StopReply::Signal { thread, .. }) => {
+                        if let Some(tid) = thread {
+                            let _ = self.client.select_thread(&tid);
+                        }
                         let (_, after_regs, _, dst) = self.read_state()?;
                         after_loc = dst;
                         self.push_event(
@@ -239,27 +256,22 @@ impl GdbMachine {
                         self.emit_extra_projections(probe_id, spec, dst, &after_regs)?;
                     }
                     Ok(StopReply::Exited(code)) => {
-                        let stop = StopReport {
-                            location: loc,
-                            epoch: self.epoch,
-                            reason: StopReason::Exited(code),
-                            steps: *steps,
-                        };
-                        self.exited = Some(stop);
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps)?));
                     }
                     Ok(StopReply::Terminated(sig)) => {
-                        let stop = StopReport {
-                            location: loc,
-                            epoch: self.epoch,
-                            reason: StopReason::Fault(FaultKind::Signal(u32::from(sig))),
-                            steps: *steps,
-                        };
-                        self.exited = Some(stop);
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(
+                            loc,
+                            StopReason::Fault(FaultKind::Signal(u32::from(sig))),
+                            *steps,
+                        )?));
                     }
                     Err(_) => return Err(RuntimeError::RemoteIo),
                 }
             }
             Trigger::CallBoundary(at) => {
+                if let Some(limit) = step_budget && *steps >= limit {
+                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps)?));
+                }
                 let mut reg_vals = BTreeMap::new();
                 for proj in &spec.projections {
                     if let Projection::Regs(list) = proj {
@@ -272,23 +284,44 @@ impl GdbMachine {
                 }
                 let rt_addr = self.static_to_runtime(at.addr).unwrap_or(at.addr);
                 let bp_kind = self.layout.sw_breakpoint_kind(at.context);
-                let _ = self.client.remove_sw_breakpoint(rt_addr, bp_kind);
+                self.client
+                    .remove_sw_breakpoint(rt_addr, bp_kind)
+                    .map_err(|_| RuntimeError::RemoteIo)?;
                 let step_reply = self.client.single_step();
                 *steps = steps.saturating_add(1);
-                let _ = self.client.set_sw_breakpoint(rt_addr, bp_kind);
-                if let Ok(StopReply::Signal { .. }) = step_reply {
-                    let (_, _, _, dst) = self.read_state()?;
-                    after_loc = dst;
-                    self.push_event(
-                        probe_id,
-                        EventPayload::CallSample {
-                            site: *at,
-                            callee: dst,
-                            regs: reg_vals,
-                            return_reg: None,
-                            owner: None,
-                        },
-                    )?;
+                let rearm = self.client.set_sw_breakpoint(rt_addr, bp_kind);
+                if rearm.is_err() && !matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+                    return Err(RuntimeError::RemoteIo);
+                }
+                match step_reply {
+                    Ok(StopReply::Signal { thread, .. }) => {
+                        if let Some(tid) = thread {
+                            let _ = self.client.select_thread(&tid);
+                        }
+                        let (_, _, _, dst) = self.read_state()?;
+                        after_loc = dst;
+                        self.push_event(
+                            probe_id,
+                            EventPayload::CallSample {
+                                site: *at,
+                                callee: dst,
+                                regs: reg_vals,
+                                return_reg: None,
+                                owner: None,
+                            },
+                        )?;
+                    }
+                    Ok(StopReply::Exited(code)) => {
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps)?));
+                    }
+                    Ok(StopReply::Terminated(sig)) => {
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(
+                            loc,
+                            StopReason::Fault(FaultKind::Signal(u32::from(sig))),
+                            *steps,
+                        )?));
+                    }
+                    Err(_) => return Err(RuntimeError::RemoteIo),
                 }
             }
             Trigger::MemAccess { .. } => {
@@ -298,7 +331,7 @@ impl GdbMachine {
         if !matches!(spec.trigger, Trigger::Transfer { .. }) {
             self.emit_extra_projections(probe_id, spec, loc, regs)?;
         }
-        Ok(after_loc)
+        Ok(ProbeOutcome::Continued(after_loc))
     }
 
     fn emit_extra_projections(
@@ -362,10 +395,16 @@ impl GdbMachine {
             return Ok(None);
         };
         let bp_kind = self.probes[&hit_id.0].bp_kind;
-        let _ = self.client.remove_sw_breakpoint(runtime_pc, bp_kind);
-        let reply = self.client.single_step().map_err(|_| RuntimeError::RemoteIo)?;
+        self.client
+            .remove_sw_breakpoint(runtime_pc, bp_kind)
+            .map_err(|_| RuntimeError::RemoteIo)?;
+        let reply = self.client.single_step();
         *steps = steps.saturating_add(1);
-        let _ = self.client.set_sw_breakpoint(runtime_pc, bp_kind);
+        let rearm = self.client.set_sw_breakpoint(runtime_pc, bp_kind);
+        let reply = reply.map_err(|_| RuntimeError::RemoteIo)?;
+        if rearm.is_err() && !matches!(reply, StopReply::Exited(_) | StopReply::Terminated(_)) {
+            return Err(RuntimeError::RemoteIo);
+        }
         Ok(Some(reply))
     }
 
@@ -471,6 +510,9 @@ impl ObservableMachine for GdbMachine {
         let runtime_addr = self
             .static_to_runtime(coord.addr)
             .ok_or(RuntimeError::InvalidAddress(coord.addr))?;
+        if self.find_probe_at(runtime_addr).is_some() {
+            return Err(RuntimeError::InvalidProbe);
+        }
         let bp_kind = self.layout.sw_breakpoint_kind(coord.context);
         self.client
             .set_sw_breakpoint(runtime_addr, bp_kind)
@@ -512,13 +554,14 @@ impl ObservableMachine for GdbMachine {
                     TargetAddr::External { context, addr } => Coord { context, addr },
                 };
                 let mut mem = ir_protocol::MemoryMap::default();
-                if matches!(goal, ReturnGoal::Abi | ReturnGoal::StackSlot { .. }) {
-                    let sp_reg = self.contract.target.abi().stack_pointer;
-                    if let Some(sp) = regs.get(&sp_reg) {
-                        let ptr_bytes = u64::from(self.contract.target.profile().register_pointer_width().bits() / 8);
-                        if let Ok(word) = self.client.read_memory(sp.low_u64(), ptr_bytes as usize) {
-                            mem.insert(sp.low_u64(), word, true)?;
-                        }
+                let expanded = goal.source(self.contract.target)?;
+                if let ReturnGoal::StackSlot { sp, offset, width, .. } = expanded
+                    && let Some(sp_val) = regs.get(&sp)
+                {
+                    let slot_addr = sp_val.low_u64().wrapping_add_signed(offset);
+                    let slot_bytes = usize::from(width.bits() / 8);
+                    if let Ok(word) = self.client.read_memory(slot_addr, slot_bytes) {
+                        mem.insert(slot_addr, word, true)?;
                     }
                 }
                 let (ret_addr, _) = resolve_return(&self.contract, goal, coord, &mem, |r| {
@@ -527,10 +570,14 @@ impl ObservableMachine for GdbMachine {
                         .ok_or(RuntimeError::MissingRegister(r))
                 })?;
                 let kind = self.layout.sw_breakpoint_kind(ret_addr.context.0);
-                self.client
-                    .set_sw_breakpoint(ret_addr.pc, kind)
-                    .map_err(|_| RuntimeError::RemoteIo)?;
-                Some((ret_addr.pc, kind))
+                // Do not clobber an existing user probe at ret_pc.
+                let owns_bp = self.find_probe_at(ret_addr.pc).is_none();
+                if owns_bp {
+                    self.client
+                        .set_sw_breakpoint(ret_addr.pc, kind)
+                        .map_err(|_| RuntimeError::RemoteIo)?;
+                }
+                Some((ret_addr.pc, kind, owns_bp))
             }
             RunUntil::Steps(_) | RunUntil::Trigger(_) | RunUntil::Exit => None,
         };
@@ -538,7 +585,7 @@ impl ObservableMachine for GdbMachine {
         let result = (|| -> Result<StopReport, RuntimeError> {
             match until {
                 RunUntil::Steps(limit) => {
-                    for _ in 0..limit {
+                    while steps < limit {
                         let (_, _, _, loc) = self.read_state()?;
                         let pc_rt = match loc {
                             TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
@@ -576,9 +623,12 @@ impl ObservableMachine for GdbMachine {
                                 };
                                 if let Some(id) = self.find_probe_at(cur_rt) {
                                     let spec = self.probes[&id.0].spec.clone();
-                                    let after = self.emit_probe_events(id, &spec, cur_loc, &regs, &mut steps)?;
-                                    if spec.mode == ProbeMode::Break {
-                                        return self.finish_stop(after, StopReason::ProbeHit(id), steps);
+                                    match self.emit_probe_events(id, &spec, cur_loc, &regs, &mut steps, Some(limit))? {
+                                        ProbeOutcome::Stopped(stop) => return Ok(stop),
+                                        ProbeOutcome::Continued(after) if spec.mode == ProbeMode::Break => {
+                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps);
+                                        }
+                                        ProbeOutcome::Continued(_) => {}
                                     }
                                 } else if signal != 5 {
                                     return self.finish_stop(
@@ -604,25 +654,11 @@ impl ObservableMachine for GdbMachine {
                             TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
                             TargetAddr::External { addr, .. } => addr,
                         };
-                        if let Some(step_reply) = self.step_past_current_probe(cur_rt, &mut steps)?
-                            && !matches!(step_reply, StopReply::Signal { signal: 5, .. })
-                        {
-                            self.epoch.advance()?;
-                            return match step_reply {
-                                StopReply::Exited(c) => self.finish_stop(cur_loc, StopReason::Exited(c), steps),
-                                StopReply::Terminated(s) => self.finish_stop(
-                                    cur_loc,
-                                    StopReason::Fault(FaultKind::Signal(u32::from(s))),
-                                    steps,
-                                ),
-                                StopReply::Signal { signal, .. } => self.finish_stop(
-                                    cur_loc,
-                                    StopReason::Fault(FaultKind::Signal(u32::from(signal))),
-                                    steps,
-                                ),
-                            };
-                        }
-                        let reply = self.client.continue_run().map_err(|_| RuntimeError::RemoteIo)?;
+                        let reply = if let Some(step_reply) = self.step_past_current_probe(cur_rt, &mut steps)? {
+                            step_reply
+                        } else {
+                            self.client.continue_run().map_err(|_| RuntimeError::RemoteIo)?
+                        };
                         match reply {
                             StopReply::Exited(code) => {
                                 self.epoch.advance()?;
@@ -646,18 +682,22 @@ impl ObservableMachine for GdbMachine {
                                     TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
                                     TargetAddr::External { addr, .. } => addr,
                                 };
-                                if let Some((ret_pc, _)) = return_bp
+                                if let Some((ret_pc, _, _)) = return_bp
                                     && stop_rt == ret_pc
                                 {
                                     return self.finish_stop(stop_loc, StopReason::Returned(stop_loc), steps);
                                 }
                                 if let Some(id) = self.find_probe_at(stop_rt) {
                                     let spec = self.probes[&id.0].spec.clone();
-                                    let after = self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps)?;
-                                    if target_probe == Some(id) || spec.mode == ProbeMode::Break {
-                                        return self.finish_stop(after, StopReason::ProbeHit(id), steps);
+                                    match self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps, None)? {
+                                        ProbeOutcome::Stopped(stop) => return Ok(stop),
+                                        ProbeOutcome::Continued(after)
+                                            if target_probe == Some(id) || spec.mode == ProbeMode::Break =>
+                                        {
+                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps);
+                                        }
+                                        ProbeOutcome::Continued(_) => continue,
                                     }
-                                    continue;
                                 }
                                 if signal != 5 {
                                     return self.finish_stop(
@@ -678,7 +718,7 @@ impl ObservableMachine for GdbMachine {
             }
         })();
 
-        if let Some((ret_pc, kind)) = return_bp {
+        if let Some((ret_pc, kind, true)) = return_bp {
             let _ = self.client.remove_sw_breakpoint(ret_pc, kind);
         }
         result
@@ -692,16 +732,21 @@ impl ObservableMachine for GdbMachine {
 
 impl MutableMachine for GdbMachine {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
+        if !delta.inputs.is_empty() {
+            return Err(RuntimeError::UnsupportedCapability(Capability::Mutate));
+        }
         validate_regs(self.contract.target, &delta.regs)?;
         let (mut raw, _, _, _) = self.read_state()?;
         let mut modified = false;
         for (&reg, value) in &delta.regs {
-            if let Some((gdb_num, enc)) = self
+            let Some((gdb_num, enc)) = self
                 .layout
                 .encode_single(&mut raw, reg, value)
-                .map_err(|_| RuntimeError::InvalidAddress(0))?
-                && self.client.write_reg_raw(gdb_num, &enc).is_err()
-            {
+                .map_err(|_| RuntimeError::MissingRegister(reg))?
+            else {
+                return Err(RuntimeError::MissingRegister(reg));
+            };
+            if self.client.write_reg_raw(gdb_num, &enc).is_err() {
                 modified = true;
             }
         }

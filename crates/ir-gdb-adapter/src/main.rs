@@ -10,8 +10,9 @@ use std::{
 };
 
 use ir_gdb_adapter::{
-    AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient, attest::file_sha1,
-    attest_remote, xml::fetch_target_xml,
+    AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient,
+    attest::{attest_remote_file, open_and_sha1},
+    xml::fetch_target_xml,
 };
 use ir_protocol::{
     AbiId, BinaryFormat, ImageContract, ImageDigest, Isa, MachineTarget, TargetProfile,
@@ -100,10 +101,13 @@ fn run() -> Result<(), String> {
             "--runtime-base" => runtime_base = Some(parse_u64(&next()?, "runtime-base")?),
             "--expect-sha1" => expect_sha1 = Some(next()?),
             "--timeout-ms" => {
-                timeout_ms = next()?
+                let parsed = next()?
                     .parse::<u64>()
-                    .map_err(|_| "--timeout-ms expects integer")?
-                    .clamp(100, 60_000);
+                    .map_err(|_| "--timeout-ms expects integer")?;
+                if !(100..=60_000).contains(&parsed) {
+                    return Err(format!("--timeout-ms must be in 100..=60000 (got {parsed})"));
+                }
+                timeout_ms = parsed;
             }
             "--max-events" => {
                 max_events = next()?
@@ -127,7 +131,7 @@ fn run() -> Result<(), String> {
     let profile = TargetProfile::for_format(isa, format)
         .ok_or_else(|| format!("unsupported target combination isa={isa:?} format={format:?}"))?;
     let target = MachineTarget::bind(profile, abi).map_err(|e| e.to_string())?;
-    let (sha1, _) = file_sha1(&image)?;
+    let (mut image_file, sha1, _) = open_and_sha1(&image)?;
     if let Some(expected_hex) = expect_sha1 {
         let parsed: ImageDigest = expected_hex
             .parse()
@@ -143,8 +147,16 @@ fn run() -> Result<(), String> {
     let xml_regs = fetch_target_xml(&mut client).unwrap_or(None);
     let layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
 
-    // Mandatory remote executable-byte attestation BEFORE IRPB Hello.
-    let remote = attest_remote(&mut client, &image, sha1, static_base, runtime_base, &spans)?;
+    // Mandatory remote executable-byte attestation using the exact same fd BEFORE IRPB Hello.
+    let remote = attest_remote_file(
+        &mut client,
+        &mut image_file,
+        &image,
+        sha1,
+        static_base,
+        runtime_base,
+        &spans,
+    )?;
     let contract = ImageContract {
         target,
         sha1,

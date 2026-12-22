@@ -25,6 +25,13 @@ pub struct RemotePlacement {
 
 /// Compute SHA-1 of the bound local image file with a strict 512 MiB cap.
 pub fn file_sha1(path: &std::path::Path) -> Result<(ImageDigest, u64), String> {
+    let (file, digest, len) = open_and_sha1(path)?;
+    drop(file);
+    Ok((digest, len))
+}
+
+/// Open a regular image file once (bounded at 512 MiB) and return the fd with its SHA-1.
+pub fn open_and_sha1(path: &std::path::Path) -> Result<(File, ImageDigest, u64), String> {
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -41,13 +48,43 @@ pub fn file_sha1(path: &std::path::Path) -> Result<(ImageDigest, u64), String> {
     if buf.len() as u64 > MAX_IMAGE_BYTES {
         return Err(format!("{}: image exceeds 512 MiB limit", path.display()));
     }
-    Ok((ImageDigest(image_sha1(&buf)), buf.len() as u64))
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((f, ImageDigest(image_sha1(&buf)), buf.len() as u64))
 }
 
 /// Resolve runtime base and verify sampled executable bytes from the remote
 /// GDB stub against the bound local image file before answering IRPB `Hello`.
 pub fn attest_remote(
     client: &mut RspClient,
+    image_path: &std::path::Path,
+    expected_sha1: ImageDigest,
+    static_base: u64,
+    explicit_runtime_base: Option<u64>,
+    spans: &[AttestSpan],
+) -> Result<RemotePlacement, String> {
+    let (mut file, actual_sha1, _) = open_and_sha1(image_path)?;
+    if actual_sha1 != expected_sha1 {
+        return Err(format!(
+            "{}: image SHA-1 mismatch (expected {expected_sha1}, actual {actual_sha1})",
+            image_path.display()
+        ));
+    }
+    attest_remote_file(
+        client,
+        &mut file,
+        image_path,
+        expected_sha1,
+        static_base,
+        explicit_runtime_base,
+        spans,
+    )
+}
+
+/// Verify sampled executable bytes using an already-opened and SHA-1-checked image fd.
+pub fn attest_remote_file(
+    client: &mut RspClient,
+    file: &mut File,
     image_path: &std::path::Path,
     expected_sha1: ImageDigest,
     static_base: u64,
@@ -67,9 +104,12 @@ pub fn attest_remote(
         && let Ok(text) = std::str::from_utf8(&raw_xml)
         && let Ok(libs) = parse_libraries_xml(text)
     {
-        let image_name = image_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let image_name = image_path.file_name();
         for (i, lib) in libs.into_iter().enumerate() {
-            if lib_base.is_none() && !image_name.is_empty() && lib.name.ends_with(image_name) {
+            if lib_base.is_none()
+                && image_name.is_some()
+                && std::path::Path::new(&lib.name).file_name() == image_name
+            {
                 lib_base = Some(lib.segment_base);
             }
             if let Ok(span) = AddrSpan::new(lib.segment_base, 1) {
@@ -91,14 +131,13 @@ pub fn attest_remote(
     } else {
         None
     };
+    // Prefer qOffsets over libraries.xml basename matching for the main executable.
     let runtime_base = explicit_runtime_base
-        .or(lib_base)
         .or(qoffset_base)
+        .or(lib_base)
         .unwrap_or(static_base);
     let slide = runtime_base.wrapping_sub(static_base);
 
-    let mut file = File::open(image_path)
-        .map_err(|e| format!("opening bound image {}: {e}", image_path.display()))?;
     let mut mapping_spans = Vec::with_capacity(spans.len());
     for span in spans {
         if span.len == 0 {
@@ -108,21 +147,22 @@ pub fn attest_remote(
         let mapped = AddrSpan::new(runtime_va, span.len).map_err(|e| e.to_string())?;
         mapping_spans.push(mapped);
 
-        // Verify start (and tail when larger than one sample) against live stub memory.
+        // Verify head and tail (covering spans of 4097..=8192 bytes completely).
         let head_len = (span.len as usize).min(MAX_ATTEST_SAMPLE_BYTES);
-        verify_sample(client, &mut file, span.file_offset, runtime_va, head_len)?;
-        if span.len as usize > MAX_ATTEST_SAMPLE_BYTES * 2 {
-            let tail_off = span.len - MAX_ATTEST_SAMPLE_BYTES as u64;
+        verify_sample(client, file, span.file_offset, runtime_va, head_len)?;
+        if span.len as usize > MAX_ATTEST_SAMPLE_BYTES {
+            let tail_len = (span.len as usize - MAX_ATTEST_SAMPLE_BYTES).min(MAX_ATTEST_SAMPLE_BYTES);
+            let tail_off = span.len - tail_len as u64;
             verify_sample(
                 client,
-                &mut file,
+                file,
                 span.file_offset.checked_add(tail_off).ok_or("span file offset overflow")?,
                 runtime_va.checked_add(tail_off).ok_or("span runtime VA overflow")?,
-                MAX_ATTEST_SAMPLE_BYTES,
+                tail_len,
             )?;
         }
     }
-    // Keep only objects whose spans don't collide with the main image or each other.
+    // Fail closed if the main executable descriptor itself is invalid.
     let mut filtered_objects = Vec::new();
     let main_obj = LoadedObject {
         id: ObjectId(0),
@@ -131,7 +171,8 @@ pub fn attest_remote(
         spans: mapping_spans.clone(),
         name: image_path.file_name().and_then(|n| n.to_str()).map(str::to_string),
     };
-    let _ = ir_protocol::insert_loaded_object(&mut filtered_objects, main_obj);
+    ir_protocol::insert_loaded_object(&mut filtered_objects, main_obj)
+        .map_err(|e| format!("invalid main loaded object descriptor: {e}"))?;
     for mut obj in objects {
         obj.id = ObjectId(filtered_objects.len() as u32);
         let _ = ir_protocol::insert_loaded_object(&mut filtered_objects, obj);

@@ -361,18 +361,23 @@ impl SessionManager {
                     let bytes = image.target.as_analysis().bytes();
                     let placement = if image.elf.pie { PlacementRequest::at(0) } else { PlacementRequest::default() };
                     let admitted = ir_image::admit(ImageSource::Elf(bytes), placement, AdmissionPolicy::default()).map_err(|e| e.to_string())?;
-                    (super::gdb::GdbTarget::load_elf(image.path)?, admitted)
+                    let target = super::gdb::GdbTarget::from_elf_bytes(image.path, bytes.to_vec())?;
+                    (target, admitted)
                 } else if let Some(gba) = gba_rom {
                     let rom_bytes = ir_core::io::read_file(gba.path, GBA_MAX_ROM_BYTES as usize)
                         .map_err(|e| format!("{}: {e}", gba.path.display()))?;
+                    if rom_bytes.len() as u64 != gba.len || arch_common::image_sha1(&rom_bytes) != gba.sha1 {
+                        return Err(format!("{}: ROM changed since MCP startup; refusing to attach mismatched image", gba.path.display()));
+                    }
                     let admitted = ir_image::admit_cartridge(
-                        rom_bytes,
+                        rom_bytes.clone(),
                         gba.symbols.map(<[u8]>::to_vec),
                         PlacementRequest::default(),
                         AdmissionPolicy::AllowRawCartridge,
                     )
                     .map_err(|e| e.to_string())?;
-                    (super::gdb::GdbTarget::load_rom(gba.path)?, admitted)
+                    let target = super::gdb::GdbTarget::from_rom_bytes(gba.path, rom_bytes)?;
+                    (target, admitted)
                 } else {
                     return Err("GDB session requires --elf or --rom/--real with --allow-live-runtime at startup".into());
                 };

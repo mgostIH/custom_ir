@@ -23,16 +23,19 @@ N64 = _env_path('CUSTOM_IR_SM64_ROM')
 
 
 def targets(bench_dir, pe_dir, emerald_dir, sm64_rom):
-    return {
+    suite = {
         **{f'{image}::{symbol}': ('--elf', bench_dir / f'{image}.elf', '--symbol', symbol)
            for image, symbol in [('obf_medium', 'decode_rolling_string'), ('obf_hard', 'op_add_mba'),
                                  ('c_sys_easy', 'step_global_fsm'), ('abi_hard', 'caller_mixed_abis')]},
-        'sqlite3::sqlite3_strnicmp': ('--pe', pe_dir / 'sqlite3.dll', '--symbol', 'sqlite3_strnicmp'),
-        'libcocos2d::CCDirector::sharedDirector': ('--pe', pe_dir / 'libcocos2d.dll', '--symbol',
-                                                  '?sharedDirector@CCDirector@cocos2d@@SAPEAV12@XZ'),
         'SetGpuReg_ForcedBlank': ('--real', emerald_dir, '--symbol', 'SetGpuReg_ForcedBlank'),
         **{f'SM64::{pc}': ('--n64', sm64_rom, '--entry', pc) for pc in ('0x80249494', '0x80254f44')},
     }
+    if pe_dir is not None:
+        suite['sqlite3::sqlite3_strnicmp'] = ('--pe', pe_dir / 'sqlite3.dll', '--symbol', 'sqlite3_strnicmp')
+        suite['libcocos2d::CCDirector::sharedDirector'] = (
+            '--pe', pe_dir / 'libcocos2d.dll', '--symbol', '?sharedDirector@CCDirector@cocos2d@@SAPEAV12@XZ'
+        )
+    return suite
 
 
 # Preserve line boundaries through block comments; quoted previews are one
