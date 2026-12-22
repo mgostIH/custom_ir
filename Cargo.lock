@@ -1092,6 +1092,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-gdb-adapter"
+version = "0.1.0"
+dependencies = [
+ "ir-protocol",
+]
+
+[[package]]
 name = "ir-image"
 version = "0.1.0"
 dependencies = [

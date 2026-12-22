@@ -12,6 +12,8 @@ use crate::{format::Format, target::{BoundTarget, ExecutionPermission, Execution
 
 #[cfg(unix)]
 mod gba;
+#[cfg(unix)]
+mod gdb;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live;
 #[cfg(unix)]
@@ -75,6 +77,15 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
        custom-ir runtime diff-exec (--rom FILE | --real DIR) (--symbol NAME | --entry HEX [--arm | --thumb])
              [--boot-frames N] [--keys SPEC] [--state FILE] [--save FILE] [--force-entry]
              [--reg REG=VAL ...] [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--max-steps N] [--adapter PATH] [--format text|json]
+       custom-ir runtime probe --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
+             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--trace-out FILE]
+             [--max-events N] [--timeout-ms N] [--on-close detach|kill] [--adapter PATH] [--format text|json]
+       custom-ir runtime diverge --gdb HOST:PORT --gdb-b HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
+             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--max-events N] [--timeout-ms N]
+             [--on-close detach|kill] [--adapter PATH] [--format text|json]
+       custom-ir runtime diff-exec --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
+             (--symbol NAME | --entry HEX) [--runtime-base HEX] [--timeout-ms N]
+             [--on-close detach|kill] [--adapter PATH] [--format text|json]
 
 Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
 call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:w|rw].
@@ -299,6 +310,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     let mut diff_args = DiffArgs::default();
     let mut path = None;
     let mut rom_path: Option<PathBuf> = None;
+    let mut pe_path: Option<PathBuf> = None;
+    let mut n64_path: Option<PathBuf> = None;
+    let mut gdb_endpoint: Option<String> = None;
+    let mut gdb_endpoint_b: Option<String> = None;
+    let mut runtime_base: Option<u64> = None;
+    let mut on_close: Option<String> = None;
     let mut real_dir: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut state_path: Option<PathBuf> = None;
@@ -344,6 +361,23 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
         let mut value = || args.next_if(|s| crate::image_bytes::is_value(s)).ok_or_else(|| format!("{flag} requires a value"));
         match flag.as_str() {
             "--elf" => one(&mut path, value()?, &flag)?,
+            "--pe" => one(&mut pe_path, value()?.into(), &flag)?,
+            "--n64" => one(&mut n64_path, value()?.into(), &flag)?,
+            "--gdb" => one(&mut gdb_endpoint, value()?, &flag)?,
+            "--gdb-b" if command == "diverge" => one(&mut gdb_endpoint_b, value()?, &flag)?,
+            "--runtime-base" => {
+                let raw = value()?;
+                let rb = ir_index::overlay::parse_address(&raw)
+                    .ok_or_else(|| format!("--runtime-base expects hex address, got {raw:?}"))?;
+                one(&mut runtime_base, rb, &flag)?;
+            }
+            "--on-close" => {
+                let mode = value()?;
+                if mode != "detach" && mode != "kill" {
+                    return Err("--on-close expects detach or kill".into());
+                }
+                one(&mut on_close, mode, &flag)?;
+            }
             "--rom" => one(&mut rom_path, value()?.into(), &flag)?,
             "--real" => one(&mut real_dir, value()?.into(), &flag)?,
             "--save" => one(&mut save_path, value()?.into(), &flag)?,
@@ -384,6 +418,44 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             "--stack-bytes" if !observing => one(&mut diff_args.stack_bytes, count(&value()?, &flag)?, &flag)?,
             "--chase-depth" if !observing => one(&mut diff_args.chase_depth, count(&value()?, &flag)?, &flag)?,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+        }
+    }
+    if let Some(endpoint) = gdb_endpoint {
+        #[cfg(not(unix))]
+        return Err("GDB runtime requires a Unix host".into());
+        #[cfg(unix)]
+        {
+            let target = match (path.as_deref(), pe_path.as_deref(), n64_path.as_deref(), rom_path.as_deref()) {
+                (Some(p), None, None, None) => gdb::GdbTarget::load_elf(Path::new(p))?,
+                (None, Some(p), None, None) => gdb::GdbTarget::load_pe(p)?,
+                (None, None, Some(p), None) => gdb::GdbTarget::load_n64(p)?,
+                (None, None, None, Some(p)) => gdb::GdbTarget::load_rom(p)?,
+                _ => return Err("runtime --gdb requires exactly one of --elf, --pe, --n64, or --rom".into()),
+            };
+            let gdb_args = gdb::GdbRunArgs {
+                endpoint,
+                runtime_base,
+                timeout_ms: gba_timeout_ms,
+                on_close: on_close.unwrap_or_else(|| "detach".into()),
+                adapter,
+            };
+            let mut index = index.map(WorkspaceSession::open).transpose()?;
+            let format = format.unwrap_or(Format::Text);
+            return match command.as_str() {
+                "probe" => gdb::run_probe(&target, &gdb_args, index.as_mut(), observe, trace_out.as_deref(), format, out)
+                    .map(|()| ExitCode::SUCCESS),
+                "diverge" => {
+                    let ep_b = gdb_endpoint_b.ok_or("runtime diverge --gdb requires --gdb-b HOST:PORT")?;
+                    gdb::run_diverge(&target, &gdb_args, index.as_mut(), observe, &ep_b, format, out)
+                        .map(|()| ExitCode::SUCCESS)
+                }
+                "diff-exec" => {
+                    let sel = diff_args.symbol.or(diff_args.entry)
+                        .ok_or("runtime diff-exec --gdb requires --symbol or --entry")?;
+                    gdb::run_return_check(&target, &gdb_args, &sel, format, out)
+                }
+                _ => Err(format!("unknown runtime command {command}")),
+            };
         }
     }
     if rom_path.is_some() || real_dir.is_some() {

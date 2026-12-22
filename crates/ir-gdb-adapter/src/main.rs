@@ -1,0 +1,178 @@
+//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v6 on stdio.
+#![forbid(unsafe_code)]
+
+use std::{
+    env,
+    io::{BufReader, BufWriter, stdin, stdout},
+    path::PathBuf,
+    process::ExitCode,
+    time::Duration,
+};
+
+use ir_gdb_adapter::{
+    AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient, attest::file_sha1,
+    attest_remote, xml::fetch_target_xml,
+};
+use ir_protocol::{
+    AbiId, BinaryFormat, ImageContract, ImageDigest, Isa, MachineTarget, TargetProfile,
+    transport::{CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable},
+};
+
+const USAGE: &str = "\
+Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VADDR:LEN [...]
+                      [--isa x86_64|mips|gba] [--abi sysv|win64|o32|aapcs]
+                      [--format elf|pe|n64|gba] [--static-base HEX] [--runtime-base HEX]
+                      [--expect-sha1 HEX] [--timeout-ms N] [--max-events N]
+                      [--on-close detach|kill]";
+
+fn parse_u64(s: &str, name: &str) -> Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex {name}: {s:?}"))
+    } else {
+        s.parse().map_err(|_| format!("invalid {name}: {s:?}"))
+    }
+}
+
+fn parse_span(s: &str) -> Result<AttestSpan, String> {
+    let mut parts = s.split(':');
+    let (Some(off), Some(va), Some(len), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("invalid --exec-span {s:?}; expected FILE_OFF:STATIC_VA:LEN"));
+    };
+    Ok(AttestSpan {
+        file_offset: parse_u64(off, "file_offset")?,
+        static_va: parse_u64(va, "static_va")?,
+        len: parse_u64(len, "len")?,
+    })
+}
+
+fn run() -> Result<(), String> {
+    let mut connect = None;
+    let mut image = None;
+    let mut isa = Isa::X86_64;
+    let mut abi = AbiId::SysV;
+    let mut format = BinaryFormat::Elf;
+    let mut static_base = 0u64;
+    let mut runtime_base = None;
+    let mut expect_sha1: Option<String> = None;
+    let mut timeout_ms = 5000u64;
+    let mut max_events = 4096usize;
+    let mut close_mode = CloseMode::Detach;
+    let mut spans = Vec::new();
+
+    let mut args = env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let mut next = || args.next().ok_or_else(|| format!("{flag} requires a value"));
+        match flag.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--connect" => connect = Some(next()?),
+            "--image" => image = Some(PathBuf::from(next()?)),
+            "--exec-span" => spans.push(parse_span(&next()?)?),
+            "--isa" => {
+                isa = match next()?.as_str() {
+                    "x86_64" | "x86" => Isa::X86_64,
+                    "mips" | "mips_o32" => Isa::MipsO32,
+                    "gba" | "arm" => Isa::Gba,
+                    other => return Err(format!("unsupported --isa {other:?}")),
+                };
+            }
+            "--abi" => {
+                abi = match next()?.as_str() {
+                    "sysv" => AbiId::SysV,
+                    "win64" => AbiId::Win64,
+                    "o32" => AbiId::O32,
+                    "aapcs" => AbiId::Aapcs,
+                    other => return Err(format!("unsupported --abi {other:?}")),
+                };
+            }
+            "--format" => {
+                format = match next()?.as_str() {
+                    "elf" => BinaryFormat::Elf,
+                    "pe" => BinaryFormat::Pe,
+                    "n64" => BinaryFormat::N64,
+                    "gba" => BinaryFormat::GbaRom,
+                    other => return Err(format!("unsupported --format {other:?}")),
+                };
+            }
+            "--static-base" => static_base = parse_u64(&next()?, "static-base")?,
+            "--runtime-base" => runtime_base = Some(parse_u64(&next()?, "runtime-base")?),
+            "--expect-sha1" => expect_sha1 = Some(next()?),
+            "--timeout-ms" => {
+                timeout_ms = next()?
+                    .parse::<u64>()
+                    .map_err(|_| "--timeout-ms expects integer")?
+                    .clamp(100, 60_000);
+            }
+            "--max-events" => {
+                max_events = next()?
+                    .parse::<usize>()
+                    .map_err(|_| "--max-events expects integer")?
+                    .clamp(1, 65_536);
+            }
+            "--on-close" => {
+                close_mode = match next()?.as_str() {
+                    "detach" => CloseMode::Detach,
+                    "kill" => CloseMode::Kill,
+                    other => return Err(format!("invalid --on-close {other:?}; expected detach or kill")),
+                };
+            }
+            other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
+        }
+    }
+
+    let connect = connect.ok_or("ir-gdb-adapter requires --connect HOST:PORT")?;
+    let image = image.ok_or("ir-gdb-adapter requires --image PATH")?;
+    let profile = TargetProfile::for_format(isa, format)
+        .ok_or_else(|| format!("unsupported target combination isa={isa:?} format={format:?}"))?;
+    let target = MachineTarget::bind(profile, abi).map_err(|e| e.to_string())?;
+    let (sha1, _) = file_sha1(&image)?;
+    if let Some(expected_hex) = expect_sha1 {
+        let parsed: ImageDigest = expected_hex
+            .parse()
+            .map_err(|e: ir_protocol::RuntimeError| e.to_string())?;
+        if parsed != sha1 {
+            return Err(format!(
+                "bound image SHA-1 mismatch: expected {parsed}, actual {sha1}"
+            ));
+        }
+    }
+
+    let mut client = RspClient::connect(&connect, Duration::from_millis(timeout_ms))?;
+    let xml_regs = fetch_target_xml(&mut client).unwrap_or(None);
+    let layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
+
+    // Mandatory remote executable-byte attestation BEFORE IRPB Hello.
+    let remote = attest_remote(&mut client, &image, sha1, static_base, runtime_base, &spans)?;
+    let contract = ImageContract {
+        target,
+        sha1,
+        placement: remote.placement,
+    };
+    let mut machine = GdbMachine::new(
+        client,
+        GdbConfig {
+            contract,
+            objects: remote.objects,
+            layout,
+            max_events,
+            close_mode,
+        },
+    );
+    let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE)
+        .map_err(|e| ir_protocol::RuntimeError::from(e).to_string())?;
+    let reader = BufReader::new(stdin().lock());
+    let writer = BufWriter::new(stdout().lock());
+    serve_mutable(reader, writer, &mut machine, caps).map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ir-gdb-adapter: {err}");
+            ExitCode::from(1)
+        }
+    }
+}

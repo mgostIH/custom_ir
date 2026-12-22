@@ -25,11 +25,13 @@ ADAPTER_WORKSPACE_CLOSURE = {
     "ir-protocol": frozenset({"arch-common", "ir-core"}),
     "ir-linux-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
     "ir-mgba-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
+    "ir-gdb-adapter": frozenset({"ir-protocol", "arch-common", "ir-core"}),
 }
 DIRECT_NORMAL_ALLOWLIST = {
     "ir-protocol": frozenset({"arch-common", "ir-core"}),
     "ir-linux-adapter": frozenset({"ir-protocol"}),
     "ir-mgba-adapter": frozenset({"ir-protocol"}),
+    "ir-gdb-adapter": frozenset({"ir-protocol"}),
 }
 # Query/report/index consumers must stay unconditionally free of SAT solvers and Cranelift JIT code.
 QUERY_ONLY_FORBIDDEN = frozenset({"ir-sat", "sat-smt", "sat-cdcl", "ir-cranelift"})
@@ -795,6 +797,7 @@ def check_query_only_graphs(root: Path, present: set[str]) -> None:
         ("ir-protocol", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-linux-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-mgba-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
+        ("ir-gdb-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-sat", ["--all-features"], frozenset({"ir-workbench"}), frozenset()),
     )
     for crate, extra, forbidden_set, required_set in checks:

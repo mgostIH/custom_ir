@@ -72,6 +72,7 @@ fn is_fatal_transport_error(err: &RuntimeError) -> bool {
 pub(crate) enum Backend {
     Linux,
     Gba,
+    Gdb,
 }
 
 impl Backend {
@@ -79,6 +80,7 @@ impl Backend {
         match self {
             Self::Linux => "linux",
             Self::Gba => "gba",
+            Self::Gdb => "gdb",
         }
     }
 }
@@ -233,10 +235,11 @@ impl SessionManager {
         let backend = match request.backend.as_deref() {
             Some("linux") => Backend::Linux,
             Some("gba") => Backend::Gba,
+            Some("gdb") => Backend::Gdb,
             None if linux.is_some() => Backend::Linux,
             None if gba_rom.is_some() => Backend::Gba,
             None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
-            Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux or gba")),
+            Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux, gba, or gdb")),
         };
         let mut gba_scope = None;
         let (process, op_timeout, image) = match backend {
@@ -334,6 +337,48 @@ impl SessionManager {
                     AdmissionPolicy::AllowRawCartridge,
                 )
                 .map_err(|e| e.to_string())?;
+                let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
+                (proc, op_timeout, admitted)
+            }
+            Backend::Gdb => {
+                let endpoint = request
+                    .gdb_endpoint
+                    .as_deref()
+                    .ok_or("GDB session requires gdb_endpoint (e.g. 127.0.0.1:1234)")?;
+                if !super::gdb::is_loopback_endpoint(endpoint) {
+                    return Err(format!("MCP GDB backend accepts loopback endpoints only (got {endpoint:?})"));
+                }
+                let runtime_base = request
+                    .runtime_base
+                    .as_deref()
+                    .map(|s| parse_u64(s, "runtime_base"))
+                    .transpose()?;
+                let max_events = bounded(request.max_events.map(|n| n as u64), 1024, MAX_EVENTS as u64, "max_events")? as usize;
+                let timeout_ms = bounded(request.timeout_ms, super::gdb::DEFAULT_GDB_TIMEOUT_MS, super::gdb::MAX_GDB_TIMEOUT_MS, "timeout_ms")?;
+                let op_timeout = Duration::from_millis(timeout_ms);
+                let deadline = Instant::now() + op_timeout;
+                let (gdb_target, admitted) = if let Some(image) = linux {
+                    let bytes = image.target.as_analysis().bytes();
+                    let placement = if image.elf.pie { PlacementRequest::at(0) } else { PlacementRequest::default() };
+                    let admitted = ir_image::admit(ImageSource::Elf(bytes), placement, AdmissionPolicy::default()).map_err(|e| e.to_string())?;
+                    (super::gdb::GdbTarget::load_elf(image.path)?, admitted)
+                } else if let Some(gba) = gba_rom {
+                    let rom_bytes = ir_core::io::read_file(gba.path, GBA_MAX_ROM_BYTES as usize)
+                        .map_err(|e| format!("{}: {e}", gba.path.display()))?;
+                    let admitted = ir_image::admit_cartridge(
+                        rom_bytes,
+                        gba.symbols.map(<[u8]>::to_vec),
+                        PlacementRequest::default(),
+                        AdmissionPolicy::AllowRawCartridge,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (super::gdb::GdbTarget::load_rom(gba.path)?, admitted)
+                } else {
+                    return Err("GDB session requires --elf or --rom/--real with --allow-live-runtime at startup".into());
+                };
+                let expected = gdb_target.expected_contract()?;
+                let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", None)?;
+                let cmd = gdb_target.command(&adapter, endpoint, runtime_base, timeout_ms, max_events, "detach");
                 let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
                 (proc, op_timeout, admitted)
             }
@@ -823,6 +868,10 @@ pub(crate) struct StartRequest {
     pub boot_frames: Option<u32>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub gdb_endpoint: Option<String>,
+    #[serde(default)]
+    pub runtime_base: Option<String>,
 }
 
 #[derive(Deserialize)]

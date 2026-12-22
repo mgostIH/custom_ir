@@ -651,12 +651,13 @@ pub(super) fn proof_compare(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable (--elf for linux, --rom/--real for gba) and default colocated adapter.",
-        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000)}),
+    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v6 using the startup-bound executable (--elf for linux/gdb, --rom/--real for gba/gdb) and default colocated adapter. The gdb backend accepts loopback endpoints (127.0.0.1:<port> / [::1]:<port>) only.",
+        json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
         {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}}},
-        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}}}
+        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}}},
+        {"if": {"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}, "required": ["gdb_endpoint"]}}
     ]);
     def
 }

@@ -1,0 +1,11 @@
+[package]
+name = "ir-gdb-adapter"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ir-protocol = { path = "../ir-protocol" }
+
+[lints]
+workspace = true

@@ -1,0 +1,461 @@
+//! Architecture register layout mapping between GDB RSP packets and IRPB v6.
+use std::collections::BTreeMap;
+
+use ir_protocol::{Bits, Endian, Isa, MachineTarget, RegId, Width, registers, validate_regs};
+
+use crate::xml::XmlReg;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegSlot {
+    pub gdb_regnum: usize,
+    pub offset: usize,
+    pub byte_len: usize,
+    pub name: String,
+    pub ir_reg: Option<RegId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegLayout {
+    pub target: MachineTarget,
+    pub endian: Endian,
+    pub slots: Vec<RegSlot>,
+    pub packet_bytes: usize,
+}
+
+impl RegLayout {
+    pub fn from_target_and_xml(target: MachineTarget, xml_regs: Option<&[XmlReg]>) -> Result<Self, String> {
+        let layout = match xml_regs {
+            Some(regs) if !regs.is_empty() => Self::from_xml(target, regs)?,
+            _ => Self::canonical(target),
+        };
+        Ok(layout)
+    }
+
+    pub fn canonical(target: MachineTarget) -> Self {
+        match target.profile().isa() {
+            Isa::X86_64 => Self::canonical_x86_64(target),
+            Isa::MipsO32 => Self::canonical_mips_be32(target),
+            Isa::Gba => Self::canonical_gba(target),
+        }
+    }
+
+    fn canonical_x86_64(target: MachineTarget) -> Self {
+        // GDB standard x86-64 core layout: 16 GPRs (8B), rip (8B), eflags (4B), segments (6*4B).
+        let names = [
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "eflags", "cs", "ss", "ds", "es", "fs", "gs",
+        ];
+        let mut slots = Vec::new();
+        let mut offset = 0usize;
+        for (i, &name) in names.iter().enumerate() {
+            let byte_len = if i <= 16 { 8 } else { 4 };
+            let ir_reg = map_x86_name(name);
+            slots.push(RegSlot {
+                gdb_regnum: i,
+                offset,
+                byte_len,
+                name: name.to_string(),
+                ir_reg,
+            });
+            offset += byte_len;
+        }
+        Self {
+            target,
+            endian: Endian::Little,
+            slots,
+            packet_bytes: offset,
+        }
+    }
+
+    fn canonical_mips_be32(target: MachineTarget) -> Self {
+        // QEMU/GDB O32 big-endian layout: 32 GPRs, sr, lo, hi, bad, cause, pc (each 4B).
+        let mut slots = Vec::new();
+        let mut offset = 0usize;
+        for i in 0..32usize {
+            slots.push(RegSlot {
+                gdb_regnum: i,
+                offset,
+                byte_len: 4,
+                name: format!("r{i}"),
+                ir_reg: Some(RegId(i as u16)),
+            });
+            offset += 4;
+        }
+        for (idx, name, ir_reg) in [
+            (32, "sr", None),
+            (33, "lo", Some(RegId(33))),
+            (34, "hi", Some(RegId(32))),
+            (35, "bad", None),
+            (36, "cause", None),
+            (37, "pc", Some(RegId(34))),
+        ] {
+            slots.push(RegSlot {
+                gdb_regnum: idx,
+                offset,
+                byte_len: 4,
+                name: name.to_string(),
+                ir_reg,
+            });
+            offset += 4;
+        }
+        Self {
+            target,
+            endian: Endian::Big,
+            slots,
+            packet_bytes: offset,
+        }
+    }
+
+    fn canonical_gba(target: MachineTarget) -> Self {
+        let mut slots = Vec::new();
+        let mut offset = 0usize;
+        for i in 0..16usize {
+            slots.push(RegSlot {
+                gdb_regnum: i,
+                offset,
+                byte_len: 4,
+                name: format!("r{i}"),
+                ir_reg: Some(RegId(i as u16)),
+            });
+            offset += 4;
+        }
+        // Standard ARM stub places cpsr at slot 25 after 8x12-byte FPA regs + fps (4B).
+        offset += 8 * 12 + 4;
+        slots.push(RegSlot {
+            gdb_regnum: 25,
+            offset,
+            byte_len: 4,
+            name: "cpsr".into(),
+            ir_reg: None,
+        });
+        offset += 4;
+        Self {
+            target,
+            endian: Endian::Little,
+            slots,
+            packet_bytes: offset,
+        }
+    }
+
+    fn from_xml(target: MachineTarget, xml_regs: &[XmlReg]) -> Result<Self, String> {
+        let mut ordered = xml_regs.to_vec();
+        ordered.sort_by_key(|r| r.regnum);
+        let mut slots = Vec::with_capacity(ordered.len());
+        let mut offset = 0usize;
+        for r in ordered {
+            let byte_len = usize::from(r.bitsize).div_ceil(8);
+            let ir_reg = match target.profile().isa() {
+                Isa::X86_64 => map_x86_name(&r.name),
+                Isa::MipsO32 => map_mips_name(&r.name, r.regnum),
+                Isa::Gba => map_gba_name(&r.name),
+            };
+            slots.push(RegSlot {
+                gdb_regnum: r.regnum,
+                offset,
+                byte_len,
+                name: r.name,
+                ir_reg,
+            });
+            offset += byte_len;
+        }
+        Ok(Self {
+            target,
+            endian: target.profile().endian(),
+            slots,
+            packet_bytes: offset,
+        })
+    }
+
+    pub fn slot_for_ir(&self, reg: RegId) -> Option<&RegSlot> {
+        self.slots.iter().find(|s| s.ir_reg == Some(reg))
+    }
+
+    pub fn slot_for_name(&self, name: &str) -> Option<&RegSlot> {
+        self.slots.iter().find(|s| s.name == name)
+    }
+
+    pub fn decode_bytes(&self, raw: &[u8]) -> Result<(BTreeMap<RegId, Bits>, Option<u64>), String> {
+        let mut regs = BTreeMap::new();
+        let mut cpsr_or_flags = None;
+        let isa = self.target.profile().isa();
+        for slot in &self.slots {
+            let Some(slice) = raw.get(slot.offset..slot.offset + slot.byte_len) else {
+                continue;
+            };
+            match isa {
+                Isa::X86_64 => {
+                    if slot.name == "eflags" || slot.name == "rflags" {
+                        let v = decode_u64(slice, self.endian);
+                        cpsr_or_flags = Some(v);
+                        regs.insert(registers::x86::RFLAGS, Bits::from_u64(Width::B64, v));
+                        for &(freg, bit) in &registers::x86::FLAGS {
+                            regs.insert(freg, Bits::from_u64(Width::B1, (v >> bit) & 1));
+                        }
+                    } else if let Some(reg) = slot.ir_reg
+                        && let Some(width) = self.target.bank().width(reg)
+                    {
+                        regs.insert(reg, decode_bits(slice, width, self.endian, false));
+                    }
+                }
+                Isa::MipsO32 => {
+                    if let Some(reg) = slot.ir_reg
+                        && let Some(width) = self.target.bank().width(reg)
+                    {
+                        let sext32 = slot.byte_len == 4 && width == Width::B64;
+                        regs.insert(reg, decode_bits(slice, width, self.endian, sext32));
+                    }
+                }
+                Isa::Gba => {
+                    if slot.name == "cpsr" {
+                        let v = decode_u64(slice, self.endian);
+                        cpsr_or_flags = Some(v);
+                        regs.insert(RegId(16), Bits::from_u64(Width::B1, (v >> 31) & 1)); // N
+                        regs.insert(RegId(17), Bits::from_u64(Width::B1, (v >> 30) & 1)); // Z
+                        regs.insert(RegId(18), Bits::from_u64(Width::B1, (v >> 29) & 1)); // C
+                        regs.insert(RegId(19), Bits::from_u64(Width::B1, (v >> 28) & 1)); // V
+                        regs.insert(registers::gba::T, Bits::from_u64(Width::B1, (v >> 5) & 1)); // T
+                    } else if let Some(reg) = slot.ir_reg
+                        && let Some(width) = self.target.bank().width(reg)
+                    {
+                        regs.insert(reg, decode_bits(slice, width, self.endian, false));
+                    }
+                }
+            }
+        }
+        validate_regs(self.target, &regs).map_err(|e| e.to_string())?;
+        Ok((regs, cpsr_or_flags))
+    }
+
+    pub fn encode_single(&self, raw: &mut [u8], reg: RegId, value: &Bits) -> Result<Option<(usize, Vec<u8>)>, String> {
+        let isa = self.target.profile().isa();
+        if isa == Isa::X86_64 && (reg == registers::x86::RFLAGS || registers::x86::FLAGS.iter().any(|&(f, _)| f == reg)) {
+            let Some(slot) = self.slot_for_name("eflags").or_else(|| self.slot_for_name("rflags")) else {
+                return Err("GDB register layout missing eflags/rflags".into());
+            };
+            let Some(cur_slice) = raw.get(slot.offset..slot.offset + slot.byte_len) else {
+                return Err("GDB register packet truncated at eflags".into());
+            };
+            let mut flags = decode_u64(cur_slice, self.endian);
+            if reg == registers::x86::RFLAGS {
+                flags = value.low_u64();
+            } else if let Some(&(_, bit)) = registers::x86::FLAGS.iter().find(|&&(f, _)| f == reg) {
+                if value.low_u64() != 0 {
+                    flags |= 1u64 << bit;
+                } else {
+                    flags &= !(1u64 << bit);
+                }
+            }
+            let enc = encode_u64(flags, slot.byte_len, self.endian);
+            raw[slot.offset..slot.offset + slot.byte_len].copy_from_slice(&enc);
+            return Ok(Some((slot.gdb_regnum, enc)));
+        }
+        if isa == Isa::Gba && matches!(reg.0, 16..=20) {
+            let Some(slot) = self.slot_for_name("cpsr") else {
+                return Err("GDB register layout missing cpsr".into());
+            };
+            let Some(cur_slice) = raw.get(slot.offset..slot.offset + slot.byte_len) else {
+                return Err("GDB register packet truncated at cpsr".into());
+            };
+            let mut cpsr = decode_u64(cur_slice, self.endian);
+            let bit = match reg.0 {
+                16 => 31,
+                17 => 30,
+                18 => 29,
+                19 => 28,
+                20 => 5,
+                _ => unreachable!(),
+            };
+            if value.low_u64() != 0 {
+                cpsr |= 1u64 << bit;
+            } else {
+                cpsr &= !(1u64 << bit);
+            }
+            let enc = encode_u64(cpsr, slot.byte_len, self.endian);
+            raw[slot.offset..slot.offset + slot.byte_len].copy_from_slice(&enc);
+            return Ok(Some((slot.gdb_regnum, enc)));
+        }
+        let Some(slot) = self.slot_for_ir(reg) else {
+            return Ok(None);
+        };
+        let enc = encode_bits(value, slot.byte_len, self.endian);
+        if let Some(dst) = raw.get_mut(slot.offset..slot.offset + slot.byte_len) {
+            dst.copy_from_slice(&enc);
+        }
+        Ok(Some((slot.gdb_regnum, enc)))
+    }
+
+    pub fn sw_breakpoint_kind(&self, context: u32) -> u32 {
+        match self.target.profile().isa() {
+            Isa::X86_64 => 1,
+            Isa::MipsO32 => 4,
+            Isa::Gba => {
+                if context == 1 {
+                    2
+                } else {
+                    4
+                }
+            }
+        }
+    }
+}
+
+fn map_x86_name(name: &str) -> Option<RegId> {
+    match name {
+        "rax" => Some(RegId(0)),
+        "rcx" => Some(RegId(1)),
+        "rdx" => Some(RegId(2)),
+        "rbx" => Some(RegId(3)),
+        "rsp" => Some(RegId(4)),
+        "rbp" => Some(RegId(5)),
+        "rsi" => Some(RegId(6)),
+        "rdi" => Some(RegId(7)),
+        "r8" => Some(RegId(8)),
+        "r9" => Some(RegId(9)),
+        "r10" => Some(RegId(10)),
+        "r11" => Some(RegId(11)),
+        "r12" => Some(RegId(12)),
+        "r13" => Some(RegId(13)),
+        "r14" => Some(RegId(14)),
+        "r15" => Some(RegId(15)),
+        "rip" => Some(registers::x86::RIP),
+        "mxcsr" => Some(registers::x86::MXCSR),
+        "fs_base" => Some(registers::x86::FS_BASE),
+        "gs_base" => Some(registers::x86::GS_BASE),
+        "eflags" | "rflags" => Some(registers::x86::RFLAGS),
+        _ => name
+            .strip_prefix("xmm")
+            .and_then(|n| n.parse::<u16>().ok())
+            .filter(|&n| n < 16)
+            .map(|n| RegId(32 + n)),
+    }
+}
+
+fn map_mips_name(name: &str, regnum: usize) -> Option<RegId> {
+    if regnum < 32 {
+        return Some(RegId(regnum as u16));
+    }
+    match name {
+        "hi" => Some(RegId(32)),
+        "lo" => Some(RegId(33)),
+        "pc" => Some(RegId(34)),
+        "fcsr" | "fcr31" => Some(RegId(67)),
+        _ => {
+            if let Some(n) = name.strip_prefix('f').and_then(|s| s.parse::<u16>().ok())
+                && n < 32
+            {
+                return Some(RegId(35 + n));
+            }
+            if let Some(n) = name.strip_prefix('r').and_then(|s| s.parse::<u16>().ok())
+                && n < 32
+            {
+                return Some(RegId(n));
+            }
+            None
+        }
+    }
+}
+
+fn map_gba_name(name: &str) -> Option<RegId> {
+    match name {
+        "sp" => Some(registers::gba::SP),
+        "lr" => Some(registers::gba::LR),
+        "pc" => Some(registers::gba::PC),
+        _ => name
+            .strip_prefix('r')
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&n| n < 16)
+            .map(RegId),
+    }
+}
+
+fn decode_u64(slice: &[u8], endian: Endian) -> u64 {
+    let mut buf = [0u8; 8];
+    match endian {
+        Endian::Little => {
+            let n = slice.len().min(8);
+            buf[..n].copy_from_slice(&slice[..n]);
+            u64::from_le_bytes(buf)
+        }
+        Endian::Big => {
+            let n = slice.len().min(8);
+            buf[8 - n..].copy_from_slice(&slice[slice.len() - n..]);
+            u64::from_be_bytes(buf)
+        }
+    }
+}
+
+fn decode_bits(slice: &[u8], width: Width, endian: Endian, sext32: bool) -> Bits {
+    if width.bits() <= 64 {
+        let raw = decode_u64(slice, endian);
+        let val = if sext32 {
+            (raw as u32 as i32 as i64) as u64
+        } else {
+            raw
+        };
+        return Bits::from_u64(width, val);
+    }
+    match endian {
+        Endian::Little => Bits::from_le_bytes(width, slice),
+        Endian::Big => Bits::from_be_bytes(width, slice),
+    }
+}
+
+fn encode_u64(value: u64, byte_len: usize, endian: Endian) -> Vec<u8> {
+    let full = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    let n = byte_len.min(8);
+    match endian {
+        Endian::Little => full[..n].to_vec(),
+        Endian::Big => full[8 - n..].to_vec(),
+    }
+}
+
+fn encode_bits(value: &Bits, byte_len: usize, endian: Endian) -> Vec<u8> {
+    let le = value.to_le_bytes();
+    let mut out = vec![0u8; byte_len];
+    let n = byte_len.min(le.len());
+    match endian {
+        Endian::Little => out[..n].copy_from_slice(&le[..n]),
+        Endian::Big => {
+            for i in 0..n {
+                out[byte_len - 1 - i] = le[i];
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_mips_gba_register_roundtrips() {
+        let x86 = RegLayout::canonical(MachineTarget::X86_SYSV);
+        let mut buf = vec![0u8; x86.packet_bytes];
+        let rip = Bits::from_u64(Width::B64, 0x401000);
+        x86.encode_single(&mut buf, registers::x86::RIP, &rip).expect("enc rip");
+        let zf = Bits::from_u64(Width::B1, 1);
+        x86.encode_single(&mut buf, RegId(20), &zf).expect("enc zf");
+        let (decoded, _) = x86.decode_bytes(&buf).expect("dec x86");
+        assert_eq!(decoded[&registers::x86::RIP].low_u64(), 0x401000);
+        assert_eq!(decoded[&RegId(20)].low_u64(), 1);
+        assert_eq!((decoded[&registers::x86::RFLAGS].low_u64() >> 6) & 1, 1);
+
+        let mips = RegLayout::canonical(MachineTarget::MIPS_O32);
+        let mut mbuf = vec![0u8; mips.packet_bytes];
+        let pc_bytes = 0x8000_0100u32.to_be_bytes();
+        mbuf[37 * 4..38 * 4].copy_from_slice(&pc_bytes);
+        let (mdec, _) = mips.decode_bytes(&mbuf).expect("dec mips");
+        assert_eq!(mdec[&RegId(34)].low_u64(), 0xffff_ffff_8000_0100);
+
+        let gba = RegLayout::canonical(MachineTarget::GBA);
+        let mut gbuf = vec![0u8; gba.packet_bytes];
+        let t = Bits::from_u64(Width::B1, 1);
+        gba.encode_single(&mut gbuf, registers::gba::T, &t).expect("enc t");
+        let (gdec, _) = gba.decode_bytes(&gbuf).expect("dec gba");
+        assert_eq!(gdec[&registers::gba::T].low_u64(), 1);
+    }
+}

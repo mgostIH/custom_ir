@@ -1,0 +1,669 @@
+//! Bounded, pure-Rust GDB Remote Serial Protocol (RSP) TCP client.
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    time::Duration,
+};
+
+pub const MAX_PACKET_BYTES: usize = 1 << 20;
+pub const DEFAULT_PACKET_SIZE: usize = 1024;
+pub const MAX_MEMORY_CHUNK: usize = 16 * 1024;
+pub const MAX_XFER_BYTES: usize = 256 * 1024;
+pub const MAX_XFER_CHUNKS: usize = 1024;
+const MAX_RETRIES: usize = 4;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StubFeatures {
+    pub packet_size: usize,
+    pub no_ack: bool,
+    pub vcont_step: bool,
+    pub vcont_cont: bool,
+    pub vcont_step_tid: bool,
+    pub vcont_cont_tid: bool,
+    pub has_target_xml: bool,
+    pub has_libraries: bool,
+    pub swbreak: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StopReply {
+    Signal {
+        signal: u8,
+        thread: Option<String>,
+        reason: Option<String>,
+    },
+    Exited(i32),
+    Terminated(u8),
+}
+
+pub struct RspClient {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    no_ack: bool,
+    pub features: StubFeatures,
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err("odd-length RSP hex payload".into());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex digit {:?}", b as char)),
+    }
+}
+
+pub fn checksum(payload: &[u8]) -> u8 {
+    payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
+pub fn escape_binary(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        if matches!(b, b'#' | b'$' | b'}' | b'*') {
+            out.push(b'}');
+            out.push(b ^ 0x20);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+pub fn unescape_binary(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'}' {
+            let next = *data.get(i + 1).ok_or("truncated RSP escape sequence")?;
+            out.push(next ^ 0x20);
+            i += 2;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+pub fn frame_packet(payload: &[u8]) -> Vec<u8> {
+    let sum = checksum(payload);
+    let mut buf = Vec::with_capacity(payload.len() + 4);
+    buf.push(b'$');
+    buf.extend_from_slice(payload);
+    buf.push(b'#');
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.push(HEX[(sum >> 4) as usize]);
+    buf.push(HEX[(sum & 0xf) as usize]);
+    buf
+}
+
+fn parse_error_reply(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('E')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('.') {
+        return Some(format!("stub error: {rest}"));
+    }
+    if rest.bytes().all(|b| b.is_ascii_hexdigit()) && rest.len() <= 4 {
+        return Some(format!("stub error code E{rest}"));
+    }
+    None
+}
+
+impl RspClient {
+    pub fn connect(addr: &str, timeout: Duration) -> Result<Self, String> {
+        let mut addrs = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("invalid GDB endpoint {addr:?}: {e}"))?;
+        let sock_addr = addrs
+            .next()
+            .ok_or_else(|| format!("GDB endpoint {addr:?} resolved to no address"))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, timeout)
+            .map_err(|e| format!("connecting to GDB stub {addr}: {e}"))?;
+        stream
+            .set_nodelay(true)
+            .map_err(|e| format!("set_nodelay failed: {e}"))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| format!("cloning TCP stream failed: {e}"))?;
+        let mut client = Self {
+            reader: BufReader::new(stream),
+            writer,
+            no_ack: false,
+            features: StubFeatures {
+                packet_size: DEFAULT_PACKET_SIZE,
+                ..StubFeatures::default()
+            },
+        };
+        client.negotiate()?;
+        Ok(client)
+    }
+
+    pub fn from_stream(stream: TcpStream, timeout: Duration) -> Result<Self, String> {
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| format!("cloning TCP stream failed: {e}"))?;
+        let mut client = Self {
+            reader: BufReader::new(stream),
+            writer,
+            no_ack: false,
+            features: StubFeatures {
+                packet_size: DEFAULT_PACKET_SIZE,
+                ..StubFeatures::default()
+            },
+        };
+        client.negotiate()?;
+        Ok(client)
+    }
+
+    fn negotiate(&mut self) -> Result<(), String> {
+        let reply = self.query("qSupported:swbreak+;hwbreak-;xmlRegisters=i386,mips,arm")?;
+        let mut feats = StubFeatures {
+            packet_size: DEFAULT_PACKET_SIZE,
+            ..StubFeatures::default()
+        };
+        for item in reply.split(';') {
+            if let Some(sz) = item.strip_prefix("PacketSize=") {
+                if let Ok(parsed) = usize::from_str_radix(sz, 16) {
+                    feats.packet_size = parsed.clamp(64, MAX_PACKET_BYTES);
+                }
+            } else if item == "QStartNoAckMode+" {
+                feats.no_ack = true;
+            } else if item == "qXfer:features:read+" {
+                feats.has_target_xml = true;
+            } else if item == "qXfer:libraries:read+" {
+                feats.has_libraries = true;
+            } else if item == "swbreak+" {
+                feats.swbreak = true;
+            }
+        }
+        if feats.no_ack
+            && let Ok(ack_res) = self.query("QStartNoAckMode")
+            && ack_res == "OK"
+        {
+            self.no_ack = true;
+        }
+        if let Ok(vcont) = self.query("vCont?")
+            && let Some(rest) = vcont.strip_prefix("vCont")
+        {
+            for tok in rest.split(';').filter(|t| !t.is_empty()) {
+                match tok {
+                    "s" => feats.vcont_step = true,
+                    "S" => feats.vcont_step_tid = true,
+                    "c" => feats.vcont_cont = true,
+                    "C" => feats.vcont_cont_tid = true,
+                    _ => {}
+                }
+            }
+        }
+        self.features = feats;
+        Ok(())
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        self.writer
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("set_write_timeout: {e}"))
+    }
+
+    fn read_byte(&mut self) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.reader.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn send_raw(&mut self, payload: &[u8]) -> Result<(), String> {
+        let frame = frame_packet(payload);
+        for _ in 0..MAX_RETRIES {
+            self.writer
+                .write_all(&frame)
+                .map_err(|e| format!("RSP write failed: {e}"))?;
+            self.writer
+                .flush()
+                .map_err(|e| format!("RSP flush failed: {e}"))?;
+            if self.no_ack {
+                return Ok(());
+            }
+            loop {
+                let b = self
+                    .read_byte()
+                    .map_err(|e| format!("RSP ack read failed: {e}"))?;
+                match b {
+                    b'+' => return Ok(()),
+                    b'-' => break,
+                    b'\x03' | b'\r' | b'\n' => continue,
+                    other => {
+                        return Err(format!("unexpected byte {other:#04x} waiting for RSP ack"));
+                    }
+                }
+            }
+        }
+        Err("GDB stub rejected packet repeatedly (NAK limit)".into())
+    }
+
+    fn recv_raw(&mut self) -> Result<Vec<u8>, String> {
+        for _ in 0..MAX_RETRIES {
+            // Skip stray acks/newlines before packet start '$'.
+            loop {
+                let b = self
+                    .read_byte()
+                    .map_err(|e| format!("RSP read failed: {e}"))?;
+                if b == b'$' {
+                    break;
+                }
+                if b == b'+' || b == b'-' || b == b'\r' || b == b'\n' {
+                    continue;
+                }
+                if b == b'%' {
+                    // Async notification packet (%...#xx): drain and skip safely.
+                    let _ = self.read_until_checksum()?;
+                    continue;
+                }
+                return Err(format!("unexpected byte {b:#04x} before RSP packet start"));
+            }
+            let payload = self.read_until_checksum()?;
+            let mut sum_hex = [0u8; 2];
+            self.reader
+                .read_exact(&mut sum_hex)
+                .map_err(|e| format!("RSP checksum read failed: {e}"))?;
+            let expected = (hex_nibble(sum_hex[0])? << 4) | hex_nibble(sum_hex[1])?;
+            let actual = checksum(&payload);
+            if actual == expected {
+                if !self.no_ack {
+                    self.writer
+                        .write_all(b"+")
+                        .and_then(|()| self.writer.flush())
+                        .map_err(|e| format!("RSP ack write failed: {e}"))?;
+                }
+                return Ok(payload);
+            }
+            if !self.no_ack {
+                self.writer
+                    .write_all(b"-")
+                    .and_then(|()| self.writer.flush())
+                    .map_err(|e| format!("RSP nak write failed: {e}"))?;
+            }
+        }
+        Err("RSP checksum mismatch retry limit exceeded".into())
+    }
+
+    fn read_until_checksum(&mut self) -> Result<Vec<u8>, String> {
+        let mut payload = Vec::new();
+        loop {
+            let chunk = self
+                .reader
+                .fill_buf()
+                .map_err(|e| format!("RSP payload read failed: {e}"))?;
+            if chunk.is_empty() {
+                return Err("unexpected EOF inside RSP packet".into());
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'#') {
+                if payload.len() + pos > MAX_PACKET_BYTES {
+                    return Err("RSP packet exceeds maximum allowed size".into());
+                }
+                payload.extend_from_slice(&chunk[..pos]);
+                self.reader.consume(pos + 1);
+                return Ok(payload);
+            }
+            if payload.len() + chunk.len() > MAX_PACKET_BYTES {
+                return Err("RSP packet exceeds maximum allowed size".into());
+            }
+            payload.extend_from_slice(chunk);
+            let n = chunk.len();
+            self.reader.consume(n);
+        }
+    }
+
+    pub fn exchange(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.send_raw(payload)?;
+        self.recv_raw()
+    }
+
+    pub fn query(&mut self, cmd: &str) -> Result<String, String> {
+        let raw = self.exchange(cmd.as_bytes())?;
+        String::from_utf8(raw).map_err(|e| format!("non-UTF8 RSP reply to {cmd:?}: {e}"))
+    }
+
+    pub fn query_checked(&mut self, cmd: &str) -> Result<String, String> {
+        let reply = self.query(cmd)?;
+        if let Some(err) = parse_error_reply(&reply) {
+            return Err(format!("{cmd}: {err}"));
+        }
+        Ok(reply)
+    }
+
+    pub fn read_regs_raw(&mut self) -> Result<Vec<u8>, String> {
+        let reply = self.query_checked("g")?;
+        hex_decode(&reply)
+    }
+
+    pub fn write_regs_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let cmd = format!("G{}", hex_encode(bytes));
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" {
+            Ok(())
+        } else {
+            Err(format!("G reply unexpected: {reply:?}"))
+        }
+    }
+
+    pub fn read_reg_raw(&mut self, regnum: usize) -> Result<Vec<u8>, String> {
+        let cmd = format!("p{regnum:x}");
+        let reply = self.query_checked(&cmd)?;
+        if reply.is_empty() {
+            return Err(format!("stub does not support single-register read {cmd}"));
+        }
+        hex_decode(&reply)
+    }
+
+    pub fn write_reg_raw(&mut self, regnum: usize, bytes: &[u8]) -> Result<(), String> {
+        let cmd = format!("P{regnum:x}={}", hex_encode(bytes));
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" {
+            Ok(())
+        } else {
+            Err(format!("P reply unexpected: {reply:?}"))
+        }
+    }
+
+    pub fn read_memory(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Account for 2 hex chars per byte plus framing overhead.
+        let max_from_pkt = self.features.packet_size.saturating_sub(16) / 2;
+        let chunk_size = max_from_pkt.clamp(1, MAX_MEMORY_CHUNK);
+        let mut out = Vec::with_capacity(len);
+        let mut cur = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let take = remaining.min(chunk_size);
+            let cmd = format!("m{cur:x},{take:x}");
+            let reply = self.query_checked(&cmd)?;
+            let bytes = hex_decode(&reply)?;
+            if bytes.len() != take {
+                return Err(format!(
+                    "short memory read at {cur:#x}: expected {take} bytes, got {}",
+                    bytes.len()
+                ));
+            }
+            out.extend_from_slice(&bytes);
+            cur = cur.checked_add(take as u64).ok_or("memory address overflow")?;
+            remaining -= take;
+        }
+        Ok(out)
+    }
+
+    pub fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let max_from_pkt = self.features.packet_size.saturating_sub(64) / 2;
+        let chunk_size = max_from_pkt.clamp(1, MAX_MEMORY_CHUNK);
+        let mut cur = addr;
+        for chunk in data.chunks(chunk_size) {
+            let cmd = format!("M{cur:x},{:x}:{}", chunk.len(), hex_encode(chunk));
+            let reply = self.query_checked(&cmd)?;
+            if reply != "OK" {
+                return Err(format!("memory write at {cur:#x} failed: {reply:?}"));
+            }
+            cur = cur
+                .checked_add(chunk.len() as u64)
+                .ok_or("memory address overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn set_sw_breakpoint(&mut self, addr: u64, kind: u32) -> Result<(), String> {
+        let cmd = format!("Z0,{addr:x},{kind:x}");
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" {
+            Ok(())
+        } else if reply.is_empty() {
+            Err("stub does not support Z0 software breakpoints".into())
+        } else {
+            Err(format!("Z0 at {addr:#x} failed: {reply:?}"))
+        }
+    }
+
+    pub fn remove_sw_breakpoint(&mut self, addr: u64, kind: u32) -> Result<(), String> {
+        let cmd = format!("z0,{addr:x},{kind:x}");
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" || reply.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("z0 at {addr:#x} failed: {reply:?}"))
+        }
+    }
+
+    pub fn select_thread(&mut self, tid: &str) -> Result<(), String> {
+        let cmd = format!("Hg{tid}");
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" || reply.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Hg{tid} failed: {reply:?}"))
+        }
+    }
+
+    pub fn single_step(&mut self) -> Result<StopReply, String> {
+        let cmd = if self.features.vcont_step {
+            "vCont;s"
+        } else {
+            "s"
+        };
+        let reply = self.query(cmd)?;
+        parse_stop_reply(&reply)
+    }
+
+    pub fn continue_run(&mut self) -> Result<StopReply, String> {
+        let cmd = if self.features.vcont_cont {
+            "vCont;c"
+        } else {
+            "c"
+        };
+        let reply = self.query(cmd)?;
+        parse_stop_reply(&reply)
+    }
+
+    pub fn qoffsets(&mut self) -> Result<Option<[Option<u64>; 2]>, String> {
+        let reply = self.query("qOffsets")?;
+        if reply.is_empty() || parse_error_reply(&reply).is_some() {
+            return Ok(None);
+        }
+        let mut text = None;
+        let mut data = None;
+        let mut text_seg = None;
+        for part in reply.split(';') {
+            if let Some(v) = part.strip_prefix("Text=") {
+                text = u64::from_str_radix(v, 16).ok();
+            } else if let Some(v) = part.strip_prefix("Data=") {
+                data = u64::from_str_radix(v, 16).ok();
+            } else if let Some(v) = part.strip_prefix("TextSeg=") {
+                text_seg = u64::from_str_radix(v, 16).ok();
+            }
+        }
+        if let Some(seg) = text_seg {
+            return Ok(Some([Some(seg), data]));
+        }
+        if text.is_some() || data.is_some() {
+            Ok(Some([text, data]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn qxfer_read(&mut self, object: &str, annex: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let chunk_len = self.features.packet_size.saturating_sub(32).clamp(64, MAX_MEMORY_CHUNK);
+        for _ in 0..MAX_XFER_CHUNKS {
+            let cmd = format!("qXfer:{object}:read:{annex}:{offset:x},{chunk_len:x}");
+            let raw = self.exchange(cmd.as_bytes())?;
+            if raw.is_empty() {
+                return if offset == 0 {
+                    Ok(None)
+                } else {
+                    Err(format!("empty continuation reply for {object}:{annex}"))
+                };
+            }
+            if raw[0] == b'E' {
+                return Ok(None);
+            }
+            let prefix = raw[0];
+            if prefix != b'm' && prefix != b'l' {
+                return Err(format!("invalid qXfer prefix {:?}", prefix as char));
+            }
+            let chunk = unescape_binary(&raw[1..])?;
+            if out.len() + chunk.len() > MAX_XFER_BYTES {
+                return Err(format!("qXfer:{object}:{annex} exceeds {MAX_XFER_BYTES} bytes"));
+            }
+            offset += chunk.len();
+            out.extend_from_slice(&chunk);
+            if prefix == b'l' {
+                return Ok(Some(out));
+            }
+            if chunk.is_empty() {
+                return Err(format!("stalled qXfer:{object}:{annex} transfer"));
+            }
+        }
+        Err(format!("qXfer:{object}:{annex} exceeded {MAX_XFER_CHUNKS} chunks"))
+    }
+
+    pub fn detach(&mut self) -> Result<(), String> {
+        let _ = self.send_raw(b"D");
+        Ok(())
+    }
+
+    pub fn kill(&mut self) -> Result<(), String> {
+        let _ = self.send_raw(b"k");
+        Ok(())
+    }
+}
+
+pub fn parse_stop_reply(reply: &str) -> Result<StopReply, String> {
+    if let Some(err) = parse_error_reply(reply) {
+        return Err(err);
+    }
+    if let Some(rest) = reply.strip_prefix('S') {
+        let sig = u8::from_str_radix(rest.trim(), 16)
+            .map_err(|_| format!("invalid stop signal {reply:?}"))?;
+        return Ok(StopReply::Signal {
+            signal: sig,
+            thread: None,
+            reason: None,
+        });
+    }
+    if let Some(rest) = reply.strip_prefix('T') {
+        if rest.len() < 2 {
+            return Err(format!("truncated T stop reply {reply:?}"));
+        }
+        let sig = u8::from_str_radix(&rest[..2], 16)
+            .map_err(|_| format!("invalid T stop signal {reply:?}"))?;
+        let mut thread = None;
+        let mut reason = None;
+        for field in rest[2..].split(';').filter(|f| !f.is_empty()) {
+            if let Some((k, v)) = field.split_once(':') {
+                match k {
+                    "thread" => thread = Some(v.to_string()),
+                    "swbreak" | "hwbreak" | "watch" | "rwatch" | "awatch" => {
+                        reason = Some(k.to_string());
+                    }
+                    _ => {}
+                }
+            } else if matches!(field, "swbreak" | "hwbreak") {
+                reason = Some(field.to_string());
+            }
+        }
+        return Ok(StopReply::Signal {
+            signal: sig,
+            thread,
+            reason,
+        });
+    }
+    if let Some(rest) = reply.strip_prefix('W') {
+        let code = i32::from_str_radix(rest.trim(), 16)
+            .map_err(|_| format!("invalid W exit code {reply:?}"))?;
+        return Ok(StopReply::Exited(code));
+    }
+    if let Some(rest) = reply.strip_prefix('X') {
+        let sig = u8::from_str_radix(rest.trim(), 16)
+            .map_err(|_| format!("invalid X signal {reply:?}"))?;
+        return Ok(StopReply::Terminated(sig));
+    }
+    Err(format!("unsupported stop reply {reply:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_and_escape_roundtrip() {
+        let data = b"abc$def#ghi}jkl*mno";
+        let esc = escape_binary(data);
+        let back = unescape_binary(&esc).expect("unescape");
+        assert_eq!(back, data);
+        let pkt = frame_packet(b"OK");
+        assert_eq!(pkt, b"$OK#9a");
+    }
+
+    #[test]
+    fn stop_reply_parses_multithread_and_exit() {
+        let s = parse_stop_reply("T05thread:p12.34;swbreak:;06:0000;").expect("stop");
+        assert_eq!(
+            s,
+            StopReply::Signal {
+                signal: 5,
+                thread: Some("p12.34".into()),
+                reason: Some("swbreak".into()),
+            }
+        );
+        assert_eq!(parse_stop_reply("W00").expect("exit"), StopReply::Exited(0));
+        assert_eq!(parse_stop_reply("X09").expect("term"), StopReply::Terminated(9));
+        assert!(parse_stop_reply("T0").is_err());
+        assert!(parse_stop_reply("E01").is_err());
+    }
+}
