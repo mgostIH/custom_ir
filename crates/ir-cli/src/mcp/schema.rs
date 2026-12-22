@@ -483,6 +483,16 @@ pub(super) fn add_site_note(name: &str) -> Value {
             "evaluated_bytes_hex": string(), "provenance": provenance()}), &["function", "pc"])
 }
 
+pub(super) fn workspace_status(name: &str) -> Value {
+    tool(name, "Read the durable revision, store counts, and undo depth of the startup-bound presentation workspace.",
+        json!({}), &[])
+}
+
+pub(super) fn workspace_undo(name: &str) -> Value {
+    tool(name, "Conflict-aware undo of the latest presentation edit transaction on the startup-bound workspace.",
+        json!({"expected_revision": {"type": "integer", "minimum": 0}}), &[])
+}
+
 fn strings(max: usize) -> Value { json!({"type":"array","maxItems":max,"items":{"type":"string"}}) }
 
 fn runtime_args() -> Value {

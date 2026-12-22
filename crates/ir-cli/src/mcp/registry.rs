@@ -175,6 +175,10 @@ pub(super) fn specs() -> &'static [ToolSpec] {
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(add_site_note, |args, ctx| overlay::write(overlay::Edit::Note, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
+        tool!(workspace_status, |args, ctx| overlay::write(overlay::Edit::Status, args, ctx))
+            .requires(&[RequiresWritableOverlay]).startup_only(),
+        tool!(workspace_undo, |args, ctx| overlay::write(overlay::Edit::Undo, args, ctx))
+            .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(runtime_plan_probes, runtime::runtime_plan_probes).requires(&[RequiresIndex]).startup_only(),
         tool!(runtime_probe, runtime::runtime_probe).requires(&[RequiresLiveLinux]).startup_only(),
         tool!(runtime_diff_exec, runtime::runtime_diff_exec).requires(&[RequiresLiveLinux]).startup_only(),
@@ -241,7 +245,7 @@ mod tests {
         }
         for (names, message) in [
             (&["runtime_plan_probes"][..], "runtime_plan_probes requires --index at startup"),
-            (&["proof_frame", "annotate_symbol", "define_struct", "add_site_note"][..], "unknown tool"),
+            (&["proof_frame", "annotate_symbol", "define_struct", "add_site_note", "workspace_status", "workspace_undo"][..], "unknown tool"),
             (&["runtime_probe", "runtime_diff_exec", "runtime_diverge"][..], "live runtime requires --elf and --allow-live-runtime at startup"),
         ] {
             for name in names {

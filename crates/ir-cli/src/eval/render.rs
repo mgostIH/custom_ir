@@ -185,8 +185,9 @@ pub(crate) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> 
     Ok(())
 }
 
-pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &Value) -> Result<bool, String> {
-    use ir_index::overlay::{OverlayProvenance, SiteNote, site_key};
+pub(super) fn record_overlay_ops(result: &Value) -> Result<Vec<ir_workbench::workspace::tx::EditOp>, String> {
+    use ir_index::overlay::{OverlayProvenance, SiteNote, Stamped, site_key};
+    use ir_workbench::workspace::tx::EditOp;
 
     fn pc(value: &Value) -> Result<Pc, String> {
         serde_json::from_value(value.clone()).map_err(|e| format!("missing evaluated site coordinate: {e}"))
@@ -215,7 +216,7 @@ pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &
         }
     }
 
-    let mut changed = false;
+    let mut ops = Vec::new();
     let mut record = |row: &Value, entry: &Value, source: &Value| -> Result<(), String> {
         if !matches!(row["verdict"]["kind"].as_str(), Some("Returned" | "StoppedAtPc")) {
             return Ok(());
@@ -227,19 +228,20 @@ pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &
         let preview =
             if decoded(first).is_some() { first } else { candidates.find(|p| decoded(p).is_some()).unwrap_or(first) };
         let key = site_key(pc(entry)?, pc(source)?).to_string();
-        let note = overlay.site_notes.entry(key).or_insert_with(|| SiteNote {
-            comment: Some(ir_index::overlay::Stamped::new(
+        let decoded_string = decoded(preview).map(str::to_owned);
+        let decoded_utf16le =
+            preview["utf16le"].as_str().filter(|wide| Some(*wide) != decoded_string.as_deref()).map(str::to_owned);
+        let note = SiteNote {
+            comment: Some(Stamped::new(
                 "Observed in a bounded concrete evaluation; not a general claim.".into(),
                 OverlayProvenance::EvaluatedConstant,
             )),
-            ..Default::default()
-        });
-        note.decoded_string = decoded(preview).map(str::to_owned);
-        note.decoded_utf16le =
-            preview["utf16le"].as_str().filter(|wide| Some(*wide) != note.decoded_string.as_deref()).map(str::to_owned);
-        note.evaluated_bytes_hex = preview["hex"].as_str().map(str::to_owned);
-        note.evaluated_provenance = Some(OverlayProvenance::EvaluatedConstant);
-        changed = true;
+            decoded_string,
+            decoded_utf16le,
+            evaluated_bytes_hex: preview["hex"].as_str().map(str::to_owned),
+            evaluated_provenance: Some(OverlayProvenance::EvaluatedConstant),
+        };
+        ops.push(EditOp::SetSiteNote { key, note });
         Ok(())
     };
     if let Some(rows) = result["call_sites"].as_array() {
@@ -250,6 +252,26 @@ pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &
         let entry = &result["entry"];
         let source = if result["stop_pc"].is_null() { entry } else { &result["stop_pc"] };
         record(result, entry, source)?;
+    }
+    Ok(ops)
+}
+
+#[cfg(test)]
+pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &Value) -> Result<bool, String> {
+    let ops = record_overlay_ops(result)?;
+    let mut changed = false;
+    for op in ops {
+        if let ir_workbench::workspace::tx::EditOp::SetSiteNote { key, note } = op {
+            let cur = overlay.site_notes.entry(key).or_default();
+            if cur.comment.is_none() {
+                cur.comment = note.comment;
+            }
+            cur.decoded_string = note.decoded_string;
+            cur.decoded_utf16le = note.decoded_utf16le;
+            cur.evaluated_bytes_hex = note.evaluated_bytes_hex;
+            cur.evaluated_provenance = note.evaluated_provenance;
+            changed = true;
+        }
     }
     Ok(changed)
 }

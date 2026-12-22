@@ -387,7 +387,9 @@ pub(crate) use single::inline_memory_size;
 use batch::Site;
 use caller::{CallerFacts, site_inputs};
 use guest::interwork_return;
-use render::{bits_text, buffers, contracts, declared_verdict, memory, record_overlay, registrations};
+#[cfg(test)]
+use render::record_overlay;
+use render::{bits_text, buffers, contracts, declared_verdict, memory, record_overlay_ops, registrations};
 use resolver::Resolver;
 use seed::replay_seed;
 use single::{RunOptions, number, single_run};

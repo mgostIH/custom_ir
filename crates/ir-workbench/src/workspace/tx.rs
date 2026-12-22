@@ -623,6 +623,101 @@ pub fn undo(overlay_path: &Path, expected_revision: Option<Revision>) -> Result<
     Ok(next_rev)
 }
 
+/// Summary of the durable presentation stores in a workspace directory.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceStatus {
+    pub overlay_exists: bool,
+    pub revision: Revision,
+    pub overlay_version: Option<u32>,
+    pub image_sha1: Option<String>,
+    pub image_base: Option<u64>,
+    pub hypothesis_count: usize,
+    pub assumption_count: usize,
+    pub undo_depth: usize,
+}
+
+/// Read a consistent snapshot of the durable presentation store status.
+pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
+    let store = StoreState::new(overlay_path)?;
+    let _lock = store.lock()?;
+    store.recover_locked()?;
+    let ov = Overlay::read_optional(&store.overlay_path)?;
+    let hyps = read_hypotheses_optional(&store.hyp_path)?;
+    let asms = read_assumptions_optional(&store.asm_path)?;
+    let undo_depth = store.read_journal()?.len();
+    Ok(WorkspaceStatus {
+        overlay_exists: ov.is_some(),
+        revision: ov.as_ref().map_or(Revision(0), |o| Revision(o.revision)),
+        overlay_version: ov.as_ref().map(|o| o.overlay_version),
+        image_sha1: ov.as_ref().map(|o| o.image_sha1.clone()),
+        image_base: ov.as_ref().and_then(|o| o.image_base),
+        hypothesis_count: hyps.len(),
+        assumption_count: asms.len(),
+        undo_depth,
+    })
+}
+
+/// Atomically migrate an `Overlay v1` file to `Overlay v2` and move embedded
+/// hypotheses into `hypotheses.jsonl` under the exclusive workspace lock via
+/// the single recoverable commit point. Idempotent when already `v2`.
+pub fn migrate_v1_to_v2(overlay_path: &Path) -> Result<(usize, Revision), String> {
+    let store = StoreState::new(overlay_path)?;
+    let _lock = store.lock()?;
+    store.recover_locked()?;
+
+    let mut raw = Vec::new();
+    File::open(&store.overlay_path)
+        .map_err(|e| format!("{}: {e}", store.overlay_path.display()))?
+        .take(MAX_OVERLAY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", store.overlay_path.display()))?;
+    if raw.len() > MAX_OVERLAY_BYTES {
+        return Err("overlay exceeds 16 MiB".into());
+    }
+    let (mut overlay, migrated_hyps) = ir_index::overlay::migrate_v1_to_v2(&raw)?;
+    let probe: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let already_v2 = probe.get("overlay_version").and_then(serde_json::Value::as_u64)
+        == Some(u64::from(ir_index::overlay::OVERLAY_VERSION));
+    if already_v2 {
+        return Ok((0, Revision(overlay.revision)));
+    }
+
+    let before_rev = Revision(0);
+    let next_rev = Revision(overlay.revision.max(1));
+    overlay.revision = next_rev.get();
+    overlay.canonicalize()?;
+
+    let overlay_name = store.overlay_name()?;
+    let hyp_name = store
+        .hyp_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("invalid hypotheses filename: {}", store.hyp_path.display()))?;
+    let mut staged = Vec::new();
+    let overlay_bytes = encode_overlay(&overlay)?;
+    staged.push((overlay_name, overlay_bytes));
+
+    let hyp_count = migrated_hyps.len();
+    if !migrated_hyps.is_empty() {
+        let mut hyps = read_hypotheses_optional(&store.hyp_path)?;
+        let existing_ids: std::collections::BTreeSet<String> =
+            hyps.iter().map(|h| h.id.clone()).collect();
+        for rec in migrated_hyps {
+            if !existing_ids.contains(&rec.id) {
+                hyps.push(rec);
+            }
+        }
+        hyps.sort_by(|a, b| a.id.cmp(&b.id));
+        hyps.dedup_by(|a, b| a.id == b.id);
+        let hyp_bytes = encode_jsonl(&hyps, "hypotheses")?;
+        staged.push((hyp_name, hyp_bytes));
+    }
+
+    store.publish_locked(before_rev.get(), next_rev.get(), staged, Vec::new(), None)?;
+    Ok((hyp_count, next_rev))
+}
+
 fn apply_ops(
     overlay: &mut Overlay,
     hyps: &mut Vec<HypothesisRecord>,

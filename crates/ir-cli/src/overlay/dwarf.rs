@@ -1,13 +1,62 @@
 //! CLI overlay adapter over neutral `ir_image::dwarf::decode`. Applies
 //! placement-base policy and merges debug notes without overwriting manual hints.
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use ir_analysis::Pc;
-use ir_index::overlay::{FunctionNote, Overlay, OverlayProvenance, Stamped, StructDef, StructField, pc_key};
+#[cfg(test)]
+use ir_index::overlay::{FunctionNote, Overlay};
+use ir_index::overlay::{OverlayProvenance, Stamped, StructDef, StructField, pc_key};
 
 pub(super) const MAX_ELF_BYTES: usize = 256 << 20;
 type Result<T, E = String> = std::result::Result<T, E>;
 
+pub(super) fn propose(bytes: &[u8], explicit_base: Option<u64>) -> Result<(u64, Vec<ir_workbench::workspace::tx::EditOp>)> {
+    use ir_workbench::workspace::tx::EditOp;
+    let notes = ir_image::dwarf::decode(bytes)?;
+    if explicit_base.is_some() && !notes.pie {
+        return Err("--base requires a position-independent ELF".into());
+    }
+    let base = explicit_base.unwrap_or(if notes.pie && notes.is_x86_64 {
+        ir_image::elf::DEFAULT_PIE_BASE
+    } else { 0 });
+    if !base.is_multiple_of(4096) || notes.is_x86_64 && !arch_common::registers::x86::canonical(base) {
+        return Err("DWARF load base is not a canonical page address".into());
+    }
+    let mut ops = vec![EditOp::SetImageBase { base }];
+    for (name, def) in notes.structs {
+        let def = StructDef {
+            size: def.size.map(|v| Stamped::new(v, OverlayProvenance::DebugInfo)),
+            fields: def.fields.into_iter().map(|f| StructField {
+                offset: f.offset,
+                width: f.width,
+                name: f.name,
+                type_hint: f.type_hint,
+                enum_ref: None,
+                comment: None,
+                provenance: OverlayProvenance::DebugInfo,
+            }).collect(),
+        };
+        ops.push(EditOp::SetStruct { name, def });
+    }
+    for (raw_pc, imported) in notes.functions {
+        let pc = raw_pc.checked_add(base).ok_or("DWARF low PC relocation overflow")?;
+        ops.push(EditOp::SetFunction {
+            key: pc_key(Pc(0, pc)).to_string(),
+            name: imported.name.map(|v| Stamped::new(v, OverlayProvenance::DebugInfo)),
+            comment: None,
+            return_hint: None,
+            param_names: imported.param_names.into_iter()
+                .map(|(k, v)| (k, Stamped::new(v, OverlayProvenance::DebugInfo))).collect(),
+            param_types: imported.param_types.into_iter()
+                .map(|(k, v)| (k, Stamped::new(v, OverlayProvenance::DebugInfo))).collect(),
+            locals: Vec::new(),
+        });
+    }
+    Ok((base, ops))
+}
+
+#[cfg(test)]
 pub(super) fn import(bytes: &[u8], overlay: &mut Overlay, explicit_base: Option<u64>) -> Result<()> {
     let notes = ir_image::dwarf::decode(bytes)?;
     if explicit_base.is_some() && !notes.pie {

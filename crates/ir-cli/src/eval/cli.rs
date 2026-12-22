@@ -233,7 +233,7 @@ impl CliArgs {
                 (image, None, open_index()?)
             }
         };
-        let mut overlay = self.overlay.as_deref().map(Path::new).map(|path| load_overlay(path, &image)).transpose()?;
+        let _overlay = self.overlay.as_deref().map(Path::new).map(|path| load_overlay(path, &image)).transpose()?;
         let result = match request {
             MachineRun::Single(request) => request.evaluate(&image, index.as_mut())?,
             MachineRun::Batch(request) => request.evaluate(&image, index.as_mut().expect("validated index option"))?,
@@ -241,10 +241,19 @@ impl CliArgs {
                 request.evaluate(&image, index.as_mut(), &trace.expect("bound trace"))?
             }
         };
-        if let (Some(path), Some(overlay)) = (&self.overlay, &mut overlay)
-            && record_overlay(overlay, &result)?
-        {
-            overlay.write_atomic(Path::new(path))?;
+        if let Some(path) = &self.overlay {
+            let mut ops = record_overlay_ops(&result)?;
+            if !ops.is_empty() {
+                ops.insert(0, ir_workbench::workspace::tx::EditOp::SetImageBase { base: image.load_base() });
+                ir_workbench::workspace::tx::commit(
+                    Path::new(path),
+                    image.digest(),
+                    Some(image.load_base()),
+                    None,
+                    ir_workbench::workspace::tx::ConflictPolicy::Merge,
+                    &ops,
+                )?;
+            }
         }
         Ok(result)
     }

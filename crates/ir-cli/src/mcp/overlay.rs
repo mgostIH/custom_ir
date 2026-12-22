@@ -3,8 +3,10 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use ir_analysis::Pc;
 use ir_index::{WorkspaceSession, overlay::{
-    FunctionNote, GlobalNote, Overlay, OverlayProvenance, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
+    Overlay, OverlayProvenance, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
+    stores::{hypotheses_path, read_hypotheses_optional},
 }};
+use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, Revision};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,9 +20,26 @@ pub(super) struct State {
     pub(super) output: Option<PathBuf>,
 }
 
-pub(super) enum Edit { Annotate, Define, Note }
+pub(super) enum Edit { Annotate, Define, Note, Undo, Status }
 
 pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    if matches!(edit, Edit::Status) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let EmptyArgs {} = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry");
+        let report = tx::status(path).map_err(invalid)?;
+        let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
+        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
+    }
+    if matches!(edit, Edit::Undo) {
+        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
+        let UndoArgs { expected_revision } = parse(arguments)?;
+        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let next = tx::undo(&path, expected_revision.map(Revision)).map_err(invalid)?;
+        context.overlay.value = Some(Overlay::read(&path).map_err(invalid)?);
+        context.overlay.hypotheses = read_hypotheses_optional(&hypotheses_path(&path)).map_err(invalid)?;
+        return Ok(writeln!(context.out, "undone to revision {}", next.get()).map_err(|e| e.to_string()));
+    }
     let image = context.bound.map(|bound| bound.image);
     match context.active.as_mut() {
         Some(active) => {
@@ -40,31 +59,33 @@ impl State {
 
     fn write(&mut self, edit: Edit, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
         let abi = image.map(|image| image.abi()).or_else(|| index.as_ref()?.header().guest_abi());
-        let path = self.output.as_deref().expect("writable overlay required by registry");
-        let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
+        let path = self.output.as_deref().expect("writable overlay required by registry").to_path_buf();
+        let overlay = self.value.as_ref().expect("writable overlay loaded at startup");
+        let expected_sha1 = overlay.image_sha1.clone();
+        let expected_base = overlay.image_base;
+        let expected_rev = Revision(overlay.revision);
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let change = match edit {
+        let op = match edit {
             Edit::Annotate => {
                 let Annotate { kind, target, name, comment, param_names, param_types, provenance } = parse(arguments)?;
                 if name.is_none() && comment.is_none() && param_names.is_none() && param_types.is_none() {
                     return Err(invalid("annotate_symbol needs a name, comment, or parameter metadata"));
                 }
+                let prov = provenance.unwrap_or(OverlayProvenance::Agent);
                 match kind {
                     SymbolKind::Function => {
                         let entry = function(overlay, index, image, &target)?;
-                        let prov = provenance.unwrap_or(OverlayProvenance::Agent);
-                        let mut note = overlay.function(entry).cloned().unwrap_or_default();
-                        if let Some(name) = name { note.name = Some(Stamped::new(name, prov)); }
-                        if let Some(comment) = comment { note.comment = Some(Stamped::new(comment, prov)); }
-                        if let Some(params) = param_names {
-                            for (k, v) in params { note.param_names.insert(k, Stamped::new(v, prov)); }
+                        EditOp::SetFunction {
+                            key: pc_key(entry).to_string(),
+                            name: name.map(|v| Stamped::new(v, prov)),
+                            comment: comment.map(|v| Stamped::new(v, prov)),
+                            return_hint: None,
+                            param_names: param_names.unwrap_or_default().into_iter().map(|(k, v)| (k, Stamped::new(v, prov))).collect(),
+                            param_types: param_types.unwrap_or_default().into_iter().map(|(k, v)| (k, Stamped::new(v, prov))).collect(),
+                            locals: Vec::new(),
                         }
-                        if let Some(types) = param_types {
-                            for (k, v) in types { note.param_types.insert(k, Stamped::new(v, prov)); }
-                        }
-                        Change::Function(pc_key(entry).to_string(), Some(note))
                     }
                     SymbolKind::Global => {
                         if param_names.is_some() || param_types.is_some() { return Err(invalid("parameter metadata is only valid for functions")); }
@@ -73,11 +94,12 @@ impl State {
                             Some(abi) => ir_index::GuestDataAddr::resolve(abi, addr).map_err(invalid)?.get(),
                             None => addr,
                         };
-                        let prov = provenance.unwrap_or(OverlayProvenance::Agent);
-                        let mut note = overlay.global(addr).cloned().unwrap_or_default();
-                        if let Some(name) = name { note.name = Some(Stamped::new(name, prov)); }
-                        if let Some(comment) = comment { note.comment = Some(Stamped::new(comment, prov)); }
-                        Change::Global(format!("{addr:#x}"), Some(note))
+                        EditOp::SetGlobal {
+                            key: format!("{addr:#x}"),
+                            name: name.map(|v| Stamped::new(v, prov)),
+                            type_hint: None,
+                            comment: comment.map(|v| Stamped::new(v, prov)),
+                        }
                     }
                 }
             }
@@ -85,7 +107,7 @@ impl State {
                 let Define { name, size, fields, provenance } = parse(arguments)?;
                 let prov = provenance.unwrap_or(OverlayProvenance::Agent);
                 let fields = fields.into_iter().map(|mut f| { f.provenance = prov; f }).collect();
-                Change::Struct(name, Some(StructDef { size: size.map(|v| Stamped::new(v, prov)), fields }))
+                EditOp::SetStruct { name, def: StructDef { size: size.map(|v| Stamped::new(v, prov)), fields } }
             }
             Edit::Note => {
                 let Note { function: owner, pc, comment, decoded_string, evaluated_bytes_hex, provenance } = parse(arguments)?;
@@ -102,23 +124,21 @@ impl State {
                 }
                 let source = coordinate(image, isa, selector)?;
                 let prov = provenance.unwrap_or(OverlayProvenance::Agent);
-                let mut note = overlay.site(entry, source).cloned().unwrap_or_default();
-                if let Some(comment) = comment {
-                    note.comment = Some(Stamped::new(comment, prov));
-                }
-                if decoded_string.is_some() || evaluated_bytes_hex.is_some() {
-                    note.evaluated_provenance = Some(prov);
-                }
-                if decoded_string.is_some() { note.decoded_string = decoded_string; }
-                if evaluated_bytes_hex.is_some() { note.evaluated_bytes_hex = evaluated_bytes_hex; }
-                Change::Site(site_key(entry, source).to_string(), Some(note))
+                let note = SiteNote {
+                    comment: comment.map(|v| Stamped::new(v, prov)),
+                    evaluated_provenance: (decoded_string.is_some() || evaluated_bytes_hex.is_some()).then_some(prov),
+                    decoded_string,
+                    decoded_utf16le: None,
+                    evaluated_bytes_hex,
+                };
+                EditOp::SetSiteNote { key: site_key(entry, source).to_string(), note }
             }
+            Edit::Status | Edit::Undo => unreachable!("handled in write()"),
         };
-        let undo = change.apply(overlay);
-        if let Err(error) = overlay.write_atomic(path) {
-            undo.apply(overlay);
-            return Err(invalid(error));
-        }
+        tx::commit(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
+            .map_err(invalid)?;
+        self.value = Some(Overlay::read(&path).map_err(invalid)?);
+        self.hypotheses = read_hypotheses_optional(&hypotheses_path(&path)).map_err(invalid)?;
         Ok(())
     }
 }
@@ -166,29 +186,6 @@ fn coordinate(image: Option<&Image>, isa: Option<&str>, selector: ir_index::over
     Ok(selector.resolve(0))
 }
 
-enum Change {
-    Function(String, Option<FunctionNote>), Global(String, Option<GlobalNote>),
-    Struct(String, Option<StructDef>), Site(String, Option<SiteNote>),
-}
-
-impl Change {
-    fn apply(self, overlay: &mut Overlay) -> Self {
-        fn replace<T>(map: &mut BTreeMap<String, T>, key: String, value: Option<T>) -> (String, Option<T>) {
-            let old = match value {
-                Some(value) => map.insert(key.clone(), value),
-                None => map.remove(&key),
-            };
-            (key, old)
-        }
-        match self {
-            Self::Function(k, v) => { let (k, old) = replace(&mut overlay.functions, k, v); Self::Function(k, old) }
-            Self::Global(k, v) => { let (k, old) = replace(&mut overlay.globals, k, v); Self::Global(k, old) }
-            Self::Struct(k, v) => { let (k, old) = replace(&mut overlay.structs, k, v); Self::Struct(k, old) }
-            Self::Site(k, v) => { let (k, old) = replace(&mut overlay.site_notes, k, v); Self::Site(k, old) }
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SymbolKind { Function, Global }
@@ -212,6 +209,16 @@ struct Define {
     size: Option<u64>,
     fields: Vec<StructField>,
     provenance: Option<OverlayProvenance>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UndoArgs {
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
