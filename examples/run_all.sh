@@ -15,6 +15,8 @@ fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/custom-ir-examples.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+PASSED=3
+SKIPPED=0
 
 echo "=== Demo 01: Incremental RE (import-c + apply-batch + undo + pseudo-json) ==="
 cc -O2 -no-pie -g0 "$ROOT/examples/01_incremental_re/demo.c" -o "$TMP/demo01.elf"
@@ -111,8 +113,10 @@ if [[ -x "$LINUX_ADAPTER" ]]; then
         --format json -- 1 >"$TMP/demo04.probe.json"
     "$BIN" trace-audit "$TMP/demo04.index.gz" "$TMP/demo04.trace.json" >"$TMP/demo04.audit.txt"
     echo "  demo04 OK: live ptrace probe + trace-audit clean"
+    PASSED=$((PASSED + 1))
 else
     echo "  demo04 SKIP: $LINUX_ADAPTER not built"
+    SKIPPED=$((SKIPPED + 1))
 fi
 
 echo "=== Demo 05: Universal GDB Remote Loop (qemu-x86_64 -g -> ir-gdb-adapter) ==="
@@ -135,8 +139,10 @@ assert doc["complete"] is True, doc
 assert doc["stop"]["reason"]["kind"] == "Exited", doc
 print("  demo05 OK: GDB RSP probe events=", doc["event_count"])
 ' "$TMP/demo05.probe.json"
+    PASSED=$((PASSED + 1))
 else
     echo "  demo05 SKIP: ir-gdb-adapter or qemu-x86_64 unavailable"
+    SKIPPED=$((SKIPPED + 1))
 fi
 
 echo "=== Demo 06: Scripted MCP Agent Loop ==="
@@ -170,5 +176,10 @@ proc.stdin.close()
 proc.wait(timeout=10)
 print("  demo06 OK: MCP tools=", len(names))
 PY
+PASSED=$((PASSED + 1))
 
-echo "All 6 Round 62 showcase demos PASSED."
+if [[ "$SKIPPED" -eq 0 ]]; then
+    echo "All $PASSED Round 62 showcase demos PASSED."
+else
+    echo "$PASSED passed, $SKIPPED skipped (build missing adapters to run all 6)."
+fi

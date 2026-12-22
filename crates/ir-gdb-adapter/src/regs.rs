@@ -34,8 +34,22 @@ impl RegLayout {
     pub fn canonical(target: MachineTarget) -> Self {
         match target.profile().isa() {
             Isa::X86_64 => Self::canonical_x86_64(target),
-            Isa::MipsO32 => Self::canonical_mips_be32(target),
+            Isa::MipsO32 => Self::canonical_mips_be(target, 4),
             Isa::Gba => Self::canonical_gba(target),
+        }
+    }
+
+    /// Resolve register width for XML-less MIPS `g` packets (rejecting ambiguous lengths).
+    pub fn for_packet_len(self, has_xml: bool, packet_len: usize) -> Result<Self, String> {
+        if has_xml || self.target.profile().isa() != Isa::MipsO32 {
+            return Ok(self);
+        }
+        match packet_len {
+            152 | 288 | 292 => Ok(Self::canonical_mips_be(self.target, 4)),
+            304 | 576 | 584 => Ok(Self::canonical_mips_be(self.target, 8)),
+            other => Err(format!(
+                "ambiguous XML-less MIPS g packet length ({other} bytes); target.xml is required"
+            )),
         }
     }
 
@@ -67,19 +81,19 @@ impl RegLayout {
         }
     }
 
-    fn canonical_mips_be32(target: MachineTarget) -> Self {
-        // QEMU/GDB O32 big-endian layout: 32 GPRs, sr, lo, hi, bad, cause, pc (each 4B).
+    fn canonical_mips_be(target: MachineTarget, reg_bytes: usize) -> Self {
+        // QEMU/GDB MIPS big-endian layout: 32 GPRs, sr, lo, hi, bad, cause, pc.
         let mut slots = Vec::new();
         let mut offset = 0usize;
         for i in 0..32usize {
             slots.push(RegSlot {
                 gdb_regnum: i,
                 offset,
-                byte_len: 4,
+                byte_len: reg_bytes,
                 name: format!("r{i}"),
                 ir_reg: Some(RegId(i as u16)),
             });
-            offset += 4;
+            offset += reg_bytes;
         }
         for (idx, name, ir_reg) in [
             (32, "sr", None),
@@ -92,11 +106,11 @@ impl RegLayout {
             slots.push(RegSlot {
                 gdb_regnum: idx,
                 offset,
-                byte_len: 4,
+                byte_len: reg_bytes,
                 name: name.to_string(),
                 ir_reg,
             });
-            offset += 4;
+            offset += reg_bytes;
         }
         Self {
             target,
@@ -175,18 +189,38 @@ impl RegLayout {
     }
 
     pub fn decode_bytes(&self, raw: &[u8]) -> Result<(BTreeMap<RegId, Bits>, Option<u64>), String> {
+        let slots: Vec<Option<u8>> = raw.iter().copied().map(Some).collect();
+        self.decode_slots(&slots)
+    }
+
+    pub fn decode_slots(&self, raw: &[Option<u8>]) -> Result<(BTreeMap<RegId, Bits>, Option<u64>), String> {
         let mut regs = BTreeMap::new();
-        let mut cpsr_or_flags = None;
+        let mut status_or_flags = None;
         let isa = self.target.profile().isa();
+        let mut scratch = Vec::new();
         for slot in &self.slots {
-            let Some(slice) = raw.get(slot.offset..slot.offset + slot.byte_len) else {
+            let Some(opt_slice) = raw.get(slot.offset..slot.offset + slot.byte_len) else {
                 continue;
             };
+            scratch.clear();
+            let mut complete = true;
+            for &b in opt_slice {
+                if let Some(byte) = b {
+                    scratch.push(byte);
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let slice = scratch.as_slice();
             match isa {
                 Isa::X86_64 => {
                     if slot.name == "eflags" || slot.name == "rflags" {
                         let v = decode_u64(slice, self.endian);
-                        cpsr_or_flags = Some(v);
+                        status_or_flags = Some(v);
                         regs.insert(registers::x86::RFLAGS, Bits::from_u64(Width::B64, v));
                         for &(freg, bit) in &registers::x86::FLAGS {
                             regs.insert(freg, Bits::from_u64(Width::B1, (v >> bit) & 1));
@@ -198,6 +232,9 @@ impl RegLayout {
                     }
                 }
                 Isa::MipsO32 => {
+                    if slot.name == "sr" || slot.name == "status" {
+                        status_or_flags = Some(decode_u64(slice, self.endian));
+                    }
                     if let Some(reg) = slot.ir_reg
                         && let Some(width) = self.target.bank().width(reg)
                     {
@@ -208,7 +245,7 @@ impl RegLayout {
                 Isa::Gba => {
                     if slot.name == "cpsr" {
                         let v = decode_u64(slice, self.endian);
-                        cpsr_or_flags = Some(v);
+                        status_or_flags = Some(v);
                         regs.insert(RegId(16), Bits::from_u64(Width::B1, (v >> 31) & 1)); // N
                         regs.insert(RegId(17), Bits::from_u64(Width::B1, (v >> 30) & 1)); // Z
                         regs.insert(RegId(18), Bits::from_u64(Width::B1, (v >> 29) & 1)); // C
@@ -223,13 +260,78 @@ impl RegLayout {
             }
         }
         if !regs.contains_key(&self.target.bank().pc) {
-            return Err("truncated GDB register packet: missing PC register".into());
+            return Err("truncated or unavailable GDB register packet: missing PC register".into());
         }
         if isa == Isa::Gba && !regs.contains_key(&registers::gba::T) {
-            return Err("truncated GDB register packet: missing CPSR register".into());
+            return Err("truncated or unavailable GDB register packet: missing CPSR register".into());
         }
         validate_regs(self.target, &regs).map_err(|e| e.to_string())?;
-        Ok((regs, cpsr_or_flags))
+        Ok((regs, status_or_flags))
+    }
+
+    /// Encode a single register write into a slot slice, refusing unavailable (`None`) base bytes
+    /// on read-modify-write flag/CPSR registers so unavailable slots are never zero-clobbered.
+    pub fn encode_single_slots(&self, raw: &mut [Option<u8>], reg: RegId, value: &Bits) -> Result<Option<(usize, Vec<u8>)>, String> {
+        let isa = self.target.profile().isa();
+        let read_cur = |slots: &[Option<u8>], start: usize, len: usize| -> Result<Vec<u8>, String> {
+            let slice = slots.get(start..start + len).ok_or("GDB register packet truncated")?;
+            slice.iter().map(|b| b.ok_or_else(|| "register slot unavailable in GDB target".to_string())).collect()
+        };
+        if isa == Isa::X86_64 && (reg == registers::x86::RFLAGS || registers::x86::FLAGS.iter().any(|&(f, _)| f == reg)) {
+            let Some(slot) = self.slot_for_name("eflags").or_else(|| self.slot_for_name("rflags")) else {
+                return Err("GDB register layout missing eflags/rflags".into());
+            };
+            let cur = read_cur(raw, slot.offset, slot.byte_len)?;
+            let mut flags = decode_u64(&cur, self.endian);
+            if reg == registers::x86::RFLAGS {
+                flags = value.low_u64();
+            } else if let Some(&(_, bit)) = registers::x86::FLAGS.iter().find(|&&(f, _)| f == reg) {
+                if value.low_u64() != 0 {
+                    flags |= 1u64 << bit;
+                } else {
+                    flags &= !(1u64 << bit);
+                }
+            }
+            let enc = encode_u64(flags, slot.byte_len, self.endian);
+            for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+                *dst = Some(b);
+            }
+            return Ok(Some((slot.gdb_regnum, enc)));
+        }
+        if isa == Isa::Gba && matches!(reg.0, 16..=20) {
+            let Some(slot) = self.slot_for_name("cpsr") else {
+                return Err("GDB register layout missing cpsr".into());
+            };
+            let cur = read_cur(raw, slot.offset, slot.byte_len)?;
+            let mut cpsr = decode_u64(&cur, self.endian);
+            let bit = match reg.0 {
+                16 => 31,
+                17 => 30,
+                18 => 29,
+                19 => 28,
+                20 => 5,
+                _ => unreachable!(),
+            };
+            if value.low_u64() != 0 {
+                cpsr |= 1u64 << bit;
+            } else {
+                cpsr &= !(1u64 << bit);
+            }
+            let enc = encode_u64(cpsr, slot.byte_len, self.endian);
+            for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+                *dst = Some(b);
+            }
+            return Ok(Some((slot.gdb_regnum, enc)));
+        }
+        let Some(slot) = self.slot_for_ir(reg) else {
+            return Ok(None);
+        };
+        let _ = read_cur(raw, slot.offset, slot.byte_len)?;
+        let enc = encode_bits(value, slot.byte_len, self.endian);
+        for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+            *dst = Some(b);
+        }
+        Ok(Some((slot.gdb_regnum, enc)))
     }
 
     pub fn encode_single(&self, raw: &mut [u8], reg: RegId, value: &Bits) -> Result<Option<(usize, Vec<u8>)>, String> {
@@ -467,5 +569,14 @@ mod tests {
         assert!(x86.decode_bytes(&[]).is_err(), "truncated g packet must fail closed");
         let mut short = vec![0u8; 4];
         assert!(x86.encode_single(&mut short, registers::x86::RIP, &rip).is_err());
+
+        // Unavailable trailing slot preserves RIP decoding; MIPS64 width resolved cleanly.
+        let mut opt_buf: Vec<Option<u8>> = buf.iter().copied().map(Some).collect();
+        opt_buf.extend([None; 16]);
+        let (d2, _) = x86.decode_slots(&opt_buf).expect("dec with unavailable tail");
+        assert_eq!(d2[&registers::x86::RIP].low_u64(), 0x401000);
+        let m64 = mips.clone().for_packet_len(false, 38 * 8).expect("mips64 width");
+        assert_eq!(m64.packet_bytes, 304);
+        assert!(mips.for_packet_len(false, 123).is_err());
     }
 }

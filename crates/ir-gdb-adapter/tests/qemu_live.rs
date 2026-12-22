@@ -154,7 +154,7 @@ fn live_qemu_x86_64_attest_snapshot_probe_and_exit() {
 
     let endpoint = format!("127.0.0.1:{port}");
     let mut client = connect_with_retry(&endpoint, Instant::now() + Duration::from_secs(5));
-    let xml = fetch_target_xml(&mut client).unwrap_or(None);
+    let xml = fetch_target_xml(&mut client).expect("fetch target XML");
     let layout = RegLayout::from_target_and_xml(MachineTarget::X86_SYSV, xml.as_deref()).expect("layout");
     let remote = attest_remote(&mut client, &bin, sha1, 0, Some(0), &[exec_span]).expect("attest");
     let mut machine = GdbMachine::new(
@@ -166,6 +166,7 @@ fn live_qemu_x86_64_attest_snapshot_probe_and_exit() {
                 placement: remote.placement,
             },
             objects: remote.objects,
+            exec_spans: remote.exec_spans_runtime,
             layout,
             max_events: 128,
             close_mode: CloseMode::Kill,
@@ -252,7 +253,7 @@ fn live_qemu_mips_be_attest_snapshot_and_exit() {
 
     let endpoint = format!("127.0.0.1:{port}");
     let mut client = connect_with_retry(&endpoint, Instant::now() + Duration::from_secs(5));
-    let xml = fetch_target_xml(&mut client).unwrap_or(None);
+    let xml = fetch_target_xml(&mut client).expect("fetch mips target XML");
     let layout = RegLayout::from_target_and_xml(MachineTarget::MIPS_O32, xml.as_deref()).expect("layout");
     let remote = attest_remote(&mut client, &bin, sha1, 0x0040_0100, Some(0x0040_0100), &[exec_span])
         .expect("mips attest");
@@ -265,6 +266,7 @@ fn live_qemu_mips_be_attest_snapshot_and_exit() {
                 placement: remote.placement,
             },
             objects: remote.objects,
+            exec_spans: remote.exec_spans_runtime,
             layout,
             max_events: 64,
             close_mode: CloseMode::Kill,

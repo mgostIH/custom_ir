@@ -10,7 +10,7 @@ use ir_protocol::{
 use ir_runtime::engines::{BoundaryKind, DiffSide, DifferentialReport, DivergenceKind};
 use ir_workbench::ProbePlanOptions;
 
-use super::{DiffRun, DivergeRun, Executable, StopDetail, function, name, stop_detail};
+use super::{DiffRun, DivergeRun, StopDetail, name, stop_detail};
 
 fn escaped(value: &str) -> impl Display {
     fmt::from_fn(move |f| {
@@ -302,9 +302,12 @@ fn write_vptr(out: &mut impl Write, value: ObservedVptr, offset: Option<i64>) ->
     Ok(())
 }
 
-pub(super) fn probe(report: &Recording, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
-    let lookup = |at| function(elf, at).map(|(n, off)| (n.to_owned(), off));
-    let ctx = Context { arch: report.contract.target, lookup: &lookup };
+pub(super) fn probe_with(
+    report: &Recording,
+    lookup: &dyn Fn(Coord) -> Option<(String, u64)>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let ctx = Context { arch: report.contract.target, lookup };
     let limit = if report.completeness == Completeness::Complete { "" } else { " (event limit)" };
     writeln!(out, "{} at {:#x}: {} events{limit}; {}", report.contract.sha1,
         report.contract.placement.runtime_base, report.events.len(), ctx.stop(report.stop.reason))?;
@@ -356,9 +359,12 @@ pub(super) fn diff_with(
     Ok(())
 }
 
-pub(super) fn divergence(run: &DivergeRun, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
-    let lookup = |at| function(elf, at).map(|(n, off)| (n.to_owned(), off));
-    let ctx = Context { arch: run.arch, lookup: &lookup };
+pub(super) fn divergence_with(
+    run: &DivergeRun,
+    lookup: &dyn Fn(Coord) -> Option<(String, u64)>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let ctx = Context { arch: run.arch, lookup };
     let Some(d) = run.divergence else {
         return writeln!(out, "No divergence ({} events vs {})", run.events_a, run.events_b);
     };

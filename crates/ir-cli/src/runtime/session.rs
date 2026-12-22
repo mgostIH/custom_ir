@@ -236,6 +236,7 @@ impl SessionManager {
             Some("linux") => Backend::Linux,
             Some("gba") => Backend::Gba,
             Some("gdb") => Backend::Gdb,
+            None if request.gdb_endpoint.is_some() || request.runtime_base.is_some() => Backend::Gdb,
             None if linux.is_some() => Backend::Linux,
             None if gba_rom.is_some() => Backend::Gba,
             None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
@@ -244,6 +245,9 @@ impl SessionManager {
         let mut gba_scope = None;
         let (process, op_timeout, image) = match backend {
             Backend::Linux => {
+                if request.gdb_endpoint.is_some() || request.runtime_base.is_some() {
+                    return Err("gdb_endpoint/runtime_base require backend=\"gdb\"".into());
+                }
                 if request.max_steps.is_some() {
                     return Err("max_steps does not apply to Linux runtime sessions; use step/continue limits".into());
                 }
@@ -283,6 +287,9 @@ impl SessionManager {
                 (proc, op_timeout, admitted)
             }
             Backend::Gba => {
+                if request.gdb_endpoint.is_some() || request.runtime_base.is_some() {
+                    return Err("gdb_endpoint/runtime_base require backend=\"gdb\"".into());
+                }
                 if !request.args.is_empty() {
                     return Err("args apply only to Linux runtime sessions".into());
                 }
@@ -363,7 +370,7 @@ impl SessionManager {
                     .map(|s| parse_u64(s, "runtime_base"))
                     .transpose()?;
                 let max_events = bounded(request.max_events.map(|n| n as u64), 1024, MAX_EVENTS as u64, "max_events")? as usize;
-                let timeout_ms = bounded(request.timeout_ms, super::gdb::DEFAULT_GDB_TIMEOUT_MS, super::gdb::MAX_GDB_TIMEOUT_MS, "timeout_ms")?;
+                let timeout_ms = super::gdb::bounded_gdb_timeout(request.timeout_ms)?;
                 let op_timeout = Duration::from_millis(timeout_ms);
                 let deadline = Instant::now() + op_timeout;
                 let (gdb_target, admitted) = if let Some(image) = linux {

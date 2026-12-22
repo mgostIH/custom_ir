@@ -40,7 +40,14 @@ pub struct RspClient {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     no_ack: bool,
+    pub current_thread: Option<String>,
     pub features: StubFeatures,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Offsets {
+    Reloc { text: Option<u64>, data: Option<u64> },
+    TextSeg { text_seg: u64, data: Option<u64> },
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -51,6 +58,57 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0xf) as usize] as char);
     }
     out
+}
+
+/// Expand GDB RSP run-length encoding (`<byte>*<count>`, where count = next - 29).
+/// Rejects invalid repeat prefixes/counts and enforces `MAX_PACKET_BYTES`.
+pub fn expand_rle(data: &[u8]) -> Result<Vec<u8>, String> {
+    if !data.contains(&b'*') {
+        return Ok(data.to_vec());
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'*' {
+            let prev = *out.last().ok_or("RSP RLE '*' at start of packet")?;
+            let count_byte = *data.get(i + 1).ok_or("truncated RSP RLE sequence")?;
+            if !(32..=126).contains(&count_byte) || count_byte == b'#' || count_byte == b'$' {
+                return Err(format!("invalid RSP RLE repeat byte {count_byte:#04x}"));
+            }
+            let repeat = usize::from(count_byte - 29);
+            if out.len() + repeat > MAX_PACKET_BYTES {
+                return Err("expanded RSP RLE packet exceeds maximum size".into());
+            }
+            out.resize(out.len() + repeat, prev);
+            i += 2;
+        } else {
+            if out.len() >= MAX_PACKET_BYTES {
+                return Err("expanded RSP RLE packet exceeds maximum size".into());
+            }
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a `g` register-packet reply, preserving unavailable (`xx`) byte slots as `None`.
+pub fn decode_reg_slots(text: &str) -> Result<Vec<Option<u8>>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err("odd-length RSP register hex payload".into());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        if matches!(pair, [b'x', b'x'] | [b'X', b'X']) {
+            out.push(None);
+        } else {
+            let hi = hex_nibble(pair[0])?;
+            let lo = hex_nibble(pair[1])?;
+            out.push(Some((hi << 4) | lo));
+        }
+    }
+    Ok(out)
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
@@ -173,6 +231,7 @@ impl RspClient {
             reader: BufReader::new(stream),
             writer,
             no_ack: false,
+            current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
                 ..StubFeatures::default()
@@ -197,6 +256,7 @@ impl RspClient {
             reader: BufReader::new(stream),
             writer,
             no_ack: false,
+            current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
                 ..StubFeatures::default()
@@ -207,7 +267,10 @@ impl RspClient {
     }
 
     fn negotiate(&mut self) -> Result<(), String> {
-        let reply = self.query("qSupported:swbreak+;hwbreak-;xmlRegisters=i386,mips,arm")?;
+        // Advertise stop-reply formats we can parse (including hwbreak+ so mGBA
+        // emits structured T05 replies instead of S05k); watchpoint installation
+        // remains refused by GdbMachine::install.
+        let reply = self.query("qSupported:swbreak+;hwbreak+;xmlRegisters=i386,mips,arm")?;
         let mut feats = StubFeatures {
             packet_size: DEFAULT_PACKET_SIZE,
             ..StubFeatures::default()
@@ -247,6 +310,12 @@ impl RspClient {
             }
         }
         self.features = feats;
+        if let Ok(qc) = self.query("qC")
+            && let Some(tid) = qc.strip_prefix("QC")
+            && !tid.is_empty()
+        {
+            self.current_thread = Some(tid.to_string());
+        }
         Ok(())
     }
 
@@ -264,6 +333,16 @@ impl RspClient {
         let mut b = [0u8; 1];
         self.reader.read_exact(&mut b)?;
         Ok(b[0])
+    }
+
+    fn drain_notification(&mut self) -> Result<(), String> {
+        // Async notification packet (%...#xx): drain payload and 2-byte checksum without ACK.
+        let _ = self.read_until_checksum()?;
+        let mut sum_hex = [0u8; 2];
+        self.reader
+            .read_exact(&mut sum_hex)
+            .map_err(|e| format!("RSP notification checksum read failed: {e}"))?;
+        Ok(())
     }
 
     fn send_raw(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -286,6 +365,10 @@ impl RspClient {
                     b'+' => return Ok(()),
                     b'-' => break,
                     b'\x03' | b'\r' | b'\n' => continue,
+                    b'%' => {
+                        self.drain_notification()?;
+                        continue;
+                    }
                     other => {
                         return Err(format!("unexpected byte {other:#04x} waiting for RSP ack"));
                     }
@@ -297,7 +380,7 @@ impl RspClient {
 
     fn recv_raw(&mut self) -> Result<Vec<u8>, String> {
         for _ in 0..MAX_RETRIES {
-            // Skip stray acks/newlines before packet start '$'.
+            // Skip stray acks/newlines/notifications before packet start '$'.
             loop {
                 let b = self
                     .read_byte()
@@ -309,12 +392,7 @@ impl RspClient {
                     continue;
                 }
                 if b == b'%' {
-                    // Async notification packet (%...#xx): drain payload AND its 2-byte checksum.
-                    let _ = self.read_until_checksum()?;
-                    let mut sum_hex = [0u8; 2];
-                    self.reader
-                        .read_exact(&mut sum_hex)
-                        .map_err(|e| format!("RSP notification checksum read failed: {e}"))?;
+                    self.drain_notification()?;
                     continue;
                 }
                 return Err(format!("unexpected byte {b:#04x} before RSP packet start"));
@@ -324,9 +402,11 @@ impl RspClient {
             self.reader
                 .read_exact(&mut sum_hex)
                 .map_err(|e| format!("RSP checksum read failed: {e}"))?;
-            let expected = (hex_nibble(sum_hex[0])? << 4) | hex_nibble(sum_hex[1])?;
+            let expected = hex_nibble(sum_hex[0])
+                .and_then(|hi| Ok((hi << 4) | hex_nibble(sum_hex[1])?))
+                .ok();
             let actual = checksum(&payload);
-            if actual == expected {
+            if expected == Some(actual) {
                 if !self.no_ack {
                     self.writer
                         .write_all(b"+")
@@ -374,6 +454,13 @@ impl RspClient {
 
     pub fn exchange(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         self.send_raw(payload)?;
+        let raw = self.recv_raw()?;
+        expand_rle(&raw)
+    }
+
+    /// Raw exchange without RLE expansion (for binary `qXfer` replies where `*` is escaped).
+    pub fn exchange_raw(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.send_raw(payload)?;
         self.recv_raw()
     }
 
@@ -388,6 +475,11 @@ impl RspClient {
             return Err(format!("{cmd}: {err}"));
         }
         Ok(reply)
+    }
+
+    pub fn read_regs_slots(&mut self) -> Result<Vec<Option<u8>>, String> {
+        let reply = self.query_checked("g")?;
+        decode_reg_slots(&reply)
     }
 
     pub fn read_regs_raw(&mut self) -> Result<Vec<u8>, String> {
@@ -498,20 +590,55 @@ impl RspClient {
         let cmd = format!("Hg{tid}");
         let reply = self.query_checked(&cmd)?;
         if reply == "OK" || reply.is_empty() {
+            self.current_thread = Some(tid.to_string());
             Ok(())
         } else {
             Err(format!("Hg{tid} failed: {reply:?}"))
         }
     }
 
+    fn recv_stop_reply(&mut self) -> Result<StopReply, String> {
+        for _ in 0..MAX_XFER_CHUNKS {
+            let raw = self.recv_raw()?;
+            // Skip standard O<hex> console output packets so stdout stays strictly IRPB.
+            if raw.first() == Some(&b'O')
+                && raw.len() >= 3
+                && !raw.len().is_multiple_of(2)
+                && raw[1..].iter().all(u8::is_ascii_hexdigit)
+            {
+                continue;
+            }
+            let expanded = expand_rle(&raw)?;
+            let reply = String::from_utf8(expanded)
+                .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
+            let parsed = parse_stop_reply(&reply)?;
+            if let StopReply::Signal { thread: Some(ref tid), .. } = parsed {
+                self.current_thread = Some(tid.clone());
+            }
+            return Ok(parsed);
+        }
+        Err("exceeded maximum console output packets waiting for RSP stop reply".into())
+    }
+
     pub fn single_step(&mut self) -> Result<StopReply, String> {
+        if let Some(tid) = self.current_thread.clone() {
+            if self.features.vcont_step_tid {
+                self.send_raw(format!("vCont;s:{tid}").as_bytes())?;
+                return self.recv_stop_reply();
+            }
+            if !self.features.vcont_step {
+                let _ = self.query(&format!("Hc{tid}"));
+                self.send_raw(b"s")?;
+                return self.recv_stop_reply();
+            }
+        }
         let cmd = if self.features.vcont_step {
             "vCont;s"
         } else {
             "s"
         };
-        let reply = self.query(cmd)?;
-        parse_stop_reply(&reply)
+        self.send_raw(cmd.as_bytes())?;
+        self.recv_stop_reply()
     }
 
     pub fn continue_run(&mut self) -> Result<StopReply, String> {
@@ -520,11 +647,11 @@ impl RspClient {
         } else {
             "c"
         };
-        let reply = self.query(cmd)?;
-        parse_stop_reply(&reply)
+        self.send_raw(cmd.as_bytes())?;
+        self.recv_stop_reply()
     }
 
-    pub fn qoffsets(&mut self) -> Result<Option<[Option<u64>; 2]>, String> {
+    pub fn qoffsets(&mut self) -> Result<Option<Offsets>, String> {
         let reply = self.query("qOffsets")?;
         if reply.is_empty() || parse_error_reply(&reply).is_some() {
             return Ok(None);
@@ -542,10 +669,10 @@ impl RspClient {
             }
         }
         if let Some(seg) = text_seg {
-            return Ok(Some([Some(seg), data]));
+            return Ok(Some(Offsets::TextSeg { text_seg: seg, data }));
         }
         if text.is_some() || data.is_some() {
-            Ok(Some([text, data]))
+            Ok(Some(Offsets::Reloc { text, data }))
         } else {
             Ok(None)
         }
@@ -557,7 +684,7 @@ impl RspClient {
         let chunk_len = self.features.packet_size.saturating_sub(32).clamp(16, MAX_MEMORY_CHUNK);
         for _ in 0..MAX_XFER_CHUNKS {
             let cmd = format!("qXfer:{object}:read:{annex}:{offset:x},{chunk_len:x}");
-            let raw = self.exchange(cmd.as_bytes())?;
+            let raw = self.exchange_raw(cmd.as_bytes())?;
             if raw.is_empty() {
                 return if offset == 0 {
                     Ok(None)
@@ -594,8 +721,12 @@ impl RspClient {
 
     pub fn detach(&mut self) -> Result<(), String> {
         let _ = self.set_timeout(Duration::from_millis(500));
-        let _ = self.send_raw(b"D");
-        Ok(())
+        let reply = self.query_checked("D")?;
+        if reply == "OK" || reply.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("detach reply unexpected: {reply:?}"))
+        }
     }
 
     pub fn kill(&mut self) -> Result<(), String> {
@@ -691,5 +822,15 @@ mod tests {
         assert_eq!(parse_stop_reply("X0b;process:42").expect("mp term"), StopReply::Terminated(11));
         assert!(parse_stop_reply("T0").is_err());
         assert!(parse_stop_reply("E01").is_err());
+    }
+
+    #[test]
+    fn rle_and_unavailable_reg_slots() {
+        assert_eq!(expand_rle(b"0* 5").expect("rle"), b"00005");
+        assert!(expand_rle(b"* ").is_err());
+        let slots = decode_reg_slots("0102xx04").expect("slots");
+        assert_eq!(slots, vec![Some(0x01), Some(0x02), None, Some(0x04)]);
+        assert!(decode_reg_slots("x0").is_err());
+        assert!(decode_reg_slots("01x").is_err());
     }
 }

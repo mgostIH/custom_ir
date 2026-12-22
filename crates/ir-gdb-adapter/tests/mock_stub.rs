@@ -39,7 +39,10 @@ struct MockState {
     send_async_before_g: bool,
     step_sequence: Vec<u64>,
     cont_sequence: Vec<u64>,
+    cont_rsp_override: Option<u64>,
     last_step_removed: bool,
+    send_console_before_exit: bool,
+    qoffsets_reply: Option<String>,
 }
 
 fn spawn_mock(state: Arc<Mutex<MockState>>) -> (String, thread::JoinHandle<()>) {
@@ -62,14 +65,28 @@ fn spawn_mock(state: Arc<Mutex<MockState>>) -> (String, thread::JoinHandle<()>) 
             if send_async {
                 st.send_async_before_g = false;
             }
+            let send_console = (cmd == "c" || cmd == "vCont;c") && st.send_console_before_exit && reply.starts_with('W');
+            if send_console {
+                st.send_console_before_exit = false;
+            }
             drop(st);
             if cmd == "D" || cmd == "k" {
+                if cmd == "D" {
+                    let frame = frame_packet(b"OK");
+                    let _ = stream.write_all(&frame);
+                    let _ = stream.flush();
+                }
                 break;
             }
             if send_async {
                 let mut notif = frame_packet(b"Stop:T05");
                 notif[0] = b'%';
                 let _ = stream.write_all(&notif);
+                let _ = stream.flush();
+            }
+            if send_console {
+                let frame = frame_packet(b"O48690a");
+                let _ = stream.write_all(&frame);
                 let _ = stream.flush();
             }
             if send_bad && !no_ack {
@@ -138,7 +155,7 @@ fn handle_cmd(cmd: &str, state: &Arc<Mutex<MockState>>) -> String {
         return if st.use_vcont { "vCont;c;C;s;S".into() } else { String::new() };
     }
     if cmd == "qOffsets" {
-        return st.qoffsets.clone().unwrap_or_default();
+        return st.qoffsets_reply.clone().or_else(|| st.qoffsets.clone()).unwrap_or_default();
     }
     if let Some(rest) = cmd.strip_prefix("qXfer:features:read:") {
         let (annex, _) = rest.split_once(':').unwrap_or((rest, ""));
@@ -244,6 +261,9 @@ fn handle_cmd(cmd: &str, state: &Arc<Mutex<MockState>>) -> String {
         if let Some(pc) = next_cont {
             let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
             let _ = layout.encode_single(&mut st.regs, registers::x86::RIP, &Bits::from_u64(Width::B64, pc));
+            if let Some(rsp) = st.cont_rsp_override.take() {
+                let _ = layout.encode_single(&mut st.regs, registers::x86::RSP, &Bits::from_u64(Width::B64, rsp));
+            }
             return "T05swbreak:;".into();
         }
         if let Some(code) = st.exit_on_cont {
@@ -297,7 +317,10 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
         send_async_before_g: false,
         step_sequence: vec![],
         cont_sequence: vec![],
+        cont_rsp_override: None,
         last_step_removed: false,
+        send_console_before_exit: false,
+        qoffsets_reply: None,
     }));
     let (addr_bad, h_bad) = spawn_mock(Arc::clone(&st_bad));
     let mut c_bad = RspClient::connect(&addr_bad, Duration::from_secs(2)).expect("connect");
@@ -336,7 +359,10 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
         send_async_before_g: false,
         step_sequence: vec![],
         cont_sequence: vec![],
+        cont_rsp_override: None,
         last_step_removed: false,
+        send_console_before_exit: false,
+        qoffsets_reply: None,
     }));
     let (addr_ok, h_ok) = spawn_mock(Arc::clone(&st_ok));
     let mut c_ok = RspClient::connect(&addr_ok, Duration::from_secs(2)).expect("connect");
@@ -349,7 +375,8 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
     }])
     .expect("attest ok");
     assert_eq!(remote.placement.runtime_base, 0x5555_0000);
-    assert!(remote.objects.iter().any(|o| o.name.as_deref() == Some("/lib/fake.so")));
+    assert!(remote.libraries.iter().any(|o| o.name == "/lib/fake.so"));
+    assert_eq!(remote.objects.len(), 1, "only verified main object belongs in identity-normalized objects");
 
     // Exercise machine: hw watch rejection, transfer probe hit + re-arm + exit, apply.
     let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
@@ -360,6 +387,7 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
             placement: remote.placement,
         },
         objects: remote.objects,
+        exec_spans: remote.exec_spans_runtime,
         layout,
         max_events: 64,
         close_mode: CloseMode::Detach,
@@ -456,7 +484,10 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
         // 2) continue hits Transfer probe B (base+0x04)
         // 3) after stepping past C, continue hits Exit(0)
         cont_sequence: vec![base, base + 4],
+        cont_rsp_override: None,
         last_step_removed: false,
+        send_console_before_exit: true,
+        qoffsets_reply: None,
     }));
     let (addr, handle) = spawn_mock(Arc::clone(&st));
     let client = RspClient::connect(&addr, Duration::from_secs(2)).expect("connect");
@@ -472,6 +503,7 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
     let mut machine = GdbMachine::new(client, GdbConfig {
         contract,
         objects: vec![],
+        exec_spans: vec![],
         layout,
         max_events: 32,
         close_mode: CloseMode::Detach,
@@ -548,7 +580,10 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
         send_async_before_g: false,
         step_sequence: vec![base + 7],
         cont_sequence: vec![base + 6],
+        cont_rsp_override: Some(rsp_val + 8),
         last_step_removed: false,
+        send_console_before_exit: false,
+        qoffsets_reply: None,
     }));
     let (addr2, h2) = spawn_mock(Arc::clone(&st2));
     let client2 = RspClient::connect(&addr2, Duration::from_secs(2)).expect("connect2");
@@ -563,6 +598,7 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
             },
         },
         objects: vec![],
+        exec_spans: vec![],
         layout: layout2,
         max_events: 16,
         close_mode: CloseMode::Detach,
@@ -575,6 +611,16 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
     let rstop = m2.run(RunUntil::Return(ir_protocol::ReturnGoal::Abi)).expect("return");
     assert!(matches!(rstop.reason, StopReason::Returned(_)), "{rstop:?}");
     assert!(st2.lock().expect("lock").breakpoints.iter().any(|&(a, _)| a == base + 6), "user probe at ret_pc must be preserved");
+    let bad_trig = m2.run(RunUntil::Trigger(ir_protocol::ProbeId(999))).expect_err("unknown trigger");
+    assert!(matches!(bad_trig, RuntimeError::UnknownProbe(_)), "{bad_trig:?}");
+    // Atomic apply: {rax, xmm0} must fail before modifying rax.
+    let mut bad_regs = BTreeMap::new();
+    bad_regs.insert(ir_protocol::RegId(0), Bits::from_u64(Width::B64, 0xdead));
+    bad_regs.insert(ir_protocol::RegId(32), Bits::from_u64(Width::new(128).expect("128"), 0xbeef));
+    let app_err = m2.apply(&StateDelta { regs: bad_regs, mem: vec![], inputs: BTreeMap::new() }).expect_err("preflight reject");
+    assert!(matches!(app_err, RuntimeError::MissingRegister(_)), "{app_err:?}");
+    let after_snap = m2.snapshot(&StateQuery { regs: vec![ir_protocol::RegId(0)], mem_spans: vec![] }).expect("snap");
+    assert_eq!(after_snap.regs[&ir_protocol::RegId(0)].low_u64(), 0, "rax must not be mutated when xmm0 fails preflight");
     let sstop = m2.run(RunUntil::Steps(1)).expect("steps 1");
     assert_eq!(sstop.reason, StopReason::StepLimit);
     assert_eq!(sstop.steps, 1);

@@ -3,11 +3,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use ir_protocol::{
     AddrSpan, Bits, Capability, ContextId, Coord, Endian, Epoch, EventPayload, FaultKind,
-    ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine,
-    ObservableMachine, ObservedVptr, PartialState, ProbeId, ProbeMode, ProbeSpec, Projection,
-    ProjectionFailure, RegId, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta,
-    StateQuery, StopReason, StopReport, TargetAddr, Trigger, Width, resolve_return,
-    validate_regs,
+    ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine,
+    ObservedVptr, PartialState, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure,
+    RegId, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason,
+    StopReport, TargetAddr, Trigger, resolve_return, validate_regs,
 };
 
 use crate::{
@@ -25,6 +24,9 @@ pub enum CloseMode {
 pub struct GdbConfig {
     pub contract: ImageContract,
     pub objects: Vec<LoadedObject>,
+    /// Verified executable spans in runtime VA coordinates (falls back to
+    /// `contract.placement.mapping_spans` only when empty in direct tests).
+    pub exec_spans: Vec<AddrSpan>,
     pub layout: RegLayout,
     pub max_events: usize,
     pub close_mode: CloseMode,
@@ -34,13 +36,23 @@ struct InstalledProbe {
     id: ProbeId,
     spec: ProbeSpec,
     runtime_addr: u64,
+    context: u32,
     bp_kind: u32,
+}
+
+struct ReturnWatch {
+    pc: u64,
+    ctx: u32,
+    kind: u32,
+    owns_bp: bool,
+    stack_slot: Option<(RegId, AddrSpan)>,
 }
 
 pub struct GdbMachine {
     client: RspClient,
     contract: ImageContract,
     objects: Vec<LoadedObject>,
+    exec_spans: Vec<AddrSpan>,
     layout: RegLayout,
     epoch: Epoch,
     next_probe: u64,
@@ -48,24 +60,41 @@ pub struct GdbMachine {
     events: VecDeque<RuntimeEvent>,
     event_bytes: usize,
     max_events: usize,
+    capped: bool,
     close_mode: CloseMode,
+    /// Only set for truly terminal stops (`W`/`X`), never live signals (`S`/`T`).
     exited: Option<StopReport>,
+    /// Tracks a probe stop that has already been dispatched at the current PC/ctx
+    /// so we only step past handled hits and never skip a newly installed probe.
+    last_handled_probe: Option<(ProbeId, u64, u32)>,
     closed: bool,
 }
 
-type RawState = (Vec<u8>, BTreeMap<RegId, Bits>, Option<u64>, TargetAddr);
+type RawState = (BTreeMap<RegId, Bits>, Option<u64>, TargetAddr);
 
 enum ProbeOutcome {
     Continued(TargetAddr),
     Stopped(StopReport),
 }
 
+enum StepEvent {
+    Trap,
+    Exited(i32),
+    Signal(u8, bool),
+}
+
 impl GdbMachine {
     pub fn new(client: RspClient, config: GdbConfig) -> Self {
+        let exec_spans = if config.exec_spans.is_empty() {
+            config.contract.placement.mapping_spans.clone()
+        } else {
+            config.exec_spans
+        };
         Self {
             client,
             contract: config.contract,
             objects: config.objects,
+            exec_spans,
             layout: config.layout,
             epoch: Epoch(0),
             next_probe: 1,
@@ -73,30 +102,33 @@ impl GdbMachine {
             events: VecDeque::new(),
             event_bytes: 0,
             max_events: config.max_events.max(1),
+            capped: false,
             close_mode: config.close_mode,
             exited: None,
+            last_handled_probe: None,
             closed: false,
         }
     }
 
     fn read_state(&mut self) -> Result<RawState, RuntimeError> {
-        let raw = self.client.read_regs_raw().map_err(|_| RuntimeError::RemoteIo)?;
-        let (regs, flags) = self
+        let slots = self.client.read_regs_slots().map_err(|_| RuntimeError::RemoteIo)?;
+        let (regs, status) = self
             .layout
-            .decode_bytes(&raw)
+            .decode_slots(&slots)
             .map_err(|_| RuntimeError::RemoteIo)?;
-        let loc = self.location_from_regs(&regs);
-        Ok((raw, regs, flags, loc))
+        let loc = self.location_from_regs(&regs, status);
+        Ok((regs, status, loc))
     }
 
-    fn location_from_regs(&self, regs: &BTreeMap<RegId, Bits>) -> TargetAddr {
+    fn location_from_regs(&self, regs: &BTreeMap<RegId, Bits>, status: Option<u64>) -> TargetAddr {
         let pc_reg = self.contract.target.bank().pc;
         let pc = regs.get(&pc_reg).map_or(0, Bits::low_u64);
         let ctx = match self.contract.target.profile().isa() {
             ir_protocol::Isa::Gba => regs
                 .get(&ir_protocol::registers::gba::T)
                 .map_or(0, |b| b.low_u64() as u32),
-            ir_protocol::Isa::X86_64 | ir_protocol::Isa::MipsO32 => 0,
+            ir_protocol::Isa::MipsO32 => status.map_or(0, |sr| ((sr >> 26) & 1) as u32),
+            ir_protocol::Isa::X86_64 => 0,
         };
         if let Some(static_va) = self.runtime_to_static(pc) {
             TargetAddr::Module(Coord {
@@ -111,17 +143,27 @@ impl GdbMachine {
         }
     }
 
+    fn loc_runtime(&self, loc: TargetAddr) -> (u64, u32) {
+        match loc {
+            TargetAddr::Module(c) => (self.static_to_runtime(c.addr).unwrap_or(c.addr), c.context),
+            TargetAddr::External { context, addr } => (addr, context),
+        }
+    }
+
     fn static_to_runtime(&self, static_va: u64) -> Option<u64> {
         self.contract.placement.static_to_runtime(static_va)
     }
 
     fn runtime_to_static(&self, runtime_va: u64) -> Option<u64> {
         let p = &self.contract.placement;
-        let in_span = p.mapping_spans.iter().any(|s| s.contains(runtime_va));
-        if !in_span {
+        if !p.mapping_spans.iter().any(|s| s.contains(runtime_va)) {
             return None;
         }
         p.runtime_to_static(runtime_va)
+    }
+
+    fn is_executable_runtime(&self, runtime_va: u64) -> bool {
+        self.exec_spans.iter().any(|s| s.contains(runtime_va))
     }
 
     fn push_event(&mut self, probe_id: ProbeId, payload: EventPayload) -> Result<(), RuntimeError> {
@@ -132,6 +174,7 @@ impl GdbMachine {
         };
         let sz = event.retained_bytes();
         if self.events.len() >= self.max_events || self.event_bytes.saturating_add(sz) > MAX_QUEUED_EVENT_BYTES {
+            self.capped = true;
             return Err(RuntimeError::EventQueueFull);
         }
         self.event_bytes += sz;
@@ -139,21 +182,56 @@ impl GdbMachine {
         Ok(())
     }
 
-    fn read_word_remote(&mut self, addr: u64, width: Width, endian: Endian) -> Result<u64, RuntimeError> {
-        let n = usize::from(width.bits() / 8);
+    fn read_word_remote(&mut self, addr: u64, bytes_len: usize, endian: Endian) -> Result<u64, RuntimeError> {
         let bytes = self
             .client
-            .read_memory(addr, n)
-            .map_err(|_| RuntimeError::MissingMemorySpan(AddrSpan { start: addr, len: n as u64 }))?;
+            .read_memory(addr, bytes_len)
+            .map_err(|_| RuntimeError::MissingMemorySpan(AddrSpan { start: addr, len: bytes_len as u64 }))?;
         let mut buf = [0u8; 8];
         match endian {
-            Endian::Little => buf[..n].copy_from_slice(&bytes),
-            Endian::Big => buf[8 - n..].copy_from_slice(&bytes),
+            Endian::Little => buf[..bytes_len].copy_from_slice(&bytes),
+            Endian::Big => buf[8 - bytes_len..].copy_from_slice(&bytes),
         }
-        Ok(match endian {
+        let raw = match endian {
             Endian::Little => u64::from_le_bytes(buf),
             Endian::Big => u64::from_be_bytes(buf),
-        })
+        };
+        if self.contract.target.profile().isa() == ir_protocol::Isa::MipsO32 && bytes_len == 4 {
+            Ok(i64::from(raw as u32 as i32) as u64)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    fn capture_regs_event(
+        &mut self,
+        probe_id: ProbeId,
+        loc: TargetAddr,
+        spec: &ProbeSpec,
+        regs: &BTreeMap<RegId, Bits>,
+    ) -> Result<(), RuntimeError> {
+        for proj in &spec.projections {
+            if let Projection::Regs(list) = proj {
+                let mut captured = BTreeMap::new();
+                for &r in list {
+                    if let Some(v) = regs.get(&r) {
+                        captured.insert(r, v.clone());
+                    } else {
+                        self.push_event(
+                            probe_id,
+                            EventPayload::ProjectionOmitted {
+                                location: loc,
+                                failure: ProjectionFailure::MissingRegister(r),
+                            },
+                        )?;
+                    }
+                }
+                if !captured.is_empty() {
+                    self.push_event(probe_id, EventPayload::RegCapture { location: loc, regs: captured })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_probe_events(
@@ -167,7 +245,7 @@ impl GdbMachine {
     ) -> Result<ProbeOutcome, RuntimeError> {
         let coord = match loc {
             TargetAddr::Module(c) => c,
-            TargetAddr::External { context, addr } => Coord { context, addr },
+            TargetAddr::External { addr, .. } => return Err(RuntimeError::InvalidAddress(addr)),
         };
         let mut after_loc = loc;
         match &spec.trigger {
@@ -178,16 +256,27 @@ impl GdbMachine {
                         for &r in list {
                             if let Some(v) = regs.get(&r) {
                                 captured.insert(r, v.clone());
+                            } else {
+                                self.push_event(
+                                    probe_id,
+                                    EventPayload::ProjectionOmitted {
+                                        location: loc,
+                                        failure: ProjectionFailure::MissingRegister(r),
+                                    },
+                                )?;
                             }
                         }
                     }
                 }
                 self.push_event(probe_id, EventPayload::Hit { coord, regs: captured })?;
+                let (rt, ctx) = self.loc_runtime(loc);
+                self.last_handled_probe = Some((probe_id, rt, ctx));
             }
             Trigger::Transfer { at, kind } => {
                 if let Some(limit) = step_budget && *steps >= limit {
-                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps)?));
+                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps, false)?));
                 }
+                self.capture_regs_event(probe_id, loc, spec, regs)?;
                 let mut vptr = None;
                 let mut vptr_offset = None;
                 for proj in &spec.projections {
@@ -201,9 +290,9 @@ impl GdbMachine {
                         if let Some(base) = regs.get(reg) {
                             let recv_addr = base.low_u64().wrapping_add_signed(*offset);
                             let load_addr = recv_addr.wrapping_add_signed(vo.unwrap_or(0));
-                            let w = self.contract.target.profile().register_pointer_width();
+                            let ptr_bytes = usize::from(self.contract.target.profile().stored_pointer_bytes());
                             let e = self.contract.target.profile().endian();
-                            if let Ok(raw_vp) = self.read_word_remote(load_addr, w, e) {
+                            if let Ok(raw_vp) = self.read_word_remote(load_addr, ptr_bytes, e) {
                                 vptr = Some(if let Some(st) = self.runtime_to_static(raw_vp) {
                                     ObservedVptr::Module(st)
                                 } else {
@@ -216,32 +305,30 @@ impl GdbMachine {
                                         location: loc,
                                         failure: ProjectionFailure::MissingMemorySpan(AddrSpan {
                                             start: load_addr,
-                                            len: u64::from(w.bits() / 8),
+                                            len: ptr_bytes as u64,
                                         }),
                                     },
                                 )?;
                             }
+                        } else {
+                            self.push_event(
+                                probe_id,
+                                EventPayload::ProjectionOmitted {
+                                    location: loc,
+                                    failure: ProjectionFailure::MissingRegister(*reg),
+                                },
+                            )?;
                         }
                     }
                 }
                 let rt_addr = self.static_to_runtime(at.addr).unwrap_or(at.addr);
                 let bp_kind = self.layout.sw_breakpoint_kind(at.context);
-                self.client
-                    .remove_sw_breakpoint(rt_addr, bp_kind)
-                    .map_err(|_| RuntimeError::RemoteIo)?;
-                let step_reply = self.client.single_step();
-                *steps = steps.saturating_add(1);
-                let rearm = self.client.set_sw_breakpoint(rt_addr, bp_kind);
-                if rearm.is_err() && !matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
-                    return Err(RuntimeError::RemoteIo);
-                }
-                match step_reply {
-                    Ok(StopReply::Signal { thread, .. }) => {
-                        if let Some(tid) = thread {
-                            let _ = self.client.select_thread(&tid);
-                        }
-                        let (_, after_regs, _, dst) = self.read_state()?;
+                let step_ev = self.step_over_breakpoint(rt_addr, bp_kind, steps)?;
+                match step_ev {
+                    StepEvent::Trap => {
+                        let (_, _, dst) = self.read_state()?;
                         after_loc = dst;
+                        self.last_handled_probe = None;
                         self.push_event(
                             probe_id,
                             EventPayload::Transfer {
@@ -253,24 +340,26 @@ impl GdbMachine {
                                 owner: None,
                             },
                         )?;
+                        let (after_regs, _, _) = self.read_state()?;
                         self.emit_extra_projections(probe_id, spec, dst, &after_regs)?;
                     }
-                    Ok(StopReply::Exited(code)) => {
-                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps)?));
+                    StepEvent::Exited(code) => {
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps, true)?));
                     }
-                    Ok(StopReply::Terminated(sig)) => {
+                    StepEvent::Signal(sig, terminal) => {
+                        let (_, _, cur) = self.read_state().unwrap_or((BTreeMap::new(), None, loc));
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(
-                            loc,
+                            cur,
                             StopReason::Fault(FaultKind::Signal(u32::from(sig))),
                             *steps,
+                            terminal,
                         )?));
                     }
-                    Err(_) => return Err(RuntimeError::RemoteIo),
                 }
             }
             Trigger::CallBoundary(at) => {
                 if let Some(limit) = step_budget && *steps >= limit {
-                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps)?));
+                    return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::StepLimit, *steps, false)?));
                 }
                 let mut reg_vals = BTreeMap::new();
                 for proj in &spec.projections {
@@ -278,28 +367,26 @@ impl GdbMachine {
                         for &r in list {
                             if let Some(v) = regs.get(&r) {
                                 reg_vals.insert(r, v.low_u64());
+                            } else {
+                                self.push_event(
+                                    probe_id,
+                                    EventPayload::ProjectionOmitted {
+                                        location: loc,
+                                        failure: ProjectionFailure::MissingRegister(r),
+                                    },
+                                )?;
                             }
                         }
                     }
                 }
                 let rt_addr = self.static_to_runtime(at.addr).unwrap_or(at.addr);
                 let bp_kind = self.layout.sw_breakpoint_kind(at.context);
-                self.client
-                    .remove_sw_breakpoint(rt_addr, bp_kind)
-                    .map_err(|_| RuntimeError::RemoteIo)?;
-                let step_reply = self.client.single_step();
-                *steps = steps.saturating_add(1);
-                let rearm = self.client.set_sw_breakpoint(rt_addr, bp_kind);
-                if rearm.is_err() && !matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
-                    return Err(RuntimeError::RemoteIo);
-                }
-                match step_reply {
-                    Ok(StopReply::Signal { thread, .. }) => {
-                        if let Some(tid) = thread {
-                            let _ = self.client.select_thread(&tid);
-                        }
-                        let (_, _, _, dst) = self.read_state()?;
+                let step_ev = self.step_over_breakpoint(rt_addr, bp_kind, steps)?;
+                match step_ev {
+                    StepEvent::Trap => {
+                        let (_, _, dst) = self.read_state()?;
                         after_loc = dst;
+                        self.last_handled_probe = None;
                         self.push_event(
                             probe_id,
                             EventPayload::CallSample {
@@ -311,17 +398,18 @@ impl GdbMachine {
                             },
                         )?;
                     }
-                    Ok(StopReply::Exited(code)) => {
-                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps)?));
+                    StepEvent::Exited(code) => {
+                        return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps, true)?));
                     }
-                    Ok(StopReply::Terminated(sig)) => {
+                    StepEvent::Signal(sig, terminal) => {
+                        let (_, _, cur) = self.read_state().unwrap_or((BTreeMap::new(), None, loc));
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(
-                            loc,
+                            cur,
                             StopReason::Fault(FaultKind::Signal(u32::from(sig))),
                             *steps,
+                            terminal,
                         )?));
                     }
-                    Err(_) => return Err(RuntimeError::RemoteIo),
                 }
             }
             Trigger::MemAccess { .. } => {
@@ -334,6 +422,35 @@ impl GdbMachine {
         Ok(ProbeOutcome::Continued(after_loc))
     }
 
+    fn step_over_breakpoint(&mut self, rt_addr: u64, bp_kind: u32, steps: &mut u64) -> Result<StepEvent, RuntimeError> {
+        self.client
+            .remove_sw_breakpoint(rt_addr, bp_kind)
+            .map_err(|_| RuntimeError::RemoteIo)?;
+        let step_reply = self.client.single_step();
+        *steps = steps.saturating_add(1);
+        let rearm = self.client.set_sw_breakpoint(rt_addr, bp_kind);
+        let reply = step_reply.map_err(|_| RuntimeError::RemoteIo)?;
+        if rearm.is_err() && !matches!(reply, StopReply::Exited(_) | StopReply::Terminated(_)) {
+            return Err(RuntimeError::RemoteIo);
+        }
+        Ok(match reply {
+            StopReply::Signal { signal: 5, thread, .. } => {
+                if let Some(tid) = thread {
+                    let _ = self.client.select_thread(&tid);
+                }
+                StepEvent::Trap
+            }
+            StopReply::Signal { signal, thread, .. } => {
+                if let Some(tid) = thread {
+                    let _ = self.client.select_thread(&tid);
+                }
+                StepEvent::Signal(signal, false)
+            }
+            StopReply::Exited(code) => StepEvent::Exited(code),
+            StopReply::Terminated(sig) => StepEvent::Signal(sig, true),
+        })
+    }
+
     fn emit_extra_projections(
         &mut self,
         probe_id: ProbeId,
@@ -342,9 +459,8 @@ impl GdbMachine {
         regs: &BTreeMap<RegId, Bits>,
     ) -> Result<(), RuntimeError> {
         for proj in &spec.projections {
-            if let Projection::MemSlice { base, offset, len } = proj
-                && let Some(b) = regs.get(base)
-            {
+            if let Projection::MemSlice { base, offset, len } = proj {
+                if let Some(b) = regs.get(base) {
                     let addr = b.low_u64().wrapping_add_signed(*offset);
                     match self.client.read_memory(addr, *len as usize) {
                         Ok(bytes) => {
@@ -378,23 +494,45 @@ impl GdbMachine {
                             )?;
                         }
                     }
+                } else {
+                    self.push_event(
+                        probe_id,
+                        EventPayload::ProjectionOmitted {
+                            location: loc,
+                            failure: ProjectionFailure::MissingRegister(*base),
+                        },
+                    )?;
+                }
             }
         }
         Ok(())
     }
 
-    fn find_probe_at(&self, runtime_pc: u64) -> Option<ProbeId> {
+    fn find_probe_at(&self, runtime_pc: u64, context: u32) -> Option<ProbeId> {
         self.probes
             .values()
-            .find(|p| p.runtime_addr == runtime_pc)
+            .find(|p| p.runtime_addr == runtime_pc && p.context == context)
             .map(|p| p.id)
     }
 
-    fn step_past_current_probe(&mut self, runtime_pc: u64, steps: &mut u64) -> Result<Option<StopReply>, RuntimeError> {
-        let Some(hit_id) = self.find_probe_at(runtime_pc) else {
+    fn step_past_handled_probe(
+        &mut self,
+        runtime_pc: u64,
+        context: u32,
+        steps: &mut u64,
+    ) -> Result<Option<StopReply>, RuntimeError> {
+        let Some((handled_id, h_pc, h_ctx)) = self.last_handled_probe else {
             return Ok(None);
         };
-        let bp_kind = self.probes[&hit_id.0].bp_kind;
+        if h_pc != runtime_pc || h_ctx != context {
+            self.last_handled_probe = None;
+            return Ok(None);
+        }
+        let Some(bp_kind) = self.probes.get(&handled_id.0).map(|p| p.bp_kind) else {
+            self.last_handled_probe = None;
+            return Ok(None);
+        };
+        self.last_handled_probe = None;
         self.client
             .remove_sw_breakpoint(runtime_pc, bp_kind)
             .map_err(|_| RuntimeError::RemoteIo)?;
@@ -408,14 +546,20 @@ impl GdbMachine {
         Ok(Some(reply))
     }
 
-    fn finish_stop(&mut self, loc: TargetAddr, reason: StopReason, steps: u64) -> Result<StopReport, RuntimeError> {
+    fn finish_stop(
+        &mut self,
+        loc: TargetAddr,
+        reason: StopReason,
+        steps: u64,
+        terminal: bool,
+    ) -> Result<StopReport, RuntimeError> {
         let report = StopReport {
             location: loc,
             epoch: self.epoch,
             reason,
             steps,
         };
-        if matches!(reason, StopReason::Exited(_) | StopReason::Fault(FaultKind::Signal(_))) {
+        if terminal {
             self.exited = Some(report);
         }
         self.push_event(ProbeId(0), EventPayload::Stop { location: loc, reason })?;
@@ -454,7 +598,7 @@ impl ObservableMachine for GdbMachine {
     }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
-        let (_, all_regs, _, location) = self.read_state()?;
+        let (all_regs, _, location) = self.read_state()?;
         let client = &mut self.client;
         query.capture_with(
             location,
@@ -464,7 +608,9 @@ impl ObservableMachine for GdbMachine {
                 let bytes = client
                     .read_memory(span.start, span.len as usize)
                     .map_err(|_| RuntimeError::MissingMemorySpan(span))?;
-                mem.insert(span.start, bytes, true)
+                // Remote RSP does not report page permissions; keep captured bytes
+                // conservatively read-only instead of asserting writability.
+                mem.insert(span.start, bytes, false)
             },
         )
     }
@@ -477,10 +623,17 @@ impl ObservableMachine for GdbMachine {
                 return Err(RuntimeError::UnsupportedCapability(Capability::HardwareWatchpoint));
             }
         };
+        self.contract
+            .target
+            .pc(ContextId(coord.context), coord.addr)
+            .map_err(|_| RuntimeError::InvalidAddress(coord.addr))?;
         let runtime_addr = self
             .static_to_runtime(coord.addr)
             .ok_or(RuntimeError::InvalidAddress(coord.addr))?;
-        if self.find_probe_at(runtime_addr).is_some() {
+        if !self.is_executable_runtime(runtime_addr) {
+            return Err(RuntimeError::InvalidAddress(coord.addr));
+        }
+        if self.find_probe_at(runtime_addr, coord.context).is_some() {
             return Err(RuntimeError::InvalidProbe);
         }
         let bp_kind = self.layout.sw_breakpoint_kind(coord.context);
@@ -495,6 +648,7 @@ impl ObservableMachine for GdbMachine {
                 id,
                 spec,
                 runtime_addr,
+                context: coord.context,
                 bp_kind,
             },
         );
@@ -502,36 +656,52 @@ impl ObservableMachine for GdbMachine {
     }
 
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
-        let probe = self
+        let (rt_addr, bp_kind) = self
             .probes
-            .remove(&id.0)
+            .get(&id.0)
+            .map(|p| (p.runtime_addr, p.bp_kind))
             .ok_or(RuntimeError::UnknownProbe(id))?;
+        // Retain ownership until the stub confirms removal.
         self.client
-            .remove_sw_breakpoint(probe.runtime_addr, probe.bp_kind)
-            .map_err(|_| RuntimeError::RemoteIo)
+            .remove_sw_breakpoint(rt_addr, bp_kind)
+            .map_err(|_| RuntimeError::RemoteIo)?;
+        self.probes.remove(&id.0);
+        if self.last_handled_probe.is_some_and(|(pid, _, _)| pid == id) {
+            self.last_handled_probe = None;
+        }
+        Ok(())
     }
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
+        if let RunUntil::Trigger(id) = until
+            && !self.probes.contains_key(&id.0)
+        {
+            return Err(RuntimeError::UnknownProbe(id));
+        }
         if let Some(done) = self.exited {
             return Ok(done);
         }
+        self.capped = false;
         let mut steps = 0u64;
-        let return_bp = match until {
+        let return_watch = match until {
             RunUntil::Return(goal) => {
-                let (_, regs, _, loc) = self.read_state()?;
-                let coord = match loc {
-                    TargetAddr::Module(c) => c,
-                    TargetAddr::External { context, addr } => Coord { context, addr },
-                };
+                let (regs, _, loc) = self.read_state()?;
+                // Use the actual runtime PC so routines outside the main image
+                // (e.g. GBA IWRAM) resolve link-register/stack returns cleanly.
+                let (runtime_pc, ctx) = self.loc_runtime(loc);
+                let coord = Coord { context: ctx, addr: runtime_pc };
                 let mut mem = ir_protocol::MemoryMap::default();
                 let expanded = goal.source(self.contract.target)?;
+                let mut stack_slot = None;
                 if let ReturnGoal::StackSlot { sp, offset, width, .. } = expanded
                     && let Some(sp_val) = regs.get(&sp)
                 {
                     let slot_addr = sp_val.low_u64().wrapping_add_signed(offset);
                     let slot_bytes = usize::from(width.bits() / 8);
+                    let span = AddrSpan::new(slot_addr, slot_bytes as u64)?;
                     if let Ok(word) = self.client.read_memory(slot_addr, slot_bytes) {
                         mem.insert(slot_addr, word, true)?;
+                        stack_slot = Some((sp, span));
                     }
                 }
                 let (ret_addr, _) = resolve_return(&self.contract, goal, coord, &mem, |r| {
@@ -541,13 +711,19 @@ impl ObservableMachine for GdbMachine {
                 })?;
                 let kind = self.layout.sw_breakpoint_kind(ret_addr.context.0);
                 // Do not clobber an existing user probe at ret_pc.
-                let owns_bp = self.find_probe_at(ret_addr.pc).is_none();
+                let owns_bp = self.find_probe_at(ret_addr.pc, ret_addr.context.0).is_none();
                 if owns_bp {
                     self.client
                         .set_sw_breakpoint(ret_addr.pc, kind)
                         .map_err(|_| RuntimeError::RemoteIo)?;
                 }
-                Some((ret_addr.pc, kind, owns_bp))
+                Some(ReturnWatch {
+                    pc: ret_addr.pc,
+                    ctx: ret_addr.context.0,
+                    kind,
+                    owns_bp,
+                    stack_slot,
+                })
             }
             RunUntil::Steps(_) | RunUntil::Trigger(_) | RunUntil::Exit => None,
         };
@@ -555,23 +731,29 @@ impl ObservableMachine for GdbMachine {
         let result = (|| -> Result<StopReport, RuntimeError> {
             match until {
                 RunUntil::Steps(limit) => {
-                    while steps < limit {
-                        let (_, _, _, loc) = self.read_state()?;
-                        let pc_rt = match loc {
-                            TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
-                            TargetAddr::External { addr, .. } => addr,
-                        };
-                        let reply = if let Some(r) = self.step_past_current_probe(pc_rt, &mut steps)? {
-                            r
+                    let mut pending_probe_stop = false;
+                    while pending_probe_stop || steps < limit {
+                        let (regs, _, loc) = self.read_state()?;
+                        let (pc_rt, ctx) = self.loc_runtime(loc);
+                        // Check an unhandled probe at the current PC before stepping away.
+                        let (reply, did_step) = if pending_probe_stop {
+                            pending_probe_stop = false;
+                            (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()) }, true)
+                        } else if self.last_handled_probe.is_none()
+                            && self.find_probe_at(pc_rt, ctx).is_some()
+                        {
+                            (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()) }, false)
+                        } else if let Some(r) = self.step_past_handled_probe(pc_rt, ctx, &mut steps)? {
+                            (r, true)
                         } else {
                             let r = self.client.single_step().map_err(|_| RuntimeError::RemoteIo)?;
                             steps += 1;
-                            r
+                            (r, true)
                         };
                         match reply {
                             StopReply::Exited(code) => {
                                 self.epoch.advance()?;
-                                return self.finish_stop(loc, StopReason::Exited(code), steps);
+                                return self.finish_stop(loc, StopReason::Exited(code), steps, true);
                             }
                             StopReply::Terminated(sig) => {
                                 self.epoch.advance()?;
@@ -579,66 +761,91 @@ impl ObservableMachine for GdbMachine {
                                     loc,
                                     StopReason::Fault(FaultKind::Signal(u32::from(sig))),
                                     steps,
+                                    true,
                                 );
                             }
                             StopReply::Signal { signal, thread, .. } => {
                                 if let Some(tid) = thread {
                                     let _ = self.client.select_thread(&tid);
                                 }
-                                self.epoch.advance()?;
-                                let (_, regs, _, cur_loc) = self.read_state()?;
-                                let cur_rt = match cur_loc {
-                                    TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
-                                    TargetAddr::External { addr, .. } => addr,
-                                };
-                                if let Some(id) = self.find_probe_at(cur_rt) {
-                                    let spec = self.probes[&id.0].spec.clone();
-                                    match self.emit_probe_events(id, &spec, cur_loc, &regs, &mut steps, Some(limit))? {
-                                        ProbeOutcome::Stopped(stop) => return Ok(stop),
-                                        ProbeOutcome::Continued(after) if spec.mode == ProbeMode::Break => {
-                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps);
-                                        }
-                                        ProbeOutcome::Continued(_) => {}
-                                    }
-                                } else if signal != 5 {
+                                if did_step {
+                                    self.epoch.advance()?;
+                                }
+                                if signal != 5 {
+                                    let (_, _, cur_loc) = self.read_state()?;
                                     return self.finish_stop(
                                         cur_loc,
                                         StopReason::Fault(FaultKind::Signal(u32::from(signal))),
                                         steps,
+                                        false,
                                     );
+                                }
+                                let (cur_regs, _, cur_loc) = if did_step {
+                                    self.read_state()?
+                                } else {
+                                    (regs, None, loc)
+                                };
+                                let (cur_rt, cur_ctx) = self.loc_runtime(cur_loc);
+                                if let Some(id) = self.find_probe_at(cur_rt, cur_ctx) {
+                                    let spec = self.probes[&id.0].spec.clone();
+                                    let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
+                                    match self.emit_probe_events(id, &spec, cur_loc, &cur_regs, &mut steps, Some(limit))? {
+                                        ProbeOutcome::Stopped(stop) => return Ok(stop),
+                                        ProbeOutcome::Continued(after) if spec.mode == ProbeMode::Break => {
+                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps, false);
+                                        }
+                                        ProbeOutcome::Continued(after) => {
+                                            if is_stepped {
+                                                let (after_rt, after_ctx) = self.loc_runtime(after);
+                                                if self.find_probe_at(after_rt, after_ctx).is_some() {
+                                                    pending_probe_stop = true;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    let (_, _, _, loc) = self.read_state()?;
-                    self.finish_stop(loc, StopReason::StepLimit, steps)
+                    let (_, _, loc) = self.read_state()?;
+                    self.finish_stop(loc, StopReason::StepLimit, steps, false)
                 }
                 RunUntil::Trigger(_) | RunUntil::Return(_) | RunUntil::Exit => {
                     let target_probe = match until {
                         RunUntil::Trigger(id) => Some(id),
                         RunUntil::Steps(_) | RunUntil::Return(_) | RunUntil::Exit => None,
                     };
-                    let mut just_stepped_transfer = false;
+                    let mut pending_synthetic_trap = false;
+                    let mut step_past_ret = false;
                     loop {
-                        let (_, _, _, cur_loc) = self.read_state()?;
-                        let cur_rt = match cur_loc {
-                            TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
-                            TargetAddr::External { addr, .. } => addr,
-                        };
-                        // If a Transfer/CallBoundary single-step landed directly on another
-                        // probe B, emit B's event before stepping past it.
-                        let (reply, did_step) = if just_stepped_transfer {
-                            just_stepped_transfer = false;
-                            (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()) }, true)
-                        } else if let Some(step_reply) = self.step_past_current_probe(cur_rt, &mut steps)? {
-                            (step_reply, true)
+                        let (cur_regs, _, cur_loc) = self.read_state()?;
+                        let (cur_rt, cur_ctx) = self.loc_runtime(cur_loc);
+                        let (reply, did_step, check_current) = if pending_synthetic_trap {
+                            pending_synthetic_trap = false;
+                            (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()) }, true, false)
+                        } else if step_past_ret && let Some(ref w) = return_watch && cur_rt == w.pc && cur_ctx == w.ctx {
+                            step_past_ret = false;
+                            let ev = self.step_over_breakpoint(w.pc, w.kind, &mut steps)?;
+                            match ev {
+                                StepEvent::Trap => (StopReply::Signal { signal: 5, thread: None, reason: None }, true, false),
+                                StepEvent::Exited(c) => (StopReply::Exited(c), true, false),
+                                StepEvent::Signal(s, true) => (StopReply::Terminated(s), true, false),
+                                StepEvent::Signal(s, false) => (StopReply::Signal { signal: s, thread: None, reason: None }, true, false),
+                            }
+                        } else if self.last_handled_probe.is_none()
+                            && self.find_probe_at(cur_rt, cur_ctx).is_some()
+                        {
+                            // Dispatch an unhandled probe already located at the current PC.
+                            (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()) }, false, true)
+                        } else if let Some(step_reply) = self.step_past_handled_probe(cur_rt, cur_ctx, &mut steps)? {
+                            (step_reply, true, false)
                         } else {
-                            (self.client.continue_run().map_err(|_| RuntimeError::RemoteIo)?, false)
+                            (self.client.continue_run().map_err(|_| RuntimeError::RemoteIo)?, false, false)
                         };
                         match reply {
                             StopReply::Exited(code) => {
                                 self.epoch.advance()?;
-                                return self.finish_stop(cur_loc, StopReason::Exited(code), steps);
+                                return self.finish_stop(cur_loc, StopReason::Exited(code), steps, true);
                             }
                             StopReply::Terminated(sig) => {
                                 self.epoch.advance()?;
@@ -646,58 +853,72 @@ impl ObservableMachine for GdbMachine {
                                     cur_loc,
                                     StopReason::Fault(FaultKind::Signal(u32::from(sig))),
                                     steps,
+                                    true,
                                 );
                             }
                             StopReply::Signal { signal, thread, .. } => {
                                 if let Some(tid) = thread {
                                     let _ = self.client.select_thread(&tid);
                                 }
-                                self.epoch.advance()?;
-                                let (_, regs, _, stop_loc) = self.read_state()?;
-                                let stop_rt = match stop_loc {
-                                    TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
-                                    TargetAddr::External { addr, .. } => addr,
-                                };
-                                if let Some((ret_pc, _, _)) = return_bp
-                                    && stop_rt == ret_pc
-                                {
-                                    return self.finish_stop(stop_loc, StopReason::Returned(stop_loc), steps);
+                                if !check_current {
+                                    self.epoch.advance()?;
                                 }
-                                if let Some(id) = self.find_probe_at(stop_rt) {
+                                let (regs, _, stop_loc) = if check_current {
+                                    (cur_regs, None, cur_loc)
+                                } else {
+                                    self.read_state()?
+                                };
+                                // Handle non-trap signals before return/probe address matching.
+                                if signal != 5 {
+                                    return self.finish_stop(
+                                        stop_loc,
+                                        StopReason::Fault(FaultKind::Signal(u32::from(signal))),
+                                        steps,
+                                        false,
+                                    );
+                                }
+                                let (stop_rt, stop_ctx) = self.loc_runtime(stop_loc);
+                                if let Some(ref w) = return_watch
+                                    && stop_rt == w.pc
+                                    && stop_ctx == w.ctx
+                                {
+                                    let frame_ok = match w.stack_slot {
+                                        Some((sp_reg, slot)) => regs
+                                            .get(&sp_reg)
+                                            .is_some_and(|v| v.low_u64() >= slot.start + slot.len),
+                                        None => true,
+                                    };
+                                    if frame_ok {
+                                        return self.finish_stop(stop_loc, StopReason::Returned(stop_loc), steps, false);
+                                    }
+                                    if w.owns_bp && self.find_probe_at(stop_rt, stop_ctx).is_none() {
+                                        step_past_ret = true;
+                                        continue;
+                                    }
+                                }
+                                if let Some(id) = self.find_probe_at(stop_rt, stop_ctx) {
                                     let spec = self.probes[&id.0].spec.clone();
-                                    let is_stepped_trigger = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
+                                    let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
                                     match self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps, None)? {
                                         ProbeOutcome::Stopped(stop) => return Ok(stop),
                                         ProbeOutcome::Continued(after)
                                             if target_probe == Some(id) || spec.mode == ProbeMode::Break =>
                                         {
-                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps);
+                                            return self.finish_stop(after, StopReason::ProbeHit(id), steps, false);
                                         }
                                         ProbeOutcome::Continued(after) => {
-                                            if is_stepped_trigger {
-                                                let after_rt = match after {
-                                                    TargetAddr::Module(c) => self.static_to_runtime(c.addr).unwrap_or(c.addr),
-                                                    TargetAddr::External { addr, .. } => addr,
-                                                };
-                                                if return_bp.is_some_and(|(ret_pc, _, _)| after_rt == ret_pc)
-                                                    || self.find_probe_at(after_rt).is_some()
+                                            if is_stepped {
+                                                let (after_rt, after_ctx) = self.loc_runtime(after);
+                                                if return_watch.as_ref().is_some_and(|w| after_rt == w.pc && after_ctx == w.ctx)
+                                                    || self.find_probe_at(after_rt, after_ctx).is_some()
                                                 {
-                                                    just_stepped_transfer = true;
+                                                    pending_synthetic_trap = true;
                                                 }
                                             }
                                             continue;
                                         }
                                     }
                                 }
-                                if signal != 5 {
-                                    return self.finish_stop(
-                                        stop_loc,
-                                        StopReason::Fault(FaultKind::Signal(u32::from(signal))),
-                                        steps,
-                                    );
-                                }
-                                // A SIGTRAP produced by step_past_current_probe simply moved off
-                                // the re-armed breakpoint; continue running unless a probe/return hit.
                                 if did_step {
                                     continue;
                                 }
@@ -705,6 +926,7 @@ impl ObservableMachine for GdbMachine {
                                     stop_loc,
                                     StopReason::Fault(FaultKind::Trap(ir_protocol::TrapReason::Arch(u32::from(signal)))),
                                     steps,
+                                    false,
                                 );
                             }
                         }
@@ -713,10 +935,30 @@ impl ObservableMachine for GdbMachine {
             }
         })();
 
-        if let Some((ret_pc, kind, true)) = return_bp {
-            let _ = self.client.remove_sw_breakpoint(ret_pc, kind);
+        let terminal_stop = matches!(
+            result,
+            Ok(StopReport { reason: StopReason::Exited(_), .. })
+        ) || self.exited.is_some();
+        if let Some(w) = return_watch
+            && w.owns_bp
+            && !terminal_stop
+        {
+            self.client
+                .remove_sw_breakpoint(w.pc, w.kind)
+                .map_err(|_| RuntimeError::RemoteIo)?;
         }
-        result
+        match result {
+            Err(RuntimeError::EventQueueFull) if self.capped => {
+                let (_, _, loc) = self.read_state()?;
+                Ok(StopReport {
+                    location: loc,
+                    epoch: self.epoch,
+                    reason: StopReason::StepLimit,
+                    steps,
+                })
+            }
+            other => other,
+        }
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
@@ -731,23 +973,32 @@ impl MutableMachine for GdbMachine {
             return Err(RuntimeError::UnsupportedCapability(Capability::Mutate));
         }
         validate_regs(self.contract.target, &delta.regs)?;
-        let (mut raw, _, _, _) = self.read_state()?;
-        let mut modified = false;
+        let mut raw_slots = self.client.read_regs_slots().map_err(|_| RuntimeError::RemoteIo)?;
+        let mut writes = Vec::with_capacity(delta.regs.len());
+        // Preflight every register write before mutating the target.
         for (&reg, value) in &delta.regs {
             let Some((gdb_num, enc)) = self
                 .layout
-                .encode_single(&mut raw, reg, value)
+                .encode_single_slots(&mut raw_slots, reg, value)
                 .map_err(|_| RuntimeError::MissingRegister(reg))?
             else {
                 return Err(RuntimeError::MissingRegister(reg));
             };
+            writes.push((gdb_num, enc));
+        }
+        let mut need_full_g = false;
+        for (gdb_num, enc) in writes {
             if self.client.write_reg_raw(gdb_num, &enc).is_err() {
-                modified = true;
+                need_full_g = true;
             }
         }
-        if modified {
+        if need_full_g {
+            let full: Vec<u8> = raw_slots
+                .into_iter()
+                .collect::<Option<Vec<u8>>>()
+                .ok_or(RuntimeError::RemoteIo)?;
             self.client
-                .write_regs_raw(&raw)
+                .write_regs_raw(&full)
                 .map_err(|_| RuntimeError::RemoteIo)?;
         }
         for (addr, bytes) in &delta.mem {
@@ -755,7 +1006,10 @@ impl MutableMachine for GdbMachine {
                 .write_memory(*addr, bytes)
                 .map_err(|_| RuntimeError::RemoteIo)?;
         }
-        let _ = ContextId(0);
+        if !delta.regs.is_empty() || !delta.mem.is_empty() {
+            self.last_handled_probe = None;
+            self.epoch.advance()?;
+        }
         Ok(())
     }
 }

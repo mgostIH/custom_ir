@@ -1,6 +1,7 @@
 //! GDB RSP runtime orchestration over the out-of-process `ir-gdb-adapter` (`IRPB v6`).
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -8,17 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arch_common::MachineTarget;
-use ir_core::ast::ContextId;
-use ir_core::provenance::Address;
-use ir_image::{elf, pe};
-use ir_index::WorkspaceSession;
+use arch_common::{Isa, MachineTarget};
+use ir_image::{elf, n64, pe};
+use ir_index::{ImagePlacement, WorkspaceSession};
 use ir_protocol::{
-    AddrSpan, Completeness, Coord, ImageContract, ImageDigest, ObservableMachine,
-    Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason,
-    TargetAddr, TransferKind, Trigger, TruncationReason,
+    AddrSpan, Coord, ImageContract, ImageDigest, ObservableMachine, Placement, ProbeMode,
+    ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason, TransferKind, Trigger,
+    TruncationReason,
 };
-use object::{Object, ObjectSegment, ObjectSymbol};
+use object::{Endianness, Object, ObjectSegment, ObjectSymbol};
 
 use crate::format::Format;
 
@@ -28,6 +27,7 @@ use super::{
     render,
 };
 
+pub(super) const MIN_GDB_TIMEOUT_MS: u64 = 100;
 pub(super) const DEFAULT_GDB_TIMEOUT_MS: u64 = 10_000;
 pub(super) const MAX_GDB_TIMEOUT_MS: u64 = 60_000;
 
@@ -47,7 +47,9 @@ pub(super) struct GdbTarget {
     pub static_base: u64,
     pub sha1: ImageDigest,
     pub exec_spans: Vec<ExecSpanArg>,
+    pub map_spans: Vec<AddrSpan>,
     pub elf: Option<elf::Executable>,
+    pub pe_exports: BTreeMap<String, u64>,
     pub raw_bytes: Vec<u8>,
 }
 
@@ -57,10 +59,36 @@ pub(super) fn is_loopback_endpoint(endpoint: &str) -> bool {
         .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
 }
 
+pub(super) fn bounded_gdb_timeout(value: Option<u64>) -> Result<u64, String> {
+    let ms = value.unwrap_or(DEFAULT_GDB_TIMEOUT_MS);
+    if !(MIN_GDB_TIMEOUT_MS..=MAX_GDB_TIMEOUT_MS).contains(&ms) {
+        return Err(format!("timeout_ms must be in {MIN_GDB_TIMEOUT_MS}..={MAX_GDB_TIMEOUT_MS}"));
+    }
+    Ok(ms)
+}
+
 const MAX_IMAGE_BYTES: usize = 512 << 20;
 
 fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
     ir_core::io::read_file(path, MAX_IMAGE_BYTES).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn sign_extend_mips_selector(raw: u64) -> u64 {
+    if raw <= u64::from(u32::MAX) {
+        i64::from(raw as u32 as i32) as u64
+    } else {
+        raw
+    }
+}
+
+fn index_base(placement: ImagePlacement) -> Option<u64> {
+    match placement {
+        ImagePlacement::Elf64 { load_base, .. }
+        | ImagePlacement::Pe32Plus { load_base, .. }
+        | ImagePlacement::Cartridge { load_base } => Some(load_base),
+        ImagePlacement::MappedBoot { entry, .. } => Some(entry),
+        ImagePlacement::Unmapped => None,
+    }
 }
 
 impl GdbTarget {
@@ -73,19 +101,36 @@ impl GdbTarget {
         let obj = object::File::parse(&*bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let arch = obj.architecture();
-        let (target, isa_flag, abi_flag, elf_opt) = if arch == object::Architecture::X86_64 {
-            let parsed = elf::Executable::load(&bytes, None)?;
-            (MachineTarget::X86_SYSV, "x86_64", "sysv", Some(parsed))
+        let (target, isa_flag, abi_flag, format_flag, elf_opt) = if arch == object::Architecture::X86_64 {
+            // Probe header first so PIE ELFs use link-time base 0 matching raw ELF VAs and qOffsets:Text.
+            let initial = elf::Executable::load(&bytes, None)?;
+            let parsed = if initial.pie {
+                elf::Executable::load(&bytes, Some(0))?
+            } else {
+                initial
+            };
+            (MachineTarget::X86_SYSV, "x86_64", "sysv", "elf", Some(parsed))
         } else if arch == object::Architecture::Mips {
-            (MachineTarget::MIPS_O32, "mips", "o32", None)
+            if obj.endianness() != Endianness::Big {
+                return Err(format!("{}: only big-endian MIPS O32 ELF images are supported by GDB backend", path.display()));
+            }
+            (MachineTarget::MIPS_O32, "mips", "o32", "raw", None)
         } else if arch == object::Architecture::Arm {
-            (MachineTarget::GBA, "gba", "aapcs", None)
+            if obj.endianness() != Endianness::Little {
+                return Err(format!("{}: only little-endian ARM/GBA ELF images are supported by GDB backend", path.display()));
+            }
+            (MachineTarget::GBA, "gba", "aapcs", "raw", None)
         } else {
             return Err(format!("unsupported GDB ELF architecture: {arch:?}"));
         };
         let mut exec_spans = Vec::new();
+        let mut map_spans = Vec::new();
         for seg in obj.segments() {
             let (file_off, file_sz) = seg.file_range();
+            let seg_size = seg.size();
+            if seg_size > 0 {
+                map_spans.push(AddrSpan::new(seg.address(), seg_size).map_err(|e| e.to_string())?);
+            }
             let is_exec = match seg.flags() {
                 object::SegmentFlags::Elf { p_flags, .. } => {
                     (p_flags & object::elf::PF_X) != object::elf::ProgramFlags(0)
@@ -114,11 +159,13 @@ impl GdbTarget {
             target,
             isa_flag,
             abi_flag,
-            format_flag: "elf",
+            format_flag,
             static_base,
             sha1,
             exec_spans,
+            map_spans,
             elf: elf_opt,
+            pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
         })
     }
@@ -128,6 +175,7 @@ impl GdbTarget {
         let parsed = pe::Executable::load(&bytes, None)?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let mut exec_spans = Vec::new();
+        let mut map_spans = Vec::new();
         for m in parsed.mappings() {
             if m.len > 0 {
                 exec_spans.push(ExecSpanArg {
@@ -135,10 +183,19 @@ impl GdbTarget {
                     static_va: m.guest.pc,
                     len: m.len,
                 });
+                map_spans.push(AddrSpan::new(m.guest.pc, m.len).map_err(|e| e.to_string())?);
             }
         }
         if exec_spans.is_empty() {
             return Err(format!("{}: PE has no executable file-backed sections for attestation", path.display()));
+        }
+        let mut pe_exports = BTreeMap::new();
+        for exp in &parsed.exports {
+            if let Some(name) = &exp.name
+                && let pe::ExportTarget::Address(addr) = exp.target
+            {
+                pe_exports.insert(name.clone(), addr);
+            }
         }
         Ok(Self {
             image_path: path.to_path_buf(),
@@ -149,7 +206,9 @@ impl GdbTarget {
             static_base: parsed.base(),
             sha1,
             exec_spans,
+            map_spans,
             elf: None,
+            pe_exports,
             raw_bytes: bytes,
         })
     }
@@ -165,6 +224,7 @@ impl GdbTarget {
         }
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let len = (bytes.len() as u64).min(0x0200_0000);
+        let span = AddrSpan::new(0x0800_0000, len).map_err(|e| e.to_string())?;
         Ok(Self {
             image_path: path.to_path_buf(),
             target: MachineTarget::GBA,
@@ -178,19 +238,26 @@ impl GdbTarget {
                 static_va: 0x0800_0000,
                 len,
             }],
+            map_spans: vec![span],
             elf: None,
+            pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
         })
     }
 
     pub(super) fn load_n64(path: &Path) -> Result<Self, String> {
         let bytes = read_regular_bounded(path)?;
-        if bytes.len() < 0x1000 || bytes[..4] != [0x80, 0x37, 0x12, 0x40] {
-            return Err(format!("{}: invalid or truncated big-endian N64 image (expected 0x80371240)", path.display()));
+        let image = n64::Image::parse(bytes.clone())?;
+        if image.order != n64::ByteOrder::Z64 {
+            return Err(format!(
+                "{}: GDB N64 attestation requires big-endian .z64 byte order (got {})",
+                path.display(),
+                image.order
+            ));
         }
-        let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
-        let entry = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as i32 as i64 as u64;
-        let len = ((bytes.len() - 0x1000) as u64).min(0x0080_0000);
+        let entry = image.entry.pc;
+        let boot_len = (image.normalized.len().min(n64::BOOT_START + 0x10_0000) - n64::BOOT_START) as u64;
+        let span = AddrSpan::new(entry, boot_len).map_err(|e| e.to_string())?;
         Ok(Self {
             image_path: path.to_path_buf(),
             target: MachineTarget::MIPS_O32,
@@ -198,30 +265,27 @@ impl GdbTarget {
             abi_flag: "o32",
             format_flag: "n64",
             static_base: entry,
-            sha1,
+            sha1: ImageDigest(image.sha1),
             exec_spans: vec![ExecSpanArg {
-                file_offset: 0x1000,
+                file_offset: n64::BOOT_START as u64,
                 static_va: entry,
-                len,
+                len: boot_len,
             }],
+            map_spans: vec![span],
             elf: None,
+            pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
         })
     }
 
     pub(super) fn expected_contract(&self) -> Result<ImageContract, String> {
-        let spans = self
-            .exec_spans
-            .iter()
-            .map(|s| AddrSpan::new(s.static_va, s.len).map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(ImageContract {
             target: self.target,
             sha1: self.sha1,
             placement: Placement {
                 static_base: self.static_base,
                 runtime_base: self.static_base,
-                mapping_spans: spans,
+                mapping_spans: self.map_spans.clone(),
             },
         })
     }
@@ -263,24 +327,72 @@ impl GdbTarget {
             cmd.arg("--exec-span")
                 .arg(format!("{:#x}:{:#x}:{:#x}", s.file_offset, s.static_va, s.len));
         }
+        for s in &self.map_spans {
+            cmd.arg("--map-span")
+                .arg(format!("{:#x}:{:#x}", s.start, s.len));
+        }
         cmd
     }
 
-    fn resolve_addr(&self, selector: &str, index: Option<&mut WorkspaceSession>) -> Result<u64, String> {
+    fn verify_index(&self, session: &WorkspaceSession) -> Result<(), String> {
+        let c = &session.header().semantic_contract;
+        if c.sha1 != self.sha1.to_string() {
+            return Err(format!(
+                "--index SHA-1 {} does not match bound GDB image {}",
+                c.sha1, self.sha1
+            ));
+        }
+        let expected_isa = self.target.profile().isa().as_str();
+        let expected_abi = self.target.abi_id().as_str();
+        if c.isa != expected_isa || c.abi != expected_abi {
+            return Err(format!(
+                "--index target ({}/{}) does not match bound GDB target ({expected_isa}/{expected_abi})",
+                c.isa, c.abi
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_coord(&self, selector: &str, index: Option<&mut WorkspaceSession>) -> Result<Coord, String> {
         if let Some(hex) = selector.strip_prefix("0x").or_else(|| selector.strip_prefix("0X")) {
-            return u64::from_str_radix(hex, 16)
-                .map_err(|_| format!("invalid hex address {selector:?}"));
+            let raw = u64::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex address {selector:?}"))?;
+            let addr = if self.target.profile().isa() == Isa::MipsO32 {
+                sign_extend_mips_selector(raw)
+            } else {
+                raw
+            };
+            return Ok(Coord { context: 0, addr });
+        }
+        if let Some(&addr) = self.pe_exports.get(selector) {
+            return Ok(Coord { context: 0, addr });
         }
         if let Ok(obj) = object::File::parse(&*self.raw_bytes) {
             for sym in obj.symbols().chain(obj.dynamic_symbols()) {
                 if sym.is_definition() && sym.name().ok() == Some(selector) {
-                    return Ok(sym.address());
+                    let addr = if self.target.profile().isa() == Isa::MipsO32 {
+                        sign_extend_mips_selector(sym.address())
+                    } else {
+                        sym.address()
+                    };
+                    return Ok(Coord { context: 0, addr });
                 }
             }
         }
         if let Some(session) = index {
+            self.verify_index(session)?;
+            let idx_base = index_base(session.header().semantic_contract.placement)
+                .ok_or("--index lacks placement base for GDB coordinate translation")?;
             let at = ir_workbench::coord_from_pc(session.select_entry(selector, None)?);
-            return Ok(at.addr);
+            let rva = at
+                .addr
+                .checked_sub(idx_base)
+                .ok_or_else(|| format!("index coordinate {:#x} precedes index base {idx_base:#x}", at.addr))?;
+            let addr = self
+                .static_base
+                .checked_add(rva)
+                .ok_or("translated GDB coordinate overflow")?;
+            return Ok(Coord { context: at.context, addr });
         }
         Err(format!("cannot resolve GDB probe selector {selector:?}"))
     }
@@ -294,14 +406,13 @@ impl GdbTarget {
         }
         let mut parts = rest.split(':');
         let selector = parts.next().filter(|p| !p.is_empty()).ok_or("probe missing selector")?;
-        let addr = self.resolve_addr(selector, index)?;
-        let mut ctx = 0u32;
+        let mut coord = self.resolve_coord(selector, index)?;
         let mut projections = Vec::new();
         let mut transfer_kind = TransferKind::IndirectCall;
         for modifier in parts {
             match modifier {
-                "arm" if self.target.profile().isa() == arch_common::Isa::Gba => ctx = 0,
-                "thumb" if self.target.profile().isa() == arch_common::Isa::Gba => ctx = 1,
+                "arm" if self.target.profile().isa() == Isa::Gba => coord.context = 0,
+                "thumb" if self.target.profile().isa() == Isa::Gba => coord.context = 1,
                 "jump" if kind == "transfer" => transfer_kind = TransferKind::IndirectJump,
                 "direct" if kind == "transfer" => transfer_kind = TransferKind::DirectCall,
                 "call" if kind == "transfer" => transfer_kind = TransferKind::IndirectCall,
@@ -320,7 +431,6 @@ impl GdbTarget {
                 other => return Err(format!("unsupported GDB probe modifier {other:?}")),
             }
         }
-        let coord = Coord { context: ctx, addr };
         let trigger = match kind {
             "exec" => Trigger::Exec(coord),
             "call" => Trigger::CallBoundary(coord),
@@ -361,7 +471,10 @@ pub(super) fn run_probe(
     if !observe.watches.is_empty() {
         return Err("GDB adapter does not advertise hardware watchpoint support".into());
     }
-    let timeout_ms = bounded(gdb.timeout_ms, DEFAULT_GDB_TIMEOUT_MS, MAX_GDB_TIMEOUT_MS, "timeout_ms")?;
+    if let Some(session) = index.as_deref() {
+        target.verify_index(session)?;
+    }
+    let timeout_ms = bounded_gdb_timeout(gdb.timeout_ms)?;
     let max_events = bounded(observe.max_events, 1024, MAX_EVENTS, "max_events")?;
     let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", gdb.adapter.as_deref())?;
     let expected = target.expected_contract()?;
@@ -400,43 +513,10 @@ pub(super) fn run_probe(
             .map_err(|e| format!("{path}: {e}"))?;
         writeln!(file, "{text}").map_err(|e| e.to_string())?;
     }
-    let _ = Address { context: ContextId(0), pc: 0 };
     if let Some(elf) = target.elf.as_ref() {
         render::write_probe(&recording, elf, format, out)
     } else {
-        let complete = recording.completeness == Completeness::Complete;
-        if format == Format::Json {
-            let val = serde_json::json!({
-                "image_sha1": recording.contract.sha1.to_string(),
-                "arch": recording.contract.target.profile().isa().as_str(),
-                "stop": {
-                    "location": match recording.stop.location {
-                        TargetAddr::Module(c) => serde_json::json!({"kind": "Module", "coord": {"context": c.context, "addr": c.addr}}),
-                        TargetAddr::External { context, addr } => serde_json::json!({"kind": "External", "context": context, "addr": addr}),
-                    },
-                    "reason": render::stop(recording.contract.target, recording.stop.reason),
-                    "epoch": recording.stop.epoch.0,
-                    "steps": recording.stop.steps,
-                },
-                "complete": complete,
-                "event_count": recording.events.len(),
-                "events": recording.events.iter().map(|e| serde_json::json!({
-                    "epoch": e.epoch.0,
-                    "probe_id": e.probe_id.0,
-                    "payload": render::payload(recording.contract.target, &e.payload),
-                })).collect::<Vec<_>>(),
-            });
-            writeln!(out, "{}", serde_json::to_string(&val).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())
-        } else {
-            writeln!(
-                out,
-                "GDB probe complete={complete} events={} stop={}",
-                recording.events.len(),
-                render::stop_reason_label(recording.stop.reason)
-            )
-            .map_err(|e| e.to_string())
-        }
+        render::write_probe_with(&recording, &|_| None, format, out)
     }
 }
 
@@ -452,7 +532,10 @@ pub(super) fn run_diverge(
     if !observe.watches.is_empty() {
         return Err("GDB adapter does not advertise hardware watchpoint support".into());
     }
-    let timeout_ms = bounded(gdb.timeout_ms, DEFAULT_GDB_TIMEOUT_MS, MAX_GDB_TIMEOUT_MS, "timeout_ms")?;
+    if let Some(session) = index.as_deref() {
+        target.verify_index(session)?;
+    }
+    let timeout_ms = bounded_gdb_timeout(gdb.timeout_ms)?;
     let max_events = bounded(observe.max_events, 1024, MAX_EVENTS, "max_events")?;
     let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", gdb.adapter.as_deref())?;
     let expected = target.expected_contract()?;
@@ -498,38 +581,8 @@ pub(super) fn run_diverge(
     };
     if let Some(elf) = target.elf.as_ref() {
         render::write_divergence(&run, elf, format, out)
-    } else if format == Format::Json {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "status": match comparison {
-                    ir_runtime::engines::Comparison::Diverged(_) => "Divergence",
-                    ir_runtime::engines::Comparison::Equal => "NoDivergence",
-                    ir_runtime::engines::Comparison::Inconclusive(_) => "Inconclusive",
-                },
-                "events_a": run.events_a,
-                "events_b": run.events_b,
-                "stop_a": render::stop(run.arch, run.stop_a.reason),
-                "stop_b": render::stop(run.arch, run.stop_b.reason),
-            })
-        )
-        .map_err(|e| e.to_string())
     } else {
-        let status = match comparison {
-            ir_runtime::engines::Comparison::Diverged(_) => "Divergence",
-            ir_runtime::engines::Comparison::Equal => "NoDivergence",
-            ir_runtime::engines::Comparison::Inconclusive(_) => "Inconclusive",
-        };
-        writeln!(
-            out,
-            "GDB diverge {status} events_a={} events_b={} stop_a={} stop_b={}",
-            run.events_a,
-            run.events_b,
-            render::stop_reason_label(run.stop_a.reason),
-            render::stop_reason_label(run.stop_b.reason),
-        )
-        .map_err(|e| e.to_string())
+        render::write_divergence_with(&run, &|_| None, format, out)
     }
 }
 
@@ -537,13 +590,30 @@ pub(super) fn run_return_check(
     target: &GdbTarget,
     gdb: &GdbRunArgs,
     entry_selector: &str,
+    force_arm: bool,
+    force_thumb: bool,
     format: Format,
     out: &mut impl Write,
 ) -> Result<std::process::ExitCode, String> {
-    let timeout_ms = bounded(gdb.timeout_ms, DEFAULT_GDB_TIMEOUT_MS, MAX_GDB_TIMEOUT_MS, "timeout_ms")?;
+    if force_arm && force_thumb {
+        return Err("pass at most one of --arm or --thumb".into());
+    }
+    if (force_arm || force_thumb) && target.target.profile().isa() != Isa::Gba {
+        return Err("--arm/--thumb apply only to ARM/GBA targets".into());
+    }
+    let timeout_ms = bounded_gdb_timeout(gdb.timeout_ms)?;
     let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", gdb.adapter.as_deref())?;
     let expected = target.expected_contract()?;
-    let entry_addr = target.resolve_addr(entry_selector, None)?;
+    let mut entry = target.resolve_coord(entry_selector, None)?;
+    if force_arm {
+        entry.context = 0;
+    } else if force_thumb {
+        entry.context = 1;
+    }
+    target
+        .target
+        .pc(ir_core::ast::ContextId(entry.context), entry.addr)
+        .map_err(|e| format!("invalid entry coordinate for {}: {e}", target.target.profile().isa()))?;
     let cmd = target.command(
         &adapter,
         &gdb.endpoint,
@@ -557,7 +627,7 @@ pub(super) fn run_return_check(
     let id = proc
         .machine()
         .install(ProbeSpec {
-            trigger: Trigger::Exec(Coord { context: 0, addr: entry_addr }),
+            trigger: Trigger::Exec(entry),
             projections: vec![],
             mode: ProbeMode::Break,
         })
@@ -566,7 +636,7 @@ pub(super) fn run_return_check(
     let _ = proc.machine().remove(id);
     if hit.reason != StopReason::ProbeHit(id) {
         let _ = proc.close_and_reap();
-        return Err(format!("did not reach entry {entry_addr:#x}: {:?}", hit.reason));
+        return Err(format!("did not reach entry {:#x}: {:?}", entry.addr, hit.reason));
     }
     let ret_stop = proc.machine().run(RunUntil::Return(ReturnGoal::Abi)).map_err(|e| e.to_string())?;
     let _ = proc.close_and_reap();
@@ -585,13 +655,14 @@ pub(super) fn run_return_check(
             "{}",
             serde_json::json!({
                 "status": status,
-                "entry": format!("{entry_addr:#x}"),
+                "entry": format!("{:#x}", entry.addr),
+                "context": entry.context,
                 "stop": render::stop(target.target, ret_stop.reason),
             })
         )
         .map_err(|e| e.to_string())?;
     } else {
-        writeln!(out, "GDB {status} for {entry_addr:#x}").map_err(|e| e.to_string())?;
+        writeln!(out, "GDB {status} for {:#x}", entry.addr).map_err(|e| e.to_string())?;
     }
     Ok(if status == "Returned" {
         std::process::ExitCode::SUCCESS

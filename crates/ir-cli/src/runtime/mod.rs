@@ -425,6 +425,33 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
         return Err("GDB runtime requires a Unix host".into());
         #[cfg(unix)]
         {
+            if real_dir.is_some()
+                || save_path.is_some()
+                || state_path.is_some()
+                || boot_frames != 0
+                || keys_spec.is_some()
+                || keys_a.is_some()
+                || keys_b.is_some()
+                || force_entry
+                || !reg_overrides.is_empty()
+                || observe.plan_open
+                || observe.plan_all
+                || gba_max_steps.is_some()
+                || !target_args.is_empty()
+                || second_args.is_some()
+                || !diff_args.mem_span.is_empty()
+                || !diff_args.mem_abs.is_empty()
+                || diff_args.stack_bytes.is_some()
+                || diff_args.chase_depth.is_some()
+            {
+                return Err("unsupported option supplied with --gdb; see `custom-ir runtime --help`".into());
+            }
+            if command != "diff-exec" && (force_arm || force_thumb) {
+                return Err("--arm/--thumb with --gdb apply only to diff-exec".into());
+            }
+            if command != "diverge" && gdb_endpoint_b.is_some() {
+                return Err("--gdb-b applies only to `runtime diverge --gdb`".into());
+            }
             let target = match (path.as_deref(), pe_path.as_deref(), n64_path.as_deref(), rom_path.as_deref()) {
                 (Some(p), None, None, None) => gdb::GdbTarget::load_elf(Path::new(p))?,
                 (None, Some(p), None, None) => gdb::GdbTarget::load_pe(p)?,
@@ -452,11 +479,19 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 "diff-exec" => {
                     let sel = diff_args.symbol.or(diff_args.entry)
                         .ok_or("runtime diff-exec --gdb requires --symbol or --entry")?;
-                    gdb::run_return_check(&target, &gdb_args, &sel, format, out)
+                    gdb::run_return_check(&target, &gdb_args, &sel, force_arm, force_thumb, format, out)
                 }
                 _ => Err(format!("unknown runtime command {command}")),
             };
         }
+    }
+    if pe_path.is_some()
+        || n64_path.is_some()
+        || gdb_endpoint_b.is_some()
+        || runtime_base.is_some()
+        || on_close.is_some()
+    {
+        return Err("--pe, --n64, --gdb-b, --runtime-base, and --on-close require --gdb".into());
     }
     if rom_path.is_some() || real_dir.is_some() {
         #[cfg(not(unix))]

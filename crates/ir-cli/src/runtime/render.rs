@@ -198,7 +198,12 @@ pub(super) fn write_plan(arch: MachineTarget, specs: &[ProbeSpec], index: &ir_in
     text::plan(arch, specs, index, options, out).map_err(|e| e.to_string())
 }
 
-pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn write_probe_with(
+    report: &Recording,
+    symbol: &dyn Fn(Coord) -> Option<(String, u64)>,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), String> {
     let Recording { contract, stop: stopped, events, completeness, .. } = report;
     let complete = *completeness == Completeness::Complete;
     if format == Format::Json {
@@ -206,7 +211,7 @@ pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, 
             let mut data = payload(contract.target, &e.payload);
             // A watch stop gives context, not proof of the issuing instruction.
             if let EventPayload::WatchHit { stop_location: TargetAddr::Module(at), .. } = &e.payload
-                && let Some((name, _)) = function(elf, *at)
+                && let Some((name, _)) = symbol(*at)
             {
                 data["stop_function"] = Value::from(name);
             }
@@ -218,7 +223,11 @@ pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, 
             "stop":{"location":target(stopped.location),"reason":stop(contract.target, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},
             "complete":complete,"event_count":events.len(),"events":event_json}));
     }
-    text::probe(report, elf, out).map_err(|e| e.to_string())
+    text::probe_with(report, symbol, out).map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+    write_probe_with(report, &|at| function(elf, at).map(|(n, off)| (n.to_owned(), off)), format, out)
 }
 
 fn chase_json(ends: &[ir_protocol::ChaseEnd]) -> Vec<Value> {
@@ -265,7 +274,12 @@ pub(crate) fn write_diff(run: &DiffRun, elf: &Executable, format: Format, out: &
     write_diff_with(run, &|at| function(elf, at).map(|(n, off)| (n.to_owned(), off)), format, out)
 }
 
-pub(crate) fn write_divergence(report: &DivergeRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn write_divergence_with(
+    report: &DivergeRun,
+    symbol: &dyn Fn(Coord) -> Option<(String, u64)>,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), String> {
     let DivergeRun { arch, divergence, events_a, events_b, event_a, event_b, stop_a, stop_b } = report;
     if format == Format::Json {
         return json_line(out, &json!({"status":if divergence.is_some() { "Divergence" } else { "NoDivergence" },
@@ -274,5 +288,9 @@ pub(crate) fn write_divergence(report: &DivergeRun, elf: &Executable, format: Fo
                 "event_b":event_b.as_ref().map(|e| payload(*arch,&e.payload))})),"events_a":events_a,"events_b":events_b,
                 "stop_a":stop(*arch,stop_a.reason),"stop_b":stop(*arch,stop_b.reason)}));
     }
-    text::divergence(report, elf, out).map_err(|e| e.to_string())
+    text::divergence_with(report, symbol, out).map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_divergence(report: &DivergeRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+    write_divergence_with(report, &|at| function(elf, at).map(|(n, off)| (n.to_owned(), off)), format, out)
 }

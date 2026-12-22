@@ -655,9 +655,9 @@ pub(super) fn runtime_session_start(name: &str) -> Value {
         json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
-        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}}},
-        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}}},
-        {"if": {"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}, "args": false, "max_steps": false, "boot_frames": false}, "required": ["gdb_endpoint"]}}
+        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}]}}},
+        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}]}}},
+        {"if": {"anyOf": [{"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, {"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}]}, "then": {"properties": {"timeout_ms": {"minimum": 100, "maximum": 60000}, "args": {"maxItems": 0}}, "not": {"anyOf": [{"required": ["max_steps"]}, {"required": ["boot_frames"]}]}, "required": ["gdb_endpoint"]}}
     ]);
     def
 }

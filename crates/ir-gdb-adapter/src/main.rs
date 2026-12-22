@@ -11,18 +11,19 @@ use std::{
 
 use ir_gdb_adapter::{
     AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient,
-    attest::{attest_remote_file, open_and_sha1},
+    attest::{attest_remote_bytes, read_and_sha1},
     xml::fetch_target_xml,
 };
 use ir_protocol::{
-    AbiId, BinaryFormat, ImageContract, ImageDigest, Isa, MachineTarget, TargetProfile,
+    AbiId, AddrSpan, BinaryFormat, ImageContract, ImageDigest, Isa, MachineTarget, TargetProfile,
     transport::{CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable},
 };
 
 const USAGE: &str = "\
 Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VADDR:LEN [...]
+                      [--map-span VADDR:LEN ...]
                       [--isa x86_64|mips|gba] [--abi sysv|win64|o32|aapcs]
-                      [--format elf|pe|n64|gba] [--static-base HEX] [--runtime-base HEX]
+                      [--format elf|pe|n64|gba|raw] [--static-base HEX] [--runtime-base HEX]
                       [--expect-sha1 HEX] [--timeout-ms N] [--max-events N]
                       [--on-close detach|kill]";
 
@@ -46,6 +47,14 @@ fn parse_span(s: &str) -> Result<AttestSpan, String> {
     })
 }
 
+fn parse_map_span(s: &str) -> Result<AddrSpan, String> {
+    let Some((va, len)) = s.split_once(':') else {
+        return Err(format!("invalid --map-span {s:?}; expected STATIC_VA:LEN"));
+    };
+    AddrSpan::new(parse_u64(va, "static_va")?, parse_u64(len, "len")?)
+        .map_err(|e| format!("invalid --map-span {s:?}: {e}"))
+}
+
 fn run() -> Result<(), String> {
     let mut connect = None;
     let mut image = None;
@@ -59,6 +68,7 @@ fn run() -> Result<(), String> {
     let mut max_events = 4096usize;
     let mut close_mode = CloseMode::Detach;
     let mut spans = Vec::new();
+    let mut map_spans = Vec::new();
 
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -71,6 +81,7 @@ fn run() -> Result<(), String> {
             "--connect" => connect = Some(next()?),
             "--image" => image = Some(PathBuf::from(next()?)),
             "--exec-span" => spans.push(parse_span(&next()?)?),
+            "--map-span" => map_spans.push(parse_map_span(&next()?)?),
             "--isa" => {
                 isa = match next()?.as_str() {
                     "x86_64" | "x86" => Isa::X86_64,
@@ -94,6 +105,7 @@ fn run() -> Result<(), String> {
                     "pe" => BinaryFormat::Pe,
                     "n64" => BinaryFormat::N64,
                     "gba" => BinaryFormat::GbaRom,
+                    "raw" => BinaryFormat::Raw,
                     other => return Err(format!("unsupported --format {other:?}")),
                 };
             }
@@ -134,7 +146,7 @@ fn run() -> Result<(), String> {
     let profile = TargetProfile::for_format(isa, format)
         .ok_or_else(|| format!("unsupported target combination isa={isa:?} format={format:?}"))?;
     let target = MachineTarget::bind(profile, abi).map_err(|e| e.to_string())?;
-    let (mut image_file, sha1, _) = open_and_sha1(&image)?;
+    let (image_bytes, sha1) = read_and_sha1(&image)?;
     if let Some(expected_hex) = expect_sha1 {
         let parsed: ImageDigest = expected_hex
             .parse()
@@ -148,17 +160,25 @@ fn run() -> Result<(), String> {
 
     let mut client = RspClient::connect(&connect, Duration::from_millis(timeout_ms))?;
     let xml_regs = fetch_target_xml(&mut client)?;
-    let layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
+    let has_xml = xml_regs.as_ref().is_some_and(|r| !r.is_empty());
+    let base_layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
+    let layout = if !has_xml && target.profile().isa() == Isa::MipsO32 {
+        let probe_slots = client.read_regs_slots()?;
+        base_layout.for_packet_len(false, probe_slots.len())?
+    } else {
+        base_layout
+    };
 
-    // Mandatory remote executable-byte attestation using the exact same fd BEFORE IRPB Hello.
-    let remote = attest_remote_file(
+    // Mandatory remote executable-byte attestation against the exact SHA-1-checked buffer BEFORE IRPB Hello.
+    let remote = attest_remote_bytes(
         &mut client,
-        &mut image_file,
+        &image_bytes,
         &image,
         sha1,
         static_base,
         runtime_base,
         &spans,
+        &map_spans,
     )?;
     let contract = ImageContract {
         target,
@@ -170,6 +190,7 @@ fn run() -> Result<(), String> {
         GdbConfig {
             contract,
             objects: remote.objects,
+            exec_spans: remote.exec_spans_runtime,
             layout,
             max_events,
             close_mode,

@@ -93,7 +93,7 @@ impl AdapterProcess {
             let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
             drop((writer, reader));
         }
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + Duration::from_millis(650);
         while Instant::now() < deadline {
             match self.child.try_wait() {
                 Ok(Some(_)) => return true,

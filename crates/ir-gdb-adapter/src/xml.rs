@@ -231,7 +231,9 @@ pub fn parse_libraries_xml(xml: &str) -> Result<Vec<XmlLibrary>, String> {
             current_name = find_attr(rest, "name").map(str::to_string);
         } else if tag.starts_with("/library") {
             current_name = None;
-        } else if let Some(rest) = tag.strip_prefix("segment")
+        } else if let Some(rest) = tag
+            .strip_prefix("segment")
+            .or_else(|| tag.strip_prefix("section"))
             && rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace)
             && let Some(addr_str) = find_attr(rest, "address")
             && let Some(name) = current_name.clone()
@@ -245,7 +247,6 @@ pub fn parse_libraries_xml(xml: &str) -> Result<Vec<XmlLibrary>, String> {
                     return Err("libraries.xml exceeds maximum library count".into());
                 }
                 libs.push(XmlLibrary { name, segment_base });
-                current_name = None;
             }
         }
     }
@@ -282,5 +283,12 @@ mod tests {
                 segment_base: 0x400000
             }]
         );
+        let multi = parse_libraries_xml(
+            r#"<library-list><library name="/lib/bar.so"><segment address="0x1000"/><section address="0x2000"/></library></library-list>"#,
+        )
+        .expect("multi libs");
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].segment_base, 0x1000);
+        assert_eq!(multi[1].segment_base, 0x2000);
     }
 }

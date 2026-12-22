@@ -200,19 +200,31 @@ fn deserialize_u64_key_map<'de, D>(deserializer: D) -> Result<BTreeMap<u64, Stam
 where
     D: serde::Deserializer<'de>,
 {
-    // Internally-tagged enums (e.g. `EditOp::SetEnum`) buffer maps through serde's
-    // `Content`, which delivers JSON object keys as strings rather than calling `u64::from_str`.
-    let raw = BTreeMap::<String, Stamped<String>>::deserialize(deserializer)?;
-    let mut out = BTreeMap::new();
-    for (k, v) in raw {
-        let parsed = k
-            .parse::<u64>()
-            .map_err(|e| serde::de::Error::custom(format!("invalid u64 enum member key {k:?}: {e}")))?;
-        if out.insert(parsed, v).is_some() {
-            return Err(serde::de::Error::custom(format!("duplicate enum member key {parsed}")));
+    struct U64KeyMapVisitor;
+    impl<'de> serde::de::Visitor<'de> for U64KeyMapVisitor {
+        type Value = BTreeMap<u64, Stamped<String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map from decimal u64 string keys to stamped enum labels")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            // Insert directly from MapAccess so duplicate raw keys (e.g. "0" and "0")
+            // and numeric aliases (e.g. "0" and "00") are both rejected before overwrite.
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, Stamped<String>>()? {
+                let parsed = k
+                    .parse::<u64>()
+                    .map_err(|e| serde::de::Error::custom(format!("invalid u64 enum member key {k:?}: {e}")))?;
+                if out.insert(parsed, v).is_some() {
+                    return Err(serde::de::Error::custom(format!("duplicate enum member key {parsed}")));
+                }
+            }
+            Ok(out)
         }
     }
-    Ok(out)
+    deserializer.deserialize_map(U64KeyMapVisitor)
 }
 
 /// Exact-width enum or bitflag definition (display hints only).
