@@ -39,8 +39,9 @@ Options:\n\
   --proof-dir DIR                          publish a checked v5 proof DAG, with bounded DRAT checking\n\
   --inductive                              demo loop proof from built-in invariants at cut points\n\
                                            (division helpers) instead of unrolling\n\
-  --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
-                                           the processed bits (default) or division-free q*d + r = n\n\
+  --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: division-free\n\
+                                           q*d + r = n (default for real __udivsi3/__divsi3 without --houdini)\n\
+                                           or udiv/urem of the processed bits\n\
   --houdini                                synthesize loop invariant clauses from concrete runs and keep\n\
                                            the inductive ones: at the contract's annotated cut points\n\
                                            (with --demo --inductive: the built-in loops' core relation,\n\
@@ -89,7 +90,7 @@ pub(super) enum Input<'a> {
     /// `real` is `Some` for `--real`, holding the explicit directory if given;
     /// otherwise the checkout comes from the environment.
     Demo {
-        name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange>,
+        name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Option<Style>, entry_range: Option<EntryRange>,
         extra_results: bool,
     },
 }
@@ -209,7 +210,6 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         return Err("--invariant with --houdini states the real helpers' core relation (--real)".into());
     }
     if houdini && trace_obligations { return Err("--trace-obligations does not apply to --houdini".into()); }
-    let invariant = invariant.unwrap_or(Style::Quotient);
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
     let real = seen.contains("--real").then_some(crate::image_bytes::real_dir(real_dir, checkout)?);
     let input = if let Some(name) = demo {

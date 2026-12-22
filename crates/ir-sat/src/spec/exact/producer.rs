@@ -15,13 +15,36 @@ pub(crate) struct Bounds {
 /// Track simple entry pointers while proposing footprints. No derived span is
 /// trusted: coverage is checked against the actual, possibly aligned address.
 fn relative_access(c: &Contract, reg: RegId, displacement: i64, len: u64) -> Option<ByteSpan> {
-    if c.binary_bus == Bus::Gba && len != 1 { return None; }
     let stack = c.machine.as_ref().and_then(|p| p.machine_body()).map(|b| b.sp);
+    // On GBA, multi-byte accesses (len > 1, power of 2) align down to a multiple of `len`.
+    // Without proved alignment on the effective address, propose the conservative covering
+    // interval `[disp - (len - 1), disp + len)`; if that escapes the contract region (e.g.
+    // Mutant #8 touching a preceding protected byte), return None so the full region check
+    // applies unchanged.
+    let (eff_disp, eff_len) = if c.binary_bus == Bus::Gba && len > 1 {
+        if !len.is_power_of_two() || len > 8 {
+            return None;
+        }
+        let mask = len - 1;
+        let known_aligned = match c.registers.get(&reg) {
+            Some(crate::spec::WordInit::Fixed(bits)) if bits.width().bits() <= 64 => {
+                bits.low_u64().wrapping_add(displacement as u64) & mask == 0
+            }
+            _ => false,
+        };
+        if known_aligned {
+            (displacement, len)
+        } else {
+            (displacement.checked_sub(mask as i64)?, len.checked_add(mask)?)
+        }
+    } else {
+        (displacement, len)
+    };
     for r in &c.regions {
         let same = r.span.base == Base::EntryReg(reg) || (r.span.base == Base::EntrySp && stack == Some(reg));
-        let delta = i128::from(displacement) - i128::from(r.span.displacement);
-        if same && delta >= 0 && delta + i128::from(len) <= i128::from(r.span.len.get()) {
-            return Some(ByteSpan { base: r.span.base, displacement, len: len.try_into().ok()? });
+        let delta = i128::from(eff_disp) - i128::from(r.span.displacement);
+        if same && delta >= 0 && delta + i128::from(eff_len) <= i128::from(r.span.len.get()) {
+            return Some(ByteSpan { base: r.span.base, displacement: eff_disp, len: eff_len.try_into().ok()? });
         }
     }
     None
@@ -38,10 +61,12 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
     }
     let mut bounds = Bounds::default();
     let mut dynamic = [false; 2];
-    let children = c.calls.iter().flat_map(|plan| plan.bodies.programs().iter()
-        .filter(|(at, _)| **at != plan.root()).map(|(_, p)| p.original().function()));
-    for f in std::iter::once(binary).chain(children) {
-        let is_root = std::ptr::eq(f, binary);
+    let mut forwarded: BTreeMap<u64, BTreeMap<RegId, Track>> = BTreeMap::new();
+    let mut poisoned_indirect_call = false;
+    let children: Vec<_> = c.calls.iter().flat_map(|plan| plan.bodies.programs().iter()
+        .filter(|(at, _)| **at != plan.root()).map(|(at, p)| (Some(at.pc), p.original().function()))).collect();
+    for (entry_pc, f) in std::iter::once((None, binary)).chain(children) {
+        let is_root = entry_pc.is_none();
         let n = f.blocks.len();
         let mut backedge = vec![false; n];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -59,6 +84,10 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                 init.insert(r, Track::Entry(r, 0));
             }
             reg_in[0] = Some(init);
+        } else if let Some(pc) = entry_pc && !backedge[0] && !poisoned_indirect_call
+            && let Some(init) = forwarded.get(&pc)
+        {
+            reg_in[0] = Some(init.clone());
         }
         // Single deterministic forward pass over blocks without backedges:
         // blocks reachable only from higher-indexed backedges stay conservative.
@@ -188,6 +217,21 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_)
                     | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_)
                     | Op::DeviceRead(..) | Op::DeviceWrite(..) => {}
+                }
+            }
+            if let ast::Term::Call { target, .. } = &b.term {
+                match target {
+                    Operand::Imm(bits) if bits.width().bits() <= 64 => {
+                        let callee_pc = bits.low_u64();
+                        forwarded
+                            .entry(callee_pc)
+                            .and_modify(|prev| prev.retain(|k, v| regs.get(k) == Some(v)))
+                            .or_insert_with(|| regs.clone());
+                    }
+                    Operand::Value(_) | Operand::Imm(_) => {
+                        poisoned_indirect_call = true;
+                        forwarded.clear();
+                    }
                 }
             }
             let empty = BTreeMap::new();
@@ -512,6 +556,53 @@ mod tests {
         let bounds = producer_bounds(&f, &c)?;
         assert!(!bounds.permitted_union, "bv32 0xffffffff + 1 must wrap to 0");
         assert_eq!(bounds.writes, vec![ByteSpan::absolute(0, 1)?]);
+        Ok(())
+    }
+
+    #[test]
+    fn producer_bounds_gba_multibyte_aligned_down_interval() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @gba_halfword() -> () {
+                bb0: %p:bv32 = read_reg[0,bv32]
+                     %a:bv32 = add %p, 2:bv32
+                     write_mem[bv16,le,align=1] %a, 7:bv16
+                     ret
+            }",
+        )?;
+        let c = Contract {
+            binary_bus: Bus::Gba,
+            registers: [(RegId(0), WordInit::Full(ast::Width::B32))].into(),
+            regions: vec![Region {
+                span: ByteSpan {
+                    base: Base::EntryReg(RegId(0)),
+                    displacement: 0,
+                    len: std::num::NonZeroU64::new(8).expect("len"),
+                },
+                bytes: vec![Byte::ANY; 8],
+                kind: RegionKind::Ram,
+            }],
+            ..Default::default()
+        };
+        let bounds = producer_bounds(&f, &c)?;
+        assert!(!bounds.permitted_union, "in-region GBA halfword should stay precise");
+        assert_eq!(
+            bounds.writes,
+            vec![ByteSpan {
+                base: Base::EntryReg(RegId(0)),
+                displacement: 1,
+                len: std::num::NonZeroU64::new(3).expect("len"),
+            }]
+        );
+        // Unaligned access at displacement 0 may align down into byte -1 -> must bail out.
+        let edge = ir_core::text::parse(
+            "fn @gba_edge() -> () {
+                bb0: %p:bv32 = read_reg[0,bv32]
+                     write_mem[bv32,le,align=1] %p, 7:bv32
+                     ret
+            }",
+        )?;
+        let edge_bounds = producer_bounds(&edge, &c)?;
+        assert!(edge_bounds.permitted_union, "displacement 0 len 4 could align below region start");
         Ok(())
     }
 }

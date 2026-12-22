@@ -243,5 +243,279 @@ fn operand_width(op: &Operand, widths: &BTreeMap<ValueId, Width>) -> Result<Widt
     }
 }
 
+/// Checked post-inline continuation discharge.
+///
+/// Retains `inline_call`'s guarded fallback `IndirectJump` unless exact forward
+/// constant propagation (including exact saved-link-register memory round-trips
+/// strictly inside a proved private stack frame below `private_sp` under
+/// ordinary RAM, with zero intervening stores, calls, or host events) proves
+/// the guard condition is identically `true` on every reaching path.
+///
+/// Returns `(discharged_guards, block_remap)` so callers can remap provenance.
+pub fn discharge_return_guards(
+    f: &mut Function,
+    private_sp: Option<ir_core::ast::RegId>,
+) -> Result<(usize, Vec<Option<BlockId>>), String> {
+    use ir_core::ast::{Access, RegId, Unary};
+
+    #[derive(Clone, Default, Eq, PartialEq)]
+    struct Facts {
+        regs: BTreeMap<RegId, Bits>,
+        // Exact address ValueId -> (access, constant written) with no intervening write/call/event.
+        slots: BTreeMap<ValueId, (Access, Bits)>,
+        // Exact offset relative to entry `private_sp` (negative offsets lie strictly inside private frame).
+        sp_regs: BTreeMap<RegId, i64>,
+    }
+
+    fn intersect(a: &Facts, b: &Facts) -> Facts {
+        Facts {
+            regs: a.regs.iter().filter(|&(k, v)| b.regs.get(k) == Some(v)).map(|(&k, v)| (k, v.clone())).collect(),
+            slots: a.slots.iter().filter(|&(k, v)| b.slots.get(k) == Some(v)).map(|(&k, v)| (k, v.clone())).collect(),
+            sp_regs: a.sp_regs.iter().filter(|&(k, v)| b.sp_regs.get(k) == Some(v)).map(|(&k, &v)| (k, v)).collect(),
+        }
+    }
+
+    fn eval_op(op: &Op, args: &[Operand], vals: &BTreeMap<ValueId, Bits>, regs: &BTreeMap<RegId, Bits>, slots: &BTreeMap<ValueId, (Access, Bits)>) -> Option<Bits> {
+        let get = |o: &Operand| match o {
+            Operand::Imm(bits) => Some(bits.clone()),
+            Operand::Value(id) => vals.get(id).cloned(),
+        };
+        let get64 = |o: &Operand| {
+            let b = get(o)?;
+            (b.width().bits() <= 64).then(|| (b.width(), b.low_u64()))
+        };
+        match op {
+            Op::Const(bits) => Some(bits.clone()),
+            Op::ReadReg(r, w) => regs.get(r).filter(|b| b.width() == *w).cloned(),
+            Op::ReadMem(access) => {
+                let Operand::Value(addr) = args.first()? else { return None };
+                let (written, val) = slots.get(addr)?;
+                (written == access && val.width() == access.width).then(|| val.clone())
+            }
+            Op::Extract { lo, width } => {
+                let (src_w, v) = get64(args.first()?)?;
+                if width.bits() > 64 || lo.checked_add(width.bits()).is_none_or(|end| end > src_w.bits()) {
+                    return None;
+                }
+                let shifted = if *lo >= 64 { 0 } else { v >> *lo };
+                Some(Bits::from_u64(*width, shifted))
+            }
+            Op::ZExt(w) => {
+                let (src_w, v) = get64(args.first()?)?;
+                (w.bits() <= 64 && w.bits() >= src_w.bits()).then(|| Bits::from_u64(*w, v))
+            }
+            Op::SExt(w) => {
+                let (src_w, v) = get64(args.first()?)?;
+                if w.bits() > 64 || w.bits() < src_w.bits() {
+                    return None;
+                }
+                let shift = 64 - u32::from(src_w.bits());
+                let signed = ((v << shift) as i64) >> shift;
+                Some(Bits::from_u64(*w, signed as u64))
+            }
+            Op::Trunc(w) => {
+                let (src_w, v) = get64(args.first()?)?;
+                (w.bits() <= src_w.bits() && w.bits() <= 64).then(|| Bits::from_u64(*w, v))
+            }
+            Op::Unary(u) => {
+                let (w, v) = get64(args.first()?)?;
+                match u {
+                    Unary::Not => Some(Bits::from_u64(w, !v)),
+                    Unary::Neg => Some(Bits::from_u64(w, v.wrapping_neg())),
+                    Unary::Ctz | Unary::Clz | Unary::Popcnt => None,
+                }
+            }
+            Op::Binary(b) => {
+                let ((lw, l), (rw, r)) = (get64(args.first()?)?, get64(args.get(1)?)?);
+                if lw != rw { return None; }
+                let w = lw;
+                match b {
+                    Binary::Add => Some(Bits::from_u64(w, l.wrapping_add(r))),
+                    Binary::Sub => Some(Bits::from_u64(w, l.wrapping_sub(r))),
+                    Binary::And => Some(Bits::from_u64(w, l & r)),
+                    Binary::Or => Some(Bits::from_u64(w, l | r)),
+                    Binary::Xor => Some(Bits::from_u64(w, l ^ r)),
+                    Binary::Shl => Some(Bits::from_u64(w, if r >= u64::from(w.bits()) { 0 } else { l.wrapping_shl(r as u32) })),
+                    Binary::LShr => Some(Bits::from_u64(w, if r >= u64::from(w.bits()) { 0 } else { l.wrapping_shr(r as u32) })),
+                    Binary::Eq => Some(Bits::from_u64(Width::B1, u64::from(l == r))),
+                    Binary::Ne => Some(Bits::from_u64(Width::B1, u64::from(l != r))),
+                    Binary::Mul | Binary::AShr | Binary::UDiv | Binary::URem | Binary::SDiv | Binary::SRem
+                    | Binary::Rol | Binary::Ror | Binary::ULt | Binary::ULe | Binary::SLt | Binary::SLe => None,
+                }
+            }
+            Op::Select => {
+                let (c, t, e) = (get(args.first()?)?, get(args.get(1)?)?, get(args.get(2)?)?);
+                if c.width() != Width::B1 || t.width() != e.width() { return None; }
+                Some(if c.low_u64() != 0 { t } else { e })
+            }
+            Op::WriteReg(..) | Op::WriteMem(..) | Op::LaneMap { .. } | Op::ByteSelect | Op::Concat
+            | Op::Adc | Op::Sbb | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Observe(_)
+            | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) => None,
+        }
+    }
+
+    let n = f.blocks.len();
+    if n == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let mut incoming: Vec<Option<Facts>> = vec![None; n];
+    incoming[0] = Some(Facts {
+        sp_regs: private_sp.into_iter().map(|sp| (sp, 0i64)).collect(),
+        ..Facts::default()
+    });
+    // Compute predecessors for conservative fixed-point iteration (acyclic backedges stay conservative).
+    let mut has_backedge = vec![false; n];
+    for (i, b) in f.blocks.iter().enumerate() {
+        for e in b.term.edges() {
+            let t = e.block.0 as usize;
+            if t <= i && t < n {
+                has_backedge[t] = true;
+            }
+        }
+    }
+    let mut vals = BTreeMap::<ValueId, Bits>::new();
+    let mut sp_derived = BTreeMap::<ValueId, i64>::new();
+    let mut discharged = Vec::new();
+    for idx in 0..n {
+        let mut facts = if !has_backedge[idx] && let Some(f_in) = incoming[idx].clone() {
+            f_in
+        } else {
+            Facts::default()
+        };
+        let b = &f.blocks[idx];
+        for inst in &b.insts {
+            match &inst.op {
+                Op::WriteReg(r, _) => {
+                    if let Some(Operand::Value(id)) = inst.args.first()
+                        && let Some(&off) = sp_derived.get(id)
+                    {
+                        facts.sp_regs.insert(*r, off);
+                    } else {
+                        facts.sp_regs.remove(r);
+                    }
+                    let v = inst.args.first().and_then(|a| match a {
+                        Operand::Imm(bits) => Some(bits.clone()),
+                        Operand::Value(id) => vals.get(id).cloned(),
+                    });
+                    match v {
+                        Some(bits) => { facts.regs.insert(*r, bits); }
+                        None => { facts.regs.remove(r); }
+                    }
+                }
+                Op::ReadReg(r, w) => {
+                    if let [res] = inst.results.as_slice() {
+                        if let Some(&off) = facts.sp_regs.get(r) {
+                            sp_derived.insert(res.id, off);
+                        }
+                        if let Some(bits) = eval_op(&inst.op, &inst.args, &vals, &facts.regs, &facts.slots)
+                            && bits.width() == *w
+                        {
+                            vals.insert(res.id, bits);
+                        }
+                    }
+                }
+                Op::Binary(Binary::Add | Binary::Sub) => {
+                    if let [res] = inst.results.as_slice() {
+                        if let (Some(Operand::Value(base)), Some(Operand::Imm(imm))) =
+                            (inst.args.first(), inst.args.get(1))
+                            && let Some(&base_off) = sp_derived.get(base)
+                            && matches!(imm.width(), Width::B32 | Width::B64)
+                        {
+                            let delta = if imm.width() == Width::B32 {
+                                i64::from(imm.low_u64() as i32)
+                            } else {
+                                imm.low_u64() as i64
+                            };
+                            let next = if matches!(inst.op, Op::Binary(Binary::Add)) {
+                                base_off.checked_add(delta)
+                            } else {
+                                base_off.checked_sub(delta)
+                            };
+                            if let Some(off) = next {
+                                sp_derived.insert(res.id, off);
+                            }
+                        }
+                        if let Some(bits) = eval_op(&inst.op, &inst.args, &vals, &facts.regs, &facts.slots) {
+                            vals.insert(res.id, bits);
+                        }
+                    }
+                }
+                Op::WriteMem(access) => {
+                    // Soundness: any memory write clears all other tracked slots because
+                    // arbitrary pointers may alias. Only an exact private stack address
+                    // strictly below `private_sp` with a constant payload is retained.
+                    facts.slots.clear();
+                    if private_sp.is_some()
+                        && let (Some(Operand::Value(addr)), Some(val_op)) = (inst.args.first(), inst.args.get(1))
+                        && sp_derived.get(addr).is_some_and(|&off| off < 0)
+                    {
+                        let val = match val_op {
+                            Operand::Imm(bits) => Some(bits.clone()),
+                            Operand::Value(id) => vals.get(id).cloned(),
+                        };
+                        if let Some(bits) = val && bits.width() == access.width {
+                            facts.slots.insert(*addr, (*access, bits));
+                        }
+                    }
+                }
+                Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Barrier(_) | Op::Havoc(_) => {
+                    facts.regs.clear();
+                    facts.slots.clear();
+                    facts.sp_regs.clear();
+                }
+                Op::Const(_) | Op::ReadMem(_) | Op::Extract { .. } | Op::ZExt(_)
+                | Op::SExt(_) | Op::Trunc(_) | Op::Unary(_) | Op::Binary(_) | Op::Select
+                | Op::LaneMap { .. } | Op::ByteSelect | Op::Concat | Op::Adc | Op::Sbb | Op::Fp(_)
+                | Op::Observe(_) | Op::Trap(_) => {
+                    if let [res] = inst.results.as_slice()
+                        && let Some(bits) = eval_op(&inst.op, &inst.args, &vals, &facts.regs, &facts.slots)
+                    {
+                        vals.insert(res.id, bits);
+                    }
+                }
+            }
+        }
+        if let Term::BranchIf { cond, yes, no } = &b.term
+            && no.args.is_empty()
+            && let Some(target) = f.blocks.get(no.block.0 as usize)
+            && target.params.is_empty()
+            && target.insts.is_empty()
+            && matches!(target.term, Term::IndirectJump { .. })
+        {
+            let cond_val = match cond {
+                Operand::Imm(bits) => Some(bits.clone()),
+                Operand::Value(id) => vals.get(id).cloned(),
+            };
+            if cond_val.is_some_and(|bits| bits.width() == Width::B1 && bits.low_u64() == 1) {
+                discharged.push((idx, yes.clone()));
+            }
+        }
+        let out_facts = if matches!(b.term, Term::Call { .. }) {
+            Facts::default()
+        } else {
+            facts
+        };
+        for e in b.term.edges() {
+            let t = e.block.0 as usize;
+            if t <= idx || t >= n || has_backedge[t] {
+                continue;
+            }
+            incoming[t] = Some(match &incoming[t] {
+                None => out_facts.clone(),
+                Some(existing) => intersect(existing, &out_facts),
+            });
+        }
+    }
+    let count = discharged.len();
+    for (idx, yes) in discharged {
+        f.blocks[idx].term = Term::Jump(yes);
+    }
+    let remap = if count > 0 { prune(f) } else { (0..n).map(|i| Some(BlockId(i as u32))).collect() };
+    if count > 0 {
+        verify(f).map_err(|e| format!("post-inline guard discharge: {e}"))?;
+    }
+    Ok((count, remap))
+}
+
 #[cfg(test)]
 mod tests;

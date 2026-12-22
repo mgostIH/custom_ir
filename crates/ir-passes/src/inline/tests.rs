@@ -107,6 +107,78 @@ fn a_callee_that_returns_elsewhere_still_leaves_the_function() -> Result<(), Str
 }
 
 #[test]
+fn discharge_return_guards_folds_intact_slot_and_retains_clobbered_slot() -> Result<(), String> {
+    let intact = parse("fn @intact() -> () {
+      bb0:
+        write_reg[14, bv32] 0x080d74e9:bv32
+        jump bb1
+      bb1:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = add %sp, 0xfffffffc:bv32
+        %lr: bv32 = read_reg[14, bv32]
+        write_mem[bv32, le, align=1] %slot, %lr
+        br_if 0:bv1, bb2, bb3
+      bb2:
+        jump bb3
+      bb3:
+        %ret: bv32 = read_mem[bv32, le, align=1] %slot
+        %t: bv1 = extract[0, bv1] %ret
+        %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %pc: bv32 = and %ret, %mask
+        %ctx: bv32 = zext[bv32] %t
+        %ok_c: bv1 = eq %ctx, 1:bv32
+        %ok_p: bv1 = eq %pc, 0x080d74e8:bv32
+        %ok: bv1 = and %ok_c, %ok_p
+        br_if %ok, bb4, bb5
+      bb4:
+        indirect_jump 1:bv32, 0x08001000:bv32
+      bb5:
+        indirect_jump %ctx, %pc
+    }")?;
+    let mut folded = intact.clone();
+    let (count, _remap) = super::discharge_return_guards(&mut folded, Some(RegId(13)))?;
+    assert_eq!(count, 1, "intact saved-lr guard must fold");
+    assert_eq!(
+        folded.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count(),
+        1,
+        "fallback indirect jump must be pruned"
+    );
+
+    // Mutated callee clobbering the saved-lr slot (or writing any aliasing pointer) MUST retain bb5.
+    let mut clobbered = parse("fn @clobbered(%alias: bv32) -> () {
+      bb0:
+        write_reg[14, bv32] 0x080d74e9:bv32
+        jump bb1
+      bb1:
+        %sp: bv32 = read_reg[13, bv32]
+        %slot: bv32 = add %sp, 0xfffffffc:bv32
+        %lr: bv32 = read_reg[14, bv32]
+        write_mem[bv32, le, align=1] %slot, %lr
+        write_mem[bv32, le, align=1] %alias, 0xdeadbeef:bv32
+        %ret: bv32 = read_mem[bv32, le, align=1] %slot
+        %t: bv1 = extract[0, bv1] %ret
+        %mask: bv32 = select %t, 0xfffffffe:bv32, 0xfffffffc:bv32
+        %pc: bv32 = and %ret, %mask
+        %ctx: bv32 = zext[bv32] %t
+        %ok_c: bv1 = eq %ctx, 1:bv32
+        %ok_p: bv1 = eq %pc, 0x080d74e8:bv32
+        %ok: bv1 = and %ok_c, %ok_p
+        br_if %ok, bb2, bb3
+      bb2:
+        indirect_jump 1:bv32, 0x08001000:bv32
+      bb3:
+        indirect_jump %ctx, %pc
+    }")?;
+    let (count_mut, _) = super::discharge_return_guards(&mut clobbered, Some(RegId(13)))?;
+    assert_eq!(count_mut, 0, "aliasing write must retain fallback guard");
+    assert_eq!(
+        clobbered.blocks.iter().filter(|b| matches!(b.term, Term::IndirectJump { .. })).count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
 fn a_ret_callee_continues_at_the_continuation() -> Result<(), String> {
     let caller = parse(CALLER)?;
     let double = parse("fn @double() -> () {

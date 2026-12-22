@@ -200,7 +200,7 @@ pub(super) fn loop_annotations(
     name: &str,
     real: Option<&Path>,
     binary: &Function,
-    style: Style,
+    style: Option<Style>,
     core: bool,
 ) -> Result<Vec<LoopAnnotation>, String> {
     let kind = match Demo::named(name)? {
@@ -210,7 +210,7 @@ pub(super) fn loop_annotations(
         }
     };
     let Some(dir) = real else {
-        if style != Style::Quotient {
+        if style.is_some_and(|s| s != Style::Quotient) {
             return Err("--invariant multiplicative applies to the real helpers (--real)".into());
         }
         // The fixture's helpers share __udivsi3's loop, which starts after four instructions.
@@ -218,6 +218,11 @@ pub(super) fn loop_annotations(
         let udiv = elf.symbol_by_name("__udivsi3").ok_or("missing __udivsi3 in ELF")?.address() & !1;
         return loops::division(kind, binary, udiv + 8, !core);
     };
+    let style = style.unwrap_or(if !core && matches!(kind, Kind::UnsignedDiv | Kind::SignedDiv) {
+        Style::Multiplicative
+    } else {
+        Style::Quotient
+    });
     // The real helpers' loops carry the ELF's local labels Loop1..Loop3.
     let images = read_images(dir)?.ok_or_else(|| format!("missing pokeemerald.elf or pokeemerald.gba in {}", dir.display()))?;
     let elf = parse_elf(&images.elf)?;

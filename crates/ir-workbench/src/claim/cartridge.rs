@@ -213,7 +213,18 @@ pub(super) fn lift_original<'i>(
             registers: request.observe != CommitPoint::Exit,
         };
         (discovered.proof_function(root, 100_000, contract)?, canonical.shared_provenance())
-    } else if let Some((function, provenance)) = expansion && !inlined.is_empty() {
+    } else if let Some((mut function, mut provenance)) = expansion && !inlined.is_empty() {
+        // Safe with `private_stack` alone: `discharge_return_guards` only forwards
+        // constant writes strictly inside the proved private frame below SP.
+        if private_stack {
+            let (discharged, remap) = ir_passes::inline::discharge_return_guards(&mut function, Some(AAPCS.stack_pointer))?;
+            if discharged > 0 {
+                provenance = provenance.remap(|site| match site {
+                    Site::Inst(at, i) => Some(Site::Inst(remap.get(at.0 as usize).copied().flatten()?, i)),
+                    Site::Term(at) => Some(Site::Term(remap.get(at.0 as usize).copied().flatten()?)),
+                });
+            }
+        }
         let prepared = PreparedFunction::new(
             Cow::Owned(function),
             readonly,
