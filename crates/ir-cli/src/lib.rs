@@ -255,6 +255,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,
         Some((Some("overlay"), _)) => overlay::USAGE,
+        Some((Some("workspace"), _)) => workspace::USAGE,
         Some((Some("verify"), _)) => {
             let mut sink = Vec::new();
             return match verify::run_to(&["--help"], &mut sink) {

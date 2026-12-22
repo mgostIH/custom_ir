@@ -40,11 +40,18 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let disk_status = tx::status(&path).map_err(invalid)?;
         let prov = ir_workbench::workspace::refresh::read_build_provenance(dir).map_err(invalid)?;
         let mut reasons = Vec::new();
-        let mut presentation_changed = false;
+        let mut presentation_changed = disk_status.revision.get() != current.revision;
         let mut unverified_artifacts: Vec<&'static str> = Vec::new();
         let action: &'static str = match prov {
             None => {
                 reasons.push("missing workspace.build.json provenance".into());
+                if presentation_changed {
+                    reasons.push(format!(
+                        "presentation revision changed on disk since session load ({} -> {})",
+                        current.revision,
+                        disk_status.revision.get()
+                    ));
+                }
                 "semantic_rebuild"
             }
             Some(ref p) => {
@@ -60,7 +67,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
                 if p.accepted_premises != accepted_premises {
                     reasons.push("accepted typed premises changed".into());
                 }
-                presentation_changed = p.presentation_revision != disk_status.revision.get();
+                presentation_changed |= p.presentation_revision != disk_status.revision.get();
                 if !reasons.is_empty() {
                     "semantic_rebuild"
                 } else {
