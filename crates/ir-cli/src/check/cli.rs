@@ -78,11 +78,11 @@ Inputs:
                            their calls, N levels deep (default 0: calls stay calls), while the
                            function stays within 512 blocks and 8192 instructions (a call past that
                            is kept and reported: call retained: expansion budget)
-  --project DIR            Bind a v4 proof package (ordinary RAM and private stack)
+  --project DIR            Bind a v5 proof package (ordinary RAM and private stack)
                            or an image-matched project to the guest.
                            Guarded claims constrain normal returns only on their checked domain;
                            the complement executes the original callee.
-  --callee-summary DIR     Select a v4 proof package instead of --project.
+  --callee-summary DIR     Select a v5 proof package instead of --project.
 
 Options:
   --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N

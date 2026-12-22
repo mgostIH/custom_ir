@@ -1083,9 +1083,13 @@ fn mutation_21_untrusted_io() {
         fs::write(&path, format!("{{{prefix}{}", &data[1..])).expect("inject field");
         p.rejects(&rs);
     }
-    // Single format key set to legacy Receipt v3 must be rejected outright.
-    let v3_manifest = data.replace("\"custom-ir-receipts-v4\"", "\"custom-ir-receipts-v3\"");
-    assert_ne!(v3_manifest, data, "manifest must contain v4 format tag");
+    // Single format key set to legacy Receipt v4 or v3 must be rejected outright.
+    let v4_manifest = data.replace("\"custom-ir-receipts-v5\"", "\"custom-ir-receipts-v4\"");
+    assert_ne!(v4_manifest, data, "manifest must contain v5 format tag");
+    fs::write(&path, v4_manifest).expect("write legacy v4 manifest");
+    p.rejects(&rs);
+    let v3_manifest = data.replace("\"custom-ir-receipts-v5\"", "\"custom-ir-receipts-v3\"");
+    assert_ne!(v3_manifest, data, "manifest must contain v5 format tag");
     fs::write(&path, v3_manifest).expect("write legacy v3 manifest");
     p.rejects(&rs);
     fs::write(&path, "{").expect("partial manifest");

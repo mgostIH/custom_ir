@@ -232,13 +232,13 @@ impl AxiomSubject {
         if ir_image::hex_digest(arch_common::image_sha1(&raw)) != image.digest() {
             return Err("axiom image bytes differ from admitted image".into());
         }
-        let program = receipts::x86_program(elf, &raw, entry, 4096).map_err(|why| why.to_string())?;
+        let program = receipts::x86_program(elf, &raw, entry, false, 4096).map_err(|why| why.to_string())?;
         Ok(Self { image, raw, program })
     }
     pub fn program(&self) -> &Program { &self.program }
     fn relift(&self, entry: Address) -> Result<Program, String> {
         let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
-        receipts::x86_program(elf, &self.raw, entry, 4096).map_err(|why| why.to_string())
+        receipts::x86_program(elf, &self.raw, entry, false, 4096).map_err(|why| why.to_string())
     }
 }
 

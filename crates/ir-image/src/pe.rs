@@ -317,6 +317,31 @@ impl Executable {
         (owner == start).then(|| u64::from(end - start))
     }
 
+    /// Primary `.pdata` owner VA if `entry` lies inside any `.pdata` range.
+    pub fn owner_of(&self, entry: Address) -> Option<u64> {
+        if entry.context != LONG { return None; }
+        let rva = va_to_rva(self.base, VAddr(entry.pc))?;
+        let (_, owner) = self.function_range(rva)?;
+        Some(at(self.base, owner).pc)
+    }
+
+    /// `(start_va, end_va, owner_va)` for the `.pdata` range containing `address`.
+    pub fn range_of(&self, address: Address) -> Option<(u64, u64, u64)> {
+        if address.context != LONG { return None; }
+        let rva = va_to_rva(self.base, VAddr(address.pc))?;
+        let (&start, &(end, owner)) = self.ranges.range(..=rva).next_back()?;
+        (rva < end).then(|| (at(self.base, start).pc, at(self.base, end).pc, at(self.base, owner).pc))
+    }
+
+    /// File-backed prefix of the executable section containing `address`.
+    pub fn executable_backing_slice(&self, address: Address) -> Option<(u64, &[u8])> {
+        if address.context != LONG { return None; }
+        let rva = va_to_rva(self.base, VAddr(address.pc))?;
+        let section = self.section(rva).filter(|s| s.flags & EXECUTE != 0 && s.backed != 0)?;
+        if rva - section.start >= section.backed { return None; }
+        Some((at(self.base, section.start).pc, &section.bytes[..section.backed as usize]))
+    }
+
     fn function_range(&self, rva: Rva) -> Option<Span> {
         self.ranges.range(..=rva).next_back().and_then(|(_, &(end, owner))| (rva < end).then_some((end, owner)))
     }

@@ -1,4 +1,4 @@
-//! Untrusted v4 transport. Digests on this side are ordinary bytes. No map
+//! Untrusted v5 transport. Digests on this side are ordinary bytes. No map
 //! decoding: singleton fields are checked by serde; inventories are sequences
 //! checked for duplicate identities and references by admission.
 use super::*;
@@ -6,9 +6,9 @@ use crate::Pc;
 use ir_core::ast::{Bits, BlockId, Endian};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PACKAGE: &str = "custom-ir-receipts-v4";
-pub const DAG: &str = "custom-ir-proof-dag-v4";
-pub const REPORT: &str = "custom-ir-verify-v4";
+pub const PACKAGE: &str = "custom-ir-receipts-v5";
+pub const DAG: &str = "custom-ir-proof-dag-v5";
+pub const REPORT: &str = "custom-ir-verify-v5";
 pub const ENCODING: u32 = 1;
 
 /// Exact byte length of a canonical little-endian bitvector encoding.

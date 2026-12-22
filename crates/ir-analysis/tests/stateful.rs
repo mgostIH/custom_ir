@@ -47,8 +47,8 @@ fn untrusted_project() -> Result<(Scratch, Project), String> {
         }
     };
     let manifest = serde_json::json!({"version":1,"sha1":"0".repeat(40),"isa":"gba","abi":"aapcs",
-        "receipt_package":{"format":"custom-ir-receipts-v4","path":"proof"}});
-    let package = serde_json::json!({"format":"custom-ir-receipts-v4","encoding":1,"roots":[vec![0;32]],"nodes":[]});
+        "receipt_package":{"format":"custom-ir-receipts-v5","path":"proof"}});
+    let package = serde_json::json!({"format":"custom-ir-receipts-v5","encoding":1,"roots":[vec![0;32]],"nodes":[]});
     fs::create_dir(scratch.0.join("proof")).map_err(|e| e.to_string())?;
     for (path, data) in [("manifest.json",manifest), ("proof/manifest.json",package)] {
         fs::write(scratch.0.join(path), data.to_string()).map_err(|e| e.to_string())?;

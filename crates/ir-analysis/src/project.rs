@@ -59,8 +59,8 @@ pub struct Manifest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "format")]
 pub enum ReceiptPackage {
-    #[serde(rename = "custom-ir-receipts-v4")]
-    V4 { path: String },
+    #[serde(rename = "custom-ir-receipts-v5")]
+    V5 { path: String },
 }
 
 /// A library a project links: its name (a PE DLL name) and its index, by a
@@ -327,9 +327,9 @@ impl Project {
         annotations.fields.sort_unstable_by_key(|ann| (ann.base, ann.kind, ann.offset));
 
         if project_file(&root, "facts/summaries.jsonl", true)?.is_some() {
-            return Err("legacy summary receipts are not supported; publish a v4 proof package".into());
+            return Err("legacy summary receipts are not supported; publish a v5 proof package".into());
         }
-        let receipt_package = if let Some(ReceiptPackage::V4 { path }) = &manifest.receipt_package {
+        let receipt_package = if let Some(ReceiptPackage::V5 { path }) = &manifest.receipt_package {
             use crate::receipt::wire;
             let file = project_file(&root, &format!("{path}/manifest.json"), false)?.expect("required package manifest");
             let package: wire::Manifest = wire::decode(&read(&file, wire::MAX_RECORD)?)?;

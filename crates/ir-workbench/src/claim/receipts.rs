@@ -6,6 +6,12 @@ use ir_core::ast::Width;
 use ir_image::{ImageMapping, elf, pe};
 use ir_sat::receipt::{self, MachineKind, Plan, Program, Refusal};
 use std::collections::BTreeSet;
+pub const DEFAULT_LIFT_BUDGET: usize = 4096;
+
+fn fmt_addr(at: Address) -> String {
+    format!("{:#x}/ctx{}", at.pc, at.context.0)
+}
+
 pub fn elf_decode(
     image: &elf::Executable,
     root: Address,
@@ -18,14 +24,13 @@ pub fn elf_decode(
     }
     image.decode(at, end, lifter)
 }
-fn file_body<'a>(
+fn file_slice<'a>(
     raw: &'a [u8],
     mappings: &[ImageMapping],
     entry: Address,
     len: u64,
-    loaded: &[u8],
 ) -> Result<&'a [u8], String> {
-    let body = mappings
+    mappings
         .iter()
         .find_map(|mapping| {
             let offset = entry.pc.checked_sub(mapping.guest.pc)?;
@@ -35,9 +40,19 @@ fn file_body<'a>(
             let begin = usize::try_from(mapping.file_offset.checked_add(offset)?).ok()?;
             raw.get(begin..begin.checked_add(usize::try_from(len).ok()?)?)
         })
-        .ok_or_else(|| format!("receipt extent is not file-backed executable code at {entry:?}"))?;
+        .ok_or_else(|| format!("receipt extent is not file-backed executable code at {}", fmt_addr(entry)))
+}
+
+fn file_body<'a>(
+    raw: &'a [u8],
+    mappings: &[ImageMapping],
+    entry: Address,
+    len: u64,
+    loaded: &[u8],
+) -> Result<&'a [u8], String> {
+    let body = file_slice(raw, mappings, entry, len)?;
     if len == 0 || body != loaded {
-        return Err(format!("receipt code does not match the loaded bytes at {entry:?}"));
+        return Err(format!("receipt code does not match the loaded bytes at {}", fmt_addr(entry)));
     }
     Ok(body)
 }
@@ -84,9 +99,9 @@ pub fn windows(
     let mut seen = BTreeSet::from([entry]);
     let mut windows = Vec::new();
     while let Some(at) = pending.pop_front() {
-        let mut unit = decode(at)?.ok_or_else(|| format!("unmapped machine window {at:?}"))?;
+        let mut unit = decode(at)?.ok_or_else(|| format!("unmapped machine window {}", fmt_addr(at)))?;
         if windows.len() == budget {
-            return Err(format!("lift window budget exhausted at {at:?}"));
+            return Err(format!("lift window budget exhausted at {}", fmt_addr(at)));
         }
         ir_analysis::view::attach_call(&mut unit, width)?;
         for (_, next) in ir_passes::cfg::window_exits(at, &unit)?.1 {
@@ -119,19 +134,20 @@ pub fn x86_program(
     image: &elf::Executable,
     raw: &[u8],
     at: Address,
+    mxcsr: bool,
     budget: usize,
 ) -> Result<Program, Refusal> {
     let len = image.extent(at)
-        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} has no executable function extent")))?;
+        .ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} has no executable function extent", fmt_addr(at))))?;
     let mappings = image.mappings();
     let mapping = mappings.iter().find(|m| {
         m.guest.context == at.context && at.pc >= m.guest.pc
             && at.pc.checked_add(len).zip(m.guest.pc.checked_add(m.len))
                 .is_some_and(|(end, limit)| end <= limit)
-    }).ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {at:#x?} is not inside a file-backed executable mapping")))?;
+    }).ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} is not inside a file-backed executable mapping", fmt_addr(at))))?;
     let map_start = mapping.guest.pc;
     let map_end = map_start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
-    let lifter = elf::analysis_lifter(false);
+    let lifter = elf::analysis_lifter(mxcsr);
     let mut allowed = vec![(at, at.pc + len)];
     let sites = windows(at, budget, Width::B64, |addr| {
         if addr.context != at.context { return Ok(None); }
@@ -243,7 +259,8 @@ fn admit_program(program: Program, project: Option<&Project>) -> Result<Program,
 }
 
 /// Resolve a Win64 PE32+ proof subject from the immutable binary map, preserving
-/// raw-backed extents, provenance, ABI, and the selected lifter (`mxcsr` mode).
+/// file-backed multi-span extents (chained `.pdata` or `.pdata`-less leaf scopes),
+/// import-slot admission guards, provenance, ABI, and the selected lifter (`mxcsr` mode).
 pub fn pe_program(
     image: &pe::Executable,
     raw: &[u8],
@@ -251,19 +268,124 @@ pub fn pe_program(
     mxcsr: bool,
     budget: usize,
 ) -> Result<Program, Refusal> {
-    let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
-    let bytes = pe_body_bytes(image, raw, &image.mappings(), entry, len)?;
+    let (map_start, section_bytes) = image
+        .executable_backing_slice(entry)
+        .ok_or_else(|| Refusal::Invalid(format!("PE32+ entry {} is not inside a file-backed executable mapping", fmt_addr(entry))))?;
+    let map_end = map_start.checked_add(section_bytes.len() as u64).ok_or(Refusal::MappingMismatch)?;
+    let map_addr = Address { context: entry.context, pc: map_start };
+    let mappings = image.mappings();
+    // Locate the raw-backed section slice without rejecting unrelated loader-patched
+    // slots (e.g. eager IAT or DIR64 fixups) elsewhere in the section; every decoded
+    // window is compared byte-for-byte against `raw` below.
+    let section_raw = file_slice(raw, &mappings, map_addr, section_bytes.len() as u64)?;
+    let owner = image.owner_of(entry);
+    if let Some((frag_start, _, owner_va)) = image.range_of(entry) && owner_va != entry.pc {
+        return Err(Refusal::Invalid(if owner_va == frag_start {
+            format!(
+                "PE32+ entry {} lies at an interior offset of .pdata owner {owner_va:#x}",
+                fmt_addr(entry),
+            )
+        } else {
+            format!(
+                "PE32+ entry {} lies inside a chained .pdata fragment owned by {owner_va:#x}",
+                fmt_addr(entry),
+            )
+        }));
+    }
     let lifter = ir_image::pe::analysis_lifter(mxcsr);
-    let windows = windows(entry, budget, Width::B64, |at| image.decode_scoped(entry, at, &lifter))?;
-    Ok(Program::mapped(
+    let mut allowed = BTreeSet::<(Address, u64)>::new();
+    let sites = windows(entry, budget, Width::B64, |at| {
+        if at.context != entry.context || !(map_start..map_end).contains(&at.pc) {
+            if let Some((_, _, other_owner)) = image.range_of(at) {
+                if owner == Some(other_owner) {
+                    return Err(format!(
+                        "chained .pdata fragment at {} lies outside the entry's executable section",
+                        fmt_addr(at),
+                    ));
+                }
+                return Err(format!(
+                    "foreign tail transfer at {} enters .pdata owner {other_owner:#x}",
+                    fmt_addr(at),
+                ));
+            }
+            return Ok(None);
+        }
+        let check_window = |u: &Lifted| -> Result<u64, String> {
+            let end = at.pc.checked_add(u.len as u64).ok_or("PE window overflow")?;
+            if end > map_end {
+                return Err(format!("PE window at {} extends past file-backed section", fmt_addr(at)));
+            }
+            let off = (at.pc - map_start) as usize;
+            let loaded = section_bytes
+                .get(off..off + u.len)
+                .ok_or_else(|| format!("PE window at {} outside section bytes", fmt_addr(at)))?;
+            file_body(raw, &mappings, at, u.len as u64, loaded)?;
+            Ok(end)
+        };
+        if let Some((frag_start, frag_end, actual_owner)) = image.range_of(at) {
+            if owner != Some(actual_owner) {
+                return Err(format!(
+                    "transfer at {} crosses into .pdata owner {actual_owner:#x}",
+                    fmt_addr(at),
+                ));
+            }
+            let unit = image.decode_admitted(entry, at, &lifter)?;
+            if let Some(u) = &unit {
+                let win_end = check_window(u)?;
+                let end = frag_end.min(map_end);
+                if frag_start >= map_start && frag_start < end && win_end <= end {
+                    allowed.insert((Address { context: entry.context, pc: frag_start }, end));
+                }
+            }
+            Ok(unit)
+        } else {
+            if owner.is_some() {
+                return Err(format!(
+                    "transfer at {} leaves .pdata owner {:#x}",
+                    fmt_addr(at),
+                    owner.unwrap_or(entry.pc),
+                ));
+            }
+            let unit = image.decode_admitted(entry, at, &lifter)?;
+            if let Some(u) = &unit {
+                let end = check_window(u)?;
+                if u.len > 0 {
+                    allowed.insert((at, end));
+                }
+            }
+            Ok(unit)
+        }
+    })
+    .map_err(Refusal::Invalid)?;
+    let single_pdata = owner
+        .filter(|&o| o == entry.pc && allowed.len() == 1)
+        .and_then(|_| image.extent(entry))
+        .and_then(|len| {
+            let &(start, end) = allowed.iter().next()?;
+            let exact_end = entry.pc.checked_add(len)?;
+            (start == entry && end == exact_end && exact_end <= map_end).then_some((entry.pc, exact_end))
+        });
+    let (base, bytes) = if let Some((start, end)) = single_pdata {
+        let off = (start - map_start) as usize;
+        let len = (end - start) as usize;
+        (start, &section_raw[off..off + len])
+    } else {
+        (map_start, section_raw)
+    };
+    let program = Program::mapped(
         MachineKind::X86Win64Pe32Plus,
         &arch_common::abi::WIN64,
         &lifter,
-        entry.pc,
+        base,
         (raw, image.base(), bytes),
         entry,
-        &windows,
-    )?)
+        &sites,
+    )?;
+    if single_pdata.is_some() {
+        Ok(program)
+    } else {
+        Ok(program.restrict_code(allowed)?)
+    }
 }
 
 /// Resolve an N64 O32 proof subject from the normalized ROM payload, preserving
@@ -300,8 +422,8 @@ fn program(
     project: Option<&Project>,
 ) -> Result<Program, Refusal> {
     let raw = || raw.ok_or(Refusal::ImageMismatch);
-    let budget = 4096;
-    let result = match image.bytes() {
+    let budget = DEFAULT_LIFT_BUDGET;
+    match image.bytes() {
         ImageBytes::Gba { .. } => {
             let root = gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget)?;
             let scopes = image.executable().scopes();
@@ -317,31 +439,15 @@ fn program(
                     return Err(Refusal::MappingMismatch);
                 }
             }
-            return Ok(root);
+            Ok(root)
         }
-        ImageBytes::Elf(image) => {
-            let raw = raw()?;
-            let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
-            let bytes = elf_body_bytes(image, raw, &image.mappings(), entry, len)?;
-            let lifter = ir_image::elf::analysis_lifter(mxcsr);
-            let windows = windows(entry, budget, Width::B64, |at| elf_decode(image, entry, at, &lifter))?;
-            Program::mapped(
-                MachineKind::X86SysVElf64,
-                &arch_common::abi::SYSV,
-                &lifter,
-                entry.pc,
-                (raw, image.base, bytes),
-                entry,
-                &windows,
-            )
-        }
-        ImageBytes::Pe(image) => return pe_program(image, raw()?, entry, mxcsr, budget),
+        ImageBytes::Elf(image) => x86_program(image, raw()?, entry, mxcsr, budget),
+        ImageBytes::Pe(image) => pe_program(image, raw()?, entry, mxcsr, budget),
         ImageBytes::N64(n64) => {
             let code = prepare::effective_code(image, project);
-            return n64_program(n64, entry, |at| prepare::code_end(&code, at), budget);
+            n64_program(n64, entry, |at| prepare::code_end(&code, at), budget)
         }
-    };
-    Ok(result?)
+    }
 }
 
 impl<'a> Session<'a> {

@@ -215,10 +215,10 @@ fn rejects_untyped_or_escaping_receipt_references() {
     };
     reference("custom-ir-receipts-v3", "proof");
     dir.load_error("unknown variant");
-    reference("custom-ir-receipts-v4", "../proof");
+    reference("custom-ir-receipts-v5", "../proof");
     dir.load_error("invalid project-relative path");
     #[cfg(unix)] {
-        reference("custom-ir-receipts-v4", "proof");
+        reference("custom-ir-receipts-v5", "proof");
         dir.write("outside/manifest.json", "{}");
         std::os::unix::fs::symlink(dir.0.join("outside"), dir.0.join("proof")).expect("test link");
         dir.load_error("symbolic link");

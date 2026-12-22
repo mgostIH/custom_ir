@@ -97,7 +97,7 @@ pub(super) fn prepare_x86(
     dir: Option<&Path>,
     budget: usize,
 ) -> Result<Prepared, Refusal> {
-    let lift = |at| x86_program(image, raw, at, budget);
+    let lift = |at| x86_program(image, raw, at, false, budget);
     let program = lift(entry)?;
     let (dependencies, admitted) = if let Some(dir) = dir {
         let requests = receipt::proposals(dir, &program, lift)?;
@@ -142,8 +142,20 @@ pub(super) fn prepare_n64(
     dir: Option<&Path>,
     budget: usize,
 ) -> Result<Prepared, Refusal> {
-    let end = image.kernel_range().end;
-    let lift = |at| n64_program(image, at, |_| Some(end), budget);
+    let range = image.kernel_range();
+    let lift = |at: Address| {
+        n64_program(
+            image,
+            at,
+            |site| {
+                (site.context == arch_common::registers::mips::MIPS
+                    && site.pc.is_multiple_of(4)
+                    && range.contains(&site.pc))
+                .then_some(range.end)
+            },
+            budget,
+        )
+    };
     let program = lift(entry)?;
     let (dependencies, admitted) = if let Some(dir) = dir {
         let requests = receipt::proposals(dir, &program, lift)?;

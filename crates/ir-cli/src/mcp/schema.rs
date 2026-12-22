@@ -539,7 +539,7 @@ pub(super) fn proof_lemma(name: &str) -> Value {
 }
 
 pub(super) fn proof_frame(name: &str) -> Value {
-    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ or x86-64 SysV ELF64 image and an admitted v4 receipt package.",
+    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ or x86-64 SysV ELF64 image and an admitted v5 receipt package.",
         json!({"pe":string(),"elf":string(),"base":{"type":["string","integer"]},"receipts_dir":string(),"entries":{"type":"array"},"bounds":{"type":"array"}}),
         &["receipts_dir", "entries", "bounds"])
 }
@@ -555,7 +555,7 @@ pub(super) fn proof_propose(name: &str) -> Value {
 }
 
 pub(super) fn proof_compare(name: &str) -> Value {
-    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v4 callee receipts and ReplayedCounterexample vs AbstractCountermodel output.",
+    tool(name, "Compare two IR, x86-64 ELF64, Win64 PE32+, or paired GBA ELF/ROM functions with optional admitted v5 callee receipts and ReplayedCounterexample vs AbstractCountermodel output.",
         json!({"left":{"type":"object"},"right":{"type":"object"},"options":{"type":"object"}}),
         &["left", "right"])
 }

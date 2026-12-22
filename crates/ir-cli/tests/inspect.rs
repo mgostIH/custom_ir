@@ -344,7 +344,7 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         .map_err(|error| format!("{error:?}"))?.cnf;
     sat_testkit::rup::check_drat(&cnf, drat)?;
     let manifest = json!({"version":1,"sha1":rom_digest(&raw),"isa":"x86","abi":"sysv",
-        "receipt_package":{"format":"custom-ir-receipts-v4","path":"receipts"}});
+        "receipt_package":{"format":"custom-ir-receipts-v5","path":"receipts"}});
     fs::write(dir.0.join("manifest.json"),manifest.to_string())?;
     let explain = || custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
         "--project",dir.path(),"--guarded-return","--format","json"]);
@@ -2181,7 +2181,7 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
     export_helper(&dir,spec,None,false)?;
     let mut manifest = json!({"version":1,"sha1":rom_digest(&rom),"isa":"gba","abi":"aapcs",
-        "receipt_package":{"format":"custom-ir-receipts-v4","path":"proof"}});
+        "receipt_package":{"format":"custom-ir-receipts-v5","path":"proof"}});
     let file = dir.0.join("manifest.json");
     fs::write(&file,manifest.to_string())?;
     let why = || custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",dir.path(),"--l3-projection","--format","json"]);
@@ -2226,5 +2226,74 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     manifest["code"] = json!([{"context":1,"start":ROOT,"end":ROOT+8}]);
     fs::write(&file,manifest.to_string())?;
     assert!(why().expect_err("callee outside project code").contains("MappingMismatch"));
+    Ok(())
+}
+
+#[test]
+fn split_elf_text_unlikely_receipt_roundtrip_matches() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    let asm = dir.0.join("split.s");
+    let path = dir.0.join("split.elf");
+    fs::write(&asm, "
+        .text
+        .globl split_caller
+        .type split_caller,@function
+    split_caller:
+        call hot_entry
+        ret
+        .size split_caller,.-split_caller
+        .globl hot_entry
+        .type hot_entry,@function
+    hot_entry:
+        test %edi,%edi
+        je .Lcold_entry
+        lea 1(%rdi),%eax
+        ret
+        .size hot_entry,.-hot_entry
+        .section .text.unlikely,\"ax\",@progbits
+        .type hot_entry.cold,@function
+    hot_entry.cold:
+    .Lcold_entry:
+        mov $99,%eax
+        ret
+        .size hot_entry.cold,.-hot_entry.cold
+    ")?;
+    let assembled = Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-e,split_caller", "-o"])
+        .arg(&path).arg(&asm).output()?;
+    assert!(assembled.status.success(), "{}", String::from_utf8_lossy(&assembled.stderr));
+    let spec = dir.0.join("split.ir");
+    let contract = dir.0.join("split.json");
+    let receipts = dir.0.join("receipts");
+    fs::write(&spec, "fn @split(%x: bv64) -> bv64 {
+        entry:
+        %z: bv1 = eq %x, 0:bv64
+        %y: bv64 = add %x, 1:bv64
+        %r: bv64 = select %z, 99:bv64, %y
+        ret %r
+    }")?;
+    fs::write(&contract, serde_json::to_vec(&serde_json::json!({
+        "registers": [{"id": 7, "init": {"range": {"width": 64, "lo": 0, "hi": "0xfffffffe"}}}],
+        "binary_args": [],
+        "spec_args": [{"register": 7}],
+        "outputs": [{"binary": {"register": 0}, "spec": {"return": 0}}],
+        "binary_exit": "return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    }))?)?;
+    let exported = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["verify", "--require", "exact-total", "--elf"])
+        .arg(&path).args(["--symbol", "hot_entry", "--spec"]).arg(&spec)
+        .arg("--contract").arg(&contract).arg("--export-summary").arg(&receipts)
+        .output()?;
+    assert!(exported.status.success(), "{exported:?}");
+    let compared = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["compare", "--left-elf"]).arg(&path).args(["--left-symbol", "split_caller", "--left-receipts"]).arg(&receipts)
+        .args(["--right-elf"]).arg(&path).args(["--right-symbol", "split_caller", "--right-receipts"]).arg(&receipts)
+        .args(["--private-stack", "rsp:64:16", "--format", "json"])
+        .output()?;
+    assert!(compared.status.success(), "{compared:?}");
+    let report: serde_json::Value = serde_json::from_slice(&compared.stdout)?;
+    assert_eq!(report["verdict"], "Equivalent", "{report}");
     Ok(())
 }

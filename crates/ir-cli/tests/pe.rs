@@ -855,3 +855,125 @@ fn pe_store_slice_reports_the_lifted_store() -> Result<(), Box<dyn Error>> {
     assert_eq!(output["entry"]["pc"], entry);
     Ok(())
 }
+
+#[test]
+fn pe_program_covers_chained_pdata_leaves_and_refuses_foreign_jumps() -> Result<(), Box<dyn Error>> {
+    use pe_fixture::{CODE, Export, ExportTarget, PeBuilder, RuntimeFunction, Unwind};
+    let scratch = Scratch::new()?;
+
+    // 1. Chained .pdata primary proves cleanly; chained fragment root is refused.
+    let chained = scratch.0.join("chained.exe");
+    let raw_chained = fixture(true);
+    fs::write(&chained, &raw_chained)?;
+    let write_spec = scratch.0.join("write42.ir");
+    let write_contract = scratch.0.join("write42.json");
+    fs::write(&write_spec, "fn @write42() -> bv8 { entry: ret 42:bv8 }")?;
+    fs::write(&write_contract, serde_json::to_vec(&json!({
+        "registers": [
+            {"id": 1, "init": {"fixed": "0x9000:bv64"}},
+            {"id": 4, "init": {"fixed": "0x7ff8:bv64"}}
+        ],
+        "regions": [
+            {"base": "0x7ff8", "kind": "ram", "bytes": [{"fill": {"count": 8, "value": 0, "free": 255}}]},
+            {"base": "0x9000", "kind": "ram", "bytes": [{"fill": {"count": 16, "value": 0, "free": 255}}]}
+        ],
+        "binary_args": [],
+        "spec_args": [],
+        "outputs": [{"binary": {"memory": {"address": "0x9008", "width": 8, "endian": "le"}}, "spec": {"return": 0}}],
+        "binary_exit": "machine_return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    }))?)?;
+    let primary_va = format!("{:#x}", IMAGE_BASE + u64::from(PRIMARY_RVA));
+    let out = invoke(&["verify", "--pe", path_arg(&chained), "--entry", &primary_va,
+        "--spec", path_arg(&write_spec), "--contract", path_arg(&write_contract), "--require", "exact-total"]);
+    assert!(out.status.success(), "{out:?}");
+    let frag_va = format!("{:#x}", IMAGE_BASE + u64::from(FRAGMENT_RVA));
+    let frag_out = invoke(&["verify", "--pe", path_arg(&chained), "--entry", &frag_va,
+        "--spec", path_arg(&write_spec), "--contract", path_arg(&write_contract), "--require", "exact-total"]);
+    assert!(!frag_out.status.success(), "{frag_out:?}");
+    assert!(String::from_utf8_lossy(&frag_out.stderr).contains("chained .pdata fragment"), "{frag_out:?}");
+
+    // 2. .pdata-less exported leaf succeeds identically via --entry and --symbol;
+    //    foreign tail jump into another .pdata owner is refused cleanly.
+    let mut builder = PeBuilder::new(true);
+    builder.entry = 0x1000;
+    // 0x1000: mov eax, ecx; ret (no .pdata entry)
+    // 0x1010: jmp 0x1020 (owned by 0x1010, jumps into foreign .pdata owner 0x1020)
+    // 0x1020: mov eax, 7; ret (owned by 0x1020)
+    let mut text = vec![0xcc; 0x30];
+    text[0x00..0x03].copy_from_slice(&[0x89, 0xc8, 0xc3]);
+    text[0x10..0x12].copy_from_slice(&[0xeb, 0x0e]);
+    text[0x20..0x26].copy_from_slice(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]);
+    builder.section(".text", 0x1000, 0x1000, CODE, text);
+    builder.exports.push(Export { name: Some("leaf_id"), ordinal: 1, target: ExportTarget::Code(0x1000) });
+    builder.runtime_functions.push(RuntimeFunction { code: 0x1010..0x1012, unwind: Unwind::Info(&[1, 0, 0, 0]) });
+    builder.runtime_functions.push(RuntimeFunction { code: 0x1020..0x1026, unwind: Unwind::Info(&[1, 0, 0, 0]) });
+    let leaf_pe = scratch.0.join("leaf.dll");
+    fs::write(&leaf_pe, builder.build())?;
+    let id_spec = scratch.0.join("id.ir");
+    let id_contract = scratch.0.join("id.json");
+    fs::write(&id_spec, "fn @id(%x: bv64) -> bv64 { entry: ret %x }")?;
+    fs::write(&id_contract, serde_json::to_vec(&json!({
+        "registers": [{"id": 1, "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffff"}}}],
+        "binary_args": [],
+        "spec_args": [{"register": 1}],
+        "outputs": [{"binary": {"register": 0}, "spec": {"return": 0}}],
+        "binary_exit": "return",
+        "binary_bus": "flat",
+        "spec_bus": "flat"
+    }))?)?;
+    let leaf_va = format!("{:#x}", IMAGE_BASE + 0x1000);
+    let by_entry = invoke(&["verify", "--pe", path_arg(&leaf_pe), "--entry", &leaf_va,
+        "--spec", path_arg(&id_spec), "--contract", path_arg(&id_contract), "--require", "exact-total"]);
+    let by_sym = invoke(&["verify", "--pe", path_arg(&leaf_pe), "--symbol", "leaf_id",
+        "--spec", path_arg(&id_spec), "--contract", path_arg(&id_contract), "--require", "exact-total"]);
+    assert_eq!(by_entry.status.code(), Some(0), "{by_entry:?}");
+    assert_eq!(by_sym.status.code(), Some(0), "{by_sym:?}");
+    assert!(String::from_utf8_lossy(&by_entry.stdout).contains("EQUIVALENT"), "{by_entry:?}");
+    assert!(String::from_utf8_lossy(&by_sym.stdout).contains("EQUIVALENT"), "{by_sym:?}");
+
+    let tail_va = format!("{:#x}", IMAGE_BASE + 0x1010);
+    let tail_out = invoke(&["verify", "--pe", path_arg(&leaf_pe), "--entry", &tail_va,
+        "--spec", path_arg(&id_spec), "--contract", path_arg(&id_contract), "--require", "exact-total"]);
+    assert!(!tail_out.status.success(), "{tail_out:?}");
+    let tail_err = String::from_utf8_lossy(&tail_out.stderr);
+    assert!(tail_err.contains(".pdata owner") && tail_err.contains(&format!("{:#x}", IMAGE_BASE + 0x1020)), "{tail_err}");
+
+    // 3. Import-slot guard: an eager IAT slot inside an executable section is allowed
+    //    to load, must not break unrelated leaf functions in the same section, and must
+    //    reject an instruction overlapping the slot via decode_admitted.
+    let mut iat_builder = PeBuilder::new(true);
+    iat_builder.imports.push(pe_fixture::ImportModule {
+        name: "external.dll",
+        symbols: &[pe_fixture::ImportSymbol::Name("visit")],
+    });
+    let mut iat_text = vec![0xcc; 0x40];
+    iat_text[0x00..0x03].copy_from_slice(&[0x89, 0xc8, 0xc3]); // unrelated leaf: mov eax, ecx; ret
+    iat_text[0x1e..0x20].copy_from_slice(&[0x48, 0xb8]); // mov rax, imm64 overlapping IAT at 0x20
+    iat_text[0x20..0x30].fill(0); // eager IAT slot + terminator
+    iat_builder.section(".text", ENTRY_RVA, iat_text.len() as u32, CODE, iat_text);
+    let mut iat_raw = iat_builder.build();
+    const DIRECTORIES: usize = 0x98 + 112;
+    const IMPORT_DIR: usize = 1;
+    const IAT_DIR: usize = 12;
+    let import_rva = u32::from_le_bytes(iat_raw[DIRECTORIES + IMPORT_DIR * 8..DIRECTORIES + IMPORT_DIR * 8 + 4].try_into()?);
+    let descriptor = pe_fixture::file_offset(&iat_raw, import_rva);
+    let slot_rva = ENTRY_RVA + 0x20;
+    for off in [descriptor + 16, DIRECTORIES + IAT_DIR * 8] {
+        iat_raw[off..off + 4].copy_from_slice(&slot_rva.to_le_bytes());
+    }
+    let iat_pe = scratch.0.join("exec_iat.exe");
+    fs::write(&iat_pe, &iat_raw)?;
+    let ok_leaf_va = format!("{:#x}", IMAGE_BASE + u64::from(ENTRY_RVA));
+    let ok_leaf_out = invoke(&["verify", "--pe", path_arg(&iat_pe), "--entry", &ok_leaf_va,
+        "--spec", path_arg(&id_spec), "--contract", path_arg(&id_contract), "--require", "exact-total"]);
+    assert_eq!(ok_leaf_out.status.code(), Some(0), "{ok_leaf_out:?}");
+    let bad_iat_va = format!("{:#x}", IMAGE_BASE + u64::from(ENTRY_RVA + 0x1e));
+    let iat_out = invoke(&["verify", "--pe", path_arg(&iat_pe), "--entry", &bad_iat_va,
+        "--spec", path_arg(&id_spec), "--contract", path_arg(&id_contract), "--require", "exact-total"]);
+    assert!(!iat_out.status.success(), "{iat_out:?}");
+    let iat_err = String::from_utf8_lossy(&iat_out.stderr);
+    assert!(iat_err.contains("unverified loader bytes"), "{iat_err}");
+    Ok(())
+}

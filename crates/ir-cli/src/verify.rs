@@ -230,16 +230,10 @@ fn execute(
 
                     let at = match entry {
                         cli::StackEntry::Symbol(name) => crate::inspect::executable::pe_symbol(&image, name)?,
-                        cli::StackEntry::Pc(pc) => {
-                            let addr = ir_core::provenance::Address {
-                                context: arch_common::registers::x86::LONG,
-                                pc,
-                            };
-                            if image.extent(addr).is_none() {
-                                return Err(format!("PE32+ entry {pc:#x} has no executable function extent").into());
-                            }
-                            addr
-                        }
+                        cli::StackEntry::Pc(pc) => ir_core::provenance::Address {
+                            context: arch_common::registers::x86::LONG,
+                            pc,
+                        },
                     };
                     writeln!(out, "View: {layer}Win64 PE32+")?;
                     let prepared = export::prepare_pe(&image, &raw, at, options.callee_summary, options.lift_budget)?;
@@ -450,7 +444,7 @@ fn execute(
         };
         let (plan, descriptors) = match &axiom_lift_ctx {
             Some((raw, image)) => {
-                let lift = |at| export::x86_program(image, raw, at, options.lift_budget);
+                let lift = |at| export::x86_program(image, raw, at, false, options.lift_budget);
                 crate::proof::load_site_axioms(axioms_path, &prepared.program, image, lift)?
             }
             None => {

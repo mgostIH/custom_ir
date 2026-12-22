@@ -35,7 +35,7 @@ Options:\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
                                            for every check, default 65536)\n\
-  --proof-dir DIR                          publish a checked v4 proof DAG, with bounded DRAT checking\n\
+  --proof-dir DIR                          publish a checked v5 proof DAG, with bounded DRAT checking\n\
   --inductive                              demo loop proof from built-in invariants at cut points\n\
                                            (division helpers) instead of unrolling\n\
   --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: udiv/urem of\n\
@@ -53,10 +53,10 @@ Options:\n\
                                            remainder's magnitude)\n\
   --fuzz                                   seeded differential testing (not proof)\n\
   --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
-  --callee-summary DIR                     reopen and admit v4 callee proofs against the live image\n\
+  --callee-summary DIR                     reopen and admit v5 callee proofs against the live image\n\
   --axioms FILE.json                       bind typed Axiom/ConditionalDispatch premises to call sites\n\
                                            (stamps proof strictly Conditional with premise_ids)\n\
-  --export-summary DIR                     publish a v4 receipt DAG, or an empirical-only fuzz report\n\
+  --export-summary DIR                     publish a v5 receipt DAG, or an empirical-only fuzz report\n\
   --guarded-return rOUT:rIN:MIN            export a proved bound: on normal exit, rOUT < entry(rIN)\n\
                                            under entry(rIN) >= MIN. Supply a true (1) spec, matching\n\
                                            unsigned domain and register result observation.\n\

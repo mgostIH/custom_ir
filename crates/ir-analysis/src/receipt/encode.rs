@@ -7,7 +7,7 @@ pub(super) use crate::encoding::Encoder;
 impl Encoder {
     pub fn new(domain: &[u8]) -> Self {
         let mut e = Self(Sha256::new());
-        e.0.update(b"custom-ir-receipts-v4\0");
+        e.0.update(b"custom-ir-receipts-v5\0");
         e.u32(wire::ENCODING);
         e.bytes(domain);
         e

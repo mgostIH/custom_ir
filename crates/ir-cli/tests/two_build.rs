@@ -205,7 +205,7 @@ fn reuse_the_spec_never_the_receipt() -> Result<()> {
         let contract = build.contract("helper", json!(regions))?;
         let report = cli(&[&build.verify("helper")[..], &["--spec",path(&helper_spec),"--contract",path(&contract),
             "--require","exact-total","--export-summary",path(&build.receipt)]].concat(), 0)?;
-        assert!(report.contains("Checked Executable") && report.contains("custom-ir-receipts-v4"),"{name}: {report}");
+        assert!(report.contains("Checked Executable") && report.contains("custom-ir-receipts-v5"),"{name}: {report}");
         fs::write(build.dir.join("helper-verdict.txt"),report)?;
         if name == "B" {
             use ir_sat::receipt::wire;

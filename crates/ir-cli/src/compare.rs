@@ -628,7 +628,7 @@ fn compare_with_axioms_cli(
             Target::Symbol(name) => crate::inspect::executable::elf_symbol(elf_img, &name)?,
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
         };
-        let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, 4096);
+        let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, false, 4096);
         let plan = if let Some(p) = ax_path {
             let root_prog = lift(at).map_err(|e| e.to_string())?;
             Some(crate::proof::load_site_axioms(Path::new(p), &root_prog, elf_img, lift)?.0)

@@ -426,7 +426,7 @@ mod tests {
         let elf = ir_image::elf::Executable::load(&raw, None)?;
         assert_eq!(elf.base, 0x5555_5555_4000);
         let entry = coord(elf.base + owner).into();
-        let program = crate::verify::x86_program(&elf, &raw, entry, 64).map_err(|e| e.to_string())?;
+        let program = crate::verify::x86_program(&elf, &raw, entry, false, 64).map_err(|e| e.to_string())?;
         let bind = |doc| serde_json::from_value::<ProposeRequest>(doc).expect("proposal").bindings(&program, &elf);
         let file = bind(out.clone())?;
         let site = Coordinate::from(coord(elf.base + owner + 1));
