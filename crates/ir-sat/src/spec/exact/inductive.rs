@@ -496,15 +496,18 @@ fn attempt(
     if planner.retry || !matches!(result, Ok(Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. })) {
         prover.engine.telemetry.eliminated_callee_activations = 0;
         prover.engine.applications.clear();
+        prover.engine.telemetry.caller_ir_key = None;
         prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
     } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. })) {
         prover.engine.telemetry.applications = std::mem::take(&mut prover.engine.applications);
+        prover.engine.telemetry.caller_ir_key = Some(*crate::receipt::ir_key(binary).bytes());
         prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Equivalent);
     } else {
         prover.engine.telemetry.applications = std::mem::take(&mut prover.engine.applications);
+        prover.engine.telemetry.caller_ir_key = Some(*crate::receipt::ir_key(binary).bytes());
         prover.engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Partial);
     }
-    prover.engine.telemetry.run_count = 1;
+    prover.engine.telemetry.run_count = u64::from(!planner.retry);
     if planner.retry {
         for &(caller, block) in &planner.rejected {
             let slot = prover
@@ -948,13 +951,13 @@ impl Prover<'_> {
             && let StepReplay::Exited { binary, spec } = &replay
             && binary != spec
         {
-            let (_, _, recorded) = crate::spec::native::replay_with_undef_flags_recorded(
+            let (binary_outputs, spec_outputs, recorded) = crate::spec::native::replay_with_undef_flags_recorded(
                 self.binary, self.spec_function, contract, &inputs, budget, &entry_undef_flags,
             )?;
             return Ok(Verdict::Counterexample(Box::new(crate::spec::Counterexample {
                 inputs,
-                binary_outputs: binary.clone(),
-                spec_outputs: spec.clone(),
+                binary_outputs,
+                spec_outputs,
                 case: None,
                 undef_flags: recorded,
             })));

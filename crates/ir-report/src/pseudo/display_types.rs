@@ -403,6 +403,9 @@ impl PropagatedTypes {
                         continue;
                     }
                     let (base_op, offset) = values.base_offset(addr).unwrap_or((addr, 0));
+                    if storage_sext_needed && values.width(base_op) != ptr_width {
+                        continue;
+                    }
                     let Some((base_ty, hop)) = lookup(&slots, base_op) else {
                         continue;
                     };
@@ -743,6 +746,23 @@ mod tests {
         );
         assert_eq!(prop_o32.get(ValueId(2)), Some(&DisplayType::Ptr("Node".into())));
         assert_eq!(prop_o32.get(ValueId(1)), None, "unextended bv32 load must not escape as bv64 pointer");
+        // Unextended bv32 load must NOT seed a subsequent plain load on O32.
+        let o32_bad_chain = parse(
+            "fn @o32_bad() -> bv64 {
+            entry:
+                %p: bv64 = read_reg[2, bv64]
+                %a: bv32 = read_mem[bv32, be, align=4] %p
+                %b: bv32 = read_mem[bv32, be, align=4] %a
+                %q: bv64 = sext[bv64] %b
+                ret %q
+            }"
+        )?;
+        let prop_o32_bad = PropagatedTypes::compute(
+            entry, &o32_bad_chain, &Cfg::new(&o32_bad_chain), &Values::new(&o32_bad_chain), &aliases, &strided, &node_values, &O32Ov, Width::B64, Width::B32, None,
+            |inst, _| if let Op::ReadReg(r, _) = inst.op { Some(r) } else { None },
+            |r| format!("r{}", r.0),
+        );
+        assert_eq!(prop_o32_bad.get(ValueId(3)), None, "unextended bv32 base must not propagate through next load");
         Ok(())
     }
 }

@@ -367,12 +367,12 @@ impl<'a> PseudoPlan<'a> {
             let host_observed = observations.reads.retains_state(entry);
             let coordinates = listing.frame_coordinates(observations.reads);
             if let Some(overlay) = listing.overlay {
-                let has_strided = input.analysis.strided.keys().any(|(a, _)| *a == entry);
+                let first_site = (entry, Site::Inst(BlockId(0), 0));
+                let last_site = (entry, Site::Term(BlockId(u32::MAX)));
+                let has_strided = input.analysis.strided.range(first_site..=last_site).next().is_some();
                 if has_strided {
-                    for (&(addr, id), &node) in &input.analysis.values {
-                        if addr == entry {
-                            listing.node_values.entry(node).or_default().push(id);
-                        }
+                    for (&(_, id), &node) in input.analysis.values.range((entry, ValueId(0))..=(entry, ValueId(u32::MAX))) {
+                        listing.node_values.entry(node).or_default().push(id);
                     }
                     for ids in listing.node_values.values_mut() {
                         ids.sort_unstable_by_key(|v| v.0);

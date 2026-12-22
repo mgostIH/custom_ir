@@ -244,18 +244,21 @@ impl CheckedApplicationProjection {
     }
 
     /// Project verified, site-keyed elimination notes from a **single** completed
-    /// proof run's [`EliminationTelemetry`]. Refuses multi-run merged telemetry
-    /// (`run_count > 1`) and non-proved outcomes. Groups by static site
-    /// `(caller_entry, call_block)` so disagreeing invocations suppress the site.
+    /// proof run's [`EliminationTelemetry`]. Verifies `telemetry.caller_ir_key`
+    /// equals `expected_caller_ir_key` (computed from the producing root IR body),
+    /// refuses multi-run merged telemetry (`run_count != 1`), and groups by static
+    /// site `(caller_entry, call_block)` so disagreeing invocations suppress the site.
+    #[allow(clippy::too_many_arguments)]
     pub fn site_receipt_annotations_from_telemetry(
         telemetry: &EliminationTelemetry,
+        expected_caller_ir_key: [u8; 32],
         caller_body: BodyId,
         caller_entry: Address,
         claim: impl Into<String>,
         scope: ConclusionScope,
         proof_succeeded: bool,
     ) -> Vec<EliminatedSiteNote> {
-        if !proof_succeeded || telemetry.run_count != 1 {
+        if !proof_succeeded || telemetry.run_count != 1 || telemetry.caller_ir_key != Some(expected_caller_ir_key) {
             return Vec::new();
         }
         let proof_complete = match telemetry.last_outcome {

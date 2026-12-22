@@ -70,6 +70,11 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             record["error"] = serde_json::json!(error.to_string());
             record["refusal"] = evidence::refusal(error.downcast_ref::<Refusal>(), &error.to_string());
         }
+        if !matches!(&decision, evidence::VerificationResult::Total(..) | evidence::VerificationResult::Partial(..))
+            && let Some(tel) = record.get_mut("telemetry").and_then(serde_json::Value::as_object_mut)
+        {
+            tel.insert("eliminated_sites".into(), serde_json::json!([]));
+        }
         decision.write_json(&mut record);
         serde_json::to_writer(&mut *out, &record)?;
         writeln!(out)?;
@@ -783,15 +788,17 @@ fn telemetry_json(
     result: &Result<ir_sat::spec::Verdict, String>,
 ) -> serde_json::Value {
     let proved = matches!(result, Ok(ir_sat::spec::Verdict::ProvedEquivalent { .. } | ir_sat::spec::Verdict::ProvedPartial { .. }));
-    let eliminated_sites: Vec<String> = if proved
-        && t.run_count <= 1
+    let eliminated_sites: Vec<serde_json::Value> = if proved
+        && t.run_count == 1
         && !t.applications.is_empty()
         && let (Some(entry), Some(binary)) = (caller_entry, binary)
         && let Ok(verified) = ir_passes::VerifiedBody::canonical(binary.clone(), ir_core::provenance::Provenance::new())
     {
         let body_id = ir_analysis::CanonicalBody::standalone(entry, verified).id();
+        let ir_key = *ir_sat::receipt::ir_key(binary).bytes();
         let notes = ir_workbench::claim::CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
             t,
+            ir_key,
             body_id,
             entry,
             "verify_exact",
@@ -800,7 +807,28 @@ fn telemetry_json(
         );
         crate::inspect::smt_prune::site_receipt_annotations(notes)
             .into_iter()
-            .map(|a| a.format_summary())
+            .map(|a| serde_json::json!({
+                "caller": {"context": entry.context.0, "addr": format!("{:#x}", entry.pc)},
+                "call_block": a.call_block.0,
+                "invocation": {"context": a.invocation.context.0, "addr": format!("{:#x}", a.invocation.pc)},
+                "observer": a.observer,
+                "guard_status": a.guard_status,
+                "termination": a.termination,
+                "reads": a.reads,
+                "writes": a.writes,
+                "premises": a.premises,
+                "completeness": match a.completeness {
+                    ir_report::pseudo::ProofCompleteness::Complete => "complete",
+                    ir_report::pseudo::ProofCompleteness::Partial => "partial",
+                    ir_report::pseudo::ProofCompleteness::Unknown => "unknown",
+                },
+                "validity": match a.validity {
+                    ir_report::pseudo::ProofValidity::Valid => "valid",
+                    ir_report::pseudo::ProofValidity::Conditional => "conditional",
+                    ir_report::pseudo::ProofValidity::Unverified => "unverified",
+                },
+                "summary": a.format_summary(),
+            }))
             .collect()
     } else {
         Vec::new()

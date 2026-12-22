@@ -269,18 +269,23 @@ fn miter(
         // verdicts can earn elimination credit or site annotations.
         engine.telemetry.eliminated_callee_activations = 0;
         engine.telemetry.applications.clear();
+        engine.telemetry.caller_ir_key = None;
         engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
     } else if matches!(result, Ok(Verdict::ProvedEquivalent { .. })) {
         engine.telemetry.applications = std::mem::take(&mut engine.applications);
+        engine.telemetry.caller_ir_key = Some(*crate::receipt::ir_key(binary).bytes());
         engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Equivalent);
     } else if matches!(result, Ok(Verdict::ProvedPartial { .. })) {
         engine.telemetry.applications = std::mem::take(&mut engine.applications);
+        engine.telemetry.caller_ir_key = Some(*crate::receipt::ir_key(binary).bytes());
         engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::Partial);
     } else {
         engine.telemetry.applications.clear();
+        engine.telemetry.caller_ir_key = None;
         engine.telemetry.last_outcome = Some(crate::spec::ProofOutcome::NotProved);
     }
-    engine.telemetry.run_count = 1;
+    // Only final (non-retry) attempts count as a completed verification run.
+    engine.telemetry.run_count = u64::from(!planner.retry && !retry_concrete);
     if planner.retry {
         for &(caller, block) in &planner.rejected {
             let slot = engine

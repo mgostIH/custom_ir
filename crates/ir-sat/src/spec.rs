@@ -519,6 +519,9 @@ pub struct EliminationTelemetry {
     /// Number of distinct proof runs merged into this accumulator.
     /// Descriptive site projection refuses multi-run merged telemetry (`run_count > 1`)
     /// so unrelated runs can never cross-attribute call-site notes.
+    /// Exact `ir_key` digest of the producing root `binary` function for this
+    /// single verification run (`None` on multi-run merged accumulators).
+    pub caller_ir_key: Option<[u8; 32]>,
     pub run_count: u64,
     /// Outcome recorded by the producing verification run (when single-run).
     pub last_outcome: Option<ProofOutcome>,
@@ -564,7 +567,8 @@ impl EliminationTelemetry {
         self.eliminated_callee_activations = self.eliminated_callee_activations.saturating_add(other.eliminated_callee_activations);
         self.guarded_original_activations = self.guarded_original_activations.saturating_add(other.guarded_original_activations);
         for (k, v) in &other.elimination_refusals {
-            *self.elimination_refusals.entry(k.clone()).or_insert(0) += *v;
+            let slot = self.elimination_refusals.entry(k.clone()).or_insert(0);
+            *slot = slot.saturating_add(*v);
         }
         for (site, reasons) in &other.site_refusals {
             let entry = self.site_refusals.entry(*site).or_default();
@@ -598,12 +602,14 @@ impl EliminationTelemetry {
         if inc_runs > 0 {
             self.run_count = prev_runs.saturating_add(inc_runs);
             if prev_runs == 0 && inc_runs == 1 {
+                self.caller_ir_key = other.caller_ir_key;
                 self.last_outcome = other.last_outcome;
                 self.applications = other.applications.clone();
             } else {
                 // Multiple proof runs were merged into this aggregate accumulator:
                 // clear single-run application records so unrelated proofs can never
                 // cross-attribute call-site notes.
+                self.caller_ir_key = None;
                 self.last_outcome = None;
                 self.applications.clear();
             }

@@ -89,9 +89,16 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
         let expected_base = context.overlay.startup_base;
+        if expected_base.is_none() && current.image_base.is_some() {
+            return Err(invalid("overlay image_base is set for an unmapped index placement"));
+        }
         let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
-        context.overlay.value = Some(ov.ok_or_else(|| invalid("overlay missing after undo"))?);
+        let next_ov = ov.ok_or_else(|| invalid("overlay missing after undo"))?;
+        if expected_base.is_none() && next_ov.image_base.is_some() {
+            return Err(invalid("overlay image_base is set for an unmapped index placement"));
+        }
+        context.overlay.value = Some(next_ov);
         context.overlay.hypotheses = hyps;
         return Ok(writeln!(context.out, "undone to revision {}", next.get()).map_err(|e| e.to_string()));
     }
@@ -118,6 +125,9 @@ impl State {
         let overlay = self.value.as_ref().expect("writable overlay loaded at startup");
         let expected_sha1 = self.startup_sha1.clone().unwrap_or_else(|| overlay.image_sha1.clone());
         let expected_base = self.startup_base;
+        if expected_base.is_none() && overlay.image_base.is_some() {
+            return Err(invalid("overlay image_base is set for an unmapped index placement"));
+        }
         let expected_rev = Revision(overlay.revision);
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.

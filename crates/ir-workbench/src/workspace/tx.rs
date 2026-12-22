@@ -622,6 +622,7 @@ pub fn read_consistent_shared(
     expected_base: Option<u64>,
 ) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
     let store = StoreState::new(overlay_path)?;
+    let _ = store.overlay_name()?;
     if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         return Ok((None, Vec::new()));
     }
@@ -646,17 +647,7 @@ pub fn read_consistent_shared(
 /// directories, lock files, or replaying pending commits. Refuses if a pending
 /// commit manifest exists.
 pub fn read_consistent_readonly(overlay_path: &Path) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
-    let store = StoreState::new(overlay_path)?;
-    if !store.parent.exists() {
-        return Ok((None, Vec::new()));
-    }
-    store.check_owned_paths()?;
-    store.ensure_no_pending_commit()?;
-    let journal = store.read_journal()?;
-    store.check_journal_owner(&journal)?;
-    let ov = Overlay::read_optional(&store.overlay_path)?;
-    let hyps = read_hypotheses_optional(&store.hyp_path)?;
-    Ok((ov, hyps))
+    read_consistent_shared(overlay_path, None, None)
 }
 
 /// Commit edits and return the newly persisted `(overlay, hypotheses)` snapshot
@@ -724,6 +715,7 @@ pub fn preview(
     ops: &[EditOp],
 ) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
+    let _ = store.overlay_name()?;
     if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         let mut overlay = Overlay::new(expected_sha1)?;
         overlay.image_base = expected_base;
@@ -1010,6 +1002,12 @@ fn undo_locked(
         let mut bytes = decode_hex(&snap.bytes)?;
         if snap.name == overlay_name {
             let mut restored: Overlay = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if let Some(sha1) = expected_sha1 {
+                restored.check_image(sha1, false)?;
+            }
+            if let Some(base) = expected_base {
+                restored.check_base(Some(base))?;
+            }
             restored.revision = next_rev.get();
             restored.canonicalize()?;
             bytes = encode_overlay(&restored)?;
@@ -1048,6 +1046,7 @@ pub struct WorkspaceStatus {
 /// modifying any files on disk.
 pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
     let store = StoreState::new(overlay_path)?;
+    let _ = store.overlay_name()?;
     if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         return Ok(WorkspaceStatus {
             overlay_exists: false,
