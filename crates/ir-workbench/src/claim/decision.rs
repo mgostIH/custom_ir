@@ -504,6 +504,10 @@ pub struct LocalProofSummary {
     pub scope: ConclusionScope,
     pub proposition: Property,
     pub method: &'static str,
+    pub query: String,
+    pub sites: Vec<Site>,
+    pub domain: DomainSummary,
+    pub premises: Vec<PremiseSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -570,22 +574,7 @@ impl Decision {
             Self::Unknown(c) if matches!(c.reason(), Failure::Control(_)) => "open",
             Self::Unknown(_) => "undetermined",
         };
-        let local_proof = match self {
-            Self::Unknown(c) => c.local().map(|l| LocalProofSummary {
-                scope: ConclusionScope::LiftedCfg,
-                proposition: l.statement().observation(),
-                method: l.method(),
-            }),
-            Self::Machine(_) | Self::Conditional(_) | Self::Lifted(_) | Self::Witnessed(_) => None,
-        };
-        let statement = match self {
-            Self::Machine(m) => Some(m.local().statement()),
-            Self::Conditional(c) => Some(c.local().statement()),
-            Self::Lifted(l) => Some(l.statement()),
-            Self::Witnessed(w) => Some(w.statement()),
-            Self::Unknown(_) => None,
-        };
-        let (proposition, query, sites, domain, premises) = if let Some(stmt) = statement {
+        let summarize_statement = |stmt: &BoundStatement| {
             let a = stmt.assumptions();
             let premises = a
                 .premises
@@ -610,17 +599,43 @@ impl Decision {
                 })
                 .collect();
             (
-                Some(stmt.observation()),
+                stmt.observation(),
                 stmt.query().to_owned(),
                 stmt.sites().to_vec(),
-                Some(DomainSummary {
+                DomainSummary {
                     ordinary_ram: a.ordinary_ram,
                     private_stack: a.private_stack,
                     aligned_loads: a.aligned_loads,
                     default_mxcsr: a.default_mxcsr,
-                }),
+                },
                 premises,
             )
+        };
+        let local_proof = match self {
+            Self::Unknown(c) => c.local().map(|l| {
+                let (proposition, query, sites, domain, premises) = summarize_statement(l.statement());
+                LocalProofSummary {
+                    scope: ConclusionScope::LiftedCfg,
+                    proposition,
+                    method: l.method(),
+                    query,
+                    sites,
+                    domain,
+                    premises,
+                }
+            }),
+            Self::Machine(_) | Self::Conditional(_) | Self::Lifted(_) | Self::Witnessed(_) => None,
+        };
+        let statement = match self {
+            Self::Machine(m) => Some(m.local().statement()),
+            Self::Conditional(c) => Some(c.local().statement()),
+            Self::Lifted(l) => Some(l.statement()),
+            Self::Witnessed(w) => Some(w.statement()),
+            Self::Unknown(_) => None,
+        };
+        let (proposition, query, sites, domain, premises) = if let Some(stmt) = statement {
+            let (prop, q, s, d, p) = summarize_statement(stmt);
+            (Some(prop), q, s, Some(d), p)
         } else {
             (None, String::new(), Vec::new(), None, Vec::new())
         };

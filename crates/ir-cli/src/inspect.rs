@@ -632,7 +632,10 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     fixture.lifter
                 };
                 let image = fixture.image();
-                options.bind(Identity::target(image.digest.expect("fixture digest"), fixture.target, image.placement))?;
+                options.bind_with_trace_base(
+                    Identity::target(image.digest.expect("fixture digest"), fixture.target, image.placement),
+                    Some(0),
+                )?;
                 let ranges = fixture.decode_ranges();
                 let admission = DecodeAdmission::ranges(&ranges);
                 if options.index.index_out.is_some() {

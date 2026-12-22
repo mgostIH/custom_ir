@@ -105,13 +105,16 @@ impl CheckedApplicationProjection {
         }
     }
 
-    /// Returns a site-elimination annotation **only** when the final successful
-    /// proof actually eliminated the original invocation (`EliminatedInProof`,
-    /// `originals_used == false`, and guard not `Unsatisfiable`).
+    /// Returns a site-elimination annotation for **this single activation**
+    /// only when it eliminated the original invocation (`EliminatedInProof`,
+    /// `originals_used == false`, no residual complement, and guard not
+    /// `Unsatisfiable`). Callers emitting static site notes across multiple
+    /// paths must use [`Self::eliminated_note_for_site`].
     pub fn eliminated_note(&self) -> Option<EliminatedSiteNote> {
         if self.stage != ApplicationStage::EliminatedInProof
             || self.originals_used
             || self.guard_status == "Unsatisfiable"
+            || self.residual_complement.is_some()
         {
             return None;
         }
@@ -126,6 +129,27 @@ impl CheckedApplicationProjection {
             reads: self.reads.clone(),
             writes: self.writes.clone(),
         })
+    }
+
+    /// Aggregate final records for one `(caller_body, call_block, invocation)`
+    /// site and return a static site-elimination note **only** when every
+    /// activation eliminated the original invocation without residual
+    /// complement.
+    pub fn eliminated_note_for_site(records: &[Self]) -> Option<EliminatedSiteNote> {
+        let first = records.first()?;
+        let site = (first.caller_body, first.call_block, first.invocation);
+        if records
+            .iter()
+            .any(|r| (r.caller_body, r.call_block, r.invocation) != site || r.eliminated_note().is_none())
+        {
+            return None;
+        }
+        let mut premises: Vec<String> = records.iter().flat_map(|r| r.premises.iter().cloned()).collect();
+        premises.sort();
+        premises.dedup();
+        let mut note = first.eliminated_note()?;
+        note.premises = premises;
+        Some(note)
     }
 }
 
@@ -176,5 +200,14 @@ mod tests {
         assert_eq!(note.call_block, BlockId(2));
         assert_eq!(note.invocation.pc, 0x1010);
         assert_eq!(note.scope, ConclusionScope::Machine);
+        // Mixed paths at the same site (one eliminated, one original_used) must
+        // suppress the static site note.
+        let elim = sample(ApplicationStage::EliminatedInProof, false);
+        let retained = sample(ApplicationStage::BoundToSite, true);
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), retained]).is_none());
+        let mut residual = sample(ApplicationStage::EliminatedInProof, false);
+        residual.residual_complement = Some("guard_complement".into());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), residual]).is_none());
+        assert!(CheckedApplicationProjection::eliminated_note_for_site(&[elim.clone(), elim]).is_some());
     }
 }

@@ -157,13 +157,21 @@ pub(crate) struct Options {
 
 impl Options {
     pub(super) fn bind(&mut self, identity: ir_workbench::workspace::Identity<'_>) -> Result<(), String> {
+        self.bind_with_trace_base(identity, None)
+    }
+
+    pub(super) fn bind_with_trace_base(
+        &mut self,
+        identity: ir_workbench::workspace::Identity<'_>,
+        trace_base: Option<u64>,
+    ) -> Result<(), String> {
         let dir = self.index.project.as_deref();
         if self.overlay.allow_mismatch && (self.index.index_out.is_some() || self.export_ir.is_some()) {
             return Err("--allow-sha1-mismatch is for presentation only".into());
         }
         self.project = dir.map(|path| identity.load_project(path)).transpose()?;
         self.declared.take();
-        self.trace = self.trace_path.as_deref().map(|path| identity.trace(path.as_ref(), None)).transpose()?;
+        self.trace = self.trace_path.as_deref().map(|path| identity.trace(path.as_ref(), trace_base)).transpose()?;
         if self.index.index_out.is_none() || self.overlay.path.is_some() || self.overlay.allow_mismatch {
             self.sidecar = self.overlay.load(dir, Some(identity))?;
         }
