@@ -310,59 +310,16 @@ pub(crate) fn producer_bounds(binary: &Function, c: &Contract) -> Result<Bounds,
                     continue;
                 }
                 let b = &f.blocks[block_idx];
-                if backedge[block_idx] || reg_states[func_idx][block_idx].is_none() {
+                let (mut regs, mut vals) = if backedge[block_idx] || reg_states[func_idx][block_idx].is_none() {
                     // Never trust incoming facts across a backedge, but still
                     // capture and forward constants established inside this block.
-                    let mut regs = BTreeMap::new();
-                    let mut vals = HashMap::new();
-                    for inst in &b.insts {
-                        transfer_inst(inst, &mut regs, &mut vals);
-                    }
-                    if let ast::Term::Call { context, target, .. } = &b.term {
-                        match call_address(context, target) {
-                            Some(callee_addr) if !poisoned_indirect_call => {
-                                if let Some(&callee_idx) = addr_to_idx.get(&callee_addr)
-                                    && !reached[callee_idx]
-                                {
-                                    reached[callee_idx] = true;
-                                    changed = true;
-                                }
-                                match forwarded.get_mut(&callee_addr) {
-                                    Some(prev) if !prev.is_empty() => {
-                                        prev.clear();
-                                        changed = true;
-                                    }
-                                    None => {
-                                        forwarded.insert(callee_addr, BTreeMap::new());
-                                        changed = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            None => {
-                                if !poisoned_indirect_call {
-                                    poisoned_indirect_call = true;
-                                    forwarded.clear();
-                                    changed = true;
-                                }
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    let out_regs = if matches!(b.term, ast::Term::Call { .. }) { &empty_regs } else { &regs };
-                    let out_vals = if matches!(b.term, ast::Term::Call { .. }) { &empty_vals } else { &vals };
-                    for edge in b.term.edges() {
-                        let target = edge.block.0 as usize;
-                        if target <= block_idx || backedge[target] {
-                            continue;
-                        }
-                        changed |= meet_reg(&mut reg_states[func_idx][target], out_regs);
-                        changed |= meet_val(&mut val_states[func_idx][target], out_vals);
-                    }
-                    continue;
-                }
-                let mut regs = reg_states[func_idx][block_idx].clone().unwrap_or_default();
-                let mut vals = val_states[func_idx][block_idx].clone().unwrap_or_default();
+                    (BTreeMap::new(), HashMap::new())
+                } else {
+                    (
+                        reg_states[func_idx][block_idx].clone().unwrap_or_default(),
+                        val_states[func_idx][block_idx].clone().unwrap_or_default(),
+                    )
+                };
                 for inst in &b.insts {
                     transfer_inst(inst, &mut regs, &mut vals);
                 }

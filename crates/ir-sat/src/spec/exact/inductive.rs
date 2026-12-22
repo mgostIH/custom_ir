@@ -36,6 +36,8 @@ struct Plan<'a> {
     registers_after_cuts: BTreeSet<RegId>,
     /// Registers defined on every path into each block, and each register's width.
     defined: Vec<BTreeSet<RegId>>,
+    /// Registers written only at call sites whose checked projection may omit them.
+    may_omit_projected: BTreeSet<RegId>,
     widths: BTreeMap<RegId, ast::Width>,
     /// For each block, the cut points it is reachable from (itself included if a cut).
     reached_from: Vec<BTreeSet<usize>>,
@@ -52,8 +54,8 @@ fn successors(block: &ast::Block) -> Vec<usize> {
     }
 }
 
-/// Registers defined on every path into each block, and each register's width.
-type Defined = (Vec<BTreeSet<RegId>>, BTreeMap<RegId, ast::Width>);
+/// Registers defined on every path into each block, potentially omitted projected writes, and each register's width.
+type Defined = (Vec<BTreeSet<RegId>>, BTreeSet<RegId>, BTreeMap<RegId, ast::Width>);
 
 /// The registers defined on every path from the entry into each block (the contract's
 /// at the entry, plus every register a block writes), and each register's width.
@@ -61,6 +63,7 @@ fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, 
     let n = binary.blocks.len();
     let mut widths: BTreeMap<RegId, ast::Width> = contract.registers.iter().map(|(&r, init)| (r, init.width())).collect();
     let mut writes = vec![BTreeSet::new(); n];
+    let mut may_omit_projected = BTreeSet::new();
     let mut preds = vec![Vec::new(); n];
     for (index, block) in binary.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -84,9 +87,11 @@ fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, 
                     if let Op::WriteReg(reg,_) = inst.op
                         && calls.site(calls.root(),ast::BlockId(index as u32))
                             .is_some_and(|site| std::ptr::eq(site.program.original().function(), body))
-                        && calls.site_materializes(calls.root(), ast::BlockId(index as u32), reg)
                     {
                         writes[index].insert(reg);
+                        if !calls.site_materializes(calls.root(), ast::BlockId(index as u32), reg) {
+                            may_omit_projected.insert(reg);
+                        }
                     }
                 }
             }
@@ -114,7 +119,7 @@ fn defined_registers(binary: &Function, contract: &Contract) -> Result<Defined, 
             }
         }
     }
-    Ok((defined, widths))
+    Ok((defined, may_omit_projected, widths))
 }
 
 impl<'a> Plan<'a> {
@@ -193,7 +198,7 @@ impl<'a> Plan<'a> {
             }
         }
         let termination = loops.values().all(|a| a.variant.is_some()) && !contract.calls.as_ref().is_some_and(|p| p.partial());
-        let (defined, widths) = defined_registers(binary, contract)?;
+        let (defined, may_omit_projected, widths) = defined_registers(binary, contract)?;
         let mut reached_from = vec![BTreeSet::new(); n];
         for &cut in loops.keys() {
             let mut seen = vec![false; n];
@@ -208,7 +213,7 @@ impl<'a> Plan<'a> {
         }
         let plan = Plan {
             loops, cuts, uncut, before_cuts: after.iter().map(|&a| !a).collect(), writes_after_cuts, registers_after_cuts,
-            defined, widths, reached_from, termination,
+            defined, may_omit_projected, widths, reached_from, termination,
         };
         plan.check_annotations(binary, contract)?;
         Ok(plan)
@@ -541,9 +546,16 @@ impl Prover<'_> {
         for reg in defined {
             let value = if self.plan.registers_after_cuts.contains(&reg) {
                 s.declare_bv(&format!("cut{header}_r{}", reg.0), u32::from(self.plan.widths[&reg].bits()))
-            } else {
+            } else if let Some(&value) = base.registers.get(&reg) {
                 // Only entry paths write it, and each defines it before the cut point.
-                *base.registers.get(&reg).ok_or_else(|| format!("r{} is undefined on an entry path to bb{header}", reg.0))?
+                value
+            } else if self.plan.may_omit_projected.contains(&reg) {
+                // Dead scratch written by a callee whose checked projection omits it.
+                // Under `force_original` or `live_clobber` fallback, `base.registers`
+                // holds the register and takes the `Some` arm above.
+                continue;
+            } else {
+                return Err(format!("r{} is undefined on an entry path to bb{header}", reg.0));
             };
             registers.insert(reg, value);
         }

@@ -259,6 +259,9 @@ fn analyze(
             let mut g = site_gen.clone();
             g.extend(&summary.reads);
             g.extend(gen_in[cont].iter().copied().filter(|r| summary.exit_pass.contains(r)));
+            if is_root {
+                g.extend(gen_roots.iter().copied().filter(|r| summary.fault_pass.contains(r)));
+            }
             let ep: Live = exit_pass_in[cont]
                 .iter()
                 .copied()
