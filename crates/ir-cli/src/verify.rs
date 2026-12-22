@@ -434,6 +434,11 @@ fn execute(
             )?;
         }
     }
+    if let Some(record) = record.as_mut() {
+        record["contract"] = evidence::contract(&contract);
+        record["guest_ir"] = evidence::hex(receipt::ir_key(&binary).bytes()).into();
+        record["spec_ir"] = evidence::hex(receipt::ir_key(&spec).bytes()).into();
+    }
     if let Some(axioms_path) = options.axioms {
         let Some(prepared) = &summary else {
             return Err("--axioms requires a machine ELF entry".into());
@@ -513,11 +518,6 @@ fn execute(
             }
         }
         }
-    }
-    if let Some(record) = record {
-        record["contract"] = evidence::contract(&contract);
-        record["guest_ir"] = evidence::hex(receipt::ir_key(&binary).bytes()).into();
-        record["spec_ir"] = evidence::hex(receipt::ir_key(&spec).bytes()).into();
     }
     writeln!(
         out,

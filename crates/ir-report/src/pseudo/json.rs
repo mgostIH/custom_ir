@@ -218,22 +218,40 @@ fn plan_to_json(
             }));
         }
         let term_site = Site::Term(b_id);
-        let (term_kind, term_edges): (&'static str, Vec<Value>) = match &block.term {
-            Term::Jump(e) => ("jump", vec![json!({"to": format!("bb{}", e.block.0), "args": e.args.iter().map(fmt_operand).collect::<Vec<_>>()})]),
+        let (term_kind, term_edges, term_payload): (&'static str, Vec<Value>, Value) = match &block.term {
+            Term::Jump(e) => (
+                "jump",
+                vec![json!({"to": format!("bb{}", e.block.0), "args": e.args.iter().map(fmt_operand).collect::<Vec<_>>()})],
+                Value::Null,
+            ),
             Term::BranchIf { cond, yes, no } => (
                 "br_if",
                 vec![
                     json!({"branch": "then", "cond": fmt_operand(cond), "to": format!("bb{}", yes.block.0), "args": yes.args.iter().map(fmt_operand).collect::<Vec<_>>()}),
                     json!({"branch": "else", "cond": fmt_operand(cond), "to": format!("bb{}", no.block.0), "args": no.args.iter().map(fmt_operand).collect::<Vec<_>>()}),
                 ],
+                json!({"cond": fmt_operand(cond)}),
             ),
-            Term::Call { continuation, .. } => (
+            Term::Call { context, target, continuation } => (
                 "call",
                 vec![json!({"resume": format!("bb{}", continuation.block.0), "args": continuation.args.iter().map(fmt_operand).collect::<Vec<_>>()})],
+                json!({"context": fmt_operand(context), "target": fmt_operand(target)}),
             ),
-            Term::IndirectJump { .. } => ("indirect_jump", vec![]),
-            Term::Return(_) => ("return", vec![]),
-            Term::TrapExit(_) => ("trap_exit", vec![]),
+            Term::IndirectJump { context, target } => (
+                "indirect_jump",
+                vec![],
+                json!({"context": fmt_operand(context), "target": fmt_operand(target)}),
+            ),
+            Term::Return(values) => (
+                "return",
+                vec![],
+                json!({"values": values.iter().map(fmt_operand).collect::<Vec<_>>()}),
+            ),
+            Term::TrapExit(reason) => (
+                "trap_exit",
+                vec![],
+                json!({"reason": format!("{reason:?}")}),
+            ),
         };
         let dispatch = plan.dispatches.get(&n).map(|d| {
             json!({
@@ -280,6 +298,7 @@ fn plan_to_json(
             "insts": insts,
             "term": {
                 "kind": term_kind,
+                "payload": term_payload,
                 "edges": term_edges,
                 "sources": source_pcs(plan, term_site),
                 "dispatch": dispatch,

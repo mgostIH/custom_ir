@@ -37,6 +37,7 @@ pub(super) enum DisplayType {
 }
 
 impl DisplayType {
+    #[cfg(test)]
     pub(super) fn is_pointer(&self) -> bool {
         matches!(self, Self::Ptr(_))
     }
@@ -295,25 +296,40 @@ impl PropagatedTypes {
         }
 
         // Collect incoming edges per block parameter for deterministic phi meets.
-        let mut incoming: Vec<Vec<Vec<&'a Operand>>> = body
-            .blocks
-            .iter()
-            .map(|b| vec![Vec::new(); b.params.len()])
-            .collect();
-        'edges: for block in &body.blocks {
-            if steps >= MAX_STEPS {
-                break 'edges;
+        // Charge both parameter slots and incoming edge arguments against MAX_STEPS
+        // before allocating or appending so high-arity jumps stay strictly bounded.
+        let mut incoming: Vec<Vec<Vec<&'a Operand>>> = Vec::with_capacity(body.blocks.len().min(MAX_STEPS));
+        let mut edges_truncated = false;
+        for block in &body.blocks {
+            if steps.saturating_add(block.params.len()) > MAX_STEPS {
+                edges_truncated = true;
+                break;
             }
-            for edge in block.term.edges() {
+            steps += block.params.len();
+            incoming.push(vec![Vec::new(); block.params.len()]);
+        }
+        if !edges_truncated {
+            'edges: for block in &body.blocks {
                 if steps >= MAX_STEPS {
+                    edges_truncated = true;
                     break 'edges;
                 }
-                steps += 1;
-                let dst = index(edge.block);
-                for (slot, arg) in incoming[dst].iter_mut().zip(&edge.args) {
-                    slot.push(arg);
+                for edge in block.term.edges() {
+                    let arg_count = edge.args.len().min(incoming[index(edge.block)].len());
+                    if steps.saturating_add(1 + arg_count) > MAX_STEPS {
+                        edges_truncated = true;
+                        break 'edges;
+                    }
+                    steps += 1 + arg_count;
+                    let dst = index(edge.block);
+                    for (slot, arg) in incoming[dst].iter_mut().zip(&edge.args) {
+                        slot.push(arg);
+                    }
                 }
             }
+        }
+        if edges_truncated {
+            incoming.clear();
         }
 
         // Monotonic fixed-point iteration: Unset -> Known -> Conflicted (never flips back).
@@ -325,7 +341,7 @@ impl PropagatedTypes {
                 }
                 // Block parameter (phi) meet: fail closed if ANY incoming arm is unknown or disagrees.
                 for (p_idx, param) in block.params.iter().enumerate() {
-                    if steps >= MAX_STEPS {
+                    if edges_truncated || steps >= MAX_STEPS {
                         break;
                     }
                     let arms = &incoming[n][p_idx];
@@ -388,7 +404,7 @@ impl PropagatedTypes {
                         && !slots.contains_key(&result.id)
                         && let Some(raw) = overlay.global_type(bits.low_u64())
                         && let Some(ty) = DisplayType::parse(raw, overlay)
-                        && ty.struct_target().is_some()
+                        && ty.is_pointer_like()
                     {
                         changed |= update_slot(&mut slots, result.id, Slot::Known(ty, 0));
                         continue;
@@ -569,7 +585,7 @@ fn strided_loaded_type(
         return None;
     };
     let next = DisplayType::parse(field.type_hint?, overlay)?;
-    next.is_pointer().then_some(next)
+    next.is_pointer_like().then_some(next)
 }
 
 fn update_slot(slots: &mut HashMap<ValueId, Slot>, id: ValueId, next: Slot) -> bool {

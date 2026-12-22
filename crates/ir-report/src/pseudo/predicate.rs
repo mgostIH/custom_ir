@@ -232,6 +232,11 @@ impl<'a> Match<'a, '_> {
         let inst = def.inst;
         if def.lane == 0 {
             if let Op::Fp(fp) = inst.op {
+                // Only fold pure IEEE-754 comparisons; DAZ/FTZ or non-default
+                // NaN policies change relational outcomes (e.g. -subnormal vs +0).
+                if fp.policy != FpPolicy::default() {
+                    return None;
+                }
                 let mask = match fp.kind {
                     FpKind::Unordered => UNORD,
                     FpKind::Lt => LT,

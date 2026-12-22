@@ -526,7 +526,8 @@ int mgba_shim_open_buffer(
 		return -1;
 	}
 	*out = NULL;
-	uint8_t* rom_buf = malloc(rom_len);
+	size_t alloc_len = rom_len < 0x200 ? 0x200 : rom_len;
+	uint8_t* rom_buf = calloc(alloc_len, 1);
 	if (!rom_buf) {
 		set_err(err, err_cap, "out of memory copying ROM buffer");
 		return -1;

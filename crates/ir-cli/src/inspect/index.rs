@@ -332,6 +332,7 @@ pub(super) fn build(
         rtti_truncated,
         local_tables,
     } = input;
+    let initial_project_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
     let layout_loader = leaf_vtables.map(|(loader, _)| loader);
     let leaf_vtables = leaf_vtables.and_then(|(loader, discover)| discover.then_some(loader));
     let sha1 = image.digest.ok_or("index requires an image digest")?;
@@ -670,11 +671,17 @@ pub(super) fn build(
     if !managed {
         return options.index.publish(&index, &profile, timing, out);
     }
+    if let Some(other) = options.index.profile_out.as_deref()
+        && ir_workbench::workspace::refresh::target_key(other)? == ir_workbench::workspace::refresh::target_key(index_out)?
+    {
+        return Err("profile and index must have different output paths".into());
+    }
+    let ext = if index_out.extension().is_some_and(|e| e == "jsonl") { "jsonl" } else { "gz" };
     let stage_path = {
         use std::sync::atomic::AtomicU64;
         static STAGE_ID: AtomicU64 = AtomicU64::new(1);
         let nonce = STAGE_ID.fetch_add(1, Ordering::Relaxed);
-        parent.join(format!(".stage-index-{}-{nonce}.tmp", std::process::id()))
+        parent.join(format!(".stage-index-{}-{nonce}.tmp.{ext}", std::process::id()))
     };
     let mut staged_opts = options.index.clone();
     staged_opts.index_out = Some(stage_path.clone());
@@ -708,9 +715,14 @@ pub(super) fn build(
         .transpose()?
         .unwrap_or(0);
     let project_semantic_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
+    if project_semantic_sha256 != initial_project_sha256 {
+        return Err("project semantic inputs changed during build; refusing to publish stale provenance".into());
+    }
+    let placement_json = serde_json::to_vec(&index.header.semantic_contract.placement).map_err(|e| e.to_string())?;
+    let placement_digest = arch_common::sha256::digest(&placement_json).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let inputs = ir_workbench::workspace::refresh::SemanticInputs {
         image_sha1: index.header.semantic_contract.sha1.clone(),
-        placement_digest: format!("{:?}", index.header.semantic_contract.placement),
+        placement_digest,
         project_semantic_sha256,
         accepted_premises,
         schema_version: ir_index::CURRENT_SCHEMA_VERSION,

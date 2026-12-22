@@ -509,15 +509,14 @@ impl<'a> Session<'a> {
     pub fn site_notes(
         &self,
         entry: Address,
-        body_id: ir_analysis::body::BodyId,
-        caller_fn: &ir_core::ast::Function,
+        caller_body: &ir_analysis::body::CanonicalBody,
     ) -> Vec<EliminatedSiteNote> {
         use ir_sat::receipt::Admission;
         let Some(admission) = self.plan.receipt(entry) else { return Vec::new(); };
         let Some(program) = self.plan.program(entry) else { return Vec::new(); };
         let Some(telemetry) = self.plan.site_telemetry(entry) else { return Vec::new(); };
         let expected_ir_key = *ir_sat::receipt::ir_key(program.original().function()).bytes();
-        let actual_ir_key = *ir_sat::receipt::ir_key(caller_fn).bytes();
+        let actual_ir_key = *ir_sat::receipt::ir_key(caller_body.function()).bytes();
         if actual_ir_key != expected_ir_key {
             return Vec::new();
         }
@@ -528,7 +527,7 @@ impl<'a> Session<'a> {
         let mut notes = CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
             telemetry,
             actual_ir_key,
-            body_id,
+            caller_body.id(),
             entry,
             claim,
             ConclusionScope::Machine,

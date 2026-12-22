@@ -417,7 +417,7 @@ fn report_discovery(
         let mut attached = proofs.take().unwrap_or_default();
         for &entry in roots {
             if let Some(body) = prepared.bodies.get(&entry) {
-                let notes = receipts.site_notes(entry, body.id(), body.function());
+                let notes = receipts.site_notes(entry, body);
                 if !notes.is_empty() {
                     smt_prune::attach_receipt_annotations(&mut attached, entry, body.id(), notes);
                 }
@@ -430,7 +430,7 @@ fn report_discovery(
     let supplements = Supplements { names: Some(names), project,
         index: callee_index, declared_contracts: &declared.contracts,
         assume_default_mxcsr: mxcsr,
-        register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
+        register_admission: callee_index.filter(|_| matches!(options.format, Format::Pseudo | Format::PseudoJson))
             .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
         register_declarations: &declared.identities,
         assume_aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba), ..Default::default() };
@@ -709,9 +709,13 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
         Source::Fixture(mode) => {
             if receipts_dir.is_some() { return Err("--receipts requires a file-backed ELF, PE, or paired GBA checkout".into()); }
-            let multi_json = mode.is_none() && options.format == Format::IrJson;
-            if multi_json {
+            let multi_ir_json = mode.is_none() && options.format == Format::IrJson;
+            let multi_pseudo_json = mode.is_none() && options.format == Format::PseudoJson;
+            let multi_json = multi_ir_json || multi_pseudo_json;
+            if multi_ir_json {
                 write!(out, "{{\"ir_json_version\":{},\"fixtures\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?;
+            } else if multi_pseudo_json {
+                write!(out, "{{\"pseudo_json_version\":{},\"fixtures\":[", ir_report::pseudo::PSEUDO_JSON_VERSION).map_err(|e| e.to_string())?;
             }
             let mut first = true;
             fixture::visit(mode.as_deref(), |fixture| {

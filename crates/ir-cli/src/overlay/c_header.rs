@@ -39,21 +39,26 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
             let line = rest.lines().next().unwrap_or("");
             let trimmed = line[1..].trim_start();
             let kw = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-            if kw == "ifndef" {
-                ifndef_depth = ifndef_depth.checked_add(1).ok_or("C #ifndef nesting overflow")?;
-                warnings.push(format!("skipped preprocessor directive: {}", line.chars().take(80).collect::<String>()));
-                rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
-                at_line_start = true;
-                continue;
-            }
-            if kw == "endif" {
-                if ifndef_depth == 0 {
-                    return Err("unmatched #endif without preceding #ifndef".into());
+            if kw == "ifndef" || kw == "endif" {
+                if kw == "ifndef" {
+                    ifndef_depth = ifndef_depth.checked_add(1).ok_or("C #ifndef nesting overflow")?;
+                } else {
+                    if ifndef_depth == 0 {
+                        return Err("unmatched #endif without preceding #ifndef".into());
+                    }
+                    ifndef_depth -= 1;
                 }
-                ifndef_depth -= 1;
-                warnings.push(format!("skipped preprocessor directive: {}", line.chars().take(80).collect::<String>()));
-                rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
-                at_line_start = true;
+                let warn_line = line.split_once("/*").map_or(line, |(before, _)| before.trim_end());
+                warnings.push(format!("skipped preprocessor directive: {}", warn_line.chars().take(80).collect::<String>()));
+                // If a block comment opens on this directive line, let the main loop tokenize
+                // it so multiline comment state is never discarded across directives.
+                if let Some(pos) = line.find("/*") {
+                    rest = &rest[pos..];
+                    at_line_start = false;
+                } else {
+                    rest = rest.split_once(['\r', '\n']).map_or("", |(_, next)| next);
+                    at_line_start = true;
+                }
                 continue;
             }
             return Err(format!("unsupported C preprocessor directive: {}", line.chars().take(80).collect::<String>()));

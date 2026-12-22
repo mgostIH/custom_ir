@@ -121,7 +121,6 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let index = index.ok_or("workspace refresh requires --index")?;
             let image_sha1 = sha1.ok_or("workspace refresh requires --image-sha1")?;
             let project_semantic_sha256 = project_semantic_digest(project.as_deref())?;
-            let placement_digest = placement.unwrap_or_else(|| "unspecified".into());
             let read_bounded = |p: &Path, label: &str| -> Result<Vec<u8>, String> {
                 const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
                 let mut f = ir_index::overlay::stores::open_regular_nofollow(p)
@@ -136,8 +135,61 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             };
             let accepted_premises = refresh::read_accepted_premises(&dir)?;
             let archive_bytes = read_bounded(&index, "archive")?;
+            let parsed_index = ir_index::Index::read_with_jobs(std::io::Cursor::new(&archive_bytes), 1)
+                .map_err(|e| format!("{}: invalid index archive: {e}", index.display()))?;
+            let actual_sha1 = &parsed_index.header.semantic_contract.sha1;
+            if !actual_sha1.eq_ignore_ascii_case(&image_sha1) {
+                return Err(format!(
+                    "{}: archive image_sha1 {actual_sha1} does not match --image-sha1 {image_sha1}",
+                    index.display()
+                ));
+            }
+            let actual_placement_json = serde_json::to_vec(&parsed_index.header.semantic_contract.placement)
+                .map_err(|e| e.to_string())?;
+            let actual_placement_digest: String = arch_common::sha256::digest(&actual_placement_json)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if let Some(requested) = placement.as_deref()
+                && requested != actual_placement_digest
+            {
+                return Err(format!(
+                    "{}: archive placement digest {actual_placement_digest} does not match --placement-digest {requested}",
+                    index.display()
+                ));
+            }
+            let archive_has_mxcsr = parsed_index.header.semantic_contract.assumptions.assume_default_mxcsr
+                == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+            let premise_has_mxcsr = accepted_premises.contains(&refresh::AcceptedPremise::DefaultMxcsr);
+            if premise_has_mxcsr && !archive_has_mxcsr {
+                return Err(format!(
+                    "{}: accepted premises require default-mxcsr, but archive was built without assume_default_mxcsr",
+                    index.display()
+                ));
+            }
             let qidx_bytes = match qidx.as_deref() {
-                Some(p) => Some((p.to_path_buf(), read_bounded(p, "qidx")?)),
+                Some(p) => {
+                    let bytes = read_bounded(p, "qidx")?;
+                    if bytes.len() < 84 {
+                        return Err(format!("{}: qidx file is truncated", p.display()));
+                    }
+                    let expected_magic = [b'I', b'R', b'Q', b'I', b'D', b'X', ir_index::QIDX_VERSION as u8, 0];
+                    if bytes[..8] != expected_magic {
+                        return Err(format!("{}: qidx magic/version mismatch (expected QIDX v{})", p.display(), ir_index::QIDX_VERSION));
+                    }
+                    let qidx_schema = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                    if qidx_schema != ir_index::CURRENT_SCHEMA_VERSION {
+                        return Err(format!(
+                            "{}: qidx schema version {qidx_schema} does not match V{}",
+                            p.display(), ir_index::CURRENT_SCHEMA_VERSION
+                        ));
+                    }
+                    let archive_sha256 = arch_common::sha256::digest(&archive_bytes);
+                    if bytes[20..52] != archive_sha256 {
+                        return Err(format!("{}: qidx archive digest does not match {}", p.display(), index.display()));
+                    }
+                    Some((p.to_path_buf(), bytes))
+                }
                 None => None,
             };
             let pres_rev = match overlay.as_deref() {
@@ -145,8 +197,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 None => 0,
             };
             let inputs = SemanticInputs {
-                image_sha1,
-                placement_digest,
+                image_sha1: actual_sha1.clone(),
+                placement_digest: actual_placement_digest,
                 project_semantic_sha256,
                 accepted_premises: accepted_premises.clone(),
                 schema_version: ir_index::CURRENT_SCHEMA_VERSION,

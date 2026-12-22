@@ -593,22 +593,28 @@ pub fn run(
         return Err("--index-seed-parameter-tables requires --index-all, --n64 and a project with code and immutable-boot-ranges".into());
     }
     if symbol.is_some() && (entry.is_some() || index.project.is_none()) { return Err("--symbol needs --project and cannot accompany --entry".into()); }
-    if verbose && !matches!(output.format, Format::Brief | Format::Pseudo) {
-        return Err("--verbose requires --format brief or pseudo".into());
+    if verbose && !matches!(output.format, Format::Brief | Format::Pseudo | Format::PseudoJson) {
+        return Err("--verbose requires --format brief, pseudo or pseudo-json".into());
     }
-    if (root_only || index_file.is_some()) && !directional && !matches!(output.format, Format::Brief | Format::Pseudo | Format::IrJson)
+    if (root_only || index_file.is_some()) && !directional && !matches!(output.format, Format::Brief | Format::Pseudo | Format::PseudoJson | Format::IrJson)
         && !(root_only && special) {
-        return Err("--root-only and --index require --format brief, pseudo or ir-json".into());
+        return Err("--root-only and --index require --format brief, pseudo, pseudo-json or ir-json".into());
     }
-    if trace_path.is_some() && output.format != Format::Pseudo { return Err("--trace requires --format pseudo".into()); }
-    if strict && output.format != Format::Pseudo { return Err("--pseudo-strict requires --format pseudo".into()); }
-    if smt_prune && (output.format != Format::Pseudo || strict || index.index_out.is_some()) {
-        return Err("--smt-prune requires --format pseudo without --pseudo-strict or indexing".into());
+    if trace_path.is_some() && !matches!(output.format, Format::Pseudo | Format::PseudoJson) {
+        return Err("--trace requires --format pseudo or pseudo-json".into());
+    }
+    if strict && !matches!(output.format, Format::Pseudo | Format::PseudoJson) {
+        return Err("--pseudo-strict requires --format pseudo or pseudo-json".into());
+    }
+    if smt_prune && (!matches!(output.format, Format::Pseudo | Format::PseudoJson) || strict || index.index_out.is_some()) {
+        return Err("--smt-prune requires --format pseudo or pseudo-json without --pseudo-strict or indexing".into());
     }
     if output.format == Format::IrJson && (emit_ir || !output.slices.is_empty()) {
         return Err("--format ir-json does not take --emit-ir or --slice".into());
     }
-    if output.format == Format::Pseudo && emit_ir { return Err("--format pseudo does not take --emit-ir".into()); }
+    if matches!(output.format, Format::Pseudo | Format::PseudoJson) && emit_ir {
+        return Err("--format pseudo/pseudo-json does not take --emit-ir".into());
+    }
     if output.export_ir.is_some() && output.view != IrView::Canonical {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }

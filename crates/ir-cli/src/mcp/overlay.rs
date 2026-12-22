@@ -35,6 +35,9 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         if ops.len() > MAX_BATCH_OPS {
             return Err(invalid(format!("overlay_apply_batch exceeds {MAX_BATCH_OPS} ops")));
         }
+        if ops.iter().any(|op| matches!(op, EditOp::SetImageBase { .. })) {
+            return Err(invalid("overlay_apply_batch cannot change image_base; it must remain bound to the startup image"));
+        }
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
         let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());

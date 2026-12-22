@@ -22,18 +22,9 @@ pub(super) struct Locator {
     table: u64,
     pub image_base: u64,
     pub primary: bool,
-    /// Exact byte displacement of this vtable address point within the complete object.
-    pub offset: u32,
     pub constructor_offset: u32,
     pub class: u64,
     pub hierarchy: u64,
-}
-
-/// Nonvirtual base descriptor retained from MSVC rev-1 RTTI (`pdisp == -1`).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct NonvirtualBase {
-    pub type_desc: u64,
-    pub mdisp: i32,
 }
 
 // The rev-1 locator contains its own RVA, so the base calculation also works
@@ -45,16 +36,12 @@ pub(super) fn locator(image: &ReadOnlyImage<'_>, table: u64) -> Option<Locator> 
     let image_base = at.checked_sub(u64::from(field(20)?))?;
     if !image_base.is_multiple_of(4096) { return None; }
     let rva = |off| image_base.checked_add(u64::from(field(off)?));
-    let offset = field(4)?;
-    Some(Locator { at, table, image_base, primary: offset == 0, offset, constructor_offset: field(8)?, class: rva(12)?, hierarchy: rva(16)? })
+    Some(Locator { at, table, image_base, primary: field(4)? == 0, constructor_offset: field(8)?, class: rva(12)?, hierarchy: rva(16)? })
 }
 
-/// Validate rev-1 hierarchy metadata including the first (self) base entry,
-/// retaining nonvirtual base displacements (`pdisp == -1`). Virtual bases
-/// (`pdisp >= 0`) are excluded from nonvirtual secondary-subobject corroboration.
-pub(super) fn visit_bases_pmd(
-    image: &ReadOnlyImage<'_>, locator: &Locator, class_len: u64,
-    mut visit: impl FnMut(u64), mut visit_nv: impl FnMut(NonvirtualBase),
+/// Validate rev-1 hierarchy metadata including the first (self) base entry.
+pub(super) fn visit_bases(
+    image: &ReadOnlyImage<'_>, locator: &Locator, class_len: u64, mut visit: impl FnMut(u64),
 ) -> Option<()> {
     let word = |at: u64, off: u64| u32::try_from(integer(image, at.checked_add(off)?, Width::B32)?).ok();
     let rva = |at, off| locator.image_base.checked_add(u64::from(word(at, off)?));
@@ -73,29 +60,17 @@ pub(super) fn visit_bases_pmd(
         let entry = rva(array, u64::from(i) * 4)?;
         let member = rva(entry, 0)?;
         let descendants = word(entry, 4)?;
-        let mdisp = word(entry, 8)? as i32;
-        let pdisp = word(entry, 12)? as i32;
         if member == locator.image_base || descendants >= count - i
             || i == 0 && (member != locator.class || descendants != count - 1) { return None; }
         let i = i as usize * 2 + 4;
         spans[i] = span(entry, 28, 3)?;
         spans[i + 1] = span(member, if member == locator.class { class_len } else { 16 }, 4)?;
         visit(member);
-        if pdisp == -1 {
-            visit_nv(NonvirtualBase { type_desc: member, mdisp });
-        }
     }
     let spans = &mut spans[..4 + count as usize * 2];
     spans.sort_unstable();
     if spans.windows(2).any(|p| p[0] != p[1] && p[0].1 > p[1].0) { return None; }
     Some(())
-}
-
-/// Validate rev-1 hierarchy metadata including the first (self) base entry.
-pub(super) fn visit_bases(
-    image: &ReadOnlyImage<'_>, locator: &Locator, class_len: u64, visit: impl FnMut(u64),
-) -> Option<()> {
-    visit_bases_pmd(image, locator, class_len, visit, |_| {})
 }
 
 fn readonly_bytes<'a>(image: &ReadOnlyImage<'a>, at: u64) -> Option<&'a [u8]> {

@@ -137,126 +137,25 @@ pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::JoinedEntry],
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct SecondaryRelation {
-    pub primary_table: u64,
-    pub secondary_table: u64,
-    pub type_desc: u64,
-    /// Exact nonvirtual displacement (`> 0`, matching `COL.offset == PMD.mdisp`).
-    pub displacement: i64,
-    pub constructor: Address,
-    pub block: BlockId,
-    /// Combined open-call/stack-frame conditions of the primary and secondary stores.
-    pub open_call_preservation: bool,
-}
-
 #[derive(Default)]
 pub(super) struct Scopes {
     tables: BTreeMap<u64, Hierarchy>,
     families: Vec<BTreeSet<u64>>,
     entry: BTreeMap<Address, u64>,
     members: Option<BTreeMap<Address, Vec<u64>>>,
-    /// Strictly non-excluding secondary-to-primary table relations backed by
-    /// matching RTTI PMDs (`pdisp == -1`, `cdOffset == 0`) AND same-block,
-    /// same-incoming-receiver constructor co-installations.
-    secondary_relations: BTreeMap<u64, Vec<SecondaryRelation>>,
 }
 
 struct Hierarchy {
     primary: bool,
-    offset: u32,
-    class: u64,
-    hierarchy: u64,
     bases: BTreeSet<u64>,
-    nv_bases: BTreeSet<crate::whole::rtti::NonvirtualBase>,
 }
 
 fn hierarchy(image: &ReadOnlyImage<'_>, table: u64) -> Option<Hierarchy> {
     let locator = locator(image, table)?;
-    // Reject nonzero construction displacement (`cdOffset != 0`).
     if locator.constructor_offset != 0 { return None; }
     let mut bases = BTreeSet::new();
-    let mut nv_bases = BTreeSet::new();
-    crate::whole::rtti::visit_bases_pmd(
-        image,
-        &locator,
-        16,
-        |base| { bases.insert(base); },
-        |nv| { nv_bases.insert(nv); },
-    )?;
-    Some(Hierarchy {
-        primary: locator.primary,
-        offset: locator.offset,
-        class: locator.class,
-        hierarchy: locator.hierarchy,
-        bases,
-        nv_bases,
-    })
-}
-
-/// Recover strictly non-excluding secondary-to-primary table relations where:
-///   1. Both primary (`offset == 0`) and secondary (`offset > 0`) vtables share
-///      exact `type_desc`, `hierarchy`, and `constructor_offset == 0`.
-///   2. The hierarchy lists a nonvirtual base (`pdisp == -1`) at exact
-///      `mdisp == i64::from(secondary.offset)`.
-///   3. An actual constructor emits same-block, same-SSA-base stores of both
-///      the primary table (at offset `0`) and secondary table (at exact
-///      `displacement`).
-fn recover_secondary_relations(
-    tables: &BTreeMap<u64, Hierarchy>,
-    collected: &BTreeMap<Address, Collected>,
-) -> BTreeMap<u64, Vec<SecondaryRelation>> {
-    use ir_core::provenance::Site;
-    let mut relations: BTreeMap<u64, BTreeSet<SecondaryRelation>> = BTreeMap::new();
-    for (&ctor, item) in collected {
-        let mut by_block: BTreeMap<BlockId, Vec<(u64, i64, ir_analysis::codeptr::Conditions)>> = BTreeMap::new();
-        for &(site, table) in &item.facts.table_stores {
-            let Site::Inst(block, _) = site else { continue };
-            if let Ok(idx) = item.facts.receiver_table_stores.binary_search_by_key(&site, |&(s, _)| s) {
-                let cond = item.facts.receiver_table_stores[idx].1;
-                by_block.entry(block).or_default().push((table, 0, cond));
-            } else if let Ok(idx) = item.facts.secondary_receiver_stores.binary_search_by_key(&site, |&(s, _, _)| s) {
-                let (_, disp, cond) = item.facts.secondary_receiver_stores[idx];
-                if disp > 0 {
-                    by_block.entry(block).or_default().push((table, disp, cond));
-                }
-            }
-        }
-        for (block, stores) in by_block {
-            if stores.len() < 2 { continue; }
-            for &(prim_table, prim_off, prim_cond) in &stores {
-                if prim_off != 0 { continue; }
-                let Some(prim) = tables.get(&prim_table) else { continue };
-                if !prim.primary { continue; }
-                for &(sec_table, sec_off, sec_cond) in &stores {
-                    if sec_table == prim_table || sec_off <= 0 { continue; }
-                    let Some(sec) = tables.get(&sec_table) else { continue };
-                    if sec.primary || sec.offset == 0 { continue; }
-                    if sec.class != prim.class || sec.hierarchy != prim.hierarchy { continue; }
-                    let want_disp = i64::from(sec.offset);
-                    if sec_off != want_disp { continue; }
-                    let has_matching_nv_base = prim
-                        .nv_bases
-                        .iter()
-                        .any(|b| i64::from(b.mdisp) == want_disp && sec.bases.contains(&b.type_desc));
-                    if !has_matching_nv_base { continue; }
-                    relations.entry(sec_table).or_default().insert(SecondaryRelation {
-                        primary_table: prim_table,
-                        secondary_table: sec_table,
-                        type_desc: prim.class,
-                        displacement: want_disp,
-                        constructor: ctor,
-                        block,
-                        open_call_preservation: prim_cond.open_call_preservation || sec_cond.open_call_preservation,
-                    });
-                }
-            }
-        }
-    }
-    relations
-        .into_iter()
-        .map(|(sec, set)| (sec, set.into_iter().collect()))
-        .collect()
+    crate::whole::rtti::visit_bases(image, &locator, 16, |base| { bases.insert(base); })?;
+    Some(Hierarchy { primary: locator.primary, bases })
 }
 
 #[derive(Default)]
@@ -368,7 +267,6 @@ impl Scopes {
                 if i + 1 == MAX_DISPATCH_WORDS { return Self::default(); }
             }
         }
-        out.secondary_relations = recover_secondary_relations(&out.tables, collected);
         let mut families = BTreeMap::new();
         for (&owner, matches) in &owners {
             let facts = &collected[&owner].facts;
@@ -402,41 +300,19 @@ impl Scopes {
         let mut seen: BTreeSet<&BTreeSet<u64>> = BTreeSet::new();
         for table in tables {
             let next = self.tables.get(table)?;
-            let candidate_bases: Vec<&BTreeSet<u64>> = if next.primary {
-                vec![&next.bases]
-            } else {
-                let rels = self.secondary_relations_for(*table);
-                if rels.is_empty() {
-                    return None;
-                }
-                let mut primary_bases = Vec::with_capacity(rels.len());
-                for rel in rels {
-                    // Match dispatch_receivers gating: never allow a relation
-                    // resting on open_call_preservation into excluding Scope::Family.
-                    if rel.open_call_preservation {
-                        return None;
-                    }
-                    let prim = self.tables.get(&rel.primary_table)?;
-                    if !prim.primary {
-                        return None;
-                    }
-                    primary_bases.push(&prim.bases);
-                }
-                primary_bases
-            };
-            for table_bases in candidate_bases {
-                charge(budget, table_bases.len())?;
-                if seen.contains(table_bases) { continue; }
-                // A common base can link neighboring observations without linking
-                // all of them. Check each pair before using the union to scope.
-                for other in &seen {
-                    charge(budget, other.len().min(table_bases.len()))?;
-                    if other.is_disjoint(table_bases) { return None; }
-                }
-                bases.extend(table_bases.iter().copied());
-                if bases.len() > MAX_FAMILY_BASES { return None; }
-                seen.insert(table_bases);
+            if !next.primary { return None; }
+            let table_bases = &next.bases;
+            charge(budget, table_bases.len())?;
+            if seen.contains(table_bases) { continue; }
+            // A common base can link neighboring observations without linking
+            // all of them. Check each pair before using the union to scope.
+            for other in &seen {
+                charge(budget, other.len().min(table_bases.len()))?;
+                if other.is_disjoint(table_bases) { return None; }
             }
+            bases.extend(table_bases.iter().copied());
+            if bases.len() > MAX_FAMILY_BASES { return None; }
+            seen.insert(table_bases);
         }
         Some(bases)
     }
@@ -453,10 +329,6 @@ impl Scopes {
             }
         }
         index
-    }
-
-    pub(super) fn secondary_relations_for(&self, secondary_table: u64) -> &[SecondaryRelation] {
-        self.secondary_relations.get(&secondary_table).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn family(&self, id: u64) -> &BTreeSet<u64> {
@@ -481,7 +353,7 @@ mod tests {
     fn receiver_scope_preserves_sibling_overrides_and_unknown_tables() {
         // Base has no stored vtable. Derived1 inherits Base::M, and Derived2
         // overrides M and calls Base::M with its own receiver.
-        let tags = |bases| Hierarchy { primary: true, offset: 0, class: 0, hierarchy: 0, bases, nv_bases: BTreeSet::new() };
+        let tags = |bases| Hierarchy { primary: true, bases };
         let scopes = Scopes { tables: BTreeMap::from([
             (100, tags(BTreeSet::from([1, 2, 5]))),
             (200, tags(BTreeSet::from([1, 3]))),
@@ -501,7 +373,7 @@ mod tests {
     #[test]
     fn receiver_postings_bound_work_across_distinct_families() {
         let scopes = Scopes { tables: (1..=4096).map(|id| (id, Hierarchy {
-            primary: true, offset: 0, class: 0, hierarchy: 0, bases: BTreeSet::from([id]), nv_bases: BTreeSet::new(),
+            primary: true, bases: BTreeSet::from([id]),
         })).collect(), ..Scopes::default() };
         let index = scopes.index((1..=4096).chain([5000]));
         let mut spent = 0;
@@ -840,76 +712,24 @@ mod tests {
     }
 
     #[test]
-    fn secondary_relations_require_nonvirtual_pmd_and_receiver_co_stores() {
-        use ir_core::provenance::Site;
+    fn family_bases_rejects_secondary_tables() {
         let prim_table = 0x1400_1000u64;
         let sec_table = 0x1400_2000u64;
         let td = 0x1400_9000u64;
-        let chd = 0x1400_a000u64;
         let base_td = 0x1400_b000u64;
         let mut tables = BTreeMap::new();
         tables.insert(prim_table, Hierarchy {
             primary: true,
-            offset: 0,
-            class: td,
-            hierarchy: chd,
             bases: BTreeSet::from([td, base_td]),
-            nv_bases: BTreeSet::from([crate::whole::rtti::NonvirtualBase { type_desc: base_td, mdisp: 0x18 }]),
         });
         tables.insert(sec_table, Hierarchy {
             primary: false,
-            offset: 0x18,
-            class: td,
-            hierarchy: chd,
             bases: BTreeSet::from([base_td]),
-            nv_bases: BTreeSet::new(),
         });
-        let ctor = Address { context: ir_core::ast::ContextId(0), pc: 0x1400_3000 };
-        let s0 = Site::Inst(BlockId(0), 0);
-        let s1 = Site::Inst(BlockId(0), 1);
-        let mk = |facts| Collected {
-            facts,
-            sources: BTreeMap::new(),
-            writer_sources: BTreeMap::new(),
-            discovery: Default::default(),
-            callbacks: Default::default(),
-        };
-        let f_ok = ir_analysis::codeptr::Facts {
-            table_stores: vec![(s0, prim_table), (s1, sec_table)],
-            table_store_offsets: vec![(s0, 0), (s1, 0x18)],
-            receiver_table_stores: vec![(s0, Default::default())],
-            secondary_receiver_stores: vec![(s1, 0x18, Default::default())],
-            ..Default::default()
-        };
-        let collected = BTreeMap::from([(ctor, mk(f_ok))]);
-        let rels = recover_secondary_relations(&tables, &collected);
-        assert_eq!(rels[&sec_table].len(), 1);
-        assert_eq!(rels[&sec_table][0].primary_table, prim_table);
-        assert_eq!(rels[&sec_table][0].displacement, 0x18);
-        let scopes = Scopes { secondary_relations: rels, ..Scopes::default() };
-        assert_eq!(scopes.secondary_relations_for(sec_table).len(), 1);
-
-        // Missing receiver_table_stores witness must reject (no unrelated co-stores).
-        let f_no_recv = ir_analysis::codeptr::Facts {
-            table_stores: vec![(s0, prim_table), (s1, sec_table)],
-            table_store_offsets: vec![(s0, 0), (s1, 0x18)],
-            ..Default::default()
-        };
-        let rels_none = recover_secondary_relations(&tables, &BTreeMap::from([(ctor, mk(f_no_recv))]));
-        assert!(rels_none.is_empty());
-
-        // Mismatched displacement must reject.
-        let f_bad_disp = ir_analysis::codeptr::Facts {
-            table_stores: vec![(s0, prim_table), (s1, sec_table)],
-            table_store_offsets: vec![(s0, 0), (s1, 0x20)],
-            receiver_table_stores: vec![(s0, Default::default())],
-            secondary_receiver_stores: vec![(s1, 0x20, Default::default())],
-            ..Default::default()
-        };
-        assert!(recover_secondary_relations(&tables, &BTreeMap::from([(ctor, mk(f_bad_disp))])).is_empty());
-
-        // Virtual-base (absent from nv_bases) must reject.
-        tables.get_mut(&prim_table).expect("prim").nv_bases.clear();
-        assert!(recover_secondary_relations(&tables, &collected).is_empty());
+        let scopes = Scopes { tables, ..Scopes::default() };
+        let mut budget = 100usize;
+        assert!(scopes.family_bases(&[prim_table], &mut budget).is_some());
+        assert!(scopes.family_bases(&[sec_table], &mut budget).is_none());
+        assert!(scopes.family_bases(&[prim_table, sec_table], &mut budget).is_none());
     }
 }

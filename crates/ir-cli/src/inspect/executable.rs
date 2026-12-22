@@ -132,7 +132,7 @@ pub(crate) fn admitted_elf_decode(
 pub(super) fn elf_listing_decoder<'a>(image: &'a elf::Executable, lifter: &'a dyn Lifter,
     options: &Options, scoped: bool) -> impl Fn(Address, Address) -> Result<Option<Lifted>, String> + 'a {
     let scoped = scoped || options.specialize.enabled();
-    let pseudo = options.format == crate::format::Format::Pseudo;
+    let pseudo = matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson);
     move |root, at| {
         if scoped { admitted_elf_decode(image, root, at, lifter) }
         else if pseudo { admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || image.decode(at, None, lifter)) }
@@ -274,14 +274,15 @@ pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<B
 }
 
 pub(super) fn compact_pseudo(options: &Options) -> bool {
-    options.format == crate::format::Format::Pseudo && !options.pseudo_strict
+    matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson) && !options.pseudo_strict
 }
 
 // Indexed compact listings need the dispatch bytes to reproduce the
 // archive digest, then analyze with the concrete subset (report_image).
 // Other pseudo listings, including strict L1, can use it from the outset.
 pub(super) fn readonly<'a>(image: LoadedExecutable<'a>, options: &Options, scoped: bool) -> (Vec<(u64, &'a [u8])>, ReadonlyContract) {
-    let strict_elf = matches!(image, LoadedExecutable::Elf(_)) && options.format == crate::format::Format::Pseudo;
+    let strict_elf = matches!(image, LoadedExecutable::Elf(_))
+        && matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson);
     if options.specialize.enabled() || !scoped && (compact_pseudo(options) || strict_elf) {
         let relro = matches!(image, LoadedExecutable::Elf(elf) if elf.eval_relro.is_some());
         (image.numeric().into_spans(), eval_contract(options, relro))
@@ -343,7 +344,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
     } else { Vec::new() };
     match loaded.bytes() {
         ImageBytes::Elf(image) => {
-            let lifter = elf::analysis_lifter(assume_mxcsr);
+            let scoping_check = !indexing
+                && matches!(options.format, crate::format::Format::Pseudo | crate::format::Format::PseudoJson)
+                && !options.pseudo_strict
+                && receipts.is_some();
+            let lifter = if scoping_check { elf::proof_lifter(assume_mxcsr) } else { elf::analysis_lifter(assume_mxcsr) };
             let specializing = options.specialize.enabled();
             let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
             let executable = LoadedExecutable::Elf(image);

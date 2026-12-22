@@ -731,7 +731,7 @@ fn ensure_not_reserved_output(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn target_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString), String> {
+pub fn target_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString), String> {
     let name = path
         .file_name()
         .ok_or_else(|| format!("invalid target filename: {}", path.display()))?
@@ -826,6 +826,7 @@ pub fn preview_publish_archive(
         ensure_not_reserved_output(archive_path, "archive_path")?;
         ensure_regular_or_missing(archive_path)?;
         let prov_path = dir.join(BUILD_PROVENANCE_FILE);
+        ensure_regular_or_missing(&prov_path)?;
         let archive_key = target_key(archive_path)?;
         let prov_key = target_key(&prov_path)?;
         if archive_key == prov_key {

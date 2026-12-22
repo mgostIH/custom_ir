@@ -792,113 +792,6 @@ impl World<'_, '_, '_> {
         }
     }
 
-    // Narrow captured-target proof lane (distinct from live-object preservation):
-    // when the vptr address was already loaded from the producer's return register
-    // BEFORE any intervening call (e.g. captured into RBX/RSI), an immutable
-    // slot read through that captured table pointer does NOT require the heap
-    // object's vptr field to remain untouched across a subsequent modeled,
-    // non-retiring helper call.
-    //
-    // Soundness invariants:
-    //   1. Pre-capture segment `[def .. start.at.block]`: ZERO unmodeled calls
-    //      and NO store overwriting the producer's vptr offset (full generation
-    //      and retirement checks remain mandatory).
-    //   2. Post-capture segment `(start.at.block .. site.block]`: captured SSA /
-    //      callee-saved register chain has zero clobbers (`b.clobber.is_none()`),
-    //      single linear predecessor chain, no null edges, and every intervening
-    //      call has a modeled effect summary confirming `receiver_writes_known()`.
-    //      Any reliance on stack-frame spill integrity remains recorded under
-    //      `d.proof.conditions.stack_frame`.
-    //   3. Target slot `[table + query.offset]` resides in immutable image bytes.
-    //   4. Emits strictly non-excluding `Corroborated` evidence (never
-    //      `Exhaustive`, never asserting `observed_vptr_stability` as a
-    //      live-object preservation claim).
-    fn captured_target_epoch(
-        &self,
-        site: &IndirectSite,
-        start: Demand,
-        p: &InstalledProducer,
-        table: u64,
-        slot_offset: i64,
-        work: &mut Work,
-    ) -> Option<()> {
-        let body = self.bodies[&start.owner].0;
-        let Base::Result(def, _) = start.value.base else { return None };
-        // Verify the target slot itself is an immutable image word.
-        let slot_index = crate::dispatch::slot_index(slot_offset, self.width.bits())?;
-        let run = self.prefixes.get(&table)?;
-        if slot_index >= run.words.len() {
-            return None;
-        }
-        let mut at = site.block;
-        let mut captured = false;
-        let mut crossed_post_capture = false;
-        let mut steps = 0usize;
-        loop {
-            steps = steps.checked_add(1)?;
-            if steps > 64 {
-                return None;
-            }
-            let b = work.slice(body, &start, At::end(at), Walk::Chain)?;
-            if b.clobber.is_some() {
-                return None;
-            }
-            // Before reaching `start.at.block` we are in the post-capture segment;
-            // once `captured` is true we are in the pre-capture segment where NO
-            // store may overwrite the receiver's vptr field.
-            if captured || at == start.at.block {
-                for s in b.stores.iter().rev() {
-                    if body.disjoint_local(s, start.value.base) {
-                        continue;
-                    }
-                    // On the capture block itself, stores strictly AFTER `start.at.index`
-                    // execute after the vptr load has already captured the table address.
-                    if at == start.at.block && s.index > start.at.index {
-                        continue;
-                    }
-                    if s.address.is_none_or(|addr| {
-                        addr.base != start.value.base
-                            || addr.index.stride != 0
-                            || p.stamps.iter().any(|stamp| {
-                                self.overlap(stamp.offset, addr.offset, s.access.width.bits())
-                            })
-                    }) {
-                        return None;
-                    }
-                }
-            }
-            captured |= at == start.at.block;
-            let &[prev] = b.predecessors.as_slice() else {
-                return None;
-            };
-            if body.null_edges.get(&(prev, at)) == Some(&start.value.base) {
-                return None;
-            }
-            if prev == def {
-                return (captured && crossed_post_capture).then_some(());
-            }
-            at = prev;
-            let call = &body.blocks[at.0 as usize];
-            if call.callee.is_none() && !call.indirect_call {
-                continue;
-            }
-            // Any call in the pre-capture segment must satisfy full live-object checks.
-            if captured {
-                return None;
-            }
-            // Post-capture intervening call: never trust unknown/indirect/retiring calls.
-            if call.indirect_call {
-                return None;
-            }
-            let target = call.callee?;
-            let (summary, _) = self.links.effects.and_then(|m| m.get(&target))?;
-            if !summary.receiver_writes_known() {
-                return None;
-            }
-            crossed_post_capture = true;
-        }
-    }
-
     pub(super) fn installed_query(&self, site:&IndirectSite, query:&Query, abi:&Abi<'_>, stability:Stability<'_>,
         work:&mut Work) -> bool {
         if !query.dispatch { return false; }
@@ -919,6 +812,7 @@ impl World<'_, '_, '_> {
         let stamp = p.stamps[i];
         let mut start = Demand::new(d.owner,load,receiver);
         start.proof = d.proof;
+        start.proof.include(d.value.conditions.into());
         start.proof.include(receiver.conditions.into());
         start.proof.include(body.frame_conditions.into());
         start.proof.include((self.premises)(d.owner));
@@ -935,53 +829,7 @@ impl World<'_, '_, '_> {
             }
         }
         if work.exhausted.is_some() { return true; }
-        let crossings = match self.epoch(site, start, p, abi, stability, work) {
-            Some(c) => c,
-            None => {
-                // Only attempt the narrow captured-target lane when no opt-in
-                // stability assumption is active and work is not exhausted.
-                if stability.is_none()
-                    && work.exhausted.is_none()
-                    && let Some(()) = self.captured_target_epoch(site, start, p, stamp.table, query.offset, work)
-                {
-                    work.stop = None;
-                    let mut proof = start.proof;
-                    proof.include(work.conditions);
-                    proof.conditions.stack_frame |= stamp.stack_frame;
-                    // Preserve any linked producer premise honestly, without asserting
-                    // live-object stability (`observed_vptr_stability` stays false).
-                    proof.conditions.open_call_preservation |= stamp.open_call_preservation;
-                    proof.conditions.observed_vptr_stability = false;
-                    if linked.is_some() {
-                        proof.conditions.linked_library = true;
-                        proof.linked = Some(LinkedStamp {
-                            binding: binding.into(),
-                            entry: p.origin.chain[0].owner,
-                            stamp,
-                        });
-                    } else {
-                        let (block, index) = p.positions[i];
-                        proof.include((self.premises)(binding));
-                        proof.writer = Some(Writer {
-                            owner: stamp.writer.into(),
-                            at: At { block: BlockId(block), index },
-                            source: stamp.store.into(),
-                        });
-                        proof.installation = true;
-                    }
-                    work.installed = Some(InstalledLoad {
-                        binding: binding.into(),
-                        call: def.0,
-                        load: (load.block.0, load.index),
-                        displacement: offset,
-                        crossings: Vec::new(),
-                    });
-                    work.tables.insert(stamp.table, proof);
-                    return true;
-                }
-                return true;
-            }
-        };
+        let Some(crossings) = self.epoch(site, start, p, abi, stability, work) else { return true };
         if !crossings.is_empty() && stability.is_none() {
             work.stop(start,At::end(match crossings[0] {
                 LiveCall::Import {block,..} | LiveCall::Virtual {block,..} => BlockId(block),
