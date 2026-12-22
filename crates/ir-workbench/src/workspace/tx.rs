@@ -295,6 +295,28 @@ impl StoreState {
         }
     }
 
+    fn lock_readonly(&self) -> Result<Option<LockGuard>, String> {
+        let lock_path = self.parent.join(LOCK_FILE);
+        Self::ensure_not_symlink(&lock_path)?;
+        let file = match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", lock_path.display())),
+        };
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Some(LockGuard(file))),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("{}: lock contention or error: {e}", lock_path.display())),
+            }
+        }
+    }
+
     fn ensure_no_pending_commit(&self) -> Result<(), String> {
         let commit_path = self.parent.join(COMMIT_FILE);
         Self::ensure_not_symlink(&commit_path)?;
@@ -330,12 +352,13 @@ impl StoreState {
             if !self.is_owned_target(&f.target_name)? {
                 return Err(format!("recovery refused unowned target {:?}", f.target_name));
             }
+            let legacy_stage = format!(".stage-{}-{}", manifest.after_revision, f.target_name);
             let stage_prefix = format!(".stage-{}-", manifest.after_revision);
             let stage_suffix = format!("-{}", f.target_name);
-            let valid_stage = f.stage_name.strip_prefix(&stage_prefix)
+            let valid_nonce_stage = f.stage_name.strip_prefix(&stage_prefix)
                 .and_then(|s| s.strip_suffix(&stage_suffix))
                 .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
-            if !valid_stage {
+            if f.stage_name != legacy_stage && !valid_nonce_stage {
                 return Err(format!(
                     "recovery refused mismatched stage {:?} for target {:?}",
                     f.stage_name, f.target_name
@@ -347,10 +370,16 @@ impl StoreState {
             Self::ensure_not_symlink(&self.parent.join(&f.stage_name))?;
             Self::ensure_not_symlink(&self.parent.join(&f.target_name))?;
         }
+        if !install_targets.contains(overlay_name.as_str()) {
+            return Err(format!("recovery refused commit manifest missing overlay target {overlay_name:?}"));
+        }
         let mut remove_set = std::collections::BTreeSet::new();
         for target in &manifest.remove_targets {
             if !self.is_owned_target(target)? {
                 return Err(format!("recovery refused unowned removal target {target:?}"));
+            }
+            if target == &overlay_name {
+                return Err(format!("recovery refused removal of overlay target {overlay_name:?}"));
             }
             if install_targets.contains(target.as_str()) {
                 return Err(format!("recovery refused target {target:?} in both install and remove lists"));
@@ -394,13 +423,15 @@ impl StoreState {
             }
         }
         sync_parent_dir(&self.parent).map_err(|e| e.to_string())?;
-        // Remove only the stages named by this verified manifest.
+        // Remove only stages whose contents match this verified manifest.
         for f in &manifest.files {
             let src = self.parent.join(&f.stage_name);
-            match fs::remove_file(&src) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("recover cleanup {}: {e}", src.display())),
+            if read_regular_optional_bytes(&src)?.is_some_and(|b| hex_sha1(&b) == f.sha1) {
+                match fs::remove_file(&src) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("recover cleanup {}: {e}", src.display())),
+                }
             }
         }
         fs::remove_file(&commit_path).map_err(|e| format!("{}: {e}", commit_path.display()))?;
@@ -600,6 +631,9 @@ pub fn undo_returning_state(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
+    // Preflight-validate hypotheses before publishing undo so a malformed
+    // untouched sidecar never causes undo to commit and then return Err.
+    let _ = read_hypotheses_optional(&store.hyp_path)?;
     let next = undo_locked(&store, expected_revision, expected_sha1, expected_base)?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
     let hyps = read_hypotheses_optional(&store.hyp_path)?;
@@ -634,7 +668,7 @@ pub fn preview(
     ops: &[EditOp],
 ) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
-    let _lock = if store.parent.exists() { Some(store.lock()?) } else { None };
+    let _lock = if store.parent.exists() { store.lock_readonly()? } else { None };
     store.check_owned_paths()?;
     store.ensure_no_pending_commit()?;
     let journal = store.read_journal()?;
@@ -952,7 +986,7 @@ pub fn status(overlay_path: &Path) -> Result<WorkspaceStatus, String> {
             undo_depth: 0,
         });
     }
-    let _lock = store.lock()?;
+    let _lock = store.lock_readonly()?;
     store.check_owned_paths()?;
     store.ensure_no_pending_commit()?;
     let journal = store.read_journal()?;
@@ -1105,7 +1139,19 @@ fn apply_ops(
                 for incoming in locals {
                     if let Some(pos) = note.locals.iter().position(|l| l.anchor == incoming.anchor && l.body_id == incoming.body_id) {
                         if note.locals[pos] != *incoming {
-                            let msg = format!("fn:{key}.local:{:?} conflict", incoming.anchor);
+                            let anchor_label = match &incoming.anchor {
+                                ir_index::overlay::LocalAnchor::Frame(f) => format!(
+                                    "frame[entry_sp{}:bv{}]",
+                                    ir_index::display::Offset(f.entry_sp_offset.into()),
+                                    f.width_bits
+                                ),
+                                ir_index::overlay::LocalAnchor::AbiParam(p) => format!("abi[{}]", p.reg),
+                                ir_index::overlay::LocalAnchor::MachineOrigin(o) => format!(
+                                    "origin[{:#x}/ctx{}@{}.{}.{}:bv{}]",
+                                    o.window_pc, o.window_ctx, o.local_site, o.phase, o.op_ordinal, o.width_bits
+                                ),
+                            };
+                            let msg = format!("fn:{key}.local:{anchor_label} conflict");
                             report.conflicts.push(msg.clone());
                             match policy {
                                 ConflictPolicy::Fail => return Err(msg),

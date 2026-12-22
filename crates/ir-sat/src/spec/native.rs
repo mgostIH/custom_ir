@@ -739,18 +739,7 @@ fn replay_with_undef_flags_inner(
         state
             .run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
                 host.set_dead_undef_sites(binary_dead);
-                let mut machine = binary.start(args)?;
-                let mut remaining = block_budget;
-                let res = loop {
-                    let site = machine.site().ok_or("missing replay site")?;
-                    if matches!(site, Site::Term(_)) {
-                        remaining = remaining.checked_sub(1).ok_or(OUT_OF_FUEL)?;
-                    }
-                    host.set_site(site);
-                    if let Step::Exit(exit) = machine.step(host)? {
-                        break Ok(exit);
-                    }
-                };
+                let res = interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into());
                 recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
                 res
             })

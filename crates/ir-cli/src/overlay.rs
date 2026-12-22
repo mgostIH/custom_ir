@@ -306,7 +306,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let output = PathBuf::from(output.ok_or("overlay init requires --output")?);
             let image = image.load()?.ok_or("overlay init requires a guest image")?;
             if Overlay::read_optional(&output)?.is_some() { return Err("overlay already exists".into()); }
-            tx::commit(
+            let res = tx::commit(
                 &output,
                 image.digest(),
                 Some(image.load_base()),
@@ -314,7 +314,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 ConflictPolicy::Fail,
                 &[EditOp::SetImageBase { base: image.load_base() }],
             )?;
-            Ok(())
+            writeln!(out, "initialized overlay {} (revision {})", output.display(), res.revision.get())
+                .map_err(|e| e.to_string())
         }
         "set-fn" => {
             let path = PathBuf::from(path.ok_or("overlay set-fn requires --overlay")?);
@@ -360,7 +361,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "updated function {} (revision {})", pc_key(pc), res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "updated" } else { "unchanged" };
+                writeln!(out, "{verb} function {} (revision {})", pc_key(pc), res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -372,7 +374,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::DeleteFunction { key: pc_key(pc).to_string() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "deleted function {} (revision {})", pc_key(pc), res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "deleted" } else { "unchanged" };
+                writeln!(out, "{verb} function {} (revision {})", pc_key(pc), res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -390,7 +393,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "updated global {addr:#x} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "updated" } else { "unchanged" };
+                writeln!(out, "{verb} global {addr:#x} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -402,7 +406,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::DeleteGlobal { key: format!("{addr:#x}") };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "deleted global {addr:#x} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "deleted" } else { "unchanged" };
+                writeln!(out, "{verb} global {addr:#x} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -413,7 +418,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::DeleteStruct { name: name.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "deleted struct {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "deleted" } else { "unchanged" };
+                writeln!(out, "{verb} struct {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -436,7 +442,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::SetEnum { name: name.clone(), def: EnumDef { width, bitflags, members: map } };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "updated enum {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "updated" } else { "unchanged" };
+                writeln!(out, "{verb} enum {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -447,7 +454,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::DeleteEnum { name: name.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "deleted enum {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "deleted" } else { "unchanged" };
+                writeln!(out, "{verb} enum {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -468,7 +476,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::SetSiteNote { key: key.clone(), note };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "updated site note {key} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "updated" } else { "unchanged" };
+                writeln!(out, "{verb} site note {key} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -483,7 +492,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let op = EditOp::DeleteSiteNote { key: key.clone() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                writeln!(out, "deleted site note {key} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
+                let verb = if res.changed { "deleted" } else { "unchanged" };
+                writeln!(out, "{verb} site note {key} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())
         }

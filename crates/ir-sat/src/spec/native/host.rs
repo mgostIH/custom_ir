@@ -642,7 +642,7 @@ impl<'a> Host<'a> {
         if entering {
             let Site::Term(block) = site else { return Err("not a call site".into()) };
             let callee_dead = dead_undef_flag_sites(plan.bodies.programs()[&target].original().function());
-            self.enter_call(block, self.contract.symbolic_undefined_flags && !self.explicit_undef_flags);
+            self.enter_call(block, false);
             self.dead_undef_sites = callee_dead;
             Ok(Some(site))
         } else {

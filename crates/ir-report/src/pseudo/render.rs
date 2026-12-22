@@ -834,6 +834,26 @@ impl<'a> PseudoPlan<'a> {
         Ok(())
     }
 
+    fn maybe_return_enum_comment(&self, out: &mut impl Write, arg: &Operand) -> io::Result<()> {
+        if self.opts.strict {
+            return Ok(());
+        }
+        let Some(overlay) = self.overlay else {
+            return Ok(());
+        };
+        let Some((_, _, Some(enum_ref))) = overlay.return_hint(self.entry) else {
+            return Ok(());
+        };
+        let arg = resolve_alias(&self.aliases, arg);
+        if let Some(bits) = self.values.bits(arg)
+            && bits.width().bits() <= 64
+            && let Some(formatted) = overlay.enum_hint_named(enum_ref, bits.low_u64(), bits.width().bits())
+        {
+            write!(out, " /* {} (overlay: {}) */", note_text(&formatted), note_text(enum_ref))?;
+        }
+        Ok(())
+    }
+
     fn maybe_enum_comment(&self, out: &mut impl Write, a: &Operand, b: &Operand) -> io::Result<()> {
         if self.opts.strict {
             return Ok(());
@@ -1399,6 +1419,9 @@ impl<'a> PseudoPlan<'a> {
             Term::Return(args) => {
                 write!(out, "return ")?;
                 self.operands(out, args)?;
+                if args.len() == 1 {
+                    self.maybe_return_enum_comment(out, &args[0])?;
+                }
             }
             Term::TrapExit(reason) => write!(out, "trap_exit[{reason}]")?,
             Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } => unreachable!(),
@@ -1520,6 +1543,7 @@ impl<'a> PseudoPlan<'a> {
         indent(out, depth)?;
         write!(out, "return ")?;
         self.operand(out, &edge.args[0], false)?;
+        self.maybe_return_enum_comment(out, &edge.args[0])?;
         write!(out, ";")?;
         let ret = Site::Term(BlockId(end as u32));
         if let Some(site) = site {

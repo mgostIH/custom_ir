@@ -279,6 +279,10 @@ pub trait PresentationOverlay {
     fn enum_hint(&self, _value: u64, _access_bits: u16) -> Option<(String, String)> {
         None
     }
+    /// Optional exact-width enum/bitflag label for a named overlay enum.
+    fn enum_hint_named(&self, _enum_ref: &str, _value: u64, _access_bits: u16) -> Option<String> {
+        None
+    }
     fn site_note(&self, _entry: Address, _pc: Address) -> Option<&str> {
         None
     }
@@ -431,6 +435,10 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
             }
         }
         matched
+    }
+
+    fn enum_hint_named(&self, enum_ref: &str, value: u64, access_bits: u16) -> Option<String> {
+        self.enums.get(enum_ref)?.format_value(value, access_bits)
     }
 }
 

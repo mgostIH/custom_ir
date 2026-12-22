@@ -221,6 +221,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                     .map(|i| i.load_base())
                     .or_else(|| idx_hdr.and_then(|h| Identity::index(h).overlay_base()));
                 let (ov, hyps) = ir_workbench::workspace::tx::read_consistent(path, want_sha1, want_base)?;
+                if image.is_none() && want_base.is_none() && ov.as_ref().is_some_and(|o| o.image_base.is_some()) {
+                    return Err("overlay image_base is set for an unmapped index placement".into());
+                }
                 (ov.or(sessions.overlay), hyps)
             }
             Some(path) => (
