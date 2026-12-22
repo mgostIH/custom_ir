@@ -14,7 +14,6 @@ mod contract;
 mod demo;
 mod export;
 pub use export::{gba_program, x86_program};
-pub(crate) use export::windows;
 pub(crate) mod evidence;
 mod load;
 mod parametric;

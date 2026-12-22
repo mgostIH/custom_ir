@@ -34,7 +34,7 @@ pub(super) use startup::run;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH])] [--max-output-bytes N]
-                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
+                     [--project PATH] [--assume-default-mxcsr] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
                      [--allow-live-runtime]
 
 --real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).

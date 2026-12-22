@@ -586,26 +586,14 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
     }
     let rows = if is_elf {
         let image = ir_image::elf::Executable::load(&raw, elf_base)?;
-        let lifter = ir_image::elf::proof_lifter(false);
-        let lift_elf = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
-            let len = image
-                .extent(at)
-                .ok_or_else(|| receipt::Refusal::Invalid(format!("ELF entry {:#x} has no executable function extent", at.pc)))?;
-            let bytes = crate::inspect::executable::elf_body_bytes(&image, &raw, &image.mappings(), at, len)
-                .map_err(receipt::Refusal::Invalid)?;
-            let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
-                crate::inspect::executable::admitted_elf_decode(&image, at, addr, &lifter)
-            })
-            .map_err(receipt::Refusal::Invalid)?;
-            Ok(receipt::Program::mapped(
-                receipt::MachineKind::X86SysVElf64,
-                &arch_common::abi::SYSV,
-                &lifter,
-                at.pc,
-                (&raw, image.base, bytes),
+        let lift_elf = |at: Address| {
+            ir_workbench::claim::receipts::x86_program(
+                &image,
+                &raw,
                 at,
-                &windows,
-            )?)
+                false,
+                ir_workbench::claim::receipts::DEFAULT_LIFT_BUDGET,
+            )
         };
         for entry_spec in &request.entries {
             let pc = entry_spec.get("frame.entry")?;
@@ -625,26 +613,14 @@ pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
         resolve_elf_frames(&raw, elf_base, &frames)?
     } else {
         let image = ir_image::pe::Executable::load(&raw, None)?;
-        let lifter = ir_image::elf::proof_lifter(false);
-        let lift_pe = |at: Address| -> Result<receipt::Program, receipt::Refusal> {
-            let len = image
-                .extent(at)
-                .ok_or_else(|| receipt::Refusal::Invalid(format!("PE entry {:#x} has no executable function extent", at.pc)))?;
-            let bytes = crate::inspect::executable::pe_body_bytes(&image, &raw, &image.mappings(), at, len)
-                .map_err(receipt::Refusal::Invalid)?;
-            let windows = crate::verify::windows(at, 4096, Width::B64, |addr| {
-                image.decode_scoped(at, addr, &lifter)
-            })
-            .map_err(receipt::Refusal::Invalid)?;
-            Ok(receipt::Program::mapped(
-                receipt::MachineKind::X86Win64Pe32Plus,
-                &arch_common::abi::WIN64,
-                &lifter,
-                at.pc,
-                (&raw, image.base(), bytes),
+        let lift_pe = |at: Address| {
+            ir_workbench::claim::receipts::pe_program(
+                &image,
+                &raw,
                 at,
-                &windows,
-            )?)
+                false,
+                ir_workbench::claim::receipts::DEFAULT_LIFT_BUDGET,
+            )
         };
         for entry_spec in &request.entries {
             let pc = entry_spec.get("frame.entry")?;

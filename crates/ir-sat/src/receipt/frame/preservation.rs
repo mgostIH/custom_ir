@@ -591,6 +591,50 @@ impl CheckedFrames {
         let storage = self.direct(root.factory, root.generation)?;
         let provider = self.body(storage)?;
         let result = flow::Base::Result(root.generation, root.register);
+        let trap_sink = |b: &ir_core::ast::Block| {
+            matches!(b.term, ExitTerm::TrapExit(ir_core::ast::TrapReason::Arch(_)))
+                && b.insts.iter().all(|i| matches!(i.op, Op::Trap(ir_core::ast::TrapReason::Arch(_))))
+        };
+        let canonical_ret_guard = |owner: Address,
+                                   p: &Program,
+                                   machine: &MachineBody,
+                                   end: BlockId,
+                                   b: &ir_core::ast::Block|
+         -> Option<BlockId> {
+            let ExitTerm::BranchIf { cond: Operand::Value(cond_id), yes, no } = &b.term else {
+                return None;
+            };
+            let blocks = &p.original().function().blocks;
+            if yes.block != end || !yes.args.is_empty() || !no.args.is_empty() {
+                return None;
+            }
+            let (normal, trap) = (blocks.get(yes.block.0 as usize)?, blocks.get(no.block.0 as usize)?);
+            if !trap_sink(trap)
+                || !machine.ordinary_ret(Site::Term(end))
+                || !self.returns.contains(&(owner, end))
+            {
+                return None;
+            }
+            let ExitTerm::IndirectJump { target: Operand::Value(ret_pc), .. } = &normal.term else {
+                return None;
+            };
+            let defs: BTreeMap<_, _> = b.insts.iter().filter_map(|i| {
+                (i.results.len() == 1).then_some((i.results[0].id, i))
+            }).collect();
+            let eq_inst = defs.get(cond_id)?;
+            let Op::Binary(Binary::Eq) = eq_inst.op else { return None };
+            let [Operand::Value(lhs), Operand::Value(rhs)] = eq_inst.args.as_slice() else { return None };
+            let is_sext48 = |sext_id, full_id| {
+                if full_id != *ret_pc { return false; }
+                let Some(sext_inst) = defs.get(&sext_id) else { return false };
+                if !matches!(sext_inst.op, Op::SExt(Width::B64)) { return false; }
+                let [Operand::Value(ext_id)] = sext_inst.args.as_slice() else { return false };
+                let Some(ext_inst) = defs.get(ext_id) else { return false };
+                matches!(ext_inst.op, Op::Extract { lo: 0, width } if width.bits() == 48)
+                    && ext_inst.args.as_slice() == [Operand::Value(*ret_pc)]
+            };
+            (is_sext48(*lhs, *rhs) || is_sext48(*rhs, *lhs)).then_some(no.block)
+        };
         let exit =
             |owner: Address, body: &Body, calls: usize| -> Result<BlockId, Reject> {
                 let p = &self.programs[&owner];
@@ -598,6 +642,17 @@ impl CheckedFrames {
                 let [end] = body.exits.as_slice() else {
                     return Err(Reject::UnknownGeneration);
                 };
+                let blocks = &p.original().function().blocks;
+                let mut guarded_traps = BTreeSet::new();
+                for (idx, b) in blocks.iter().enumerate() {
+                    if let Some(trap_id) = canonical_ret_guard(owner, p, machine, *end, b) {
+                        guarded_traps.insert(trap_id);
+                    } else if matches!(b.term, ExitTerm::BranchIf { .. })
+                        || (matches!(b.term, ExitTerm::TrapExit(_)) && (idx == 0 || !trap_sink(b)))
+                    {
+                        return Err(Reject::UnknownGeneration);
+                    }
+                }
                 if machine.calls.len() != calls
                     || !self.returns.contains(&(owner, *end))
                     || !body.direct_tails.is_empty()
@@ -607,8 +662,9 @@ impl CheckedFrames {
                             || b.unresolved_tail
                             || b.predecessors.len() > 1
                     })
-                    || p.original().function().blocks.iter().any(|b| {
-                        matches!(b.term, ExitTerm::BranchIf { .. } | ExitTerm::TrapExit(_))
+                    || blocks.iter().enumerate().any(|(idx, b)| {
+                        matches!(b.term, ExitTerm::TrapExit(_))
+                            && !guarded_traps.contains(&BlockId(idx as u32))
                     })
                 {
                     return Err(Reject::UnknownGeneration);

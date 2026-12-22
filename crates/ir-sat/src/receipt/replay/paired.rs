@@ -12,15 +12,15 @@ pub enum InputCoupling {
 /// Each run validates its own sites and invocation keys. Across runs only the
 /// channel and dynamic draw ordinal identify an input. An unused draw must
 /// correspond to an actual consumption, not to another unused suffix.
-pub(crate) fn coupled_draws<'a>(
-    left: impl Iterator<Item = (u32, &'a Bits, bool)>,
-    right: impl Iterator<Item = (u32, &'a Bits, bool)>,
+pub(crate) fn coupled_draws<'a, K: Ord + Copy>(
+    left: impl Iterator<Item = (K, &'a Bits, bool)>,
+    right: impl Iterator<Item = (K, &'a Bits, bool)>,
 ) -> bool {
-    let mut draws = BTreeMap::<u32, Vec<(&Bits, bool)>>::new();
+    let mut draws = BTreeMap::<K, Vec<(&Bits, bool)>>::new();
     for (source, value, used) in left {
         draws.entry(source).or_default().push((value, used));
     }
-    let mut next = BTreeMap::<u32, usize>::new();
+    let mut next = BTreeMap::<K, usize>::new();
     for (source, value, used) in right {
         let index = next.entry(source).or_default();
         match draws.get(&source).and_then(|v| v.get(*index)) {
@@ -33,17 +33,38 @@ pub(crate) fn coupled_draws<'a>(
     draws.iter().all(|(source, values)| values.iter().skip(next.get(source).copied().unwrap_or(0)).all(|v| v.1))
 }
 
-fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun) -> bool {
-    fn draws(run: &ReplayedRun) -> impl Iterator<Item = (u32, &Bits, bool)> {
-        run.witness.replies.iter().enumerate().filter_map(|(i, r)| {
-            if let Reply::Input { source, value } = &r.reply { Some((*source, value, i < run.consumed)) } else { None }
-        })
-    }
+fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun, host: &HostContract) -> bool {
     fn opaque(run: &ReplayedRun) -> impl Iterator<Item = &Reply> {
         run.witness.replies[..run.consumed].iter().map(|r| &r.reply).filter(|r| !matches!(r, Reply::Input { .. }))
     }
-    [a,b].iter().all(|r| r.witness.replies[r.consumed..].iter().all(|r| matches!(r.reply, Reply::Input { .. })))
-        && opaque(a).eq(opaque(b)) && coupled_draws(draws(a), draws(b))
+    fn draws_by_ordinal(run: &ReplayedRun) -> impl Iterator<Item = ((u64, Width), &Bits, bool)> {
+        let consumed = run.consumed;
+        run.witness.replies.iter().enumerate().filter_map(move |(i, r)| {
+            if let Reply::Input { value, .. } = &r.reply {
+                Some(((r.key.ordinal, value.width()), value, i < consumed))
+            } else {
+                None
+            }
+        })
+    }
+    fn draws_by_source(run: &ReplayedRun) -> impl Iterator<Item = (u32, &Bits, bool)> {
+        let consumed = run.consumed;
+        run.witness.replies.iter().enumerate().filter_map(move |(i, r)| {
+            if let Reply::Input { source, value } = &r.reply {
+                Some((*source, value, i < consumed))
+            } else {
+                None
+            }
+        })
+    }
+    let inputs_ok = if host.events == EventPolicy::TrapNotifications {
+        coupled_draws(draws_by_ordinal(a), draws_by_ordinal(b))
+    } else {
+        coupled_draws(draws_by_source(a), draws_by_source(b))
+    };
+    [a, b].iter().all(|r| r.witness.replies[r.consumed..].iter().all(|r| matches!(r.reply, Reply::Input { .. })))
+        && opaque(a).eq(opaque(b))
+        && inputs_ok
 }
 
 fn allowed(varied: &BTreeMap<Dimension, Bits>, d: Dimension, a: &Bits, b: &Bits) -> bool {
@@ -232,7 +253,7 @@ impl OriginalBodies {
         let shared = coupling == InputCoupling::SharedStream;
         let first = self.execute(a, point, limits, shared, u64::MAX)?;
         let second = other.execute(b, point, limits, shared, u64::MAX)?;
-        if !coupled_replies(&first, &second)
+        if !coupled_replies(&first, &second, &self.observation.host)
             || !self.coupled_inputs(
                 other,
                 &first.witness.initial,

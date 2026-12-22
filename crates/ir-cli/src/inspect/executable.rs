@@ -119,7 +119,7 @@ pub(crate) fn elf_start(image: &elf::Executable, at: Address) -> bool {
         || (at.context == LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc))))
 }
 
-pub(crate) use ir_workbench::claim::receipts::{elf_decode,elf_body_bytes,pe_body_bytes};
+pub(crate) use ir_workbench::claim::receipts::elf_decode;
 
 pub(crate) fn admitted_elf_decode(
     image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,

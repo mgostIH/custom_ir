@@ -17,6 +17,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut trace_base = None;
     let mut writable_overlay = false;
     let mut allow_live_runtime = false;
+    let mut assume_default_mxcsr = false;
     let mut image = ImageOptions::default();
     let mut auto = false;
     let mut args = args.into_iter().peekable();
@@ -32,6 +33,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }
         if flag == "--allow-live-runtime" {
             if std::mem::replace(&mut allow_live_runtime, true) { return Err("repeated --allow-live-runtime".into()); }
+            continue;
+        }
+        if flag == "--assume-default-mxcsr" {
+            if std::mem::replace(&mut assume_default_mxcsr, true) { return Err("repeated --assume-default-mxcsr".into()); }
             continue;
         }
         let slot = match flag.as_str() {
@@ -146,7 +151,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         serve_requests(&mut input, &mut out, &mut active, bound, project_data, &mut overlay, trace, live, cap)
     };
     match image.as_ref() {
-        Some(image) => guest::with_image(image, source, project, |bound| serve(Some(bound))),
+        Some(image) => guest::with_image_policy(image, source, project, assume_default_mxcsr, |bound| serve(Some(bound))),
         None => serve(None),
     }
 }

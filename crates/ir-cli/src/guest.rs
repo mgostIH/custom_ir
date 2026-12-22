@@ -92,7 +92,13 @@ fn assign(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), St
 pub(super) fn with_image<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_input(image, source, project_path.map(Package::Project), false, |bound| f(bound).map_err(Into::into))
+    with_image_policy(image, source, project_path, false, f)
+}
+
+pub(super) fn with_image_policy<T>(image: &Image, source: Option<Vec<u8>>, project_path: Option<&Path>, mxcsr: bool,
+    f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, String>,
+) -> Result<T, String> {
+    with_input(image, source, project_path.map(Package::Project), mxcsr, |bound| f(bound).map_err(Into::into))
         .map_err(|e| e.to_string())
 }
 
