@@ -866,8 +866,19 @@ impl<'a> PseudoPlan<'a> {
                     write!(out, "sext_{word}(low_{word}(base){}{:+}*", Offset(i128::from(strided.offset)), strided.stride)?;
                 }
             }
+            let fmt_val = |id: ir_core::ast::ValueId| -> io::Result<String> {
+                let mut buf = Vec::new();
+                let arg = Operand::Value(id);
+                if self.folded.contains_key(&id) || self.aliases.contains_key(&id) {
+                    self.operand(&mut buf, &arg, false)?;
+                } else {
+                    write!(buf, "%{}", id.0)?;
+                }
+                let text = String::from_utf8(buf).map_err(io::Error::other)?;
+                Ok(text.replace("/*", "/ *").replace("*/", "* /"))
+            };
             match strided.index_kind {
-                IndexKind::Value => write!(out, "%{}", strided.index.0)?,
+                IndexKind::Value => write!(out, "{}", fmt_val(strided.index)?)?,
                 IndexKind::Iteration => write!(out, "k")?,
             }
             if let AddressArithmetic::SignExtended { outer_offset, .. } = strided.arithmetic {
@@ -883,7 +894,11 @@ impl<'a> PseudoPlan<'a> {
                 write!(out, "; index_bound=[{lo:#x}..={hi:#x}]")?;
             }
             if let Some(bound) = strided.symbolic_bound {
-                write!(out, "; {bound}")?;
+                use ir_analysis::value::Relation::*;
+                let op = match bound.relation {
+                    Ult => "<u", Ule => "<=u", Slt => "<s", Sle => "<=s", Eq => "=", Ne => "!=",
+                };
+                write!(out, "; index {op} {}", fmt_val(bound.rhs)?)?;
             }
             write!(out, " */")?;
         }

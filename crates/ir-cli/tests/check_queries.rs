@@ -131,8 +131,11 @@ fn return_selector_uses_the_unique_current_exit() {
         tail: indirect_jump 1:bv32, 0x104:bv32 }");
     assert!(tail.check(&["--reach","return"], 0).contains("REACHABLE"));
     let two = Fixture::new("two-returns", DISPATCH);
+    let reached = two.check(&["--reach","return","--format","json"], 0);
+    let rv: serde_json::Value = serde_json::from_str(&reached).expect("JSON reach verdict");
+    assert_eq!(rv["verdict"], "holds", "{rv}");
     let r = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check","--ir"]).arg(&two.0)
-        .args(["--reach","return","--format","json"]).output().expect("run check");
+        .args(["--assert","return:reg0 == 0","--format","json"]).output().expect("run check");
     assert!(!r.status.success());
     let v: serde_json::Value = serde_json::from_slice(&r.stdout).expect("JSON error verdict");
     assert!(v["error"].as_str().expect("error detail").contains("ambiguous return"));

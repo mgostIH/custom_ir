@@ -116,7 +116,11 @@ pub fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, String> 
     };
     match arch {
         Some(lifter) => named(lifter).ok_or_else(|| {
-            if let Some(full) = x86_subreg_hint(text)
+            if text.eq_ignore_ascii_case("rflags")
+                && (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).any(|r| r.name == "cf")
+            {
+                "unknown register \"rflags\" (synthetic aggregate; specify individual flags: cf, pf, af, zf, sf, of, df)".into()
+            } else if let Some(full) = x86_subreg_hint(text)
                 && named(lifter).is_none()
                 && (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).any(|r| r.name == full)
             {

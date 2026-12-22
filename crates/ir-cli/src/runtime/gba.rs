@@ -362,6 +362,25 @@ fn parse_probe(target: &GbaTarget, s: &str) -> Result<ProbeSpec, String> {
     if kind == "watch" {
         return parse_watch(target, rest);
     }
+    if kind == "transfer" {
+        let mut parts = rest.split(':');
+        let selector = parts.next().filter(|p| !p.is_empty()).ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
+        let mut xfer_kind = None;
+        for modifier in parts {
+            let parsed = match modifier {
+                "jump" => TransferKind::IndirectJump,
+                "direct" => TransferKind::DirectCall,
+                "call" => TransferKind::IndirectCall,
+                other => return Err(format!("unsupported modifier ':{other}' on transfer: probe {s:?}")),
+            };
+            if xfer_kind.replace(parsed).is_some() {
+                return Err(format!("duplicate transfer kind modifier ':{modifier}' on probe {s:?}"));
+            }
+        }
+        let at = parse_coord(target, selector)?;
+        let xfer_kind = xfer_kind.or_else(|| target.machine_transfer(at)).unwrap_or(TransferKind::IndirectJump);
+        return Ok(ProbeSpec::transfer(at, xfer_kind));
+    }
     let (selector, regs_part) = if let Some((sel, tail)) = rest.rsplit_once(":regs=") {
         (sel, Some(tail))
     } else {
@@ -377,10 +396,6 @@ fn parse_probe(target: &GbaTarget, s: &str) -> Result<ProbeSpec, String> {
             }
             let trigger = if kind == "call" { Trigger::CallBoundary(at) } else { Trigger::Exec(at) };
             Ok(ProbeSpec { trigger, projections, mode: ProbeMode::Stream })
-        }
-        "transfer" => {
-            let xfer_kind = target.machine_transfer(at).unwrap_or(TransferKind::IndirectJump);
-            Ok(ProbeSpec::transfer(at, xfer_kind))
         }
         other => Err(format!("unsupported GBA probe kind {other:?}")),
     }
