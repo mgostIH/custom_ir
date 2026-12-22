@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{
     compare::{self, CompareRequest},
-    proof::{self, FrameRequest, LemmaRequest, ProposeRequest},
+    proof::{self, LemmaRequest, ProposeRequest},
 };
 
 use super::{ToolContext, ToolResult, parse};
@@ -24,12 +24,6 @@ fn writeln_json(out: &mut impl std::io::Write) -> serde_json::Result<()> {
 pub(super) fn proof_lemma(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let request: LemmaRequest = parse(arguments)?;
     emit(proof::run_lemma(request), context)
-}
-
-pub(super) fn proof_frame(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    context.spec.target(context.bound).map_err(super::invalid)?;
-    let request: FrameRequest = parse(arguments)?;
-    emit(proof::run_frame(request), context)
 }
 
 pub(super) fn proof_propose(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {

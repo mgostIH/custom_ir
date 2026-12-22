@@ -713,6 +713,7 @@ class DependencyAllowlistTests(unittest.TestCase):
             ("ir-protocol", "arch-x86"),
             ("ir-image", "ir-sat"),
             ("ir-image", "ir-index"),
+            ("ir-sat", "ir-workbench"),
             ("ir-workbench", "ir-cli"),
             ("ir-workbench", "ir-report"),
         ):

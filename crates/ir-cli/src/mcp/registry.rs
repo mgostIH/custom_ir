@@ -130,7 +130,6 @@ pub(super) fn specs() -> &'static [ToolSpec] {
     static SPECS: &[ToolSpec] = &[
         tool!(compare_functions, standalone::compare_functions).options(Options::Comparison).metadata(Metadata::None),
         tool!(proof_lemma, proof::proof_lemma).metadata(Metadata::None),
-        tool!(proof_frame, proof::proof_frame).requires(&[RequiresTarget]).startup_only().metadata(Metadata::None),
         tool!(proof_propose, proof::proof_propose).metadata(Metadata::None),
         tool!(proof_compare, proof::proof_compare).metadata(Metadata::None),
         tool!(index_stats, query::index_stats).requires(&[RequiresIndex]).metadata(Metadata::Full),
@@ -241,9 +240,8 @@ mod tests {
             assert_eq!(actual, json!({"metadata":null,"output":message,"truncated":false,"original_bytes":message.len()}));
         }
         for (names, message) in [
-            (&["proof_frame"][..], no_target),
             (&["runtime_plan_probes"][..], "runtime_plan_probes requires --index at startup"),
-            (&["annotate_symbol", "define_struct", "add_site_note"][..], "unknown tool"),
+            (&["proof_frame", "annotate_symbol", "define_struct", "add_site_note"][..], "unknown tool"),
             (&["runtime_probe", "runtime_diff_exec", "runtime_diverge"][..], "live runtime requires --elf and --allow-live-runtime at startup"),
         ] {
             for name in names {

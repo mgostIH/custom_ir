@@ -34,7 +34,8 @@ Subcommands:
            via ir_sat::theorem::prove_lemma (preserves Conditional trust and
            exact premise_ids; surfaces AbstractCountermodel on failure).
   frame    Run a transient ByteFrame crossing check against an immutable PE32+
-           image and an admitted v5 receipt package (never mutates persisted indexes).
+           or x86-64 SysV ELF64 image and an admitted v5 receipt package
+           (never mutates persisted indexes).
   propose  Convert untrusted learn output or trace observations into editable
            candidate spec / contract / Conditional dispatch axiom JSON
            (always stamped UntrustedProposal; never promotes to Closed).

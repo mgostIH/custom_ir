@@ -1007,6 +1007,10 @@ fn check_sink_parity_missing_query_and_typed_proof_compare_schema() {
     let listed = mcp.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
     assert!(tools.iter().any(|t| t["name"] == "check_sink"), "check_sink missing");
+    assert!(!tools.iter().any(|t| t["name"] == "proof_frame"), "proof_frame must remain disabled until startup-bound receipt sessions exist");
+    let frame_reply = mcp.request("tools/call", json!({"name": "proof_frame", "arguments": {"elf": elf, "receipts_dir": path_text(&dir.0), "entries": [0], "bounds": []}}));
+    assert_eq!(frame_reply["error"]["code"], -32602, "{frame_reply}");
+    assert_eq!(frame_reply["error"]["message"], "unknown tool", "{frame_reply}");
     let compare = tools.iter().find(|t| t["name"] == "proof_compare").expect("proof_compare");
     assert_eq!(compare["inputSchema"]["properties"]["left"]["additionalProperties"], false);
     assert_eq!(compare["inputSchema"]["properties"]["right"]["additionalProperties"], false);

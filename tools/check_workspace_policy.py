@@ -35,6 +35,7 @@ DIRECT_NORMAL_ALLOWLIST = {
 QUERY_ONLY_FORBIDDEN = frozenset({"ir-sat", "sat-smt", "sat-cdcl", "ir-cranelift"})
 FORBIDDEN_NORMAL_TRANSITIVE = {
     "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
+    "ir-sat": frozenset({"ir-workbench"}),
     "ir-workbench": frozenset({"ir-cli", "ir-report"}),
 }
 # Explicit allowlist for coordinator/metrics/cache files inside `whole/`.

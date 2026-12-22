@@ -538,12 +538,6 @@ pub(super) fn proof_lemma(name: &str) -> Value {
         &["lemmas"])
 }
 
-pub(super) fn proof_frame(name: &str) -> Value {
-    tool(name, "Run a strictly transient ByteFrame crossing check against an immutable PE32+ or x86-64 SysV ELF64 image and an admitted v5 receipt package.",
-        json!({"pe":string(),"elf":string(),"base":{"type":["string","integer"]},"receipts_dir":string(),"entries":{"type":"array"},"bounds":{"type":"array"}}),
-        &["receipts_dir", "entries", "bounds"])
-}
-
 pub(super) fn proof_propose(name: &str) -> Value {
     tool(name, "Validate untrusted v2 runtime evidence or candidate IR syntax. Dispatches bind only as Conditional binary premises.",
         json!({"format":{"const":"custom-ir-proof-propose-v2"},"epistemic_status":{"const":"untrusted_proposal"},
