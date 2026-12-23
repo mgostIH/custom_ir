@@ -396,6 +396,31 @@ pub(super) struct ExactLabel {
     pub(super) provenance: &'static str,
 }
 
+pub(super) fn write_table_coord(
+    out: &mut impl Write,
+    names: &Names<'_>,
+    table: u64,
+    linked: bool,
+    labels: &[ExactLabel],
+) -> io::Result<()> {
+    if linked && let Some(link) = crate::display::linked_address(names.contract, table) {
+        write!(out, "{link}")?;
+    } else {
+        write!(out, "{table:#x}")?;
+    }
+    write_exact_labels(out, labels)
+}
+
+pub(super) fn write_exact_labels(
+    out: &mut impl Write,
+    labels: &[ExactLabel],
+) -> io::Result<()> {
+    for label in labels {
+        write!(out, " {} [{}]", crate::display::text_token(&label.name), label.provenance)?;
+    }
+    Ok(())
+}
+
 pub(super) fn exact_table_labels(index: &Index, names: &Names<'_>, base: u64) -> Vec<ExactLabel> {
     let mut labels = BTreeSet::new();
     for obj in index.objects.iter().filter(|o| o.base == base) {
@@ -638,6 +663,16 @@ struct TableEntryRow {
 }
 
 #[derive(Serialize)]
+struct UnretainedTablePlacement {
+    #[serde(flatten)]
+    placement: DispatchPlacement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word_addr: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<ExactLabel>,
+}
+
+#[derive(Serialize)]
 struct TableEntriesReport {
     query: &'static str,
     selector: String,
@@ -653,6 +688,14 @@ struct TableEntriesReport {
     truncated_presentation: bool,
     inventory_note: &'static str,
     entries: Vec<TableEntryRow>,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    total_unretained_placements: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unretained_next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    omitted_unretained_placements: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unretained_placements: Vec<UnretainedTablePlacement>,
 }
 
 pub(super) fn write_entries(
@@ -669,16 +712,23 @@ pub(super) fn write_entries(
     let functions = names.callee_view();
     let all_placements = collect_placements(index, names);
     let placement_cap = opts.cap(3);
+    let result_offset = opts.result_offset.unwrap_or(0);
+    let matches_selector = |table: u64, word_addr: Option<u64>| match selector {
+        Selector::Address(base) | Selector::Human(base, _) => table == base,
+        Selector::Symbol(extent) if extent.1 == 0 => table == extent.0,
+        Selector::Range(..) | Selector::Symbol(_) | Selector::Hardware(_) => {
+            range.contains(&u128::from(table))
+                || word_addr.is_some_and(|w| range.contains(&u128::from(w)))
+        }
+    };
     let mut rows = Vec::new();
+    let mut retained_keys = BTreeSet::new();
     for (table, slot_index, target) in index.slot_inventory() {
         let (byte_offset, word_addr) = word_geometry(step, table, slot_index);
-        let matches = match selector {
-            Selector::Address(base) | Selector::Human(base, _) => table == base,
-            Selector::Symbol(extent) if extent.1 == 0 => table == extent.0,
-            Selector::Range(..) | Selector::Symbol(_) | Selector::Hardware(_) => range.contains(&u128::from(table))
-                || word_addr.is_some_and(|w| range.contains(&u128::from(w))),
-        };
-        if !matches { continue; }
+        if let Some(off) = byte_offset {
+            retained_keys.insert((table, off, target));
+        }
+        if !matches_selector(table, word_addr) { continue; }
         let hits = byte_offset
             .and_then(|off| all_placements.get(&(table, off, target)))
             .cloned()
@@ -700,8 +750,41 @@ pub(super) fn write_entries(
             omitted_placements,
         });
     }
+    let unretained_limit = opts.result_limit.unwrap_or(if json { 100 } else { 20 });
+    let mut total_unretained_placements = 0usize;
+    let mut unretained_placements = Vec::new();
+    let mut cached_labels: Option<(u64, Vec<ExactLabel>)> = None;
+    for (&(table, off, target), hits) in &all_placements {
+        if retained_keys.contains(&(table, off, target)) { continue; }
+        let word_addr = table.checked_add_signed(off);
+        if !matches_selector(table, word_addr) { continue; }
+        let group_start = total_unretained_placements;
+        total_unretained_placements = total_unretained_placements.saturating_add(hits.len());
+        if unretained_placements.len() >= unretained_limit { continue; }
+        let skip = result_offset.saturating_sub(group_start);
+        if skip >= hits.len() { continue; }
+        let take = unretained_limit.saturating_sub(unretained_placements.len());
+        let labels = match &cached_labels {
+            Some((prev, labels)) if *prev == table => labels,
+            _ => {
+                let fresh = exact_table_labels(index, names, table);
+                &cached_labels.insert((table, fresh)).1
+            }
+        };
+        for placement in hits.iter().skip(skip).take(take) {
+            unretained_placements.push(UnretainedTablePlacement {
+                placement: placement.clone(),
+                word_addr,
+                labels: labels.clone(),
+            });
+        }
+    }
+    let unretained_end = result_offset.saturating_add(unretained_placements.len());
+    let unretained_next_offset = (unretained_limit != 0 && unretained_end < total_unretained_placements)
+        .then_some(unretained_end);
+    let omitted_unretained_placements = total_unretained_placements.saturating_sub(unretained_placements.len());
+
     let total_entries = rows.len();
-    let result_offset = opts.result_offset.unwrap_or(0);
     let limit = if json { Some(opts.result_limit.unwrap_or(100)) } else { opts.result_limit };
     let mut entries = if result_offset >= total_entries {
         Vec::new()
@@ -714,7 +797,7 @@ pub(super) fn write_entries(
     let next_offset = (limit != Some(0) && end < total_entries).then_some(end);
     let omitted_entries = total_entries.saturating_sub(entries.len());
     let nested_omitted = entries.iter().any(|r| r.omitted_placements != 0);
-    let truncated_presentation = end < total_entries || nested_omitted;
+    let truncated_presentation = end < total_entries || nested_omitted || omitted_unretained_placements != 0;
     let inventory_note = "Retained immutable dispatch-slot inventory only (bounded: max 512 words per archived prefix, max 64 memberships per method). Missing entries do not prove absence; use `search-image --pointer` to scan raw image words. RTTI/symbol labels attach strictly to exact matching table bases.";
     if json {
         let report = TableEntriesReport {
@@ -729,6 +812,10 @@ pub(super) fn write_entries(
             truncated_presentation,
             inventory_note,
             entries,
+            total_unretained_placements,
+            unretained_next_offset,
+            omitted_unretained_placements,
+            unretained_placements,
         };
         crate::display::write_address_json(out, &report)?;
         return writeln!(out);
@@ -741,10 +828,8 @@ pub(super) fn write_entries(
         if last_table != Some(w.table) {
             last_table = Some(w.table);
             let linked = crate::dispatch::layout(&index.linked_dispatch, w.table).is_some();
-            write!(out, "  Table {}", names.address(w.table, linked))?;
-            for label in &w.labels {
-                write!(out, " {} [{}]", crate::display::text_token(&label.name), label.provenance)?;
-            }
+            write!(out, "  Table ")?;
+            write_table_coord(out, names, w.table, linked, &w.labels)?;
             writeln!(out)?;
         }
         let target_label = FnName(names, functions.get(w.target), w.target);
@@ -769,6 +854,34 @@ pub(super) fn write_entries(
     }
     if omitted_entries != 0 {
         writeln!(out, "  … {omitted_entries} table entry(ies) omitted (adjust --limit / --result-offset)")?;
+    }
+    if !unretained_placements.is_empty() || omitted_unretained_placements != 0 {
+        writeln!(out, "  Corroborated dispatch placements outside retained slot inventory ({total_unretained_placements} witness(es); NOT retained immutable table words — run --indirect-tables or search-image --pointer):")?;
+        let mut last_unretained = None;
+        for row in &unretained_placements {
+            let p = &row.placement;
+            if last_unretained != Some(p.table) {
+                last_unretained = Some(p.table);
+                write!(out, "    Table ")?;
+                write_table_coord(out, names, p.table, p.linked, &row.labels)?;
+                writeln!(out)?;
+            }
+            let target_label = FnName(names, functions.get(p.target), p.target);
+            let owner = FnName(names, functions.get(p.owner), p.owner);
+            let src = p.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+            write!(out, "      slot ({})", crate::display::Offset(p.slot_offset.into()))?;
+            if let Some(addr) = row.word_addr { write!(out, " word={addr:#x}")?; }
+            write!(out, " -> {target_label} via {owner} at {src}")?;
+            if let Some(bb) = p.block { write!(out, " bb{bb}")?; }
+            write!(out, " ({})", if p.linked { "linked table" } else { "writer" })?;
+            if !p.writer_conditions.is_empty() { write!(out, " [writer: {}]", p.writer_conditions)?; }
+            if !p.site_conditions.is_empty() { write!(out, " [site: {}]", p.site_conditions)?; }
+            if let Some(boot) = p.boot_memory { write!(out, " [boot_memory={boot:?}]")?; }
+            writeln!(out)?;
+        }
+        if omitted_unretained_placements != 0 {
+            writeln!(out, "    … {omitted_unretained_placements} unretained placement(s) omitted (adjust --limit / --result-offset)")?;
+        }
     }
     Ok(())
 }

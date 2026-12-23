@@ -95,6 +95,7 @@ Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX --global-struct|--who-touches|--xrefs SELECTOR (--pe|--elf|--real|--n64) PATH [--base HEX]
        custom-ir query INDEX --refs-from FUNC --preview (--pe|--elf|--real|--n64) PATH [--base HEX]
        custom-ir query INDEX (--pe|--elf|--real|--n64) PATH --literals PATTERN [--encoding all|utf8|utf16le|utf16be] [--ignore-case] [--scope readonly|initial] [--referenced] [--limit N] [--result-offset N] [--format text|json]
+       custom-ir query INDEX (--pe|--elf|--real|--n64) PATH --batch [--keep-going] [--batch-format text|jsonl]  (stdin lines may pass --literals ...)
        custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
        custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
        custom-ir query INDEX --layout SELECTOR [--trace FILE [--trace-base HEX] [--snapshot FILE]]

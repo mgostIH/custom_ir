@@ -260,6 +260,10 @@ impl CliArgs {
                         res.preview.conflicts.join("; ")
                     );
                 }
+            } else {
+                eprintln!(
+                    "warning: eval --write-overlay wrote no site notes (no inspected bytes or decoded output recorded)"
+                );
             }
         }
         Ok(result)

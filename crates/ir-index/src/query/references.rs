@@ -663,7 +663,7 @@ impl Index {
             for (f, reference) in possible { render(out, f, reference)?; }
         }
         if omitted_non_exact != 0 {
-            writeln!(out, "  ({omitted_non_exact} non-exact reference(s) omitted by --exact-only)")?;
+            writeln!(out, "  ({omitted_non_exact} non-exact reference(s) omitted by --exact-only; corroborated dispatch placements are listed separately)")?;
         }
         if omitted != 0 {
             writeln!(out, "  ... plus {omitted} possible wrapping/unbounded strided overlaps (pass --all-witnesses to list all)")?;
@@ -673,14 +673,12 @@ impl Index {
                 writeln!(out, "Retained dispatch-table memberships (immutable word claims, exact-base labels only):")?;
                 for m in &nav.table_memberships {
                     let linked = crate::dispatch::layout(&self.linked_dispatch, m.table).is_some();
-                    write!(out, "  table={} slot[{}]", names.address(m.table, linked), m.slot_index)?;
+                    write!(out, "  table=")?;
+                    super::tables::write_table_coord(out, names, m.table, linked, &m.labels)?;
+                    write!(out, " slot[{}]", m.slot_index)?;
                     if let Some(off) = m.byte_offset { write!(out, " ({})", Offset(off.into()))?; }
                     if let Some(word) = m.word_addr { write!(out, " word={word:#x}")?; }
-                    write!(out, " -> {}", names.pc(m.target, linked))?;
-                    for label in &m.labels {
-                        write!(out, " {} [{}]", crate::display::text_token(&label.name), label.provenance)?;
-                    }
-                    writeln!(out)?;
+                    writeln!(out, " -> {}", names.pc(m.target, linked))?;
                 }
             }
             if !nav.corroborated_placements.is_empty() {

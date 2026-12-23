@@ -973,6 +973,7 @@ pub(crate) fn search_bound(
         if lit.initial_only { flags.push("initial-only"); }
         if lit.terminated { flags.push("nul-terminated"); }
         if lit.truncated { flags.push("truncated"); }
+        if lit.text.is_none() && lit.encoding != "bytes" { flags.push("non-printable/invalid"); }
         write!(out, "  {:#x}..{:#x} ({}, {}B, section={:?}", lit.literal_start, lit.literal_end, lit.encoding, lit.byte_len, lit.section)
             .map_err(|e| e.to_string())?;
         if !flags.is_empty() {

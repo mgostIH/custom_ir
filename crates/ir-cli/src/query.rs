@@ -127,7 +127,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         Some(parse(flags)?)
     };
     if image.is_set() && let Some(ParsedLine::Query(_, wants_image)) = &single && !wants_image {
-        return Err("guest image flags require --global-struct, --who-touches, --xrefs, or --refs-from".into());
+        return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, or --literals".into());
     }
     let image = image.load()?;
     let index = open(&source, cache.as_deref())?;
@@ -236,6 +236,9 @@ fn parse_literals_flags(flags: Vec<String>) -> Result<(crate::search_image::Sear
                 let v = iter.next().ok_or("--result-offset requires a decimal offset")?;
                 let parsed = v.parse::<usize>().map_err(|_| "--result-offset expects a nonnegative decimal offset")?;
                 if offset.replace(parsed).is_some() { return Err("repeated --result-offset".into()); }
+            }
+            other if matches!(other, "--pe" | "--elf" | "--real" | "--n64") => {
+                return Err(format!("pass {other} PATH on the outer query command line (not inside --batch stdin) with --literals"));
             }
             other => return Err(format!("unsupported option {other} with --literals")),
         }

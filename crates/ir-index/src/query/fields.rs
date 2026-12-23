@@ -1064,4 +1064,141 @@ mod tests {
         assert!(bare_err.contains("0x5000/ctx0"), "{bare_err}");
         Ok(())
     }
+
+    #[test]
+    fn unretained_table_placements_stay_separate_from_slot_inventory() -> Result<(), Box<dyn std::error::Error>> {
+        let mut caller = PublishedSummary::fixture();
+        caller.edit_identity().entry = Pc(0, 0x6000);
+        caller.edit_identity().name = "caller".into();
+        caller.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+
+        let make_site = |block, src, slot_off, target| {
+            let mut site = IndirectRecord {
+                block: Some(block),
+                source: Some(Pc(0, src)),
+                kind: SiteKind::ComputedCall,
+                origin: crate::SiteOrigin::Field,
+                completeness: Completeness::Corroborated,
+                location: None,
+                reason: None,
+                targets: vec![Pc(0, target)],
+                evidence: crate::IndirectEvidence::default(),
+            };
+            site.evidence.slot = Some(DispatchSlot { offset: slot_off, vptr: Some(0) });
+            site.evidence.writers.push(crate::FieldWriter {
+                function: Pc(0, 0x4000),
+                source: Some(Pc(0, 0x4010)),
+                block: 0,
+                instruction: 0,
+                base: 0x9000 + slot_off as u64,
+                stride: 0,
+                count: Some(1),
+                target: Pc(0, target),
+                parameter: None,
+                conditions: crate::CodePtrConditions::default(),
+            });
+            site
+        };
+        caller.edit_joined().indirect_sites = Some(vec![
+            make_site(1, 0x6010, 0x10, 0x5000),
+            make_site(2, 0x6020, 0x20, 0x5010),
+        ]);
+
+        let index = Index {
+            header: Header {
+                semantic_contract: SemanticContract::new(&"e".repeat(40), "x86", "win64", Default::default()),
+                ..Header::default()
+            },
+            functions: vec![caller.clone()],
+            objects: vec![
+                ObjectName { base: 0x8ff8, size: 0, name: "WrongPrev".into(), provenance: Some(ObjectProvenance::Rtti) },
+                ObjectName { base: 0x9000, size: 0, name: "PlayLayer".into(), provenance: Some(ObjectProvenance::Rtti) },
+            ],
+            ..Index::default()
+        };
+        let mut session = crate::WorkspaceSession::from_index(index);
+
+        let q = crate::QueryRequest::TableEntries {
+            selector: "0x9000".into(), limit: Some(1), result_offset: Some(0), witness_limit: Some(5),
+        }.validate()?;
+        let mut json_out = Vec::new();
+        session.execute(&q, true, &mut json_out)?;
+        let report: serde_json::Value = serde_json::from_slice(&json_out)?;
+        assert_eq!(report["total_entries"], 0);
+        assert_eq!(report["entries"].as_array().map(Vec::len), Some(0));
+        assert_eq!(report["total_unretained_placements"], 2);
+        assert_eq!(report["unretained_next_offset"], 1);
+        assert_eq!(report["omitted_unretained_placements"], 1);
+        assert_eq!(report["truncated_presentation"], true);
+        let row = &report["unretained_placements"][0];
+        assert_eq!(row["table"], 0x9000);
+        assert_eq!(row["slot_offset"], 0x10);
+        assert_eq!(row["word_addr"], 0x9010);
+        assert_eq!(row["labels"].as_array().map(Vec::len), Some(1));
+        assert_eq!(row["labels"][0]["name"], "PlayLayer");
+
+        // Page 2 advances the unretained lane and terminates cleanly.
+        let q_p2 = crate::QueryRequest::TableEntries {
+            selector: "0x9000".into(), limit: Some(1), result_offset: Some(1), witness_limit: Some(5),
+        }.validate()?;
+        let mut p2_out = Vec::new();
+        session.execute(&q_p2, true, &mut p2_out)?;
+        let p2: serde_json::Value = serde_json::from_slice(&p2_out)?;
+        assert_eq!(p2["unretained_placements"].as_array().map(Vec::len), Some(1));
+        assert_eq!(p2["unretained_placements"][0]["word_addr"], 0x9020);
+        assert!(p2.get("unretained_next_offset").is_none(), "{p2}");
+
+        // --limit 0 counts matches without returning rows.
+        let q_zero = crate::QueryRequest::TableEntries {
+            selector: "0x9000".into(), limit: Some(0), result_offset: Some(0), witness_limit: Some(5),
+        }.validate()?;
+        let mut zero_out = Vec::new();
+        session.execute(&q_zero, true, &mut zero_out)?;
+        let zero: serde_json::Value = serde_json::from_slice(&zero_out)?;
+        assert_eq!(zero["total_unretained_placements"], 2);
+        assert_eq!(zero["omitted_unretained_placements"], 2);
+        assert!(zero.get("unretained_placements").is_none(), "{zero}");
+        assert!(zero.get("unretained_next_offset").is_none(), "{zero}");
+
+        // Covering object with "(Phase)" must not suppress an exact overlay label "Phase".
+        let index_cov = Index {
+            header: Header {
+                semantic_contract: SemanticContract::new(&"e".repeat(40), "x86", "win64", Default::default()),
+                ..Header::default()
+            },
+            functions: vec![caller],
+            objects: vec![
+                ObjectName { base: 0x8ff8, size: 16, name: "Outer(Phase)".into(), provenance: None },
+            ],
+            ..Index::default()
+        };
+        let mut overlay = crate::overlay::Overlay::new(&"e".repeat(40))?;
+        overlay.globals.insert("0x9000".into(), crate::overlay::GlobalNote {
+            name: Some(crate::overlay::Stamped::new("Phase".into(), crate::overlay::OverlayProvenance::Analyst)),
+            ..Default::default()
+        });
+        let mut cov_session = crate::WorkspaceSession::from_index(index_cov);
+        let mut cov_buf = Vec::new();
+        cov_session.execute_bound(
+            &q, crate::QueryPresentation { overlay: Some(&overlay), ..Default::default() }, &mut cov_buf,
+        )?;
+        let cov_text = String::from_utf8(cov_buf)?;
+        assert!(cov_text.contains("Table 0x9000 Phase [overlay]"), "{cov_text}");
+        assert!(!cov_text.contains("Outer(Phase)"), "{cov_text}");
+        let mut unlabeled_buf = Vec::new();
+        cov_session.execute_bound(&q, crate::QueryPresentation::default(), &mut unlabeled_buf)?;
+        let unlabeled_text = String::from_utf8(unlabeled_buf)?;
+        assert!(unlabeled_text.contains("Table 0x9000\n"), "{unlabeled_text}");
+        assert!(!unlabeled_text.contains("Outer(Phase)"), "{unlabeled_text}");
+
+        let mut text_out = Vec::new();
+        session.execute(&q, false, &mut text_out)?;
+        let text = String::from_utf8(text_out)?;
+        assert!(text.contains("(0 retained word(s))"), "{text}");
+        assert!(text.contains("outside retained slot inventory"), "{text}");
+        assert!(text.contains("Table 0x9000 PlayLayer [RTTI]"), "{text}");
+        assert!(!text.contains("PlayLayer PlayLayer"), "{text}");
+        assert!(!text.contains("WrongPrev"), "{text}");
+        Ok(())
+    }
 }
