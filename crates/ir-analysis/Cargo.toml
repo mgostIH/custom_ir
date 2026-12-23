@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
-arch-x86 = { path = "../lifters/arch-x86" }
 ir-core = { path = "../ir-core" }
 ir-passes = { path = "../ir-passes" }
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -14,6 +13,7 @@ serde_json = "1.0"
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
 arch-mips = { path = "../lifters/arch-mips" }
+arch-x86 = { path = "../lifters/arch-x86" }
 gba-image = { path = "../gba-image" }
 ir-eval = { path = "../ir-eval" }
 

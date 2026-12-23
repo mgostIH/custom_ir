@@ -17,7 +17,7 @@ pub struct LinkLoans(BTreeMap<(Address, RegId), Borrow>);
 
 /// Supplemental exit verdicts only. Slot ownership and preservation never
 /// cross the catalog boundary.
-pub type LoanReturns = BTreeMap<BlockId, Result<MachineReturn, &'static str>>;
+pub type LoanReturns = BTreeMap<BlockId, Result<MachineReturn, ReturnRejection>>;
 
 impl LinkLoans {
     pub fn record(&mut self, entry: Address, f: &Function, abi: &Abi<'_>) {
@@ -112,7 +112,7 @@ impl LinkLoans {
         let frame = self.recover(f, abi, context)?;
         let mut exits: LoanReturns = frame.machine_returns.into_iter().map(|(id, ret)| (id, Ok(ret))).collect();
         for (id, reason) in frame.return_rejections {
-            if matches!(reason, "unknown_borrower" | "borrower_overlap" | "borrower_bounds" | "borrower_live" | "borrower_depth") {
+            if reason.is_borrower() {
                 exits.insert(id, Err(reason));
             }
         }
@@ -121,32 +121,32 @@ impl LinkLoans {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check(&self, f: &Function, abi: &Abi<'_>, values: &Values, term: &Term, continuation: BlockId,
-        reg: RegId, offset: i64, floor: i64, slot: Interval, budget: &mut usize) -> Result<(), &'static str>
+        reg: RegId, offset: i64, floor: i64, slot: Interval, budget: &mut usize) -> Result<(), ReturnRejection>
     {
-        let mut callee = crate::extract::destination(term).ok_or("unknown_borrower")?;
+        let mut callee = crate::extract::destination(term).ok_or(ReturnRejection::UnknownBorrower)?;
         let word = abi.pointer_displacement.word_width(abi.pointer_width);
         for _ in 0..4 {
             match self.0.get(&(callee,reg)).copied() {
                 Some(Borrow::Forward(next)) => callee = next,
                 Some(Borrow::Bytes { min, end }) => {
-                    let start = checked_coordinate(offset, min, word).ok_or("borrower_bounds")?;
-                    let end = checked_coordinate(offset, end, word).ok_or("borrower_bounds")?;
+                    let start = checked_coordinate(offset, min, word).ok_or(ReturnRejection::BorrowerBounds)?;
+                    let end = checked_coordinate(offset, end, word).ok_or(ReturnRejection::BorrowerBounds)?;
                     let overlaps = start < slot.end() && end > slot.start();
                     #[cfg(test)]
                     let overlaps = overlaps && !oracle_tests::ignoring(oracle_tests::Mutant::BorrowOverlap);
-                    if overlaps { return Err("borrower_overlap"); }
-                    if offset < floor || offset >= slot.end().max(0) || start < floor || end > 0 { return Err("borrower_bounds"); }
-                    if !killed(f,abi,values,continuation,reg,budget) { return Err("borrower_live"); }
+                    if overlaps { return Err(ReturnRejection::BorrowerOverlap); }
+                    if offset < floor || offset >= slot.end().max(0) || start < floor || end > 0 { return Err(ReturnRejection::BorrowerBounds); }
+                    if !killed(f,abi,values,continuation,reg,budget) { return Err(ReturnRejection::BorrowerLive); }
                     return Ok(());
                 }
                 None => {
                     #[cfg(test)]
                     if oracle_tests::ignoring(oracle_tests::Mutant::MissingBorrower) { return Ok(()); }
-                    return Err("unknown_borrower");
+                    return Err(ReturnRejection::UnknownBorrower);
                 }
             }
         }
-        Err("borrower_depth")
+        Err(ReturnRejection::BorrowerDepth)
     }
 }
 

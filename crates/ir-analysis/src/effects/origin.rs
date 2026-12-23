@@ -238,14 +238,7 @@ pub(super) fn note_loss(result: Result<Origins, UnknownCause>, loss: &mut CauseS
     }).ok()
 }
 
-pub(super) fn mask(width: Width) -> u64 {
-    u64::MAX >> (64 - width.bits())
-}
-
-pub(super) fn signed(width: Width, value: u64) -> i64 {
-    let shift = 64 - width.bits();
-    ((value << shift) as i64) >> shift
-}
+pub(super) use crate::memory::{mask, signed};
 
 pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {

@@ -7,7 +7,7 @@ use ir_core::{
     provenance::Site,
 };
 
-use super::{Frame, token::Capture};
+use super::{Frame, ReturnRejection, token::Capture};
 
 /// The indirect L1 exit transfers to the ABI's actual entry return address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,7 +190,7 @@ impl<'a> Flow<'a> {
 
     // Follow only value-preserving edges from this exit. A hazard in
     // another branch, or on an unrelated load, is not a rejection cause.
-    fn obstruction(&self, root: Id, captures: &BTreeMap<Site, Capture>) -> Option<(&'static str, Site)> {
+    fn obstruction(&self, root: Id, captures: &BTreeMap<Site, Capture>) -> Option<(ReturnRejection, Site)> {
         if captures.is_empty() { return None; }
         let mut pending = vec![root];
         let mut seen = BTreeSet::new();
@@ -307,7 +307,7 @@ pub(super) fn classify(
     if register_demand.saturating_mul(f.blocks.len()) > MAX_REGISTER_FLOW {
         for (i, b) in f.blocks.iter().enumerate() {
             if matches!(b.term, Term::IndirectJump { .. }) {
-                frame.return_rejections.insert(BlockId(i as u32), "register_flow_limit");
+                frame.return_rejections.insert(BlockId(i as u32), ReturnRejection::RegisterFlowLimit);
             }
         }
         return;
@@ -511,20 +511,20 @@ pub(super) fn classify(
             let mut reject = |fallback| {
                 if let Some((reason, site)) = flow.obstruction(root, captures) {
                     let seed = match reason {
-                        "pointer_store_before_load" => "pointer_store",
-                        "branch_condition_before_load" => "branch_condition",
-                        "argument_conflict" | "call_argument_above_spill" => "call_argument",
-                        "floor_above_slot" => "call_frame",
-                        _ => reason,
+                        ReturnRejection::PointerStoreBeforeLoad => ReturnRejection::PointerStore,
+                        ReturnRejection::BranchConditionBeforeLoad => ReturnRejection::BranchCondition,
+                        ReturnRejection::ArgumentConflict | ReturnRejection::CallArgumentAboveSpill => ReturnRejection::CallArgument,
+                        ReturnRejection::FloorAboveSlot => ReturnRejection::CallFrame,
+                        other => other,
                     };
                     frame.return_causes.insert(block, (seed, site));
                     reason
-                } else if fallback == "escaping_return_slot" && let Some((seed, site)) = frame.return_escape {
+                } else if fallback == ReturnRejection::EscapingReturnSlot && let Some((seed, site)) = frame.return_escape {
                     // A rejected cookie or strict-memory contract has no
                     // supplemental walk. Report its actual failed premise,
                     // not an invented path from a publication to this load.
                     frame.return_causes.insert(block, (seed, site));
-                    if seed == "return_value" { "result_escape" } else { seed }
+                    if seed == ReturnRejection::ReturnValue { ReturnRejection::ResultEscape } else { seed }
                 } else { fallback }
             };
             let matched = match abi.return_address {
@@ -534,11 +534,11 @@ pub(super) fn classify(
                     #[cfg(test)]
                     let wrong_exit_sp = wrong_exit_sp && !super::oracle_tests::ignoring(super::oracle_tests::Mutant::ExitSp);
                     let failure = if context.is_some_and(|c| c != fixed) || flow.imm(mode, Width::B32) != Some(u64::from(fixed.0)) {
-                        Some("wrong_context")
-                    } else if flow.width(target) != abi.pointer_width { Some("unsupported_width") }
-                    else if stack_at_exit[n].is_none() { Some("sp_lost") }
-                    else if wrong_exit_sp { Some("wrong_exit_sp") }
-                    else if !tokens[root].is(Entry::ReturnSlot) { Some(reject(frame.return_slot_rejection.unwrap_or("no_web"))) }
+                        Some(ReturnRejection::WrongContext)
+                    } else if flow.width(target) != abi.pointer_width { Some(ReturnRejection::UnsupportedWidth) }
+                    else if stack_at_exit[n].is_none() { Some(ReturnRejection::StackPointerLost) }
+                    else if wrong_exit_sp { Some(ReturnRejection::WrongExitSp) }
+                    else if !tokens[root].is(Entry::ReturnSlot) { Some(reject(frame.return_slot_rejection.unwrap_or(ReturnRejection::NoWeb))) }
                     else { None };
                     if let Some(reason) = failure { frame.return_rejections.insert(block, reason); }
                     failure.is_none().then_some(None)
@@ -546,10 +546,10 @@ pub(super) fn classify(
                 ReturnAddress::Link { reg, contexts } => {
                     if !contexts.iter().any(|&c| context.is_none_or(|source| source == c)
                         && flow.imm(mode, Width::B32) == Some(u64::from(c.0))) {
-                        frame.return_rejections.insert(block, "wrong_context");
+                        frame.return_rejections.insert(block, ReturnRejection::WrongContext);
                         None
                     } else if flow.width(target) != abi.pointer_width {
-                        frame.return_rejections.insert(block, "unsupported_width");
+                        frame.return_rejections.insert(block, ReturnRejection::UnsupportedWidth);
                         None
                     } else { tokens[root].is(Entry::Register(reg)).then_some(None) }
                 }
@@ -584,9 +584,9 @@ pub(super) fn classify(
                     fixed_complete = false;
                     if link.is_some() {
                         let failure = if matches!(abi.return_address, ReturnAddress::Interwork { .. })
-                            && interwork.is_none() && fixed.is_none() { "invalid_interwork_target" }
-                        else if stack_at_exit[n].is_none() { "sp_lost" }
-                        else { "no_entry_link_provenance" };
+                            && interwork.is_none() && fixed.is_none() { ReturnRejection::InvalidInterworkTarget }
+                        else if stack_at_exit[n].is_none() { ReturnRejection::StackPointerLost }
+                        else { ReturnRejection::NoEntryLinkProvenance };
                         frame.return_rejections.entry(block).or_insert_with(|| reject(failure));
                     }
                 }
@@ -603,7 +603,7 @@ pub(super) fn classify(
     }
     if !fixed_complete {
         for &block in frame.fixed_returns.keys() {
-            frame.return_rejections.insert(block, "incomplete_fixed_mode");
+            frame.return_rejections.insert(block, ReturnRejection::IncompleteFixedMode);
         }
         frame.fixed_returns.clear();
     }

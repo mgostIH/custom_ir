@@ -21,7 +21,7 @@ mod progression_tests;
 mod tests;
 
 pub use address::{MAX_LOAD_DEPTH, FreshSite, Link, MemoryRegion, RegionBase, Slot, SlotBase, Stride};
-pub use delegation::{summarize_region, summarize_region_with_variants, summarize_variant};
+pub use delegation::{summarize_canonical_region_with_variants, summarize_region, summarize_region_with_variants, summarize_variant};
 pub use local::{ImportedEffects, Variants, proved_variant};
 pub use summarize::{Budget, summarize, summarize_detached, summarize_with_memory};
 pub use summary::{

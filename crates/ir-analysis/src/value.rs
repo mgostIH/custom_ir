@@ -14,12 +14,16 @@ mod returns;
 mod tests;
 
 pub use analysis::ValueAnalysis;
-pub(crate) use driver::WORK_BUDGET_EXHAUSTED;
+pub use driver::ValueError;
 pub(crate) use analysis::stored_value;
 pub use inputs::{analyze, analyze_owned, analyze_call_registers, analyze_with_entry_stack_alignment, analyze_with_plain_ram_cell, PlainRamCell};
+#[cfg(test)]
+pub(crate) use inputs::analyze_verified_with_image;
 pub(crate) use inputs::{
-    analyze_frame_registers, analyze_invocation, analyze_registers, analyze_verified_with_image, before_register_write,
-    CallFacts, has_private_spills, Preserves, private_reloads, Returns, SpillFacts,
+    analyze_frame_registers, analyze_frame_registers_cfg, analyze_invocation, analyze_owned_typed,
+    analyze_registers, analyze_registers_cfg,
+    analyze_verified_with_image_cfg, before_register_write, CallFacts, has_private_spills,
+    Preserves, private_reloads, Returns, SpillFacts,
 };
 pub use returns::ReturnValues;
 pub(crate) use returns::return_values;

@@ -103,7 +103,7 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                 evidence.field("edge", (edge.site, edge.folded_call, &edge.wire));
             }
             for (block, verdict) in bounded_returns.get(&a).into_iter().flatten() {
-                evidence.field("link-loan", (block, verdict.as_ref().map(|ret| ret.scratch)));
+                evidence.field("link-loan", (block, verdict.as_ref().map(|ret| ret.scratch).map_err(|r| r.as_str())));
             }
             specialization.field("demand", (a, demands[i].candidate()));
             for key in demands[i].requests() {

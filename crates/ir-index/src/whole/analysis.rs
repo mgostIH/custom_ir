@@ -245,8 +245,9 @@ impl Context<'_, '_, '_, '_> {
                     through[i].iter().map(move |(block, targets)| ((a, *block), targets.clone()))
                 }).collect(),
             };
-            let records = effects::summarize_region_with_variants(fs, &analysis, abi, &*imports, Some(footprint_variants),
-                &transfers, sources, delegation)
+            let canonical = module::CanonicalBodies::try_from_region(resident).map_err(|error| error.to_string())?;
+            let records = effects::summarize_canonical_region_with_variants(canonical, &analysis, abi, &*imports, Some(footprint_variants),
+                &transfers, delegation)
                 .and_then(|mut region| {
                 let mut records = record::summarize(fs, sources, &analysis, &region, abi, |a| catalog[indices[&a]].analysis.authority)?;
                 let effects = &mut region.effects;

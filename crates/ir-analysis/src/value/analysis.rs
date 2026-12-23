@@ -59,7 +59,7 @@ pub(super) struct Users {
 }
 
 impl Users {
-    pub(super) fn new(f: &Function, budget: &mut Budget) -> Result<Self, String> {
+    pub(super) fn new(f: &Function, budget: &mut Budget) -> Result<Self, super::ValueError> {
         let reads = || f.blocks.iter().enumerate().flat_map(|(block, b)| {
             b.insts.iter().enumerate().filter(|(_, i)| i.op.is_total_pure()).flat_map(move |(index, i)| {
                 i.args.iter().filter_map(move |arg| match arg {
@@ -309,7 +309,7 @@ impl ValueAnalysis {
         scratch: &mut Scratch,
         budget: &mut Budget,
         assumptions: Assumptions<'_, '_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::ValueError> {
         budget.spend(1)?;
         let State { values, registers, relations, preserves_entry_sp, current_cell } = state;
         let mut track = !scratch.relations.exhausted();
@@ -447,7 +447,7 @@ impl ValueAnalysis {
         incoming: Incoming<'_>,
         work: &mut RelationWork,
         budget: &mut Budget,
-    ) -> Result<Changed, String> {
+    ) -> Result<Changed, super::ValueError> {
         let Incoming {
             state,
             guard,

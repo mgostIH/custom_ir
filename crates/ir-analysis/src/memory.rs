@@ -7,6 +7,10 @@ pub use global::{GlobalFootprint, GlobalRegion, GlobalSpan};
 
 // Only coordinate arithmetic is shared. The frame, reload and freshness
 // solvers decide independently which definitions and effects are admissible.
+pub(crate) fn mask(width: Width) -> u64 {
+    u64::MAX >> (64 - width.bits())
+}
+
 pub(crate) fn signed(width: Width, bits: u64) -> i64 {
     let shift = 64 - width.bits();
     ((bits << shift) as i64) >> shift

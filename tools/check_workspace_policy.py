@@ -36,6 +36,7 @@ DIRECT_NORMAL_ALLOWLIST = {
 # Query/report/index consumers must stay unconditionally free of SAT solvers and Cranelift JIT code.
 QUERY_ONLY_FORBIDDEN = frozenset({"ir-sat", "sat-smt", "sat-cdcl", "ir-cranelift"})
 FORBIDDEN_NORMAL_TRANSITIVE = {
+    "ir-analysis": frozenset({"arch-x86"}),
     "ir-image": frozenset({"ir-index", "ir-report", "ir-sat", "ir-cli", "ir-workbench"}),
     "ir-sat": frozenset({"ir-workbench"}),
     "ir-workbench": frozenset({"ir-cli", "ir-report"}),
@@ -799,6 +800,7 @@ def check_query_only_graphs(root: Path, present: set[str]) -> None:
         ("ir-mgba-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-gdb-adapter", ["--all-features"], QUERY_ONLY_FORBIDDEN, frozenset()),
         ("ir-sat", ["--all-features"], frozenset({"ir-workbench"}), frozenset()),
+        ("ir-analysis", ["--all-features"], frozenset({"arch-x86"}), frozenset()),
     )
     for crate, extra, forbidden_set, required_set in checks:
         if crate not in present:

@@ -64,18 +64,20 @@ impl PackedGraph {
     }
 
     pub(super) fn append_to(&self, g: &mut Graph, limit: usize) -> Result<usize, AnalysisError> {
-        let offset = super::reserve_nodes(g, self.count, limit)?;
-        let v = |n: Node| super::rebase(n, offset);
-        g.subtypes.extend(self.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
-        g.fields.extend(self.fields.iter().map(|&(a, f, b)| (v(a), f, v(b))));
-        g.requires.extend(self.requires.iter().map(|&(a, t)| (v(a), t)));
-        g.produces.extend(self.produces.iter().map(|&(a, t)| (v(a), t)));
-        g.tag_origins.extend(self.tag_origins.iter().map(|((n, c), w)| ((v(*n), *c), w.clone())));
-        g.field_origins.extend(self.field_origins.iter().map(|((a, f, b), w)| ((v(*a), *f, v(*b)), w.clone())));
-        g.affines.extend(self.affines.iter().map(|a| Affine { base: v(a.base), result: v(a.result), ..*a }));
-        g.extensions.extend(self.extensions.iter().map(|&(a, b, t)| (v(a), v(b), t)));
-        super::merge_transfers(&mut g.transfer_sites, &self.transfer_sites);
-        Ok(offset)
+        super::append_relations(
+            g,
+            self.count,
+            limit,
+            self.subtypes.iter(),
+            self.fields.iter(),
+            self.requires.iter(),
+            self.produces.iter(),
+            self.tag_origins.iter().map(|(k, w)| (k, w)),
+            self.field_origins.iter().map(|(k, w)| (k, w)),
+            self.extensions.iter(),
+            self.affines.iter(),
+            &self.transfer_sites,
+        )
     }
 }
 

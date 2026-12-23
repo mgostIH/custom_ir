@@ -419,20 +419,14 @@ pub struct MachineBody {
     pub registers: BTreeMap<RegId, Width>,
     pub calls: BTreeMap<BlockId, LiftedCall>,
     pub provenance: Arc<Provenance>,
+    ordinary_rets: BTreeSet<Site>,
 }
 
 impl MachineBody {
     /// An actual ordinary near RET, not a jump to a coincidentally equal PC
     /// and not RET imm16 (even with a zero immediate).
     pub fn ordinary_ret(&self, site: Site) -> bool {
-        self.provenance
-            .get(&site)
-            .and_then(|b| b.first())
-            .is_some_and(|s| {
-                s.bytes.last() == Some(&0xc3)
-                    && arch_x86::is_return_encoding(&s.bytes)
-                    && !(s.bytes.len() >= 3 && s.bytes[s.bytes.len() - 3] == 0xc2)
-            })
+        self.ordinary_rets.contains(&site)
     }
 }
 
@@ -595,6 +589,14 @@ impl Program {
         let verified = ir_passes::VerifiedBody::canonical(function, provenance)?;
         let original = Arc::new(crate::LiftedBody::decoded(entry, verified, windows, BTreeMap::new(), false).into_canonical());
         let provenance = original.shared_provenance();
+        let ordinary_rets = provenance
+            .iter()
+            .filter_map(|(&site, b)| {
+                b.first()
+                    .is_some_and(|s| lifter.is_ordinary_near_return(&s.bytes))
+                    .then_some(site)
+            })
+            .collect();
         Ok(Self {
             origin,
             machine,
@@ -613,6 +615,7 @@ impl Program {
                 registers: bank.into_iter().collect(),
                 calls,
                 provenance,
+                ordinary_rets,
             })),
         })
     }

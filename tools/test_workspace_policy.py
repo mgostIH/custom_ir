@@ -710,6 +710,7 @@ class DependencyAllowlistTests(unittest.TestCase):
 
     def test_protocol_image_and_workbench_forbid_upward_edges(self):
         for crate, bad_dep in (
+            ("ir-analysis", "arch-x86"),
             ("ir-protocol", "arch-x86"),
             ("ir-image", "ir-sat"),
             ("ir-image", "ir-index"),

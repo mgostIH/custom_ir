@@ -161,10 +161,7 @@ fn identity_rotation(amount: AbsVal, width: Width) -> bool {
                 .is_some_and(|(zero, _)| zero & (bits - 1) == bits - 1)
 }
 
-fn displacement(width: Width, value: u64) -> i64 {
-    let shift = 64 - width.bits();
-    ((value << shift) as i64) >> shift
-}
+use crate::memory::signed as displacement;
 
 fn bytes(start: u64, width: Width) -> Range<u128> {
     let start = u128::from(start);

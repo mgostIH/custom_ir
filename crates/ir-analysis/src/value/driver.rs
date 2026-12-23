@@ -19,20 +19,49 @@ pub(super) struct Budget(pub(super) usize);
 
 pub(crate) const WORK_BUDGET_EXHAUSTED: &str = "value analysis exceeds work budget";
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValueError {
+    WorkBudgetExhausted,
+    Other(String),
+}
+
+impl std::fmt::Display for ValueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WorkBudgetExhausted => f.write_str(WORK_BUDGET_EXHAUSTED),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<ValueError> for String {
+    fn from(error: ValueError) -> Self {
+        error.to_string()
+    }
+}
+
 impl Budget {
-    pub(super) fn spend(&mut self, work: usize) -> Result<(), String> {
+    pub(super) fn spend(&mut self, work: usize) -> Result<(), ValueError> {
         self.0 = self
             .0
             .checked_sub(work)
-            .ok_or(WORK_BUDGET_EXHAUSTED)?;
+            .ok_or(ValueError::WorkBudgetExhausted)?;
         Ok(())
     }
 }
 
-pub(super) fn analyze_bound(f: &Function, cfg: VerifiedCfg<'_>, assumptions: Assumptions<'_, '_>) -> Result<ValueAnalysis, String> {
+pub(super) fn analyze_bound_typed(
+    f: &Function,
+    cfg: VerifiedCfg<'_>,
+    assumptions: Assumptions<'_, '_>,
+) -> Result<ValueAnalysis, ValueError> {
     let mut budget = work_budget(f);
     budget.spend(cfg.dominance_work())?;
     run(f, cfg, &mut budget, assumptions, &[])
+}
+
+pub(super) fn analyze_bound(f: &Function, cfg: VerifiedCfg<'_>, assumptions: Assumptions<'_, '_>) -> Result<ValueAnalysis, String> {
+    analyze_bound_typed(f, cfg, assumptions).map_err(Into::into)
 }
 
 pub(super) fn analyze_verified_with(
@@ -70,13 +99,15 @@ pub(super) fn analyze_metered(
     assumptions: Assumptions<'_, '_>,
     blocked: &[bool],
 ) -> Result<ValueAnalysis, String> {
-    ir_core::verify::with_structural_cfg(f, budget, Budget::spend, |cfg, budget| run(f, cfg, budget, assumptions, blocked))?
+    ir_core::verify::with_structural_cfg(f, budget, |b, w| b.spend(w).map_err(Into::into), |cfg, budget| run(f, cfg, budget, assumptions, blocked))
+        .map_err(|e| e.to_string())?
+        .map_err(Into::into)
 }
 
 fn run(
     f: &Function, cfg: VerifiedCfg<'_>, budget: &mut Budget,
     assumptions: Assumptions<'_, '_>, blocked: &[bool],
-) -> Result<ValueAnalysis, String> {
+) -> Result<ValueAnalysis, ValueError> {
     let order: Vec<_> = cfg.reverse_postorder().iter().map(|id| id.0 as usize).collect();
     let mut rank = vec![0; order.len()];
     for (i, &id) in order.iter().enumerate() { rank[id] = i; }
@@ -228,7 +259,7 @@ pub(super) fn narrow(
     scratch: &mut Scratch,
     budget: &mut Budget,
     assumptions: Assumptions<'_, '_>,
-) -> Result<(), String> {
+) -> Result<(), ValueError> {
     // Collect every predecessor using the same snapshot. In particular, a later
     // backedge must not be missing when we replace a loop header's old facts.
     budget.spend(entries.len() + order.len())?;

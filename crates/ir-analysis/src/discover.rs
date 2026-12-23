@@ -775,16 +775,15 @@ fn discover_inner(
                     // A computed call's statically recovered targets (a constant, or words
                     // of a read-only table the value analysis bounds) are independent
                     // callees, discovered as entries, never local branches.
-                    let facts = analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified()));
+                    let facts = analysis.get_or_insert_with(|| value::analyze_owned_typed(linked.body.verified()));
                     let defs = definitions.get_or_insert_with(|| Definitions::new(linked.body.function()));
                     let sections = defs.sections(input.tails.local_tables, context, target, defs.local_table(context, target, abi.pointer_width).as_ref());
                     let found = match facts {
                         Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, &sections)),
-                        Err(message) => {
-                            let kind = if message == crate::value::WORK_BUDGET_EXHAUSTED {
-                                DiagnosticKind::ValueBudgetExceeded
-                            } else {
-                                DiagnosticKind::ValueAnalysisFailed(message.clone())
+                        Err(err) => {
+                            let kind = match err {
+                                value::ValueError::WorkBudgetExhausted => DiagnosticKind::ValueBudgetExceeded,
+                                value::ValueError::Other(message) => DiagnosticKind::ValueAnalysisFailed(message.clone()),
                             };
                             local.report(source, None, kind);
                             None
@@ -869,7 +868,7 @@ fn discover_inner(
         for block in jumps.iter().filter_map(|j| j.residual)
             .chain(result.graph.folded_calls.get(&entry).into_iter().flatten().map(|&(b, _)| b))
         {
-            if analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified())).as_ref()
+            if analysis.get_or_insert_with(|| value::analyze_owned_typed(linked.body.verified())).as_ref()
                 .is_ok_and(|facts| !facts.reachable(block)) {
                 result.graph.inactive_transfers.insert((entry, block));
             }
@@ -1142,7 +1141,7 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
 
 struct Recovered {
     linked: Linked,
-    analysis: Option<Result<value::ValueAnalysis, String>>,
+    analysis: Option<Result<value::ValueAnalysis, value::ValueError>>,
 }
 
 enum RecoverOutcome {
@@ -1540,7 +1539,7 @@ impl Local {
                     round.returns.push((site, source));
                     continue;
                 }
-                let facts = analysis.get_or_insert_with(|| value::analyze_owned(linked.body.verified()));
+                let facts = analysis.get_or_insert_with(|| value::analyze_owned_typed(linked.body.verified()));
                 let defs = definitions.get_or_insert_with(|| Definitions::new(linked.body.function()));
                 let mut exit = Exit {
                     location: site,
@@ -1614,11 +1613,10 @@ impl Local {
                             )?;
                         }
                     }
-                    Err(message) => {
-                        let kind = if message == crate::value::WORK_BUDGET_EXHAUSTED {
-                            DiagnosticKind::ValueBudgetExceeded
-                        } else {
-                            DiagnosticKind::ValueAnalysisFailed(message.clone())
+                    Err(err) => {
+                        let kind = match err {
+                            value::ValueError::WorkBudgetExhausted => DiagnosticKind::ValueBudgetExceeded,
+                            value::ValueError::Other(message) => DiagnosticKind::ValueAnalysisFailed(message.clone()),
                         };
                         round.issues.push((source, None, kind));
                     }

@@ -110,7 +110,7 @@ impl ValueAnalysis {
 
     pub(super) fn bind_edges(&mut self, f: &Function, cfg: ir_core::verified::VerifiedCfg<'_>,
         budget: &mut super::driver::Budget,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::ValueError> {
         self.edges.reserve(f.blocks.len());
         for (from, block) in f.blocks.iter().enumerate() {
             let mut row = [Arm::default(); 2];

@@ -155,7 +155,7 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
         let f = body(delta, written, advance, context)?;
         let frame = recover(&f, &SYSV)?;
         assert!(frame.machine_returns.is_empty(), "{f}");
-        assert_eq!(frame.return_rejections[&BlockId(0)], reason, "{f}");
+        assert_eq!(frame.return_rejections[&BlockId(0)].as_str(), reason, "{f}");
     }
     // The slot the call pushed is private under the frame contract: a store
     // through an unrelated pointer leaves it. Without that contract it may not.
@@ -183,11 +183,11 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
     assert_eq!(recover(&below, &SYSV)?.machine_returns.len(), 1, "{below}");
     let above = around_call("add %sp, 16:bv64", "sub %sp2, 24:bv64")?;
     assert!(recover(&above, &SYSV)?.machine_returns.is_empty(), "{above}");
-    assert_eq!(recover(&above, &SYSV)?.return_rejections[&BlockId(1)], "floor_above_slot");
+    assert_eq!(recover(&above, &SYSV)?.return_rejections[&BlockId(1)], ir_analysis::frame::ReturnRejection::FloorAboveSlot);
     let conflict = around_call("sub %sp, 40:bv64\nwrite_reg[7, bv64] %sp", "add %sp2, 32:bv64")?;
     let frame = recover(&conflict, &SYSV)?;
-    assert_eq!(frame.return_rejections[&BlockId(1)], "argument_conflict");
-    assert_eq!(frame.return_escape, Some(("call_argument", ir_core::provenance::Site::Term(BlockId(0)))));
+    assert_eq!(frame.return_rejections[&BlockId(1)], ir_analysis::frame::ReturnRejection::ArgumentConflict);
+    assert_eq!(frame.return_escape, Some((ir_analysis::frame::ReturnRejection::CallArgument, ir_core::provenance::Site::Term(BlockId(0)))));
     Ok(())
 }
 

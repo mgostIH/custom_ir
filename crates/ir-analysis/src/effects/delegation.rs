@@ -3,7 +3,7 @@
 use super::address::{MemoryRegion, RegionBase};
 use super::local::{Call, Callee, ImportedEffects, Imports, Variants};
 use super::origin::{Location, signed};
-use super::summarize::{Budget, Run, summarize_impl};
+use super::summarize::{Budget, Run, summarize_impl, summarize_verified_impl};
 use super::summary::{
     AccessPath, DelegationLimits, Effects, GroundedAccess, MAX_RANGE_USES, ParameterAccess, Place, RangeUse,
     RegionEffects, Transfers, Truncation,
@@ -49,7 +49,23 @@ pub fn summarize_region_with_variants(
     sources: &dyn crate::body::BodyTable<Provenance>,
     limits: DelegationLimits,
 ) -> Result<RegionEffects, String> {
-    region(functions, analysis, abi, Imports { generic: imports, variants }, transfers, sources, limits, true)
+    region(functions, analysis, abi, Imports { generic: imports, variants }, transfers, sources, limits, true, false)
+}
+
+/// Like [`summarize_region_with_variants`], reusing the [`crate::module::CanonicalBodies`]
+/// verification witness so already-verified canonical IR is not re-verified.
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_canonical_region_with_variants(
+    resident: crate::module::CanonicalBodies<'_>,
+    analysis: &Analysis,
+    abi: &Abi<'_>,
+    imports: &ImportedEffects,
+    variants: Option<&Variants>,
+    transfers: &Transfers,
+    limits: DelegationLimits,
+) -> Result<RegionEffects, String> {
+    let table = resident.region();
+    region(table, analysis, abi, Imports { generic: imports, variants }, transfers, table, limits, true, true)
 }
 
 /// The summary of the one function in `functions` as later regions import it:
@@ -67,7 +83,7 @@ pub fn summarize_variant(
     limits: DelegationLimits,
 ) -> Result<Effects, String> {
     let imports = Imports { generic: imports, variants };
-    let mut summarized = region(functions, analysis, abi, imports, &Transfers::default(), sources, limits, false)?.effects;
+    let mut summarized = region(functions, analysis, abi, imports, &Transfers::default(), sources, limits, false, false)?.effects;
     match (summarized.pop_first(), summarized.is_empty()) {
         (Some((_, effects)), true) => Ok(effects.for_import()),
         (Some(_) | None, _) => Err("a variant summarizes exactly one function".into()),
@@ -84,9 +100,13 @@ fn region(
     sources: &dyn crate::body::BodyTable<Provenance>,
     limits: DelegationLimits,
     grounded: bool,
+    already_verified: bool,
 ) -> Result<RegionEffects, String> {
-    let Run { mut effects, calls, components, component } =
-        summarize_impl(functions, analysis, abi, Some(imports), transfers, Some(sources), MemoryContract::Normal)?;
+    let Run { mut effects, calls, components, component } = if already_verified {
+        summarize_verified_impl(functions, analysis, abi, Some(imports), transfers, Some(sources), MemoryContract::Normal)?
+    } else {
+        summarize_impl(functions, analysis, abi, Some(imports), transfers, Some(sources), MemoryContract::Normal)?
+    };
     let imported = |predicate: fn(&Effects) -> bool| calls.iter().flatten()
         .any(|call| matches!(call.callee, Callee::Imported(addr, key) if predicate(imports.of(addr, key))));
     let has_leaf = effects.values().any(|e| !e.parameter_accesses.is_empty())

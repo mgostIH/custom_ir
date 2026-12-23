@@ -142,14 +142,7 @@ struct Affine {
     literal: bool,
 }
 
-fn mask(width: Width) -> u64 {
-    u64::MAX >> (64 - width.bits())
-}
-
-fn signed(width: Width, bits: u64) -> i64 {
-    let shift = 64 - width.bits();
-    ((bits << shift) as i64) >> shift
-}
+use crate::memory::{mask, signed};
 
 impl Affine {
     fn literal(bits: &Bits) -> Option<Self> {

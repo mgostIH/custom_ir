@@ -2,7 +2,7 @@
 //! observer after the load (including an ABI result) still sees the frame.
 use super::*;
 
-type Cause = (&'static str, Site);
+type Cause = (ReturnRejection, Site);
 // None means the implicit stack word at entry; Some is a checked spill.
 pub(super) type Capture = Result<Option<Site>, Cause>;
 
@@ -53,7 +53,7 @@ pub(super) fn captures(
         // subsequent reload can bypass it. Start invalid until that write;
         // it does not revoke a pointer published earlier.
         let mut states = vec![None; f.blocks.len()];
-        states[0] = Some(State { published: None, killed: save.map(|s| ("no_entry_link_provenance", s)) });
+        states[0] = Some(State { published: None, killed: save.map(|s| (ReturnRejection::NoEntryLinkProvenance, s)) });
         let mut pending = VecDeque::from([BlockId(0)]);
         let mut reads = BTreeMap::new();
         while let Some(id) = pending.pop_front() {
@@ -69,8 +69,8 @@ pub(super) fn captures(
                     continue;
                 }
                 if matches!(inst.op, Op::DeviceWrite(..) | Op::DeviceRead(..) | Op::Barrier(_) | Op::Trap(_)) {
-                    state.killed.get_or_insert(("opaque_effect", site));
-                    state.published.get_or_insert(("opaque_effect", site));
+                    state.killed.get_or_insert((ReturnRejection::OpaqueEffect, site));
+                    state.published.get_or_insert((ReturnRejection::OpaqueEffect, site));
                     continue;
                 }
                 let (Op::WriteMem(access) | Op::ReadMem(access)) = inst.op else { continue };
@@ -87,10 +87,10 @@ pub(super) fn captures(
                 }
                 if let Some(off) = displacement {
                     if Span::scalar(off, access.width.bits()).overlaps(Span::scalar(offset, width.bits()), word) {
-                        state.killed.get_or_insert(("overlap", site));
+                        state.killed.get_or_insert((ReturnRejection::Overlap, site));
                     }
                 } else if addr.stack_derived() {
-                    state.killed.get_or_insert(("stack_unknown", site));
+                    state.killed.get_or_insert((ReturnRejection::StackUnknown, site));
                 } else {
                     // The publishing store itself is through an unrelated
                     // pointer only if no earlier escape reached it. Fixed
@@ -100,15 +100,15 @@ pub(super) fn captures(
                 if exposure.checked_cookie == Some(site) { continue; }
                 let payload = operand(values, &inst.args[1]);
                 if matches!(payload, Fact::CanaryXor(_)) {
-                    state.killed.get_or_insert(("non_entry_canary", site));
+                    state.killed.get_or_insert((ReturnRejection::NonEntryCanary, site));
                 } else if payload.stack_derived() {
-                    state.published.get_or_insert(("pointer_store_before_load", site));
+                    state.published.get_or_insert((ReturnRejection::PointerStoreBeforeLoad, site));
                 }
             }
             let site = Site::Term(id);
             let hazard = exposure.term_hazards.get(&id).copied();
-            if hazard == Some("branch_condition") {
-                state.published.get_or_insert(("branch_condition_before_load", site));
+            if hazard == Some(ReturnRejection::BranchCondition) {
+                state.published.get_or_insert((ReturnRejection::BranchConditionBeforeLoad, site));
             }
             if let Term::Call { continuation, .. } = &block.term {
                 state.alias();
@@ -117,7 +117,7 @@ pub(super) fn captures(
                 if let Some(reason) = hazard {
                     state.killed.get_or_insert((reason, site));
                 } else if floor.is_none_or(|floor| floor > offset) {
-                    state.killed.get_or_insert((if floor.is_some() { "floor_above_slot" } else { "sp_lost" }, site));
+                    state.killed.get_or_insert((if floor.is_some() { ReturnRejection::FloorAboveSlot } else { ReturnRejection::StackPointerLost }, site));
                 }
                 let start = exposure.arguments.partition_point(|&(block, ..)| block < id);
                 for &(_, reg, arg) in exposure.arguments[start..].iter().take_while(|&&(block, ..)| block == id) {
@@ -130,9 +130,9 @@ pub(super) fn captures(
                     let failure = if let Some(proof) = loans {
                         proof.check(f, abi, values, &block.term, continuation.block, reg, arg,
                             floor.expect("checked floor"), interval, &mut budget).err()
-                    } else if save.is_none() { Some("argument_conflict") }
-                    else if arg >= interval.end() { Some("call_argument_above_spill") }
-                    else { Some("argument_conflict") };
+                    } else if save.is_none() { Some(ReturnRejection::ArgumentConflict) }
+                    else if arg >= interval.end() { Some(ReturnRejection::CallArgumentAboveSpill) }
+                    else { Some(ReturnRejection::ArgumentConflict) };
                     if let Some(reason) = failure { state.killed = Some((reason, site)); }
                 }
             }

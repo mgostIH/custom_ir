@@ -329,7 +329,7 @@ pub fn summarize_with_memory(
     abi: &Abi<'_>,
     memory: MemoryContract,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_impl(functions, analysis, abi, None, &Transfers::default(), None, memory)
+    summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, None), false)
         .map(|run| run.effects)
 }
 
@@ -338,7 +338,7 @@ pub fn summarize_with_memory(
 pub fn summarize_detached(
     functions: &dyn crate::body::BodyTable<Function>, analysis: &Analysis, abi: &Abi<'_>, memory: MemoryContract, detached: Address,
 ) -> Result<BTreeMap<Address, Effects>, String> {
-    summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, Some(detached)))
+    summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, Some(detached)), false)
         .map(|run| run.effects)
 }
 
@@ -358,9 +358,23 @@ pub(super) fn summarize_impl<'a>(
     sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     memory: MemoryContract,
 ) -> Result<Run<'a>, String> {
-    summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None))
+    summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None), false)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn summarize_verified_impl<'a>(
+    functions: &dyn crate::body::BodyTable<Function>,
+    analysis: &'a Analysis,
+    abi: &Abi<'_>,
+    imports: Option<Imports<'_>>,
+    transfers: &Transfers,
+    sources: Option<&dyn crate::body::BodyTable<Provenance>>,
+    memory: MemoryContract,
+) -> Result<Run<'a>, String> {
+    summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None), true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn summarize_bodies<'a>(
     functions: &dyn crate::body::BodyTable<Function>,
     analysis: &'a Analysis,
@@ -369,6 +383,7 @@ fn summarize_bodies<'a>(
     transfers: &Transfers,
     sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     (memory, detached): (MemoryContract, Option<Address>),
+    already_verified: bool,
 ) -> Result<Run<'a>, String> {
     let keep_origins = imports.is_none();
     let may_project = !analysis.declared_noreturn.is_empty() || imports.is_some_and(Imports::has_pruned_footprints);
@@ -378,8 +393,10 @@ fn summarize_bodies<'a>(
     let indices: BTreeMap<_, _> = functions.keys().copied().enumerate()
         .filter_map(|(i, key)| (Some(key) != detached).then_some((key, i))).collect();
     let mut budget = Budget(MAX_WORK);
-    for (&key, f) in functions {
-        ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
+    if !already_verified {
+        for (&key, f) in functions {
+            ir_core::verify::verify(f).map_err(|e| format!("{key:?}: {e}"))?;
+        }
     }
     // Callees before their callers along static calls, so a walk reads what
     // a finished resident callee returns. Any order is sound: a callee not

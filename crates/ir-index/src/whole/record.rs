@@ -756,18 +756,38 @@ pub(super) fn summarize(
                 return_encodings.push(crate::summary::ReturnSiteRecord {
                     pc,
                     link_bit,
-                    rejection: reason.map(str::to_owned),
+                    rejection: reason.map(|r| r.as_str().to_owned()),
                 });
-                if let Some(reason) = reason { let _ = write!(line, " return-reject {reason}"); }
+                if let Some(reason) = reason { let _ = write!(line, " return-reject {}", reason.as_str()); }
                 else if let Some(bit) = link_bit { let _ = write!(line, " conditional_link_bit={}", u8::from(bit)); }
                 if let Some((seed, point)) = frame.return_causes.get(&block).copied().or_else(||
-                    matches!(reason, Some("escaping_return_slot" | "argument_conflict" | "floor_above_slot"))
-                        .then_some(frame.return_escape).flatten()) {
+                    matches!(
+                        reason,
+                        Some(
+                            ir_analysis::frame::ReturnRejection::EscapingReturnSlot
+                                | ir_analysis::frame::ReturnRejection::ArgumentConflict
+                                | ir_analysis::frame::ReturnRejection::FloorAboveSlot
+                        )
+                    )
+                    .then_some(frame.return_escape)
+                    .flatten())
+                {
                     let id = match point { Site::Inst(id, _) | Site::Term(id) => id };
-                    let _ = write!(line, " seed={seed} bb{}", id.0);
+                    let _ = write!(line, " seed={} bb{}", seed.as_str(), id.0);
                     if let Some(pc) = source(sources, entry, point) { let _ = write!(line, " pc={pc}"); }
                 }
-                if frame.realigned_fallback && matches!(reason, Some("no_web" | "overlap" | "escaping_return_slot" | "argument_conflict" | "floor_above_slot")) {
+                if frame.realigned_fallback
+                    && matches!(
+                        reason,
+                        Some(
+                            ir_analysis::frame::ReturnRejection::NoWeb
+                                | ir_analysis::frame::ReturnRejection::Overlap
+                                | ir_analysis::frame::ReturnRejection::EscapingReturnSlot
+                                | ir_analysis::frame::ReturnRejection::ArgumentConflict
+                                | ir_analysis::frame::ReturnRejection::FloorAboveSlot
+                        )
+                    )
+                {
                     line.push_str(" realigned_fallback");
                 }
                 diagnostics.push(line);

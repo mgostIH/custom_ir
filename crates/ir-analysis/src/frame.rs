@@ -21,6 +21,104 @@ mod oracle_tests;
 pub use returns::MachineReturn;
 pub use webs::ScopedSlot;
 
+/// Typed internal reason for refusing or deferring a machine-return proof.
+/// String spellings are preserved verbatim at persistence and display boundaries.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ReturnRejection {
+    WrongContext,
+    UnsupportedWidth,
+    StackPointerLost,
+    WrongExitSp,
+    NoWeb,
+    EscapingReturnSlot,
+    Overlap,
+    ArgumentConflict,
+    FloorAboveSlot,
+    NoEntryLinkProvenance,
+    InvalidInterworkTarget,
+    IncompleteFixedMode,
+    RegisterFlowLimit,
+    PointerStore,
+    PointerStoreBeforeLoad,
+    BranchCondition,
+    BranchConditionBeforeLoad,
+    CallArgument,
+    CallArgumentAboveSpill,
+    CallFrame,
+    CallTarget,
+    JumpTarget,
+    ReturnValue,
+    ResultEscape,
+    TrapOrBarrier,
+    OpaqueEffect,
+    StackUnknown,
+    UnknownStore,
+    NonEntryCanary,
+    UnknownBorrower,
+    BorrowerOverlap,
+    BorrowerBounds,
+    BorrowerLive,
+    BorrowerDepth,
+}
+
+impl ReturnRejection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WrongContext => "wrong_context",
+            Self::UnsupportedWidth => "unsupported_width",
+            Self::StackPointerLost => "sp_lost",
+            Self::WrongExitSp => "wrong_exit_sp",
+            Self::NoWeb => "no_web",
+            Self::EscapingReturnSlot => "escaping_return_slot",
+            Self::Overlap => "overlap",
+            Self::ArgumentConflict => "argument_conflict",
+            Self::FloorAboveSlot => "floor_above_slot",
+            Self::NoEntryLinkProvenance => "no_entry_link_provenance",
+            Self::InvalidInterworkTarget => "invalid_interwork_target",
+            Self::IncompleteFixedMode => "incomplete_fixed_mode",
+            Self::RegisterFlowLimit => "register_flow_limit",
+            Self::PointerStore => "pointer_store",
+            Self::PointerStoreBeforeLoad => "pointer_store_before_load",
+            Self::BranchCondition => "branch_condition",
+            Self::BranchConditionBeforeLoad => "branch_condition_before_load",
+            Self::CallArgument => "call_argument",
+            Self::CallArgumentAboveSpill => "call_argument_above_spill",
+            Self::CallFrame => "call_frame",
+            Self::CallTarget => "call_target",
+            Self::JumpTarget => "jump_target",
+            Self::ReturnValue => "return_value",
+            Self::ResultEscape => "result_escape",
+            Self::TrapOrBarrier => "trap_or_barrier",
+            Self::OpaqueEffect => "opaque_effect",
+            Self::StackUnknown => "stack_unknown",
+            Self::UnknownStore => "unknown_store",
+            Self::NonEntryCanary => "non_entry_canary",
+            Self::UnknownBorrower => "unknown_borrower",
+            Self::BorrowerOverlap => "borrower_overlap",
+            Self::BorrowerBounds => "borrower_bounds",
+            Self::BorrowerLive => "borrower_live",
+            Self::BorrowerDepth => "borrower_depth",
+        }
+    }
+
+    pub const fn is_borrower(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownBorrower
+                | Self::BorrowerOverlap
+                | Self::BorrowerBounds
+                | Self::BorrowerLive
+                | Self::BorrowerDepth
+        )
+    }
+}
+
+impl std::fmt::Display for ReturnRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// ABI isolation assumptions used for prologue spills and incoming home space.
 pub const PROLOGUE_SPILL_CONTRACT: &str = "conforming callees do not clobber the caller's prologue \
     return-address or callee-saved spill slots, or the return address its call pushed, through an unrelated lower-local pointer; \
@@ -223,41 +321,43 @@ pub enum FrameRefusalReason {
 }
 
 impl FrameRefusalReason {
-    fn from_rejection(reason: &'static str) -> Self {
+    fn from_rejection(reason: ReturnRejection) -> Self {
         match reason {
-            "wrong_context" => Self::WrongContext,
-            "unsupported_width" => Self::UnsupportedWidth,
-            "sp_lost" => Self::StackPointerLost,
-            "wrong_exit_sp" => Self::WrongExitSp,
-            "no_web" => Self::NoWeb,
-            "escaping_return_slot" => Self::EscapingReturnSlot,
-            "overlap" => Self::Overlap,
-            "argument_conflict" => Self::ArgumentConflict,
-            "floor_above_slot" => Self::FloorAboveSlot,
-            "no_entry_link_provenance" => Self::NoEntryLinkProvenance,
-            "invalid_interwork_target" => Self::InvalidInterworkTarget,
-            "incomplete_fixed_mode" => Self::IncompleteFixedMode,
-            "pointer_store" => Self::PointerStore,
-            "pointer_store_before_load" => Self::PointerStoreBeforeLoad,
-            "branch_condition" => Self::BranchCondition,
-            "branch_condition_before_load" => Self::BranchConditionBeforeLoad,
-            "call_argument" => Self::CallArgument,
-            "call_argument_above_spill" => Self::CallArgumentAboveSpill,
-            "call_frame" => Self::CallFrame,
-            "call_target" => Self::CallTarget,
-            "jump_target" => Self::JumpTarget,
-            "result_escape" => Self::ResultEscape,
-            "trap_or_barrier" => Self::TrapOrBarrier,
-            "opaque_effect" => Self::OpaqueEffect,
-            "stack_unknown" => Self::StackUnknown,
-            "unknown_store" => Self::UnknownStore,
-            "non_entry_canary" => Self::NonEntryCanary,
-            "unknown_borrower" => Self::UnknownBorrower,
-            "borrower_overlap" => Self::BorrowerOverlap,
-            "borrower_bounds" => Self::BorrowerBounds,
-            "borrower_live" => Self::BorrowerLive,
-            "borrower_depth" => Self::BorrowerDepth,
-            code => Self::UnrecognizedRejection(code),
+            ReturnRejection::WrongContext => Self::WrongContext,
+            ReturnRejection::UnsupportedWidth => Self::UnsupportedWidth,
+            ReturnRejection::StackPointerLost => Self::StackPointerLost,
+            ReturnRejection::WrongExitSp => Self::WrongExitSp,
+            ReturnRejection::NoWeb => Self::NoWeb,
+            ReturnRejection::EscapingReturnSlot => Self::EscapingReturnSlot,
+            ReturnRejection::Overlap => Self::Overlap,
+            ReturnRejection::ArgumentConflict => Self::ArgumentConflict,
+            ReturnRejection::FloorAboveSlot => Self::FloorAboveSlot,
+            ReturnRejection::NoEntryLinkProvenance => Self::NoEntryLinkProvenance,
+            ReturnRejection::InvalidInterworkTarget => Self::InvalidInterworkTarget,
+            ReturnRejection::IncompleteFixedMode => Self::IncompleteFixedMode,
+            ReturnRejection::PointerStore => Self::PointerStore,
+            ReturnRejection::PointerStoreBeforeLoad => Self::PointerStoreBeforeLoad,
+            ReturnRejection::BranchCondition => Self::BranchCondition,
+            ReturnRejection::BranchConditionBeforeLoad => Self::BranchConditionBeforeLoad,
+            ReturnRejection::CallArgument => Self::CallArgument,
+            ReturnRejection::CallArgumentAboveSpill => Self::CallArgumentAboveSpill,
+            ReturnRejection::CallFrame => Self::CallFrame,
+            ReturnRejection::CallTarget => Self::CallTarget,
+            ReturnRejection::JumpTarget => Self::JumpTarget,
+            ReturnRejection::ResultEscape => Self::ResultEscape,
+            ReturnRejection::TrapOrBarrier => Self::TrapOrBarrier,
+            ReturnRejection::OpaqueEffect => Self::OpaqueEffect,
+            ReturnRejection::StackUnknown => Self::StackUnknown,
+            ReturnRejection::UnknownStore => Self::UnknownStore,
+            ReturnRejection::NonEntryCanary => Self::NonEntryCanary,
+            ReturnRejection::UnknownBorrower => Self::UnknownBorrower,
+            ReturnRejection::BorrowerOverlap => Self::BorrowerOverlap,
+            ReturnRejection::BorrowerBounds => Self::BorrowerBounds,
+            ReturnRejection::BorrowerLive => Self::BorrowerLive,
+            ReturnRejection::BorrowerDepth => Self::BorrowerDepth,
+            other @ (ReturnRejection::RegisterFlowLimit | ReturnRejection::ReturnValue) => {
+                Self::UnrecognizedRejection(other.as_str())
+            }
         }
     }
 }
@@ -299,11 +399,11 @@ pub struct Frame {
     /// Proofs for indirect terminators, without rewriting the executable IR.
     pub machine_returns: BTreeMap<BlockId, MachineReturn>,
     /// First failed token predicate, not evidence of a return encoding.
-    pub return_rejections: BTreeMap<BlockId, &'static str>,
-    pub return_escape: Option<(&'static str, Site)>,
+    pub return_rejections: BTreeMap<BlockId, ReturnRejection>,
+    pub return_escape: Option<(ReturnRejection, Site)>,
     /// A reaching obstruction for the load actually feeding this exit.
-    pub return_causes: BTreeMap<BlockId, (&'static str, Site)>,
-    return_slot_rejection: Option<&'static str>,
+    pub return_causes: BTreeMap<BlockId, (ReturnRejection, Site)>,
+    return_slot_rejection: Option<ReturnRejection>,
     pub realigned_fallback: bool,
     /// Alternate normal exits, conditional on the incoming interworking link bit.
     pub(crate) fixed_returns: BTreeMap<BlockId, bool>,
@@ -376,7 +476,7 @@ impl Frame {
             return ReturnVerdict::Open(FrameFrontier::ConditionalLinkBit(bit));
         }
         match self.return_rejections.get(&block).copied() {
-            Some("register_flow_limit") => ReturnVerdict::Open(FrameFrontier::RegisterFlowLimit),
+            Some(ReturnRejection::RegisterFlowLimit) => ReturnVerdict::Open(FrameFrontier::RegisterFlowLimit),
             Some(reason) => ReturnVerdict::Refused(FrameRefusalReason::from_rejection(reason)),
             None => ReturnVerdict::Open(FrameFrontier::NoClassification),
         }
@@ -1082,7 +1182,7 @@ struct Exposure {
     // First spill for diagnostics; one reachability seed per spill block.
     pointer_site: Option<Site>,
     pointer_blocks: Vec<BlockId>,
-    seed: Option<(&'static str, Site)>,
+    seed: Option<(ReturnRejection, Site)>,
     argument_site: Option<Site>,
     floor_site: Option<Site>,
     // Unknown ordinary stores may hit storage outside private local slots.
@@ -1093,7 +1193,7 @@ struct Exposure {
     floor: Option<i64>,
     // Exact entry-SP offsets published only as ABI call arguments (ABI-private only).
     arguments: Vec<(BlockId, RegId, i64)>,
-    term_hazards: BTreeMap<BlockId, &'static str>,
+    term_hazards: BTreeMap<BlockId, ReturnRejection>,
     checked_cookie: Option<Site>,
     // Calls made in entry coordinates are compared against every possible
     // realigned placement. Calls on the same aligned anchor have an exact floor.
@@ -1298,7 +1398,7 @@ impl Exposure {
         seen
     }
 
-    fn expose(&mut self, reason: &'static str, site: Site) {
+    fn expose(&mut self, reason: ReturnRejection, site: Site) {
         self.all = true;
         self.seed.get_or_insert((reason, site));
         if let Site::Term(block) = site {
@@ -1315,9 +1415,9 @@ impl Exposure {
                         let Site::Term(block) = site else { unreachable!() };
                         self.arguments.push((block, reg, offset));
                     }
-                    None => self.expose("call_argument", site),
+                    None => self.expose(ReturnRejection::CallArgument, site),
                 },
-                Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.expose("call_argument", site),
+                Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.expose(ReturnRejection::CallArgument, site),
                 _ => (),
             }
         }
@@ -1335,7 +1435,7 @@ impl Exposure {
             if floor > 0 { self.floor_site.get_or_insert(site); }
             self.floor = Some(self.floor.map_or(floor, |old| old.max(floor)));
         } else {
-            self.expose(if floor.is_none() { "sp_lost" } else { "call_frame" }, site);
+            self.expose(if floor.is_none() { ReturnRejection::StackPointerLost } else { ReturnRejection::CallFrame }, site);
         }
     }
 
@@ -1828,7 +1928,7 @@ fn recover_pass(
                     let terminal_trap = matches!(inst.op, Op::Trap(_))
                         && index + 1 == body.insts.len()
                         && matches!(body.term, Term::TrapExit(_));
-                    if !terminal_trap { exposure.expose("trap_or_barrier", site); }
+                    if !terminal_trap { exposure.expose(ReturnRejection::TrapOrBarrier, site); }
                     regs.clear();
                     continue;
                 }
@@ -1868,7 +1968,7 @@ fn recover_pass(
             if !write && address == Fact::StackUnknown {
                 exposure.observed = true;
             } else if matches!(address, Fact::StackUnknown | Fact::CanaryXor(_)) {
-                exposure.expose("stack_unknown", site);
+                exposure.expose(ReturnRejection::StackUnknown, site);
             } else if write && !canary_store && publishes(&inst.args[1]) {
                 let payload = operand(&values, &inst.args[1]);
                 if contract == FrameContract::AbiPrivateLocals && has_stack_return(abi)
@@ -1894,7 +1994,7 @@ fn recover_pass(
                 {
                     saved_sp = Some((off, site));
                 } else {
-                    exposure.expose(if matches!(payload, Fact::CanaryXor(_)) { "non_entry_canary" } else { "pointer_store" }, site);
+                    exposure.expose(if matches!(payload, Fact::CanaryXor(_)) { ReturnRejection::NonEntryCanary } else { ReturnRejection::PointerStore }, site);
                 }
             }
             if let Fact::Stack(address) = address && let Some(realigned) = address.realigned() {
@@ -1908,7 +2008,7 @@ fn recover_pass(
             }
             let offset = if let Fact::Stack(address) = address {
                 let offset = address.displacement(abi, contract);
-                if offset.is_none() { exposure.expose("stack_unknown", site); }
+                if offset.is_none() { exposure.expose(ReturnRejection::StackUnknown, site); }
                 offset
             } else {
                 None
@@ -1921,7 +2021,7 @@ fn recover_pass(
                         exposure.unknown_store = true;
                         frame.disjoint_writes.push(site);
                     } else {
-                        exposure.expose("unknown_store", site);
+                        exposure.expose(ReturnRejection::UnknownStore, site);
                     }
                 }
                 continue;
@@ -1952,7 +2052,7 @@ fn recover_pass(
             Term::Call {
                 context, target, ..
             } => {
-                if publishes(context) || publishes(target) { exposure.expose("call_target", term); }
+                if publishes(context) || publishes(target) { exposure.expose(ReturnRejection::CallTarget, term); }
                 let floor = call_stack_floor(&regs, abi, contract);
                 if block == 0 { frame.entry_call_contained = floor.is_some_and(|end| end <= 0); }
                 if contract == FrameContract::AbiPrivateLocals {
@@ -1972,7 +2072,7 @@ fn recover_pass(
                     }
                 } else {
                     if abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
-                        exposure.expose("call_argument", term);
+                        exposure.expose(ReturnRejection::CallArgument, term);
                     }
                 }
                 // A tail call replaces this activation, so its home area can
@@ -2000,14 +2100,14 @@ fn recover_pass(
             }
             Term::Return(args) => {
                 if args.iter().any(publishes) || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
-                    exposure.expose("return_value", term);
+                    exposure.expose(ReturnRejection::ReturnValue, term);
                 }
             }
             // Machine returns are represented by indirect jumps and expose ABI result registers.
             Term::IndirectJump { context, target } => {
-                if publishes(context) || publishes(target) { exposure.expose("jump_target", term); }
+                if publishes(context) || publishes(target) { exposure.expose(ReturnRejection::JumpTarget, term); }
                 else if abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
-                    exposure.expose("return_value", term);
+                    exposure.expose(ReturnRejection::ReturnValue, term);
                 }
                 if has_owned_home(abi, contract) {
                     let block = BlockId(block as u32);
@@ -2023,7 +2123,7 @@ fn recover_pass(
             Term::BranchIf { cond, yes, no } => {
                 // A terminal fault can flush registers for the trap callback,
                 // but cannot publish an address along the continuing path.
-                if publishes(cond) && !terminal_trap(f, yes) && !terminal_trap(f, no) { exposure.expose("branch_condition", term); }
+                if publishes(cond) && !terminal_trap(f, yes) && !terminal_trap(f, no) { exposure.expose(ReturnRejection::BranchCondition, term); }
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
@@ -2066,7 +2166,7 @@ fn recover_pass(
         if !(!exposure.observed && single_write && disjoint && above_floor && above_args
             && (!exposure.arguments.iter().any(|&(_, _, arg)| arg < canary_off)
                 || saves_entry_registers(f, abi, higher_locals))) {
-            exposure.expose("non_entry_canary", canary.store);
+            exposure.expose(ReturnRejection::NonEntryCanary, canary.store);
         } else {
             // Validate the cookie independently of whole-frame escape.
             // Any alias that could invalidate its cancellation before the
@@ -2075,7 +2175,7 @@ fn recover_pass(
         }
     }
     if let Some((off, site)) = saved_sp && !exposure.all && !private_saved_sp(f, abi, &frame, off, &exposure) {
-        exposure.expose("pointer_store", site);
+        exposure.expose(ReturnRejection::PointerStore, site);
     }
     if let Some(site) = exposure.pointer_site && !exposure.all {
         // A later unplaced store might use a reloaded and adjusted
@@ -2094,7 +2194,7 @@ fn recover_pass(
         let hazard = tail || frame.disjoint_writes.iter().any(reached)
             || f.blocks.iter().zip(&after).any(|(b, &seen)| seen && matches!(b.term, Term::Call { .. }));
         if hazard || !exposure.arguments.is_empty() {
-            exposure.expose("pointer_store", site);
+            exposure.expose(ReturnRejection::PointerStore, site);
         }
     }
     if !exposure.all && !exposure.observed && !loan_calls.is_empty() && abi.pointer_displacement == PointerDisplacement::Native {
@@ -2125,15 +2225,15 @@ fn recover_pass(
         && exposure.arguments.iter().all(|&(_, _, offset)| offset < 0 || offset >= pointer)).then_some((0, abi.pointer_width));
     if !exposure.arguments.is_empty() && local_spills.is_none() && home_spills.is_none() && return_slot.is_none() {
         exposure.all = true;
-        if let Some(site) = exposure.argument_site { exposure.seed.get_or_insert(("call_argument", site)); }
+        if let Some(site) = exposure.argument_site { exposure.seed.get_or_insert((ReturnRejection::CallArgument, site)); }
     }
     if stack_return {
-        frame.return_escape = exposure.seed.or_else(|| exposure.argument_site.map(|s| ("call_argument", s)))
-            .or_else(|| exposure.floor_site.map(|s| ("call_frame", s)));
-        frame.return_slot_rejection = if exposure.seed.is_some_and(|(reason, _)| reason == "call_argument") || !exposure.all && exposure.argument_site.is_some() {
-            Some("argument_conflict")
-        } else if exposure.all { Some("escaping_return_slot") }
-        else if exposure.floor_site.is_some() { Some("floor_above_slot") }
+        frame.return_escape = exposure.seed.or_else(|| exposure.argument_site.map(|s| (ReturnRejection::CallArgument, s)))
+            .or_else(|| exposure.floor_site.map(|s| (ReturnRejection::CallFrame, s)));
+        frame.return_slot_rejection = if exposure.seed.is_some_and(|(reason, _)| reason == ReturnRejection::CallArgument) || !exposure.all && exposure.argument_site.is_some() {
+            Some(ReturnRejection::ArgumentConflict)
+        } else if exposure.all { Some(ReturnRejection::EscapingReturnSlot) }
+        else if exposure.floor_site.is_some() { Some(ReturnRejection::FloorAboveSlot) }
         else { None };
     }
     for (key, slot) in &mut frame.slots {
@@ -2177,7 +2277,7 @@ fn recover_pass(
     }
     if stack_return && frame.return_slot_rejection.is_none()
         && frame.slots.get(&(0, abi.pointer_width)).is_some_and(|s| s.lifetime == SlotLifetime::Escaping) {
-        frame.return_slot_rejection = Some(if return_slot.is_some() { "overlap" } else { "escaping_return_slot" });
+        frame.return_slot_rejection = Some(if return_slot.is_some() { ReturnRejection::Overlap } else { ReturnRejection::EscapingReturnSlot });
     }
     frame.scoped = webs::split(f, &frame)?;
     // The callee of a tail call returns through the entry return slot: nothing

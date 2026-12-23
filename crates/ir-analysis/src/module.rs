@@ -4,7 +4,7 @@ use crate::{
     extract::{Interface, destination, extract, interfaces},
     frame,
     literal,
-    model::{Affine, Field, Graph, Inferred, Node, SketchFields},
+    model::{Affine, Claim, Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses},
     solve,
     specialization::{Counts, Key},
     timing::{KernelPhases, Timer},
@@ -77,38 +77,54 @@ fn reserve_nodes(g: &mut Graph, count: usize, limit: usize) -> Result<usize, Ana
     Ok(offset)
 }
 
-fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, AnalysisError> {
-    let offset = reserve_nodes(g, source.count, limit)?;
+#[allow(clippy::too_many_arguments)]
+fn append_relations<'a>(
+    g: &mut Graph,
+    count: usize,
+    limit: usize,
+    subtypes: impl Iterator<Item = &'a (Node, Node)>,
+    fields: impl Iterator<Item = &'a (Node, Field, Node)>,
+    requires: impl Iterator<Item = &'a (Node, Tag)>,
+    produces: impl Iterator<Item = &'a (Node, Tag)>,
+    tag_origins: impl Iterator<Item = (&'a (Node, Claim), &'a Witnesses)>,
+    field_origins: impl Iterator<Item = (&'a (Node, Field, Node), &'a Witnesses)>,
+    extensions: impl Iterator<Item = &'a (Node, Node, Tag)>,
+    affines: impl Iterator<Item = &'a Affine>,
+    transfer_sites: &'a crate::model::TransferSites,
+) -> Result<usize, AnalysisError> {
+    let offset = reserve_nodes(g, count, limit)?;
     let v = |n| rebase(n, offset);
-    g.subtypes
-        .extend(source.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
-    g.fields
-        .extend(source.fields.iter().map(|&(a, f, b)| (v(a), f, v(b))));
-    g.requires
-        .extend(source.requires.iter().map(|&(a, t)| (v(a), t)));
-    g.produces
-        .extend(source.produces.iter().map(|&(a, t)| (v(a), t)));
-    g.tag_origins.extend(
-        source
-            .tag_origins
-            .iter()
-            .map(|(&(n, c), w)| ((v(n), c), w.clone())),
-    );
-    g.field_origins.extend(
-        source
-            .field_origins
-            .iter()
-            .map(|(&(a, f, b), w)| ((v(a), f, v(b)), w.clone())),
-    );
-    g.extensions
-        .extend(source.extensions.iter().map(|&(a, b, t)| (v(a), v(b), t)));
-    g.affines.extend(source.affines.iter().map(|a| Affine {
+    g.subtypes.extend(subtypes.map(|&(a, b)| (v(a), v(b))));
+    g.fields.extend(fields.map(|&(a, f, b)| (v(a), f, v(b))));
+    g.requires.extend(requires.map(|&(a, t)| (v(a), t)));
+    g.produces.extend(produces.map(|&(a, t)| (v(a), t)));
+    g.tag_origins.extend(tag_origins.map(|(&(n, c), w)| ((v(n), c), w.clone())));
+    g.field_origins.extend(field_origins.map(|(&(a, f, b), w)| ((v(a), f, v(b)), w.clone())));
+    g.extensions.extend(extensions.map(|&(a, b, t)| (v(a), v(b), t)));
+    g.affines.extend(affines.map(|a| Affine {
         base: v(a.base),
         result: v(a.result),
         ..*a
     }));
-    merge_transfers(&mut g.transfer_sites, &source.transfer_sites);
+    merge_transfers(&mut g.transfer_sites, transfer_sites);
     Ok(offset)
+}
+
+fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, AnalysisError> {
+    append_relations(
+        g,
+        source.count,
+        limit,
+        source.subtypes.iter(),
+        source.fields.iter(),
+        source.requires.iter(),
+        source.produces.iter(),
+        source.tag_origins.iter(),
+        source.field_origins.iter(),
+        source.extensions.iter(),
+        source.affines.iter(),
+        &source.transfer_sites,
+    )
 }
 
 fn merge_transfers(target: &mut crate::model::TransferSites, source: &crate::model::TransferSites) {
@@ -458,21 +474,32 @@ struct Context<'a> {
     footprint_only: bool,
 }
 
-/// Borrow already verified functions and optional provenance without cloning IR.
+/// Borrow already verified functions, their CFG facts, and optional provenance without cloning IR.
 #[derive(Clone, Copy)]
-pub(crate) struct Bodies<'a>(&'a BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>);
+pub(crate) struct VerifiedBodyRef<'a> {
+    function: &'a Function,
+    cfg: ir_core::verified::VerifiedCfg<'a>,
+    provenance: Option<&'a Provenance>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Bodies<'a>(&'a BTreeMap<Address, VerifiedBodyRef<'a>>);
 
 impl<'a> Bodies<'a> {
     pub(crate) fn iter(self) -> impl Iterator<Item = (&'a Address, &'a Function)> {
-        self.0.iter().map(|(addr, (f, _))| (addr, *f))
+        self.0.iter().map(|(addr, body)| (addr, body.function))
     }
 
     pub(crate) fn get(self, addr: &Address) -> Option<&'a Function> {
-        self.0.get(addr).map(|(f, _)| *f)
+        self.0.get(addr).map(|body| body.function)
+    }
+
+    fn cfg(self, addr: &Address) -> ir_core::verified::VerifiedCfg<'a> {
+        self.0.get(addr).expect("resident function").cfg
     }
 
     fn provenance(self, addr: &Address) -> Option<&'a Provenance> {
-        self.0.get(addr).and_then(|(_, p)| *p)
+        self.0.get(addr).and_then(|body| body.provenance)
     }
 }
 
@@ -487,14 +514,23 @@ impl std::ops::Index<&Address> for Bodies<'_> {
 fn verify_borrowed_bodies<'a>(
     fs: &'a dyn crate::body::BodyTable<Function>,
     provenance: &'a dyn crate::body::BodyTable<Provenance>,
-    observation: &ir_passes::ObservationContract,
-) -> Result<BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>, AnalysisError> {
+    observation: &'a ir_passes::ObservationContract,
+) -> Result<BTreeMap<Address, (ir_core::verified::VerifiedFunction<'a>, Option<&'a Provenance>)>, AnalysisError> {
     let mut out = BTreeMap::new();
     for (addr, f) in fs {
-        ir_core::verified::VerifiedFunction::bind(f, observation.layout()).map_err(AnalysisError::Verification)?;
-        out.insert(*addr, (f, provenance.get(addr)));
+        let verified = ir_core::verified::VerifiedFunction::bind(f, observation.layout()).map_err(AnalysisError::Verification)?;
+        out.insert(*addr, (verified, provenance.get(addr)));
     }
     Ok(out)
+}
+
+fn body_refs<'a>(
+    verified: &'a BTreeMap<Address, (ir_core::verified::VerifiedFunction<'a>, Option<&'a Provenance>)>,
+) -> BTreeMap<Address, VerifiedBodyRef<'a>> {
+    verified
+        .iter()
+        .map(|(&addr, (v, p))| (addr, VerifiedBodyRef { function: v.function(), cfg: v.cfg(), provenance: *p }))
+        .collect()
 }
 
 /// Analyze raw functions, retaining verification and budget failures as typed errors.
@@ -506,7 +542,8 @@ pub fn analyze_with_error(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    let verified = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    let bodies = body_refs(&verified);
     analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, Context::default())
 }
 
@@ -516,7 +553,8 @@ pub fn analyze_observed(
     provenance: &dyn crate::body::BodyTable<Provenance>, frame: frame::FrameContract,
     observation: &ir_passes::ObservationContract,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance, observation)?;
+    let verified = verify_borrowed_bodies(fs, provenance, observation)?;
+    let bodies = body_refs(&verified);
     analyze_impl(Bodies(&bodies), abi, limit, frame, None, Context::default())
 }
 
@@ -550,7 +588,10 @@ pub(super) fn analyze_canonical<B: AsRef<CanonicalBody>>(
     require_no_replay_layout(bodies.values().map(AsRef::as_ref))?;
     let refs: BTreeMap<_, _> = bodies
         .iter()
-        .map(|(&addr, body)| (addr, (body.as_ref().function(), Some(body.as_ref().provenance()))))
+        .map(|(&addr, body)| {
+            let b = body.as_ref();
+            (addr, VerifiedBodyRef { function: b.function(), cfg: b.verified().cfg(), provenance: Some(b.provenance()) })
+        })
         .collect();
     analyze_impl(Bodies(&refs), abi, limit, frame_contract, image, Context::default())
 }
@@ -563,7 +604,10 @@ pub(super) fn analyze_for_report(
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
     require_no_replay_layout(fs.values().map(AsRef::as_ref))?;
-    let bodies = fs.iter().map(|(&a, b)| (a, (b.function(), Some(b.provenance())))).collect();
+    let bodies = fs
+        .iter()
+        .map(|(&a, b)| (a, VerifiedBodyRef { function: b.function(), cfg: b.verified().cfg(), provenance: Some(b.provenance()) }))
+        .collect();
     let mut times = AnalysisTimes::default();
     let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;
@@ -595,7 +639,8 @@ pub fn analyze_region(
     image: Option<&ReadOnlyImage<'_>>,
     region: Region<'_>,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    let verified = verify_borrowed_bodies(fs, provenance, &ir_passes::CANONICAL)?;
+    let bodies = body_refs(&verified);
     run_region(Bodies(&bodies), abi, limit, image, region)
 }
 
@@ -638,7 +683,7 @@ pub fn analyze_body_region(
     image: Option<&ReadOnlyImage<'_>>, region: Region<'_>,
 ) -> Result<Analysis, AnalysisError> {
     let bodies = resident.0.bodies.iter()
-        .map(|(&at, body)| (at, (body.function(), Some(body.provenance()))))
+        .map(|(&at, body)| (at, VerifiedBodyRef { function: body.function(), cfg: body.verified().cfg(), provenance: Some(body.provenance()) }))
         .collect();
     run_region(Bodies(&bodies), abi, limit, image, region)
 }
@@ -719,7 +764,12 @@ fn analyze_impl(
                         Ok(ret) => supplement_return(&mut frame, id, ret),
                         Err(reason) => {
                             if let Some(failure) = frame.return_rejections.get_mut(&id)
-                                && matches!(*failure, "argument_conflict" | "call_argument_above_spill") {
+                                && matches!(
+                                    *failure,
+                                    frame::ReturnRejection::ArgumentConflict
+                                        | frame::ReturnRejection::CallArgumentAboveSpill
+                                )
+                            {
                                 *failure = reason;
                             }
                         }
@@ -878,7 +928,7 @@ fn analyze_impl(
                         .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
                     let returns = KnownReturns { values:&result.return_values,tokens:&tokens[&addr] };
                     let calls = value::CallFacts { preserves:Some(&preserves),returns:Some(&returns) };
-                    let next = value::analyze_frame_registers(f,image,abi,None,frame,calls,value::SpillFacts::Origins)
+                    let next = value::analyze_frame_registers_cfg(f, fs.cfg(&addr), image, abi, None, frame, calls, value::SpillFacts::Origins)
                         .map(|ranges| value::return_values(f,&ranges,frame,abi,mode,value::RemainderBasis {
                             trust:value::RemainderTrust::DerivedFromBody,
                             evidence:value::RemainderEvidence::AbstractInterpretation,
@@ -920,25 +970,26 @@ fn analyze_impl(
                 values: &result.return_values, tokens: &tokens[&addr],
             };
             let calls = crate::value::CallFacts { preserves: Some(&preserves), returns: Some(&returns) };
+            let cfg = fs.cfg(&addr);
             let ranges = if let Some(g) = guard {
                 let entry = Some(g.key.entry());
                 if g.private_stack_values {
-                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
+                    crate::value::analyze_frame_registers_cfg(f, cfg, image, abi, entry, frame, calls,
                         crate::value::SpillFacts::GuardValues)
                 } else if footprint_only {
                     // An effect summary places a reloaded pointer where the generic one does.
-                    crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
+                    crate::value::analyze_frame_registers_cfg(f, cfg, image, abi, entry, frame, calls,
                         crate::value::SpillFacts::Origins)
                 } else {
-                    crate::value::analyze_registers(f, image, entry, calls)
+                    crate::value::analyze_registers_cfg(f, cfg, image, entry, calls)
                 }
             } else {
                 // This is the primary canonical view, regardless of optional
                 // specialization requests, builds or eviction. A range budget
                 // failure must not make a register-dependent precision loss fatal.
-                crate::value::analyze_frame_registers(f, image, abi, None, frame, calls,
+                crate::value::analyze_frame_registers_cfg(f, cfg, image, abi, None, frame, calls,
                     crate::value::SpillFacts::Origins)
-                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))
+                    .or_else(|_| crate::value::analyze_verified_with_image_cfg(f, cfg, image))
             }.map_err(AnalysisError::Internal)?;
             // A guarded body's returns hold only under its entry precondition. Elsewhere
             // export only under a closed returning-path proof: it validates the

@@ -531,7 +531,7 @@ fn tail_callee_can_follow_an_owned_home_pointer_to_the_return_word() -> Result<(
     let mut run = Executable::new(&tail)?.start(&[])?;
     while matches!(run.step(&mut ram)?,Step::Advanced(_)) {}
     assert_eq!(word(&ram,SP),0);
-    assert_eq!(recover(&f,abi)?.return_slot_rejection,Some("escaping_return_slot"));
+    assert_eq!(recover(&f,abi)?.return_slot_rejection,Some(ReturnRejection::EscapingReturnSlot));
     assert_eq!(weakened(&f,abi,Mutant::TailPublication)?.return_slot_rejection,None);
     Ok(())
 }
@@ -569,7 +569,7 @@ fn a_link_outside_the_private_spill_region_requires_a_borrower() -> Result<(), S
     assert_eq!(prologue_spills(&f, abi, &frame.slots).local_low, Some(-8));
     assert!(!frame.machine_returns.contains_key(&exit));
     let loans = LinkLoans::default();
-    assert_eq!(loans.classify(&f, abi, ContextId(0))?[&exit], Err("unknown_borrower"));
+    assert_eq!(loans.classify(&f, abi, ContextId(0))?[&exit], Err(ReturnRejection::UnknownBorrower));
     Ok(())
 }
 
@@ -807,7 +807,7 @@ fn forwarded_loans_require_every_body_and_no_capture() -> Result<(),String> {
                 }
             };
             assert_eq!(result.1 == token, expected.is_none());
-            assert_eq!(verdicts[&result.0].err(), expected);
+            assert_eq!(verdicts[&result.0].err().map(ReturnRejection::as_str), expected);
             if expected == Some("unknown_borrower") {
                 MUTANT.set(Some(Mutant::MissingBorrower));
                 let bad = loans.classify(&owner,abi,ContextId(0));
@@ -849,7 +849,7 @@ fn publication_is_ordered_against_the_return_load() -> Result<(), String> {
                 assert!(!frame.return_slot_intact && frame.scoped.is_empty() && frame.tail_ready.is_empty());
                 assert!(frame.slots.values().all(|s| s.lifetime == SlotLifetime::Escaping));
                 if !safe {
-                    assert_eq!(frame.return_rejections[&path.exit], "pointer_store_before_load");
+                    assert_eq!(frame.return_rejections[&path.exit], ReturnRejection::PointerStoreBeforeLoad);
                     assert!(weakened(&f, abi, Mutant::Reachability)?.machine_returns.contains_key(&path.exit));
                 }
             }
@@ -896,7 +896,7 @@ fn a_checked_cookie_does_not_publish_the_sibling_paths_pointer() -> Result<(),St
         let bad = execute(&code,abi,seed,true)?;
         assert!(good.machine_return() && !bad.machine_return());
         assert!(frame.machine_returns.contains_key(&good.exit));
-        assert_eq!(frame.return_rejections[&bad.exit], "pointer_store_before_load");
+        assert_eq!(frame.return_rejections[&bad.exit], ReturnRejection::PointerStoreBeforeLoad);
         assert!(frame.scoped.is_empty() && !frame.return_slot_intact);
     }
     Ok(())
@@ -922,7 +922,7 @@ fn publication_on_a_backedge_reaches_the_next_load() -> Result<(), String> {
         indirect_jump 0:bv32, %loaded }")?;
     let path = execute(&Executable::new(&f)?, abi, 0, false)?;
     assert!(!path.machine_return());
-    assert_eq!(recover(&f, abi)?.return_rejections[&path.exit], "pointer_store_before_load");
+    assert_eq!(recover(&f, abi)?.return_rejections[&path.exit], ReturnRejection::PointerStoreBeforeLoad);
     assert!(weakened(&f, abi, Mutant::Reachability)?.machine_returns.contains_key(&path.exit));
     Ok(())
 }
@@ -972,7 +972,7 @@ fn mmio_programming_cannot_be_treated_as_disjoint_after_publication() -> Result<
             }
         }
         let frame = recover(&f, abi)?;
-        assert_eq!(frame.return_rejections[&BlockId(0)], reason);
+        assert_eq!(frame.return_rejections[&BlockId(0)].as_str(), reason);
         if reason == "pointer_store_before_load" {
             assert!(weakened(&f, abi, Mutant::Reachability)?.machine_returns.contains_key(&BlockId(0)));
         }
@@ -1083,7 +1083,7 @@ fn interwork_result_escape_does_not_restore_an_unrelated_pop() -> Result<(), Str
             assert_eq!((pc, mode) == (target.pc, target.context), saved);
             assert_eq!(frame.machine_returns.contains_key(&block), saved);
             if !saved {
-                assert_eq!(frame.return_rejections[&block], "no_entry_link_provenance");
+                assert_eq!(frame.return_rejections[&block], ReturnRejection::NoEntryLinkProvenance);
                 assert!(weakened(&f, abi, Mutant::MissingLink)?.machine_returns.contains_key(&block));
             }
         }

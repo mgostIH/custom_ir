@@ -586,7 +586,7 @@ fn dominance_and_final_guards_share_the_value_budget() -> Result<(), String> {
     values.edges.clear();
     values.guards.clear();
     assert_eq!(values.bind_edges(&f, verified.cfg(), &mut Budget(2)).expect_err("guard work exceeds budget"),
-        "value analysis exceeds work budget");
+        super::ValueError::WorkBudgetExhausted);
     Ok(())
 }
 
@@ -614,7 +614,7 @@ fn narrowing_uses_the_same_work_budget() -> Result<(), String> {
             Assumptions::default(),
         )
         .expect_err("no budget remains for narrowing the edge"),
-        "value analysis exceeds work budget",
+        super::ValueError::WorkBudgetExhausted,
     );
     Ok(())
 }

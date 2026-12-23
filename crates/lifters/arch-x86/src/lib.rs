@@ -23,6 +23,12 @@ pub fn is_return_encoding(bytes: &[u8]) -> bool {
     inst.len() == bytes.len() && matches!(inst.code(), Code::Retnq | Code::Retnq_imm16)
 }
 
+fn is_ordinary_near_ret_encoding(bytes: &[u8]) -> bool {
+    bytes.last() == Some(&0xc3)
+        && is_return_encoding(bytes)
+        && !(bytes.len() >= 3 && bytes[bytes.len() - 3] == 0xc2)
+}
+
 /// Consecutive long-mode instruction starts from a trusted function entry.
 /// Stop on invalid encodings; do not resynchronize at a guessed destination.
 pub fn instruction_starts(bytes: &[u8], entry: u64) -> impl Iterator<Item = u64> + '_ {
@@ -110,6 +116,9 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 pub const UNDEFINED_RESULT: u32 = 1;
 
 impl Lifter for X86 {
+    fn is_ordinary_near_return(&self, bytes: &[u8]) -> bool {
+        is_ordinary_near_ret_encoding(bytes)
+    }
     fn register(&self, id: RegId) -> Option<RegDesc> {
         BANK.register(id)
     }
@@ -125,6 +134,10 @@ impl Lifter for AnalysisView {
             canonical_control_targets: self.canonical_control_targets,
             default_mxcsr: self.default_mxcsr,
         }
+    }
+
+    fn is_ordinary_near_return(&self, bytes: &[u8]) -> bool {
+        is_ordinary_near_ret_encoding(bytes)
     }
 
     fn register(&self, id: RegId) -> Option<RegDesc> {

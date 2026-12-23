@@ -77,7 +77,13 @@ pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
 }
 
 pub fn analyze_owned(body: &ir_core::verified::OwnedVerifiedFunction) -> Result<ValueAnalysis, String> {
-    super::driver::analyze_bound(body.function(), body.cfg(), Assumptions::default())
+    analyze_owned_typed(body).map_err(Into::into)
+}
+
+pub(crate) fn analyze_owned_typed(
+    body: &ir_core::verified::OwnedVerifiedFunction,
+) -> Result<ValueAnalysis, super::ValueError> {
+    super::driver::analyze_bound_typed(body.function(), body.cfg(), Assumptions::default())
 }
 
 /// Register values before control transfers, using only the supplied immutable
@@ -147,11 +153,20 @@ pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result
     analyze_verified_with(f, Assumptions { entry_sp: entry_sp.as_ref(), ..Assumptions::default() })
 }
 
+#[cfg(test)]
 pub(crate) fn analyze_verified_with_image(
     f: &Function,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<ValueAnalysis, String> {
     analyze_verified_with(f, Assumptions { image, ..Assumptions::default() })
+}
+
+pub(crate) fn analyze_verified_with_image_cfg(
+    f: &Function,
+    cfg: ir_core::verified::VerifiedCfg<'_>,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<ValueAnalysis, String> {
+    super::driver::analyze_bound(f, cfg, Assumptions { image, ..Assumptions::default() })
 }
 
 pub(crate) fn analyze_registers(
@@ -161,6 +176,20 @@ pub(crate) fn analyze_registers(
     calls: CallFacts<'_>,
 ) -> Result<ValueAnalysis, String> {
     analyze_invocation(f, image, entry_arg.as_slice(), calls)
+}
+
+pub(crate) fn analyze_registers_cfg(
+    f: &Function,
+    cfg: ir_core::verified::VerifiedCfg<'_>,
+    image: Option<&ReadOnlyImage<'_>>,
+    entry_arg: Option<(RegId, AbsVal)>,
+    calls: CallFacts<'_>,
+) -> Result<ValueAnalysis, String> {
+    super::driver::analyze_bound(
+        f,
+        cfg,
+        Assumptions { image, call_registers: Some(calls), entry_args: entry_arg.as_slice(), ..Assumptions::default() },
+    )
 }
 
 pub(crate) fn analyze_invocation(
@@ -227,15 +256,46 @@ pub(crate) fn analyze_frame_registers(
     calls: CallFacts<'_>,
     spills: SpillFacts,
 ) -> Result<ValueAnalysis, String> {
+    analyze_frame_registers_inner(f, None, image, abi, entry_arg, frame, calls, spills)
+}
+
+pub(crate) fn analyze_frame_registers_cfg(
+    f: &Function,
+    cfg: ir_core::verified::VerifiedCfg<'_>,
+    image: Option<&ReadOnlyImage<'_>>,
+    abi: &Abi<'_>,
+    entry_arg: Option<(RegId, AbsVal)>,
+    frame: &crate::frame::Frame,
+    calls: CallFacts<'_>,
+    spills: SpillFacts,
+) -> Result<ValueAnalysis, String> {
+    analyze_frame_registers_inner(f, Some(cfg), image, abi, entry_arg, frame, calls, spills)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_frame_registers_inner(
+    f: &Function,
+    cfg: Option<ir_core::verified::VerifiedCfg<'_>>,
+    image: Option<&ReadOnlyImage<'_>>,
+    abi: &Abi<'_>,
+    entry_arg: Option<(RegId, AbsVal)>,
+    frame: &crate::frame::Frame,
+    calls: CallFacts<'_>,
+    spills: SpillFacts,
+) -> Result<ValueAnalysis, String> {
     use ir_core::provenance::Site;
+    let run = |assumptions| match cfg {
+        Some(cfg) => super::driver::analyze_bound(f, cfg, assumptions),
+        None => analyze_verified_with(f, assumptions),
+    };
     let assumptions = Assumptions { image, call_registers: Some(calls), entry_args:entry_arg.as_slice(), ..Assumptions::default() };
     if !super::has_private_spills(f, abi, frame, calls.preserves) {
-        return analyze_verified_with(f, assumptions);
+        return run(assumptions);
     }
     let webs = frame.scoped.iter().filter(|web| private_spill(frame, web));
     let stack_reads = (spills == SpillFacts::GuardValues).then(|| stack_read_facts(f, abi)).transpose()?;
     let assumptions = Assumptions { stack_reads: stack_reads.as_ref(), ..assumptions };
-    let base = analyze_verified_with(f, assumptions)?;
+    let base = run(assumptions)?;
     let mut stack_loads = Env::default();
     let mut spill_copies = FxHashMap::default();
     for web in webs {
@@ -279,7 +339,7 @@ pub(crate) fn analyze_frame_registers(
         base
     } else {
         drop(base);
-        analyze_verified_with(f, Assumptions { stack_loads: Some(&stack_loads), ..assumptions })?
+        run(Assumptions { stack_loads: Some(&stack_loads), ..assumptions })?
     };
     analyzed.spill_copies = spill_copies;
     Ok(analyzed)
