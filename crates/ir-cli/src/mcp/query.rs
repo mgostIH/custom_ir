@@ -164,6 +164,14 @@ fn run_validated_query(context: &mut ToolContext<'_, '_, '_>, query: ValidatedQu
             let cap = witness_limit.unwrap_or(5);
             return crate::search_image::append_xref_pointers(b.image, Some(&join), target_addr, target_pc, buf, format == Format::Json, cap, out);
         }
+        if let Some(b) = bound && query.request().flag() == "--indirect-tables" {
+            return crate::search_image::with_image_word_probe(b.image, |probe| {
+                active.execute_bound(&query, QueryPresentation {
+                    hardware, json: format == Format::Json, overlay: overlay.value.as_ref(),
+                    trace: trace.map(|t| t.trace), image, slot_probe: Some(probe), project: *project, ..Default::default()
+                }, out)
+            });
+        }
         active.execute_bound(&query, QueryPresentation {
             hardware, json: format == Format::Json, overlay: overlay.value.as_ref(),
             trace: trace.map(|t| t.trace), image, project: *project, ..Default::default()

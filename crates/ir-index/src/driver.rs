@@ -119,7 +119,7 @@ macro_rules! query_usage {
         --xrefs TARGET [--exact-only] | --refs-from FUNC [--preview] | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
-        --field-search +0xN [--width BITS] [--reads-only|--writes-only] [--evidence all|sites|shapes] [--limit N] [--result-offset N]\n      \
+        --field-search +0xN [--width BITS] [--reads-only|--writes-only] [--evidence all|sites|shapes] [--limit N] [--result-offset N] [--include-local-displacements --function TARGET]\n      \
         --field-deps TARGET [--offset +0xN] [--direction backward|forward]\n        \
             [--effect decrease|increase|zero|any] [--hops N]  Payload dependencies (1 hop by default, max 16)\n      \
             Offset matches by unbounded modular arithmetic are listed separately from exact and bounded starts.\n      \
@@ -135,7 +135,7 @@ macro_rules! query_usage {
         transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
         --call-paths FROM TO       Shortest chains of proved direct calls, with the call sites of each hop\n      \
         --max-depth N              Call-depth bound (default: none for --transitive-effects, 8 for --call-paths)\n    \
-        --find PATTERN             Case-insensitive substring over raw and demangled function names and object names\n    \
+        --find PATTERN             Case-insensitive substring over raw/demangled function names and RTTI/object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Located tables/fields and corroborated dispatch slots (table base or slot address)\n    \
         --table-entries TABLE      Retained dispatch-slot entries for a table base or range (exact-base RTTI/symbols only)\n    \
@@ -1098,7 +1098,7 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>, project: Option<&Project>,
     ) -> Result<(), String> {
-        self.run_bound_query_with_xrefs(session, out, hardware, image, overlay, trace, project, None)
+        self.run_bound_query_with_xrefs(session, out, hardware, image, overlay, trace, project, None, None)
     }
 
     /// Per-query `--xrefs` enrichment hook invoked inside the query dispatch loop
@@ -1109,20 +1109,21 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>, project: Option<&Project>,
         mut enrich_xref: Option<&mut XrefEnricher<'_>>,
+        slot_probe: Option<&crate::query::ImageWordProbe<'_>>,
     ) -> Result<(), String> {
         if let Some(trace) = trace { trace.check_query_header(session.header()).map_err(|error| error.to_string())?; }
         if image.is_some()
             && !self.queries.iter().any(|(flag, _)| {
-                matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from")
+                matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from" | "--indirect-tables")
             })
         {
-            return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, or --literals".into());
+            return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, --indirect-tables, or --literals".into());
         }
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project, hardware, self.query_options());
         }
         let mut call_paths = self.call_paths.iter().map(|(from, to)| (from.as_str(), to.as_str()));
-        let base = QueryOptions { image, overlay, trace, ..self.query_options() };
+        let base = QueryOptions { image, slot_probe, overlay, trace, ..self.query_options() };
         let mut cached_join: Option<crate::LiteralJoinIndex> = None;
         for (flag, value) in &self.queries {
             let options = if flag == "--call-paths" {
@@ -1149,6 +1150,19 @@ impl IndexOptions {
 
     pub fn primary_query(&self) -> Option<(&str, Option<&str>)> {
         self.queries.first().map(|(flag, arg)| (flag.as_str(), arg.as_deref()))
+    }
+
+    pub fn field_search_filters(&self, raw_offset: &str) -> Result<(i128, Option<u16>, bool, bool), String> {
+        let offset = match self.witnesses.offset {
+            Some(off) => off,
+            None => crate::query::service::query_offset(raw_offset)?,
+        };
+        let (reads_only, writes_only) = match self.witnesses.direction {
+            crate::query::Direction::Any => (false, false),
+            crate::query::Direction::Reads => (true, false),
+            crate::query::Direction::Writes => (false, true),
+        };
+        Ok((offset, self.witnesses.field_width, reads_only, writes_only))
     }
 
     pub fn is_json(&self) -> bool { self.json }

@@ -145,8 +145,9 @@ impl PinnedIndex<'_> {
         trace: Option<&ir_index::trace::Trace>,
         project: Option<&Project>,
         enrich_xref: Option<&mut ir_index::driver::XrefEnricher<'_>>,
+        slot_probe: Option<&ir_index::ImageWordProbe<'_>>,
     ) -> Result<(), String> {
-        options.run_bound_query_with_xrefs(self.0, out, hardware, image, overlay, trace, project, enrich_xref)
+        options.run_bound_query_with_xrefs(self.0, out, hardware, image, overlay, trace, project, enrich_xref, slot_probe)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn run_bound_query(

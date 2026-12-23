@@ -617,6 +617,185 @@ pub(super) fn names(functions: &BTreeMap<Address, (String, u64)>, imports: &BTre
     names
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct LocalDisplacementHit {
+    pub(crate) function: ir_analysis::Pc,
+    pub(crate) block: u32,
+    pub(crate) inst: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<ir_analysis::Pc>,
+    pub(crate) base_value: u32,
+    pub(crate) offset: i64,
+    pub(crate) width: u16,
+    pub(crate) write: bool,
+    pub(crate) label: &'static str,
+}
+
+pub(crate) const MAX_LOCAL_DISP_HITS: usize = 200;
+
+pub(crate) struct LocalDispQuery<'a> {
+    pub(crate) entries: &'a [ir_analysis::Pc],
+    pub(crate) offset: i128,
+    pub(crate) width: Option<u16>,
+    pub(crate) reads_only: bool,
+    pub(crate) writes_only: bool,
+    pub(crate) assume_mxcsr: bool,
+    pub(crate) project: Option<&'a Project>,
+}
+
+/// Opt-in, bounded single-function live-body displacement scan (never mutates or
+/// weakens index `param_fields` or Retypd `shapes` lanes).
+pub(crate) fn scan_local_displacements(
+    image: &crate::image_bytes::Image,
+    query: LocalDispQuery<'_>,
+) -> Result<(Vec<LocalDisplacementHit>, bool), String> {
+    let LocalDispQuery { entries, offset, width, reads_only, writes_only, assume_mxcsr, project } = query;
+    use ir_analysis::discover::{Limits, Tails, discover_scoped};
+    use ir_core::ast::{Binary, Op, Operand};
+    let abi = image.abi();
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    for &entry in entries {
+        let addr = Address::from(entry);
+        let discovery = match image.bytes() {
+            ImageBytes::Pe(pe) => {
+                let lifter = pe::analysis_lifter(assume_mxcsr);
+                let ro = LoadedExecutable::Pe(pe).numeric().into_spans();
+                let restricted;
+                let active_ro = if let Some(p) = project {
+                    restricted = p.readonly(&ro);
+                    restricted.as_slice()
+                } else { &ro };
+                let decoder = PeDecoder::new(pe, active_ro, &lifter, project)?;
+                let tails = Tails {
+                    starts: &|at| pe.functions.contains_key(&at),
+                    contract: FrameContract::AbiPrivateLocals,
+                    enabled: false,
+                    local_tables: None,
+                    numeric_readonly: None,
+                    same_function: None,
+                };
+                discover_scoped(
+                    &[addr], abi, active_ro,
+                    Limits { max_functions: 1, ..Limits::default() },
+                    |root, at| decoder.decode(root, at, ReadonlyPurpose::EvalNumeric),
+                    None, tails,
+                )?
+            }
+            ImageBytes::Elf(elf) => {
+                let lifter = elf::analysis_lifter(assume_mxcsr);
+                let ro = LoadedExecutable::Elf(elf).numeric().into_spans();
+                let restricted;
+                let active_ro = if let Some(p) = project {
+                    restricted = p.readonly(&ro);
+                    restricted.as_slice()
+                } else { &ro };
+                let tails = Tails {
+                    starts: &|at| elf_start(elf, at),
+                    contract: FrameContract::AbiPrivateLocals,
+                    enabled: false,
+                    local_tables: None,
+                    numeric_readonly: None,
+                    same_function: None,
+                };
+                discover_scoped(
+                    &[addr], abi, active_ro,
+                    Limits { max_functions: 1, ..Limits::default() },
+                    |root, at| admitted_elf_decode(elf, root, at, &lifter),
+                    None, tails,
+                )?
+            }
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
+                return Err("--include-local-displacements currently supports PE and ELF images".into());
+            }
+        };
+        let Some(body) = discovery.function(&addr) else {
+            return Err(format!("could not lift {entry} for local-displacement inspection"));
+        };
+        let prov = discovery.source(&addr);
+        let mut defs = BTreeMap::new();
+        for block in &body.blocks {
+            for inst in &block.insts {
+                if let [res] = inst.results.as_slice() {
+                    defs.insert(res.id, inst);
+                }
+            }
+        }
+        let small_i64 = |op: &Operand| -> Option<i64> {
+            match op {
+                Operand::Imm(imm) => (imm.width().bits() <= 64).then_some(imm.low_u64() as i64),
+                Operand::Value(id) => {
+                    let def = defs.get(id)?;
+                    if let Op::Const(_) = def.op
+                        && let Some(Operand::Imm(imm)) = def.args.first()
+                    {
+                        (imm.width().bits() <= 64).then_some(imm.low_u64() as i64)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        let mut fn_hits = 0usize;
+        for (b_idx, block) in body.blocks.iter().enumerate() {
+            let block_id = ir_core::ast::BlockId(b_idx as u32);
+            for (i_idx, inst) in block.insts.iter().enumerate() {
+                let (access, write) = if let Op::ReadMem(a) = inst.op {
+                    (a, false)
+                } else if let Op::WriteMem(a) = inst.op {
+                    (a, true)
+                } else {
+                    continue;
+                };
+                if reads_only && write || writes_only && !write { continue; }
+                let w_bits = access.width.bits();
+                if width.is_some_and(|want| want != w_bits) { continue; }
+                let addr_op = inst.args.first().expect("memory access address");
+                let (base_id, off) = match addr_op {
+                    Operand::Value(id) => match defs.get(id) {
+                        Some(def) => match (&def.op, def.args.as_slice()) {
+                            (Op::Binary(Binary::Add), [a, b]) => match (a, b) {
+                                (Operand::Value(base), k) => small_i64(k).map_or((*id, 0), |v| (*base, v)),
+                                (k, Operand::Value(base)) => small_i64(k).map_or((*id, 0), |v| (*base, v)),
+                                _ => (*id, 0),
+                            },
+                            (Op::Binary(Binary::Sub), [Operand::Value(base), k]) => {
+                                small_i64(k).and_then(i64::checked_neg).map_or((*id, 0), |v| (*base, v))
+                            }
+                            _ => (*id, 0),
+                        },
+                        None => (*id, 0),
+                    },
+                    Operand::Imm(_) => continue,
+                };
+                if i128::from(off) != offset { continue; }
+                if fn_hits >= MAX_LOCAL_DISP_HITS {
+                    truncated = true;
+                    break;
+                }
+                let source = prov
+                    .and_then(|p| p.get(&ir_core::provenance::Site::Inst(block_id, i_idx)))
+                    .and_then(|s| s.first())
+                    .map(|s| ir_analysis::Pc::from(s.address));
+                hits.push(LocalDisplacementHit {
+                    function: entry,
+                    block: b_idx as u32,
+                    inst: i_idx,
+                    source,
+                    base_value: base_id.0,
+                    offset: off,
+                    width: w_bits,
+                    write,
+                    label: "local-displacement candidate (parameter origin unknown)",
+                });
+                fn_hits += 1;
+            }
+            if fn_hits >= MAX_LOCAL_DISP_HITS { break; }
+        }
+    }
+    Ok((hits, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

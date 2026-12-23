@@ -133,6 +133,8 @@ struct Report {
     corroborated_dispatch: Dispatch,
     #[serde(skip_serializing_if = "Option::is_none")]
     open_dispatch_limits: Option<Limits>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slot_candidates: Vec<SlotCandidate>,
 }
 
 // A linked stamp identifies a table, not a target. Read only the exact word
@@ -311,11 +313,218 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
         jump_sites: sites.keys().filter(|s| s.kind == SiteKind::IndirectJump).count(),
         sites: sites.into_values().take(limit).collect(), targets: targets.into_iter().take(limit).collect(),
     }).collect();
-    Report { locations, corroborated_dispatch: dispatch, open_dispatch_limits: open }
+    Report { locations, corroborated_dispatch: dispatch, open_dispatch_limits: open, slot_candidates: Vec::new() }
 }
 
-pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: usize, json: bool, out: &mut impl Write) -> io::Result<()> {
-    let report = report(index, names, selector, limit);
+/// Optional read-only image word oracle supplied by image-bound callers without
+/// coupling `ir-index` to `ir-image`.
+pub struct ImageWordProbe<'a> {
+    pub word_bytes: u64,
+    /// Returns `(encoded_word, is_immutable)` for a concrete mapped word at `addr`.
+    pub read_word: &'a dyn Fn(u64) -> Option<(u64, bool)>,
+    /// Returns `true` when `encoded_word` points inside an executable code span.
+    pub is_code_addr: &'a dyn Fn(u64) -> bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotCandidateTier {
+    RetainedWord,
+    CorroboratedUnretained,
+    RttiRunCandidate,
+    NearestRttiUnproved,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SlotCandidate {
+    pub tier: u8,
+    pub kind: SlotCandidateTier,
+    pub slot_address: u64,
+    pub table_base: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Pc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<ExactLabel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_words: Option<usize>,
+    pub label: String,
+}
+
+const MAX_RTTI_RUN_WORDS: u64 = 512;
+
+/// Ranked 4-tier reverse lookup for a table/slot address:
+/// 1. Exact retained word in `Index::slot_inventory`.
+/// 2. Corroborated dispatch placement outside retained inventory.
+/// 3. Matched-image RTTI base + exact displacement with bounded contiguous
+///    immutable code-word run validation (table extent still not retained/proved).
+/// 4. Nearest preceding RTTI label only (unproved candidate).
+pub(crate) fn reverse_slot_candidates(
+    index: &Index,
+    names: &Names<'_>,
+    slot_addr: u64,
+    probe: Option<&ImageWordProbe<'_>>,
+) -> Vec<SlotCandidate> {
+    let step = Index::slot_word_bytes(&index.header);
+    let functions = names.callee_view();
+    let mut out = Vec::new();
+    let mut retained_keys = BTreeSet::new();
+    let mut table_bases = BTreeSet::new();
+    for (table, slot_index, target) in index.slot_inventory() {
+        table_bases.insert(table);
+        let (byte_offset, word_addr) = word_geometry(step, table, slot_index);
+        if let Some(off) = byte_offset {
+            retained_keys.insert((table, off, target));
+        }
+        if word_addr != Some(slot_addr) { continue; }
+        let labels = exact_table_labels(index, names, table);
+        let target_name = functions.get(target).map(|f| f.name.clone());
+        let off_text = byte_offset.map_or_else(String::new, |o| format!(" +{o:#x}"));
+        out.push(SlotCandidate {
+            tier: 1,
+            kind: SlotCandidateTier::RetainedWord,
+            slot_address: slot_addr,
+            table_base: table,
+            byte_offset,
+            slot_index: Some(u64::from(slot_index)),
+            target: Some(target),
+            target_name,
+            labels,
+            run_words: None,
+            label: format!("retained slot word: {table:#x}{off_text}, slot {slot_index}"),
+        });
+    }
+    for linked in &index.linked_dispatch {
+        table_bases.insert(linked.base);
+    }
+    let all_placements = collect_placements(index, names);
+    let mut seen_t2 = BTreeSet::new();
+    for (&(table, off, target), hits) in &all_placements {
+        if retained_keys.contains(&(table, off, target)) { continue; }
+        if table.checked_add_signed(off) != Some(slot_addr) { continue; }
+        if !seen_t2.insert((table, off, target)) { continue; }
+        let slot_index = hits.iter().find_map(|h| h.slot_index).map(u64::from)
+            .or_else(|| step.filter(|&s| s != 0 && off >= 0 && (off as u64).is_multiple_of(s)).map(|s| off as u64 / s));
+        let labels = exact_table_labels(index, names, table);
+        let target_name = functions.get(target).map(|f| f.name.clone());
+        out.push(SlotCandidate {
+            tier: 2,
+            kind: SlotCandidateTier::CorroboratedUnretained,
+            slot_address: slot_addr,
+            table_base: table,
+            byte_offset: Some(off),
+            slot_index,
+            target: Some(target),
+            target_name,
+            labels,
+            run_words: None,
+            label: format!("corroborated placement (outside retained inventory): {table:#x} ({})", crate::display::Offset(i128::from(off))),
+        });
+    }
+    if let Some(anchor) = index.objects.iter()
+        .filter(|o| o.provenance == Some(crate::ObjectProvenance::Rtti) && o.base <= slot_addr)
+        .max_by_key(|o| o.base)
+    {
+        let word_bytes = probe.map(|p| p.word_bytes).or(step).filter(|&s| s != 0);
+        let delta = slot_addr - anchor.base;
+        let slot_index = word_bytes.filter(|&s| delta.is_multiple_of(s)).map(|s| delta / s);
+        let byte_offset = i64::try_from(delta).ok();
+        let competing = table_bases.range((anchor.base + 1)..=slot_addr).next().is_some();
+        let anchor_label = ExactLabel { name: anchor.name.clone(), provenance: "RTTI" };
+        let clean_name = crate::display::text_token(&anchor.name);
+        let mut emitted_t3 = false;
+        if let (Some(probe), Some(s), Some(idx)) = (probe, word_bytes, slot_index)
+            && !competing
+            && idx < MAX_RTTI_RUN_WORDS
+            && (probe.read_word)(slot_addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
+        {
+            let run_ok = (0..=idx).all(|k| {
+                anchor.base.checked_add(k * s)
+                    .and_then(|a| (probe.read_word)(a))
+                    .is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
+            });
+            if run_ok {
+                let mut run_words = (idx + 1) as usize;
+                let mut k = idx + 1;
+                while k < MAX_RTTI_RUN_WORDS {
+                    let Some(addr) = anchor.base.checked_add(k * s) else { break; };
+                    if table_bases.contains(&addr)
+                        || index.objects.iter().any(|o| o.provenance == Some(crate::ObjectProvenance::Rtti) && o.base == addr)
+                    {
+                        break;
+                    }
+                    if (probe.read_word)(addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w)) {
+                        run_words += 1;
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(SlotCandidate {
+                    tier: 3,
+                    kind: SlotCandidateTier::RttiRunCandidate,
+                    slot_address: slot_addr,
+                    table_base: anchor.base,
+                    byte_offset,
+                    slot_index: Some(idx),
+                    target: None,
+                    target_name: None,
+                    labels: vec![anchor_label.clone()],
+                    run_words: Some(run_words),
+                    label: format!(
+                        "candidate: {clean_name} [RTTI] +{delta:#x}, slot {idx}; exact immutable image word; table extent not retained/proved"
+                    ),
+                });
+                emitted_t3 = true;
+            }
+        }
+        if !emitted_t3 {
+            let slot_text = slot_index.map_or_else(String::new, |idx| format!(", slot {idx}"));
+            let reason = if probe.is_none() {
+                "pass matched image to verify immutable words"
+            } else if competing {
+                "competing table anchor intervenes"
+            } else {
+                "unverified run"
+            };
+            out.push(SlotCandidate {
+                tier: 4,
+                kind: SlotCandidateTier::NearestRttiUnproved,
+                slot_address: slot_addr,
+                table_base: anchor.base,
+                byte_offset,
+                slot_index,
+                target: None,
+                target_name: None,
+                labels: vec![anchor_label],
+                run_words: None,
+                label: format!(
+                    "unproved candidate: {clean_name} [RTTI] +{delta:#x}{slot_text}; nearest preceding RTTI label only ({reason}); table extent not retained/proved"
+                ),
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn write(
+    index: &Index,
+    names: &Names<'_>,
+    selector: Option<Selector>,
+    limit: usize,
+    probe: Option<&ImageWordProbe<'_>>,
+    json: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut report = report(index, names, selector, limit);
+    if let Some(Selector::Address(slot_addr) | Selector::Human(slot_addr, _)) = selector {
+        report.slot_candidates = reverse_slot_candidates(index, names, slot_addr, probe);
+    }
     if json { crate::display::write_address_json(out, &report)?; return writeln!(out); }
     let functions = names.callee_view();
     let target_name = |target, linked| names.target(functions.get(target).map(|f| f.name.as_str()), target, linked);
@@ -372,6 +581,12 @@ pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>
             writeln!(out, "    … {} omitted (use --all-witnesses)", row.witness_count - limit)?;
         }
     }
+    if !report.slot_candidates.is_empty() {
+        writeln!(out, "Reverse slot candidates (ranked tiers; unretained RTTI candidates do not prove table extent):")?;
+        for cand in &report.slot_candidates {
+            writeln!(out, "  [tier {}] {}", cand.tier, cand.label)?;
+        }
+    }
     Ok(())
 }
 
@@ -391,9 +606,9 @@ fn edge_matches_site(kind: crate::EdgeKind, site: &IndirectRecord) -> bool {
 /// Exact-base-only label for a table address point. Never assigns a nearest
 /// preceding zero-sized RTTI label to subsequent words.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub(super) struct ExactLabel {
-    pub(super) name: String,
-    pub(super) provenance: &'static str,
+pub struct ExactLabel {
+    pub name: String,
+    pub provenance: &'static str,
 }
 
 pub(super) fn write_table_coord(

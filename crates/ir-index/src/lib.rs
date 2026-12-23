@@ -29,7 +29,7 @@ mod field_deps;
 pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
 mod query;
-pub use query::{CalleeView, FILTERED_QUERY_OPTIONS, LiteralJoinIndex, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ReferencePoint, ValidatedQuery};
+pub use query::{CalleeView, ExactLabel, FILTERED_QUERY_OPTIONS, ImageWordProbe, LiteralJoinIndex, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ReferencePoint, SlotCandidate, SlotCandidateTier, ValidatedQuery};
 pub mod scorecard;
 mod semantic;
 mod ownership;

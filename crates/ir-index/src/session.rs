@@ -22,6 +22,7 @@ pub struct QueryPresentation<'a> {
     pub overlay: Option<&'a crate::overlay::Overlay>,
     pub trace: Option<&'a crate::trace::Trace>,
     pub image: Option<&'a crate::display::ImageReader<'a>>,
+    pub slot_probe: Option<&'a crate::query::ImageWordProbe<'a>>,
     /// `None` uses the query default, `Some(0)` omits examples, and
     /// `Some(usize::MAX)` requests every witness.
     pub witness_limit: Option<usize>,
@@ -86,7 +87,7 @@ impl WorkspaceSession {
         presentation: QueryPresentation<'_>,
         out: impl Write,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, image, hardware, witness_limit, by_loss } = presentation;
+        let QueryPresentation { json, project, overlay, trace, image, slot_probe, hardware, witness_limit, by_loss } = presentation;
         if witness_limit.is_some() || by_loss {
             return Err("witness_limit and by_loss belong on QueryRequest, not QueryPresentation".into());
         }
@@ -101,6 +102,7 @@ impl WorkspaceSession {
         options.overlay = overlay;
         options.trace = trace;
         options.image = image;
+        options.slot_probe = slot_probe;
         let (flag, arg) = query.options().primary_query().ok_or("missing validated query")?;
         self.query_with_options(flag, arg, out, project, hardware, options)
     }
@@ -174,14 +176,26 @@ impl WorkspaceSession {
     pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
         presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, image, witness_limit, by_loss, hardware } = presentation;
+        let QueryPresentation { json, project, overlay, trace, image, slot_probe, witness_limit, by_loss, hardware } = presentation;
         if by_loss && option != "--open-breakdown" { return Err("by_loss requires --open-breakdown".into()); }
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
         if let Some(trace) = trace { trace.check_query_header(self.header()).map_err(|error| error.to_string())?; }
         let witnesses = WitnessOptions { limit: witness_limit, by_loss, ..Default::default() };
-        self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, image, witnesses, ..Default::default() })
+        self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, image, slot_probe, witnesses, ..Default::default() })
+    }
+
+    /// Ranked 4-tier reverse lookup for a table/slot address against the archive
+    /// and an optional matched-image word probe.
+    pub fn reverse_slot_candidates(
+        &mut self,
+        slot_addr: u64,
+        probe: Option<&crate::query::ImageWordProbe<'_>>,
+    ) -> Result<Vec<crate::query::SlotCandidate>, String> {
+        let index = self.full_index()?;
+        let names = index.query_names(None, None);
+        Ok(crate::query::tables::reverse_slot_candidates(index, &names, slot_addr, probe))
     }
 
     /// All presentation candidates, including names with no indexed body.

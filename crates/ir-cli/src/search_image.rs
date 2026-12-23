@@ -178,6 +178,8 @@ pub(crate) struct PointerMatch {
     pub(crate) table_base: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) slot_index: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) slot_candidates: Vec<ir_index::SlotCandidate>,
 }
 
 #[derive(Serialize)]
@@ -716,7 +718,53 @@ fn materialize_pointer(
         candidate_context: raw.candidate_context,
         table_base,
         slot_index,
+        slot_candidates: Vec::new(),
     }
+}
+
+/// Build an `ImageWordProbe` over concrete runtime-immutable mapped spans only.
+/// Executable code membership covers `InitialMapped` spans flagged `executable`
+/// (with ABI pointer-word decoding for O32 sign extension and ARM/Thumb bit 0).
+pub(crate) fn with_image_word_probe<R>(
+    image: &Image,
+    f: impl FnOnce(&ir_index::ImageWordProbe<'_>) -> R,
+) -> R {
+    let (word_bits, big_endian) = pointer_word_format(image.abi());
+    let step = (word_bits / 8) as usize;
+    let abi_name = image.abi().name;
+    let readonly = image.mapped_spans(SpanScope::ConcreteReadonly);
+    let exec_spans: Vec<(u64, u64)> = image
+        .mapped_spans(SpanScope::InitialMapped)
+        .into_iter()
+        .filter(|s| s.executable)
+        .map(|s| (s.start, s.end))
+        .collect();
+    let read_word = |addr: u64| -> Option<(u64, bool)> {
+        if step == 0 || !addr.is_multiple_of(step as u64) {
+            return None;
+        }
+        let span = readonly.iter().find(|s| addr >= s.start && addr.checked_add(step as u64).is_some_and(|e| e <= s.end))?;
+        let off = (addr - span.start) as usize;
+        let raw = &span.bytes[off..off + step];
+        let word = match (step, big_endian) {
+            (4, false) => u64::from(u32::from_le_bytes(raw.try_into().expect("4 bytes"))),
+            (4, true) => u64::from(u32::from_be_bytes(raw.try_into().expect("4 bytes"))),
+            (8, false) => u64::from_le_bytes(raw.try_into().expect("8 bytes")),
+            (8, true) => u64::from_be_bytes(raw.try_into().expect("8 bytes")),
+            _ => return None,
+        };
+        Some((word, span.immutable))
+    };
+    let is_code_addr = |encoded_word: u64| -> bool {
+        let pc = decode_word_pc(abi_name, encoded_word);
+        exec_spans.iter().any(|&(start, end)| pc.1 >= start && pc.1 < end)
+    };
+    let probe = ir_index::ImageWordProbe {
+        word_bytes: step as u64,
+        read_word: &read_word,
+        is_code_addr: &is_code_addr,
+    };
+    f(&probe)
 }
 
 /// Separate raw image pointer candidates for `--xrefs` when a matching image is bound.
@@ -824,7 +872,7 @@ pub(crate) fn append_xref_pointers(
 
 pub(crate) fn search_bound(
     image: &Image,
-    index: Option<&mut WorkspaceSession>,
+    mut index: Option<&mut WorkspaceSession>,
     req: SearchRequest,
     json: bool,
     mut out: &mut (impl Write + ?Sized),
@@ -836,7 +884,7 @@ pub(crate) fn search_bound(
         return Err("--referenced requires a bound index (--index INDEX)".into());
     }
     let spans = image.mapped_spans(req.scope.span_scope());
-    let join = match index {
+    let join = match index.as_mut() {
         Some(session) => Some(session.literal_join_index()?),
         None => None,
     };
@@ -895,13 +943,21 @@ pub(crate) fn search_bound(
             let shown = raws.len();
             let end = req.result_offset.saturating_add(shown);
             let next = (limit != Some(0) && end < total).then_some(end);
-            let ptrs = match canonical {
+            let mut ptrs = match canonical {
                 Some(canon) => raws
                     .into_iter()
                     .map(|r| materialize_pointer(r, &spans, image, word_bits, big_endian, canon, join.as_ref()))
                     .collect(),
                 None => Vec::new(),
             };
+            if let Some(session) = index.as_mut() {
+                with_image_word_probe(image, |probe| -> Result<(), String> {
+                    for p in &mut ptrs {
+                        p.slot_candidates = session.reverse_slot_candidates(p.address, Some(probe))?;
+                    }
+                    Ok(())
+                })?;
+            }
             ("pointer", total, total.saturating_sub(shown), next, capped, end < total || capped, Vec::new(), ptrs)
         }
     };
@@ -1028,6 +1084,9 @@ pub(crate) fn search_bound(
             if let Some(idx) = p.slot_index { write!(out, " slot[{idx}]").map_err(|e| e.to_string())?; }
         }
         writeln!(out, ")").map_err(|e| e.to_string())?;
+        for cand in &p.slot_candidates {
+            writeln!(out, "    [tier {}] {}", cand.tier, cand.label).map_err(|e| e.to_string())?;
+        }
     }
     if omitted_matches != 0 {
         writeln!(out, "  ... {omitted_matches} match(es) omitted within scanned window (adjust --limit / --result-offset)")

@@ -20,11 +20,18 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let mut trace_path = None;
     let mut trace_base = None;
     let mut snapshot = None;
+    let mut local_displacements = false;
+    let mut local_functions = Vec::new();
     let mut flags = Vec::new();
     while let Some(arg) = args.next() {
         if image.take(&arg, &mut args)? { continue; }
         if overlay.take(&arg, &mut args)? { continue; }
         match arg.as_str() {
+            "--include-local-displacements" => {
+                if std::mem::replace(&mut local_displacements, true) {
+                    return Err("repeated --include-local-displacements".into());
+                }
+            }
             "--literals" => {
                 // Consume the literal pattern verbatim before matching workspace flags (e.g. --literals "--batch").
                 flags.push(arg);
@@ -65,6 +72,31 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             }
             _ => flags.push(arg),
         }
+    }
+    if local_displacements {
+        if batch {
+            return Err("--include-local-displacements cannot be combined with --batch".into());
+        }
+        if !image.is_set() {
+            return Err("--include-local-displacements requires a guest image (--pe/--elf)".into());
+        }
+        if !flags.iter().any(|f| f == "--field-search") {
+            return Err("--include-local-displacements requires --field-search".into());
+        }
+        let mut stripped = Vec::with_capacity(flags.len());
+        let mut iter = flags.into_iter();
+        while let Some(f) = iter.next() {
+            if f == "--function" {
+                let target = iter.next().ok_or("--function requires a target")?;
+                local_functions.push(target);
+            } else {
+                stripped.push(f);
+            }
+        }
+        if local_functions.is_empty() || local_functions.len() > 8 {
+            return Err("--include-local-displacements requires 1..=8 explicit --function TARGET selector(s)".into());
+        }
+        flags = stripped;
     }
     let has_literal_flags = |list: &[String]| {
         list.iter().any(|f| matches!(f.as_str(), "--literals" | "--encoding" | "--scope" | "--ignore-case" | "--referenced"))
@@ -108,8 +140,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             let (req, json) = parse_literals_flags(flags)?;
             return Ok(ParsedLine::Literals(req, json));
         }
-        let wants_image = flags.iter().any(|flag| {
-            matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from")
+        let wants_image = local_displacements || flags.iter().any(|flag| {
+            matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from" | "--indirect-tables")
         });
         if let Some(project) = &project { flags.extend(["--project".into(), project.clone()]); }
         let options = IndexOptions::peel_query(&source, flags)?;
@@ -127,7 +159,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         Some(parse(flags)?)
     };
     if image.is_set() && let Some(ParsedLine::Query(_, wants_image)) = &single && !wants_image {
-        return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, or --literals".into());
+        return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, --indirect-tables, --field-search --include-local-displacements, or --literals".into());
     }
     let image = image.load()?;
     let index = open(&source, cache.as_deref())?;
@@ -139,13 +171,63 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         let mut trace = trace_path.as_deref().map(|path| identity.trace(path.as_ref(), trace_base)).transpose()?;
         if let (Some(trace), Some(path)) = (&mut trace, snapshot) { trace.attach_snapshots(std::path::Path::new(&path))?; }
         let sidecar = overlay.load(dir, Some(identity))?;
-        let mut run = |parsed: ParsedLine, out: &mut dyn Write| match parsed {
+        let mut run = |parsed: ParsedLine, mut out: &mut dyn Write| match parsed {
             ParsedLine::Literals(req, json) => {
                 let img = generation.image().ok_or("--literals requires a guest image (--pe/--elf/--real/--n64)")?;
                 session.with_session(|ws| crate::search_image::search_bound(img, Some(ws), req, json, out))
             }
             ParsedLine::Query(options, layout) => {
-                session_query(*options, &mut session, generation.image().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), generation.project(), out)
+                if local_displacements {
+                    let img = generation.image().ok_or("--include-local-displacements requires a guest image")?;
+                    let json = options.is_json();
+                    let raw_off = options.primary_query().and_then(|(_, a)| a).ok_or("missing --field-search offset")?.to_owned();
+                    let (offset, width, reads_only, writes_only) = options.field_search_filters(&raw_off)?;
+                    let mut buf = Vec::new();
+                    session_query(*options, &mut session, None, sidecar.as_ref(), trace.as_ref(), generation.project(), &mut buf)?;
+                    let entries: Vec<_> = local_functions.iter()
+                        .map(|t| session.with_session(|ws| ws.select_entry(t, sidecar.as_ref())))
+                        .collect::<Result<_, _>>()?;
+                    let assume_mxcsr = session.header().semantic_contract.assumptions.assume_default_mxcsr
+                        == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+                    let (hits, truncated) = crate::inspect::executable::scan_local_displacements(
+                        img,
+                        crate::inspect::executable::LocalDispQuery {
+                            entries: &entries, offset, width, reads_only, writes_only, assume_mxcsr, project: generation.project(),
+                        },
+                    )?;
+                    if json {
+                        let mut doc: serde_json::Value = serde_json::from_slice(&buf)
+                            .map_err(|e| format!("failed to parse field-search JSON: {e}"))?;
+                        doc["local_displacements"] = serde_json::to_value(&hits).map_err(|e| e.to_string())?;
+                        doc["local_displacements_note"] = serde_json::json!("Opt-in live-body displacement scan on selected function(s); parameter origin unknown.");
+                        if truncated {
+                            doc["local_displacements_truncated"] = serde_json::json!(true);
+                        }
+                        ir_index::display::write_address_json(&mut out, &doc).map_err(|e| e.to_string())?;
+                        writeln!(out).map_err(|e| e.to_string())
+                    } else {
+                        out.write_all(&buf).map_err(|e| e.to_string())?;
+                        writeln!(out, "Local displacement candidates (live-body inspection; parameter origin unknown):")
+                            .map_err(|e| e.to_string())?;
+                        if hits.is_empty() {
+                            writeln!(out, "  (none)").map_err(|e| e.to_string())?;
+                        }
+                        for h in &hits {
+                            let src = h.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+                            let rw = if h.write { "write" } else { "read" };
+                            writeln!(out, "  {} @ {} (%{}->{}, {}b {rw}) {}",
+                                h.function, src, h.base_value, ir_index::display::Offset(i128::from(h.offset)), h.width, h.label)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if truncated {
+                            writeln!(out, "  … truncated at {} hits per function", crate::inspect::executable::MAX_LOCAL_DISP_HITS)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    }
+                } else {
+                    session_query(*options, &mut session, generation.image().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), generation.project(), out)
+                }
             }
         };
         if let Some(options) = single { return run(options, out); }
@@ -303,11 +385,13 @@ fn session_query(options: IndexOptions, session: &mut ir_workbench::workspace::P
         let mut enrich = |join: &ir_index::LiteralJoinIndex, target_addr: u64, target_pc: Option<ir_analysis::Pc>, buf: Vec<u8>, json: bool, cap: usize, sink: &mut dyn Write| {
             crate::search_image::append_xref_pointers(img, Some(join), target_addr, target_pc, buf, json, cap, sink)
         };
-        return session.run_bound_query_with_xrefs(
-            &options, &mut out, hardware,
-            Some(&preview as &ir_index::display::ImageReader<'_>),
-            overlay, trace, active_project, Some(&mut enrich),
-        );
+        return crate::search_image::with_image_word_probe(img, |probe| {
+            session.run_bound_query_with_xrefs(
+                &options, &mut out, hardware,
+                Some(&preview as &ir_index::display::ImageReader<'_>),
+                overlay, trace, active_project, Some(&mut enrich), Some(probe),
+            )
+        });
     }
     session.run_bound_query(&options, &mut out, hardware, None, overlay, trace, active_project)
 }

@@ -23,7 +23,8 @@ mod references;
 use crate::symbol;
 mod unknown;
 mod open_breakdown;
-mod tables;
+pub(crate) mod tables;
+pub use tables::{ExactLabel, ImageWordProbe, SlotCandidate, SlotCandidateTier};
 pub(super) mod workspace;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +102,7 @@ pub(super) struct QueryOptions<'a> {
     pub(super) stats_top_globals: Option<usize>,
     pub(super) call_paths: Option<(&'a str, &'a str)>,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
+    pub(super) slot_probe: Option<&'a tables::ImageWordProbe<'a>>,
     pub(super) overlay: Option<&'a Overlay>,
     pub(super) trace: Option<&'a crate::trace::Trace>,
 }
@@ -308,7 +310,7 @@ impl Index {
             }
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
-                tables::write(self, &names, selector, options.witnesses.limit(), options.json, &mut out)
+                tables::write(self, &names, selector, options.witnesses.limit(), options.slot_probe, options.json, &mut out)
             }
             "--table-entries" => {
                 let selector_text = required()?;
@@ -343,7 +345,7 @@ impl Index {
         result.map_err(|e| e.to_string())
     }
 
-    fn query_names<'a>(&'a self, project: Option<&'a Project>, hardware: Option<HardwareNames<'a>>) -> Names<'a> {
+    pub(crate) fn query_names<'a>(&'a self, project: Option<&'a Project>, hardware: Option<HardwareNames<'a>>) -> Names<'a> {
         let model = register_model(&self.header);
         Names {
             contract: &self.header.semantic_contract,
@@ -1352,7 +1354,7 @@ pub(super) fn edge_sites<'a>(owner: &'a PublishedSummary, edge: &'a CallEdge) ->
     })
 }
 
-struct Names<'a> {
+pub(crate) struct Names<'a> {
     contract: &'a crate::SemanticContract,
     linked_tables: &'a [crate::DispatchTable],
     // Project annotations are distinct from the versioned presentation sidecar.

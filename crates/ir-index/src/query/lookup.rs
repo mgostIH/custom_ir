@@ -310,9 +310,10 @@ pub(super) fn write_regular_accesses(
 
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
-fn write_diagnostic_compact(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, line: &str) -> io::Result<()> {
+fn write_diagnostic_compact_parts(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, line: &str) -> io::Result<Option<String>> {
     let Some((source, target, table, slot, raw_proof)) = parse_value_flow_witness(line) else {
-        return write_diagnostic(out, names, f, line);
+        write_diagnostic(out, names, f, line)?;
+        return Ok(None);
     };
     let mut rendered_prefix = Vec::new();
     if !names.contract.linked_exports.is_empty()
@@ -345,15 +346,18 @@ fn write_diagnostic_compact(out: &mut impl Write, names: &Names<'_>, f: &Publish
     let full_len = prefix.len() + "call=".len() + proof.len();
     if full_len > 160 {
         let tail = if let Some(post) = proof.find(" postcondition=") {
-            format!("{} (--verbose for raw detail)", &proof[post..])
+            proof[post..].trim_start().to_owned()
         } else if let Some(semi) = proof.rfind("; ") {
-            format!("{} (--verbose for raw detail)", &proof[semi..])
+            proof[semi..].trim_start().to_owned()
         } else {
-            " ... (--verbose for raw detail)".to_owned()
+            writeln!(out, "{prefix}call=<omitted> ... (--verbose for raw detail)")?;
+            return Ok(None);
         };
-        return writeln!(out, "{prefix}call=<omitted>{tail}");
+        write!(out, "{prefix}call=<omitted>")?;
+        return Ok(Some(tail));
     }
-    writeln!(out, "{prefix}call={proof}")
+    writeln!(out, "{prefix}call={proof}")?;
+    Ok(None)
 }
 
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, verbose: bool) -> io::Result<()> {
@@ -985,11 +989,18 @@ impl Index {
                 groups.len(), calls.len(), call_count)?;
             let mut ordered: Vec<_> = groups.into_iter().collect();
             ordered.sort_by(|a, b| b.1.0.len().cmp(&a.1.0.len()).then_with(|| a.0.cmp(&b.0)));
-            for ((kind, _target_pc, target, qualifier, _full_conditions, slot_key, declared, receipt, reads_class), (pcs, read_range)) in ordered {
-                write!(out, "    {} -> {target}", edge_kind_label(kind))?;
+            // Fold only single-site rows that share the EXACT same transfer kind, site,
+            // qualifier, full conditions, slot/vptr, provenance flags, and read class/range.
+            type SiteKey = (crate::EdgeKind, Pc, String, String, SlotKey, bool, bool, ReadsClass, Option<(usize, usize)>);
+            let mut single_groups: BTreeMap<SiteKey, Vec<String>> = BTreeMap::new();
+            for ((kind, _target_pc, target, qualifier, full_conditions, slot_key, declared, receipt, reads_class), (pcs, read_range)) in ordered {
                 if pcs.len() == 1 {
-                    write!(out, " at {}", pcs[0])?;
+                    single_groups
+                        .entry((kind, pcs[0], qualifier, full_conditions, slot_key, declared, receipt, reads_class, read_range))
+                        .or_default()
+                        .push(target);
                 } else {
+                    write!(out, "    {} -> {target}", edge_kind_label(kind))?;
                     let mut samples = Vec::new();
                     for pc in &pcs {
                         if !samples.contains(pc) {
@@ -999,6 +1010,33 @@ impl Index {
                     }
                     let text: Vec<_> = samples.iter().map(Pc::to_string).collect();
                     write!(out, " ×{} (e.g. {})", pcs.len(), text.join(", "))?;
+                    write!(out, "{qualifier}")?;
+                    match reads_class {
+                        ReadsClass::NonCall => {}
+                        ReadsClass::Unknown => write!(out, " continuation-reads=unknown")?,
+                        ReadsClass::Empty => write!(out, " continuation-reads=[]")?,
+                        ReadsClass::Present => {
+                            let (lo, hi) = read_range.expect("present range");
+                            if lo == hi {
+                                write!(out, " continuation-reads=[{lo} regs]")?;
+                            } else {
+                                write!(out, " continuation-reads=[{lo}..={hi} regs]")?;
+                            }
+                        }
+                    }
+                    if let SlotKey::Single(slot) = slot_key {
+                        write!(out, " {slot}")?;
+                    }
+                    if declared { write!(out, "{}", super::DECLARED_MARK)?; }
+                    if receipt { write!(out, "{}", super::PROVED_RECEIPT_MARK)?; }
+                    writeln!(out)?;
+                }
+            }
+            for ((kind, pc, qualifier, _full_conditions, slot_key, declared, receipt, reads_class, read_range), targets) in single_groups {
+                if targets.len() == 1 {
+                    write!(out, "    {} -> {} at {pc}", edge_kind_label(kind), targets[0])?;
+                } else {
+                    write!(out, "    {} -> [{}] at {pc}", edge_kind_label(kind), targets.join(", "))?;
                 }
                 write!(out, "{qualifier}")?;
                 match reads_class {
@@ -1030,12 +1068,44 @@ impl Index {
             writeln!(out)?;
         }
         writeln!(out, "  diagnostics ({}):", f.diagnostics().len() + f.joined().flow_losses.len())?;
-        for diagnostic in f.diagnostics() {
-            write!(out, "    ")?;
-            if verbose {
+        if verbose {
+            for diagnostic in f.diagnostics() {
+                write!(out, "    ")?;
                 write_diagnostic(out, names, f, diagnostic)?;
-            } else {
-                write_diagnostic_compact(out, names, f, diagnostic)?;
+            }
+        } else {
+            let mut rendered_diags = Vec::with_capacity(f.diagnostics().len());
+            let mut tail_counts = BTreeMap::<String, usize>::new();
+            for diagnostic in f.diagnostics() {
+                let mut buf = Vec::new();
+                let tail = write_diagnostic_compact_parts(&mut buf, names, f, diagnostic)?;
+                if let Some(ref t) = tail {
+                    *tail_counts.entry(t.clone()).or_default() += 1;
+                }
+                rendered_diags.push((buf, tail));
+            }
+            let mut legends = Vec::new();
+            let mut legend_ids = BTreeMap::<String, usize>::new();
+            for (tail, count) in tail_counts {
+                if count >= 2 && count * tail.len() > tail.len() + 12 + count * 6 {
+                    let id = legends.len();
+                    legend_ids.insert(tail.clone(), id);
+                    legends.push(tail);
+                }
+            }
+            for (buf, tail) in rendered_diags {
+                write!(out, "    ")?;
+                out.write_all(&buf)?;
+                if let Some(t) = tail {
+                    if let Some(&id) = legend_ids.get(&t) {
+                        writeln!(out, " [P{id}]")?;
+                    } else {
+                        writeln!(out, " {t} (--verbose for raw detail)")?;
+                    }
+                }
+            }
+            for (id, tail) in legends.iter().enumerate() {
+                writeln!(out, "    [P{id}] {tail} (--verbose for raw detail)")?;
             }
         }
         for loss in &f.joined().flow_losses {
