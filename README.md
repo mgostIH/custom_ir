@@ -64,7 +64,7 @@ graph LR
 | `ir-eval` | Reference interpreter, `MachineEnv` host trait, softfloat |
 | `ir-passes` | L0→L1 canonicalization, CSE/DCE, egglog saturation with per-ISA rule packs |
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
-| `ir-index` | Whole-program streaming analysis (`whole`), Schema V32 gzipped NDJSON index, QIDX v15 typed `StatsSummary` cache (`IRQIDX\x0f\0`), closed typed `QueryRequest`/`ValidatedQuery` API (unconditionally free of `ir-sat`/solver/JIT crates) |
+| `ir-index` | Whole-program streaming analysis (`whole`), Schema V33 gzipped NDJSON index, QIDX v15 typed `StatsSummary` cache (`IRQIDX\x0f\0`), closed typed `QueryRequest`/`ValidatedQuery` API (unconditionally free of `ir-sat`/solver/JIT crates) |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays, borrowed `PseudoPlan` pseudocode planner/renderer |
 | `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x06` binary framing/codec (depends only on `arch-common` and `ir-core`) |
 | `ir-image` | Verified ELF (including bounded `ir-image::dwarf` notes), PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |

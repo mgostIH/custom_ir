@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verification, Receipts & Lean 4 — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html" class="active">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">Verification, Receipts & Lean 4</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">For the underlying solver engine, see <a href="sat-solver.html">sat_solver (Pure-Rust CDCL &amp; SMT)</a>.</div>
+      
+<table class="infobox">
+  <caption>Verification stack</caption>
+  <tbody>
+    <tr><th>Solver bridge</th><td><code>ir-sat</code> (41,562 src LOC)</td></tr>
+    <tr><th>Backend</th><td><code>sat-smt</code> + <code>sat-cdcl</code> (in-process)</td></tr>
+    <tr><th>Receipt wire</th><td><strong>v5</strong> (<code>custom-ir-receipts-v5</code>)</td></tr>
+    <tr><th>Proof export</th><td><code>ir-lean</code> (1,283 src LOC, Lean 4)</td></tr>
+    <tr><th>Fuzzing</th><td><code>ir-fuzz</code> (5-oracle differential)</td></tr>
+    <tr><th>JIT / AOT</th><td><code>ir-cranelift</code> (audited boundary)</td></tr>
+  </tbody>
+</table>
+
+<p><code>custom_ir</code> supports both fast path-local queries and strict whole-function equivalence proofs — always labeling the exact proof strength and explicit contract premises rather than blurring fuzz passes with UNSAT proofs.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#exact">Exact equivalence &amp; inductive proofs</a></li><li><a href="#receipts">Compositional receipts v5</a></li><li><a href="#replay-fix">Round 63: Replay corpus &amp; duplicate-key fix</a></li><li><a href="#check-compare">Path check, compare, challenge &amp; why</a></li><li><a href="#lean-fuzz">Lean 4 export, ir-fuzz &amp; Cranelift</a></li></ol></nav>
+
+<h2 id="exact">Exact equivalence &amp; inductive proofs</h2>
+<ul>
+  <li><strong><code>custom-ir verify --format json --require exact-total</code>:</strong> Exit 0 means equivalence <em>and</em> termination under the stated contract. Partial inductive proofs, fuzz runs, and concrete replays do not pass that gate.</li>
+  <li><strong>Contracts:</strong> Explicitly enumerate register init ranges, physical RAM regions (e.g., EWRAM/IWRAM only for GBA), MMIO declarations, <code>from_rom</code> byte-matched literals, and optional private stack frames.</li>
+  <li><strong>Loop handling:</strong> Bounded unrolling, lockstep induction, or Houdini-style invariants (e.g., division helpers on Emerald with quotient or multiplicative invariants proved in 0.20–41.3 s on Round 6 <code>sat-smt</code>).</li>
+  <li><strong>Strict negation:</strong> Mutants and missing alignment premises yield concrete counterexamples replayed through both sides.</li>
+</ul>
+
+<h2 id="receipts">Compositional <code>receipts v5</code></h2>
+<p>Verified callee contracts export immutable proof receipts tagged with exact wire identifiers (<code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code>, and workbench proposal tag <code>custom-ir-proof-propose-v2</code>). Receipts bind to one image SHA-1 and function extent; the underlying <code>.ir</code> specification remains portable and can be re-proved against another build.</p>
+
+<h2 id="replay-fix">Round 63: Replay corpus &amp; duplicate-key fix</h2>
+<p>Track 63.3 added <code>receipt_replay_regression_corpus</code> in <code>crates/ir-sat/src/spec/native.rs</code> covering nested calls, repeated choices via <code>ChoiceCursor::child</code>, missing tapes, mismatched resumes, extra/swapped tapes, and passing/failing entry preconditions.</p>
+<div class="mbox ok">
+  <strong>Real bug caught immediately:</strong> Writing that regression corpus uncovered silent last-wins overwriting of duplicate <code>ChoiceKey</code> entries inside explicit choice tapes (<code>BTreeMap::from_iter</code>). Round 63 extracted a shared <code>decode_unique_choices</code> helper used by both <code>replay_with_choices</code> and <code>replay_with_axioms_and_choices</code> to reject duplicate keys explicitly.
+</div>
+
+<h2 id="check-compare">Path <code>check</code>, <code>compare</code>, <code>challenge</code> &amp; <code>why</code></h2>
+<ul>
+  <li><strong><code>check</code>:</strong> Reachability (<code>--require-reachable</code>), value bounds (<code>return:REG</code> joins all exits), assertions, sink reachability, and value vs. execution dependence.</li>
+  <li><strong><code>compare</code>:</strong> Relational comparison of two verified L1 functions (or ELF/PE symbols) at <code>return</code>, <code>events</code>, or <code>ram</code> observation granularities; incomplete checks return <code>Unknown</code> (exit 2).</li>
+  <li><strong><code>challenge</code>:</strong> Re-checks a witnessed claim at its machine instruction phase.</li>
+  <li><strong><code>why</code>:</strong> Explains guarded returns, retained calls, indirect rejections, loss frontiers, and SMT proofs.</li>
+</ul>
+
+<h2 id="lean-fuzz">Lean 4 export, <code>ir-fuzz</code> &amp; Cranelift</h2>
+<ul>
+  <li><strong><code>ir-lean</code>:</strong> Exports IR syntax, operational semantics, rewrite-rule proofs, and analysis certificates to Lean 4. No <code>sorry</code>, <code>admit</code>, <code>native_decide</code>, or custom axioms are permitted in the Lean sources (checked by the axiom audit in ignored tests). Note: Lean proves the <em>transfer principles and rewrite rules</em>, not the entire Rust analyzer binary.</li>
+  <li><strong><code>ir-fuzz</code>:</strong> Library depends only on <code>ir-core</code>; its seeded generator drives five oracles in dev-dependencies (<code>ir-eval</code>, <code>ir-passes</code>, <code>ir-cranelift</code>, <code>ir-sat</code>, <code>ir-lean</code>).</li>
+  <li><strong><code>ir-cranelift</code>:</strong> Lowers verified IR to native JIT/AOT code behind the sole audited <code>unsafe</code> invocation boundary in the compiler/verifier stack.</li>
+</ul>
+
+      <div class="catlinks"><strong>Categories:</strong> Verification | SMT | Receipts | Lean 4 | Fuzzing</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

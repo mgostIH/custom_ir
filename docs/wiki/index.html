@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Main Page — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html" class="active">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      
+      
+<div class="mp-banner">
+  <h1>Welcome to the <strong>custom_ir</strong> Encyclopedia</h1>
+  <p>Offline reference for the <strong>custom_ir</strong> multi-level binary IR and its sibling pure-Rust <strong>sat_solver</strong> engine — built for human exploration and public README planning.</p>
+</div>
+
+<table class="infobox">
+  <caption>custom_ir + sat_solver</caption>
+  <tbody>
+    <tr><th colspan="2" class="infobox-head">At a glance</th></tr>
+    <tr><th>Repositories</th><td><code>custom_ir</code> + pinned <code>sat_solver</code></td></tr>
+    <tr><th>Solver pin</th><td><code>654294b6</code> (offline sibling checkout)</td></tr>
+    <tr><th>Crates</th><td><strong>32</strong> (25 + 7)</td></tr>
+    <tr><th>Rust <code>src/</code> LOC</th><td><strong>330,674</strong> (298,446 + 32,228)</td></tr>
+    <tr><th>Rust <code>tests/</code> LOC</th><td><strong>106,745</strong> (97,611 + 9,134)</td></tr>
+    <tr><th>Target ISAs</th><td>ARMv4T/Thumb, MIPS III (O32), x86-64 subset</td></tr>
+    <tr><th>Binary formats</th><td>ELF64, PE32+, GBA cart, N64 ROM</td></tr>
+    <tr><th>Current formats</th><td>Index <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot; IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; Overlay <strong>v2</strong></td></tr>
+    <tr><th>Interfaces</th><td>26 CLI commands &middot; 58 MCP tools</td></tr>
+    <tr><th>Unsafe policy</th><td>Workspace <code>forbid</code>; <strong>3</strong> audited crates; <code>sat-smt</code> <code>forbid</code></td></tr>
+  </tbody>
+</table>
+
+<p><strong><code>custom_ir</code></strong> is a pure-Rust, multi-level binary intermediate representation for lossless lifting, verified simplification, whole-program static analysis, proof-backed contract checking, and live dynamic observation of machine code. Rather than calling an external C++ SMT solver, <code>cargo test</code> runs in-process on <strong><code>sat_solver</code></strong>, a sibling pure-Rust CDCL and word-level <code>QF_AUFBV</code> / <code>QF_FP</code> solver.</p>
+
+<p>A core principle separates the entire stack into <strong>lossless truth</strong> (L0 and L1), <strong>additive evidence</strong> (L2), and <strong>explicitly premised proofs</strong> (L3). Analysis never silently mutates lifted instructions, missing information stays explicitly <code>Open</code> or <code>Unknown</code> rather than guessing, and every persistent format carries an explicit version checked across Rust and Python.</p>
+
+<div class="kpi-row">
+  <div class="kpi-card"><div class="kpi-val">32</div><div class="kpi-lbl">Rust crates (25 + 7)</div></div>
+  <div class="kpi-card"><div class="kpi-val">437k</div><div class="kpi-lbl">src/ + tests/ Rust LOC</div></div>
+  <div class="kpi-card"><div class="kpi-val">140</div><div class="kpi-lbl">Z3 &amp; Lean-checked rewrite rules</div></div>
+  <div class="kpi-card"><div class="kpi-val">1.18 s</div><div class="kpi-lbl">sat-smt vs 11.33 s Z3 (1,096 corpus)</div></div>
+</div>
+
+<div class="diagram-box">
+  <svg viewBox="0 0 820 210" width="100%" role="img" aria-label="custom_ir end-to-end pipeline" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#54595d"/>
+    </marker>
+  </defs>
+  <rect x="8" y="20" width="122" height="62" rx="4" fill="#eef5fc" stroke="#3366cc" stroke-width="1.4"/>
+  <text x="69" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Binary Images</text>
+  <text x="69" y="61" text-anchor="middle" font-size="10" fill="#54595d">ELF64 / PE32+</text>
+  <text x="69" y="74" text-anchor="middle" font-size="10" fill="#54595d">GBA / N64 ROM</text>
+
+  <rect x="160" y="20" width="118" height="62" rx="4" fill="#e8f5ee" stroke="#14866d" stroke-width="1.4"/>
+  <text x="219" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L0 Lift</text>
+  <text x="219" y="61" text-anchor="middle" font-size="10" fill="#54595d">arch-gba / mips / x86</text>
+  <text x="219" y="74" text-anchor="middle" font-size="10" fill="#54595d">ir-core + ir-eval</text>
+
+  <rect x="308" y="20" width="124" height="62" rx="4" fill="#e8f5ee" stroke="#14866d" stroke-width="1.4"/>
+  <text x="370" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L1 Canonical SSA</text>
+  <text x="370" y="61" text-anchor="middle" font-size="10" fill="#54595d">ir-passes + 140</text>
+  <text x="370" y="74" text-anchor="middle" font-size="10" fill="#54595d">egglog rules</text>
+
+  <rect x="462" y="20" width="142" height="62" rx="4" fill="#f5f3ff" stroke="#5a3696" stroke-width="1.4"/>
+  <text x="533" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L2 Analysis &amp; Index</text>
+  <text x="533" y="61" text-anchor="middle" font-size="10" fill="#54595d">Retypd, value-flow</text>
+  <text x="533" y="74" text-anchor="middle" font-size="10" fill="#54595d">Schema V33 / QIDX v15</text>
+
+  <rect x="634" y="20" width="176" height="62" rx="4" fill="#fef6e7" stroke="#ac6600" stroke-width="1.4"/>
+  <text x="722" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Reports, CLI &amp; MCP</text>
+  <text x="722" y="61" text-anchor="middle" font-size="10" fill="#54595d">PseudoPlan / JSON v1</text>
+  <text x="722" y="74" text-anchor="middle" font-size="10" fill="#54595d">26 commands / 58 MCP tools</text>
+
+  <line x1="130" y1="51" x2="158" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="278" y1="51" x2="306" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="432" y1="51" x2="460" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="604" y1="51" x2="632" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Lower verification & runtime lanes -->
+  <rect x="160" y="124" width="196" height="66" rx="4" fill="#eae8fc" stroke="#3a2d8f" stroke-width="1.4"/>
+  <text x="258" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L3 Verification &amp; SMT</text>
+  <text x="258" y="164" text-anchor="middle" font-size="10" fill="#54595d">ir-sat + receipts v5 + ir-lean</text>
+  <text x="258" y="178" text-anchor="middle" font-size="10" fill="#54595d">sibling sat_solver (CDCL + SMT)</text>
+
+  <rect x="392" y="124" width="212" height="66" rx="4" fill="#fdf2f2" stroke="#b32424" stroke-width="1.4"/>
+  <text x="498" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Live Runtime &amp; Trace Audit</text>
+  <text x="498" y="164" text-anchor="middle" font-size="10" fill="#54595d">IRPB v6: Linux ptrace, mGBA, GDB RSP</text>
+  <text x="498" y="178" text-anchor="middle" font-size="10" fill="#54595d">trace-audit v2 / EventJournal</text>
+
+  <rect x="634" y="124" width="176" height="66" rx="4" fill="#f8f9fa" stroke="#a2a9b1" stroke-width="1.4"/>
+  <text x="722" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Differential Oracles</text>
+  <text x="722" y="164" text-anchor="middle" font-size="10" fill="#54595d">ir-fuzz (5 oracles), Unicorn,</text>
+  <text x="722" y="178" text-anchor="middle" font-size="10" fill="#54595d">ir-cranelift JIT/AOT</text>
+
+  <line x1="350" y1="82" x2="290" y2="122" stroke="#3a2d8f" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+  <line x1="533" y1="82" x2="498" y2="122" stroke="#b32424" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+  <line x1="258" y1="124" x2="660" y2="82" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3" marker-end="url(#arr)"/>
+  <line x1="604" y1="157" x2="632" y2="157" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3"/>
+</svg>
+  <div class="diagram-caption"><strong>Figure 1.</strong> End-to-end architecture connecting binary admission, lossless L0/L1 IR, additive L2 whole-program indexing (Schema V33), proof-backed L3 verification on <code>sat_solver</code>, live runtime adapters (<code>IRPB v6</code>), and analyst/agent interfaces.</div>
+</div>
+
+<div class="mp-grid">
+  <section class="mp-box">
+    <h2>Start here: Core design</h2>
+    <ul>
+      <li><strong><a href="levels.html">The Four IR Levels (L0–L3)</a></strong> — Why separating exact machine semantics, canonical SSA, additive evidence, and contract summaries prevents silent unsoundness.</li>
+      <li><strong><a href="architecture.html">Architecture &amp; Safety Boundaries</a></strong> — Policy-enforced crate isolation, determinism allowlists, and the 3 audited unsafe boundaries.</li>
+      <li><strong><a href="lifters.html">Loaders &amp; ISA Lifters</a></strong> — GBA (ARM/Thumb), N64 (MIPS III O32), and x86-64 lifting with sealed image admission views.</li>
+      <li><strong><a href="formats-versions.html">Formats &amp; Wire Versions</a></strong> — Single-source-of-truth table from <code>versions.toml</code>.</li>
+    </ul>
+  </section>
+  <section class="mp-box blue">
+    <h2>Deep dives: What makes it unusual</h2>
+    <ul>
+      <li><strong><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></strong> — Kissat-style CDCL, DRAT proofs, and <code>#![forbid(unsafe_code)]</code> <code>sat-smt</code> outperforming Z3 4.15.3 by ~9.6× geomean on the 1,096-query corpus.</li>
+      <li><strong><a href="analysis-index.html">L2 Analysis &amp; Schema V33 Index</a></strong> — SCC-condensed Retypd solver, deterministic parallel indexing, Track 63.1 <code>CapturedTarget</code>, and non-excluding secondary RTTI corroboration.</li>
+      <li><strong><a href="verification-smt.html">Verification, Receipts &amp; Lean 4</a></strong> — Exact equivalence, inductive proofs, <code>receipts v5</code>, axiom-audited Lean 4 kernels, and 5-oracle fuzzing.</li>
+      <li><strong><a href="runtime-adapters.html">Runtime, Adapters &amp; Trace Audit</a></strong> — Reversible mGBA, Linux <code>ptrace</code>, and pure-Rust GDB RSP with mandatory pre-<code>Hello</code> attestation.</li>
+    </ul>
+  </section>
+  <section class="mp-box gray">
+    <h2>Human &amp; agent tooling</h2>
+    <ul>
+      <li><strong><a href="pseudo.html">Pseudocode &amp; Structured Reports</a></strong> — Shared <code>PseudoPlan</code>, accounting verification, and additive <code>pseudo-json v1</code>.</li>
+      <li><strong><a href="cli-mcp-examples.html">CLI, MCP Server &amp; Demos</a></strong> — 26 CLI commands, 58 MCP tools (read-only &amp; loopback-safe by default), and 6 zero-copyright runnable demos.</li>
+      <li><strong><a href="crates.html">Interactive Crate Encyclopedia</a></strong> — Sortable, filterable breakdown of all 32 crates with exact line counts.</li>
+    </ul>
+  </section>
+  <section class="mp-box gray">
+    <h2>Evidence &amp; README planning</h2>
+    <ul>
+      <li><strong><a href="evidence-history.html">Evidence, Benchmarks &amp; Limitations</a></strong> — Measured certification matrices (Round 62 V32 &amp; Round 63 V33 status), Lean/fuzz/trace-audit logs, and honest non-claims.</li>
+      <li><strong><a href="readme-blueprint.html">Public README Blueprint</a></strong> — Concrete proposal for what to put on page 1 of a public README versus keeping in deep docs.</li>
+    </ul>
+  </section>
+</div>
+
+<div class="mbox ok">
+  <strong>Offline browsing tip:</strong> Press <code>/</code> on any page to jump straight to the instant client-side search box across all 14 articles, crate names, wire formats, and Round 63 features. No web server or network access is needed.
+</div>
+
+      <div class="catlinks"><strong>Categories:</strong> Overview | custom_ir | sat_solver | Documentation</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

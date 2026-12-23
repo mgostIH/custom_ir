@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Runtime, Adapters & Trace Audit — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html" class="active">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">Runtime, Adapters & Trace Audit</h1><div class="site-sub">From the custom_ir encyclopedia</div>
+      
+<table class="infobox">
+  <caption>Runtime &amp; Adapters</caption>
+  <tbody>
+    <tr><th>Wire protocol</th><td><strong>IRPB v6</strong> (magic <code>IRPB</code>)</td></tr>
+    <tr><th>Trace format</th><td><strong>v2</strong> (image-bound)</td></tr>
+    <tr><th>Linux adapter</th><td><code>ptrace</code> (<span class="badge audit">sys.rs unsafe</span>)</td></tr>
+    <tr><th>GBA adapter</th><td>mGBA shim (<span class="badge audit">C FFI</span>)</td></tr>
+    <tr><th>GDB adapter</th><td>RSP TCP (<span class="badge safe">forbid unsafe</span>)</td></tr>
+    <tr><th>Permission gate</th><td><code>--allow-live-runtime</code></td></tr>
+  </tbody>
+</table>
+
+<p>Static analysis alone can leave indirect calls <code>Open</code> or hypotheses unconfirmed. <code>custom_ir</code> pairs its static index with a uniform binary observation protocol (<code>IRPB v6</code>) so live Linux processes, reversible GBA emulators, and remote GDB stubs all feed the same <code>EventJournal</code> and <code>trace-audit v2</code> verifier.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#protocol">IRPB v6 wire protocol (ir-protocol)</a></li><li><a href="#engine">Pure-Rust observation engine (ir-runtime)</a></li><li><a href="#adapters">The three target adapters</a></li><li><a href="#attest">Pre-Hello executable attestation</a></li><li><a href="#trace">trace-audit v2 &amp; trace-diff</a></li></ol></nav>
+
+<h2 id="protocol"><code>IRPB v6</code> wire protocol (<code>ir-protocol</code>)</h2>
+<p><code>ir-protocol</code> (3,742 src LOC) depends solely on <code>arch-common</code> and <code>ir-core</code>. It defines machine traits, <code>EventPayload</code>, <code>PartialState</code>, <code>ProbeSpec</code>, <code>CheckpointStore</code>, and the framed <code>IRPB\x06</code> binary codec. Every adapter links <em>only</em> <code>ir-protocol</code> directly.</p>
+
+<h2 id="engine">Pure-Rust observation engine (<code>ir-runtime</code>)</h2>
+<p><code>ir-runtime</code> (4,004 src LOC, safe Rust) implements the branch-aware <code>EventJournal</code>, <code>IrEvalMachine</code>, <code>diff_exec</code> / <code>find_divergence</code>, and rollback orchestration over checkpoints and watchpoints. Live execution is strictly opt-in (<code>--allow-live-runtime</code>) and executes the supplied target — it is not a sandbox.</p>
+
+<h2 id="adapters">The three target adapters</h2>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>Target adapter comparison</caption>
+  <thead><tr><th>Adapter</th><th>Target</th><th>Boundary</th><th>Key capabilities</th></tr></thead>
+  <tbody>
+    <tr><td><code>ir-linux-adapter</code></td><td>Linux x86-64 launched child</td><td><code>unsafe</code> isolated in <code>src/sys.rs</code> (<code>ptrace</code>)</td><td>Live probes, memory/register observation, controlled mutation, <code>diff_exec</code></td></tr>
+    <tr><td><code>ir-mgba-adapter</code></td><td>GBA (ARM7TDMI) via mGBA</td><td><code>src/ffi.rs</code> + <code>c/mgba_shim.&#123;h,c&#125;</code></td><td>Reversible execution, watchpoints, key schedules, savestate/savedata checkpoints</td></tr>
+    <tr><td><code>ir-gdb-adapter</code></td><td>Any GDB RSP TCP stub (QEMU, hardware debuggers)</td><td>Pure Rust (<code>#![forbid(unsafe_code)]</code>)</td><td>Cross-ISA remote probing, bounded RSP parsing, stop/thread tracking, mandatory attestation</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="attest">Pre-<code>Hello</code> executable attestation</h2>
+<p>Before accepting a remote GDB RSP session, <code>ir-gdb-adapter</code> performs mandatory pre-<code>Hello</code> executable-byte attestation against the local ELF/image bytes so observations cannot silently come from a mismatched binary or stale build.</p>
+
+<h2 id="trace"><code>trace-audit v2</code> &amp; <code>trace-diff</code></h2>
+<p><code>custom-ir trace-audit INDEX TRACE</code> compares live runtime witnesses against recorded static indirect sites — reporting counts of closed, corroborated, newly observed open, ambiguous, and discrepant sites. <strong>Important soundness rule (Round 63):</strong> non-excluding evidence such as secondary RTTI witnesses never produces negative <code>trace-audit</code> discrepancy claims. <code>trace-diff</code> isolates differences between two captures of the same image.</p>
+
+      <div class="catlinks"><strong>Categories:</strong> Runtime | IRPB v6 | ptrace | mGBA | GDB RSP | Trace Audit</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

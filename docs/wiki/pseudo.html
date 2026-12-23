@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pseudocode & Structured Reports — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html" class="active">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">Pseudocode & Structured Reports</h1><div class="site-sub">From the custom_ir encyclopedia</div>
+      
+<table class="infobox">
+  <caption>Reporting &amp; Pseudocode</caption>
+  <tbody>
+    <tr><th>Crate</th><td><code>ir-report</code> (18,341 src LOC)</td></tr>
+    <tr><th>Wire format</th><td><code>custom-ir-pseudo-json</code> <strong>v1</strong></td></tr>
+    <tr><th>Overlay format</th><td><strong>v2</strong> (image-bound SHA-1)</td></tr>
+    <tr><th>Safety</th><td><span class="badge safe">forbid unsafe</span> &middot; solver-free</td></tr>
+  </tbody>
+</table>
+
+<p><code>ir-report</code> turns lossless L1/L2 representations into readable text briefs, NDJSON dossiers, focused program slices, and structured pseudocode — while keeping every claim traceable to instruction PCs, accounting totals, and overlay provenance.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#plan">Shared PseudoPlan architecture</a></li><li><a href="#json">Structured pseudo-json v1 (and Round 63 additions)</a></li><li><a href="#overlays">Analyst overlays &amp; projections</a></li><li><a href="#views">Inspection views &amp; slices</a></li></ol></nav>
+
+<h2 id="plan">Shared <code>PseudoPlan</code> architecture</h2>
+<p>Both human text pseudocode and machine-readable <code>--format pseudo-json</code> render from the same borrowed <code>PseudoPlan</code> representation. Each emitted function carries an explicit <code>accounting_verified</code> boolean proving that rendered statements account for every lifted block/effect without silently dropping operations. Floating-point predicates emit explicit unordered semantics rather than conflating IEEE-754 comparisons with integer order.</p>
+
+<h2 id="json">Structured <code>pseudo-json v1</code> (and Round 63 additions)</h2>
+<ul>
+  <li>Format tag: <code>"format": "custom-ir-pseudo-json"</code>, <code>"format_version": 1</code>.</li>
+  <li><strong>Round 63 Track 63.3 (additive, v1-compatible):</strong> <code>crates/ir-report/src/pseudo/json.rs</code> indexes receipts in <strong>O(1)</strong> via <code>receipts_by_block: BTreeMap&lt;BlockId, Vec&lt;Value&gt;&gt;</code> and adds structured <code>"op_detail"</code> alongside <code>"op_kind"</code> for richer downstream tooling without breaking v1 consumers.</li>
+  <li>Round 63 also updates <code>pseudo/calls.rs</code> to display <code>InstalledMode::CapturedTarget</code> and <code>CAPTURED_PREMISE</code> honestly without implying receiver preservation after the call.</li>
+</ul>
+
+<h2 id="overlays">Analyst overlays &amp; projections</h2>
+<p><strong>Overlay v2</strong> stores image-bound analyst and agent annotations (symbol names, struct definitions, enums, bitflags, site notes) outside the binary and index. Edits support transactional <code>apply-batch</code>, <code>import-c</code> headers, <code>undo</code>, and stale-revision checks via CLI or writable MCP sessions (see <a href="cli-mcp-examples.html#demos">Demo 01 &amp; Demo 06</a>). Binding-changing operations (e.g., <code>set-image-base</code> inside a batch) are rejected so overlays cannot silently rebind away from the startup image.</p>
+
+<h2 id="views">Inspection views &amp; slices</h2>
+<ul>
+  <li><code>canonical</code> (default): faithful L1 SSA without speculative promotion.</li>
+  <li><code>guided</code>: fact-guided simplification using known constant/index facts.</li>
+  <li><code>clean</code> (<code>--mem2reg</code>): promotes private stack locals; implies <code>clean</code> and explicitly excludes <code>strict</code>.</li>
+  <li><code>slice</code>: narrows output to blocks/values relevant to a target site or register.</li>
+</ul>
+
+      <div class="catlinks"><strong>Categories:</strong> Reporting | Pseudocode | JSON | Overlays</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CLI, MCP Server & Showcase Demos — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html" class="active">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">CLI, MCP Server & Showcase Demos</h1><div class="site-sub">From the custom_ir encyclopedia</div>
+      
+<table class="infobox">
+  <caption>Frontends</caption>
+  <tbody>
+    <tr><th>Binary</th><td><code>custom-ir</code> (<code>ir-cli</code>)</td></tr>
+    <tr><th>CLI commands</th><td><strong>26</strong> (incl. <code>help</code>)</td></tr>
+    <tr><th>MCP transport</th><td>stdio JSON-RPC 2.0</td></tr>
+    <tr><th>MCP tools</th><td><strong>58</strong> (37 base + 12 writable + 9 runtime)</td></tr>
+    <tr><th>Output cap</th><td>64 KiB default (4 MiB max)</td></tr>
+    <tr><th>Showcase demos</th><td><strong>6</strong> runnable (<code>examples/run_all.sh</code>)</td></tr>
+  </tbody>
+</table>
+
+<p>Everything in <code>custom_ir</code> is accessible through one <code>BrokenPipe</code>-safe CLI binary (<code>custom-ir</code>) and an optional stdio JSON-RPC MCP server tailored for interactive agents. MCP is <strong>read-only by default</strong>, binds strictly to startup-declared resources, and rejects mutating or live tools unless explicit flags are passed.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 26 custom-ir CLI commands</a></li><li><a href="#mcp">The 58 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 6 zero-copyright showcase demos</a></li></ol></nav>
+
+<h2 id="cli">The 26 <code>custom-ir</code> CLI commands</h2>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>Grouped CLI surface (<code>crates/ir-cli/src/lib.rs</code>)</caption>
+  <thead><tr><th>Category</th><th>Commands</th></tr></thead>
+  <tbody>
+    <tr><td>Inspect &amp; index</td><td><code>inspect</code>, <code>elf</code>, <code>pe</code>, <code>n64</code>, <code>query</code>, <code>diff</code>, <code>scorecard</code>, <code>read-bytes</code></td></tr>
+    <tr><td>Audit &amp; traces</td><td><code>audit</code>, <code>trace-audit</code>, <code>trace-diff</code>, <code>trace</code>, <code>runtime</code></td></tr>
+    <tr><td>Eval &amp; standalone IR</td><td><code>eval</code>, <code>opt</code>, <code>learn</code></td></tr>
+    <tr><td>Verify &amp; explain</td><td><code>verify</code>, <code>check</code>, <code>compare</code>, <code>challenge</code>, <code>why</code>, <code>proof</code></td></tr>
+    <tr><td>State &amp; agents</td><td><code>overlay</code>, <code>workspace</code>, <code>mcp</code>, <code>help</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="mcp">The 58 MCP tools &amp; capability gates</h2>
+<p>Every tool in <code>crates/ir-cli/src/mcp/registry.rs</code> declares its exact startup capability requirements (<code>RequiresIndex</code>, <code>RequiresTarget</code>, <code>RequiresWritableOverlay</code>, <code>RequiresLiveRuntime</code>, <code>RequiresLiveLinux</code>). Writable and runtime tools stay completely hidden (and return <code>unknown tool</code>) unless opted in at startup.</p>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>MCP tool registry (58 total)</caption>
+  <thead><tr><th>Group</th><th>Count</th><th>Tools</th></tr></thead>
+  <tbody>
+    <tr><td>Index queries &amp; audits</td><td class="num">14</td><td><code>index_stats</code>, <code>trace_audit</code>, <code>trace_diff</code>, <code>audit</code>, <code>find_symbols</code>, <code>query_function</code>, <code>query_index</code>, <code>query_field_deps</code>, <code>query_field_accesses</code>, <code>query_layout</code>, <code>query_touches</code>, <code>open_breakdown</code>, <code>index_scorecard</code>, <code>query_call_sites</code></td></tr>
+    <tr><td>Target inspection &amp; eval</td><td class="num">8</td><td><code>read_image_bytes</code>, <code>eval_function</code>, <code>eval_snapshot</code>, <code>eval_call_sites</code>, <code>decompile_pseudo</code>, <code>export_ir</code>, <code>slice_function</code>, <code>specialize_function</code></td></tr>
+    <tr><td>Proofs, checks &amp; learning</td><td class="num">15</td><td><code>compare_functions</code>, <code>proof_lemma</code>, <code>proof_propose</code>, <code>proof_compare</code>, <code>opt_ir</code>, <code>eval_ir</code>, <code>scaffold_machine</code>, <code>learn_machine</code>, <code>challenge_observation</code>, <code>explain_why</code>, <code>check_reach</code>, <code>check_bounds</code>, <code>check_assert</code>, <code>check_depends_on</code>, <code>check_sink</code></td></tr>
+    <tr><td>Writable overlay / workspace (<code>--writable-overlay</code>)</td><td class="num">12</td><td><code>annotate_symbol</code>, <code>define_struct</code>, <code>add_site_note</code>, <code>overlay_apply_batch</code>, <code>workspace_status</code>, <code>workspace_undo</code>, <code>workspace_reload</code>, <code>workspace_refresh</code>, <code>workspace_premise_accept</code>, <code>workspace_premise_revoke</code>, <code>assumption_add</code>, <code>assumption_list</code></td></tr>
+    <tr><td>Live runtime (<code>--allow-live-runtime</code>)</td><td class="num">9</td><td><code>runtime_plan_probes</code>, <code>runtime_probe</code>, <code>runtime_diff_exec</code>, <code>runtime_diverge</code>, <code>runtime_session_start</code>, <code>runtime_session_inspect</code>, <code>runtime_session_control</code>, <code>runtime_session_close</code>, <code>runtime_session_extract_observations</code></td></tr>
+  </tbody>
+</table>
+</div>
+<div class="mbox ok">
+  <strong>Security boundary:</strong> MCP startup rejects non-loopback endpoints with numeric <code>SocketAddr</code> checks, binds one immutable startup image, prevents batches from rebinding <code>image_base</code>, and caps response bytes (<code>truncated: true</code> if exceeded; default 64 KiB).
+</div>
+
+<h2 id="demos">The 6 zero-copyright showcase demos</h2>
+<p>Run all six end-to-end with <code>./examples/run_all.sh</code> after building release binaries:</p>
+<ol>
+  <li><strong><code>01_incremental_re</code>:</strong> Compile C demo → index → <code>overlay init</code> + <code>import-c</code> + <code>apply-batch</code> + <code>undo</code> → <code>pseudo-json v1</code> verified with <code>accounting_verified == true</code>.</li>
+  <li><strong><code>02_mba_verify</code>:</strong> SMT-prove an obfuscated MBA addition matches <code>add %x, %y</code> (<code>PROVED</code>), then verify a 1-bit mutant returns a concrete counterexample.</li>
+  <li><strong><code>03_compositional_receipts</code>:</strong> Helper + caller inspection emitting verified <code>pseudo-json v1</code>.</li>
+  <li><strong><code>04_live_dynamic_loop</code>:</strong> Live <code>ir-linux-adapter</code> <code>ptrace</code> probe with <code>--plan-open</code> followed by clean <code>trace-audit v2</code>.</li>
+  <li><strong><code>05_gdb_remote_loop</code>:</strong> Remote GDB RSP probing of <code>qemu-x86_64 -g</code> through pure-Rust <code>ir-gdb-adapter</code> (attested, complete, exited cleanly).</li>
+  <li><strong><code>06_mcp_agent_loop</code>:</strong> Scripted stdio JSON-RPC session invoking <code>initialize</code>, <code>tools/list</code>, <code>decompile_pseudo</code>, <code>assumption_add</code>, <code>assumption_list</code>, and <code>overlay_apply_batch</code>.</li>
+</ol>
+
+      <div class="catlinks"><strong>Categories:</strong> CLI | MCP | JSON-RPC | Examples | Demos</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>L2 Analysis & Whole-Program Index — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html" class="active">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">L2 Analysis & Whole-Program Index</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">See also: <a href="formats-versions.html">Formats &amp; Wire Versions</a> for V33 cutover rules and <a href="evidence-history.html">Evidence &amp; Limitations</a> for benchmark measurements.</div>
+      
+<table class="infobox">
+  <caption>Analysis &amp; Index</caption>
+  <tbody>
+    <tr><th>Analysis crate</th><td><code>ir-analysis</code> (57,807 src LOC)</td></tr>
+    <tr><th>Index crate</th><td><code>ir-index</code> (67,356 src LOC)</td></tr>
+    <tr><th>Index schema</th><td><strong>V33</strong> (Round 63; cutover from V32)</td></tr>
+    <tr><th>Query cache</th><td><strong>QIDX v15</strong> (<code>IRQIDX\x0f\0</code>, frozen)</td></tr>
+    <tr><th>Determinism</th><td><code>BTreeMap</code>/<code>BTreeSet</code> policy in <code>whole/</code></td></tr>
+    <tr><th>SCC reuse</th><td>Pre-join sealed inputs; <code>0</code> warm misses</td></tr>
+  </tbody>
+</table>
+
+<p>The largest share of <code>custom_ir</code> (over 125,000 lines across <code>ir-analysis</code> and <code>ir-index</code>) computes scalable, deterministic whole-program evidence: value ranges, stack frames, effects, Retypd types, global layouts, indirect dispatch resolution, and cross-DLL linking — all persisted into a compact gzipped NDJSON archive that can be queried without re-lifting.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#retypd">Retypd SCC-condensed type solver</a></li><li><a href="#whole">Streaming whole-program index</a></li><li><a href="#qidx">QIDX v15 typed query cache</a></li><li><a href="#r63-captured">Round 63 Track 63.1: CapturedTarget witness</a></li><li><a href="#r63-rtti">Round 63 Track 63.2: Secondary RTTI corroboration</a></li><li><a href="#closed-api">Closed query API &amp; open breakdown</a></li></ol></nav>
+
+<h2 id="retypd">Retypd SCC-condensed type solver</h2>
+<p><code>ir-analysis</code> implements a pure-Rust, SCC-condensed, label-keyed delta Retypd solver (eliminating any direct <code>egglog</code> dependency inside <code>ir-analysis</code>). Historically, condensing mutual-subtype cycles cut variance closure on the full GBA benchmark from 51.185 s down to 4.325 s while matching a seeded six-rule oracle and Lean 4 quotient proofs (<code>docs/HISTORY.md</code>).</p>
+
+<h2 id="whole">Streaming whole-program index</h2>
+<ul>
+  <li>Processes strongly connected components (SCCs) in parallel (<code>--jobs N</code>), retaining only compact summaries rather than keeping every lifted CFG in RAM.</li>
+  <li>Supports cross-binary <code>--link DLL=INDEX</code> so library exports supply dispatch table prefixes, receiver stamps, and return stamps to callers.</li>
+  <li>Warm rebuilds (<code>--reuse-index</code>) reuse sealed pre-join SCC summaries; certification requires <code>cold == warm</code> byte-for-byte with <strong>0</strong> warm misses.</li>
+</ul>
+
+<h2 id="qidx">QIDX v15 typed query cache</h2>
+<p>For multi-megabyte indexes, <code>custom-ir query INDEX --write-query-cache OUT</code> builds a typed sidecar cache (magic <code>IRQIDX\x0f\0</code>) storing pre-indexed statistics and lazy-decoded function/proof entries. Because Schema V33 kept QIDX directory layouts and cached statistics unchanged, <strong>QIDX v15 remains frozen</strong> while <code>session/snapshot.rs</code> validates the index schema independently.</p>
+
+<h2 id="r63-captured">Round 63 Track 63.1: <code>CapturedTarget</code> witness</h2>
+<p>Previously, if a caller loaded a vptr from a factory result into a register, called a modeled direct helper that could overwrite the object's vptr, and then dispatched through the <em>already-captured</em> register, the live-epoch lane demanded object vptr stability and failed to persist the witness. Schema V33 splits <code>InstalledMode</code> into two mutually exclusive tagged variants:</p>
+<ul>
+  <li><strong><code>LiveEpoch &#123; crossings &#125;</code>:</strong> Existing V32 semantics (<code>observed_vptr_stability == !crossings.is_empty()</code>).</li>
+  <li><strong><code>CapturedTarget &#123; slot_load, transfer, path, crossings &#125;</code>:</strong> Emits distinct <code>IndirectReason::InstalledTargetCaptured</code> (<code>"installed_target_captured"</code>), <strong>never</strong> sets <code>observed_vptr_stability</code>, requires an exact <code>Base::Load(At)</code> feeding the dispatch demand, enforces strict pre-capture checks, and after capture permits only independently modeled non-retiring local direct calls (no virtual/opaque/retiring/unknown-store calls).</li>
+</ul>
+<p><code>validate_installations</code> independently replays both modes against <code>links</code>/facts, and <code>ownership/proof.rs</code> retains both post-capture <em>and</em> pre-capture direct callee dependencies so QIDX v15 lazy decoding succeeds. SCC reuse seals only pre-join inputs; <code>captured_reads</code> is emitted post-join.</p>
+
+<h2 id="r63-rtti">Round 63 Track 63.2: Secondary RTTI corroboration</h2>
+<p>Multiple-inheritance C++ objects store secondary vtable pointers at positive displacements (<code>+0x08</code>, etc.) inside the object. Track 63.2 adds sorted <code>secondary_receiver_stores</code> in <code>ir-analysis::codeptr</code>, validated in <code>whole/codeptr.rs</code> (unique, instruction site, positive word-aligned displacement, disjoint from offset 0, matching <code>table_stores</code>), and corroborated in <code>whole/codeptr/receiver.rs</code> against MSVC RTTI Complete Object Locators (identical <code>image_base</code>/class/hierarchy/bases, zero constructor offset, <code>pdisp == -1</code>, <code>mdisp == COL.offset == disp &gt; 0</code>, and coexisting install epoch).</p>
+<div class="mbox warn">
+  <strong>Strict non-exclusion invariant:</strong> <code>family_bases</code> keeps rejecting every secondary membership (<code>!next.primary</code>). Secondary RTTI witnesses never feed <code>Scope::Family</code>, <code>ReceiverScan::Scoped</code>, completeness promotion, or negative <code>trace-audit</code> conclusions — they are strictly additive <code>Corroborated</code> evidence executed outside <code>whole/codeptr/join/slots/scan.rs</code>.
+</div>
+
+<h2 id="closed-api">Closed query API &amp; open breakdown</h2>
+<p>Every open indirect site is partitioned into seven mutually exclusive evidence buckets via <code>--open-breakdown</code> (optionally <code>--by-loss</code> by transfer shape, blocker, receiver kind, frontier ownership, and exhausted budget). CLI and MCP output match byte-for-byte when untruncated. <code>why INDEX --site 0xPC</code> prints the recorded first rejection alongside the loss frontier.</p>
+
+      <div class="catlinks"><strong>Categories:</strong> Analysis | Retypd | Schema V33 | QIDX v15 | RTTI</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

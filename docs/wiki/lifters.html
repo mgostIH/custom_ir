@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loaders & ISA Lifters — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html" class="active">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">Loaders & ISA Lifters</h1><div class="site-sub">From the custom_ir encyclopedia</div>
+      
+<table class="infobox">
+  <caption>Loaders &amp; Lifters</caption>
+  <tbody>
+    <tr><th>Admission crate</th><td><code>ir-image</code> (4,451 src LOC)</td></tr>
+    <tr><th>Cartridge helper</th><td><code>gba-image</code> (391 src LOC)</td></tr>
+    <tr><th>Shared lifter base</th><td><code>arch-common</code> (2,095 src LOC)</td></tr>
+    <tr><th>GBA lifter</th><td><code>arch-gba</code> (2,494 src LOC)</td></tr>
+    <tr><th>MIPS lifter</th><td><code>arch-mips</code> (1,552 src LOC)</td></tr>
+    <tr><th>x86-64 lifter</th><td><code>arch-x86</code> (2,597 src LOC)</td></tr>
+  </tbody>
+</table>
+
+<p>Before lifting a single instruction, <code>custom_ir</code> validates executable headers, segment mappings, SHA-1 digests, and placement rules behind sealed views (<code>StaticDispatchView</code> and <code>NumericView</code>) in <code>ir-image</code>. That keeps loaders completely independent of analysis and solver crates.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#admission">Verified byte admission (ir-image)</a></li><li><a href="#isas">Supported ISAs &amp; lifters</a></li><li><a href="#oracles">Differential emulator oracles</a></li><li><a href="#limits">Known lifting scope limits</a></li></ol></nav>
+
+<h2 id="admission">Verified byte admission (<code>ir-image</code>)</h2>
+<ul>
+  <li><strong>ELF64:</strong> Segment mapping, symbol catalog, bounded <code>ir-image::dwarf</code> notes, PLT/GOT and RELRO models, and SHA-1 identity binding.</li>
+  <li><strong>PE32+ (EXE &amp; DLL):</strong> Windows x86-64 loader model, unwind-based function discovery, export/import tables for cross-DLL <code>--link</code> indexing, and RTTI descriptors (COL / complete object locator / PMD).</li>
+  <li><strong>GBA cartridge (<code>gba-image</code>):</strong> Pairs an ARM32 ELF with a matching cartridge ROM, verifies byte agreement in read-only ranges, separates ARM/Thumb executable ranges, and defines the GBA bus (EWRAM, IWRAM, ROM, MMIO).</li>
+  <li><strong>N64 ROM:</strong> Normalizes <code>.v64</code>/<code>.z64</code> byte order and admits mapped big-endian VR4300 boot segments (mutable RDRAM by default unless ranges are explicitly declared immutable).</li>
+</ul>
+
+<h2 id="isas">Supported ISAs &amp; lifters</h2>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>ISA lifter crates</caption>
+  <thead><tr><th>Crate</th><th>Architecture</th><th>ABI / Endian</th><th>Historical differential oracle result (<code>docs/HISTORY.md</code>)</th></tr></thead>
+  <tbody>
+    <tr><td><code>arch-gba</code></td><td>ARMv4T (ARM + Thumb, interworking, banked regs, GBA bus)</td><td>AAPCS-like / LE</td><td>10,240 sequences + 29 real fixture runs (egglog + Unicorn)</td></tr>
+    <tr><td><code>arch-mips</code></td><td>VR4300 (MIPS III boot subset)</td><td>O32 / BE</td><td>167 MIPS64 BE sequences matched</td></tr>
+    <tr><td><code>arch-x86</code></td><td>x86-64 user-mode subset (incl. SSE/MXCSR contracts)</td><td>SysV &amp; Win64 / LE</td><td>916 x86-64 sequences matched</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="oracles">Differential emulator oracles</h2>
+<p><code>tools/diff_gba.py</code>, <code>tools/diff_mips.py</code>, <code>tools/diff_x86.py</code>, <code>tools/diff_native.py</code>, and <code>tools/diff_mgba.py</code> compare lifted L0/L1 execution against Unicorn, native Cranelift execution, and live mGBA traces. Importantly, none of these external tools is required for offline <code>cargo test</code>.</p>
+
+<h2 id="limits">Known lifting scope limits</h2>
+<ul>
+  <li>L0 preserves architectural register, flag, memory-access, trap, and event order — <strong>not</strong> cycle timing, caches, or microarchitectural side channels.</li>
+  <li><code>arch-x86</code> covers a practical x86-64 subset rather than the full ISA manual; unsupported encodings fail explicitly instead of silently mis-lifting.</li>
+  <li>On PE binaries, leaf routines lacking unwind data may stop vtable prefix scanning unless discovered through another reference.</li>
+</ul>
+
+      <div class="catlinks"><strong>Categories:</strong> Lifters | ARM | Thumb | MIPS | x86-64 | ELF | PE</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Four IR Levels (L0–L3) — custom_ir Encyclopedia</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wiki-shell">
+  <aside class="wiki-sidebar" aria-label="Navigation">
+    <a class="wiki-brand" href="index.html">
+      <svg width="62" height="62" viewBox="0 0 64 64" role="img" aria-label="custom_ir emblem" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#a2a9b1" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="23" fill="none" stroke="#c8ccd1" stroke-width="1" stroke-dasharray="3,2"/>
+  <line x1="18" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="32" y2="15" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="18" y1="22" x2="24" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="46" y1="22" x2="40" y2="38" stroke="#14866d" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="40" y2="38" stroke="#5a3696" stroke-width="1.8"/>
+  <line x1="24" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <line x1="40" y1="38" x2="32" y2="49" stroke="#3366cc" stroke-width="1.8"/>
+  <circle cx="32" cy="15" r="4" fill="#3366cc"/>
+  <circle cx="18" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="46" cy="22" r="3.6" fill="#14866d"/>
+  <circle cx="24" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="40" cy="38" r="3.6" fill="#5a3696"/>
+  <circle cx="32" cy="49" r="4" fill="#202122"/>
+</svg>
+      <div class="wiki-brand-title">custom_ir</div>
+      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+    </a>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html" class="active">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group">
+      <div class="nav-group-title">Repository docs</div>
+      <ul>
+        <li><a href="../../README.md">README.md</a></li>
+        <li><a href="../../REPORT.md">REPORT.md</a></li>
+        <li><a href="../../PROFILE.md">PROFILE.md</a></li>
+        <li><a href="../../versions.toml">versions.toml</a></li>
+        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+      </ul>
+    </div>
+  </aside>
+  <div class="wiki-main">
+    <header class="wiki-topbar">
+      <div class="wiki-tabs" role="tablist">
+        <span class="wiki-tab current">Article</span>
+        <a class="wiki-tab" href="crates.html">Crates</a>
+        <a class="wiki-tab" href="sat-solver.html">sat_solver</a>
+        <a class="wiki-tab" href="evidence-history.html">Evidence</a>
+      </div>
+      <div class="search-wrap" role="search">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <span class="search-hint">/</span>
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+    </header>
+    <main class="wiki-article">
+      <h1 class="article-title">The Four IR Levels (L0–L3)</h1><div class="site-sub">From the custom_ir encyclopedia</div>
+      
+<p>Traditional decompilers aggressively simplify, discard flags, and invent types in place — making it impossible to prove whether an output still matches the original machine instructions. <strong><code>custom_ir</code></strong> separates semantic fidelity, algebraic simplification, heuristic/sound analysis, and summary substitution into four strictly layered levels.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#overview">Why four levels?</a></li><li><a href="#l0">L0 — Machine-faithful lift</a></li><li><a href="#l1">L1 — Canonical SSA &amp; egglog</a></li><li><a href="#l2">L2 — Additive evidence</a></li><li><a href="#l3">L3 — Contract-bound summaries</a></li><li><a href="#core">ir-core &amp; ir-eval internals</a></li></ol></nav>
+
+<h2 id="overview">Why four levels?</h2>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>The four IR levels</caption>
+  <thead><tr><th>Level</th><th>Name</th><th>Contents</th><th>Guarantee</th></tr></thead>
+  <tbody>
+    <tr><td><strong>L0</strong></td><td>Machine-faithful lift</td><td>Flat SSA micro-ops, explicit flags, ordered register/memory/device/trap/barrier events, byte provenance side table</td><td>Exact architectural replay against the same host (regs, flags, accesses, traps, event order; not cycle timing)</td></tr>
+    <tr><td><strong>L1</strong></td><td>Canonical SSA</td><td>Block parameters (no phis), registers promoted to SSA, ordered memory/MMIO, 140 egglog rewrite rules</td><td>Rules checked by Z3 at concrete widths &amp; Lean; result passes IR <code>verify</code>; opt-in SMT TV scoped to acyclic BV CFGs</td></tr>
+    <tr><td><strong>L2</strong></td><td>Evidence</td><td>Value ranges, stack frames, def-use webs, effects, Retypd types, global layouts, whole-program index</td><td>Additive side tables — L2 never rewrites L0 or L1</td></tr>
+    <tr><td><strong>L3</strong></td><td>Contract-bound summaries</td><td>Callee replaced by verified summary only under explicit, byte-matched contract and receipt</td><td>Separate projection; lossless levels remain untouched</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="l0">L0 — Machine-faithful lift</h2>
+<p>Every lifted instruction lowers to typed, arbitrary-width bitvector and IEEE-754 operations in <code>ir-core</code> (4,428 src LOC), preserving architectural status flags, exceptions/traps, memory-ordering barriers, and exact byte provenance. Nothing is silently dropped because an analysis "thinks" a flag is dead.</p>
+
+<h2 id="l1">L1 — Canonical SSA &amp; egglog</h2>
+<p><code>ir-passes</code> (8,227 src LOC) lifts L0 into block-parameter SSA, promotes architectural registers to SSA values while keeping memory and MMIO as ordered events, performs CSE/DCE, and runs equality saturation over <strong>140 named egglog rewrite rules</strong> organized into per-ISA rule packs.</p>
+<div class="mbox">
+  <strong>Scope honesty:</strong> All 140 rules are checked by Z3 at concrete widths (<code>tools/verify_rules.py</code>) and by Lean proofs. Optional SAT/SMT translation validation of L0→L1 is strictly scoped to <em>acyclic bitvector CFGs</em>; cyclic and floating-point functions are rejected rather than weakened.
+</div>
+
+<h2 id="l2">L2 — Additive evidence</h2>
+<p>L2 lives in <code>ir-analysis</code> (57,807 src LOC) and <code>ir-index</code> (67,356 src LOC). It computes value intervals/pentagons, literal pools, strides, ABI-private stack frames, register/memory effect summaries, global layouts, indirect dispatch candidates, and Retypd-style subtype graphs. Crucially, analysts can inspect L2 output alongside <code>canonical</code>, <code>guided</code>, or <code>clean</code> (Mem2Reg) views without mutating the underlying L0/L1 semantics.</p>
+
+<h2 id="l3">L3 — Contract-bound summaries</h2>
+<p>When a callee has a verified contract and proof receipt (<a href="verification-smt.html"><code>receipts v5</code></a>) bound to the exact image bytes and function extent, callers in L3 projections can replace the call with the summary — or apply guarded bounds when the caller discharges the guard. Missing or mismatched contracts simply retain the call.</p>
+
+<h2 id="core"><code>ir-core</code> &amp; <code>ir-eval</code> internals</h2>
+<ul>
+  <li><strong><code>ir-core</code>:</strong> Defines the AST, verifier, mnemonic-first text format, provenance side table, and SMT-LIB2 exporter.</li>
+  <li><strong><code>ir-eval</code></strong> (4,037 src LOC): Reference stepping interpreter, <code>MachineEnv</code> host trait, and deterministic softfloat implementation shared as the ground-truth execution semantics across differential tests and replay.</li>
+</ul>
+
+      <div class="catlinks"><strong>Categories:</strong> IR Design | SSA | egglog | Semantics</div>
+    </main>
+    <footer class="wiki-footer">
+      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
+      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      No guest source code included.
+    </footer>
+  </div>
+</div>
+<script src="search.js"></script>
+</body>
+</html>
