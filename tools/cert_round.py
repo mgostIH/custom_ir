@@ -205,10 +205,22 @@ def inventory(path, expected_version=None):
     return states, transfers, returns, counts, frozenset(failed_entries), frozenset(truncated_entries)
 
 
+def _normalize_v32_installed(details_json):
+    """Map V32's untagged InstalledLoad.crossings to V33's tagged LiveEpoch shape."""
+    details = json.loads(details_json)
+    installed = details.get('evidence', {}).get('installed')
+    if isinstance(installed, dict) and 'crossings' in installed and 'evidence' not in installed:
+        installed['evidence'] = {'mode': 'live_epoch', 'crossings': installed.pop('crossings')}
+        return json.dumps(details, sort_keys=True, separators=(',', ':'))
+    return details_json
+
+
 def soundness(baseline, candidate, baseline_version=None):
     old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, baseline_version)
     new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, INDEX_VERSION)
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
+    if old['version'] == 32 and new['version'] == 33:
+        before = {k: (state, targets, _normalize_v32_installed(details)) for k, (state, targets, details) in before.items()}
     lost, promoted = [], []
     for key, (state, targets, _) in before.items():
         now, current, _ = after.get(key, (None, None, None))

@@ -101,6 +101,34 @@ class SiteSoundness(unittest.TestCase):
         result = self.compare([(1, []), (2, [[1, 200], [0, 300]])], [(2, [[0, 300], [1, 200]]), (1, [])])
         self.assertEqual((result['lost_exhaustive'], result['open_to_exhaustive']), (0, 0))
 
+    def test_v32_to_v33_normalizes_live_epoch_tag_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def write_site(name, version, installed):
+                path = Path(folder) / name
+                rows = [
+                    {'kind': 'header', 'version': version, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': [{
+                            'kind': 'computed_call', 'source': [0, 104], 'block': 2,
+                            'completeness': 'corroborated', 'targets': [[0, 200]],
+                            'evidence': {'installed': installed},
+                        }]},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+            old = write_site('old.index', 32, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'crossings': []})
+            same = write_site('same.index', 33, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'evidence': {'mode': 'live_epoch', 'crossings': []}})
+            diff = write_site('diff.index', 33, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'evidence': {'mode': 'live_epoch', 'crossings': [{'import': {'block': 1, 'target': [0, 400]}}]}})
+            soundness(old, same, baseline_version=32)
+            with self.assertRaisesRegex(ValueError, 'changed indirect_sites'):
+                soundness(old, diff, baseline_version=32)
+
 
 class FastModeScheduling(unittest.TestCase):
     def test_left_jobs_uses_j4_for_giants_unless_full_serial(self):
