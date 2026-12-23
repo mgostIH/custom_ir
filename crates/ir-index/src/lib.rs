@@ -1079,6 +1079,51 @@ impl Shape {
             out.write_str(" }")
         })
     }
+
+    /// Human-text formatter using signed hexadecimal byte offsets and strides.
+    /// Leaves [`Self::display`] untouched for JSON and canonical compatibility.
+    pub fn display_hex(&self, id: ShapeRef) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |out| {
+            let recursive = if self.recursive { " recursive" } else { "" };
+            write!(out, "{id}{recursive} {{")?;
+            let fmt_field = |out: &mut std::fmt::Formatter<'_>, field: &ShapeField| -> std::fmt::Result {
+                for (dir, types) in [("R", &field.reads), ("W", &field.writes)] {
+                    if types.is_empty() { continue; }
+                    write!(out, " {} bv{} {dir}:", display::Offset(i128::from(field.offset)), field.width)?;
+                    for (i, ty) in types.iter().enumerate() {
+                        if i != 0 { out.write_str("|")?; }
+                        write!(out, "{ty}")?;
+                    }
+                    out.write_str(";")?;
+                }
+                Ok(())
+            };
+            for group in &self.fields {
+                match group {
+                    ShapeFieldGroup::Field(field) => fmt_field(out, field)?,
+                    ShapeFieldGroup::Overlap { fields } => {
+                        if let Some((start, end)) = ShapeFieldGroup::overlap_bounds(fields) {
+                            write!(out, " overlap [{}..{}) {{", display::Offset(start), display::Offset(end))?;
+                            for field in fields { fmt_field(out, field)?; }
+                            out.write_str(" }")?;
+                        }
+                    }
+                }
+            }
+            for region in &self.regions {
+                let dir = if region.write { 'W' } else { 'R' };
+                write!(out, " stride {}*{} {} bv{} {dir}:{} [{}]",
+                    display::Offset(i128::from(region.stride)), region.index_kind.as_str(),
+                    display::Offset(i128::from(region.offset)), region.width,
+                    region.ty, display::Arithmetic(region.arithmetic))?;
+                if let Some((lo, hi)) = region.index_bound {
+                    write!(out, " [{lo}..{hi}]")?;
+                }
+                out.write_str(";")?;
+            }
+            out.write_str(" }")
+        })
+    }
 }
 
 /// A shape field read derived on demand from [`summary::LocalFacts::shapes`].

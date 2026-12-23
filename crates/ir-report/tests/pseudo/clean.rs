@@ -336,7 +336,7 @@ entry: write_reg[10, bv64] 42:bv64
     ret
 }").unwrap());
         let text = f.show(false);
-        assert!(text.contains("r10:bv64 = 0x2a:bv64;"), "{text}");
+        assert!(text.contains("r10 = 0x2a;"), "{text}");
     }
 }
 
@@ -367,7 +367,7 @@ done: ret
 }").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
     let (setup, _) = text.split_once("sub_2000(").unwrap();
-    assert!(setup.contains("r10:bv64 = %0;"), "{text}");
+    assert!(setup.contains("r10 = %0;"), "{text}");
 }
 
 #[test]
@@ -402,7 +402,7 @@ done: ret
             },
         ]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("r11:bv64 = 0x2a:bv64;"), source == 0x1010, "{text}");
+        assert_eq!(text.contains("r11 = 0x2a;"), source == 0x1010, "{text}");
         assert!(!text.contains("corroborated ->") && !text.contains("sub_2000(r11"), "{text}");
     }
 }
@@ -441,8 +441,8 @@ entry: %r: bv64 = read_reg[11, bv64]
             };
             let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, index.as_ref());
             let root = text.split_once("fn root(").unwrap().1.split("\n}").next().unwrap();
-            assert_eq!(root.contains("0x2a:bv64"), !overwrite, "{text}");
-            if overwrite { assert!(text.contains("0x7:bv64"), "{text}"); }
+            assert_eq!(root.contains("0x2a"), !overwrite, "{text}");
+            if overwrite { assert!(text.contains("0x7"), "{text}"); }
         }
     }
 }
@@ -487,21 +487,21 @@ entry:
     EXIT
 }";
     let f = Fixture::new(&source.replace("EXIT", "ret"));
-    assert!(!f.show(false).contains("r10:bv64 ="));
+    assert!(!f.show(false).contains("r10 ="));
     assert!(f.show(true).contains("write_reg[r10, bv64]"));
     assert!(f.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None,
-        FrameContract::StrictFlatMemory).contains("r10:bv64 ="));
+        FrameContract::StrictFlatMemory).contains("r10 ="));
     for exit in ["trap_exit[3]", "barrier[2]\nret", "indirect_jump 0:bv32, 0x8000:bv64",
                  "call 0:bv32, 0x2000:bv64, done\ndone: %v: bv64 = read_reg[10, bv64]\nwrite_reg[0, bv64] %v\nret"] {
         let text = Fixture::new(&source.replace("EXIT", exit)).show(false);
-        assert!(text.contains("r10:bv64 ="), "{text}");
+        assert!(text.contains("r10 ="), "{text}");
     }
     let mut f = Fixture::new(&source.replace("EXIT", "call 0:bv32, 0x2000:bv64, done\ndone: ret"));
     for (body, keep) in [("ret", false), ("barrier[2]\nret", true),
                          ("%v: bv64 = read_reg[10, bv64]\nwrite_reg[0, bv64] %v\nret", true)] {
         f.functions.insert(CALLEE, parse(&format!("fn @child() -> () {{\nentry: {body}\n}} ")).unwrap());
         let text = f.show(false);
-        assert_eq!(text.contains("r10:bv64 = 0x2a:bv64") || text.contains("child(r10 = 0x2a:bv64)"), keep, "{text}");
+        assert_eq!(text.contains("r10 = 0x2a") || text.contains("child(r10 = 0x2a:bv64)"), keep, "{text}");
     }
 }
 
@@ -538,6 +538,6 @@ entry:
     let caller = text.split("fn callee(").next().unwrap();
     assert!(caller.contains("guard(") && caller.contains("trap_exit") || caller.contains("misaligned") || caller.contains("trap["),
         "alignment trap must not be proved/omitted after clobbered rbx:\n{caller}");
-    assert!(caller.contains("r10:bv64 = 0x2a:bv64") || caller.contains("0x2a:bv64"),
+    assert!(caller.contains("r10 = 0x2a") || caller.contains("0x2a"),
         "surviving trap must preserve observer visibility of prior scratch write:\n{caller}");
 }

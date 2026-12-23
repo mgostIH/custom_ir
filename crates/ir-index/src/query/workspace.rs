@@ -184,21 +184,41 @@ impl Selectors {
             .map_err(|error| error.to_string())
     }
 
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FunctionFormat {
+    CompactText,
+    VerboseText,
+    Json,
+}
+
+impl FunctionFormat {
+    pub(crate) fn from_flags(json: bool, verbose: bool) -> Result<Self, String> {
+        match (json, verbose) {
+            (true, true) => Err("--verbose applies only to text output".into()),
+            (true, false) => Ok(Self::Json),
+            (false, true) => Ok(Self::VerboseText),
+            (false, false) => Ok(Self::CompactText),
+        }
+    }
+}
+
+impl Selectors {
     pub(crate) fn render_function(
         &self, index: &Index, entry: Pc, body: Result<&PublishedSummary, bool>,
-        hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
+        hardware: Option<HardwareNames<'_>>, format: FunctionFormat, out: &mut impl Write,
     ) -> Result<(), String> {
         let names: Names<'_> = index.query_names(None, hardware);
-        let result = if json {
-            index.render_function_json(entry, body.ok(), out)
-        } else {
-            match body {
-                Ok(body) => index.render_function(&names, body, |pc| self.name_at(pc), out),
+        let result = match format {
+            FunctionFormat::Json => index.render_function_json(entry, body.ok(), out),
+            FunctionFormat::CompactText | FunctionFormat::VerboseText => match body {
+                Ok(body) => index.render_function(&names, body, |pc| self.name_at(pc), format == FunctionFormat::VerboseText, out),
                 Err(linked_missing) => {
                     let linked = linked_missing || names.linked_entry(entry);
                     Index::render_missing_function(&names, entry, self.called.binary_search(&entry).is_ok(), linked, out)
                 }
-            }
+            },
         };
         result.map_err(|e| e.to_string())
     }

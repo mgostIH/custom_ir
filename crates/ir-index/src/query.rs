@@ -96,6 +96,8 @@ pub(super) struct QueryOptions<'a> {
     pub(super) atlas: Option<&'a objects::Atlas>,
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
+    /// Expand full per-site details on `--function` / `--address` / `--symbol`.
+    pub(super) verbose: bool,
     pub(super) stats_top_globals: Option<usize>,
     pub(super) call_paths: Option<(&'a str, &'a str)>,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
@@ -325,7 +327,7 @@ impl Index {
             }
             "--find" => self.find(&names, required()?, options.json, &mut out),
             "--function" | "--address" | "--symbol" if options.json => self.function_json(&names, required()?, &mut out),
-            "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, &mut out),
+            "--function" | "--address" | "--symbol" => self.describe_function(&names, required()?, options.verbose, &mut out),
             "--list-functions" => {
                 if arg.is_some() { return Err("--list-functions takes no argument".into()); }
                 lookup::list_functions(&names, self.functions.iter().map(|f| (f.name.as_str(), f.entry)), options.json, &mut out)
@@ -1291,8 +1293,8 @@ fn proved_indirect(edge: &CallEdge) -> std::cmp::Reverse<bool> {
     std::cmp::Reverse(edge.kind.exhaustive())
 }
 
-fn edge_label(edge: &CallEdge) -> &str {
-    match edge.kind {
+fn edge_kind_label(kind: EdgeKind) -> &'static str {
+    match kind {
         EdgeKind::Direct => "direct (proved)",
         EdgeKind::DirectExternal => "direct external (proved target, unavailable body)",
         EdgeKind::StaticLocal => "static local transfer",
@@ -1320,6 +1322,10 @@ fn edge_label(edge: &CallEdge) -> &str {
     }
 }
 
+fn edge_label(edge: &CallEdge) -> &'static str {
+    edge_kind_label(edge.kind)
+}
+
 fn write_conditional_edge_abi(owner: &PublishedSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
     let abi = edge_abi(owner, edge);
     if abi.abi() { write!(out, " [{abi}]")?; }
@@ -1337,7 +1343,7 @@ fn edge_abi(owner: &PublishedSummary, edge: &CallEdge) -> crate::CodePtrConditio
     abi
 }
 
-fn edge_sites<'a>(owner: &'a PublishedSummary, edge: &'a CallEdge) -> impl Iterator<Item = &'a IndirectRecord> {
+pub(super) fn edge_sites<'a>(owner: &'a PublishedSummary, edge: &'a CallEdge) -> impl Iterator<Item = &'a IndirectRecord> {
     owner.joined().indirect_sites.iter().flatten().filter(|site| {
         let c = site.evidence.conditions;
         (edge.kind != EdgeKind::IndirectLinked || c.linked_library)

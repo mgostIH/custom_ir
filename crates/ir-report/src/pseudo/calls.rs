@@ -892,7 +892,149 @@ impl CallNotes {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CallInterns {
+    pub(super) post_defs: Vec<(String, String)>,
+    pub(super) post: std::collections::BTreeMap<usize, usize>,
+    pub(super) in_defs: Vec<(String, String)>,
+    pub(super) inputs: std::collections::BTreeMap<usize, (usize, usize)>,
+    pub(super) compact_tags: bool,
+    pub(super) used_o: bool,
+    pub(super) used_a: bool,
+    pub(super) used_s: bool,
+    pub(super) used_u: bool,
+    pub(super) used_us: bool,
+}
+
+impl CallInterns {
+    pub(super) fn build(plan: &PseudoPlan<'_>) -> Self {
+        let mut interns = Self::default();
+        if plan.opts.strict || plan.opts.verbose {
+            return interns;
+        }
+        let mut post_counts: Vec<(Vec<RegId>, String, usize, Vec<usize>)> = Vec::new();
+        type InCount = (Vec<RegId>, String, usize, Vec<(usize, usize)>);
+        let mut in_counts: Vec<InCount> = Vec::new();
+        let index = plan.input.supplements.index;
+        for (n, b) in plan.body.blocks.iter().enumerate() {
+            let term = &b.term;
+            if !matches!(term, Term::Call { .. }) && !plan.mechanics.tails[n] {
+                continue;
+            }
+            let args = &plan.call_args[n];
+            if plan.short_call_notes {
+                interns.compact_tags = true;
+                let (unknown, snapshot_unknown) = plan.call_unknown_flags(n, term, index);
+                interns.used_o |= !args.known;
+                interns.used_a |= !args.assumed_preserved.is_empty();
+                interns.used_s |= args.snapshot_args.is_some();
+                interns.used_u |= unknown;
+                interns.used_us |= snapshot_unknown && (!unknown || args.snapshot_args.is_some());
+            }
+            if args.outputs.len() >= 2 {
+                if let Some(entry) = post_counts.iter_mut().find(|(regs, _, _, _)| regs == &args.outputs) {
+                    entry.2 += 1;
+                    entry.3.push(n);
+                } else {
+                    let text = args.outputs.iter().map(|&r| plan.reg(r).into_owned()).collect::<Vec<_>>().join(", ");
+                    post_counts.push((args.outputs.clone(), text, 1, vec![n]));
+                }
+            }
+            let prefix_len = plan.supplemental_in_prefix(n);
+            if args.regs.len() >= prefix_len + 2 {
+                let tail: Vec<RegId> = args.regs[prefix_len..].iter().map(|a| a.reg).collect();
+                if let Some(entry) = in_counts.iter_mut().find(|(regs, _, _, _)| regs == &tail) {
+                    entry.2 += 1;
+                    entry.3.push((n, prefix_len));
+                } else {
+                    let text = tail.iter().map(|&r| plan.reg(r).into_owned()).collect::<Vec<_>>().join(", ");
+                    in_counts.push((tail, text, 1, vec![(n, prefix_len)]));
+                }
+            }
+        }
+        // Sort most frequent first for shorter tags; stable tie-break by first occurrence.
+        const POST_LEGEND_BYTES: usize = "  // post = demanded post-call register values; not guaranteed writes or ABI returns.\n".len();
+        post_counts.sort_by_key(|a| std::cmp::Reverse(a.2));
+        let mut total_post_saved = 0usize;
+        for (_, text, count, sites) in post_counts {
+            let k = interns.post_defs.len();
+            let tag = format!("P{k}");
+            let orig_cost = count * (text.len() + 5);
+            // " -> post {tag}" is 9 + tag.len() bytes per site; legend line is "  // post {tag} = {{{text}}}\n".
+            let new_cost = (16 + tag.len() + text.len()) + count * (9 + tag.len());
+            if count >= 2 && orig_cost > new_cost {
+                total_post_saved += orig_cost - new_cost;
+                for n in sites {
+                    interns.post.insert(n, k);
+                }
+                interns.post_defs.push((tag, text));
+            }
+        }
+        if total_post_saved <= POST_LEGEND_BYTES {
+            interns.post.clear();
+            interns.post_defs.clear();
+        }
+        in_counts.sort_by_key(|a| std::cmp::Reverse(a.2));
+        for (_, text, count, sites) in in_counts {
+            let k = interns.in_defs.len();
+            let tag = format!("I{k}");
+            let orig_cost = count * text.len();
+            let new_cost = (14 + tag.len() + text.len()) + count * (3 + tag.len());
+            if count >= 2 && orig_cost > new_cost {
+                for (n, prefix_len) in sites {
+                    interns.inputs.insert(n, (prefix_len, k));
+                }
+                interns.in_defs.push((tag, text));
+            }
+        }
+        interns
+    }
+}
+
 impl PseudoPlan<'_> {
+    fn call_unknown_flags(&self, n: usize, term: &Term, index: Option<&crate::brief::indexed::CalleeIndex>) -> (bool, bool) {
+        let block = BlockId(n as u32);
+        let direct = destination(term);
+        let call = self.input.analysis.calls.get(&(self.entry, block));
+        let callee = direct.or_else(|| call.and_then(|c| c.target))
+            .or_else(|| (!self.opts.strict).then(|| self.call_args[n].target).flatten());
+        let indexed = callee
+            .and_then(|c| index?.summary(c))
+            .filter(|r| r.failure().is_none() && !r.authority().is_restricted());
+        let live = callee.and_then(|c| self.effects.get(&c));
+        let unknown = live.is_none_or(|e| {
+            e.unknown_call
+                || e.unresolved_indirect
+                || e.unknown_memory_read
+                || e.unknown_memory_write
+        });
+        let snapshot_unknown = indexed.is_some_and(index_unknown);
+        (unknown, snapshot_unknown)
+    }
+
+    fn supplemental_in_prefix(&self, n: usize) -> usize {
+        let args = &self.call_args[n];
+        let block = BlockId(n as u32);
+        let ranges = self.input.analysis.ranges.get(&self.entry).filter(|r| r.reachable(block));
+        let mut prefix = args.regs.len();
+        while prefix > 0 {
+            let arg = &args.regs[prefix - 1];
+            let has_label = ranges.and_then(|r| r.register(block, arg.reg)).and_then(|v| v.unsigned())
+                .is_some_and(|(lo, hi)| lo == hi && self.has_address_label(lo));
+            let grouped = grouped_slot(self.input.abi, &args.regs, arg.reg).is_some();
+            if self.input.abi.is_arg_register(arg.reg)
+                || arg.assignment.is_some()
+                || arg.entry.is_some()
+                || has_label
+                || grouped
+            {
+                break;
+            }
+            prefix -= 1;
+        }
+        prefix
+    }
+
     pub(super) fn plan_call_legend(&mut self) {
         self.short_call_notes = self.call_args.iter().enumerate().filter(|(n, args)| {
             (matches!(self.body.blocks[*n].term, Term::Call { .. }) || self.mechanics.tails[*n])
@@ -900,17 +1042,10 @@ impl PseudoPlan<'_> {
         }).nth(1).is_some();
     }
 
-    pub(super) fn call_legend(&self, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn call_legend_in(&self, out: &mut impl Write, state: &super::render::RenderState) -> io::Result<()> {
         let mut seen = BTreeSet::new();
-        let (mut open, mut preserved, mut snapshot) = (false, false, false);
         for (n, b) in self.body.blocks.iter().enumerate() {
             if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
-            let args = &self.call_args[n];
-            if !args.known || !args.assumed_preserved.is_empty() || args.snapshot_args.is_some() {
-                open |= !args.known;
-                preserved |= !args.assumed_preserved.is_empty();
-                snapshot |= args.snapshot_args.is_some();
-            }
             let Some(index) = self.input.supplements.index else { continue; };
             for record in self.indirect_records(n) {
                 if !self.opts.strict && !record.targets.is_empty()
@@ -934,12 +1069,44 @@ impl PseudoPlan<'_> {
                 }
             }
         }
-        if self.short_call_notes {
+        let interns = &state.calls;
+        if interns.compact_tags {
+            let mut defs = Vec::new();
+            let open_label;
+            if interns.used_o {
+                open_label = format!("O=open arity ({})", self.input.abi_name);
+                defs.push(open_label.as_str());
+            }
+            if interns.used_a { defs.push("A=ABI preservation assumed"); }
+            if interns.used_s { defs.push("S=snapshot args (index ABI/memory)"); }
+            if interns.used_u { defs.push("U=unknown effects"); }
+            if interns.used_us { defs.push("Us=snapshot unknown effects"); }
+            if !defs.is_empty() {
+                writeln!(out, "  // tags: {}", defs.join("; "))?;
+            }
+        } else if self.short_call_notes {
+            let (mut open, mut preserved, mut snapshot) = (false, false, false);
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
+                let args = &self.call_args[n];
+                open |= !args.known;
+                preserved |= !args.assumed_preserved.is_empty();
+                snapshot |= args.snapshot_args.is_some();
+            }
             write!(out, "  //")?;
             if open { write!(out, " [open-call] arity unproved; suspected {}.", self.input.abi_name)?; }
             if preserved { write!(out, " [ABI] preservation assumed.")?; }
             if snapshot { write!(out, " [args] snapshot arguments under index ABI/memory.")?; }
             writeln!(out)?;
+        }
+        if !interns.post_defs.is_empty() {
+            writeln!(out, "  // post = demanded post-call register values; not guaranteed writes or ABI returns.")?;
+            for (tag, list) in &interns.post_defs {
+                writeln!(out, "  // post {tag} = {{{list}}}")?;
+            }
+        }
+        for (tag, list) in &interns.in_defs {
+            writeln!(out, "  // in {tag} = {{{list}}}")?;
         }
         Ok(())
     }
@@ -975,14 +1142,14 @@ impl PseudoPlan<'_> {
         Ok(())
     }
 
-    pub fn call(&self, out: &mut impl Write, n: usize, term: &Term) -> io::Result<()> {
+    pub(super) fn call(&self, out: &mut impl Write, state: &super::render::RenderState, n: usize, term: &Term) -> io::Result<()> {
         let (context, target) = match term {
             Term::Call { context, target, .. } | Term::IndirectJump { context, target } => (context, target),
             Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!(),
         };
         let block = BlockId(n as u32);
         let site = Site::Term(block);
-        self.call_stack(out, n)?;
+        self.call_stack_in(out, state, n)?;
         let source = self
             .annotations.provenance
             .and_then(|p| p.get(&site))
@@ -1015,16 +1182,19 @@ impl PseudoPlan<'_> {
         let dispatch = self.dispatches.get(&n);
         let detailed = self.opts.strict || self.opts.verbose;
         let mut notes = CallNotes { strict: self.opts.strict, started: false };
+        let post_intern = state.calls.post.get(&n).copied();
         if !self.opts.strict {
             let args = &self.call_args[n];
             if self.mechanics.tails[n] { write!(out, "return tail_call ")?; }
-            if args.outputs.len() > 1 { write!(out, "(")?; }
-            for (i, &reg) in args.outputs.iter().enumerate() {
-                if i != 0 { write!(out, ", ")?; }
-                write!(out, "{}", self.reg(reg))?;
+            if post_intern.is_none() {
+                if args.outputs.len() > 1 { write!(out, "(")?; }
+                for (i, &reg) in args.outputs.iter().enumerate() {
+                    if i != 0 { write!(out, ", ")?; }
+                    write!(out, "{}", self.reg(reg))?;
+                }
+                if args.outputs.len() > 1 { write!(out, ")")?; }
+                if !args.outputs.is_empty() { write!(out, " = ")?; }
             }
-            if args.outputs.len() > 1 { write!(out, ")")?; }
-            if !args.outputs.is_empty() { write!(out, " = ")?; }
         }
         if let Some(direct) = direct {
             write!(out, "{}", name(self.input, self.overlay, direct))?;
@@ -1037,13 +1207,13 @@ impl PseudoPlan<'_> {
                     write!(out, " */")?;
                 }
             } else {
-                self.operand(out, target, false)?;
+                self.operand_in(out, state, target, false)?;
             }
         } else {
             write!(out, "indirect(")?;
-            self.operand(out, context, false)?;
+            self.operand_in(out, state, context, false)?;
             write!(out, ", ")?;
-            self.operand(out, target, false)?;
+            self.operand_in(out, state, target, false)?;
             write!(out, ")")?;
         }
         write!(out, "(")?;
@@ -1091,7 +1261,9 @@ impl PseudoPlan<'_> {
             write!(out, ");")?;
         } else {
             let args = &self.call_args[n];
-            for (i, &CallArg { reg, assignment, entry, .. }) in args.regs.iter().enumerate() {
+            let in_intern = state.calls.inputs.get(&n).copied();
+            let show_len = in_intern.map_or(args.regs.len(), |(prefix_len, _)| prefix_len);
+            for (i, &CallArg { reg, assignment, entry, .. }) in args.regs[..show_len].iter().enumerate() {
                 if i != 0 { write!(out, ", ")?; }
                 // Win64 may prepare both lanes of one slot (e.g. varargs).
                 // Keep both pieces of evidence without inventing a second slot.
@@ -1104,7 +1276,7 @@ impl PseudoPlan<'_> {
                 write!(out, "{}", self.reg(reg))?;
                 if let Some(i) = assignment {
                     write!(out, " = ")?;
-                    self.operand(out, &self.body.blocks[n].insts[i].args[0], false)?;
+                    self.operand_in(out, state, &self.body.blocks[n].insts[i].args[0], false)?;
                 } else if let Some(origin) = entry {
                     write!(out, " = {}", self.entry_name(origin))?;
                 } else if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
@@ -1115,7 +1287,39 @@ impl PseudoPlan<'_> {
                 }
                 if before && !after { write!(out, "}}")?; }
             }
-            write!(out, ");")?;
+            if let Some((prefix_len, idx)) = in_intern {
+                if prefix_len > 0 { write!(out, "; ")?; }
+                write!(out, "in+{}", state.calls.in_defs[idx].0)?;
+            }
+            write!(out, ")")?;
+            if let Some(idx) = post_intern {
+                write!(out, " -> post {}", state.calls.post_defs[idx].0)?;
+            }
+            write!(out, ";")?;
+            let (unknown, snapshot_unknown) = self.call_unknown_flags(n, term, index);
+            let show_snapshot_unknown = snapshot_unknown && (!unknown || detailed || args.snapshot_args.is_some());
+            if state.calls.compact_tags {
+                let mut compact = Vec::new();
+                if !args.known { compact.push("O"); }
+                if !args.assumed_preserved.is_empty() { compact.push("A"); }
+                if args.snapshot_args.is_some() { compact.push("S"); }
+                if unknown { compact.push("U"); }
+                if show_snapshot_unknown { compact.push("Us"); }
+                if !compact.is_empty() {
+                    notes.field(out)?;
+                    write!(out, "[{}]", compact.join(","))?;
+                    if let Some(premises) = &args.snapshot_args {
+                        for (applies, premise) in [
+                            (premises.declared, "declared-contract"),
+                            (premises.receipt, "proved-receipt"),
+                            (premises.linked, "linked-library"),
+                        ] {
+                            if applies { write!(out, "; {premise}")?; }
+                        }
+                    }
+                    notes.end_field(out)?;
+                }
+            }
             if self.mechanics.tails[n] {
                 notes.field(out)?;
                 let proven = args.target.is_some() || records().any(|r| r.kind == SiteKind::IndirectJump && r.completeness == Completeness::Exhaustive
@@ -1125,7 +1329,7 @@ impl PseudoPlan<'_> {
                 if proven { write!(out, "frame-verified")?; }
                 else { write!(out, "frame-ready; open dispatch target (tail transfer assumed under ABI)")?; }
             }
-            if !args.known {
+            if !state.calls.compact_tags && !args.known {
                 notes.field(out)?;
                 if self.short_call_notes { write!(out, "[open-call]")?; }
                 else { write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?; }
@@ -1134,7 +1338,7 @@ impl PseudoPlan<'_> {
                 notes.field(out)?;
                 write!(out, "host observes state")?;
             }
-            if !args.assumed_preserved.is_empty() {
+            if !state.calls.compact_tags && !args.assumed_preserved.is_empty() {
                 notes.field(out)?;
                 if self.opts.verbose {
                     write!(out, "assumed preserved:")?;
@@ -1183,7 +1387,7 @@ impl PseudoPlan<'_> {
             if direct.is_none() { write!(out, " {}", name(self.input, self.overlay, callee))?; }
             notes.end_field(out)?;
         }
-        if !self.opts.strict && let Some(premises) = &self.call_args[n].snapshot_args {
+        if !self.opts.strict && !state.calls.compact_tags && let Some(premises) = &self.call_args[n].snapshot_args {
             notes.field(out)?;
             if self.short_call_notes { write!(out, "[args]")?; }
             else { write!(out, "snapshot arguments: index ABI/memory")?; }
@@ -1311,19 +1515,13 @@ impl PseudoPlan<'_> {
                 }
             }
         }
-        let unknown = live.is_none_or(|e| {
-            e.unknown_call
-                || e.unresolved_indirect
-                || e.unknown_memory_read
-                || e.unknown_memory_write
-        });
-        let snapshot_unknown = indexed.is_some_and(index_unknown);
-        if unknown {
+        let (unknown, snapshot_unknown) = self.call_unknown_flags(n, term, index);
+        if !state.calls.compact_tags && unknown {
             notes.field(out)?;
             write!(out, "unknown effects")?;
             notes.end_field(out)?;
         }
-        if snapshot_unknown && (!unknown || detailed || self.call_args[n].snapshot_args.is_some()) {
+        if !state.calls.compact_tags && snapshot_unknown && (!unknown || detailed || self.call_args[n].snapshot_args.is_some()) {
             notes.field(out)?;
             write!(out, "snapshot: unknown effects")?;
             notes.end_field(out)?;

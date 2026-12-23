@@ -18,6 +18,8 @@ struct Function {
     selector: Option<String>,
     #[serde(default)]
     format: Format,
+    #[serde(default)]
+    verbose: bool,
 }
 
 #[derive(Deserialize)]
@@ -217,8 +219,11 @@ pub(super) fn find_symbols(arguments: Value, context: &mut ToolContext<'_, '_, '
 }
 
 pub(super) fn query_function(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let Function { selector, format } = parse(arguments)?;
-    run_validated_query(context, validate(QueryRequest::Function { selector: function_target(selector)? })?, format)
+    let Function { selector, format, verbose } = parse(arguments)?;
+    if verbose && format == Format::Json {
+        return Err(invalid("verbose applies only to text output"));
+    }
+    run_validated_query(context, validate(QueryRequest::Function { selector: function_target(selector)?, verbose })?, format)
 }
 
 pub(super) fn query_call_sites(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {

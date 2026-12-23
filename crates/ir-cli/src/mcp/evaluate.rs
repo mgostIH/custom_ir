@@ -6,7 +6,12 @@ use super::{ToolContext, ToolResult, invalid, parse};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadImageBytes { address: ImageAddress, length: usize }
+struct ReadImageBytes {
+    address: ImageAddress,
+    length: usize,
+    #[serde(default)]
+    words: Option<image_bytes::WordFormat>,
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -15,7 +20,7 @@ enum ImageAddress { Number(u64), Hex(String) }
 pub(super) fn read_image_bytes(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let ToolContext { out, bound, spec, .. } = context;
     let image = bound.map(|bound| bound.image);
-    let ReadImageBytes { address, length } = parse(arguments)?;
+    let ReadImageBytes { address, length, words } = parse(arguments)?;
     let address = match address {
         ImageAddress::Number(address) => address,
         ImageAddress::Hex(text) => image_bytes::parse_address(&text).ok_or_else(|| invalid("invalid guest address"))?,
@@ -23,8 +28,13 @@ pub(super) fn read_image_bytes(arguments: Value, context: &mut ToolContext<'_, '
     image_bytes::check_length(length).map_err(invalid)?;
     let image = match spec.target(image) { Ok(image) => image, Err(message) => return Ok(Err(message.into())) };
     let address = image.data_address(address).map_err(invalid)?;
-    let preview = image.read(address, length).map_err(invalid)?;
-    Ok(image_bytes::write_preview(out, &preview, true).map_err(|error| error.to_string()))
+    if let Some(format) = words {
+        let preview = image.read_words(address, length, format).map_err(invalid)?;
+        Ok(image_bytes::write_words_preview(out, &preview, true).map_err(|error| error.to_string()))
+    } else {
+        let preview = image.read(address, length).map_err(invalid)?;
+        Ok(image_bytes::write_preview(out, &preview, true).map_err(|error| error.to_string()))
+    }
 }
 
 pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {

@@ -191,8 +191,8 @@ pub(super) fn find_symbols(name: &str) -> Value {
 }
 
 pub(super) fn query_function(name: &str) -> Value {
-    function_tool(name, "Report a function's recorded signature, effects, accesses, returns and shapes.",
-        "selector", json!({"format": text_format()}), &[])
+    function_tool(name, "Report a function's recorded signature, effects, accesses, returns and shapes (compact text by default; verbose expands all transfer sites, continuation reads, and raw stored diagnostics).",
+        "selector", json!({"format": text_format(), "verbose": boolean()}), &[])
 }
 
 pub(super) fn query_index(name: &str) -> Value {
@@ -254,9 +254,10 @@ pub(super) fn query_call_sites(name: &str) -> Value {
 }
 
 pub(super) fn read_image_bytes(name: &str) -> Value {
-    tool(name, "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
+    tool(name, "Read initial bytes from the guest image bound at startup; optional words decodes complete target-endian u64/u32 words while keeping raw bytes and qualifications. Never reads a request-supplied path.",
         json!({"address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
-            "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"])
+            "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH},
+            "words": {"type": "string", "enum": ["u32", "u64"]}}), &["address", "length"])
 }
 
 pub(super) fn search_image(name: &str) -> Value {

@@ -4,13 +4,241 @@ use super::{calls, cfg::index, facts::{Def, entry_read, resolve_alias, value}, m
     plan::{Dispatch, GuardEdges, MemoryAddress, PseudoPlan, Step, expr}, predicate::{Guard, Predicate}};
 use ir_core::{ast::*, provenance::{Address, Site}, text::display_inst};
 use ir_index::display::Offset;
-use std::{borrow::Cow, collections::{BTreeSet, HashSet}, io::{self, Write}};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashSet}, io::{self, Write}};
 
 #[derive(Default)]
-struct RenderState {
+pub(super) struct RenderState {
     noted_sites: HashSet<Address>,
     trace_sites: HashSet<Address>,
     statement_sites: HashSet<Address>,
+    fp_policies: Vec<(FpPolicy, &'static str)>,
+    pc_base: Option<(u64, ContextId)>,
+    pc_probe: Option<(u64, ContextId, isize)>,
+    uniform_regs: BTreeMap<RegId, Width>,
+    compact_widths: bool,
+    pub(super) calls: calls::CallInterns,
+}
+
+impl RenderState {
+    fn for_plan(plan: &PseudoPlan<'_>) -> Self {
+        let mut state = Self::default();
+        if plan.opts.strict || plan.opts.verbose {
+            return state;
+        }
+        state.uniform_regs = collect_uniform_regs(plan);
+        state.compact_widths = true;
+        state.fp_policies = collect_fp_policies(plan);
+        state.calls = calls::CallInterns::build(plan);
+        state
+    }
+
+    fn uniform_reg(&self, reg: RegId, width: Width) -> bool {
+        self.compact_widths && self.uniform_regs.get(&reg) == Some(&width)
+    }
+
+    fn fp_policy_tag(&self, policy: FpPolicy) -> Option<&'static str> {
+        self.fp_policies.iter().find(|(p, _)| *p == policy).map(|(_, tag)| *tag)
+    }
+
+    fn relative_pc(&self, addr: Address) -> Option<u64> {
+        let (base_pc, base_ctx) = self.pc_base?;
+        if addr.context != base_ctx {
+            return None;
+        }
+        let delta = addr.pc.checked_sub(base_pc)?;
+        (delta <= 0x100_000).then_some(delta)
+    }
+}
+
+fn arch_reg_width(input: &crate::dossier::Input<'_>, reg: RegId) -> Option<Width> {
+    let bank = match input.isa {
+        "x86" => &arch_common::registers::x86::BANK,
+        "arm" | "thumb" | "gba" => &arch_common::registers::gba::BANK,
+        "mips" => &arch_common::registers::mips::BANK,
+        _ => return None,
+    };
+    let expected_name = bank.name(reg)?;
+    let actual_name = input.supplements.reg_names?(reg)?;
+    (actual_name == expected_name).then(|| bank.width(reg))?
+}
+
+fn collect_uniform_regs(plan: &PseudoPlan<'_>) -> BTreeMap<RegId, Width> {
+    let mut seen: BTreeMap<RegId, Option<Width>> = BTreeMap::new();
+    let mut observe = |reg: RegId, width: Width| {
+        if arch_reg_width(plan.input, reg) != Some(width) {
+            seen.insert(reg, None);
+            return;
+        }
+        seen.entry(reg)
+            .and_modify(|prev| {
+                if *prev != Some(width) {
+                    *prev = None;
+                }
+            })
+            .or_insert(Some(width));
+    };
+    for block in &plan.body.blocks {
+        for inst in &block.insts {
+            if let Op::ReadReg(reg, width) | Op::WriteReg(reg, width) = inst.op {
+                observe(reg, width);
+            }
+        }
+    }
+    for (&reg, &width) in &plan.entry_params {
+        if let Some(width) = width {
+            observe(reg, width);
+        }
+    }
+    drop(observe);
+    for (&reg, &width) in &plan.entry_params {
+        if width.is_none() {
+            seen.insert(reg, None);
+        }
+    }
+    seen.into_iter().filter_map(|(r, w)| Some((r, w?))).collect()
+}
+
+fn fp_policy_text(policy: FpPolicy) -> String {
+    if policy == FpPolicy::default() {
+        return "ieee".to_string();
+    }
+    let toggle = |enabled| if enabled { "on" } else { "off" };
+    let nan = match policy.nan {
+        NanPolicy::First => "first",
+        NanPolicy::FirstNegative => "first_negative",
+        NanPolicy::Canonical => "canonical",
+    };
+    let tininess = match policy.tininess {
+        Tininess::Before => "before",
+        Tininess::After => "after",
+    };
+    format!(
+        "daz={}, ftz={}, nan={nan}, tininess={tininess}, trap_subnormal={}",
+        toggle(policy.daz),
+        toggle(policy.ftz),
+        toggle(policy.trap_subnormal)
+    )
+}
+
+fn fp_format_text(format: FpFormat) -> &'static str {
+    match format {
+        FpFormat::F32 => "f32",
+        FpFormat::F64 => "f64",
+    }
+}
+
+fn format_fp_op(out: &mut impl Write, inst: FpInst, state: &RenderState) -> io::Result<()> {
+    let format = fp_format_text(inst.format);
+    let signedness = |signed| if signed { "signed" } else { "unsigned" };
+    match inst.kind {
+        FpKind::Add => write!(out, "fadd[{format}")?,
+        FpKind::Sub => write!(out, "fsub[{format}")?,
+        FpKind::Mul => write!(out, "fmul[{format}")?,
+        FpKind::Div => write!(out, "fdiv[{format}")?,
+        FpKind::Sqrt => write!(out, "fsqrt[{format}")?,
+        FpKind::Fma => write!(out, "ffma[{format}")?,
+        FpKind::Eq => write!(out, "feq[{format}")?,
+        FpKind::Lt => write!(out, "flt[{format}")?,
+        FpKind::Le => write!(out, "fle[{format}")?,
+        FpKind::Unordered => write!(out, "funordered[{format}")?,
+        FpKind::ToInt { width, signed } => write!(out, "ftoi[{format}, {}, {width}", signedness(signed))?,
+        FpKind::FromInt { width, signed } => write!(out, "itof[{}, {width}, {format}", signedness(signed))?,
+        FpKind::Convert(dst) => write!(out, "fconvert[{format}, {}", fp_format_text(dst))?,
+    }
+    match state.fp_policy_tag(inst.policy) {
+        Some("FP0") => {}
+        Some(tag) => write!(out, ", {tag}")?,
+        None => write!(out, ", {}", fp_policy_text(inst.policy))?,
+    }
+    write!(out, "]")
+}
+
+fn collect_fp_policies(plan: &PseudoPlan<'_>) -> Vec<(FpPolicy, &'static str)> {
+    const TAGS: [&str; 8] = ["FP0", "FP1", "FP2", "FP3", "FP4", "FP5", "FP6", "FP7"];
+    let mut order: Vec<(FpPolicy, usize)> = Vec::new();
+    for (n, stmts) in plan.statements.iter().enumerate() {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if stmt.verbatim || plan.dead[n][i] {
+                continue;
+            }
+            if !stmt.visible() && !stmt.inst.results.first().is_some_and(|r| plan.folded.contains_key(&r.id)) {
+                continue;
+            }
+            if let Op::Fp(fp) = stmt.inst.op {
+                if let Some((_, count)) = order.iter_mut().find(|(p, _)| *p == fp.policy) {
+                    *count += 1;
+                } else {
+                    order.push((fp.policy, 1));
+                }
+            }
+        }
+    }
+    // Order most frequent first so the dominant policy becomes FP0 (omitted at op sites).
+    order.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let mut hoisted = Vec::new();
+    for (policy, count) in order {
+        let Some(&tag) = TAGS.get(hoisted.len()) else { break; };
+        let text = fp_policy_text(policy);
+        let inline_cost = (text.len() + 2) * count;
+        let header_cost = if tag == "FP0" {
+            format!("  // {tag} (default on unlabeled fp ops): {text}\n").len()
+        } else {
+            format!("  // {tag}: {text}\n").len()
+        };
+        let ref_cost = if tag == "FP0" { 0 } else { (tag.len() + 2) * count };
+        if count >= 2 && inline_cost > header_cost + ref_cost {
+            hoisted.push((policy, tag));
+        }
+    }
+    hoisted
+}
+
+fn choose_pc_base(plan: &PseudoPlan<'_>) -> Option<(u64, ContextId)> {
+    if plan.opts.strict || plan.opts.verbose || plan.annotations.provenance.is_none() {
+        return None;
+    }
+    let entry = plan.input.supplements.display_entry(plan.entry);
+    let header_cost = format!("; PCs relative to {:#x}, ctx{}", entry.pc, entry.context.0).len();
+    let mut probe = RenderState {
+        pc_probe: Some((entry.pc, entry.context, 0)),
+        ..RenderState::default()
+    };
+    let mut sink = io::sink();
+    let _ = emit_guards(&mut sink, plan, &mut probe);
+    let _ = plan.emit_layout(&mut sink, &mut probe);
+    let saved = probe.pc_probe.map_or(0, |(_, _, saved)| saved);
+    (saved > header_cost as isize).then_some((entry.pc, entry.context))
+}
+
+fn has_guard_notes(listing: &PseudoPlan<'_>, n: usize, trap: &Edge, resumes: Option<usize>) -> bool {
+    let mut addrs = Vec::new();
+    if let Some(prov) = listing.annotations.provenance {
+        for site in [Some(Site::Term(BlockId(n as u32))), resumes.map(|i| Site::Inst(trap.block, i)), Some(Site::Term(trap.block))]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(bundle) = prov.get(&site) {
+                addrs.extend(bundle.iter().map(|s| s.address));
+            }
+        }
+    }
+    for addr in addrs {
+        if let Some(overlay) = listing.overlay
+            && (overlay.site_note(listing.entry, addr).is_some() || overlay.site_note_utf16le(listing.entry, addr).is_some())
+        {
+            return true;
+        }
+        if let Some(pres) = listing.annotations.trace {
+            let trace = pres.trace;
+            if trace.hits_at(addr.into()).is_some()
+                || trace.edges_at(addr.into(), listing.entry.into())
+                    .any(|(edge, _)| edge.kind != ir_index::trace::EdgeKind::DirectCall)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) enum EntryName<'a> {
@@ -28,34 +256,99 @@ impl std::fmt::Display for EntryName<'_> {
 }
 
 pub(super) fn function(out: &mut impl Write, listing: &PseudoPlan<'_>) -> io::Result<()> {
-    let state = &mut RenderState::default();
-    let input = listing.input;
+    let state = &mut RenderState::for_plan(listing);
+    state.pc_base = choose_pc_base(listing);
     let opts = listing.opts;
     listing.header(out, state, listing.elided_flags)?;
-    if !opts.strict { listing.call_legend(out)?; }
+    if !opts.strict {
+        listing.call_legend_in(out, state)?;
+        for &(policy, tag) in &state.fp_policies {
+            if tag == "FP0" {
+                writeln!(out, "  // {tag} (default on unlabeled fp ops): {}", fp_policy_text(policy))?;
+            } else {
+                writeln!(out, "  // {tag}: {}", fp_policy_text(policy))?;
+            }
+        }
+    }
     if let Some(proofs) = listing.sat_proofs() {
         let suffix = proofs.authority.suffix();
         for note in &proofs.branches {
             writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
         }
     }
+    emit_guards(out, listing, state)?;
+    listing.emit_layout(out, state)?;
+    listing.elided_site_notes(out, state)?;
+    writeln!(out, "}}")
+}
+
+fn emit_guards(out: &mut impl Write, listing: &PseudoPlan<'_>, state: &mut RenderState) -> io::Result<()> {
+    let input = listing.input;
+    let opts = listing.opts;
+    let aggregate_guards = !opts.strict && !opts.verbose;
+    let mut guard_groups: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    let mut individual_guards: Vec<(usize, &Edge, Option<usize>, u64)> = Vec::new();
     for (n, &guard) in listing.guards.iter().enumerate() {
         if let Some((Guard::Alignment { bytes, proved: true, .. }, trap, _, resumes)) = guard {
-            if listing.repeated.contains(&n) {
-                write!(out, "  // proved: {bytes}B alignment by earlier guard")?;
+            if aggregate_guards && !has_guard_notes(listing, n, trap, resumes) {
+                let entry = guard_groups.entry(bytes).or_insert((0, 0));
+                entry.0 += 1;
+                if listing.repeated.contains(&n) {
+                    entry.1 += 1;
+                }
             } else {
-                write!(out, "  // proved: {bytes}B stack alignment under {} frame", input.abi_name)?;
+                individual_guards.push((n, trap, resumes, bytes));
             }
-            listing.guard_trace(out, state, n, trap, resumes, true)?;
-            writeln!(out)?;
         }
+    }
+    for (bytes, (count, repeated)) in guard_groups {
+        if count == 1 {
+            if let Some((n, &guard)) = listing.guards.iter().enumerate().find(|(n, g)| {
+                matches!(g, Some((Guard::Alignment { bytes: b, proved: true, .. }, trap, _, resumes))
+                    if *b == bytes && !has_guard_notes(listing, *n, trap, *resumes))
+            }) && let Some((_, trap, _, resumes)) = guard
+            {
+                if listing.repeated.contains(&n) {
+                    write!(out, "  // proved: {bytes}B alignment by earlier guard")?;
+                } else {
+                    write!(out, "  // proved: {bytes}B stack alignment under {} frame", input.abi_name)?;
+                }
+                listing.guard_trace(out, state, n, trap, resumes, true)?;
+                writeln!(out)?;
+            }
+        } else if repeated == 0 {
+            writeln!(
+                out,
+                "  // {count} alignment guards proved ({bytes} B, {} frame); --verbose for sites.",
+                input.abi_name
+            )?;
+        } else if repeated == count {
+            writeln!(
+                out,
+                "  // {count} alignment guards proved ({bytes} B, by earlier guard); --verbose for sites."
+            )?;
+        } else {
+            let frame_proved = count - repeated;
+            writeln!(
+                out,
+                "  // {count} alignment guards proved ({bytes} B: {frame_proved} {} frame, {repeated} by earlier guard); --verbose for sites.",
+                input.abi_name
+            )?;
+        }
+    }
+    for (n, trap, resumes, bytes) in individual_guards {
+        if listing.repeated.contains(&n) {
+            write!(out, "  // proved: {bytes}B alignment by earlier guard")?;
+        } else {
+            write!(out, "  // proved: {bytes}B stack alignment under {} frame", input.abi_name)?;
+        }
+        listing.guard_trace(out, state, n, trap, resumes, true)?;
+        writeln!(out)?;
     }
     if let Some(model) = listing.status_model && listing.dominated_controls != 0 {
         writeln!(out, "  // {} dominated {} control guard(s) elided; checked bits unchanged.", listing.dominated_controls, model.name)?;
     }
-    listing.emit_layout(out, state)?;
-    listing.elided_site_notes(out, state)?;
-    writeln!(out, "}}")
+    Ok(())
 }
 
 impl<'a> PseudoPlan<'a> {
@@ -73,7 +366,7 @@ impl<'a> PseudoPlan<'a> {
                     let site = Site::Term(BlockId(n as u32));
                     if matches!(term, Term::Call { .. }) {
                         indent(out, depth)?;
-                        self.call(out, n, term)?;
+                        self.call(out, state, n, term)?;
                         self.trace(out, state, site, false)?;
                         self.receipt_notes(out, n)?;
                         writeln!(out)?;
@@ -89,7 +382,7 @@ impl<'a> PseudoPlan<'a> {
                 Step::If(n, cond, inverted, depth) => {
                     if !after_else { indent(out, depth)?; }
                     write!(out, "if (")?;
-                    self.condition(out, n, cond, inverted)?;
+                    self.condition(out, state, n, cond, inverted)?;
                     write!(out, ") {{")?;
                     self.trace(out, state, Site::Term(BlockId(n as u32)), false)?;
                     writeln!(out)?;
@@ -97,13 +390,13 @@ impl<'a> PseudoPlan<'a> {
                 Step::ElseIf(d) => { indent(out, d)?; write!(out, "}} else ")?; }
                 Step::Else(d) => { indent(out, d)?; writeln!(out, "}} else {{")?; }
                 Step::Close(d) => { indent(out, d)?; writeln!(out, "}}")?; }
-                Step::Switch(selector, d) => self.switch_header(out, selector, d)?,
+                Step::Switch(selector, d) => self.switch_header(out, state, selector, d)?,
                 Step::Case(n, key, d) => self.case_label(out, state, n, key, d)?,
                 Step::Default(d) => { indent(out, d)?; writeln!(out, "default:")?; }
                 Step::Break(d) => { indent(out, d)?; writeln!(out, "break;")?; }
                 Step::While(n, cond, inverted) => {
                 write!(out, "    while (")?;
-                self.condition(out, n, cond, inverted)?;
+                self.condition(out, state, n, cond, inverted)?;
                 write!(out, ") {{")?;
                 self.trace(out, state, Site::Term(BlockId(n as u32)), false)?;
                 writeln!(out)?;
@@ -111,7 +404,7 @@ impl<'a> PseudoPlan<'a> {
                 Step::Do => writeln!(out, "    do {{")?,
                 Step::LoopTest(n, test, cond, inverted) => {
                     write!(out, "      loop_more_bb{n}: bv1 = ")?;
-                    self.condition(out, test, cond, inverted)?;
+                    self.condition(out, state, test, cond, inverted)?;
                     write!(out, ";")?;
                     self.trace(out, state, Site::Term(BlockId(test as u32)), false)?;
                     writeln!(out, "\n      if (loop_more_bb{n}) {{")?;
@@ -119,7 +412,7 @@ impl<'a> PseudoPlan<'a> {
                 Step::Continue(n) => writeln!(out, "      }}\n    }} while (loop_more_bb{n});")?,
                 Step::DoWhile(test, cond, inverted, _) => {
                     write!(out, "    }} while (")?;
-                    self.condition(out, test, cond, inverted)?;
+                    self.condition(out, state, test, cond, inverted)?;
                     write!(out, ");")?;
                     self.trace(out, state, Site::Term(BlockId(test as u32)), false)?;
                     writeln!(out)?;
@@ -130,16 +423,16 @@ impl<'a> PseudoPlan<'a> {
         Ok(())
     }
 
-    fn switch_header(&self, out: &mut impl Write, (context, target): (Option<&Operand>, &Operand), depth: usize) -> io::Result<()> {
+    fn switch_header(&self, out: &mut impl Write, state: &RenderState, (context, target): (Option<&Operand>, &Operand), depth: usize) -> io::Result<()> {
         indent(out, depth)?;
         write!(out, "switch (")?;
         if let Some(context) = context {
             write!(out, "(u{}(", self.values.width(context).bits())?;
-            self.operand(out, context, false)?;
+            self.operand_in(out, state, context, false)?;
             write!(out, "), ")?;
         }
         write!(out, "u{}(", self.values.width(target).bits())?;
-        self.operand(out, target, false)?;
+        self.operand_in(out, state, target, false)?;
         if context.is_some() {
             write!(out, ")")?;
         }
@@ -220,6 +513,9 @@ impl<'a> PseudoPlan<'a> {
                 if open { "open entry, " } else { "" })?;
             if self.has_entry_stack() {
                 write!(out, "; entry_{} is the immutable entry stack pointer", self.reg(self.input.abi.stack_pointer))?;
+            }
+            if let Some((base_pc, base_ctx)) = state.pc_base {
+                write!(out, "; PCs relative to {base_pc:#x}, ctx{}", base_ctx.0)?;
             }
         }
         writeln!(out)?;
@@ -514,7 +810,7 @@ impl<'a> PseudoPlan<'a> {
                 if !inst.results.is_empty() {
                     write!(out, " = ")?;
                 }
-                self.expression(out, inst, Some(site))?;
+                self.expression_in(out, state, inst, Some(site))?;
                 write!(out, ";")?;
             }
             self.trace(out, state, site, false)?;
@@ -524,6 +820,10 @@ impl<'a> PseudoPlan<'a> {
     }
 
     pub fn operand(&self, out: &mut impl Write, arg: &Operand, address: bool) -> io::Result<()> {
+        self.operand_in(out, &RenderState::default(), arg, address)
+    }
+
+    pub(super) fn operand_in(&self, out: &mut impl Write, state: &RenderState, arg: &Operand, address: bool) -> io::Result<()> {
         let arg = resolve_alias(&self.aliases, arg);
         match arg {
             Operand::Imm(bits) => self.literal(out, bits, address),
@@ -536,12 +836,32 @@ impl<'a> PseudoPlan<'a> {
                 if self.folded.contains_key(id) {
                     let def = self.values.def(arg).expect("a folded SSA definition");
                     if let Op::Const(bits) = &def.inst.op { self.literal(out, bits, address) }
-                    else { self.expression(out, def.inst, Some(def.site)) }
+                    else { self.expression_in(out, state, def.inst, Some(def.site)) }
                 } else {
                     write!(out, "%{}", id.0)
                 }
             }
         }
+    }
+
+    fn literal_bare(&self, out: &mut impl Write, bits: &Bits, address: bool) -> io::Result<()> {
+        if bits.width().bits() <= 64 {
+            let addr = bits.low_u64();
+            if !self.opts.strict
+                && (address
+                    || self.has_address_label(addr)
+                    || self
+                        .overlay
+                        .is_some_and(|o| o.image_preview(addr).is_some()))
+            {
+                self.address(out, addr)?;
+            } else {
+                write!(out, "{addr:#x}")?;
+            }
+        } else if let Some(num) = bits.as_biguint() {
+            write!(out, "0x{num:x}")?;
+        }
+        Ok(())
     }
 
     pub(super) fn note_operand(&self, out: &mut impl Write, arg: &Operand) -> io::Result<()> {
@@ -619,13 +939,13 @@ impl<'a> PseudoPlan<'a> {
         ir_passes::bytes::decode_utf8_cstr_borrowed(tail, 3, 80)
     }
 
-    fn expression(&self, out: &mut impl Write, inst: &Inst, site: Option<Site>) -> io::Result<()> {
+    fn expression_in(&self, out: &mut impl Write, state: &RenderState, inst: &Inst, site: Option<Site>) -> io::Result<()> {
         if let Some(rewrite) = site.and_then(|site| self.rewrites.get(&site)) {
             return match rewrite {
                 expr::Rewrite::Multiply(base, factor) => {
                     let width = factor.width();
                     write!(out, "(")?;
-                    self.operand(out, base, false)?;
+                    self.operand_in(out, state, base, false)?;
                     if let Some(wide) = factor.as_biguint() {
                         write!(out, " * 0x{wide:x}:{width})")
                     } else {
@@ -635,7 +955,7 @@ impl<'a> PseudoPlan<'a> {
                 expr::Rewrite::BorrowMask { condition, nonzero } => {
                     let width = inst.results[0].width;
                     write!(out, "select<{width}>(")?;
-                    self.operand(out, condition, false)?;
+                    self.operand_in(out, state, condition, false)?;
                     if *nonzero { write!(out, " != 0")?; }
                     write!(out, ", ")?;
                     self.literal(out, &Bits::low_ones(width, width.bits()), false)?;
@@ -643,13 +963,13 @@ impl<'a> PseudoPlan<'a> {
                 }
                 expr::Rewrite::SignedZero(x, op) => {
                     write!(out, "(s{}(", self.values.width(x).bits())?;
-                    self.operand(out, x, false)?;
+                    self.operand_in(out, state, x, false)?;
                     write!(out, ") {op} 0)")
                 }
                 expr::Rewrite::Extend { base, bits, signed } => {
                     let sign = if *signed { 's' } else { 'z' };
                     write!(out, "{sign}ext{}(trunc{bits}(", self.values.width(base).bits())?;
-                    self.operand(out, base, false)?;
+                    self.operand_in(out, state, base, false)?;
                     write!(out, "))")
                 }
                 expr::Rewrite::Offset { base, sext, delta } => {
@@ -657,44 +977,55 @@ impl<'a> PseudoPlan<'a> {
                     self.literal(out, delta, false)?;
                     write!(out, " + ")?;
                     if *sext { write!(out, "sext{}(", delta.width().bits())?; }
-                    self.operand(out, base, false)?;
+                    self.operand_in(out, state, base, false)?;
                     if *sext { write!(out, ")")?; }
                     write!(out, ")")
                 }
                 expr::Rewrite::Literal(bits) => self.literal(out, bits, false),
-                expr::Rewrite::EntryStack(offset) => self.entry_stack(out, *offset),
+                expr::Rewrite::EntryStack(offset) => self.entry_stack_in(out, state, *offset),
                 expr::Rewrite::FpStatus(update) => {
                     write!(out, "fp_complete(")?;
-                    self.operand(out, update.base, false)?;
+                    self.operand_in(out, state, update.base, false)?;
                     write!(out, ", flags=")?;
-                    self.operand(out, update.flags, false)?;
+                    self.operand_in(out, state, update.flags, false)?;
                     write!(out, ", trap=")?;
-                    self.operand(out, update.trap, false)?;
+                    self.operand_in(out, state, update.trap, false)?;
                     if let Some(condition) = update.condition {
                         write!(out, ", C=")?;
-                        self.operand(out, condition, false)?;
+                        self.operand_in(out, state, condition, false)?;
                     }
                     write!(out, ")")
                 }
                 expr::Rewrite::Rounding(capture) => {
                     write!(out, "rm(")?;
-                    self.operand(out, capture, false)?;
+                    self.operand_in(out, state, capture, false)?;
                     write!(out, ")")
                 }
             };
         }
         let args = inst.args.as_slice();
         match (&inst.op, args) {
-            (Op::Const(bits), []) => return self.literal(out, bits, false),
+            (Op::Const(bits), []) => {
+                if state.compact_widths && inst.results.len() == 1 && inst.results[0].width == bits.width() {
+                    return self.literal_bare(out, bits, false);
+                }
+                return self.literal(out, bits, false);
+            }
             (Op::ReadReg(reg, width), []) => {
                 if let Some(offset) = inst.results.first().and_then(|b| self.stack_reads.get(&b.id)) {
-                    return self.entry_stack(out, *offset);
+                    return self.entry_stack_in(out, state, *offset);
                 }
                 if let Some(site) = site && !self.opts.strict && let Some(origin) = self.param_origin(inst, site) {
+                    if state.uniform_reg(origin, *width) {
+                        return write!(out, "{}", self.entry_name(origin));
+                    }
                     return write!(out, "{}:{width}", self.entry_name(origin));
                 }
                 let name = self.reg(*reg);
                 if inst.results.first().is_some_and(|b| self.folded.contains_key(&b.id)) {
+                    if state.uniform_reg(*reg, *width) {
+                        return write!(out, "{name}");
+                    }
                     return write!(out, "{name}:{width}");
                 }
                 write!(out, "read_reg<{width}>({name})")?;
@@ -708,19 +1039,37 @@ impl<'a> PseudoPlan<'a> {
                 return Ok(());
             }
             (Op::WriteReg(reg, width), [arg]) => {
+                if state.uniform_reg(*reg, *width) {
+                    write!(out, "{} = ", self.reg(*reg))?;
+                    let arg = resolve_alias(&self.aliases, arg);
+                    let sat_const = self.sat_proofs()
+                        .is_some_and(|p| value(arg).is_some_and(|id| p.constants.contains_key(&id)));
+                    if !sat_const && let Operand::Imm(bits) = arg && bits.width() == *width {
+                        return self.literal_bare(out, bits, false);
+                    }
+                    if !sat_const
+                        && let Some(def) = self.values.def(arg)
+                        && self.folded.contains_key(&value(arg).expect("def implies value"))
+                        && let Op::Const(bits) = &def.inst.op
+                        && bits.width() == *width
+                    {
+                        return self.literal_bare(out, bits, false);
+                    }
+                    return self.operand_in(out, state, arg, false);
+                }
                 write!(out, "{}:{width} = ", self.reg(*reg))?;
-                return self.operand(out, arg, false);
+                return self.operand_in(out, state, arg, false);
             }
-            (Op::ReadMem(_), [_]) => return self.memory(out, site, false),
+            (Op::ReadMem(_), [_]) => return self.memory_in(out, state, site, false),
             (Op::WriteMem(_), [_, data]) => {
-                self.memory(out, site, true)?;
+                self.memory_in(out, state, site, true)?;
                 write!(out, " = ")?;
-                return self.operand(out, data, false);
+                return self.operand_in(out, state, data, false);
             }
-            (Op::Binary(op), [a, b]) => return self.binary(out, *op, a, b),
+            (Op::Binary(op), [a, b]) => return self.binary_in(out, state, *op, a, b),
             (Op::Unary(op), [_]) => write!(out, "{}<{}>", op.name(), inst.results[0].width)?,
             (Op::Adc | Op::Sbb, [a, b, _]) if self.simple_carry(inst) => {
-                return self.binary(out, if inst.op == Op::Adc { Binary::Add } else { Binary::Sub }, a, b);
+                return self.binary_in(out, state, if inst.op == Op::Adc { Binary::Add } else { Binary::Sub }, a, b);
             }
             (Op::Adc, _) => write!(out, "adc<{}>", inst.results[0].width)?,
             (Op::Sbb, _) => write!(out, "sbb<{}>", inst.results[0].width)?,
@@ -732,6 +1081,7 @@ impl<'a> PseudoPlan<'a> {
             (Op::Trunc(w), _) => write!(out, "trunc{}", w.bits())?,
             (Op::LaneMap { lane, op }, _) => write!(out, "lane_map<{lane}, {}>", op.name())?,
             (Op::ByteSelect, _) => write!(out, "byte_select<{}>", inst.results[0].width)?,
+            (Op::Fp(fp), _) if !self.opts.strict => format_fp_op(out, *fp, state)?,
             (Op::Fp(_) | Op::Observe(_), _) => {
                 let op = Inst { op: inst.op.clone(), args: Vec::new(), results: Vec::new() };
                 write!(out, "{op}")?;
@@ -744,10 +1094,10 @@ impl<'a> PseudoPlan<'a> {
             (Op::DeviceWrite(id, w), _) => write!(out, "device_write[{id}, {w}]")?,
             _ => unreachable!("verified L1 instruction"),
         }
-        self.operands(out, args)
+        self.operands_in(out, state, args)
     }
 
-    fn binary(&self, out: &mut impl Write, op: Binary, a: &Operand, b: &Operand) -> io::Result<()> {
+    fn binary_in(&self, out: &mut impl Write, state: &RenderState, op: Binary, a: &Operand, b: &Operand) -> io::Result<()> {
         let operator = match op {
             Binary::Add => "+",
             Binary::Sub => "-",
@@ -771,11 +1121,11 @@ impl<'a> PseudoPlan<'a> {
             | Binary::AShr
             | Binary::Rol
             | Binary::Ror => {
-                write!(out, "{}<{}>(", op.name(), self.values.width(a))?;
-                self.operand(out, a, false)?;
-                write!(out, ", ")?;
-                self.operand(out, b, false)?;
-                return write!(out, ")");
+                return write!(out, "{}<{}>(", op.name(), self.values.width(a))
+                    .and_then(|()| self.operand_in(out, state, a, false))
+                    .and_then(|()| write!(out, ", "))
+                    .and_then(|()| self.operand_in(out, state, b, false))
+                    .and_then(|()| write!(out, ")"));
             }
         };
         let width = self.values.width(a);
@@ -784,7 +1134,7 @@ impl<'a> PseudoPlan<'a> {
                 let addend = resolve_alias(&self.aliases, addend);
                 if let Some(bits) = self.values.bits(addend) && let Some(magnitude) = negative_addend(bits) {
                     write!(out, "(")?;
-                    self.operand(out, base, false)?;
+                    self.operand_in(out, state, base, false)?;
                     if let Some(wide) = magnitude.as_biguint() {
                         return write!(out, " - 0x{wide:x}:{width})");
                     }
@@ -802,7 +1152,7 @@ impl<'a> PseudoPlan<'a> {
         if op.is_comparison() {
             if !self.opts.strict && matches!(op, Binary::Eq | Binary::Ne) && width == self.values.width(b) {
                 write!(out, "(")?;
-                self.equality(out, a, operator, b)?;
+                self.equality_in(out, state, a, operator, b)?;
                 write!(out, ")")?;
                 self.maybe_enum_comment(out, a, b)?;
                 return Ok(());
@@ -813,18 +1163,18 @@ impl<'a> PseudoPlan<'a> {
                 'u'
             };
             write!(out, "({ty}{}(", width.bits())?;
-            self.operand(out, a, false)?;
+            self.operand_in(out, state, a, false)?;
             write!(out, ") {operator} {ty}{}(", width.bits())?;
-            self.operand(out, b, false)?;
+            self.operand_in(out, state, b, false)?;
             write!(out, "))")?;
             self.maybe_enum_comment(out, a, b)?;
             return Ok(());
         }
         if self.opts.strict || self.values.width(b) != width { write!(out, "{width}")?; }
         write!(out, "(")?;
-        self.operand(out, a, false)?;
+        self.operand_in(out, state, a, false)?;
         write!(out, " {operator} ")?;
-        self.operand(out, b, false)?;
+        self.operand_in(out, state, b, false)?;
         write!(out, ")")?;
         if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
             self.maybe_enum_comment(out, a, b)?;
@@ -878,7 +1228,7 @@ impl<'a> PseudoPlan<'a> {
         Ok(())
     }
 
-    fn equality(&self, out: &mut impl Write, lhs: &Operand, op: &str, rhs: &Operand) -> io::Result<()> {
+    fn equality_in(&self, out: &mut impl Write, state: &RenderState, lhs: &Operand, op: &str, rhs: &Operand) -> io::Result<()> {
         for (i, (arg, other)) in [(lhs, rhs), (rhs, lhs)].into_iter().enumerate() {
             if i != 0 { write!(out, " {op} ")?; }
             if self.values.small(arg) == Some(0) && self.values.bits(other).is_none()
@@ -887,15 +1237,16 @@ impl<'a> PseudoPlan<'a> {
             {
                 write!(out, "0")?;
             } else {
-                self.operand(out, arg, false)?;
+                self.operand_in(out, state, arg, false)?;
             }
         }
         Ok(())
     }
 
-    fn memory(
+    fn memory_in(
         &self,
         out: &mut impl Write,
+        state: &RenderState,
         site: Option<Site>,
         store: bool,
     ) -> io::Result<()> {
@@ -914,13 +1265,13 @@ impl<'a> PseudoPlan<'a> {
             if store { write!(out, "*({width}*)")?; }
             else { write!(out, "*")?; }
             if offset == 0 { write!(out, "(")?; }
-            self.entry_stack(out, offset)?;
+            self.entry_stack_in(out, state, offset)?;
             if offset == 0 { write!(out, ")")?; }
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let field = view.field.as_ref().expect("planned field spelling");
             if let Some(alts) = &field.alternatives {
                 write!(out, "*({width}*)(")?;
-                self.object(out, base)?;
+                self.object_in(out, state, base)?;
                 if offset != 0 {
                     write!(out, " {} {:#x}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs())?;
                 }
@@ -930,7 +1281,7 @@ impl<'a> PseudoPlan<'a> {
             } else {
                 let compact = !self.opts.verbose && field.inferred();
                 if compact && store { write!(out, "{width} ")?; }
-                self.object(out, base)?;
+                self.object_in(out, state, base)?;
                 write!(out, "->{}", identifier(&field.name))?;
                 if !compact {
                     write!(out, " /* {}:{width} ({})", Offset(offset.into()), field.evidence)?;
@@ -951,17 +1302,17 @@ impl<'a> PseudoPlan<'a> {
         } else if !self.opts.strict && !store {
             write!(out, "*")?;
             if self.entry_param(addr).is_some() {
-                self.object(out, addr)?;
+                self.object_in(out, state, addr)?;
             } else if value(addr).is_some_and(|id| !self.folded.contains_key(&id)) {
-                self.operand(out, addr, true)?;
+                self.operand_in(out, state, addr, true)?;
             } else {
                 write!(out, "(")?;
-                self.operand(out, addr, true)?;
+                self.operand_in(out, state, addr, true)?;
                 write!(out, ")")?;
             }
         } else {
             write!(out, "*({width}*)(")?;
-            self.operand(out, addr, true)?;
+            self.operand_in(out, state, addr, true)?;
             write!(out, ")")?;
         }
         if endian == Endian::Big || align != 1 {
@@ -1024,18 +1375,27 @@ impl<'a> PseudoPlan<'a> {
         Ok(())
     }
 
-    fn entry_stack(&self, out: &mut impl Write, offset: i64) -> io::Result<()> {
+    fn entry_stack_in(&self, out: &mut impl Write, state: &RenderState, offset: i64) -> io::Result<()> {
         let abi = self.input.abi;
-        if offset == 0 { return write!(out, "entry_{}:{}", self.reg(abi.stack_pointer), abi.pointer_width); }
-        write!(out, "(entry_{}:{} {} {:#x}:{})", self.reg(abi.stack_pointer), abi.pointer_width,
+        let sp = abi.stack_pointer;
+        if state.uniform_reg(sp, abi.pointer_width) {
+            if offset == 0 { return write!(out, "entry_{}", self.reg(sp)); }
+            return write!(out, "(entry_{} {} {:#x})", self.reg(sp), if offset < 0 { "-" } else { "+" }, offset.unsigned_abs());
+        }
+        if offset == 0 { return write!(out, "entry_{}:{}", self.reg(sp), abi.pointer_width); }
+        write!(out, "(entry_{}:{} {} {:#x}:{})", self.reg(sp), abi.pointer_width,
             if offset < 0 { "-" } else { "+" }, offset.unsigned_abs(), abi.pointer_width)
     }
 
     fn object(&self, out: &mut impl Write, base: &Operand) -> io::Result<()> {
+        self.object_in(out, &RenderState::default(), base)
+    }
+
+    fn object_in(&self, out: &mut impl Write, state: &RenderState, base: &Operand) -> io::Result<()> {
         if let Some(reg) = self.entry_param(base) {
             write!(out, "{}", self.entry_name(reg))
         } else {
-            self.operand(out, base, false)
+            self.operand_in(out, state, base, false)
         }
     }
 
@@ -1057,15 +1417,24 @@ impl<'a> PseudoPlan<'a> {
 
     /// A dispatch shape is evidence about captured loads, not permission
     /// to reload them. Only fold_dispatches can authorize the inline form.
-    pub fn call_stack(&self, out: &mut impl Write, n: usize) -> io::Result<()> {
+    pub(super) fn call_stack_in(&self, out: &mut impl Write, state: &RenderState, n: usize) -> io::Result<()> {
         if let Some((base, offset)) = self.mechanics.call_stack.get(n).copied().flatten() {
             let abi = self.input.abi;
-            write!(out, "{}:{} = ", self.reg(abi.stack_pointer), abi.pointer_width)?;
-            self.operand(out, base, false)?;
-            if offset != 0 {
-                write!(out, " {} {:#x}:{}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs(), abi.pointer_width)?;
+            if state.uniform_reg(abi.stack_pointer, abi.pointer_width) {
+                write!(out, "{} = ", self.reg(abi.stack_pointer))?;
+                self.operand_in(out, state, base, false)?;
+                if offset != 0 {
+                    write!(out, " {} {:#x}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs())?;
+                }
+                write!(out, "; ")?;
+            } else {
+                write!(out, "{}:{} = ", self.reg(abi.stack_pointer), abi.pointer_width)?;
+                self.operand_in(out, state, base, false)?;
+                if offset != 0 {
+                    write!(out, " {} {:#x}:{}", if offset < 0 { "-" } else { "+" }, offset.unsigned_abs(), abi.pointer_width)?;
+                }
+                write!(out, "; ")?;
             }
-            write!(out, "; ")?;
         }
         Ok(())
     }
@@ -1120,13 +1489,13 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
-    fn operands(&self, out: &mut impl Write, args: &[Operand]) -> io::Result<()> {
+    fn operands_in(&self, out: &mut impl Write, state: &RenderState, args: &[Operand]) -> io::Result<()> {
         write!(out, "(")?;
         for (i, arg) in args.iter().enumerate() {
             if i != 0 {
                 write!(out, ", ")?;
             }
-            self.operand(out, arg, false)?;
+            self.operand_in(out, state, arg, false)?;
         }
         write!(out, ")")
     }
@@ -1209,9 +1578,22 @@ impl<'a> PseudoPlan<'a> {
                 if !self.opts.strict && !self.opts.verbose && !state.statement_sites.insert(src.address) {
                     continue;
                 }
-                write!(out, " @{:#x}", src.address.pc)?;
-                if src.address.context != self.entry.context {
-                    write!(out, ":c{}", src.address.context.0)?;
+                if let Some((base_pc, base_ctx, saved)) = state.pc_probe.as_mut()
+                    && src.address.context == *base_ctx
+                    && let Some(delta) = src.address.pc.checked_sub(*base_pc)
+                    && delta <= 0x100_000
+                {
+                    let full_len = format!("@{:#x}", src.address.pc).len() as isize;
+                    let rel_len = format!("@+{delta:#x}").len() as isize;
+                    *saved += full_len - rel_len;
+                }
+                if let Some(delta) = state.relative_pc(src.address) {
+                    write!(out, " @+{delta:#x}")?;
+                } else {
+                    write!(out, " @{:#x}", src.address.pc)?;
+                    if src.address.context != self.entry.context {
+                        write!(out, ":c{}", src.address.context.0)?;
+                    }
                 }
                 let notes = self.site_notes(src.address);
                 if notes.0.is_some() || notes.1.is_some() {
@@ -1288,6 +1670,7 @@ impl<'a> PseudoPlan<'a> {
     fn condition(
         &self,
         out: &mut impl Write,
+        state: &RenderState,
         n: usize,
         cond: &Operand,
         inverted: bool,
@@ -1309,9 +1692,9 @@ impl<'a> PseudoPlan<'a> {
             let effective = if inverted { fp.negate() } else { fp };
             if let Some(op) = effective.operator() {
                 write!(out, "{op}(")?;
-                self.operand(out, effective.lhs, false)?;
+                self.operand_in(out, state, effective.lhs, false)?;
                 write!(out, ", ")?;
-                self.operand(out, effective.rhs, false)?;
+                self.operand_in(out, state, effective.rhs, false)?;
                 return write!(out, ")");
             }
         }
@@ -1324,21 +1707,21 @@ impl<'a> PseudoPlan<'a> {
             let width = self.values.width(pred.lhs).bits();
             let op = complement.unwrap_or_else(|| pred.operator().expect("a renderable predicate"));
             if pred.equality().is_some() && self.values.width(pred.lhs) == self.values.width(pred.rhs) {
-                return self.equality(out, pred.lhs, op, pred.rhs);
+                return self.equality_in(out, state, pred.lhs, op, pred.rhs);
             }
             if pred.test {
                 write!(out, "(")?;
             }
             write!(out, "{sign}{width}(")?;
-            self.operand(out, pred.lhs, false)?;
+            self.operand_in(out, state, pred.lhs, false)?;
             write!(out, ") {} {sign}{width}(", if pred.test { "&" } else { op })?;
-            self.operand(out, pred.rhs, false)?;
+            self.operand_in(out, state, pred.rhs, false)?;
             write!(out, ")")?;
             if pred.test {
                 write!(out, ") {op} 0")?;
             }
         } else {
-            self.operand(out, cond, false)?;
+            self.operand_in(out, state, cond, false)?;
         }
         if inverted {
             write!(out, ")")?;
@@ -1358,7 +1741,7 @@ impl<'a> PseudoPlan<'a> {
             Term::BranchIf { cond, yes, no } => {
                 indent(out, depth)?;
                 write!(out, "if (")?;
-                self.condition(out, n, cond, false)?;
+                self.condition(out, state, n, cond, false)?;
                 if !self.opts.strict && !self.opts.verbose
                     && self.edge_args(yes).next().is_none() && self.edge_args(no).next().is_none()
                 {
@@ -1378,10 +1761,10 @@ impl<'a> PseudoPlan<'a> {
             }
             Term::Call { continuation, .. } => {
                 indent(out, depth)?;
-                self.call(out, n, term)?;
+                self.call(out, state, n, term)?;
                 if !self.opts.strict && !self.opts.verbose && !self.return_joins.contains_key(&index(continuation.block)) {
                     write!(out, " goto bb{}", continuation.block.0)?;
-                    self.edge_operands(out, continuation)?;
+                    self.edge_operands(out, state, continuation)?;
                     write!(out, ";")?;
                     self.trace(out, state, site, false)?;
                     self.receipt_notes(out, n)?;
@@ -1396,7 +1779,7 @@ impl<'a> PseudoPlan<'a> {
         }
         indent(out, depth)?;
         if !self.opts.strict && self.mechanics.tails[n] {
-            self.call(out, n, term)?;
+            self.call(out, state, n, term)?;
             self.trace(out, state, site, false)?;
             self.receipt_notes(out, n)?;
             return writeln!(out);
@@ -1405,7 +1788,7 @@ impl<'a> PseudoPlan<'a> {
             write!(out, "return")?;
             if let [arg] = results.as_slice() {
                 write!(out, " ")?;
-                self.return_value(out, *arg)?;
+                self.return_value(out, state, *arg)?;
                 if let ReturnValue::Expr(expr) = *arg {
                     self.maybe_return_enum_comment(out, expr)?;
                 }
@@ -1413,7 +1796,7 @@ impl<'a> PseudoPlan<'a> {
                 write!(out, " (")?;
                 for (i, arg) in results.iter().enumerate() {
                     if i != 0 { write!(out, ", ")?; }
-                    self.return_value(out, *arg)?;
+                    self.return_value(out, state, *arg)?;
                 }
                 write!(out, ")")?;
             }
@@ -1424,15 +1807,15 @@ impl<'a> PseudoPlan<'a> {
         match term {
             Term::IndirectJump { context, target } => {
                 write!(out, "jump_indirect(")?;
-                self.operand(out, context, false)?;
+                self.operand_in(out, state, context, false)?;
                 write!(out, ", ")?;
-                self.operand(out, target, true)?;
+                self.operand_in(out, state, target, true)?;
                 write!(out, ")")?;
             }
             Term::Return(args) if args.is_empty() => write!(out, "return")?,
             Term::Return(args) => {
                 write!(out, "return ")?;
-                self.operands(out, args)?;
+                self.operands_in(out, state, args)?;
                 if args.len() == 1 {
                     self.maybe_return_enum_comment(out, &args[0])?;
                 }
@@ -1454,9 +1837,10 @@ impl<'a> PseudoPlan<'a> {
         Ok(())
     }
 
-    fn return_value(&self, out: &mut impl Write, value: ReturnValue<'_>) -> io::Result<()> {
+    fn return_value(&self, out: &mut impl Write, state: &RenderState, value: ReturnValue<'_>) -> io::Result<()> {
         match value {
-            ReturnValue::Expr(arg) => self.operand(out, arg, false),
+            ReturnValue::Expr(arg) => self.operand_in(out, state, arg, false),
+            ReturnValue::Reg(reg, width) if state.uniform_reg(reg, width) => write!(out, "{}", self.reg(reg)),
             ReturnValue::Reg(reg, width) => write!(out, "{}:{width}", self.reg(reg)),
         }
     }
@@ -1475,7 +1859,7 @@ impl<'a> PseudoPlan<'a> {
         match guard {
             Guard::Alignment { ptr, bytes, .. } => {
                 write!(out, "require_aligned(")?;
-                self.operand(out, ptr, false)?;
+                self.operand_in(out, state, ptr, false)?;
                 write!(out, ", {bytes})")?;
             }
             Guard::ControlState { capture: captured, mask, expected, model, .. } => {
@@ -1487,13 +1871,13 @@ impl<'a> PseudoPlan<'a> {
                 let base = resolve_alias(&self.aliases, captured);
                 if model.default_guard() != Some((mask, expected)) || self.values.def(base).is_none_or(|d| !matches!(d.inst.op, Op::ReadReg(..)))
                     || !self.register_current(base, site)
-                { self.operand(out, base, false)?; }
+                { self.operand_in(out, state, base, false)?; }
                 write!(out, ")")?;
             }
             Guard::Fault { cond, trap_on_true } => {
                 write!(out, "require(")?;
                 if trap_on_true { write!(out, "!(")?; }
-                self.operand(out, cond, false)?;
+                self.operand_in(out, state, cond, false)?;
                 if trap_on_true { write!(out, ")")?; }
                 write!(out, ")")?;
             }
@@ -1510,7 +1894,7 @@ impl<'a> PseudoPlan<'a> {
             for (j, flush) in trap_block.insts[..i].iter().enumerate() {
                 if !self.visible(index(trap.block), j, flush) { continue; }
                 write!(out, " ")?;
-                self.expression(out, flush, Some(Site::Inst(trap.block, j)))?;
+                self.expression_in(out, state, flush, Some(Site::Inst(trap.block, j)))?;
                 write!(out, ";")?;
             }
             write!(out, " }}")?;
@@ -1556,7 +1940,7 @@ impl<'a> PseudoPlan<'a> {
         let Some(&end) = self.return_joins.get(&index(edge.block)) else { return Ok(false); };
         indent(out, depth)?;
         write!(out, "return ")?;
-        self.operand(out, &edge.args[0], false)?;
+        self.operand_in(out, state, &edge.args[0], false)?;
         self.maybe_return_enum_comment(out, &edge.args[0])?;
         write!(out, ";")?;
         let ret = Site::Term(BlockId(end as u32));
@@ -1570,13 +1954,13 @@ impl<'a> PseudoPlan<'a> {
         Ok(true)
     }
 
-    fn edge_operands(&self, out: &mut impl Write, edge: &Edge) -> io::Result<()> {
+    fn edge_operands(&self, out: &mut impl Write, state: &RenderState, edge: &Edge) -> io::Result<()> {
         let mut args = self.edge_args(edge).peekable();
         if args.peek().is_none() { return Ok(()); }
         write!(out, "(")?;
         for (i, arg) in args.enumerate() {
             if i != 0 { write!(out, ", ")?; }
-            self.operand(out, arg, false)?;
+            self.operand_in(out, state, arg, false)?;
         }
         write!(out, ")")
     }
@@ -1591,7 +1975,7 @@ impl<'a> PseudoPlan<'a> {
         if self.edge_return(out, state, edge, depth, site)? { return Ok(()); }
         indent(out, depth)?;
         write!(out, "goto bb{}", edge.block.0)?;
-        self.edge_operands(out, edge)?;
+        self.edge_operands(out, state, edge)?;
         write!(out, ";")?;
         if let Some(site) = site {
             self.trace(out, state, site, false)?;
@@ -1622,7 +2006,7 @@ impl<'a> PseudoPlan<'a> {
             write!(out, "// next bb{}", edge.block.0)?;
         } else {
             write!(out, "bind bb{}", edge.block.0)?;
-            self.edge_operands(out, edge)?;
+            self.edge_operands(out, state, edge)?;
             write!(out, ";")?;
         }
         if let Some(site) = site {

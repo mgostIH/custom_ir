@@ -184,7 +184,11 @@ fn sysv_index_reports_fp_and_integer_functions_in_separate_banks() -> Result<(),
         let image = image.to_str().ok_or("non-UTF8 ELF path")?;
         let index = index.to_str().ok_or("non-UTF8 index path")?;
         custom_ir(&["elf", image, "--index-all", "--index-out", index])?;
-        let summary = custom_ir(&["query", index, "--function", "0x401000"])?;
+        let compact = custom_ir(&["query", index, "--function", "0x401000"])?;
+        let compact = String::from_utf8_lossy(&compact);
+        assert!(compact.contains("  inputs: ") && compact.contains("  outputs: "), "{compact}");
+        if name == "integer" { assert!(!compact.contains("xmm"), "{compact}"); }
+        let summary = custom_ir(&["query", index, "--function", "0x401000", "--verbose"])?;
         let summary = String::from_utf8_lossy(&summary);
         assert!(summary.contains(&format!("  inputs [{inputs}] {{")), "{summary}");
         assert!(summary.contains(&format!("  outputs [{outputs}] {{")), "{summary}");
@@ -1034,7 +1038,7 @@ fn root_only_index_does_not_import_overwrite_from_a_locally_replaced_callee() ->
     let args = ["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb", "--entry", &entry,
         "--root-only", "--format", "pseudo", "--index", index.to_str().ok_or("non-UTF8 path")?];
     let native = String::from_utf8(run(&args)?).map_err(|e| e.to_string())?;
-    assert!(!native.contains("r1:bv32 = 0x9:bv32;"), "{native}");
+    assert!(!native.contains("r1 = 0x9;") && !native.contains("r1:bv32 = 0x9:bv32;"), "{native}");
     let manifest = serde_json::json!({"version": 1, "sha1": sha1, "isa": "gba", "abi": "aapcs",
         "contracts": ["declared-callee-contracts"]});
     fs::write(dir.0.join("manifest.json"), manifest.to_string()).map_err(|e| e.to_string())?;
@@ -1044,7 +1048,7 @@ fn root_only_index_does_not_import_overwrite_from_a_locally_replaced_callee() ->
     fs::write(dir.0.join("facts/contracts.jsonl"), format!("{replaces_leaf}\n")).map_err(|e| e.to_string())?;
     let declared = String::from_utf8(run(&[&args[..], &["--project", dir.path()]].concat())?)
         .map_err(|e| e.to_string())?;
-    assert!(declared.contains("r1:bv32 = 0x9:bv32;"), "{declared}");
+    assert!(declared.contains("r1 = 0x9;"), "{declared}");
     Ok(())
 }
 
@@ -1240,7 +1244,7 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     let compact = render()?;
     assert!(pseudo_call_line(&compact, "odd_load")?.contains("odd_load()"), "{compact}");
     assert!(compact.contains("rest on the matched canonical snapshot"), "{compact}");
-    assert!(!compact.contains("r1:bv32 = 0x9:bv32;"), "{compact}");
+    assert!(!compact.contains("r1 = 0x9;") && !compact.contains("r1:bv32 = 0x9:bv32;"), "{compact}");
 
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp", "--real", dir.path(), "--index", index])
@@ -1271,7 +1275,7 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     }
     observing.write(fs::File::create(&file)?)?;
     let text = render()?;
-    assert!(text.contains("r1:bv32 = 0x9:bv32;"), "{text}");
+    assert!(text.contains("r1 = 0x9;"), "{text}");
 
     // A different decode cannot prove a kill. Unlike positive host evidence
     // it does not demand a materialized register write: the open ABI call

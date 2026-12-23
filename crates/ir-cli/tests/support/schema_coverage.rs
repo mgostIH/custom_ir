@@ -51,7 +51,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("query", "query_index", "format limit witness-limit all-witnesses by-loss include-local max-depth open-only exact-only preview include-possible selector-breakdown reads-only writes-only offset slot vptr width evidence result-offset"),
     ("query", "index_stats", "stats:format top-globals format"),
     ("query", "open_breakdown", "open-breakdown:format by-loss limit:witness_limit witness-limit all-witnesses format"),
-    ("query", "query_function", "function:selector format"),
+    ("query", "query_function", "function:selector verbose format"),
     ("query", "query_call_sites", "call-sites:target"),
     ("query", "find_symbols", "find:pattern format:json"),
     ("query", "query_field_accesses", "field-accesses:selector field-writers:writes_only reads-only writes-only offset format"),
@@ -128,7 +128,7 @@ fn probe_queries(covered: &BTreeMap<&str, BTreeSet<String>>) {
     use ir_index::driver::IndexOptions;
     for (tool, query) in [
         ("index_stats", "--stats --top-globals 1"), ("open_breakdown", "--open-breakdown"),
-        ("query_function", "--function target"), ("query_call_sites", "--call-sites target"),
+        ("query_function", "--function target --verbose"), ("query_call_sites", "--call-sites target"),
         ("find_symbols", "--find pattern"), ("query_field_accesses", "--field-accesses 0x1000"),
         ("query_field_accesses", "--field-writers 0x1000"), ("query_field_deps", "--field-deps 0x1000"),
         ("query_layout", "--layout target"), ("query_touches", "--touches target"),

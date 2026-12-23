@@ -1,5 +1,5 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
-use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
+use super::{FnName, Names, Offset, Reads, RegisterList, edge_kind_label, edge_label, is_call};
 use crate::{Access, PublishedSummary, Index, OriginKind, PlaceRoot, RegisterFact, RegularAccess, ReturnPlace, display::{Arithmetic, Count}};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
@@ -119,17 +119,18 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
 /// V26 retains successful value-flow witnesses as prose. Only their leading
 /// transfer, table and slot coordinates are addresses; leave the proof and
 /// unrelated diagnostics (including numeric constants) verbatim.
+fn parse_value_flow_witness(line: &str) -> Option<(u64, u64, u64, u64, &str)> {
+    let (source, rest) = line.strip_prefix("value-flow ")?.split_once(" -> ")?;
+    let (target, rest) = rest.split_once(": table=")?;
+    let (table, rest) = rest.split_once(" slot=")?;
+    let (slot, proof) = rest.split_once(" call=")?;
+    let hex = |s: &str| s.starts_with("0x").then(|| crate::overlay::parse_address(s)).flatten();
+    Some((hex(source)?, hex(target)?, hex(table)?, hex(slot)?, proof))
+}
+
 pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, line: &str) -> io::Result<()> {
-    fn witness(line: &str) -> Option<(u64, u64, u64, u64, &str)> {
-        let (source, rest) = line.strip_prefix("value-flow ")?.split_once(" -> ")?;
-        let (target, rest) = rest.split_once(": table=")?;
-        let (table, rest) = rest.split_once(" slot=")?;
-        let (slot, proof) = rest.split_once(" call=")?;
-        let hex = |s: &str| s.starts_with("0x").then(|| crate::overlay::parse_address(s)).flatten();
-        Some((hex(source)?, hex(target)?, hex(table)?, hex(slot)?, proof))
-    }
     if !names.contract.linked_exports.is_empty()
-        && let Some((source, target, table, slot, proof)) = witness(line)
+        && let Some((source, target, table, slot, proof)) = parse_value_flow_witness(line)
         && let Some(edge) = f.joined().calls.iter().find(|e| e.kind == crate::EdgeKind::IndirectLinked
             && e.source.1 == source && e.target.1 == target && e.location == Some(slot)) {
         writeln!(out, "value-flow {source:#x} -> {}: table={} slot={} call={proof}",
@@ -309,7 +310,53 @@ pub(super) fn write_regular_accesses(
 
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
-fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary) -> io::Result<()> {
+fn write_diagnostic_compact(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, line: &str) -> io::Result<()> {
+    let Some((source, target, table, slot, raw_proof)) = parse_value_flow_witness(line) else {
+        return write_diagnostic(out, names, f, line);
+    };
+    let mut rendered_prefix = Vec::new();
+    if !names.contract.linked_exports.is_empty()
+        && let Some(edge) = f.joined().calls.iter().find(|e| e.kind == crate::EdgeKind::IndirectLinked
+            && e.source.1 == source && e.target.1 == target && e.location == Some(slot))
+    {
+        write!(&mut rendered_prefix, "value-flow {source:#x} -> {}: table={} slot={} ",
+            names.pc(edge.target, true), names.address(table, true), names.address(slot, true))?;
+    } else {
+        write!(&mut rendered_prefix, "value-flow {source:#x} -> {target:#x}: table={table:#x} slot={slot:#x} ")?;
+    }
+    let prefix = String::from_utf8(rendered_prefix).map_err(io::Error::other)?;
+    let mut proof = String::with_capacity(raw_proof.len());
+    let mut rest = raw_proof;
+    while let Some(pos) = rest.find("pc: ") {
+        proof.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let boundary = after.as_bytes().get(digits_len).is_none_or(|b| matches!(b, b',' | b'}' | b')' | b' ' | b';'));
+        if digits_len != 0 && boundary && let Ok(val) = after[..digits_len].parse::<u64>() {
+            use std::fmt::Write as _;
+            let _ = write!(proof, "pc={val:#x}");
+            rest = &after[digits_len..];
+        } else {
+            proof.push_str("pc: ");
+            rest = after;
+        }
+    }
+    proof.push_str(rest);
+    let full_len = prefix.len() + "call=".len() + proof.len();
+    if full_len > 160 {
+        let tail = if let Some(post) = proof.find(" postcondition=") {
+            format!("{} (--verbose for raw detail)", &proof[post..])
+        } else if let Some(semi) = proof.rfind("; ") {
+            format!("{} (--verbose for raw detail)", &proof[semi..])
+        } else {
+            " ... (--verbose for raw detail)".to_owned()
+        };
+        return writeln!(out, "{prefix}call=<omitted>{tail}");
+    }
+    writeln!(out, "{prefix}call={proof}")
+}
+
+fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, verbose: bool) -> io::Result<()> {
     if let Some(c) = &f.joined().caller_ranges {
         writeln!(out,"  CallerRanges: sites={} callers_closed={} ({})", c.sites,c.callers_closed,
             if c.callers_closed { "closed image" } else { "observed_callers_only" })?;
@@ -440,7 +487,21 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary) -
         }
     };
     let arguments = (0..=2).flat_map(|group| f.joined().caller_arguments.iter().filter(move |arg| rank(arg.register) == group));
+    let mut no_bound_groups: BTreeMap<(u32, u32), Vec<String>> = BTreeMap::new();
     for argument in arguments {
+        if !verbose
+            && argument.value.is_none()
+            && argument.constants.is_empty()
+            && argument.origins.is_empty()
+            && !argument.constants_truncated
+            && !argument.origins_truncated
+        {
+            no_bound_groups
+                .entry((argument.sites, argument.nonconstant_sites))
+                .or_default()
+                .push(names.register(argument.register).to_string());
+            continue;
+        }
         write!(out, "    {} at {}:", names.register(argument.register), Count(argument.sites as usize, "site"))?;
         // A complete constant list already is the joined value.
         let listed = argument.nonconstant_sites == 0 && !argument.constants_truncated;
@@ -488,6 +549,17 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary) -
         }
         if argument.origins_truncated {
             writeln!(out, "      … further origins omitted")?;
+        }
+    }
+    for ((sites, nonconstant), regs) in no_bound_groups {
+        if regs.len() == 1 {
+            write!(out, "    {} at {}: no joined bound", regs[0], Count(sites as usize, "site"))?;
+            if nonconstant != 0 { write!(out, " ({nonconstant} of them not one constant)")?; }
+            writeln!(out)?;
+        } else {
+            write!(out, "    {} registers ({}): no joined bound ({} each", regs.len(), regs.join(", "), Count(sites as usize, "site"))?;
+            if nonconstant != 0 { write!(out, ", {nonconstant} nonconstant")?; }
+            writeln!(out, ")")?;
         }
     }
     Ok(())
@@ -636,14 +708,14 @@ impl Index {
     }
 
     /// Everything the snapshot records for one function, without relifting.
-    pub(super) fn describe_function(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn describe_function(&self, names: &Names<'_>, target: &str, verbose: bool, out: &mut impl Write) -> io::Result<()> {
         let functions = names.callee_view();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(entry) else {
             let called = self.functions.iter().any(|g| g.joined().calls.iter().any(|edge| edge.target == entry && is_call(edge)));
             return Self::render_missing_function(names, entry, called, names.linked_entry(entry), out);
         };
-        self.render_function(names, f, |pc| functions.get(pc).map(|f| f.name.as_str()), out)
+        self.render_function(names, f, |pc| functions.get(pc).map(|f| f.name.as_str()), verbose, out)
     }
 
     pub(super) fn render_missing_function(
@@ -654,7 +726,7 @@ impl Index {
     }
 
     pub(super) fn render_function<'a>(
-        &self, names: &Names<'_>, f: &PublishedSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
+        &self, names: &Names<'_>, f: &PublishedSummary, name_at: impl Fn(Pc) -> Option<&'a str>, verbose: bool, out: &mut impl Write,
     ) -> io::Result<()> {
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
         if let Some(overlay) = names.sidecar {
@@ -671,7 +743,13 @@ impl Index {
         if f.local().mxcsr_guard_sites != 0 {
             writeln!(out, "  MXCSR-control guards: {} sites (--assume-default-mxcsr under the default-control precondition)", f.local().mxcsr_guard_sites)?;
         }
-        writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.local().machine_returns)?;
+        let call_count = f.joined().calls.iter().filter(|e| is_call(e)).count();
+        if verbose {
+            writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.local().machine_returns)?;
+        } else {
+            writeln!(out, "  blocks {}, ops {}; calls {call_count}, transfers {}; machine returns {}",
+                f.blocks, f.ops, f.joined().calls.len(), f.local().machine_returns)?;
+        }
         if !f.local().machine_return_sites.is_empty() {
             writeln!(out, "  machine-return sites: {}", f.local().machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;
         }
@@ -679,6 +757,26 @@ impl Index {
             writeln!(out, "  failure: {failure}")?;
         }
         let mut render_ports = |label: &str, regs: &[u16], types: &BTreeMap<u16, crate::PortType>, keep: &dyn Fn(u16) -> bool| -> io::Result<()> {
+            if !verbose {
+                write!(out, "  {label}: ")?;
+                let mut seen = BTreeSet::new();
+                let mut sep = "";
+                for reg in regs.iter().copied().filter(|&reg| keep(reg)) {
+                    seen.insert(reg);
+                    if let Some(ty) = types.get(&reg) {
+                        write!(out, "{sep}{}: {ty}", names.register(reg))?;
+                    } else {
+                        write!(out, "{sep}{}", names.register(reg))?;
+                    }
+                    sep = ", ";
+                }
+                for (&reg, ty) in types.iter().filter(|&(&reg, _)| keep(reg) && !seen.contains(&reg)) {
+                    write!(out, "{sep}{}: {ty}", names.register(reg))?;
+                    sep = ", ";
+                }
+                if sep.is_empty() { write!(out, "none")?; }
+                return writeln!(out);
+            }
             let list = fmt::from_fn(|out| {
                 let mut separator = "";
                 for reg in regs.iter().copied().filter(|&reg| keep(reg)) {
@@ -708,7 +806,7 @@ impl Index {
         writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.transfers().preserved), RegisterList(names, &f.transfers().must_write_regs))?;
         let scope = if f.joined().unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
         writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.joined().caller_dead))?;
-        write_values(out, names, f)?;
+        write_values(out, names, f, verbose)?;
         if f.joined().declared_here {
             let label = format!("{}{}: ", crate::whole::DECLARED_BODY_PREFIX, f.entry);
             if let Some(evidence) = self.header.contracts.iter().find_map(|contract| contract.strip_prefix(label.as_str())) {
@@ -734,7 +832,7 @@ impl Index {
         if !f.local().shapes.is_empty() {
             writeln!(out, "  shapes ({}):", f.local().shapes.len())?;
             for (idx, shape) in f.local().shapes.iter().enumerate() {
-                writeln!(out, "    {}", shape.display(crate::ShapeRef(idx as u32)))?;
+                writeln!(out, "    {}", shape.display_hex(crate::ShapeRef(idx as u32)))?;
             }
         }
         let marked = f.local().accesses.iter().filter(|access| access.guarded).count();
@@ -744,8 +842,39 @@ impl Index {
         } else {
             writeln!(out, "  local accesses ({}):", f.local().accesses.len())?;
         }
-        for access in &f.local().accesses {
-            write_access(out, names, access)?;
+        if verbose {
+            for access in &f.local().accesses {
+                write_access(out, names, access)?;
+            }
+        } else {
+            let mut grouped: BTreeMap<(String, bool), Vec<Option<Pc>>> = BTreeMap::new();
+            for access in &f.local().accesses {
+                let mut geom = Vec::new();
+                write_geometry(&mut geom, names, access)?;
+                let geom = String::from_utf8(geom).map_err(io::Error::other)?;
+                grouped.entry((geom, access.guarded)).or_default().push(access.source);
+            }
+            for ((geom, guarded), pcs) in grouped {
+                write!(out, "{geom}")?;
+                if guarded { write!(out, " [guarded]")?; }
+                if pcs.len() == 1 {
+                    if let Some(pc) = pcs[0] { write!(out, " @{pc}")?; }
+                } else {
+                    write!(out, " ×{}", pcs.len())?;
+                    let mut samples = Vec::new();
+                    for pc in pcs.iter().flatten() {
+                        if !samples.contains(pc) {
+                            samples.push(*pc);
+                            if samples.len() == 2 { break; }
+                        }
+                    }
+                    if !samples.is_empty() {
+                        let text: Vec<_> = samples.iter().map(Pc::to_string).collect();
+                        write!(out, " (e.g. {})", text.join(", "))?;
+                    }
+                }
+                writeln!(out)?;
+            }
         }
         writeln!(out, "  delegated accesses (via_call; callee sites, not local operations) ({}){}:",
             f.local().delegated_accesses.len(), if f.delegation_truncated() { " [truncated subset]" } else { "" })?;
@@ -775,32 +904,123 @@ impl Index {
         }
         let mut calls: Vec<_> = f.joined().calls.iter().collect();
         calls.sort_unstable();
-        writeln!(out, "  transfers ({}):", calls.len())?;
-        for edge in calls {
-            write!(out, "    {} -> {} at {}", edge_label(edge),
-                names.target(name_at(edge.target), edge.target, edge.kind == crate::EdgeKind::IndirectLinked), edge.source)?;
-            super::write_conditional_edge_abi(f, edge, out)?;
-            if is_call(edge) {
-                write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
+        if verbose {
+            writeln!(out, "  transfers ({}):", calls.len())?;
+            for edge in calls {
+                write!(out, "    {} -> {} at {}", edge_label(edge),
+                    names.target(name_at(edge.target), edge.target, edge.kind == crate::EdgeKind::IndirectLinked), edge.source)?;
+                super::write_conditional_edge_abi(f, edge, out)?;
+                if is_call(edge) {
+                    write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
+                }
+                if super::is_indirect(edge) {
+                    let mut slots = f.joined().indirect_sites.iter().flatten()
+                        .filter(|site| site.source == Some(edge.source) && site.targets.contains(&edge.target))
+                        .filter_map(|site| site.evidence.slot);
+                    if let Some(slot) = slots.next() && slots.all(|other| other == slot) {
+                        write!(out, " {slot}")?;
+                    }
+                }
+                if !f.machine().declared && super::edge_declared(f, edge) {
+                    write!(out, "{}", super::DECLARED_MARK)?;
+                }
+                if !f.local().proved_receipt && super::edge_proved_receipt(f, edge) {
+                    write!(out, "{}", super::PROVED_RECEIPT_MARK)?;
+                }
+                writeln!(out)?;
             }
-            // A dispatch slot names where in its table the target was read: the
-            // slot rows at this PC that resolved this target, when they agree.
-            if super::is_indirect(edge) {
-                let mut slots = f.joined().indirect_sites.iter().flatten()
-                    .filter(|site| site.source == Some(edge.source) && site.targets.contains(&edge.target))
-                    .filter_map(|site| site.evidence.slot);
-                if let Some(slot) = slots.next() && slots.all(|other| other == slot) {
-                    write!(out, " {slot}")?;
+        } else {
+            #[derive(Eq, Ord, PartialEq, PartialOrd)]
+            enum ReadsClass { NonCall, Unknown, Empty, Present }
+            #[derive(Eq, Ord, PartialEq, PartialOrd)]
+            enum SlotKey { None, Single(String), Ambiguous(Pc) }
+            type GroupKey = (crate::EdgeKind, Pc, String, String, String, SlotKey, bool, bool, ReadsClass);
+            type TransferGroupValue = (Vec<Pc>, Option<(usize, usize)>);
+            let mut groups: BTreeMap<GroupKey, TransferGroupValue> = BTreeMap::new();
+            for edge in &calls {
+                let target_text = names.target(name_at(edge.target), edge.target, edge.kind == crate::EdgeKind::IndirectLinked).to_string();
+                let mut qual_buf = Vec::new();
+                super::write_conditional_edge_abi(f, edge, &mut qual_buf)?;
+                let qualifier = String::from_utf8(qual_buf).map_err(io::Error::other)?;
+                let full_conditions: BTreeSet<String> = super::edge_sites(f, edge)
+                    .map(|site| format!("{:?}", site.evidence.conditions))
+                    .collect();
+                let full_conditions = full_conditions.into_iter().collect::<Vec<_>>().join("|");
+                let slot_key = if super::is_indirect(edge) {
+                    let mut slots = f.joined().indirect_sites.iter().flatten()
+                        .filter(|site| site.source == Some(edge.source) && site.targets.contains(&edge.target))
+                        .filter_map(|site| site.evidence.slot);
+                    if let Some(slot) = slots.next() {
+                        if slots.all(|other| other == slot) {
+                            SlotKey::Single(slot.to_string())
+                        } else {
+                            // Conflicting slot evidence stays ungrouped with this source edge.
+                            SlotKey::Ambiguous(edge.source)
+                        }
+                    } else {
+                        SlotKey::None
+                    }
+                } else {
+                    SlotKey::None
+                };
+                let declared = !f.machine().declared && super::edge_declared(f, edge);
+                let receipt = !f.local().proved_receipt && super::edge_proved_receipt(f, edge);
+                let (reads_class, read_len) = if !is_call(edge) {
+                    (ReadsClass::NonCall, None)
+                } else {
+                    match edge.reads.as_deref() {
+                        None => (ReadsClass::Unknown, None),
+                        Some([]) => (ReadsClass::Empty, None),
+                        Some(list) => (ReadsClass::Present, Some(list.len())),
+                    }
+                };
+                let key = (edge.kind, edge.target, target_text, qualifier, full_conditions, slot_key, declared, receipt, reads_class);
+                let entry = groups.entry(key).or_insert_with(|| (Vec::new(), None));
+                entry.0.push(edge.source);
+                if let Some(len) = read_len {
+                    entry.1 = Some(entry.1.map_or((len, len), |(lo, hi)| (lo.min(len), hi.max(len))));
                 }
             }
-            // A declared row says so once, above; an edge only its site qualifies says so here.
-            if !f.machine().declared && super::edge_declared(f, edge) {
-                write!(out, "{}", super::DECLARED_MARK)?;
+            writeln!(out, "  transfers ({} groups / {} edges; {} calls; --verbose for all sites):",
+                groups.len(), calls.len(), call_count)?;
+            let mut ordered: Vec<_> = groups.into_iter().collect();
+            ordered.sort_by(|a, b| b.1.0.len().cmp(&a.1.0.len()).then_with(|| a.0.cmp(&b.0)));
+            for ((kind, _target_pc, target, qualifier, _full_conditions, slot_key, declared, receipt, reads_class), (pcs, read_range)) in ordered {
+                write!(out, "    {} -> {target}", edge_kind_label(kind))?;
+                if pcs.len() == 1 {
+                    write!(out, " at {}", pcs[0])?;
+                } else {
+                    let mut samples = Vec::new();
+                    for pc in &pcs {
+                        if !samples.contains(pc) {
+                            samples.push(*pc);
+                            if samples.len() == 2 { break; }
+                        }
+                    }
+                    let text: Vec<_> = samples.iter().map(Pc::to_string).collect();
+                    write!(out, " ×{} (e.g. {})", pcs.len(), text.join(", "))?;
+                }
+                write!(out, "{qualifier}")?;
+                match reads_class {
+                    ReadsClass::NonCall => {}
+                    ReadsClass::Unknown => write!(out, " continuation-reads=unknown")?,
+                    ReadsClass::Empty => write!(out, " continuation-reads=[]")?,
+                    ReadsClass::Present => {
+                        let (lo, hi) = read_range.expect("present range");
+                        if lo == hi {
+                            write!(out, " continuation-reads=[{lo} regs]")?;
+                        } else {
+                            write!(out, " continuation-reads=[{lo}..={hi} regs]")?;
+                        }
+                    }
+                }
+                if let SlotKey::Single(slot) = slot_key {
+                    write!(out, " {slot}")?;
+                }
+                if declared { write!(out, "{}", super::DECLARED_MARK)?; }
+                if receipt { write!(out, "{}", super::PROVED_RECEIPT_MARK)?; }
+                writeln!(out)?;
             }
-            if !f.local().proved_receipt && super::edge_proved_receipt(f, edge) {
-                write!(out, "{}", super::PROVED_RECEIPT_MARK)?;
-            }
-            writeln!(out)?;
         }
         for site in f.joined().indirect_sites.iter().flatten().filter(|s| !s.evidence.full_writer_inventory()) {
             write!(out, "    {:?} evidence", site.kind)?;
@@ -812,7 +1032,11 @@ impl Index {
         writeln!(out, "  diagnostics ({}):", f.diagnostics().len() + f.joined().flow_losses.len())?;
         for diagnostic in f.diagnostics() {
             write!(out, "    ")?;
-            write_diagnostic(out, names, f, diagnostic)?;
+            if verbose {
+                write_diagnostic(out, names, f, diagnostic)?;
+            } else {
+                write_diagnostic_compact(out, names, f, diagnostic)?;
+            }
         }
         for loss in &f.joined().flow_losses {
             let kind = serde_json::to_value(loss.kind)?;

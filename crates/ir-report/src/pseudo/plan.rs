@@ -1600,7 +1600,9 @@ impl<'a> PseudoPlan<'a> {
                 } else { Printed };
                 let verbatim = self.opts.strict && !(self.opts.infix && matches!(inst.op, Op::Binary(_)))
                     && !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
-                    || matches!(inst.op, Op::Fp(_)) && !inst.args.iter().any(|a| value(a).is_some_and(|id| self.aliases.contains_key(&id)));
+                    || (self.opts.strict || self.opts.verbose)
+                        && matches!(inst.op, Op::Fp(_))
+                        && !inst.args.iter().any(|a| value(a).is_some_and(|id| self.aliases.contains_key(&id)));
                 let result_count = if self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. })) {
                     1
                 } else { inst.results.len() };

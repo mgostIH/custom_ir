@@ -564,6 +564,8 @@ struct Shape {
     register_name: String,
     input: String,
     shape: String,
+    #[serde(skip)]
+    shape_hex: String,
 }
 
 type FieldKey = (i128, &'static str, Option<CellStorage>, u16, i64, crate::AddressArithmetic);
@@ -595,8 +597,10 @@ impl Lookup<'_, '_> {
             let f = self.atlas.row(self.index, owner)?;
             let input = f.local().input_types.get(&register)?;
             let id = input.shape?;
-            let shape = f.local().shapes.get(id.0 as usize)?.display(id).to_string();
-            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.to_string(), shape })
+            let shape_ref = f.local().shapes.get(id.0 as usize)?;
+            let shape = shape_ref.display(id).to_string();
+            let shape_hex = shape_ref.display_hex(id).to_string();
+            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.to_string(), shape, shape_hex })
         }).collect();
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {
@@ -647,7 +651,7 @@ impl Lookup<'_, '_> {
         for &(table, slot, method) in &view.methods {
             writeln!(out, "  table={table:#x} slot={slot} method={}", self.label(method))?;
         }
-        for s in shapes { writeln!(out, "  Retypd {} {} {}: {}", s.owner, s.register_name, s.input, s.shape)?; }
+        for s in shapes { writeln!(out, "  Retypd {} {} {}: {}", s.owner, s.register_name, s.input, s.shape_hex)?; }
         for field in fields.into_values() {
             for row in field.readers.iter().chain(&field.writers) { row.text(out)?; }
             if let Some(activity) = field.runtime {

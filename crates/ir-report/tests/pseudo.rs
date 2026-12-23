@@ -560,13 +560,13 @@ join:
     let pretty = fixture.show(false);
     assert!(pretty.contains("// ABI-dead flags elided"));
     assert!(!pretty.contains("@0x1010"), "{pretty}");
-    assert_eq!(pretty.matches("cf:bv1 = ").count(), 3, "{pretty}");
+    assert_eq!(pretty.matches("cf = ").count(), 3, "{pretty}");
     assert!(
         pretty.contains("adc<bv32>")
             && pretty.contains("sbb<bv32>")
             && pretty.contains("select<bv32>")
     );
-    assert!(pretty.contains("zf:bv1 = ") && !pretty.contains("of:bv1 = "));
+    assert!(pretty.contains("zf = ") && !pretty.contains("of = "));
     assert!(!pretty.contains("read_input[0, bv16]()") && !pretty.contains("extract<4"), "{pretty}");
     let strict = fixture.show(true);
     for line in [
@@ -584,7 +584,7 @@ join:
             "fn @escape(%target: bv64) -> () {{\nentry:\nwrite_reg[17, bv1] 1:bv1\n{exit}\n}}"
         ))
         .show(false);
-        assert!(text.contains("cf:bv1 = "), "{text}");
+        assert!(text.contains("cf = "), "{text}");
     }
     let fault = Fixture::new(
         "fn @fault(%addr: bv64) -> () {
@@ -602,7 +602,7 @@ entry:
                 None,
                 None
             )
-            .contains("cf:bv1 = ")
+            .contains("cf = ")
     );
 }
 
@@ -676,7 +676,7 @@ last:
         "{flat}"
     );
     assert!(flat.contains("@0x1010 @0x1011"), "{flat}");
-    let snapshot = flat.lines().find(|line| line.contains("snapshot: { cf:bv1 = 0x1:bv1;")).unwrap();
+    let snapshot = flat.lines().find(|line| line.contains("snapshot: { cf = 0x1;")).unwrap();
     assert!(snapshot.contains("trap[2]();") && snapshot.contains("@0x1010 @0x1011"), "{flat}");
     assert!(flat.contains("else { // trap[2] (resumes)") && flat.contains("trap[2](); // @0x1021"), "{flat}");
     let strict = fixture.show(true);
@@ -916,7 +916,7 @@ done(%x: bv64):
 }}");
     let text = Fixture::new(&source("")).show(false);
     for expected in ["return 0xb:bv64;", "return 0x16:bv64;", "return 0x21:bv64;",
-        " = 0x1:bv64;", "rbx:bv64 = %2;"] {
+        " = 0x1:bv64;", "rbx = %2;"] {
         assert_eq!(text.matches(expected).count(), 1, "{text}");
     }
     assert!(text.contains("} else if (") && !text.contains("bb4"), "{text}");
@@ -967,7 +967,7 @@ join:
     let (a, cases) = cases.split_once("case 0x20:").expect(&text);
     let (b, default) = cases.split_once("default:").expect(&text);
     for (arm, value) in [(a, 1), (b, 2), (default, 3)] {
-        assert!(arm.contains(&format!("rbx:bv64 = 0x{value}:bv64;")) && arm.contains("break;"), "{text}");
+        assert!(arm.contains(&format!("rbx = 0x{value};")) && arm.contains("break;"), "{text}");
     }
     assert_eq!(text.matches("return (%4);").count(), 1, "{text}");
     let disabled = Fixture::new(&source(0)).show(false);
@@ -1175,7 +1175,7 @@ done:
         }
     }
     let saved = Fixture::new(&source("", "write_reg[3, bv64] %table")).show(false);
-    assert!(saved.contains("%1: bv64 = *%0;") && saved.contains("rbx:bv64 = %1;")
+    assert!(saved.contains("%1: bv64 = *%0;") && saved.contains("rbx = %1;")
         && saved.contains("%1->slot_60("), "{saved}");
 }
 
@@ -1291,9 +1291,9 @@ entry:
     write_reg[4, bv64] %pop
     indirect_jump 0:bv32, %addr
 }").show(false);
-    assert!(text.contains("bv64 local_0 = %2;") && text.contains("rbx:bv64 = %2;")
+    assert!(text.contains("bv64 local_0 = %2;") && text.contains("rbx = %2;")
         && text.contains("%2: bv64 = read_reg<bv64>(rbx);"), "{text}");
-    assert_eq!(text.matches("rbx:bv64 = ").count(), 2, "{text}");
+    assert_eq!(text.matches("rbx = ").count(), 2, "{text}");
     assert!(text.contains("return ") && !text.contains("jump_indirect"), "{text}");
 }
 
@@ -1534,7 +1534,7 @@ fn unsourced_computed_call_keeps_carry_for_edge_only_indexed_observer() {
             },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
     }
 }
 
@@ -1555,7 +1555,7 @@ fn snapshot_only_host_observer_keeps_carry_before_call() {
             fixture
         }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
     }
 }
 
@@ -1600,7 +1600,7 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
                     },
             ]);
             let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-            assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
+            assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
         }
     }
 }
@@ -1790,10 +1790,10 @@ fn seeded_fault_snapshots_keep_private_spills_and_only_observed_commits() {
                 let spill = text.lines().find(|line| line.contains("@0x1004")).unwrap_or_default();
                 assert!(spill.contains(" = ") && (spill.contains("local_") || spill.contains("*(")), "{text}");
                 assert!(text.contains("return;") && text.contains(&format!("trap_exit[{reason}];")), "{text}");
-                assert!(text.contains(&format!("{pc_name}:bv{w} = {fault_pc:#x}:bv{w};")), "{text}");
-                assert_eq!(text.matches(&format!("{pc_name}:bv{w} = ")).count(), 1, "{text}");
-                assert!(text.contains(&format!("{sp_name}:bv{w} = 0x7ff0:bv{w};")), "{text}");
-                assert_eq!(text.matches(&format!("{sp_name}:bv{w} = ")).count(), 2, "{text}");
+                assert!(text.contains(&format!("{pc_name} = {fault_pc:#x};")), "{text}");
+                assert_eq!(text.matches(&format!("{pc_name} = ")).count(), 1, "{text}");
+                assert!(text.contains(&format!("{sp_name} = 0x7ff0;")), "{text}");
+                assert_eq!(text.matches(&format!("{sp_name} = ")).count(), 2, "{text}");
                 assert!(text.contains(&format!("0x{offset:x}:bv{w}")) && !text.contains("t:bv1 = "), "{text}");
             }
         }
@@ -1812,7 +1812,7 @@ fn seeded_fault_snapshots_keep_private_spills_and_only_observed_commits() {
         }}")).render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
             (FrameContract::AbiPrivateLocals, &x86));
         for pc in [initial, repeated] {
-            assert_eq!(text.contains(&format!("rip:bv64 = {pc:#x}:bv64;")), observer != "ret", "{text}");
+            assert_eq!(text.contains(&format!("rip = {pc:#x};")), observer != "ret", "{text}");
         }
     }
 }
@@ -1838,7 +1838,7 @@ fn only_reachable_inline_guards_observe_inherited_registers() {
         }}")).render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
             (FrameContract::AbiPrivateLocals, &abi));
         assert!(text.contains(if proved { "proved: 16B stack alignment" } else { "trap[5] (exits)" }), "{text}");
-        for write in ["rip:bv64 = 0x1234:bv64;", "rcx:bv64 = 0x5678:bv64;", "af:bv1 = 0x1:bv1;"] {
+        for write in ["rip = 0x1234;", "rcx = 0x5678;", "af = 0x1;"] {
             assert_eq!(text.contains(write), !proved, "{text}");
         }
     }
@@ -1870,7 +1870,7 @@ fn normal_return_mechanics_respect_caller_pc_and_mode_reads() {
         for index in [None, Some(&snapshot)] {
             let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, index,
                 (FrameContract::AbiPrivateLocals, &abi));
-            assert_eq!(text.contains("rip:bv64 = 0x1234:bv64;"), read || index.is_some(), "{text}");
+            assert_eq!(text.contains("rip = 0x1234;"), read || index.is_some(), "{text}");
         }
 
         for equivalent in [true, false] {
@@ -1894,7 +1894,7 @@ fn normal_return_mechanics_respect_caller_pc_and_mode_reads() {
             }}", if equivalent { "%bit" } else { "0:bv1" }, if equivalent { "%target" } else { "7:bv32" })).unwrap());
             let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
                 (FrameContract::AbiPrivateLocals, &arch_common::abi::AAPCS));
-            for write in ["t:bv1 = ", "pc:bv32 = "] {
+            for write in ["t = ", "pc = "] {
                 assert_eq!(text.contains(write), read || !equivalent, "{text}");
             }
         }
@@ -1948,9 +1948,9 @@ fn rip_return_demand_reaches_producers_before_tail_and_opaque_jumps() {
             if snapshot.is_some() { assert!(text.contains("return tail_call "), "{text}"); }
             if reader.is_none() { assert!(text.contains("jump_indirect("), "{text}"); }
             let observed = reader.unwrap_or(true);
-            assert_eq!(text.contains("rip:bv64 = 0x1234:bv64;"), observed && !overwrite, "{text}");
+            assert_eq!(text.contains("rip = 0x1234;"), observed && !overwrite, "{text}");
             // A tail can print the replacement as an argument assignment.
-            let replacement = text.contains("rip:bv64 = 0x5678:bv64;") || text.contains("rip = 0x5678:bv64");
+            let replacement = text.contains("rip = 0x5678;") || text.contains("rip = 0x5678:bv64");
             assert_eq!(replacement, observed && overwrite, "{text}");
         }
     }
@@ -1975,8 +1975,8 @@ fn resident_jump_wrappers_forward_rip_reads_until_overwritten() {
         }").unwrap());
         let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
             (FrameContract::AbiPrivateLocals, &abi));
-        assert_eq!(text.contains("rip:bv64 = 0x1234:bv64;"), !overwrite, "{text}");
-        assert_eq!(text.contains("rip:bv64 = 0x5678:bv64;"), overwrite, "{text}");
+        assert_eq!(text.contains("rip = 0x1234;"), !overwrite, "{text}");
+        assert_eq!(text.contains("rip = 0x5678;"), overwrite, "{text}");
     }
 }
 
@@ -2004,7 +2004,7 @@ fn rip_demand_flows_back_across_edges_and_stops_at_overwrites() {
             // Local unmodeled instructions force verbatim L1 even in compact mode.
             assert_eq!(text.matches("write_reg[rip, bv64]").count(), 3, "{text}");
         } else {
-            assert!(text.contains("rip:bv64 = 0x1204:bv64;"), "{text}");
+            assert!(text.contains("rip = 0x1204;"), "{text}");
             assert!(!text.contains("0x1200:bv64") && !text.contains("0x1208:bv64"), "{text}");
         }
     }
@@ -2146,15 +2146,15 @@ fn seeded_call_graph_observations_across_views_and_abis() {
                             assert_eq!(root.contains("host observes state"), host, "{case}");
                             if flag.is_some() {
                                 let failed = event == Failed && !resident && snapshot.is_some() && compatible && view == IrView::Canonical;
-                                assert_eq!(root.contains("0x1:bv1"), host || live || reads_flag && reaches || failed, "{case}");
+                                assert_eq!(root.contains(" = 0x1;") || root.contains(" = 0x1:bv1"), host || live || reads_flag && reaches || failed, "{case}");
                             } else {
                                 assert!(!text.contains("arithmetic flags"), "{case}");
                                 if event == Produced {
                                     let leaf = text.split_once("fn leaf(").unwrap().1.split("\n}").next().unwrap();
-                                    assert_eq!(leaf.contains("$a1:bv64 = 0x5a:bv64;"), reaches, "{case}");
-                                    assert!(root.contains("return ($a1:bv64);"), "{case}");
+                                    assert_eq!(leaf.contains("$a1 = 0x5a;"), reaches, "{case}");
+                                    assert!(root.contains("return ($a1);"), "{case}");
                                 } else if live || reads_flag && reaches {
-                                    assert!(root.contains(&format!("0x5a:bv{width}")), "{case}");
+                                    assert!(root.contains("0x5a"), "{case}");
                                 }
                             }
                         }
@@ -2196,7 +2196,7 @@ fn only_policy_compatible_fault_observations_are_host_evidence() {
                 let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
                 let claims_host = barrier || frame == FrameContract::AbiPrivateLocals && memory == MemoryContract::Normal && !mxcsr;
                 assert_eq!(text.contains("host observes state"), claims_host, "{text}");
-                assert_eq!(text.contains("0x1:bv1"), claims_host, "{text}");
+                assert_eq!(text.contains(" = 0x1;"), claims_host, "{text}");
             }
         }
     }
@@ -2239,8 +2239,8 @@ fn resident_candidate_reads_cross_wrappers_but_not_overwrites() {
                     let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, snapshot,
                         (FrameContract::AbiPrivateLocals, abi));
                     let root = text.split_once("fn root(").unwrap().1.split("\n}").next().unwrap();
-                    assert_eq!(root.contains(&format!("0x1:bv{width}")), snapshot.is_some() && !overwrite, "{text}");
-                    if overwrite && snapshot.is_some() { assert!(text.contains(&format!("0x0:bv{width}")), "{text}"); }
+                    assert_eq!(root.contains(" = 0x1;"), snapshot.is_some() && !overwrite, "{text}");
+                    if overwrite && snapshot.is_some() { assert!(text.contains("0x0"), "{text}"); }
                 }
             }
         }
@@ -2292,7 +2292,7 @@ fn returned_lanes_cross_snapshot_wrappers_and_immediate_trampolines_as_possible_
                     let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, snapshot,
                         (FrameContract::AbiPrivateLocals, abi));
                     let producer = text.split_once("fn producer(").unwrap().1.split("\n}").next().unwrap();
-                    assert_eq!(producer.contains(&format!("0x1:bv{width}")), snapshot.is_some(), "{text}");
+                    assert_eq!(producer.contains(" = 0x1;"), snapshot.is_some(), "{text}");
                     assert!(!text.contains(" = producer("), "{text}");
                 }
             }
@@ -2328,7 +2328,7 @@ fn failed_snapshot_retains_the_call_push_without_asserting_a_callback_only_when_
             let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, snapshot,
                 (FrameContract::AbiPrivateLocals, &abi));
             assert!(!text.contains("host observes state"), "{text}");
-            for write in ["0x1005:bv64", "rip:bv64 = ", "cf:bv1 = "] {
+            for write in ["0x1005", "rip = ", "cf = "] {
                 assert_eq!(text.contains(write), retain, "{write}: {text}");
             }
         }
@@ -2362,9 +2362,9 @@ fn indexed_register_proofs_are_not_transferred_to_clean_or_mismatched_views() {
                     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, snapshot);
                     assert!(!text.contains("host observes state"), "{text}");
                     if preserves {
-                        assert_eq!(text.contains("return (entry_rcx:bv64);"), proof, "{text}");
+                        assert_eq!(text.contains("return (entry_rcx);"), proof, "{text}");
                     } else {
-                        assert_eq!(text.contains("0x9:bv64"), !proof, "{text}");
+                        assert_eq!(text.contains("0x9"), !proof, "{text}");
                     }
                 }
             }
@@ -2439,8 +2439,8 @@ fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
                 memory, None, Some(&index), (frame, &abi),
             );
             assert_eq!(spill_store_at(&text, "@0x1008"), conservative || host, "{text}");
-            let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf:bv1 = 0x1:bv1;" };
-            let pc = if strict { "write_reg[rip, bv64]" } else { "rip:bv64 = 0x1010:bv64;" };
+            let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf = 0x1;" };
+            let pc = if strict { "write_reg[rip, bv64]" } else { "rip = 0x1010;" };
             assert_eq!(text.contains(carry), conservative || host, "{text}");
             assert_eq!(text.contains(pc), conservative || host, "{text}");
             if !conservative {
@@ -2507,7 +2507,7 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
     }
 }
 
@@ -2534,7 +2534,7 @@ fn record_only_indexed_tail_reaches_a_barrier() {
         },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
-    assert!(spill_store_at(&text, "@0x1008") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
+    assert!(spill_store_at(&text, "@0x1008") && text.contains("cf = 0x1;"), "{text}");
 }
 
 #[test]
@@ -2567,7 +2567,7 @@ fn immediate_call_to_indexed_trampoline_keeps_carry() {
             },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), observes, "{text}");
     }
 }
 
@@ -2756,7 +2756,7 @@ fn immediate_call_to_edge_only_indexed_trampoline_keeps_carry() {
             },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), observes, "{text}");
     }
 }
 
@@ -2791,7 +2791,7 @@ fn first_pc_of_an_indirect_call_bundle_matches_indexed_host_observer() {
             },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), observes, "{text}");
     }
 }
 
@@ -3261,11 +3261,11 @@ done:
     );
     assert!(pretty.contains("be align=8 */; // @0x1010"), "{pretty}");
     assert!(
-        pretty.contains("%2(rcx = entry_rcx); /* [open-call]; captured dispatch: entry_rcx->field_28"),
+        pretty.contains("%2(rcx = entry_rcx); /* [O,U]; captured dispatch: entry_rcx->field_28"),
         "{pretty}"
     );
     assert!(
-        pretty.contains("%6(); /* [open-call]; captured dispatch: entry_rcx->vtable_10->slot_58"),
+        pretty.contains("%6(); /* [O,U]; captured dispatch: entry_rcx->vtable_10->slot_58"),
         "{pretty}"
     );
     assert!(
@@ -3345,10 +3345,10 @@ next:
         FrameContract::StrictFlatMemory,
     );
     for flag in ["cf", "sf"] {
-        assert!(text.contains(&format!("{flag}:bv1 = ")), "{text}");
+        assert!(text.contains(&format!("{flag} = ")), "{text}");
     }
     assert!(
-        !text.contains("pf:bv1 = ") && !text.contains("zf:bv1 = "),
+        !text.contains("pf = ") && !text.contains("zf = "),
         "{text}"
     );
     assert!(
@@ -3357,7 +3357,7 @@ next:
     );
     fixture.functions.insert(CALLEE, parse(caller).unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("zf:bv1 = 0x1:bv1;") && text.contains("zf = callee();"), "{text}");
+    assert!(text.contains("zf = 0x1;") && text.contains("zf = callee();"), "{text}");
 }
 
 #[test]
@@ -3381,7 +3381,7 @@ next:
     {continuation}
 }}")).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("zf:bv1 = 0x1:bv1;"), continuation != "ret", "{text}");
+        assert_eq!(text.contains("zf = 0x1;"), continuation != "ret", "{text}");
     }
 }
 
@@ -3415,7 +3415,7 @@ next:
             fixture.functions.insert(leaf, parse(body).unwrap());
         }
         let text = fixture.show(false);
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes_flags, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), observes_flags, "{text}");
     }
 }
 
@@ -3493,7 +3493,7 @@ entry:
             .unwrap(),
         );
         let text = fixture.show(false);
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), load.contains("const"), "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), load.contains("const"), "{text}");
         assert!(!text.contains("cf:bv1 = 0x0:bv1;"), "{text}");
         assert!(!text.contains("zf:bv1 = "), "{text}");
     }
@@ -3532,7 +3532,7 @@ done:
 }}",
         )).unwrap());
         let text = fixture.show(false);
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), setup.is_empty() && overwrite.is_empty(), "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), setup.is_empty() && overwrite.is_empty(), "{text}");
         assert_eq!(text.contains("cf = leaf();"), setup.is_empty() && overwrite.is_empty(), "{text}");
         assert!(!text.contains("zf:bv1 = "), "{text}");
     }
@@ -3569,7 +3569,7 @@ done:
         )).unwrap());
         let text = fixture.show(false);
         let observed = setup.is_empty() && overwrite.is_empty();
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observed, "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), observed, "{text}");
         assert_eq!(text.contains("cf = producer();"), observed, "{text}");
     }
 }
@@ -3600,7 +3600,7 @@ next:
         "fn @leaf() -> () {\nentry:\nwrite_reg[17, bv1] 1:bv1\nwrite_reg[20, bv1] 0:bv1\nret\n}",
     ).unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("zf:bv1 = 0x0:bv1;") && text.contains("zf = outer();"), "{text}");
+    assert!(text.contains("zf = 0x0;") && text.contains("zf = outer();"), "{text}");
     assert!(!text.contains("cf:bv1 = "), "{text}");
 }
 
@@ -3799,11 +3799,11 @@ done:
     ret %data
 }");
     let text = fixture.source(inst(2, 0), 0x1010, &[0x85, 0xc0]).show(false);
-    assert_eq!(text.matches("[open-call] arity unproved; suspected win64").count(), 1, "{text}");
-    assert!(text.contains("(rcx); /* [open-call]"), "{text}");
-    assert!(text.contains(")(); /* [open-call]"), "{text}");
+    assert_eq!(text.matches("O=open arity (win64)").count(), 1, "{text}");
+    assert!(text.contains("(rcx); /* [O,U]"), "{text}");
+    assert!(text.contains(")(); /* [O,U]"), "{text}");
     assert_eq!(text.matches("read_input[0, bv16]()").count(), 1, "{text}");
-    assert!(!text.contains("af:bv1 = "), "{text}");
+    assert!(!text.contains("af = "), "{text}");
 }
 
 #[test]
@@ -3838,7 +3838,7 @@ done:
 }").render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
     (FrameContract::AbiPrivateLocals, &abi));
     let (setup, call) = text.split_once("indirect(").unwrap();
-    assert!(setup.contains("rax:bv64 = 0x1:bv64;") && call.contains("(xmm0 = "), "{text}");
+    assert!(setup.contains("rax = 0x1;") && call.contains("(xmm0 = "), "{text}");
 }
 
 #[test]
@@ -3856,7 +3856,7 @@ done(%v: bv64, %unused: bv64):
         let (expected, result) = if setup.is_empty() {
             ("%1: bv64 = read_reg<bv64>(rax);", "return (%1);")
         } else {
-            ("%2: bv64 = (rax:bv64 + 0x1:bv64);", "return (%2);")
+            ("%2: bv64 = (rax + 0x1:bv64);", "return (%2);")
         };
         assert!(before.contains(expected) && call.contains(result) && !call.contains("rax:bv64"), "{text}");
     }
@@ -3885,7 +3885,7 @@ entry:
     let text = fixture.show(false);
     let caller = text.split("fn producer(").next().unwrap();
     let (capture, after) = caller.split_once("overwrite(").unwrap();
-    assert!(capture.contains("*(bv64*)(%0) = rax:bv64;") && capture.contains("%2: bv64 = (rax:bv64 + 0x1:bv64);")
+    assert!(capture.contains("*(bv64*)(%0) = rax;") && capture.contains("%2: bv64 = (rax + 0x1:bv64);")
         && after.contains("return (%2);") && !after.contains("rax:bv64"), "{text}");
 }
 
@@ -3992,7 +3992,7 @@ invoke:
 done:
     ret
 }").show(false);
-    assert!(text.contains("rdx:bv64 = 0x8:bv64;"), "{text}");
+    assert!(text.contains("rdx = 0x8;"), "{text}");
     assert!(text.contains(")(); /* open call: arity unproved; suspected win64"), "{text}");
 }
 
@@ -4107,7 +4107,7 @@ entry:
     for frame in [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory] {
         let text = fixture.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, None, frame);
         let (before, _) = text.split_once("callee();").unwrap();
-        assert_eq!(before.contains("zf:bv1 = 0x1:bv1;"), frame == FrameContract::StrictFlatMemory, "{text}");
+        assert_eq!(before.contains("zf = 0x1;"), frame == FrameContract::StrictFlatMemory, "{text}");
     }
 }
 
@@ -4192,7 +4192,7 @@ entry:
 }").unwrap());
     let text = fixture.show(false);
     assert!(text.contains("rdx = helper(rbx = 0x7:bv64);") && !text.contains("open call: arity unproved"), "{text}");
-    assert!(text.lines().any(|line| line.contains("rdx:bv64 =") && line.contains("rbx")), "{text}");
+    assert!(text.lines().any(|line| line.contains("rdx =") && line.contains("rbx")), "{text}");
 }
 
 #[test]
@@ -4253,7 +4253,7 @@ done:
         let text = fixture.show(false);
         assert!(text.contains("require_default_mxcsr("), "{text}");
         assert_eq!(text.contains("Unobserved MXCSR sticky-status updates elided"), !observed, "{text}");
-        assert_eq!(text.contains("mxcsr:bv32 = "), observed, "{text}");
+        assert_eq!(text.contains("mxcsr = "), observed, "{text}");
         assert!(fixture.show(true).contains("write_reg[mxcsr, bv32]"));
     }
 }
@@ -4374,7 +4374,7 @@ entry:
     ret %read
 }").unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("rcx:bv64 = 0x7:bv64;") && text.contains("preserves(rcx);"), "{text}");
+    assert!(text.contains("rcx = 0x7;") && text.contains("preserves(rcx);"), "{text}");
     assert!(text.lines().any(|line| line.contains("indirect(") && line.contains(")();")), "{text}");
 }
 
@@ -4388,7 +4388,7 @@ entry:
     write_reg[23, bv32] %merged
     trap_exit[fp_control_state]
 }").show(false);
-    assert!(text.contains("mxcsr:bv32 = ") && text.contains("trap_exit[fp_control_state]"), "{text}");
+    assert!(text.contains("mxcsr = ") && text.contains("trap_exit[fp_control_state]"), "{text}");
     assert!(!text.contains("sticky-status updates elided"), "{text}");
 }
 
@@ -4410,7 +4410,7 @@ entry:
     ret
 }").unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
+    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr = "), "{text}");
     assert!(!text.contains("sticky-status updates elided"), "{text}");
 }
 
@@ -4440,7 +4440,7 @@ entry:
 }").unwrap());
     let text = fixture.show(false);
     let (_, producer) = text.split_once("fn producer(").unwrap();
-    assert!(text.contains("mxcsr = producer(") && producer.contains("mxcsr:bv32 = "), "{text}");
+    assert!(text.contains("mxcsr = producer(") && producer.contains("mxcsr = "), "{text}");
 }
 
 #[test]
@@ -4460,7 +4460,7 @@ entry:
 }").unwrap());
     let text = fixture.show(false);
     assert!(text.contains("jump_indirect(") && text.contains("mxcsr = producer(")
-        && text.contains("mxcsr:bv32 = "), "{text}");
+        && text.contains("mxcsr = "), "{text}");
 }
 
 #[test]
@@ -4489,7 +4489,7 @@ entry:
     write_reg[3, bv64] 5:bv64
     {TAIL_DISPATCH}
 }}")).show(false);
-    assert!(text.contains("rbx:bv64 = 0x5:bv64;") && text.contains("jump_indirect(")
+    assert!(text.contains("rbx = 0x5;") && text.contains("jump_indirect(")
         && !text.contains("tail_call"), "{text}");
 }
 
@@ -4503,7 +4503,7 @@ entry:
 }}"));
     let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
-    assert!(text.contains("rax:bv64 = 0x1:bv64;") && text.contains("return tail_call "), "{text}");
+    assert!(text.contains("rax = 0x1;") && text.contains("return tail_call "), "{text}");
 }
 
 #[test]
@@ -4517,7 +4517,7 @@ setup:
 invoke:
     {TAIL_DISPATCH}
 }}")).show(false);
-    assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+    assert!(text.contains("rdx = 0x9;"), "{text}");
     let tail = text.lines().find(|line| line.contains("return tail_call ")).expect(&text);
     assert!(tail.contains("rcx = entry_rcx") && !tail.contains("rdx"), "{text}");
 }
@@ -4572,7 +4572,7 @@ entry:
         let call = text.lines().find(|line| line.contains("return tail_call ")).expect(&text);
         assert!(call.contains("cf = 0x1:bv1"), "{text}");
         assert_eq!(call.contains("rbx = ") || text.lines().any(|line| {
-            line.contains("rbx:bv64 = ") && !line.contains(" = 0x5:")
+            line.contains("rbx = ") && !line.contains(" = 0x5:")
         }), observed, "{text}");
         assert_eq!(text.contains("bv64 local_0 ="), observed, "{text}");
     }
@@ -4634,7 +4634,7 @@ done:
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let caller = text.split("fn wrapper(").next().unwrap();
     assert!(caller.contains("return tail_call") && caller.lines().any(|line| {
-        line.contains("rbx:bv64 = ") && !line.contains(" = 0x5:")
+        line.contains("rbx = ") && !line.contains(" = 0x5:")
     }), "{text}");
 }
 
@@ -4670,7 +4670,7 @@ entry:
     ret %merged
 }").show(false);
     assert!(text.contains("sticky-status updates elided") && text.contains("| 0x1:bv32")
-        && !text.contains("mxcsr:bv32 = "), "{text}");
+        && !text.contains("mxcsr = "), "{text}");
 }
 
 #[test]
@@ -4811,7 +4811,7 @@ entry:
         fixture
     }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("rdx = producer();") && text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+    assert!(text.contains("rdx = producer();") && text.contains("rdx = 0x9;"), "{text}");
 }
 
 #[test]
@@ -4853,9 +4853,9 @@ entry:
     }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("return tail_call") && text.contains("open dispatch target (tail transfer assumed under ABI)"), "{text}");
-    assert!(text.contains("rdx:bv64 = 0x9:bv64;") && text.contains("rdx:bv64 = 0xa:bv64;"), "{text}");
-    assert_eq!(text.matches("cf:bv1 = 0x1:bv1;").count(), 2, "{text}");
-    assert_eq!(text.matches("mxcsr:bv32 = ").count(), 2, "{text}");
+    assert!(text.contains("rdx = 0x9;") && text.contains("rdx = 0xa;"), "{text}");
+    assert_eq!(text.matches("cf = 0x1;").count(), 2, "{text}");
+    assert_eq!(text.matches("mxcsr = ").count(), 2, "{text}");
 }
 
 #[test]
@@ -4911,7 +4911,7 @@ entry:
             // A bare exit observes local reaching commits but does not
             // introduce a host callback across the call boundary.
             let local_exit = !nested && callback.contains("trap_exit[2]");
-            assert_eq!(text.contains("mxcsr:bv32 = "), observes || local_exit, "{text}");
+            assert_eq!(text.contains("mxcsr = "), observes || local_exit, "{text}");
             if callback.contains("fault:") { assert!(text.contains("require_aligned"), "{text}"); }
         }
     }
@@ -5059,7 +5059,7 @@ done(%old: bv64):
     ret %old
 }");
     let text = fixture.show(false);
-    assert!(text.contains("ABI preservation assumed") && text.contains("bb2(rbx:bv64)"), "{text}");
+    assert!(text.contains("ABI preservation assumed") && text.contains("bb2(rbx)"), "{text}");
     let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(verbose.contains("assumed preserved: rbx"), "{verbose}");
     fixture.functions.insert(CALLEE, parse("fn @partial(%target: bv64) -> () {
@@ -5107,7 +5107,7 @@ entry:
     ret
 }").unwrap());
     let text = f.show(false);
-    assert!(text.contains("(rdx, cf) = producer(") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
+    assert!(text.contains("(rdx, cf) = producer(") && text.contains("cf = 0x1;"), "{text}");
 }
 
 #[test]
@@ -5140,9 +5140,9 @@ entry:
             fixture
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.contains("mxcsr:bv32 = ") && text.lines().any(|line| line.contains("producer(") && line.contains("mxcsr")), "{text}");
-        assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
-        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), barrier, "{text}");
+        assert!(text.contains("mxcsr = ") && text.lines().any(|line| line.contains("producer(") && line.contains("mxcsr")), "{text}");
+        assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
+        assert_eq!(text.contains("rdx = 0x9;"), barrier, "{text}");
         assert_eq!(text.lines().any(|line| line.contains("producer(") && line.contains("rdx")), barrier, "{text}");
         if unknown_call { assert!(text.lines().any(|line| line.contains("sub_3000(") && line.contains("arity unproved")), "{text}"); }
     }
@@ -5161,7 +5161,7 @@ done:
         fixture
     }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
+    assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr = "), "{text}");
 }
 
 #[test]
@@ -5522,7 +5522,7 @@ next:
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("entry_rcx: bv64"), keeps_entry, "{text}");
-        assert_eq!(text.contains("return (entry_rcx:bv64);"), keeps_entry, "{text}");
+        assert_eq!(text.contains("return (entry_rcx);"), keeps_entry, "{text}");
         assert_eq!(text.lines().any(|line| line.trim_start().starts_with("rcx = ")), !keeps_entry, "{text}");
         if keeps_entry { assert!(text.contains("rest on the matched canonical snapshot"), "{text}"); }
     }
@@ -5551,7 +5551,7 @@ entry:
     for (src, tuple) in [("%secondary", false), ("%x", true)] {
         let text = render(&Fixture::new(&body.replace("SOURCE", src)));
         assert_eq!(returns_pair(&text), tuple, "{text}");
-        assert_eq!(text.contains("rdx:bv64 ="), !tuple, "{text}");
+        assert_eq!(text.contains("rdx ="), !tuple, "{text}");
     }
     let indexed_caller = observer_index(vec![{
         let mut fixture = PublishedSummary::fixture();
@@ -5566,7 +5566,7 @@ entry:
         &PseudoOptions::default(), MemoryContract::Normal, None, Some(&indexed_caller),
         (FrameContract::AbiPrivateLocals, &abi),
     );
-    assert!(!returns_pair(&indexed) && indexed.contains("rdx:bv64 ="), "{indexed}");
+    assert!(!returns_pair(&indexed) && indexed.contains("rdx ="), "{indexed}");
     let mut f = Fixture::new("fn @caller() -> bv64 {
 entry:
     call 0:bv32, 0x2000:bv64, next
@@ -5586,7 +5586,7 @@ next:
 }").unwrap());
     let text = render(&f);
     let (_, callee) = text.split_once("fn callee(").unwrap();
-    assert!(!text.contains("rdx = callee(") && callee.contains("rdx:bv64 =") && !returns_pair(callee), "{text}");
+    assert!(!text.contains("rdx = callee(") && callee.contains("rdx =") && !returns_pair(callee), "{text}");
 }
 
 #[test]
@@ -5620,7 +5620,7 @@ done:
         },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-    assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+    assert!(text.contains("rdx = 0x9;"), "{text}");
     assert!(text.lines().any(|line| line.trim_start().starts_with("rax = indirect(0x0:bv32, %0)("))
         && text.contains("indirect(0x0:bv32, %1)(rdx);")
         && !text.contains("(rax, rdx) ="), "{text}");
@@ -5663,7 +5663,7 @@ entry:
 }").unwrap());
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let chain = text.split("fn producer(").next().unwrap();
-        assert!(chain.contains("rdx:bv64 = 0x9:bv64;"), "{chain}");
+        assert!(chain.contains("rdx = 0x9;"), "{chain}");
         assert!(chain.contains("host observes state"), "{chain}");
         assert_eq!(chain.lines().any(|line| line.contains("= producer(")), binds_output, "{chain}");
     }
@@ -5715,7 +5715,7 @@ done:
         );
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&wrapper_index));
         let chain = text.split("fn producer(").next().unwrap();
-        assert!(chain.contains("rdx:bv64 = 0x9:bv64;"), "{chain}");
+        assert!(chain.contains("rdx = 0x9;"), "{chain}");
         assert!(chain.contains("host observes state"), "{chain}");
         assert_eq!(chain.lines().any(|line| line.contains("= producer(")), binds_output, "{chain}");
     }
@@ -5760,7 +5760,7 @@ entry:
 }").unwrap());
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snap_index));
         let chain = text.split("fn producer(").next().unwrap();
-        assert!(chain.contains("rdx:bv64 = 0x9:bv64;"), "{chain}");
+        assert!(chain.contains("rdx = 0x9;"), "{chain}");
         assert!(chain.contains("host observes state"), "{chain}");
         assert_eq!(chain.lines().any(|line| line.contains("= producer(")), binds_output, "{chain}");
     }
@@ -5881,7 +5881,7 @@ done(%restore: bv64):
     indirect_jump 0:bv32, %retaddr
 }}")).pc(inst(2, 0), ENTRY.pc + 8).show(false);
         assert_eq!(spill_store_at(&text, "@0x1008"), !elides, "{text}");
-        assert_eq!(text.contains("rbx:bv64 ="), !elides, "{text}");
+        assert_eq!(text.contains("rbx ="), !elides, "{text}");
     }
 }
 
@@ -5949,7 +5949,7 @@ entry:
 }}")).unwrap());
         let text = f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
             (FrameContract::AbiPrivateLocals, &abi));
-        assert_eq!(text.contains("rdx:bv64 = 0x9:bv64;"), keep, "{text}");
+        assert_eq!(text.contains("rdx = 0x9;"), keep, "{text}");
     }
 }
 
@@ -5977,7 +5977,7 @@ done:
         let text = f.show(false);
         assert!(text.contains("require("), "{text}");
         assert_eq!(text.contains("trap[7]();"), observes, "{text}");
-        for observed in ["cf = producer(", "cf:bv1 = ", "= read_input[0, bv16]()"] {
+        for observed in ["cf = producer(", "cf = ", "= read_input[0, bv16]()"] {
             assert_eq!(text.contains(observed), observes, "{text}");
         }
     }
@@ -6097,7 +6097,7 @@ done:
             fixture
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), keep, "{text}");
+        assert_eq!(text.contains("rcx = 0x9;"), keep, "{text}");
     }
 }
 
@@ -6134,7 +6134,7 @@ done:
             fixture
         }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), retain, "{text}");
+        assert_eq!(text.contains("rcx = 0x9;"), retain, "{text}");
     }
 }
 
@@ -6231,7 +6231,7 @@ fault:
 }").show(false);
     assert!(text.contains("require_default_mxcsr(") && text.contains("goto bb1;"), "{text}");
     assert!(text.contains("require_default_mxcsr() else trap_exit[fp_control_state];")
-        && text.contains("trap[fp_control_state](); snapshot: { cf:bv1 = 0x1:bv1;"), "{text}");
+        && text.contains("trap[fp_control_state](); snapshot: { cf = 0x1;"), "{text}");
     assert!(!text.contains("while (") && !text.contains("goto bb3;"), "{text}");
 }
 
@@ -6265,7 +6265,7 @@ done(%restore: bv64):
 }}")).pc(inst(2, 0), ENTRY.pc + 8);
         let text = f.show(false);
         assert_eq!(spill_store_at(&text, "@0x1008"), keep, "{text}");
-        if keep { assert!(text.contains("rbx:bv64 = %"), "{text}"); }
+        if keep { assert!(text.contains("rbx = %"), "{text}"); }
     }
 }
 
@@ -6304,10 +6304,10 @@ entry:
         // None of those lanes witnesses an output until collection completes.
         for lane in ["rcx", "cf"] { assert_eq!(output.contains(lane), !incomplete, "{text}"); }
         assert!(!output.contains("rdx") && !output.contains("zf"), "{text}");
-        assert!(text.contains("rcx:bv64 = 0x8:bv64;"), "{text}");
-        assert!(text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
-        assert!(text.contains("zf:bv1 = 0x1:bv1;"), "{text}");
-        assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+        assert!(text.contains("rcx = 0x8;"), "{text}");
+        assert!(text.contains("cf = 0x1;"), "{text}");
+        assert!(text.contains("zf = 0x1;"), "{text}");
+        assert!(text.contains("rdx = 0x9;"), "{text}");
     }
 }
 
@@ -6344,7 +6344,7 @@ long:
     let text = f.show(false);
     let caller = text.split("fn callee(").next().unwrap();
     let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
-    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
+    assert!(load.contains("rsp") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
 }
 
 #[test]
@@ -6392,7 +6392,7 @@ entry:
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
     let caller = text.split("fn candidate(").next().unwrap();
     let load = caller.lines().find(|line| line.contains("= *(")).unwrap();
-    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
+    assert!(load.contains("rsp") && !load.contains("entry_rsp") && !caller.contains("local_"), "{text}");
 
     f.functions.insert(CALLEE, parse("fn @candidate() -> () {
 entry:
@@ -6446,7 +6446,7 @@ entry:
 }").unwrap());
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
     let load = text.lines().find(|line| line.contains("= *(")).unwrap();
-    assert!(load.contains("rsp:bv64") && !load.contains("entry_rsp"), "{text}");
+    assert!(load.contains("rsp") && !load.contains("entry_rsp"), "{text}");
 }
 
 #[test]
@@ -6537,7 +6537,7 @@ entry:
                 assert_eq!(line.contains(lane), direct && compatible, "{text}");
             }
         }
-        assert!(text.contains("zf:bv1 = 0x1:bv1;") && text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
+        assert!(text.contains("zf = 0x1;") && text.contains("rdx = 0x9;"), "{text}");
         assert!(!text.contains("host observes state"), "{text}");
     }
 }
@@ -6564,7 +6564,7 @@ entry:
     let overlay = Collision(std::cell::Cell::new(0));
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&overlay), None);
     assert_eq!(overlay.0.get(), 1, "{text}");
-    assert!(text.contains("fn caller(entry_rcx: bv64") && text.contains("entry_rcx:bv64"), "{text}");
+    assert!(text.contains("fn caller(entry_rcx: bv64") && text.contains("entry_rcx"), "{text}");
     assert!(!text.contains("fn caller(rax:"), "{text}");
 }
 
@@ -6625,7 +6625,7 @@ save:
 }").pc(inst(1, 0), ENTRY.pc + 8).show(false);
     assert!(!spill_store_at(&text, "@0x1008"), "{text}");
     assert!(text.contains("Prologue saves and exit restores are implicit for: rbx"), "{text}");
-    assert!(text.contains("rbx:bv64 = 0x4d:bv64;"), "{text}");
+    assert!(text.contains("rbx = 0x4d;"), "{text}");
 }
 
 #[test]
@@ -6642,7 +6642,7 @@ done(%value: bv64):
     ret %value
 }").show(false);
     let (before, after) = text.split_once("trap[7]();").unwrap();
-    assert!(before.contains("%2: bv64 = (rax:bv64 + 0x1:bv64);"), "{text}");
+    assert!(before.contains("%2: bv64 = (rax + 0x1:bv64);"), "{text}");
     assert!(after.contains("return (%2);") && !after.contains("rax:bv64"), "{text}");
 }
 
@@ -6672,12 +6672,12 @@ entry:
 }").unwrap());
     let text = f.show(false);
     assert!(spill_store_at(&text, "@0x1008"), "{text}");
-    assert!(text.contains("rbx = child(") && text.contains("rbx:bv64 = %"), "{text}");
+    assert!(text.contains("rbx = child(") && text.contains("rbx = %"), "{text}");
 
     f.functions.remove(&CALLEE);
     let open = f.show(false);
     assert!(open.contains("open call: arity unproved"), "{open}");
-    assert!(spill_store_at(&open, "@0x1008") && open.contains("rbx:bv64 = %"), "{open}");
+    assert!(spill_store_at(&open, "@0x1008") && open.contains("rbx = %"), "{open}");
 }
 
 #[test]
@@ -6706,7 +6706,7 @@ done:
     ret %value
 }").unwrap());
     let text = f.show(false);
-    assert!(spill_store_at(&text, "@0x1008") && text.contains("rbx:bv64 = %"), "{text}");
+    assert!(spill_store_at(&text, "@0x1008") && text.contains("rbx = %"), "{text}");
 }
 
 #[test]
@@ -6731,7 +6731,7 @@ done:
     ret
 }").unwrap());
     let text = f.show(false);
-    assert!(text.contains("cf = producer(") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
+    assert!(text.contains("cf = producer(") && text.contains("cf = 0x1;"), "{text}");
     assert!(text.contains("require_default_mxcsr() else {") && text.contains("trap[fp_control_state]();"), "{text}");
 }
 
@@ -6792,7 +6792,8 @@ next:
             let signature = text.lines().find(|line| line.starts_with("fn ")).unwrap();
             assert!(signature.contains(&format!("{name}: bv64")) && !signature.contains("entry_rdx"), "{text}");
             assert!(signature.contains("...") && signature.contains("open entry, arity unproved"), "{text}");
-            assert!(text.contains(&format!("= {name}:bv64;")), "{text}");
+            let expected = if verbose { format!("= {name}:bv64;") } else { format!("= {name};") };
+            assert!(text.contains(&expected), "{text}");
         }
     }
     let strict = fixture.show(true);
@@ -6856,7 +6857,7 @@ entry:
 
 #[test]
 fn affine_stack_display_stays_in_one_pointer_width() {
-    for (delta, expected) in [(48, "(entry_rsp:bv64 + 0x8:bv64)"), (40, "entry_rsp:bv64")] {
+    for (delta, expected) in [(48, "(entry_rsp + 0x8)"), (40, "entry_rsp")] {
         let f = Fixture::new(&format!("fn @offset() -> bv64 {{
 entry:
     %sp: bv64 = read_reg[4, bv64]
@@ -6899,7 +6900,7 @@ entry:
 }");
     let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, abi));
-    assert!(text.contains("return;") && text.contains("$sp:bv64 = ") && text.contains("0x20:bv64"), "{text}");
+    assert!(text.contains("return;") && text.contains("$sp = ") && text.contains("0x20:bv64"), "{text}");
 }
 
 #[test]
@@ -6927,7 +6928,7 @@ entry:
         if observer == "trap[unimplemented]" {
             assert!(text.contains("write_reg[rsp, bv64] %3;\n    trap[unimplemented];"), "{text}");
         } else {
-            assert_eq!(text.contains("rsp:bv64 = ") && text.contains("0x28:bv64"), live, "{text}");
+            assert_eq!(text.contains("rsp = ") && text.contains("0x28:bv64"), live, "{text}");
         }
         if !live { assert!(text.contains("return;") && !text.contains("0x28:bv64"), "{text}"); }
         assert_eq!(f.show(true).matches("write_reg[rsp, bv64]").count(), 2);
@@ -6940,7 +6941,7 @@ entry:
     write_reg[4, bv64] %frame
     {exit}
 }}")).show(false);
-        assert!(text.contains("rsp:bv64 = ") && text.contains("0x28:bv64"), "{text}");
+        assert!(text.contains("rsp = ") && text.contains("0x28:bv64"), "{text}");
     }
 }
 

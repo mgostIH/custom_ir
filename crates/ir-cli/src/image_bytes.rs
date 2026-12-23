@@ -11,9 +11,64 @@ pub(crate) const MAX_LENGTH: usize = 4096;
 const IMAGE_CONFLICT: &str = "--pe, --elf, --real and --n64 are mutually exclusive";
 pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
 pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes ((--pe|--elf|--n64) PATH | --real [PATH]) --address ADDR \
-[--length N] [--format text|json] [--base HEX]\n\
+[--length N] [--words u64|u32] [--format text|json] [--base HEX]\n\
 Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.\n\
---real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).";
+--real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).\n\
+--words u64|u32 decodes complete aligned-to-start words in target endianness (trailing partial bytes remain explicit).";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WordFormat {
+    U32,
+    U64,
+}
+
+impl WordFormat {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "u32" => Ok(Self::U32),
+            "u64" => Ok(Self::U64),
+            _ => Err("--words expects u64 or u32".into()),
+        }
+    }
+
+    pub(crate) const fn size(self) -> usize {
+        match self {
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    pub(crate) const fn label(self, endian: ir_core::ast::Endian) -> &'static str {
+        match (self, endian) {
+            (Self::U32, ir_core::ast::Endian::Little) => "u32.le",
+            (Self::U32, ir_core::ast::Endian::Big) => "u32.be",
+            (Self::U64, ir_core::ast::Endian::Little) => "u64.le",
+            (Self::U64, ir_core::ast::Endian::Big) => "u64.be",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DecodedWord {
+    pub(crate) address: u64,
+    pub(crate) hex: String,
+    pub(crate) raw_hex: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct WordsPreview {
+    #[serde(flatten)]
+    pub(crate) preview: ImagePreview,
+    pub(crate) source: &'static str,
+    pub(crate) pointer_bytes: usize,
+    pub(crate) word_format: &'static str,
+    pub(crate) qualification: &'static str,
+    pub(crate) words: Vec<DecodedWord>,
+    pub(crate) trailing_bytes: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) trailing_hex: String,
+}
 
 #[derive(Clone, Copy)]
 enum Kind { Pe, Elf, Real, Checkout, N64 }
@@ -246,6 +301,48 @@ impl Image {
         Ok(self.preview(address, span, length))
     }
 
+    pub(crate) fn read_words(&self, address: GuestDataAddr, length: usize, format: WordFormat) -> Result<WordsPreview, String> {
+        check_length(length)?;
+        let addr = address.get();
+        let (addr, span) = self.locate(addr).ok_or_else(|| format!("address {addr:#x} is not mapped in the guest image"))?;
+        if length > span.bytes.len() {
+            return Err(format!("range at {addr:#x} of {length} bytes crosses section {:?} ending at {:#x}", span.name, span.end));
+        }
+        let bytes = &span.bytes[..length];
+        let preview = self.preview(addr, span, length);
+        let endian = self.target().profile().endian();
+        let word_bytes = format.size();
+        let full = bytes.len() / word_bytes;
+        let mut words = Vec::with_capacity(full);
+        for i in 0..full {
+            let start = i * word_bytes;
+            let chunk = &bytes[start..start + word_bytes];
+            let value = match (format, endian) {
+                (WordFormat::U32, ir_core::ast::Endian::Little) => u64::from(u32::from_le_bytes(chunk.try_into().expect("4 bytes"))),
+                (WordFormat::U32, ir_core::ast::Endian::Big) => u64::from(u32::from_be_bytes(chunk.try_into().expect("4 bytes"))),
+                (WordFormat::U64, ir_core::ast::Endian::Little) => u64::from_le_bytes(chunk.try_into().expect("8 bytes")),
+                (WordFormat::U64, ir_core::ast::Endian::Big) => u64::from_be_bytes(chunk.try_into().expect("8 bytes")),
+            };
+            let hex = if format == WordFormat::U64 { format!("{value:#018x}") } else { format!("{value:#010x}") };
+            words.push(DecodedWord {
+                address: addr.wrapping_add(start as u64),
+                hex,
+                raw_hex: ir_eval::bytes::encode_hex(chunk),
+            });
+        }
+        let tail = &bytes[full * word_bytes..];
+        Ok(WordsPreview {
+            preview,
+            source: "initial-image",
+            pointer_bytes: usize::from(self.target().profile().stored_pointer_bytes()),
+            word_format: format.label(endian),
+            qualification: "numeric values decoded in target endianness; not proved pointers",
+            words,
+            trailing_bytes: tail.len(),
+            trailing_hex: ir_eval::bytes::encode_hex(tail),
+        })
+    }
+
     pub(crate) fn preview_at(&self, address: GuestDataAddr, length: usize) -> Option<ImagePreview> {
         let (address, span) = self.locate(address.get())?;
         let max_len = length.min(span.bytes.len()).min(MAX_LENGTH);
@@ -312,13 +409,14 @@ pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Resu
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
-    let (mut options, mut address, mut length, mut json) = (Options::default(), None, None, None);
+    let (mut options, mut address, mut length, mut words, mut json) = (Options::default(), None, None, None, None);
     let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         if options.take(&flag, &mut args)? { continue; }
         match (flag.as_str(), value(&flag, &mut args)?) {
             ("--address", text) if address.is_none() => address = Some(parse_address(&text).ok_or("--address expects a hexadecimal guest address")?),
             ("--length", text) if length.is_none() => length = Some(text.parse().map_err(|_| "--length expects a decimal byte count")?),
+            ("--words", text) if words.is_none() => words = Some(WordFormat::parse(&text)?),
             ("--format", format) if json.is_none() => json = Some(match format.as_str() {
                 "text" => false, "json" => true, _ => return Err("--format expects text or json".into()),
             }),
@@ -329,9 +427,90 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
     let length = length.unwrap_or(DEFAULT_LENGTH);
     check_length(length)?;
     let image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;
-    write_preview(out, &image.read(image.data_address(address)?, length)?, json.unwrap_or(false)).map_err(|e| e.to_string())
+    let addr = image.data_address(address)?;
+    let as_json = json.unwrap_or(false);
+    if let Some(format) = words {
+        write_words_preview(out, &image.read_words(addr, length, format)?, as_json).map_err(|e| e.to_string())
+    } else {
+        write_preview(out, &image.read(addr, length)?, as_json).map_err(|e| e.to_string())
+    }
 }
 
 pub(crate) fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {
     if json { serde_json::to_writer(&mut *out, preview)?; writeln!(out) } else { writeln!(out, "{preview}") }
+}
+
+pub(crate) fn write_words_preview(out: &mut impl Write, preview: &WordsPreview, json: bool) -> io::Result<()> {
+    if json {
+        ir_index::display::write_address_json(&mut *out, preview)?;
+        return writeln!(out);
+    }
+    writeln!(out, "{}", preview.preview)?;
+    writeln!(
+        out,
+        "words: {} ({}; {}; pointer_bytes={}; numeric values, not proved pointers)",
+        preview.word_format,
+        preview.source,
+        if preview.preview.immutable { "immutable bytes" } else { "initial mapped bytes (not proved immutable)" },
+        preview.pointer_bytes
+    )?;
+    for word in &preview.words {
+        writeln!(out, "{:#x}  {}  {}  [raw: {}]", word.address, preview.word_format, word.hex, word.raw_hex)?;
+    }
+    if preview.trailing_bytes != 0 {
+        writeln!(out, "trailing partial word: {} byte(s) [raw: {}]", preview.trailing_bytes, preview.trailing_hex)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    #[test]
+    fn words_decode_target_endian_and_keep_trailing_bytes_explicit() {
+        let mut rom = vec![0u8; 260];
+        // GBA ROM is little-endian, pointer_bytes=4.
+        rom[0x10..0x1b].copy_from_slice(&[0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0xaa, 0xbb, 0xcc]);
+        let gba = Image::admit(Path::new("test.gba"), ImageSource::Gba { rom: &rom, symbols: None }, None).expect("admit gba");
+        let addr = gba.data_address(0x0800_0010).expect("gba addr");
+        let w32 = gba.read_words(addr, 11, WordFormat::U32).expect("gba u32");
+        assert_eq!(w32.word_format, "u32.le");
+        assert_eq!(w32.pointer_bytes, 4);
+        assert_eq!(w32.words.iter().map(|w| w.hex.as_str()).collect::<Vec<_>>(), vec!["0x12345678", "0x9abcdef0"]);
+        assert_eq!(w32.trailing_bytes, 3);
+        assert_eq!(w32.trailing_hex, "aabbcc");
+
+        let mut text = Vec::new();
+        write_words_preview(&mut text, &w32, false).expect("text");
+        let text = String::from_utf8(text).expect("utf8");
+        assert!(text.contains("0x8000010  u32.le  0x12345678"), "{text}");
+        assert!(text.contains("trailing partial word: 3 byte(s) [raw: aabbcc]"), "{text}");
+
+        // Existing no-option JSON stays exact ImagePreview keys only.
+        let raw = gba.read(addr, 8).expect("raw read");
+        let mut raw_json = Vec::new();
+        write_preview(&mut raw_json, &raw, true).expect("raw json");
+        let val: serde_json::Value = serde_json::from_slice(&raw_json).expect("parse");
+        assert!(val.get("words").is_none() && val.get("word_format").is_none());
+
+        // N64 ROM is big-endian, pointer_bytes=4.
+        let mut n64 = vec![0u8; 0x1010];
+        n64[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        n64[8..12].copy_from_slice(&0x8024_6000u32.to_be_bytes());
+        n64[0x1000..0x1008].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_be_bytes());
+        let n64 = Image::admit(Path::new("test.n64"), ImageSource::N64(n64), None).expect("admit n64");
+        let n64_addr = n64.data_address(0x8024_6000).expect("n64 addr");
+        let w64 = n64.read_words(n64_addr, 8, WordFormat::U64).expect("n64 u64");
+        assert_eq!(w64.word_format, "u64.be");
+        assert_eq!(w64.words[0].hex, "0x0123456789abcdef");
+        assert_eq!(w64.trailing_bytes, 0);
+        let mut wjson = Vec::new();
+        write_words_preview(&mut wjson, &w64, true).expect("wjson");
+        let wval: serde_json::Value = serde_json::from_slice(&wjson).expect("parse wjson");
+        assert_eq!(wval["word_format"], "u64.be");
+        assert_eq!(wval["qualification"], "numeric values decoded in target endianness; not proved pointers");
+        assert_eq!(wval["words"][0]["hex"], "0x0123456789abcdef");
+        assert_eq!(wval["words"][0]["address"], "0xffffffff80246000");
+    }
 }

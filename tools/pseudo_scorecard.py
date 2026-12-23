@@ -43,6 +43,127 @@ def targets(bench_dir, pe_dir, emerald_dir, sm64_rom):
 TRIVIA = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
 TOKEN = re.compile(r'%\d+|\$?\w+|>>s|>>|<<|->|::|[<>!=]=|\S')
 LABEL = re.compile(r'^\s*bb\d+\(([^()]*)\)\s*:', re.M)
+EXTENDED_COLUMNS = {
+    'bytes': 'Bytes',
+    'physical_lines': 'Phys',
+    'comment_bytes': 'CmtB',
+    'max_line_len': 'MaxL',
+    'p95_line_len': 'P95L',
+    'repeated_call_lhs': 'RepLHS',
+    'fp_policy_brackets': 'FPPol',
+    'sticky_concat6': 'Cct6',
+    'retained_call_pushes': 'RetPush',
+    'display_summaries': 'Summ',
+}
+NON_CALL_OPS = (
+    r'(?:(?:zext|sext|trunc)\d+\('
+    r'|(?:select|extract|concat|read_reg|havoc|lane_map|byte_select|'
+    r'adc|sbb|udiv|sdiv|urem|srem|shl|lshr|ashr|rol|ror)<'
+    r'|(?:read_input|device_read|device_write|trap|barrier|observe|'
+    r'fadd|fsub|fmul|fdiv|fsqrt|ffma|feq|flt|fle|funordered|ftoi|itof|fconvert|'
+    r'fp_[a-z_]+)\['
+    r'|(?:rm|sse_status|sse_complete|insert_low8|insert_low32|fp_complete)\()'
+)
+STACK_PREP = r'(?:(?:entry_)?(?:rsp|esp)(?::bv(?:32|64))?\s*=\s*[^;\n]+;\s*)'
+CALL_TARGET = r'(?!' + NON_CALL_OPS + r')(?:STRING|0x[0-9a-fA-F]+|[^\s(;]+)\('
+CALL_LHS = re.compile(
+    r'^\s*(?!//)(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+)?'
+    r'(?:\(([^)]+)\)|([A-Za-z0-9_$,]+))\s*=\s*' + CALL_TARGET,
+    re.M,
+)
+FP_POLICY = re.compile(r'\[[^\]]*\bdaz=[^\]]*\]')
+STICKY_CONCAT6 = re.compile(r'\bconcat<bv6>')
+RETAINED_PUSH = re.compile(
+    r'^\s*(?:\*\(bv(?:32|64)\*\)\([^\n;]*(?:\b(?:entry_)?(?:rsp|esp)\b|%\d+)[^\n;]*\)\s*=\s*0x[0-9a-fA-F]+[^\n;]*;\s*\n'
+    r'(?:\s*[^\n;]+;\s*\n){0,8}\s*rip(?::bv64)?\s*=\s*[^\n;]+;\s*\n'
+    r'(?:\s*[^\n;]+;\s*\n){0,2}\s*(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+|(?:\([^)]+\)|[A-Za-z0-9_$,]+)\s*=\s*)?' + CALL_TARGET
+    + r'|push_return(?:32|64)\b)',
+    re.M,
+)
+DISPLAY_SUMMARY = re.compile(
+    r'\b(?:sse_status|sse_complete|insert_low8|insert_low32|fp_complete)\s*\(|\bcommit\s*\{'
+)
+
+
+def _strip_comments_and_strings(text):
+    comment_bytes = 0
+
+    def strip(match):
+        nonlocal comment_bytes
+        item = match[0]
+        if item.startswith('"'):
+            return 'STRING'
+        comment_bytes += len(item.encode('utf-8'))
+        return ' ' + '\n' * item.count('\n')
+
+    return TRIVIA.sub(strip, text), comment_bytes
+
+
+def extended_metrics(text):
+    code, comment_bytes = _strip_comments_and_strings(text)
+    line_lengths = sorted(len(line.encode('utf-8')) for line in text.splitlines())
+    if line_lengths:
+        p95_index = max(0, min(len(line_lengths) - 1, (95 * len(line_lengths) + 99) // 100 - 1))
+        max_len = line_lengths[-1]
+        p95_len = line_lengths[p95_index]
+    else:
+        max_len = p95_len = 0
+    seen_lhs = set()
+    repeated_lhs = 0
+    for match in CALL_LHS.finditer(code):
+        lhs = re.sub(r'\s+', ' ', (match[1] or match[2]).strip())
+        if lhs in seen_lhs:
+            repeated_lhs += 1
+        else:
+            seen_lhs.add(lhs)
+    return {
+        'bytes': len(text.encode('utf-8')),
+        'physical_lines': len(line_lengths),
+        'comment_bytes': comment_bytes,
+        'max_line_len': max_len,
+        'p95_line_len': p95_len,
+        'repeated_call_lhs': repeated_lhs,
+        'fp_policy_brackets': len(FP_POLICY.findall(code)),
+        'sticky_concat6': len(STICKY_CONCAT6.findall(code)),
+        'retained_call_pushes': len(RETAINED_PUSH.findall(code)),
+        'display_summaries': len(DISPLAY_SUMMARY.findall(code)),
+    }
+
+
+def fp_targets(pe_dir):
+    cocos = pe_dir / 'libcocos2d.dll'
+    return {
+        'libcocos2d::CCAffineTransformInvert': (
+            '--pe', cocos, '--symbol', 'CCAffineTransformInvert', '--assume-default-mxcsr',
+        ),
+        'libcocos2d::clampf': (
+            '--pe', cocos, '--symbol', 'clampf', '--assume-default-mxcsr',
+        ),
+    }
+
+
+def gd_stress_targets(gd_exe, gd_index=None):
+    suite = {
+        'GD::0x140512390(standalone)': (
+            'inspect', '--pe', gd_exe, '--entry', '0x140512390',
+            '--root-only', '--max-functions', '1', '--format', 'pseudo', '--assume-default-mxcsr',
+        ),
+        'GD::0x140471660(standalone)': (
+            'inspect', '--pe', gd_exe, '--entry', '0x140471660',
+            '--root-only', '--max-functions', '1', '--format', 'pseudo', '--assume-default-mxcsr',
+        ),
+    }
+    if gd_index is not None:
+        suite['GD::0x140512390(indexed)'] = (
+            'inspect', '--pe', gd_exe, '--index', gd_index, '--entry', '0x140512390',
+            '--root-only', '--format', 'pseudo', '--assume-default-mxcsr',
+        )
+        suite['GD::0x140471660(indexed)'] = (
+            'inspect', '--pe', gd_exe, '--index', gd_index, '--entry', '0x140471660',
+            '--root-only', '--format', 'pseudo', '--assume-default-mxcsr',
+        )
+        suite['GD::function:0x140470d30'] = ('query', gd_index, '--function', '0x140470d30')
+    return suite
 COLUMNS = {'lines': 'Lines', 'tokens': 'Tokens', 'sbb': 'SBB', 'adc': 'ADC',
            'sign_tests': 'Sign', 'shift_masks': 'Mask', 'block_params': 'Params',
            'gotos': 'Goto', 'do_loops': 'Do', 'while_loops': 'While', 'field_m': 'Field−'}
@@ -148,42 +269,165 @@ def render(binary, target, strict):
     return data
 
 
-def score(binaries, targets):
+def render_cmd(binary, cmd_args, strict=False):
+    cmd = [binary, *(str(arg) for arg in cmd_args)]
+    if strict:
+        cmd.append('--pseudo-strict')
+    data = subprocess.check_output(cmd)
+    if cmd_args[0] == 'inspect' and len(re.findall(rb'^fn ', data, re.M)) != 1:
+        raise ValueError(f'{binary}: expected one root for {cmd_args}')
+    return data
+
+
+def _score_group(binaries, suite, runner, strict_enabled=True):
     totals = {side: dict.fromkeys(COLUMNS, 0) for side in binaries}
+    ext_totals = {side: dict.fromkeys(EXTENDED_COLUMNS, 0) for side in binaries}
     functions = {}
     mismatches = []
-    for name, target in targets.items():
+    for name, target in suite.items():
         sides = {}
         for side, binary in binaries.items():
-            counts = metrics(render(binary, target, False).decode('utf-8'))
-            strict = hashlib.sha256(render(binary, target, True)).hexdigest()
-            sides[side] = {'metrics': counts, 'strict_sha256': strict}
+            text = runner(binary, target, False).decode('utf-8')
+            counts = metrics(text)
+            ext = extended_metrics(text)
+            entry = {'metrics': counts, 'extended': ext}
+            if strict_enabled:
+                entry['strict_sha256'] = hashlib.sha256(runner(binary, target, True)).hexdigest()
+            sides[side] = entry
             for k, count in counts.items():
                 totals[side][k] += count
+            for k, count in ext.items():
+                if k in ('max_line_len', 'p95_line_len'):
+                    ext_totals[side][k] = max(ext_totals[side][k], count)
+                else:
+                    ext_totals[side][k] += count
         functions[name] = sides
-        if len({s['strict_sha256'] for s in sides.values()}) > 1:
+        if strict_enabled and len({s['strict_sha256'] for s in sides.values()}) > 1:
             mismatches.append(name)
-    return {'binaries': binaries, 'functions': functions, 'totals': totals, 'strict_mismatches': mismatches}
+    return {
+        'functions': functions,
+        'totals': totals,
+        'extended_totals': ext_totals,
+        'strict_mismatches': mismatches,
+    }
+
+
+def score(binaries, targets, fp_suite=None, gd_suite=None):
+    base = _score_group(binaries, targets, render, strict_enabled=True)
+    report = {
+        'binaries': binaries,
+        'functions': base['functions'],
+        'totals': base['totals'],
+        'extended_totals': base['extended_totals'],
+        'strict_mismatches': base['strict_mismatches'],
+    }
+    if fp_suite:
+        fp_res = _score_group(binaries, fp_suite, render, strict_enabled=True)
+        report['fp_targets'] = fp_res['functions']
+        report['fp_totals'] = fp_res['totals']
+        report['fp_extended_totals'] = fp_res['extended_totals']
+        report['strict_mismatches'].extend(fp_res['strict_mismatches'])
+    if gd_suite:
+        gd_functions = {}
+        gd_mismatches = []
+        for name, cmd_args in gd_suite.items():
+            is_pseudo = cmd_args[0] == 'inspect'
+            res = _score_group(binaries, {name: cmd_args}, render_cmd, strict_enabled=is_pseudo)
+            gd_functions[name] = res['functions'][name]
+            gd_mismatches.extend(res['strict_mismatches'])
+        report['gd_stress'] = gd_functions
+        report['strict_mismatches'].extend(gd_mismatches)
+    return report
+
+
+def _markdown_table(sides, functions, totals, columns, strict_mismatches, include_strict=True):
+    header = ['Function', *columns.values()]
+    align = ['---', *(['---:'] * len(columns))]
+    if include_strict:
+        header.append('Strict')
+        align.append('---')
+    rows = ['| ' + ' | '.join(header) + ' |', '|' + '|'.join(align) + '|']
+
+    def row(name, counts, strict=None):
+        cells = ['→'.join(str(counts[side][key]) for side in sides) for key in columns]
+        if include_strict:
+            cells.append(strict)
+        rows.append('| ' + ' | '.join([name, *cells]) + ' |')
+
+    for name, data in functions.items():
+        if include_strict:
+            if 'strict_sha256' not in next(iter(data.values())):
+                status = 'n/a'
+            elif name in strict_mismatches:
+                status = 'FAIL'
+            elif len(sides) == 1:
+                status = data['binary']['strict_sha256'][:12]
+            else:
+                status = 'OK'
+        else:
+            status = None
+        row(name, data, status)
+    if totals is not None:
+        if include_strict:
+            strict_total = len(functions)
+            matches = strict_total - sum(1 for n in functions if n in strict_mismatches)
+            total_status = f'{matches}/{strict_total}' if len(sides) > 1 else 'SHA-256'
+        else:
+            total_status = None
+        row('**Total**', totals, total_status)
+    return '\n'.join(rows) + '\n'
 
 
 def markdown(report):
     sides = report['binaries']
-    rows = ['| Function | ' + ' | '.join(COLUMNS.values()) + ' | Strict |',
-            '|---|' + '---:|' * len(COLUMNS) + '---|']
-
-    def row(name, counts, strict):
-        cells = ['→'.join(str(counts[side][key]) for side in sides) for key in COLUMNS]
-        rows.append('| ' + ' | '.join([name, *cells, strict]) + ' |')
-
-    for name, data in report['functions'].items():
-        status = 'FAIL' if name in report['strict_mismatches'] else 'OK'
-        if len(sides) == 1:
-            status = data['binary']['strict_sha256'][:12]
-        row(name, {side: sample['metrics'] for side, sample in data.items()}, status)
-    total = len(report['functions'])
-    matches = total - len(report['strict_mismatches'])
-    row('**Total**', report['totals'], f'{matches}/{total}' if len(sides) > 1 else 'SHA-256')
-    return '\n'.join(rows) + '\n'
+    mismatches = report['strict_mismatches']
+    out = [_markdown_table(
+        sides,
+        {k: {s: v[s]['metrics'] | ({'strict_sha256': v[s]['strict_sha256']} if 'strict_sha256' in v[s] else {}) for s in sides} for k, v in report['functions'].items()},
+        report['totals'],
+        COLUMNS,
+        mismatches,
+        include_strict=True,
+    )]
+    if 'extended_totals' in report:
+        out.append('\n### Extended Metrics (Standard Suite; total P95L is max per-function p95)\n')
+        out.append(_markdown_table(
+            sides,
+            {k: {s: v[s]['extended'] for s in sides} for k, v in report['functions'].items()},
+            report['extended_totals'],
+            EXTENDED_COLUMNS,
+            mismatches,
+            include_strict=False,
+        ))
+    if report.get('fp_targets'):
+        out.append('\n### FP Targets (assumed default MXCSR)\n')
+        out.append(_markdown_table(
+            sides,
+            {k: {s: v[s]['metrics'] | ({'strict_sha256': v[s]['strict_sha256']} if 'strict_sha256' in v[s] else {}) for s in sides} for k, v in report['fp_targets'].items()},
+            report['fp_totals'],
+            COLUMNS,
+            mismatches,
+            include_strict=True,
+        ))
+        out.append(_markdown_table(
+            sides,
+            {k: {s: v[s]['extended'] for s in sides} for k, v in report['fp_targets'].items()},
+            report['fp_extended_totals'],
+            EXTENDED_COLUMNS,
+            mismatches,
+            include_strict=False,
+        ))
+    if report.get('gd_stress'):
+        out.append('\n### Large-PE Stress Lane (GeometryDash)\n')
+        out.append(_markdown_table(
+            sides,
+            {k: {s: v[s]['extended'] | ({'strict_sha256': v[s]['strict_sha256']} if 'strict_sha256' in v[s] else {}) for s in sides} for k, v in report['gd_stress'].items()},
+            None,
+            EXTENDED_COLUMNS,
+            mismatches,
+            include_strict=True,
+        ))
+    return '\n'.join(out)
 
 
 def main(argv=None):
@@ -193,6 +437,9 @@ def main(argv=None):
     mode.add_argument('--baseline')
     parser.add_argument('--candidate')
     parser.add_argument('--non-pe-only', action='store_true')
+    parser.add_argument('--include-fp', action='store_true')
+    parser.add_argument('--gd-exe', type=Path)
+    parser.add_argument('--gd-index', type=Path)
     parser.add_argument('--bench-dir', type=Path, default=ELF)
     parser.add_argument('--pe-dir', type=Path, default=PE)
     parser.add_argument('--emerald-dir', type=Path, default=GBA)
@@ -206,7 +453,7 @@ def main(argv=None):
         ('--bench-dir / CUSTOM_IR_BENCH_DIR', args.bench_dir),
         ('--emerald-dir / POKEEMERALD_DIR', args.emerald_dir),
         ('--sm64-rom / CUSTOM_IR_SM64_ROM', args.sm64_rom),
-        *([('--pe-dir / CUSTOM_IR_PE_DIR', args.pe_dir)] if not args.non_pe_only else []),
+        *([('--pe-dir / CUSTOM_IR_PE_DIR', args.pe_dir)] if (not args.non_pe_only or args.include_fp) else []),
     ] if val is None]
     if missing:
         parser.error('missing target path(s): ' + ', '.join(missing))
@@ -214,8 +461,12 @@ def main(argv=None):
     suite = targets(args.bench_dir, args.pe_dir, args.emerald_dir, args.sm64_rom)
     if args.non_pe_only:
         suite = {k: v for k, v in suite.items() if v[0] != '--pe'}
+    fp_suite = fp_targets(args.pe_dir) if args.include_fp else None
+    gd_suite = gd_stress_targets(args.gd_exe, args.gd_index) if args.gd_exe else None
+    if args.gd_index and not args.gd_exe:
+        parser.error('--gd-index requires --gd-exe')
     try:
-        report = score(binaries, suite)
+        report = score(binaries, suite, fp_suite=fp_suite, gd_suite=gd_suite)
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         table = markdown(report)

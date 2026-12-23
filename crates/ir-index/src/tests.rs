@@ -1785,16 +1785,27 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         fixture
     });
     let gba = query(&index, "--function", Some("RegisterNames"))?;
+    for line in ["inputs: none", "outputs: none", "other register live-ins: r4, r5, r6, sp: ptr",
+        "other register writes: r2, pc, n, z, c, v, t", "preserved [sp]; must-write [pc, z]", "continuation-reads=[2 regs]"] {
+        assert!(gba.contains(line), "missing {line}: {gba}");
+    }
+    let mut gba_v = Vec::new();
+    index.query_with_options("--function", Some("RegisterNames"), &mut gba_v, None, None,
+        crate::query::QueryOptions { verbose: true, ..Default::default() })?;
+    let gba_v = String::from_utf8(gba_v).map_err(|e| e.to_string())?;
     for line in ["inputs [] {}", "outputs [] {}", "other register live-ins [r4, r5, r6, sp] {sp: ptr}",
         "other register writes [r2, pc, n, z, c, v, t]", "preserved [sp]; must-write [pc, z]", "continuation-reads=[r2, pc]"] {
-        assert!(gba.contains(line), "missing {line}: {gba}");
+        assert!(gba_v.contains(line), "missing verbose {line}: {gba_v}");
     }
     index.header.semantic_contract.isa = "mips".into();
     index.header.semantic_contract.abi = "o32".into();
     let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
     row.edit_local().inputs.extend([47, 49]); // $f12, $f14
     row.edit_local().outputs.push(35); // $f0
-    let mips = query(&index, "--function", Some("RegisterNames"))?;
+    let mut mips = Vec::new();
+    index.query_with_options("--function", Some("RegisterNames"), &mut mips, None, None,
+        crate::query::QueryOptions { verbose: true, ..Default::default() })?;
+    let mips = String::from_utf8(mips).map_err(|e| e.to_string())?;
     assert!(mips.contains("inputs [$a0, $a1, $a2, $f12, $f14]") && mips.contains("outputs [$v0, $f0]")
         && mips.contains("other register live-ins [$t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
     index.header.semantic_contract.isa = "x86".into();
@@ -1808,7 +1819,10 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         ("win64", "[xmm0, xmm1, xmm2, xmm3]", "[xmm0]"),
     ] {
         index.header.semantic_contract.abi = abi.into();
-        let x86 = query(&index, "--function", Some("RegisterNames"))?;
+        let mut x86 = Vec::new();
+        index.query_with_options("--function", Some("RegisterNames"), &mut x86, None, None,
+            crate::query::QueryOptions { verbose: true, ..Default::default() })?;
+        let x86 = String::from_utf8(x86).map_err(|e| e.to_string())?;
         assert!(x86.contains(&format!("inputs {inputs}")) && x86.contains(&format!("outputs {outputs}"))
             && x86.contains("continuation-reads=[rdx, r15]"), "{x86}");
     }
@@ -2185,14 +2199,24 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     let caller = query(&cold, "--function", Some("Caller"))?;
     for line in [
         "Function Caller@0x100/ctx0 [analyzed, calls 1, unknown-write]",
-        "inputs [r0] {r0: ptr}", "preserved [r4]; must-write []", "effects: unknown-write",
+        "inputs: r0: ptr", "preserved [r4]; must-write []", "effects: unknown-write",
         "local accesses (2):", "R pointer-cell 0x500 (Pointer+0x0):bv32 +0x2 bv16 @0x104/ctx0",
         "R global 0x902 (sRelayState+0x2) bv16",
         "delegated accesses (via_call; callee sites, not local operations) (5):",
         "via Relay@0x200/ctx0 leaf Leaf@0x300/ctx1 @0x304/ctx1 (call @0x110/ctx0)",
-        "direct (proved) -> Relay@0x200/ctx0 at 0x110/ctx0 continuation-reads=[r0]",
+        "direct (proved) -> Relay@0x200/ctx0 at 0x110/ctx0 continuation-reads=[1 regs]",
     ] {
         assert!(caller.contains(line), "missing {line:?}:\n{caller}");
+    }
+    let mut caller_v = Vec::new();
+    cold.query_with_options("--function", Some("Caller"), &mut caller_v, None, None,
+        crate::query::QueryOptions { verbose: true, ..Default::default() })?;
+    let caller_v = String::from_utf8(caller_v).map_err(|e| e.to_string())?;
+    for line in [
+        "inputs [r0] {r0: ptr}",
+        "direct (proved) -> Relay@0x200/ctx0 at 0x110/ctx0 continuation-reads=[r0]",
+    ] {
+        assert!(caller_v.contains(line), "missing verbose {line:?}:\n{caller_v}");
     }
     let broken = query(&cold, "--function", Some("0x400/ctx0"))?;
     assert!(broken.contains("Function Broken@0x400/ctx0 [failed, unresolved-local, unknown-call, unknown-read, unknown-write]")

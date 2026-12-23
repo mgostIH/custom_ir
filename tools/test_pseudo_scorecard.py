@@ -124,3 +124,66 @@ class ScorecardTests(unittest.TestCase):
         self.assertIn('SM64::', out.getvalue())
         self.assertNotIn('sqlite3::', out.getvalue())
         self.assertNotIn('libcocos2d::', out.getvalue())
+
+    def test_extended_metrics_track_comments_lines_and_compression_proxies(self):
+        sample = '\n'.join([
+            '// comment one',
+            '  (rax, rcx) = "0x100"(rdx); // @0x100',
+            '  rsp = (entry_rsp - 0x20); (rax, rcx) = "0x200"(r8); /* inline */',
+            '  rax = zext64(%1);',
+            '  rax = zext64(%2);',
+            '  %1 = fmul[f32, daz=off, ftz=off] %a, %b, %rm;',
+            '  %2 = concat<bv6>(%x, %y);',
+            '  *(bv64*)(%271) = 0x140512477:bv64;\n  rip:bv64 = 0x140519f80:bv64;\n  (rax) = "0x140519f80"(rcx);',
+            '  *(bv64*)(%272) = 0x140512500:bv64;\n  rip:bv64 = 0x140519f90:bv64;\n  trap_exit[5];',
+            '  *(bv64*)(%273) = 0x140512600:bv64;\n  rip:bv64 = 0x140519fa0:bv64;\n  rax = zext64(%1);',
+            '  rdx = udiv(rcx, rdx);',
+            '  rdx = udiv(rcx, rdx);',
+            '  rsi = udiv<bv64>(rcx, rdx);',
+            '  rsi = udiv<bv64>(rcx, rdx);',
+            '  rbx = fp_helper(rcx);',
+            '  rbx = fp_helper(rcx);',
+            '  *(bv64*)(%274) = 0x140512700:bv64;\n  rip:bv64 = 0x140519fb0:bv64;\n  trap[5]();',
+            '  %3 = sse_status(%590, de=%de);',
+            '  commit { rcx=r13 };',
+        ])
+        ext = card.extended_metrics(sample)
+        self.assertEqual(ext['bytes'], len(sample.encode('utf-8')))
+        self.assertEqual(ext['physical_lines'], 27)
+        self.assertEqual(ext['comment_bytes'], len('// comment one') + len('// @0x100') + len('/* inline */'))
+        self.assertEqual(ext['repeated_call_lhs'], 3)
+        self.assertEqual(ext['fp_policy_brackets'], 1)
+        self.assertEqual(ext['sticky_concat6'], 1)
+        self.assertEqual(ext['retained_call_pushes'], 1)
+        self.assertEqual(ext['display_summaries'], 2)
+        self.assertGreaterEqual(ext['max_line_len'], ext['p95_line_len'])
+
+    def test_fp_and_gd_stress_lanes_include_strict_hashes_for_pseudo_only(self):
+        def fake_render(binary, target, strict):
+            return b'fn root() {\n  return;\n}\n'
+
+        def fake_cmd(binary, cmd_args, strict=False):
+            if cmd_args[0] == 'query':
+                return b'0x140470d30/ctx0\n'
+            return b'fn root() {\n  return;\n}\n'
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(card, 'render', fake_render), \
+                patch.object(card, 'render_cmd', fake_cmd):
+            data = Path(temp, 'out.json')
+            md = Path(temp, 'out.md')
+            status = card.main([
+                '--binary', 'bin', '--non-pe-only', '--include-fp',
+                '--gd-exe', 'GD.exe', '--gd-index', 'gd.index',
+                '--bench-dir', 'bench', '--pe-dir', 'pe',
+                '--emerald-dir', 'gba', '--sm64-rom', 'sm64.n64',
+                '--json-out', str(data), '--md-out', str(md),
+            ])
+            report = json.loads(data.read_text(encoding='utf-8'))
+            table = md.read_text(encoding='utf-8')
+        self.assertEqual(status, 0)
+        self.assertIn('libcocos2d::CCAffineTransformInvert', report['fp_targets'])
+        self.assertIn('strict_sha256', report['gd_stress']['GD::0x140512390(indexed)']['binary'])
+        self.assertNotIn('strict_sha256', report['gd_stress']['GD::function:0x140470d30']['binary'])
+        self.assertIn('FP Targets', table)
+        self.assertIn('Large-PE Stress Lane', table)

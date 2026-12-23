@@ -375,12 +375,12 @@ impl Snapshot {
     }
 
     pub(super) fn query_function(
-        &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
+        &mut self, value: &str, hardware: Option<HardwareNames<'_>>, format: crate::query::workspace::FunctionFormat, out: &mut impl Write,
     ) -> Result<(), String> {
         let (index, selectors, _) = self.selection(value, false)?;
         let entry = selectors.select(index, value)?;
         let slot = self.selectors.body_slot(entry);
-        let linked_missing = if slot.is_none() && !json
+        let linked_missing = if slot.is_none() && format != crate::query::workspace::FunctionFormat::Json
             && self.index.header.semantic_contract.library_for(entry.1).is_some()
             && !self.index.linked_dispatch.iter().any(|t| t.targets.contains(&entry))
         {
@@ -399,7 +399,7 @@ impl Snapshot {
             self.validate_ranges(slot)?;
             Ok(&self.decoded[&slot])
         } else { Err(linked_missing) };
-        self.selectors.render_function(&self.index, entry, body, hardware, json, out)
+        self.selectors.render_function(&self.index, entry, body, hardware, format, out)
     }
 }
 

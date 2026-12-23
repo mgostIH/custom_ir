@@ -31,7 +31,7 @@ pub const FILTERED_QUERY_OPTIONS: &[&str] = &[
 pub enum QueryRequest {
     Stats { top_globals: Option<usize> },
     Find { pattern: String },
-    Function { selector: String },
+    Function { selector: String, verbose: bool },
     FieldDeps {
         selector: String,
         offset: Option<String>,
@@ -515,7 +515,7 @@ mod tests {
         let requests = [
             QueryRequest::Stats { top_globals: Some(1) },
             QueryRequest::Find { pattern: "cal".into() },
-            QueryRequest::Function { selector: "caller".into() },
+            QueryRequest::Function { selector: "caller".into(), verbose: false },
             QueryRequest::FieldDeps { selector: "caller".into(), offset: None, direction: None, effect: None, hops: None },
             QueryRequest::FieldAccesses { selector: "caller".into(), offset: None, reads_only: false, writes_only: false },
             QueryRequest::FieldSearch { offset: "+0x20".into(), width: Some(32), reads_only: false, writes_only: false, evidence: None, limit: Some(10), result_offset: Some(0) },

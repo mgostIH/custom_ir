@@ -95,6 +95,9 @@ impl WorkspaceSession {
         }
         let mut options = query.options().query_options();
         options.json = json;
+        if json && options.verbose {
+            return Err("--verbose applies only to text output".into());
+        }
         options.overlay = overlay;
         options.trace = trace;
         options.image = image;
@@ -255,13 +258,14 @@ impl WorkspaceSession {
         }
         if project.is_none() && options.overlay.is_none() && matches!(option, "--function" | "--address" | "--symbol") {
             let value = arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"))?;
+            let format = crate::query::workspace::FunctionFormat::from_flags(options.json, options.verbose)?;
             return match &mut self.backing {
                 Backing::Archive { index, selectors, ordinals, .. } => {
                     let entry = selectors.select(index, value)?;
                     let row = selectors.body_slot(entry).map(|slot| &index.functions[ordinals[slot]]).ok_or(false);
-                    selectors.render_function(index, entry, row, hardware, options.json, &mut out)
+                    selectors.render_function(index, entry, row, hardware, format, &mut out)
                 }
-                Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, options.json, &mut out),
+                Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, format, &mut out),
             };
         }
         if option == "--field-deps" {

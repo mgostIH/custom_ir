@@ -128,7 +128,7 @@ macro_rules! query_usage {
         LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
         --list-functions           List indexed functions by entry address\n    \
-        --function TARGET          One function's recorded signature, effects, accesses and failure\n      \
+        --function TARGET          One function's recorded signature, effects, accesses and failure (--verbose expands sites)\n      \
         --format text|json         Structured output for supported queries (including --list-functions)\n      \
         --include-local            Show non-call transfers (only with --callees)\n    \
         --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
@@ -274,6 +274,8 @@ pub struct IndexOptions {
     landmarks: Vec<String>,
     /// `--format json` with a query that supports structured output.
     json: bool,
+    /// `--verbose` with `--function`/`--address`/`--symbol` text queries.
+    verbose: bool,
     stats_top_globals: Option<usize>,
     /// `--index-reusable`: record what each component leaves behind.
     reusable: bool,
@@ -339,8 +341,9 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 // Typed/MCP substring search intentionally treats leading `--` as a literal pattern.
                 options.queries.push(("--find".into(), Some(pattern)));
             }
-            QueryRequest::Function { selector } => {
+            QueryRequest::Function { selector, verbose } => {
                 options.queries.push(("--function".into(), Some(check_selector("--function", &selector)?)));
+                options.verbose = verbose;
             }
             QueryRequest::FieldDeps { selector, offset, direction, effect, hops } => {
                 let selector = check_selector("--field-deps", &selector)?;
@@ -807,6 +810,16 @@ impl IndexOptions {
                 rest.remove(at);
                 result.queries.insert(query, ("--symbol".into(), Some(name)));
             }
+            if let Some(at) = rest.iter().position(|arg| arg == "--verbose")
+                && !result.queries.is_empty()
+                && result.queries.iter().all(|(q, _)| matches!(q.as_str(), "--function" | "--address" | "--symbol"))
+            {
+                if rest[at + 1..].iter().any(|arg| arg == "--verbose") {
+                    return Err("repeated --verbose".into());
+                }
+                result.verbose = true;
+                rest.remove(at);
+            }
             // An index query has one display option of its own: the format.
             if let Some(at) = rest.iter().position(|arg| arg == "--format") {
                 if rest[at + 1..].iter().any(|arg| arg == "--format") {
@@ -819,6 +832,9 @@ impl IndexOptions {
                     other => return Err(format!("--format {other}: an index query prints text or json")),
                 };
                 rest.drain(at..at + 2);
+                if result.json && result.verbose {
+                    return Err("--verbose applies only to text output".into());
+                }
                 result.validate_json()?;
                 // A stats report with a ranking is one JSON document. Text keeps
                 // the original query order and the certified standalone census.
@@ -895,7 +911,7 @@ impl IndexOptions {
     }
 
     pub(crate) fn supports_json(&self) -> bool {
-        !self.queries.is_empty() && self.queries.iter().all(|(flag, _)| supports_json(flag, self.witnesses))
+        !self.verbose && !self.queries.is_empty() && self.queries.iter().all(|(flag, _)| supports_json(flag, self.witnesses))
     }
 
     fn validate_json(&self) -> Result<(), String> {
@@ -1142,7 +1158,7 @@ impl IndexOptions {
     pub(crate) fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
             hops: self.hops, dep_direction: self.dep_direction, dep_effect: self.dep_effect, landmarks: &self.landmarks,
-            json: self.json, stats_top_globals: self.stats_top_globals,
+            json: self.json, verbose: self.verbose, stats_top_globals: self.stats_top_globals,
             call_paths: self.call_paths.first().map(|(from, to)| (from.as_str(), to.as_str())),
             ..Default::default() }
     }
