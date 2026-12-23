@@ -428,7 +428,8 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         assert_eq!(brief.contains("MXCSR-control guards: 1 sites"), !assume, "{brief}");
         assert!(!brief.contains("unsupported instruction"), "{brief}");
         let wrong = if assume { &[][..] } else { &["--assume-default-mxcsr"][..] };
-        assert!(run(&[&live[..], wrong].concat()).expect_err("mixed ELF analysis contracts").contains("another loader model"));
+        let mismatch = run(&[&live[..], wrong].concat()).expect_err("mixed ELF analysis contracts");
+        assert!(mismatch.contains("Index contract mismatch:") && mismatch.contains("assume_default_mxcsr"), "{mismatch}");
 
         let check = ["check", "--elf", image, "--entry", "0x401000", "--format", "json", "--emit-ir"];
         let out: Value = serde_json::from_slice(&custom_ir(&[&check[..], opt].concat())?).map_err(|e| e.to_string())?;

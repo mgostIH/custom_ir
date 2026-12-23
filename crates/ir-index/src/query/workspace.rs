@@ -120,6 +120,52 @@ impl Selectors {
             && !self.names.iter().any(|(_, pc)| pc.1 == raw.pc && raw.context.is_none_or(|ctx| pc.0 == ctx))
     }
 
+    fn by_name_with_overlay(
+        &self,
+        overlay: Option<&crate::overlay::Overlay>,
+        value: &str,
+        tier: NameTier,
+    ) -> BTreeSet<Pc> {
+        let mut found = self.by_name(value, tier);
+        if let Some(o) = overlay {
+            let scoped = matches!(tier, NameTier::Scoped).then(|| symbol::query_path(value)).flatten();
+            let hit = |s: &str| match tier {
+                NameTier::Exact => s == value,
+                NameTier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
+                NameTier::Substring => s.contains(value),
+            };
+            found.extend(o.functions.iter().filter_map(|(key, note)| {
+                note.name.as_ref().map(|s| s.value.as_str()).is_some_and(hit)
+                    .then(|| crate::overlay::parse_pc(key)).flatten()
+            }));
+        }
+        found
+    }
+
+    pub(crate) fn select_exact_first(
+        &self,
+        index: &Index,
+        overlay: Option<&crate::overlay::Overlay>,
+        value: &str,
+    ) -> Result<Pc, String> {
+        if !super::has_explicit_at_qualifier(value) {
+            let exact = if crate::overlay::PcSelector::explicit_coordinate(value) {
+                self.by_name(value, NameTier::Exact)
+            } else {
+                self.by_name_with_overlay(overlay, value, NameTier::Exact)
+            };
+            if exact.len() == 1 { return Ok(*exact.first().expect("unique match")); }
+            if !exact.is_empty() { return Err(format!("ambiguous function {value:?}: qualify with @PC/context")); }
+        }
+        let mut names = index.query_names(None, None);
+        names.sidecar = overlay;
+        select_entry(index, value, |value, tier| self.by_name_with_overlay(overlay, value, tier), |addr| {
+            let from = self.addresses.partition_point(|pc| pc.1 < addr);
+            self.addresses[from..].iter().take_while(|pc| pc.1 == addr).copied().collect()
+        }, |pc| self.body_slot(pc).is_some() || self.names.iter().any(|(_, entry)| *entry == pc),
+            |pc| FunctionLabel(&names, self.name_at(pc), pc).to_string())
+    }
+
     pub(crate) fn select(&self, index: &Index, value: &str) -> Result<Pc, String> {
         let names = index.query_names(None, None);
         select_entry(index, value, |value, tier| self.by_name(value, tier), |addr| {

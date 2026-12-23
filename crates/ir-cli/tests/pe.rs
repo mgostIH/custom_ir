@@ -417,15 +417,19 @@ fn pe_check_and_inspect_share_the_loader_and_reject_mismatched_index_contracts()
 
     let new_base = 0x1_8000_0000u64;
     let base_arg = format!("{new_base:#x}");
-    for extra in [&["--base", &base_arg][..], &["--assume-default-mxcsr"]] {
+    for (extra, expected) in [
+        (&["--base", &base_arg][..], "0x180000000"),
+        (&["--assume-default-mxcsr"][..], "assume_default_mxcsr"),
+    ] {
         let output = invoke(&[live.as_slice(), extra].concat());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && stderr.contains("another loader model"), "{extra:?}: {stderr}");
+        assert!(!output.status.success() && stderr.contains("Index contract mismatch:") && stderr.contains(expected), "{extra:?}: {stderr}");
     }
     let pseudo = ["inspect", "--pe", image, "--symbol", "entry_probe", "--format", "pseudo", "--root-only", "--index", index];
     assert!(custom_ir(&pseudo).contains("fn entry_probe("));
     let output = invoke(&[pseudo.as_slice(), &["--base", &base_arg]].concat());
-    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("load base"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("Index contract mismatch:") && stderr.contains("load_base:") && stderr.contains("0x180000000"), "{stderr}");
 
     let relocated_entry = new_base + u64::from(ENTRY_RVA);
     let entry_arg = format!("{relocated_entry:#x}");

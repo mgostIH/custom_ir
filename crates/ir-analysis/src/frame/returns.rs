@@ -515,7 +515,35 @@ pub(super) fn classify(
                         ReturnRejection::BranchConditionBeforeLoad => ReturnRejection::BranchCondition,
                         ReturnRejection::ArgumentConflict | ReturnRejection::CallArgumentAboveSpill => ReturnRejection::CallArgument,
                         ReturnRejection::FloorAboveSlot => ReturnRejection::CallFrame,
-                        other => other,
+                        ReturnRejection::WrongContext
+                        | ReturnRejection::UnsupportedWidth
+                        | ReturnRejection::StackPointerLost
+                        | ReturnRejection::WrongExitSp
+                        | ReturnRejection::NoWeb
+                        | ReturnRejection::EscapingReturnSlot
+                        | ReturnRejection::Overlap
+                        | ReturnRejection::NoEntryLinkProvenance
+                        | ReturnRejection::InvalidInterworkTarget
+                        | ReturnRejection::IncompleteFixedMode
+                        | ReturnRejection::RegisterFlowLimit
+                        | ReturnRejection::PointerStore
+                        | ReturnRejection::BranchCondition
+                        | ReturnRejection::CallArgument
+                        | ReturnRejection::CallFrame
+                        | ReturnRejection::CallTarget
+                        | ReturnRejection::JumpTarget
+                        | ReturnRejection::ReturnValue
+                        | ReturnRejection::ResultEscape
+                        | ReturnRejection::TrapOrBarrier
+                        | ReturnRejection::OpaqueEffect
+                        | ReturnRejection::StackUnknown
+                        | ReturnRejection::UnknownStore
+                        | ReturnRejection::NonEntryCanary
+                        | ReturnRejection::UnknownBorrower
+                        | ReturnRejection::BorrowerOverlap
+                        | ReturnRejection::BorrowerBounds
+                        | ReturnRejection::BorrowerLive
+                        | ReturnRejection::BorrowerDepth => reason,
                     };
                     frame.return_causes.insert(block, (seed, site));
                     reason

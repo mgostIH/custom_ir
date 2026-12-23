@@ -691,8 +691,10 @@ mod tests {
             let mut out = Vec::new();
             index.query("--xrefs", Some(addr), &mut out)?;
             let text = String::from_utf8_lossy(&out);
-            assert_eq!(text.contains("open-call preservation"), conditional);
-            assert_eq!(text.contains("stack frame"), conditional);
+            let call_line = text.lines().find(|l| l.contains("mixed_reader") && l.contains("indirect call"))
+                .expect("indirect call edge line");
+            assert_eq!(call_line.contains("open-call preservation"), conditional, "{text}");
+            assert_eq!(call_line.contains("stack frame"), conditional, "{text}");
         }
         let run = |collected: &BTreeMap<Address, Collected>| super::super::join(None, collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
@@ -858,8 +860,10 @@ mod tests {
             let mut out = Vec::new();
             index.query("--xrefs", Some(addr), &mut out)?;
             let text = String::from_utf8_lossy(&out);
-            assert!(text.contains("corroborated"), "{text}");
-            assert_eq!(text.contains("initial_data_section_not_exhaustive"), writable, "{text}");
+            let call_line = text.lines().find(|l| l.contains("mixed_reader") && l.contains("indirect call"))
+                .expect("indirect call edge line");
+            assert!(call_line.contains("corroborated"), "{text}");
+            assert_eq!(call_line.contains("initial_data_section_not_exhaustive"), writable, "{text}");
         }
         let mut capped = collected.clone();
         let reader = capped.get_mut(&owner).ok_or("missing reader")?;

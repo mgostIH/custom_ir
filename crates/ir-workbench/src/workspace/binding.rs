@@ -37,17 +37,82 @@ impl<'a> Identity<'a> {
     }
 
     pub fn check_index(self, contract: &SemanticContract) -> Result<(), String> {
-        if !self.same_target(contract) || !self.placement.same_mapping(contract.placement) {
-            return Err("guest image digest, target or load placement does not match the index".into());
+        let mut diffs = Vec::new();
+        match ir_index::AdmissionCapabilities(contract).identity(self.sha1, self.isa, self.abi) {
+            Ok(()) => (),
+            Err(ir_index::IdentityMismatch::Digest) => diffs.push(format!(
+                "  digest:\n    index: {}\n    requested: {}", contract.sha1, self.sha1
+            )),
+            Err(ir_index::IdentityMismatch::Isa) => diffs.push(format!(
+                "  isa:\n    index: {}\n    requested: {}", contract.isa, self.isa
+            )),
+            Err(ir_index::IdentityMismatch::Abi) => diffs.push(format!(
+                "  abi:\n    index: {}\n    requested: {}", contract.abi, self.abi
+            )),
         }
-        Ok(())
+        if !self.placement.same_mapping(contract.placement) {
+            diffs.push(format!(
+                "  mapping_placement:\n    index: {}\n    requested: {}",
+                fmt_placement(contract.placement),
+                fmt_placement(self.placement)
+            ));
+        }
+        if diffs.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Index identity mismatch:\n{}\n\nRebuild the index for this image and load placement.",
+            diffs.join("\n")
+        ))
     }
 
     pub fn check_executable(self, contract: &SemanticContract, mxcsr: ir_index::MxcsrAssumption) -> Result<(), String> {
-        if self.check_index(contract).is_err() || ir_index::AdmissionCapabilities(contract).executable(self.placement, mxcsr).is_err() {
-            return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
+        let mut diffs = Vec::new();
+        let mut hints = Vec::new();
+        match ir_index::AdmissionCapabilities(contract).identity(self.sha1, self.isa, self.abi) {
+            Ok(()) => (),
+            Err(ir_index::IdentityMismatch::Digest) => {
+                diffs.push(format!("  digest:\n    index: {}\n    requested: {}", contract.sha1, self.sha1));
+                hints.push("Rebuild the index for this executable.");
+            }
+            Err(ir_index::IdentityMismatch::Isa) => {
+                diffs.push(format!("  isa:\n    index: {}\n    requested: {}", contract.isa, self.isa));
+                hints.push("Rebuild the index for this target ISA.");
+            }
+            Err(ir_index::IdentityMismatch::Abi) => {
+                diffs.push(format!("  abi:\n    index: {}\n    requested: {}", contract.abi, self.abi));
+                hints.push("Rebuild the index for this target ABI.");
+            }
         }
-        Ok(())
+        let caps = ir_index::AdmissionCapabilities(contract);
+        if caps.placement(self.placement).is_err() {
+            diffs.push(format!(
+                "  placement:\n    index: {}\n    requested: {}",
+                fmt_placement(contract.placement),
+                fmt_placement(self.placement)
+            ));
+            hints.push("Match --base / loader placement or rebuild the index.");
+        }
+        let index_mxcsr = contract.assumptions.assume_default_mxcsr;
+        if index_mxcsr != mxcsr {
+            let label = |m| match m {
+                ir_index::MxcsrAssumption::Checked => "checked",
+                ir_index::MxcsrAssumption::DefaultControlsAtOpSites => "default_controls_at_op_sites",
+            };
+            diffs.push(format!(
+                "  assume_default_mxcsr:\n    index: {}\n    requested: {}", label(index_mxcsr), label(mxcsr)
+            ));
+            hints.push(match mxcsr {
+                ir_index::MxcsrAssumption::DefaultControlsAtOpSites =>
+                    "Remove --assume-default-mxcsr or rebuild the index with it.",
+                ir_index::MxcsrAssumption::Checked =>
+                    "Pass --assume-default-mxcsr or rebuild the index without it.",
+            });
+        }
+        if diffs.is_empty() {
+            return Ok(());
+        }
+        Err(format!("Index contract mismatch:\n{}\n\n{}", diffs.join("\n"), hints.join(" ")))
     }
 
     fn check(self, manifest: &Manifest, analysis: bool) -> Result<(), String> {
@@ -140,6 +205,24 @@ impl Binding<'_> {
         match self.project.filter(|p| !p.manifest.memory.is_empty()) {
             Some(p) => Cow::Owned(p.readonly(spans)),
             None => Cow::Borrowed(spans),
+        }
+    }
+}
+
+fn fmt_placement(placement: ImagePlacement) -> String {
+    match placement {
+        ImagePlacement::Unmapped => "Unmapped".into(),
+        ImagePlacement::Elf64 { mode, load_base, relro, pltgot } => {
+            format!("Elf64 {{ mode: {mode:?}, load_base: {load_base:#x}, relro: {relro:?}, pltgot: {pltgot:?} }}")
+        }
+        ImagePlacement::Pe32Plus { load_base, loader } => {
+            format!("Pe32Plus {{ load_base: {load_base:#x}, loader: {loader:?} }}")
+        }
+        ImagePlacement::Cartridge { load_base } => {
+            format!("Cartridge {{ load_base: {load_base:#x} }}")
+        }
+        ImagePlacement::MappedBoot { entry, memory } => {
+            format!("MappedBoot {{ entry: {entry:#x}, memory: {memory:?} }}")
         }
     }
 }

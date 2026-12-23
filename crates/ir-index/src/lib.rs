@@ -424,11 +424,11 @@ pub struct ArgumentOrigin {
 #[serde(rename_all = "snake_case")]
 pub enum SiteKind { ComputedCall, TrampolineCall, IndirectJump }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteOrigin { Constant, Table, TableRun, Field, Param, Unclassified }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Completeness { Exhaustive, Corroborated, Open }
 

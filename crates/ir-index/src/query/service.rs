@@ -19,8 +19,8 @@ pub const MAX_TOUCH_LANDMARKS: usize = 16;
 
 /// Allowlisted CLI/MCP query flags that map onto closed [`QueryRequest`] variants.
 pub const FILTERED_QUERY_OPTIONS: &[&str] = &[
-    "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
-    "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
+    "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--table-entries", "--who-touches",
+    "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths", "--field-search",
     "--unknown-causes", "--explain-unknown", "--transitive-effects", "--failures",
     "--xrefs", "--refs-from", "--call-sites", "--list-functions", "--open-breakdown",
 ];
@@ -45,14 +45,37 @@ pub enum QueryRequest {
         reads_only: bool,
         writes_only: bool,
     },
+    FieldSearch {
+        offset: String,
+        width: Option<u16>,
+        reads_only: bool,
+        writes_only: bool,
+        evidence: Option<String>,
+        limit: Option<usize>,
+        result_offset: Option<usize>,
+    },
     Layout { selector: String },
     Touches { landmarks: Vec<String>, hops: Option<usize> },
     Callers { selector: String, include_possible: bool, witness_limit: Option<usize> },
     Callees { selector: String, include_local: bool, include_possible: bool, witness_limit: Option<usize> },
     CallSites { selector: String },
     CallPaths { from: String, to: String, max_depth: Option<usize>, witness_limit: Option<usize> },
-    IndirectSites { selector: Option<String>, open_only: bool, witness_limit: Option<usize> },
+    IndirectSites {
+        selector: Option<String>,
+        open_only: bool,
+        slot: Option<String>,
+        vptr: Option<String>,
+        limit: Option<usize>,
+        result_offset: Option<usize>,
+        witness_limit: Option<usize>,
+    },
     IndirectTables { selector: Option<String>, witness_limit: Option<usize> },
+    TableEntries {
+        selector: String,
+        limit: Option<usize>,
+        result_offset: Option<usize>,
+        witness_limit: Option<usize>,
+    },
     OpenBreakdown { by_loss: bool, witness_limit: Option<usize> },
     WhoTouches {
         selector: String,
@@ -79,7 +102,7 @@ pub enum QueryRequest {
     ExplainUnknown { selector: String, witness_limit: Option<usize> },
     TransitiveEffects { selector: String, max_depth: Option<usize>, witness_limit: Option<usize> },
     Failures { witness_limit: Option<usize> },
-    Xrefs { selector: String, witness_limit: Option<usize> },
+    Xrefs { selector: String, exact_only: bool, witness_limit: Option<usize> },
     RefsFrom { selector: String, witness_limit: Option<usize> },
     ListFunctions,
 }
@@ -92,6 +115,7 @@ impl QueryRequest {
             Self::Function { .. } => "--function",
             Self::FieldDeps { .. } => "--field-deps",
             Self::FieldAccesses { .. } => "--field-accesses",
+            Self::FieldSearch { .. } => "--field-search",
             Self::Layout { .. } => "--layout",
             Self::Touches { .. } => "--touches",
             Self::Callers { .. } => "--callers",
@@ -100,6 +124,7 @@ impl QueryRequest {
             Self::CallPaths { .. } => "--call-paths",
             Self::IndirectSites { .. } => "--indirect-sites",
             Self::IndirectTables { .. } => "--indirect-tables",
+            Self::TableEntries { .. } => "--table-entries",
             Self::OpenBreakdown { .. } => "--open-breakdown",
             Self::WhoTouches { .. } => "--who-touches",
             Self::GlobalStruct { .. } => "--global-struct",
@@ -132,6 +157,36 @@ impl QueryRequest {
         witness_limit: Option<usize>,
         by_loss: bool,
     ) -> Result<Self, String> {
+        Self::from_allowlisted_with_filters(
+            option, arg, include_local, open_only, false, include_possible, selector_breakdown,
+            reads_only, writes_only, max_depth, offset, None, None, None, None, None, None,
+            witness_limit, by_loss,
+        )
+    }
+
+    /// Construct a typed request from an allowlisted CLI/MCP flag and extended filter bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_allowlisted_with_filters(
+        option: &str,
+        arg: Option<String>,
+        include_local: bool,
+        open_only: bool,
+        exact_only: bool,
+        include_possible: bool,
+        selector_breakdown: bool,
+        reads_only: bool,
+        writes_only: bool,
+        max_depth: Option<usize>,
+        offset: Option<String>,
+        slot: Option<String>,
+        vptr: Option<String>,
+        width: Option<u16>,
+        evidence: Option<String>,
+        limit: Option<usize>,
+        result_offset: Option<usize>,
+        witness_limit: Option<usize>,
+        by_loss: bool,
+    ) -> Result<Self, String> {
         if option == "--touches" {
             touch_landmark(query_value(option, arg.as_deref().ok_or("--touches requires a value")?)?)?;
         }
@@ -146,21 +201,62 @@ impl QueryRequest {
             opts.include_local = include_local;
             opts.max_depth = max_depth;
             opts.witnesses.open_only = open_only;
+            opts.witnesses.exact_only = exact_only;
             opts.witnesses.include_possible = include_possible;
             opts.witnesses.selector_breakdown = selector_breakdown;
             opts.witnesses.by_loss = by_loss;
             opts.witnesses.limit = witness_limit;
             opts.witnesses.direction = access_direction(reads_only, writes_only)?;
-            opts.witnesses.offset = offset.as_deref().map(query_offset).transpose()?;
-            opts.validate_query_filters(witness_limit.map(|_| "--witness-limit"))?;
+            if option != "--field-search" {
+                opts.witnesses.offset = offset.as_deref().map(query_offset).transpose()?;
+            }
+            if let Some(s) = slot.as_deref() {
+                opts.witnesses.slot = Some(signed_displacement("--slot", s)?);
+            }
+            if let Some(v) = vptr.as_deref() {
+                opts.witnesses.vptr = Some(signed_displacement("--vptr", v)?);
+            }
+            if let Some(w) = width {
+                opts.witnesses.field_width = Some(check_width(w)?);
+            }
+            if let Some(e) = evidence.as_deref() {
+                opts.witnesses.field_evidence = super::fields::FieldEvidence::parse(e)?;
+            }
+            let mut limit_flag = witness_limit.map(|_| "--witness-limit");
+            if option == "--open-breakdown" && limit.is_some() && witness_limit.is_some() {
+                return Err("--limit and --witness-limit (or --all-witnesses) specify the same cap; choose one".into());
+            }
+            if option == "--field-search" && offset.is_some() {
+                return Err("--field-search takes its offset as arg; do not also supply offset".into());
+            }
+            if let Some(l) = limit {
+                if option == "--open-breakdown" {
+                    opts.witnesses.limit = Some(l);
+                    limit_flag = Some("--limit");
+                } else {
+                    opts.witnesses.result_limit = Some(l);
+                }
+            }
+            if let Some(ro) = result_offset {
+                opts.witnesses.result_offset = Some(ro);
+            }
+            opts.validate_query_filters(limit_flag)?;
             Ok(req)
         };
         let need = |flag: &str| arg.clone().ok_or_else(|| format!("{flag} requires a value"));
         match option {
             "--callers" => no_filters(Self::Callers { selector: need(option)?, include_possible, witness_limit }),
             "--callees" => no_filters(Self::Callees { selector: need(option)?, include_local, include_possible, witness_limit }),
-            "--indirect-sites" => no_filters(Self::IndirectSites { selector: arg, open_only, witness_limit }),
+            "--indirect-sites" => no_filters(Self::IndirectSites {
+                selector: arg, open_only, slot: slot.clone(), vptr: vptr.clone(), limit, result_offset, witness_limit,
+            }),
             "--indirect-tables" => no_filters(Self::IndirectTables { selector: arg, witness_limit }),
+            "--table-entries" => no_filters(Self::TableEntries {
+                selector: need(option)?, limit, result_offset, witness_limit,
+            }),
+            "--field-search" => no_filters(Self::FieldSearch {
+                offset: need(option)?, width, reads_only, writes_only, evidence: evidence.clone(), limit, result_offset,
+            }),
             "--who-touches" => no_filters(Self::WhoTouches {
                 selector: need(option)?, reads_only, writes_only, offset: offset.clone(),
                 include_possible, selector_breakdown, witness_limit,
@@ -184,11 +280,11 @@ impl QueryRequest {
             "--explain-unknown" => no_filters(Self::ExplainUnknown { selector: need(option)?, witness_limit }),
             "--transitive-effects" => no_filters(Self::TransitiveEffects { selector: need(option)?, max_depth, witness_limit }),
             "--failures" => no_filters(Self::Failures { witness_limit }),
-            "--xrefs" => no_filters(Self::Xrefs { selector: need(option)?, witness_limit }),
+            "--xrefs" => no_filters(Self::Xrefs { selector: need(option)?, exact_only, witness_limit }),
             "--refs-from" => no_filters(Self::RefsFrom { selector: need(option)?, witness_limit }),
             "--call-sites" => no_filters(Self::CallSites { selector: need(option)? }),
             "--list-functions" => no_filters(Self::ListFunctions),
-            "--open-breakdown" => no_filters(Self::OpenBreakdown { by_loss, witness_limit }),
+            "--open-breakdown" => no_filters(Self::OpenBreakdown { by_loss, witness_limit: witness_limit.or(limit) }),
             _ => Err("query option is not allowlisted".into()),
         }
     }
@@ -243,6 +339,19 @@ pub(crate) fn dep_effect(text: &str) -> Result<&'static str, String> {
 pub(crate) fn query_offset(text: &str) -> Result<i128, String> {
     crate::driver::parse_offset(query_value("--offset", text)?)
         .ok_or_else(|| "--offset expects a signed hexadecimal field offset such as +0x4".into())
+}
+
+pub(crate) fn signed_displacement(flag: &str, text: &str) -> Result<i64, String> {
+    let value = crate::driver::parse_offset(query_value(flag, text)?)
+        .ok_or_else(|| format!("{flag} expects a signed hexadecimal byte offset such as +0x40"))?;
+    i64::try_from(value).map_err(|_| format!("{flag} byte offset exceeds i64"))
+}
+
+pub(crate) fn check_width(width: u16) -> Result<u16, String> {
+    if width == 0 {
+        return Err("--width expects a positive bit width such as 8, 16, 32, or 64".into());
+    }
+    Ok(width)
 }
 
 pub(crate) fn access_direction(reads_only: bool, writes_only: bool) -> Result<Direction, String> {
@@ -400,14 +509,16 @@ mod tests {
             QueryRequest::Function { selector: "caller".into() },
             QueryRequest::FieldDeps { selector: "caller".into(), offset: None, direction: None, effect: None, hops: None },
             QueryRequest::FieldAccesses { selector: "caller".into(), offset: None, reads_only: false, writes_only: false },
+            QueryRequest::FieldSearch { offset: "+0x20".into(), width: Some(32), reads_only: false, writes_only: false, evidence: None, limit: Some(10), result_offset: Some(0) },
             QueryRequest::Layout { selector: "caller".into() },
             QueryRequest::Touches { landmarks: vec!["caller".into()], hops: None },
             QueryRequest::Callers { selector: "callee".into(), include_possible: false, witness_limit: None },
             QueryRequest::Callees { selector: "caller".into(), include_local: false, include_possible: false, witness_limit: None },
             QueryRequest::CallSites { selector: "caller".into() },
             QueryRequest::CallPaths { from: "caller".into(), to: "callee".into(), max_depth: Some(4), witness_limit: Some(4) },
-            QueryRequest::IndirectSites { selector: None, open_only: false, witness_limit: Some(4) },
+            QueryRequest::IndirectSites { selector: None, open_only: false, slot: None, vptr: None, limit: Some(10), result_offset: Some(0), witness_limit: Some(4) },
             QueryRequest::IndirectTables { selector: None, witness_limit: Some(4) },
+            QueryRequest::TableEntries { selector: "0x4000".into(), limit: Some(10), result_offset: Some(0), witness_limit: Some(4) },
             QueryRequest::OpenBreakdown { by_loss: true, witness_limit: Some(4) },
             QueryRequest::WhoTouches { selector: "0x4000".into(), reads_only: false, writes_only: false, offset: None, include_possible: false, selector_breakdown: false, witness_limit: Some(4) },
             QueryRequest::GlobalStruct { selector: "0x4000".into(), reads_only: false, writes_only: false, offset: None, include_possible: false, selector_breakdown: false, witness_limit: Some(4) },
@@ -418,11 +529,11 @@ mod tests {
             QueryRequest::ExplainUnknown { selector: "caller".into(), witness_limit: None },
             QueryRequest::TransitiveEffects { selector: "caller".into(), max_depth: Some(2), witness_limit: Some(4) },
             QueryRequest::Failures { witness_limit: None },
-            QueryRequest::Xrefs { selector: "0x4000".into(), witness_limit: Some(4) },
+            QueryRequest::Xrefs { selector: "0x4000".into(), exact_only: false, witness_limit: Some(4) },
             QueryRequest::RefsFrom { selector: "caller".into(), witness_limit: None },
             QueryRequest::ListFunctions,
         ];
-        assert_eq!(requests.len(), 26);
+        assert_eq!(requests.len(), 28);
         let mut seen = std::collections::BTreeSet::new();
         for req in requests {
             let tag = match &req {
@@ -452,6 +563,8 @@ mod tests {
                 QueryRequest::Xrefs { .. } => 23,
                 QueryRequest::RefsFrom { .. } => 24,
                 QueryRequest::ListFunctions => 25,
+                QueryRequest::FieldSearch { .. } => 26,
+                QueryRequest::TableEntries { .. } => 27,
             };
             assert!(seen.insert(tag), "duplicate QueryRequest tag {tag}");
             let flag = req.flag();
@@ -465,7 +578,7 @@ mod tests {
                 assert_eq!(a, q, "payload mismatch on {flag} json={json}");
             }
         }
-        assert_eq!(seen.len(), 26);
+        assert_eq!(seen.len(), 28);
         Ok(())
     }
 }

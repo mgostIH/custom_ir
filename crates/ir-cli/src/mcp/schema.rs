@@ -197,12 +197,21 @@ pub(super) fn query_function(name: &str) -> Value {
 
 pub(super) fn query_index(name: &str) -> Value {
     tool(name, "Run a read-only index query; --call-paths takes FROM and TO separated by a newline. \
-        Filter callees with include_local, indirect sites with open_only, and call paths or transitive effects with max_depth. \
+        Filter callees with include_local, indirect sites with open_only/slot/vptr (signed byte hex offsets) and limit/result_offset, \
+        --xrefs with exact_only, --field-search with width/reads_only/writes_only/evidence/limit/result_offset, \
+        --table-entries with limit/result_offset/witness_limit, and call paths or transitive effects with max_depth. \
         Global queries accept include_possible, selector_breakdown, reads_only or writes_only, and offset.",
         json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string(), "format": text_format(),
-            "include_local":boolean(),"open_only":boolean(),"max_depth":{"type":"integer","minimum":0},
+            "include_local":boolean(),"open_only":boolean(),"exact_only":boolean(),
+            "max_depth":{"type":"integer","minimum":0},
             "include_possible":boolean(),"selector_breakdown":boolean(),"reads_only":boolean(),"writes_only":boolean(),
             "offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "slot":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "vptr":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "width":{"type":"integer","minimum":1},
+            "evidence":{"type":"string","enum":["all","sites","shapes"]},
+            "limit":{"type":"integer","minimum":0},
+            "result_offset":{"type":"integer","minimum":0},
             "by_loss": boolean(), "witness_limit": witness_limit(), "all_witnesses": all_witnesses()}), &["option"])
 }
 

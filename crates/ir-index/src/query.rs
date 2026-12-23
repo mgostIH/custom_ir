@@ -11,6 +11,8 @@ mod callee_view;
 pub use callee_view::CalleeView;
 pub(crate) mod service;
 pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
+mod fields;
+pub use fields::FieldEvidence;
 mod lookup;
 pub(crate) mod dependencies;
 pub(crate) mod objects;
@@ -59,6 +61,13 @@ pub(super) struct WitnessOptions {
     pub(super) selector_breakdown: bool,
     pub(super) by_loss: bool,
     pub(super) open_only: bool,
+    pub(super) exact_only: bool,
+    pub(super) slot: Option<i64>,
+    pub(super) vptr: Option<i64>,
+    pub(super) result_limit: Option<usize>,
+    pub(super) result_offset: Option<usize>,
+    pub(super) field_width: Option<u16>,
+    pub(super) field_evidence: fields::FieldEvidence,
 }
 
 impl WitnessOptions {
@@ -95,9 +104,9 @@ pub(super) struct QueryOptions<'a> {
 // Keep conditional modes with their prerequisites in both validation and diagnostics.
 fn json_queries(selector_breakdown: bool) -> impl Iterator<Item = (&'static str, bool)> {
     ["--function", "--list-functions", "--address", "--symbol", "--find", "--explain-unknown",
-        "--field-accesses", "--field-writers", "--field-deps", "--layout", "--touches", "--xrefs",
-        "--refs-from", "--call-sites", "--global-struct", "--open-breakdown", "--indirect-tables",
-        "--stats", "--top-globals", "--failures"].into_iter().map(|flag| (flag, true))
+        "--field-accesses", "--field-writers", "--field-deps", "--field-search", "--layout", "--touches", "--xrefs",
+        "--refs-from", "--call-sites", "--global-struct", "--open-breakdown", "--indirect-sites", "--indirect-tables",
+        "--table-entries", "--stats", "--top-globals", "--failures"].into_iter().map(|flag| (flag, true))
         .chain([("--who-touches", selector_breakdown)])
 }
 
@@ -121,7 +130,7 @@ pub(super) fn json_requirement() -> String {
 }
 
 pub(super) const WITNESS_QUERIES: &[&str] = &["--who-touches", "--global-struct", "--indirect-sites",
-    "--indirect-tables", "--transitive-effects", "--call-paths", "--open-breakdown", "--xrefs", "--failures"];
+    "--indirect-tables", "--table-entries", "--transitive-effects", "--call-paths", "--open-breakdown", "--xrefs", "--failures"];
 
 pub(super) fn supports_witness_limit(option: &str) -> bool {
     WITNESS_QUERIES.contains(&option)
@@ -188,6 +197,21 @@ impl Index {
                 let selector = required()?;
                 let roots = graph.roots(self, &selectors, selector, options)?;
                 return graph.expand(self, roots, options, row)?.render(row, selector, options, &mut out);
+            }
+            "--field-search" => {
+                let offset = match options.witnesses.offset {
+                    Some(offset) => offset,
+                    None => service::query_offset(required()?)?,
+                };
+                let search = fields::SearchOptions {
+                    offset,
+                    width: options.witnesses.field_width,
+                    direction: options.witnesses.direction,
+                    evidence: options.witnesses.field_evidence,
+                    limit: options.witnesses.result_limit,
+                    result_offset: options.witnesses.result_offset.unwrap_or(0),
+                };
+                fields::render(self, &names, search, options.json, &mut out)
             }
             "--field-accesses" | "--layout" | "--touches" =>
                 return objects::render(self, &names, option, required()?, options, &mut out),
@@ -276,11 +300,16 @@ impl Index {
             }
             "--indirect-sites" => {
                 let focus = arg.map(|s| self.select_function(&names, s, names.callee_view())).transpose()?;
-                self.indirect_sites(&names, focus, options.witnesses, options.trace, &mut out)
+                self.indirect_sites(&names, focus, options.witnesses, options.json, options.trace, &mut out)
             }
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
                 tables::write(self, &names, selector, options.witnesses.limit(), options.json, &mut out)
+            }
+            "--table-entries" => {
+                let selector_text = required()?;
+                let selector = self.select_global(&names, selector_text)?;
+                tables::write_entries(self, &names, selector_text, selector, options.witnesses, options.json, &mut out)
             }
             "--transitive-effects" => {
                 self.transitive_effects(&names, required()?, options.max_depth, options.witnesses.cap(12), &mut out)
@@ -350,6 +379,10 @@ impl Index {
     }
 
     fn matching_functions(&self, names: &Names<'_>, name: &str, tier: NameTier) -> BTreeSet<Pc> {
+        self.matching_functions_inner(names, name, tier, true)
+    }
+
+    fn matching_functions_inner(&self, names: &Names<'_>, name: &str, tier: NameTier, include_overlay: bool) -> BTreeSet<Pc> {
         let scoped = matches!(tier, NameTier::Scoped).then(|| symbol::query_path(name)).flatten();
         let hit = |s: &str| match tier {
             NameTier::Exact => s == name,
@@ -358,7 +391,7 @@ impl Index {
         };
         names.callee_view().values().filter(|f| hit(&f.name)).map(|f| f.entry)
             .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
-            .chain(names.sidecar.into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
+            .chain(include_overlay.then_some(names.sidecar).flatten().into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
                 note.name.as_ref().map(|s| s.value.as_str()).is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
             }))
             .chain(self.aliases().filter_map(|(name, pc)| hit(name).then_some(pc)))
@@ -386,11 +419,222 @@ impl Index {
     }
 
     fn indirect_sites(&self, names: &Names<'_>, focus: Option<Pc>, opts: WitnessOptions,
-        trace: Option<&crate::trace::Trace>, out: &mut impl Write) -> io::Result<()> {
-        let mut missing = 0;
+        json: bool, trace: Option<&crate::trace::Trace>, out: &mut impl Write) -> io::Result<()> {
+        let mut missing = 0usize;
+        let mut matched = Vec::new();
         for f in self.functions.iter().filter(|f| focus.is_none_or(|pc| f.entry == pc)) {
             let Some(sites) = &f.joined().indirect_sites else { missing += 1; continue; };
-            for site in sites.iter().filter(|s| !opts.open_only || s.completeness == crate::Completeness::Open) {
+            for site in sites.iter().filter(|s| {
+                (!opts.open_only || s.completeness == crate::Completeness::Open)
+                    && opts.slot.is_none_or(|want| s.evidence.slot.is_some_and(|slot| slot.offset == want))
+                    && opts.vptr.is_none_or(|want| s.evidence.slot.is_some_and(|slot| slot.vptr == Some(want)))
+            }) {
+                matched.push((f, site));
+            }
+        }
+        matched.sort_unstable_by_key(|&(f, s)| {
+            (
+                f.entry,
+                s.block,
+                s.source,
+                s.kind,
+                s.origin,
+                s.location,
+                s.completeness,
+                s.evidence.slot.map(|x| (x.offset, x.vptr)),
+                s.reason,
+                s.targets.len(),
+            )
+        });
+        let total_sites = matched.len();
+        let limit = if json { Some(opts.result_limit.unwrap_or(50)) } else { opts.result_limit };
+        let result_offset = opts.result_offset.unwrap_or(0);
+        let page = if result_offset >= total_sites {
+            &[][..]
+        } else {
+            let tail = &matched[result_offset..];
+            let end = limit.map_or(tail.len(), |cap| tail.len().min(cap));
+            &tail[..end]
+        };
+        let next_offset = {
+            let end = result_offset.saturating_add(page.len());
+            (limit != Some(0) && end < total_sites).then_some(end)
+        };
+        let omitted_sites = total_sites.saturating_sub(page.len());
+        let more_rows = result_offset.saturating_add(page.len()) < total_sites;
+        if json {
+            let witness_cap = opts.limit();
+            #[derive(serde::Serialize)]
+            struct TargetSupport {
+                target: Pc,
+                statically_supported: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct ObservedEdge {
+                provenance: &'static str,
+                dst: u64,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                dst_context: Option<u32>,
+                hits: u64,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                vptr: Option<u64>,
+            }
+            #[derive(serde::Serialize)]
+            struct SiteRow<'a> {
+                owner: Pc,
+                owner_name: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                block: Option<u32>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                source: Option<Pc>,
+                kind: SiteKind,
+                origin: crate::SiteOrigin,
+                completeness: Completeness,
+                target_count: usize,
+                targets: Vec<Pc>,
+                #[serde(skip_serializing_if = "Vec::is_empty")]
+                target_support: Vec<TargetSupport>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                derivation_kind: Option<&'static str>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                boot_memory: Option<crate::BootMemory>,
+                #[serde(skip_serializing_if = "crate::is_zero")]
+                omitted_targets: usize,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                location: Option<u64>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                reason: Option<crate::IndirectReason>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                slot: Option<crate::DispatchSlot>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                parameter_table: Option<&'a crate::ParameterTable>,
+                #[serde(skip_serializing_if = "crate::CodePtrConditions::is_empty")]
+                conditions: crate::CodePtrConditions,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                linked_table: Option<u64>,
+                #[serde(skip_serializing_if = "slice_is_empty")]
+                linked_exports: &'a [crate::LinkedStamp],
+                #[serde(skip_serializing_if = "Option::is_none")]
+                installed: Option<&'a crate::InstalledLoad>,
+                #[serde(skip_serializing_if = "slice_is_empty")]
+                secondary_rtti: &'a [crate::SecondaryRttiWitness],
+                #[serde(skip_serializing_if = "Vec::is_empty")]
+                observed: Vec<ObservedEdge>,
+                #[serde(skip_serializing_if = "crate::is_zero")]
+                omitted_observed: usize,
+                writers_retained: usize,
+                writers: Vec<&'a crate::FieldWriter>,
+                #[serde(skip_serializing_if = "crate::is_zero")]
+                omitted_writers: usize,
+                full_writer_inventory: bool,
+                evidence_truncated: bool,
+            }
+            #[derive(serde::Serialize)]
+            struct Report<'a> {
+                query: &'static str,
+                total_sites: usize,
+                result_offset: usize,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                limit: Option<usize>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                next_offset: Option<usize>,
+                omitted_sites: usize,
+                truncated_presentation: bool,
+                missing_functions: usize,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                slot_filter: Option<i64>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                vptr_filter: Option<i64>,
+                open_only: bool,
+                sites: Vec<SiteRow<'a>>,
+            }
+            fn slice_is_empty<T>(s: &&[T]) -> bool {
+                s.is_empty()
+            }
+            let sites: Vec<_> = page.iter().map(|&(f, site)| {
+                let siblings = f.joined().indirect_sites.as_deref().unwrap_or(&[]);
+                let targets: Vec<_> = site.targets.iter().copied().take(witness_cap).collect();
+                let target_support = targets.iter().copied().map(|target| TargetSupport {
+                    target,
+                    statically_supported: site.statically_supports(target, f.joined().calls.iter(), siblings.iter()),
+                }).collect();
+                let omitted_targets = site.targets.len().saturating_sub(targets.len());
+                let (observed, omitted_observed) = if let (Some(trace), Some(at)) = (trace, site.source) {
+                    let mut iter = trace.edges_at(at, f.entry).filter(|(edge, _)| edge.kind.matches(site.kind));
+                    let items: Vec<_> = iter.by_ref().take(witness_cap).map(|(edge, count)| {
+                        let dst = trace.code(edge.dst, edge.dst_context);
+                        ObservedEdge {
+                            provenance: crate::trace::PROVENANCE,
+                            dst: dst.0,
+                            dst_context: dst.1,
+                            hits: *count,
+                            vptr: edge.vptr,
+                        }
+                    }).collect();
+                    (items, iter.count())
+                } else {
+                    (Vec::new(), 0)
+                };
+                let writers: Vec<_> = site.evidence.writers.iter().take(witness_cap).collect();
+                let omitted_writers = site.evidence.writers.len().saturating_sub(writers.len());
+                let full_writer_inventory = site.evidence.full_writer_inventory();
+                let evidence_truncated = !full_writer_inventory;
+                SiteRow {
+                    owner: f.entry,
+                    owner_name: &f.name,
+                    block: site.block,
+                    source: site.source,
+                    kind: site.kind,
+                    origin: site.origin,
+                    completeness: site.completeness,
+                    target_count: site.targets.len(),
+                    targets,
+                    target_support,
+                    derivation_kind: site.evidence.derivation.as_ref().map(|d| match d {
+                        crate::TargetDerivation::All => "all",
+                        crate::TargetDerivation::FoldedCall => "folded_call",
+                        crate::TargetDerivation::Subset(_) => "subset",
+                    }),
+                    boot_memory: site.evidence.boot_memory,
+                    omitted_targets,
+                    location: site.location,
+                    reason: site.reason,
+                    slot: site.evidence.slot,
+                    parameter_table: site.evidence.parameter_table.as_ref(),
+                    conditions: site.evidence.conditions,
+                    linked_table: site.evidence.linked_table,
+                    linked_exports: &site.evidence.linked_exports,
+                    installed: site.evidence.installed.as_deref(),
+                    secondary_rtti: &site.evidence.secondary_rtti,
+                    observed,
+                    omitted_observed,
+                    writers_retained: site.evidence.writers.len(),
+                    writers,
+                    omitted_writers,
+                    full_writer_inventory,
+                    evidence_truncated,
+                }
+            }).collect();
+            let nested_omitted = sites.iter().any(|s| s.omitted_targets != 0 || s.omitted_writers != 0 || s.omitted_observed != 0);
+            let report = Report {
+                query: "indirect-sites",
+                total_sites,
+                result_offset,
+                limit,
+                next_offset,
+                omitted_sites,
+                truncated_presentation: more_rows || nested_omitted,
+                missing_functions: missing,
+                slot_filter: opts.slot,
+                vptr_filter: opts.vptr,
+                open_only: opts.open_only,
+                sites,
+            };
+            crate::display::write_address_json(out, &report)?;
+            return writeln!(out);
+        }
+        for &(f, site) in page {
+            {
                 write!(out, "{} ", FnName(names, Some(f), f.entry))?;
                 if let Some(block) = site.block { write!(out, "bb{block} ")?; }
                 write!(out, "{} {:?} {:?} {:?} targets={}",
@@ -493,7 +737,15 @@ impl Index {
                     site.evidence.write_limits(out)?;
                     writeln!(out)?;
                 }
+                for w in &site.evidence.secondary_rtti {
+                    writeln!(out, "  secondary-rtti primary={} secondary={} disp={:+} ctor={} -> {} [additive, non-excluding]",
+                        names.address(w.primary_table, false), names.address(w.secondary_table, false),
+                        w.displacement, w.constructor, w.target)?;
+                }
             }
+        }
+        if omitted_sites != 0 {
+            writeln!(out, "... {omitted_sites} indirect site(s) omitted (total={total_sites}; adjust --limit / --result-offset)")?;
         }
         if missing != 0 { writeln!(out, "site inventory unavailable for {missing} functions (failed analysis or older snapshot)")?; }
         Ok(())
@@ -830,6 +1082,117 @@ pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'
 pub(super) fn contract_model(contract: &crate::SemanticContract) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
     REGISTER_MODELS.iter().find_map(|&(isa, lifter, abi)|
         (isa == contract.isa && abi.name == contract.abi).then_some((lifter, abi)))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RegisterSelector {
+    Id(u16),
+    Name(String),
+}
+
+/// Split a trailing `:REG` selector without breaking C++ `::` separators or `/ctxN`.
+pub(super) fn split_register_suffix(value: &str) -> (&str, Option<&str>) {
+    let Some(pos) = value.rfind(':') else { return (value, None) };
+    if pos == 0 || value.as_bytes().get(pos - 1) == Some(&b':') {
+        return (value, None);
+    }
+    let suffix = &value[pos + 1..];
+    if suffix.is_empty() {
+        return (value, None);
+    }
+    ( &value[..pos], Some(suffix) )
+}
+
+fn find_register_by_name(index: &Index, name: &str) -> Option<u16> {
+    let (lifter, _) = register_model(&index.header)?;
+    (0..256u16).find(|&id| {
+        lifter.register(RegId(id)).is_some_and(|desc| desc.name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn is_numeric_reg_token(token: &str) -> bool {
+    token.strip_prefix('r').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(super) fn parse_register_subject<'a>(index: &Index, value: &'a str) -> Result<(&'a str, Option<RegisterSelector>), String> {
+    if value.starts_with("global:") {
+        return Ok((value, None));
+    }
+    let (head, Some(suffix)) = split_register_suffix(value) else {
+        return Ok((value, None));
+    };
+    if matches!(head, "fn" | "global") {
+        return Ok((value, None));
+    }
+    if is_numeric_reg_token(suffix) {
+        let id = suffix[1..].parse::<u16>().map_err(|_| "invalid parameter register")?;
+        return Ok((head, Some(RegisterSelector::Id(id))));
+    }
+    if find_register_by_name(index, suffix).is_some() {
+        return Ok((head, Some(RegisterSelector::Name(suffix.to_owned()))));
+    }
+    if head.starts_with("fn:") || head.contains("/ctx") || head.starts_with("0x") || head.starts_with("0X") {
+        return Err(format!(
+            "unknown register selector {suffix:?} on {head:?}; expected :rN or an architectural register name (e.g. :rcx, :rdi, :a0, :r0)"
+        ));
+    }
+    Ok((value, None))
+}
+
+fn has_explicit_at_qualifier(value: &str) -> bool {
+    value.rsplit_once('@').is_some_and(|(_, coord)| crate::overlay::PcSelector::explicit_coordinate(coord))
+}
+
+impl Index {
+    fn select_function_exact_first(&self, names: &Names<'_>, value: &str) -> Result<Pc, String> {
+        if !has_explicit_at_qualifier(value) {
+            let include_overlay = !crate::overlay::PcSelector::explicit_coordinate(value);
+            let exact = self.matching_functions_inner(names, value, NameTier::Exact, include_overlay);
+            if exact.len() == 1 { return Ok(*exact.first().expect("unique match")); }
+            if !exact.is_empty() { return Err(format!("ambiguous function {value:?}: qualify with @PC/context")); }
+        }
+        self.select_function(names, value, names.callee_view())
+    }
+}
+
+fn resolve_register_selector(
+    index: &Index,
+    names: &Names<'_>,
+    entry: Pc,
+    selector: RegisterSelector,
+    available: Option<&[u16]>,
+) -> Result<u16, String> {
+    let format_inputs = |inputs: &[u16]| {
+        if inputs.is_empty() {
+            return "none".to_owned();
+        }
+        inputs
+            .iter()
+            .map(|&id| {
+                let arch = names.register(id).to_string();
+                let r = format!("r{id}");
+                if arch == r { r } else { format!("{r} ({arch})") }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (id, label) = match selector {
+        RegisterSelector::Id(id) => (id, format!("r{id}")),
+        RegisterSelector::Name(name) => match find_register_by_name(index, &name) {
+            Some(id) => (id, format!("{name:?} (r{id})")),
+            None => {
+                let hint = available.map_or_else(String::new, |inputs| format!("; available inputs: {}", format_inputs(inputs)));
+                return Err(format!("Unknown input register {name:?} at {entry}{hint}"));
+            }
+        },
+    };
+    if let Some(inputs) = available && !inputs.contains(&id) {
+        return Err(format!(
+            "Unknown input register {label} at {entry}; available inputs: {}",
+            format_inputs(inputs)
+        ));
+    }
+    Ok(id)
 }
 
 struct RegisterList<'a, 'b>(&'a Names<'b>, &'a [u16]);

@@ -273,10 +273,7 @@ impl<'a> Lookup<'a, '_> {
     fn function(&self, value: &str) -> Result<Pc, String> {
         // A qualifier or :rN selects the function namespace, even for
         // digit-leading symbols that look like an address or coordinate.
-        let exact = self.index.matching_functions(self.names, value, super::NameTier::Exact);
-        if exact.len() == 1 { return Ok(*exact.first().expect("unique match")); }
-        if !exact.is_empty() { return Err(format!("ambiguous function {value:?}: qualify with @PC/context")); }
-        self.index.select_function(self.names, value, self.names.callee_view())
+        self.index.select_function_exact_first(self.names, value)
     }
 
     fn resolve(&self, name: &str) -> Result<Subject, String> {
@@ -306,16 +303,14 @@ impl<'a> Lookup<'a, '_> {
         let mut view = View::default();
         let mut tables = BTreeSet::new();
         let mut inputs = BTreeSet::new();
-        let (name, register) = if let Some((name, r)) = value.rsplit_once(":r") && !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()) {
-            (name, Some(r.parse::<u16>().map_err(|_| "invalid parameter register")?))
-        } else { (value, None) };
-        let subject = if register.is_some() {
+        let (name, reg_sel) = super::parse_register_subject(self.index, value)?;
+        let subject = if reg_sel.is_some() {
             Subject::Function(self.function(name.strip_prefix("fn:").unwrap_or(name))?)
         } else { self.resolve(name)? };
         if let Subject::Function(entry) = subject {
             let f = self.atlas.row(self.index, entry).ok_or_else(|| format!("no indexed body for {entry}"))?;
-            if let Some(reg) = register {
-                if !f.local().inputs.contains(&reg) { return Err(format!("no input r{reg} at {entry}")); }
+            if let Some(reg_sel) = reg_sel {
+                let reg = super::resolve_register_selector(self.index, self.names, entry, reg_sel, Some(&f.local().inputs))?;
                 inputs.insert((entry, reg));
                 if self.names.abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
                     for &(table, _) in &f.joined().method_slots { view.bind((entry, reg), table, 0, None); }

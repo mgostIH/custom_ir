@@ -558,16 +558,38 @@ impl Graph {
     }
 
     pub(crate) fn roots(&self, index: &Index, selectors: &Selectors, value: &str, options: QueryOptions<'_>) -> Result<Plan,String> {
+        self.roots_with_inputs(index, selectors, value, options, |entry| {
+            index.functions.iter().find(|f| f.entry == entry).map(|f| f.local().inputs.as_slice())
+        })
+    }
+
+    pub(crate) fn roots_with_inputs<'a>(
+        &self,
+        index: &Index,
+        selectors: &Selectors,
+        value: &str,
+        options: QueryOptions<'_>,
+        mut inputs_for: impl FnMut(Pc) -> Option<&'a [u16]>,
+    ) -> Result<Plan, String> {
         let mut names = index.query_names(None,None);
         names.sidecar = options.overlay;
         let offset = options.witnesses.offset.map(i64::try_from).transpose().map_err(|_| "offset exceeds i64")?;
-        let (target,register) = if let Some((name,r)) = value.rsplit_once(":r") && !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()) {
-            (name, Some(r.parse::<u16>().map_err(|_| "invalid parameter register")?))
-        } else { (value,None) };
+        let (target, register) = super::parse_register_subject(index, value)?;
         let global = if register.is_some() || target.starts_with("fn:") { None } else {
             index.resolve_global_point(&names,target.strip_prefix("global:").unwrap_or(target))?
         };
-        let function = if global.is_none() { Some(selectors.select(index,target.strip_prefix("fn:").unwrap_or(target))?) } else { None };
+        let function = if global.is_none() {
+            let fn_text = target.strip_prefix("fn:").unwrap_or(target);
+            Some(if target.starts_with("fn:") || register.is_some() {
+                selectors.select_exact_first(index, options.overlay, fn_text)?
+            } else {
+                selectors.select(index, fn_text)?
+            })
+        } else { None };
+        let register = register.map(|sel| {
+            let entry = function.expect("register selector selects a function");
+            super::resolve_register_selector(index, &names, entry, sel, inputs_for(entry))
+        }).transpose()?;
         let forward = options.dep_direction == Some("forward");
         let map = self.adjacency(forward);
         let pointer_bits = super::register_model(&index.header).map(|(_,abi)| abi.pointer_width.bits());

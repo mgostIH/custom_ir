@@ -201,8 +201,13 @@ fn elf_text_aliases_select_the_same_body_live_and_in_both_query_sessions() {
     let mut mcp = Client::start(&["--elf", elf]);
     assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target": alias}), false), &cli);
     let limited = cli_output(&["inspect", "--elf", elf, "--symbol", "first_caller", "--max-functions", "1", "--format", "pseudo"]);
-    assert!(limited.contains("FunctionLimit"), "{limited}");
-    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"first_caller","max_functions":1}), false), &limited);
+    assert!(limited.contains("function-limit site(s)") && limited.contains("--verbose"), "{limited}");
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"first_caller","max_functions":1,"root_only":false}), false), &limited);
+    let limited_root = cli_output(&["inspect", "--elf", elf, "--symbol", "first_caller", "--max-functions", "1", "--root-only", "--format", "pseudo"]);
+    assert!(limited_root.contains("root-only;") && limited_root.contains("distinct external body(ies) not lifted"), "{limited_root}");
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"first_caller","max_functions":1}), false), &limited_root);
+    let limited_verbose = cli_output(&["inspect", "--elf", elf, "--symbol", "first_caller", "--max-functions", "1", "--verbose", "--format", "pseudo"]);
+    assert!(limited_verbose.contains("FunctionLimit"), "{limited_verbose}");
     for invalid in [json!(null), json!(0), json!(u64::MAX)] {
         let request = json!({"name":"decompile_pseudo","arguments":{"target":alias,"max_functions":invalid}});
         assert_eq!(mcp.request("tools/call", request)["error"]["code"], -32602);

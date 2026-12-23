@@ -48,7 +48,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("inspect", "slice_function", "function:target slice-to:seed slice-from:seed view mem2reg format"),
     ("inspect", "specialize_function", "function:target specialize:regs include-initial-data closed-image inline-leaves probe saturate pseudo-strict:strict smt-prune verbose format"),
     ("opt", "opt_ir", "specialize simplify cse saturate probe smt-prune validate format"),
-    ("query", "query_index", "format limit:witness_limit witness-limit all-witnesses by-loss include-local max-depth open-only include-possible selector-breakdown reads-only writes-only offset"),
+    ("query", "query_index", "format limit witness-limit all-witnesses by-loss include-local max-depth open-only exact-only include-possible selector-breakdown reads-only writes-only offset slot vptr width evidence result-offset"),
     ("query", "index_stats", "stats:format top-globals format"),
     ("query", "open_breakdown", "open-breakdown:format by-loss limit:witness_limit witness-limit all-witnesses format"),
     ("query", "query_function", "function:selector format"),
@@ -134,17 +134,18 @@ fn probe_queries(covered: &BTreeMap<&str, BTreeSet<String>>) {
         ("query_layout", "--layout target"), ("query_touches", "--touches target"),
         ("query_index", "--open-breakdown"), ("query_index", "--call-sites target"),
         ("query_index", "--callees target"), ("query_index", "--indirect-sites"),
-        ("query_index", "--indirect-tables"), ("query_index", "--who-touches 0x1000"),
+        ("query_index", "--indirect-tables"), ("query_index", "--table-entries target"),
+        ("query_index", "--field-search +0x0"), ("query_index", "--who-touches 0x1000"),
         ("query_index", "--global-struct 0x1000"), ("query_index", "--xrefs 0x1000"),
         ("query_index", "--call-paths from to"), ("query_index", "--transitive-effects target"),
     ] {
         let accepts = |extra: &str| IndexOptions::peel_query("probe-input",
             query.split_whitespace().chain(extra.split_whitespace()).map(str::to_owned)).is_ok();
         assert!(accepts(""), "invalid query probe: {query}");
-        for extra in ["", "--format text", "--format json", "--limit 1", "--all-witnesses", "--witness-limit 1",
-            "--offset +0x0", "--reads-only", "--writes-only", "--include-possible", "--selector-breakdown",
-            "--by-loss", "--open-only", "--include-local", "--max-depth 1", "--direction backward", "--hops 1",
-            "--effect any"] {
+        for extra in ["", "--format text", "--format json", "--limit 1", "--result-offset 0", "--all-witnesses", "--witness-limit 1",
+            "--offset +0x0", "--slot +0x0", "--vptr +0x0", "--width 4", "--evidence sites", "--reads-only", "--writes-only",
+            "--include-possible", "--selector-breakdown", "--by-loss", "--open-only", "--exact-only", "--include-local",
+            "--max-depth 1", "--direction backward", "--hops 1", "--effect any"] {
             if !accepts(extra) { continue; }
             for flag in query.split_whitespace().chain(extra.split_whitespace()).filter_map(|s| s.strip_prefix("--")) {
                 assert!(covered[tool].contains(flag), "{query}: --{flag} missing from {tool} or its exceptions");
@@ -395,7 +396,8 @@ fn json_diagnostic_advertises_only_working_queries() {
         match flag {
             "--stats" | "--list-functions" | "--open-breakdown" | "--top-globals" | "--indirect-tables" | "--failures" => (),
             "--address" => args.push("0x4010c0"),
-            "--global-struct" | "--who-touches" | "--field-accesses" | "--field-writers" | "--layout" | "--field-deps" => args.push("0x403000"),
+            "--field-search" => args.push("+0x0"),
+            "--global-struct" | "--who-touches" | "--field-accesses" | "--field-writers" | "--layout" | "--field-deps" | "--table-entries" => args.push("0x403000"),
             _ => args.push("decrypt"),
         }
         args.extend(words.filter(|word| *word != "with"));

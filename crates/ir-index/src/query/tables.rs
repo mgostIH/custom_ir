@@ -138,14 +138,14 @@ struct Report {
 // A linked stamp identifies a table, not a target. Read only the exact word
 // of its validated placed prefix, including for mixed host/library sites.
 fn placements<'a>(index: &'a Index, site: &'a IndirectRecord, slot: DispatchSlot)
-    -> impl Iterator<Item = (TableBase, Pc, bool)> + 'a {
+    -> impl Iterator<Item = (TableBase, Pc, bool, Option<CodePtrConditions>, CodePtrConditions)> + 'a {
     let evidence = &site.evidence;
     let writers = evidence.writers.iter().filter(|w| !site.writer_uses_shape_offset()
         && w.stride == 0 && w.count == Some(1) && w.parameter.is_none())
-        .filter_map(move |w| Some((TableBase(slot.table(w.base)?), w.target, false)));
+        .filter_map(move |w| Some((TableBase(slot.table(w.base)?), w.target, false, Some(w.conditions), evidence.conditions)));
     let linked = evidence.linked_table.into_iter().chain(evidence.linked_exports.iter().map(|e| e.stamp.table))
-        .filter_map(move |base| Some((TableBase(base), crate::dispatch::layout(&index.linked_dispatch, base)?.slot(slot.offset)?, true)));
-    writers.chain(linked).filter(move |(_, target, _)| site.targets.binary_search(target).is_ok())
+        .filter_map(move |base| Some((TableBase(base), crate::dispatch::layout(&index.linked_dispatch, base)?.slot(slot.offset)?, true, None, evidence.conditions)));
+    writers.chain(linked).filter(move |(_, target, _, _, _)| site.targets.binary_search(target).is_ok())
 }
 
 fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: usize) -> Report {
@@ -242,7 +242,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
             }
             if let Some(slot) = site.evidence.slot && site.completeness == Completeness::Corroborated {
                 placed.clear();
-                for (base, target, linked) in placements(index, site, slot) {
+                for (base, target, linked, _, _) in placements(index, site, slot) {
                     let Some(word) = base.slot(slot.offset) else { continue };
                     // Remove only this exact projection, never another
                     // independent location or another target at this word.
@@ -386,4 +386,389 @@ fn edge_matches_site(kind: crate::EdgeKind, site: &IndirectRecord) -> bool {
             || (site.evidence.boot_memory.is_some() && matches!(kind, EdgeKind::IndirectTableRun));
     }
     true
+}
+
+/// Exact-base-only label for a table address point. Never assigns a nearest
+/// preceding zero-sized RTTI label to subsequent words.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) struct ExactLabel {
+    pub(super) name: String,
+    pub(super) provenance: &'static str,
+}
+
+pub(super) fn exact_table_labels(index: &Index, names: &Names<'_>, base: u64) -> Vec<ExactLabel> {
+    let mut labels = BTreeSet::new();
+    for obj in index.objects.iter().filter(|o| o.base == base) {
+        let prov = obj.provenance.map_or("object", crate::ObjectProvenance::label);
+        labels.insert(ExactLabel { name: obj.name.clone(), provenance: prov });
+    }
+    if let Some(note) = names.sidecar.and_then(|o| o.global(base))
+        && let Some(name) = &note.name
+    {
+        labels.insert(ExactLabel {
+            name: name.value.clone(),
+            provenance: "overlay",
+        });
+    }
+    labels.into_iter().collect()
+}
+
+/// Relation 1: retained immutable word claim from `Index::slot_inventory`.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct TableWord {
+    pub(super) table: u64,
+    pub(super) slot_index: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) byte_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) word_addr: Option<u64>,
+    pub(super) target: Pc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) target_name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) labels: Vec<ExactLabel>,
+}
+
+/// Relation 2: corroborated site-to-(table, slot, target) placement witness
+/// reusing `placements()` so candidate tables and targets are never cross-producted.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct DispatchPlacement {
+    pub(super) owner: Pc,
+    pub(super) owner_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<Pc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) block: Option<u32>,
+    pub(super) kind: SiteKind,
+    pub(super) table: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) slot_index: Option<u16>,
+    pub(super) slot_offset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) vptr_offset: Option<i64>,
+    pub(super) target: Pc,
+    pub(super) linked: bool,
+    #[serde(skip_serializing_if = "CodePtrConditions::is_empty")]
+    pub(super) writer_conditions: CodePtrConditions,
+    #[serde(skip_serializing_if = "CodePtrConditions::is_empty")]
+    pub(super) site_conditions: CodePtrConditions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) boot_memory: Option<crate::BootMemory>,
+}
+
+/// Relation 3: compatible open dispatch shape (NOT proof of a call edge).
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct OpenSlotSite {
+    pub(super) owner: Pc,
+    pub(super) owner_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<Pc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) block: Option<u32>,
+    pub(super) kind: SiteKind,
+    pub(super) slot_offset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) vptr_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<crate::IndirectReason>,
+}
+
+pub(super) struct FunctionSlotNav {
+    pub(super) table_memberships: Vec<TableWord>,
+    pub(super) corroborated_placements: Vec<DispatchPlacement>,
+    pub(super) compatible_open_sites: Vec<OpenSlotSite>,
+    pub(super) omitted_open_sites: usize,
+}
+
+fn word_geometry(step: Option<u64>, table: u64, slot_index: u16) -> (Option<i64>, Option<u64>) {
+    let Some(bytes) = step else { return (None, None) };
+    let off = u64::from(slot_index).checked_mul(bytes);
+    (
+        off.and_then(|o| i64::try_from(o).ok()),
+        off.and_then(|o| table.checked_add(o)),
+    )
+}
+
+fn collect_placements(index: &Index, names: &Names<'_>) -> BTreeMap<(u64, i64, Pc), Vec<DispatchPlacement>> {
+    let mut out = BTreeMap::<(u64, i64, Pc), Vec<DispatchPlacement>>::new();
+    let step = Index::slot_word_bytes(&index.header);
+    let inventory_indices: BTreeMap<(u64, i64, Pc), u16> = index.slot_inventory().into_iter()
+        .filter_map(|(table, idx, target)| {
+            let (Some(off), _) = word_geometry(step, table, idx) else { return None };
+            Some(((table, off, target), idx))
+        })
+        .collect();
+    let functions = names.callee_view();
+    for function in functions.values() {
+        let owner = function.entry;
+        let owner_name = function.name.clone();
+        for site in function.joined().indirect_sites.iter().flatten() {
+            let Some(slot) = site.evidence.slot else { continue };
+            if site.completeness != Completeness::Corroborated { continue; }
+            let mut seen = BTreeSet::new();
+            for (base, target, linked, writer_conditions, site_conditions) in placements(index, site, slot) {
+                if !seen.insert((base.0, target)) { continue; }
+                let slot_index = if linked {
+                    crate::dispatch::layout(&index.linked_dispatch, base.0).and_then(|t| {
+                        let word_bytes = u64::from(t.bits / 8);
+                        if word_bytes == 0 { return None; }
+                        u64::try_from(slot.offset).ok()
+                            .filter(|off| off.is_multiple_of(word_bytes))
+                            .and_then(|off| u16::try_from(off / word_bytes).ok())
+                    })
+                } else {
+                    inventory_indices.get(&(base.0, slot.offset, target)).copied()
+                };
+                out.entry((base.0, slot.offset, target)).or_default().push(DispatchPlacement {
+                    owner,
+                    owner_name: owner_name.clone(),
+                    source: site.source,
+                    block: site.block,
+                    kind: site.kind,
+                    table: base.0,
+                    slot_index,
+                    slot_offset: slot.offset,
+                    vptr_offset: slot.vptr,
+                    target,
+                    linked,
+                    writer_conditions: writer_conditions.unwrap_or_default(),
+                    site_conditions,
+                    boot_memory: site.evidence.boot_memory,
+                });
+            }
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_unstable_by_key(|p| (p.table, p.slot_offset, p.owner, p.source, p.block, p.kind, p.target, p.linked));
+    }
+    out
+}
+
+pub(super) fn function_slot_nav(
+    index: &Index,
+    names: &Names<'_>,
+    target: Option<Pc>,
+    addr: u64,
+    open_limit: usize,
+    include_open: bool,
+) -> Option<FunctionSlotNav> {
+    let step = Index::slot_word_bytes(&index.header);
+    let functions = names.callee_view();
+    let matches_target = |pc: Pc| target.map_or(pc.1 == addr, |want| pc == want);
+    let mut table_memberships = Vec::new();
+    let mut byte_offsets = BTreeSet::new();
+    let mut has_match = target.is_some();
+    for (table, slot_index, word_target) in index.slot_inventory() {
+        if !matches_target(word_target) { continue; }
+        has_match = true;
+        let (byte_offset, word_addr) = word_geometry(step, table, slot_index);
+        if let Some(off) = byte_offset {
+            byte_offsets.insert(off);
+        }
+        table_memberships.push(TableWord {
+            table,
+            slot_index,
+            byte_offset,
+            word_addr,
+            target: word_target,
+            target_name: functions.get(word_target).map(|f| f.name.clone()),
+            labels: exact_table_labels(index, names, table),
+        });
+    }
+    let all_placements = collect_placements(index, names);
+    let mut corroborated_placements = Vec::new();
+    for (&(_, _, placed_target), hits) in &all_placements {
+        if !matches_target(placed_target) { continue; }
+        has_match = true;
+        for hit in hits {
+            byte_offsets.insert(hit.slot_offset);
+            corroborated_placements.push(hit.clone());
+        }
+    }
+    if !has_match {
+        return None;
+    }
+    corroborated_placements.sort_unstable_by_key(|p| (p.table, p.slot_offset, p.owner, p.source, p.block, p.kind, p.target, p.linked));
+
+    let mut compatible_open_sites = Vec::new();
+    let mut omitted_open_sites = 0;
+    if include_open && !byte_offsets.is_empty() {
+        let mut candidates = Vec::new();
+        for function in functions.values() {
+            for site in function.joined().indirect_sites.iter().flatten() {
+                if site.completeness != Completeness::Open { continue; }
+                let Some(slot) = site.evidence.slot else { continue };
+                if !byte_offsets.contains(&slot.offset) { continue; }
+                candidates.push(OpenSlotSite {
+                    owner: function.entry,
+                    owner_name: function.name.clone(),
+                    source: site.source,
+                    block: site.block,
+                    kind: site.kind,
+                    slot_offset: slot.offset,
+                    vptr_offset: slot.vptr,
+                    reason: site.reason,
+                });
+            }
+        }
+        candidates.sort_unstable_by_key(|s| (s.owner, s.block, s.source, s.kind, s.slot_offset, s.vptr_offset, s.reason));
+        omitted_open_sites = candidates.len().saturating_sub(open_limit);
+        candidates.truncate(open_limit);
+        compatible_open_sites = candidates;
+    }
+    if table_memberships.is_empty() && corroborated_placements.is_empty() && compatible_open_sites.is_empty() && omitted_open_sites == 0 {
+        return None;
+    }
+    Some(FunctionSlotNav {
+        table_memberships,
+        corroborated_placements,
+        compatible_open_sites,
+        omitted_open_sites,
+    })
+}
+
+#[derive(Serialize)]
+struct TableEntryRow {
+    #[serde(flatten)]
+    word: TableWord,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    placements: Vec<DispatchPlacement>,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    omitted_placements: usize,
+}
+
+#[derive(Serialize)]
+struct TableEntriesReport {
+    query: &'static str,
+    selector: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    word_bytes: Option<u64>,
+    total_entries: usize,
+    result_offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    omitted_entries: usize,
+    truncated_presentation: bool,
+    inventory_note: &'static str,
+    entries: Vec<TableEntryRow>,
+}
+
+pub(super) fn write_entries(
+    index: &Index,
+    names: &Names<'_>,
+    selector_text: &str,
+    selector: Selector,
+    opts: super::WitnessOptions,
+    json: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let range = selector.bytes(&index.header.semantic_contract.memory_regions);
+    let step = Index::slot_word_bytes(&index.header);
+    let functions = names.callee_view();
+    let all_placements = collect_placements(index, names);
+    let placement_cap = opts.cap(3);
+    let mut rows = Vec::new();
+    for (table, slot_index, target) in index.slot_inventory() {
+        let (byte_offset, word_addr) = word_geometry(step, table, slot_index);
+        let matches = match selector {
+            Selector::Address(base) | Selector::Human(base, _) => table == base,
+            Selector::Symbol(extent) if extent.1 == 0 => table == extent.0,
+            Selector::Range(..) | Selector::Symbol(_) | Selector::Hardware(_) => range.contains(&u128::from(table))
+                || word_addr.is_some_and(|w| range.contains(&u128::from(w))),
+        };
+        if !matches { continue; }
+        let hits = byte_offset
+            .and_then(|off| all_placements.get(&(table, off, target)))
+            .cloned()
+            .unwrap_or_default();
+        let total_hits = hits.len();
+        let placements: Vec<_> = hits.into_iter().take(placement_cap).collect();
+        let omitted_placements = total_hits.saturating_sub(placements.len());
+        rows.push(TableEntryRow {
+            word: TableWord {
+                table,
+                slot_index,
+                byte_offset,
+                word_addr,
+                target,
+                target_name: functions.get(target).map(|f| f.name.clone()),
+                labels: exact_table_labels(index, names, table),
+            },
+            placements,
+            omitted_placements,
+        });
+    }
+    let total_entries = rows.len();
+    let result_offset = opts.result_offset.unwrap_or(0);
+    let limit = if json { Some(opts.result_limit.unwrap_or(100)) } else { opts.result_limit };
+    let mut entries = if result_offset >= total_entries {
+        Vec::new()
+    } else {
+        let mut sliced = rows.split_off(result_offset);
+        if let Some(cap) = limit { sliced.truncate(cap); }
+        sliced
+    };
+    let end = result_offset.saturating_add(entries.len());
+    let next_offset = (limit != Some(0) && end < total_entries).then_some(end);
+    let omitted_entries = total_entries.saturating_sub(entries.len());
+    let nested_omitted = entries.iter().any(|r| r.omitted_placements != 0);
+    let truncated_presentation = end < total_entries || nested_omitted;
+    let inventory_note = "Retained immutable dispatch-slot inventory only (bounded: max 512 words per archived prefix, max 64 memberships per method). Missing entries do not prove absence; use `search-image --pointer` to scan raw image words. RTTI/symbol labels attach strictly to exact matching table bases.";
+    if json {
+        let report = TableEntriesReport {
+            query: "table-entries",
+            selector: selector_text.to_owned(),
+            word_bytes: step,
+            total_entries,
+            result_offset,
+            limit,
+            next_offset,
+            omitted_entries,
+            truncated_presentation,
+            inventory_note,
+            entries,
+        };
+        crate::display::write_address_json(out, &report)?;
+        return writeln!(out);
+    }
+    writeln!(out, "Table entries for {selector_text:?} ({total_entries} retained word(s)):")?;
+    writeln!(out, "  Note: {inventory_note}")?;
+    let mut last_table = None;
+    for row in entries.drain(..) {
+        let w = &row.word;
+        if last_table != Some(w.table) {
+            last_table = Some(w.table);
+            let linked = crate::dispatch::layout(&index.linked_dispatch, w.table).is_some();
+            write!(out, "  Table {}", names.address(w.table, linked))?;
+            for label in &w.labels {
+                write!(out, " {} [{}]", crate::display::text_token(&label.name), label.provenance)?;
+            }
+            writeln!(out)?;
+        }
+        let target_label = FnName(names, functions.get(w.target), w.target);
+        write!(out, "    slot[{}]", w.slot_index)?;
+        if let Some(off) = w.byte_offset { write!(out, " (+{off:#x})")?; }
+        if let Some(addr) = w.word_addr { write!(out, " word={addr:#x}")?; }
+        writeln!(out, " -> {target_label}")?;
+        for p in &row.placements {
+            let owner = FnName(names, functions.get(p.owner), p.owner);
+            let src = p.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+            write!(out, "      corroborated placement: {owner} at {src}")?;
+            if let Some(bb) = p.block { write!(out, " bb{bb}")?; }
+            write!(out, " ({})", if p.linked { "linked table" } else { "writer" })?;
+            if !p.writer_conditions.is_empty() { write!(out, " [writer: {}]", p.writer_conditions)?; }
+            if !p.site_conditions.is_empty() { write!(out, " [site: {}]", p.site_conditions)?; }
+            if let Some(boot) = p.boot_memory { write!(out, " [boot_memory={boot:?}]")?; }
+            writeln!(out)?;
+        }
+        if row.omitted_placements != 0 {
+            writeln!(out, "      … {} placement(s) omitted (use --all-witnesses)", row.omitted_placements)?;
+        }
+    }
+    if omitted_entries != 0 {
+        writeln!(out, "  … {omitted_entries} table entry(ies) omitted (adjust --limit / --result-offset)")?;
+    }
+    Ok(())
 }

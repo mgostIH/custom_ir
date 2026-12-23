@@ -607,6 +607,100 @@ fn effects_diagnostic(error: &str) -> impl std::fmt::Display + '_ {
 }
 
 /// Render the selected functions (all supplied functions unless report roots were set).
+pub fn write_diagnostics<'a>(
+    out: &mut impl Write,
+    diagnostics: impl IntoIterator<Item = &'a ir_analysis::discover::Diagnostic>,
+    detailed: bool,
+    root_only: bool,
+    prefix: &str,
+) -> io::Result<()> {
+    use ir_analysis::discover::DiagnosticKind;
+    if detailed {
+        for diagnostic in diagnostics {
+            write!(out, "// {prefix}{:?} at {} (function {}", diagnostic.kind,
+                ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;
+            if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
+            writeln!(out, ")")?;
+        }
+        return Ok(());
+    }
+    use std::collections::BTreeSet;
+    #[derive(Default)]
+    struct OwnerCounts {
+        limits: usize,
+        root_refusals: usize,
+        external_targets: BTreeSet<ir_analysis::Pc>,
+        residual: usize,
+        readonly_missing: usize,
+    }
+    let mut grouped = BTreeMap::<ir_analysis::Pc, OwnerCounts>::new();
+    let mut deferred = Vec::new();
+    for diagnostic in diagnostics {
+        let owner = ir_analysis::Pc::from(diagnostic.function);
+        match diagnostic.kind {
+            DiagnosticKind::MachineReturn | DiagnosticKind::MxcsrControlGuard => (),
+            DiagnosticKind::FunctionLimit => {
+                let entry = grouped.entry(owner).or_default();
+                if root_only {
+                    match diagnostic.target.map(ir_analysis::Pc::from) {
+                        Some(target) if target != owner => { entry.external_targets.insert(target); }
+                        Some(_) | None => entry.root_refusals += 1,
+                    }
+                } else {
+                    entry.limits += 1;
+                }
+            }
+            DiagnosticKind::ResidualIndirect => {
+                grouped.entry(owner).or_default().residual += 1;
+            }
+            DiagnosticKind::ReadOnlyBytesUnavailable => {
+                grouped.entry(owner).or_default().readonly_missing += 1;
+            }
+            DiagnosticKind::Unavailable
+            | DiagnosticKind::DecodeFailed(_)
+            | DiagnosticKind::InvalidLift(_)
+            | DiagnosticKind::UnsupportedInstruction
+            | DiagnosticKind::InvalidTarget
+            | DiagnosticKind::BlockLimit
+            | DiagnosticKind::IndirectLimit
+            | DiagnosticKind::IndirectAnalysisLimit
+            | DiagnosticKind::ValueBudgetExceeded
+            | DiagnosticKind::ValueAnalysisFailed(_)
+            | DiagnosticKind::ResolverFailed(_)
+            | DiagnosticKind::ResolverStopped(_)
+            | DiagnosticKind::ObservedGuard
+            | DiagnosticKind::ObservedExternalEntry => deferred.push(diagnostic),
+        }
+    }
+    for (owner, counts) in grouped {
+        let mut parts = Vec::new();
+        if counts.root_refusals != 0 {
+            parts.push(format!("{} root refusal(s) at function limit", counts.root_refusals));
+        }
+        if !counts.external_targets.is_empty() {
+            parts.push(format!("{} distinct external body(ies) not lifted", counts.external_targets.len()));
+        }
+        if counts.limits != 0 {
+            parts.push(format!("{} function-limit site(s)", counts.limits));
+        }
+        if counts.residual != 0 {
+            parts.push(format!("{} residual indirect site(s)", counts.residual));
+        }
+        if counts.readonly_missing != 0 {
+            parts.push(format!("{} readonly-bytes-unavailable site(s)", counts.readonly_missing));
+        }
+        let scope = if root_only { "root-only; " } else { "" };
+        writeln!(out, "// {prefix}Discovery ({owner}): {scope}{} (--verbose for individual sites).", parts.join("; "))?;
+    }
+    for diagnostic in deferred {
+        write!(out, "// {prefix}{:?} at {} (function {}", diagnostic.kind,
+            ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;
+        if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
+        writeln!(out, ")")?;
+    }
+    Ok(())
+}
+
 pub fn render_pseudo(
     out: &mut impl Write,
     input: &Input<'_>,
@@ -669,13 +763,13 @@ pub fn render_pseudo(
         (reads, registers)
     };
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
-    for diagnostic in input.discovery.graph.diagnostics.iter().filter(|d| selected(d.function)
-        && (detailed || !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn | ir_analysis::discover::DiagnosticKind::MxcsrControlGuard))) {
-        write!(out, "// {:?} at {} (function {}", diagnostic.kind,
-            ir_analysis::Pc::from(diagnostic.source), ir_analysis::Pc::from(diagnostic.function))?;
-        if let Some(target) = diagnostic.target { write!(out, ", target {}", ir_analysis::Pc::from(target))?; }
-        writeln!(out, ")")?;
-    }
+    write_diagnostics(
+        out,
+        input.discovery.graph.diagnostics.iter().filter(|d| selected(d.function)),
+        detailed,
+        input.supplements.report_roots.is_some(),
+        "",
+    )?;
     let register_names = std::cell::OnceCell::new();
     for (&entry, body) in input.functions {
         if selected(entry) {
@@ -934,5 +1028,23 @@ fn phase58_4_capabilities_stride_and_site_receipts() -> Result<(), Box<dyn std::
     assert!(!strict.contains("byte-stride:"), "{strict}");
     let summary = proofs[&entry].site_receipts[0].format_summary();
     assert!(summary.contains("receipt@0x80201000/ctx0: source=sat-smt scope=callee_check observer=MipsSignExtended32 completeness=complete validity=valid premises=[none] guard=AlwaysSatisfied termination=Total reads=Empty writes=Preserve original_used=false"), "{summary}");
+    Ok(())
+}
+
+#[test]
+fn compact_diagnostics_count_distinct_bodies_and_root_refusals() -> io::Result<()> {
+    use ir_analysis::discover::{Diagnostic, DiagnosticKind};
+    let owner = Address { context: ir_core::ast::ContextId(0), pc: 0x1000 };
+    let ext = Address { context: ir_core::ast::ContextId(0), pc: 0x2000 };
+    let diags = [
+        Diagnostic { kind: DiagnosticKind::FunctionLimit, function: owner, source: Address { pc: 0x1004, ..owner }, target: Some(ext) },
+        Diagnostic { kind: DiagnosticKind::FunctionLimit, function: owner, source: Address { pc: 0x1008, ..owner }, target: Some(ext) },
+        Diagnostic { kind: DiagnosticKind::FunctionLimit, function: owner, source: owner, target: Some(owner) },
+    ];
+    let mut out = Vec::new();
+    write_diagnostics(&mut out, &diags, false, true, "")?;
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("1 root refusal(s) at function limit"), "{text}");
+    assert!(text.contains("1 distinct external body(ies) not lifted"), "{text}");
     Ok(())
 }

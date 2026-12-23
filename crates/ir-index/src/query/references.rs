@@ -25,6 +25,17 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StrideGeometry {
+    #[default]
+    None,
+    Singleton,
+    Bounded,
+    BoundedWrapping,
+    Unbounded,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Reference {
     addr: u64,
@@ -34,6 +45,8 @@ struct Reference {
     stride: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bounds: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "is_no_stride")]
+    geometry: StrideGeometry,
     #[serde(skip_serializing_if = "Option::is_none")]
     block: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,13 +61,21 @@ struct Reference {
     guarded: bool,
 }
 
+fn is_no_stride(geometry: &StrideGeometry) -> bool {
+    *geometry == StrideGeometry::None
+}
+
 impl Reference {
     fn possible_strided(self) -> bool {
-        self.stride.is_some() && self.bounds.is_none()
+        matches!(self.geometry, StrideGeometry::BoundedWrapping | StrideGeometry::Unbounded)
+    }
+
+    fn bounded_strided(self) -> bool {
+        self.geometry == StrideGeometry::Bounded
     }
 
     fn exact(self) -> bool {
-        !self.possible_strided() && match self.kind {
+        matches!(self.geometry, StrideGeometry::None | StrideGeometry::Singleton) && match self.kind {
             Kind::Read | Kind::Write | Kind::Operand | Kind::CallArgument
             | Kind::ImportTarget | Kind::CallTarget | Kind::ObservedCall => true,
             Kind::IndirectCallTarget => self.confidence == Some("exhaustive"),
@@ -67,7 +88,7 @@ impl Reference {
     }
 
     fn new(addr: u64, source: Option<Pc>, kind: Kind) -> Self {
-        Self { addr, source, kind, stride: None, bounds: None, block: None, confidence: None, edge_kind: None, conditions: None, places: 0, guarded: false }
+        Self { addr, source, kind, stride: None, bounds: None, geometry: StrideGeometry::None, block: None, confidence: None, edge_kind: None, conditions: None, places: 0, guarded: false }
     }
 
     fn call(owner: &PublishedSummary, edge: &crate::CallEdge, import: bool) -> Option<Self> {
@@ -158,8 +179,18 @@ fn accesses(row: &PublishedSummary, point: Option<u64>) -> impl Iterator<Item = 
             };
             if !hit { return None; }
         }
+        let geometry = if access.stride == 0 {
+            StrideGeometry::None
+        } else {
+            match access.bounds {
+                Some((lo, hi)) if lo == hi => StrideGeometry::Singleton,
+                Some(_) if form.progression(access).is_some() => StrideGeometry::Bounded,
+                Some(_) => StrideGeometry::BoundedWrapping,
+                None => StrideGeometry::Unbounded,
+            }
+        };
         let kind = if access.write { Kind::Write } else { Kind::Read };
-        Some(Reference { stride: (access.stride != 0).then_some(access.stride), bounds: access.bounds,
+        Some(Reference { stride: (access.stride != 0).then_some(access.stride), bounds: access.bounds, geometry,
             places: access.places, guarded: access.guarded,
             ..Reference::new(addr, access.source, kind) })
     })
@@ -188,7 +219,7 @@ fn import_targets<'a>(row: &'a PublishedSummary, imports: &'a BTreeSet<u64>) -> 
 }
 
 fn write_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
+    crate::display::write_address_json(&mut *out, value).map_err(io::Error::other)?;
     writeln!(out)
 }
 
@@ -252,12 +283,18 @@ impl Index {
         // Limit before attaching presentation metadata or sorting by rank.
         let mut remaining = witnesses.cap(5);
         let mut omitted = 0usize;
+        let mut omitted_non_exact = 0usize;
         let rows = rows.filter(|(_, reference)| {
+            if witnesses.exact_only && !reference.exact() {
+                omitted_non_exact += 1;
+                return false;
+            }
             if !reference.possible_strided() { return true; }
             if remaining == 0 { omitted += 1; return false; }
             remaining -= 1;
             true
         });
+        let slot_nav = super::tables::function_slot_nav(self, names, target, addr, witnesses.cap(5), !witnesses.exact_only);
         #[derive(Serialize)]
         struct Row<'a> {
             function: Pc, function_name: &'a str,
@@ -275,7 +312,23 @@ impl Index {
             references.sort_unstable_by_key(|row| (row.reference.rank(), row.function, row.reference));
             let mut result = serde_json::json!({"address": addr, "references": references,
                 "truncated_functions": truncated_functions, "call_args_truncated_functions": call_args_truncated_functions});
+            if witnesses.exact_only { result["exact_only"] = true.into(); }
+            if omitted_non_exact != 0 { result["omitted_non_exact"] = omitted_non_exact.into(); }
             if omitted != 0 { result["omitted_possible_strided"] = omitted.into(); }
+            if let Some(nav) = &slot_nav {
+                if !nav.table_memberships.is_empty() {
+                    result["table_memberships"] = serde_json::to_value(&nav.table_memberships).unwrap_or_default();
+                }
+                if !nav.corroborated_placements.is_empty() {
+                    result["corroborated_placements"] = serde_json::to_value(&nav.corroborated_placements).unwrap_or_default();
+                }
+                if !nav.compatible_open_sites.is_empty() {
+                    result["compatible_open_sites"] = serde_json::to_value(&nav.compatible_open_sites).unwrap_or_default();
+                }
+                if nav.omitted_open_sites != 0 {
+                    result["omitted_compatible_open_sites"] = nav.omitted_open_sites.into();
+                }
+            }
             if let Some(overlay) = names.sidecar {
                 if let Some(note) = overlay.global(addr) { result["overlay_global"] = serde_json::json!(note); }
                 if let Some(note) = target.and_then(|pc| overlay.function(pc)) { result["overlay_target"] = serde_json::json!(note); }
@@ -286,22 +339,88 @@ impl Index {
         if let Some(global) = names.sidecar.and_then(|o| o.global(addr))
             && let Some(name) = &global.name { write!(out, " [overlay:{}] {}", name.provenance, name.value)?; }
         writeln!(out, ":")?;
-        let mut render = |f: &PublishedSummary, reference: Reference| {
+        let render = |out: &mut dyn Write, f: &PublishedSummary, reference: Reference| {
             writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))
         };
+        let mut bounded = Vec::new();
         let mut other = Vec::new();
         let mut possible = Vec::new();
         for (f, reference) in rows {
             match reference.rank() {
-                0 => render(f, reference)?,
+                0 => render(out, f, reference)?,
+                1 if reference.bounded_strided() => bounded.push((f, reference)),
                 1 => other.push((f, reference)),
                 _ => possible.push((f, reference)),
             }
         }
-        for (f, reference) in other { render(f, reference)?; }
-        for (f, reference) in possible { render(f, reference)?; }
+        if !bounded.is_empty() {
+            writeln!(out, "Bounded strided references (non-wrapping, non-singleton):")?;
+            for (f, reference) in bounded { render(out, f, reference)?; }
+        }
+        for (f, reference) in other { render(out, f, reference)?; }
+        if !possible.is_empty() {
+            writeln!(out, "Possible strided overlaps (wrapping or unbounded):")?;
+            for (f, reference) in possible { render(out, f, reference)?; }
+        }
+        if omitted_non_exact != 0 {
+            writeln!(out, "  ({omitted_non_exact} non-exact reference(s) omitted by --exact-only)")?;
+        }
         if omitted != 0 {
-            writeln!(out, "  ... plus {omitted} possible unbounded strided overlaps (pass --all-witnesses to list all)")?;
+            writeln!(out, "  ... plus {omitted} possible wrapping/unbounded strided overlaps (pass --all-witnesses to list all)")?;
+        }
+        if let Some(nav) = slot_nav {
+            if !nav.table_memberships.is_empty() {
+                writeln!(out, "Retained dispatch-table memberships (immutable word claims, exact-base labels only):")?;
+                for m in &nav.table_memberships {
+                    let linked = crate::dispatch::layout(&self.linked_dispatch, m.table).is_some();
+                    write!(out, "  table={} slot[{}]", names.address(m.table, linked), m.slot_index)?;
+                    if let Some(off) = m.byte_offset { write!(out, " ({})", Offset(off.into()))?; }
+                    if let Some(word) = m.word_addr { write!(out, " word={word:#x}")?; }
+                    write!(out, " -> {}", names.pc(m.target, linked))?;
+                    for label in &m.labels {
+                        write!(out, " {} [{}]", crate::display::text_token(&label.name), label.provenance)?;
+                    }
+                    writeln!(out)?;
+                }
+            }
+            if !nav.corroborated_placements.is_empty() {
+                writeln!(out, "Corroborated dispatch placements (site witnesses, not exhaustive):")?;
+                for p in &nav.corroborated_placements {
+                    let owner = FnName(names, functions.get(p.owner), p.owner);
+                    let src = p.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+                    write!(out, "  {owner} at {src}")?;
+                    if let Some(bb) = p.block { write!(out, " bb{bb}")?; }
+                    write!(out, " -> {} via table={}", names.pc(p.target, p.linked), names.address(p.table, p.linked))?;
+                    if let Some(idx) = p.slot_index { write!(out, " slot[{idx}]")?; }
+                    write!(out, " ({}) ({})", Offset(p.slot_offset.into()),
+                        if p.linked { "linked table" } else { "writer" })?;
+                    if !p.writer_conditions.is_empty() { write!(out, " [writer: {}]", p.writer_conditions)?; }
+                    if !p.site_conditions.is_empty() { write!(out, " [site: {}]", p.site_conditions)?; }
+                    if let Some(boot) = p.boot_memory { write!(out, " [boot_memory={boot:?}]")?; }
+                    writeln!(out)?;
+                }
+            }
+            if !nav.compatible_open_sites.is_empty() {
+                writeln!(out, "Compatible open dispatch sites (matching slot geometry ONLY; NOT proof of a call to this function):")?;
+                for s in &nav.compatible_open_sites {
+                    let owner = FnName(names, functions.get(s.owner), s.owner);
+                    let src = s.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
+                    write!(out, "  {owner} at {src}")?;
+                    if let Some(bb) = s.block { write!(out, " bb{bb}")?; }
+                    write!(out, " slot={}", Offset(s.slot_offset.into()))?;
+                    if let Some(vptr) = s.vptr_offset { write!(out, " vptr={}", Offset(vptr.into()))?; }
+                    if let Some(reason) = &s.reason { write!(out, " reason={reason}")?; }
+                    writeln!(out)?;
+                }
+            }
+            if nav.omitted_open_sites != 0 {
+                let heading = if nav.compatible_open_sites.is_empty() {
+                    "Compatible open dispatch sites (matching slot geometry ONLY; NOT proof of a call to this function): "
+                } else {
+                    "  ... plus "
+                };
+                writeln!(out, "{heading}{} compatible open site(s) (pass --all-witnesses to list all)", nav.omitted_open_sites)?;
+            }
         }
         if truncated_functions != 0 { writeln!(out, "  Incomplete: {truncated_functions} functions omitted additional address operands.")?; }
         if call_args_truncated_functions != 0 {
@@ -504,11 +623,14 @@ mod tests {
             fixture
         }], ..Default::default() };
         let canonical = xrefs(&index, "ffffffff80000100");
-        assert_eq!(canonical["address"], signed);
+        assert_eq!(canonical["address"], format!("{signed:#x}"));
         assert!(canonical["references"].as_array().expect("references").iter().any(|r| r["possible_strided"] == true));
         assert_eq!(xrefs(&index, "80000100"), canonical);
         let point = |index: &Index, text: &str| {
-            let address = xrefs(index, text)["address"].as_u64().expect("resolved reference");
+            let value = &xrefs(index, text)["address"];
+            let address = value.as_u64()
+                .or_else(|| value.as_str().and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok()))
+                .expect("resolved reference");
             for option in ["--who-touches", "--global-struct"] {
                 let mut out = Vec::new();
                 index.query(option, Some(text), &mut out).expect("data query");
@@ -593,7 +715,7 @@ mod tests {
             session.query_json("--call-sites", Some(spelling), &mut out)?;
             let report: serde_json::Value = serde_json::from_slice(&out)?;
             assert_eq!(report["target"], serde_json::json!(raw));
-            assert_eq!(report["call_sites"][0]["call_pc"], serde_json::json!(body));
+            assert_eq!(report["call_sites"][0]["call_pc"], serde_json::json!([0, format!("{:#x}", body.1)]));
         }
         Ok(())
     }
@@ -700,16 +822,16 @@ mod tests {
     }
 
     #[test]
-    fn xrefs_keep_exact_and_bound_only_unbounded_overlaps_in_both_formats() -> Result<(), String> {
-        let access = |pc, bounds| crate::Access {
+    fn xrefs_separate_exact_bounded_and_capped_wrapping_or_unbounded_overlaps() -> Result<(), String> {
+        let access = |pc, stride, bounds| crate::Access {
             base: 0x2000, width: 32, address_bits: 32,
-            source: Some(Pc(0, pc)), stride: 4, bounds, ..Default::default()
+            source: Some(Pc(0, pc)), stride, bounds, ..Default::default()
         };
         let early = {
             let mut fixture = PublishedSummary::fixture();
             fixture.edit_identity().entry = Pc(0, 0x1000);
             fixture.edit_identity().name = "noise".into();
-            fixture.edit_local().accesses = (0..7).map(|i| access(0x1000 + i * 4, None)).collect();
+            fixture.edit_local().accesses = (0..7).map(|i| access(0x1000 + i * 4, 4, None)).collect();
             fixture
         };
         let late = {
@@ -717,31 +839,69 @@ mod tests {
             fixture.edit_identity().entry = Pc(0, 0x1800);
             fixture.edit_identity().name = "caller".into();
             fixture.edit_joined().calls = vec![call(0x2000, 0x1804, EdgeKind::Direct)];
-            fixture.edit_local().accesses = vec![access(0x1808, Some((0, 2)))];
+            fixture.edit_local().accesses = vec![
+                access(0x1808, 4, Some((0, 2))),
+                access(0x180c, 4, Some((0, 0))),
+            ];
             fixture
         };
         let index = Index { functions: vec![early, late], ..Default::default() };
         for (limit, all, kept) in [(None, false, 5), (Some(0), false, 0), (Some(2), false, 2), (None, true, 7)] {
-            let render = |json| {
+            let render = |json, exact_only| {
                 let mut out = Vec::new();
                 let options = super::super::QueryOptions { json,
-                    witnesses: super::super::WitnessOptions { all, limit, ..Default::default() }, ..Default::default()
+                    witnesses: super::super::WitnessOptions { all, limit, exact_only, ..Default::default() }, ..Default::default()
                 };
                 index.query_with_options("--xrefs", Some("0x2000"), &mut out, None, None, options)?;
                 String::from_utf8(out).map_err(|e| e.to_string())
             };
-            let text = render(false)?;
-            let before = text.split("index=unbounded").next().expect("prefix");
-            assert!(before.contains("call target") && before.contains("index=0..=2"), "{text}");
+            let text = render(false, false)?;
+            let before_bounded = text.split("Bounded strided references").next().expect("prefix");
+            assert!(before_bounded.contains("call target") && before_bounded.contains("index=0..=0"), "{text}");
+            let before_possible = text.split("Possible strided overlaps").next().expect("prefix");
+            assert!(before_possible.contains("index=0..=2"), "{text}");
             assert_eq!(text.matches("index=unbounded").count(), kept);
-            assert_eq!(text.contains(&format!("plus {} possible unbounded strided overlaps", 7 - kept)), !all);
-            let json: serde_json::Value = serde_json::from_str(&render(true)?).expect("xref report");
+            assert_eq!(text.contains(&format!("plus {} possible wrapping/unbounded strided overlaps", 7 - kept)), !all);
+            let json: serde_json::Value = serde_json::from_str(&render(true, false)?).expect("xref report");
             let rows = json["references"].as_array().expect("references");
-            assert_eq!(rows.len(), 2 + kept);
+            assert_eq!(rows.len(), 3 + kept);
             assert!(rows[..2].iter().all(|row| row["exact"] == true && row["possible_strided"] == false));
-            assert!(rows[2..].iter().all(|row| row["exact"] == false && row["possible_strided"] == true));
+            assert!(rows[2]["exact"] == false && rows[2]["possible_strided"] == false && rows[2]["geometry"] == "bounded");
+            assert!(rows[3..].iter().all(|row| row["exact"] == false && row["possible_strided"] == true));
             assert_eq!(json["omitted_possible_strided"].as_u64().unwrap_or_default(), (7 - kept) as u64);
+
+            let exact_json: serde_json::Value = serde_json::from_str(&render(true, true)?).expect("exact xref report");
+            let exact_rows = exact_json["references"].as_array().expect("exact references");
+            assert_eq!(exact_rows.len(), 2);
+            assert_eq!(exact_json["omitted_non_exact"].as_u64(), Some(8));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn xrefs_classify_wrapping_large_and_negative_strides() -> Result<(), String> {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0, 0x1000);
+        fixture.edit_identity().name = "strider".into();
+        fixture.edit_local().accesses = vec![
+            crate::Access { base: 0xffff_ff00, width: 32, address_bits: 32, source: Some(Pc(0, 0x1000)), stride: 4, bounds: Some((0, 0x1000)), ..Default::default() },
+            crate::Access { base: 0x1000, width: 32, address_bits: 32, source: Some(Pc(0, 0x1004)), stride: 4, bounds: Some((0, 0x10000)), ..Default::default() },
+            crate::Access { base: 0x2008, width: 32, address_bits: 32, source: Some(Pc(0, 0x1008)), stride: -4, bounds: Some((0, 4)), ..Default::default() },
+            crate::Access { base: 0x2004, width: 32, address_bits: 32, source: Some(Pc(0, 0x100c)), stride: -4, bounds: Some((1, 1)), ..Default::default() },
+        ];
+        let index = Index { functions: vec![fixture], ..Default::default() };
+        let mut out = Vec::new();
+        index.query_with_options("--xrefs", Some("0x2000"), &mut out, None, None,
+            super::super::QueryOptions { json: true, ..Default::default() })?;
+        let json: serde_json::Value = serde_json::from_slice(&out).expect("json");
+        let rows = json["references"].as_array().expect("rows");
+        assert_eq!(rows.len(), 4, "{json}");
+        assert_eq!(rows[0]["geometry"], "singleton");
+        assert_eq!(rows[0]["exact"], true);
+        assert_eq!(rows[1]["geometry"], "bounded");
+        assert_eq!(rows[2]["geometry"], "bounded");
+        assert_eq!(rows[3]["geometry"], "bounded_wrapping");
+        assert_eq!(rows[3]["possible_strided"], true);
         Ok(())
     }
 

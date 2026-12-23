@@ -45,6 +45,15 @@ enum Backing {
 }
 
 impl WorkspaceSession {
+    #[cfg(test)]
+    pub(crate) fn from_index(index: Index) -> Self {
+        let (selectors, ordinals) = Selectors::build(&index);
+        Self {
+            backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None },
+            atlas: None,
+            dependencies: None,
+        }
+    }
     /// Open the archival index in memory. Accepts the same input as [`Index::read`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();

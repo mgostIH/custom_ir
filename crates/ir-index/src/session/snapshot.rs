@@ -315,11 +315,37 @@ impl Snapshot {
 
     pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
         let target = value.strip_prefix("fn:").unwrap_or(value);
-        let target = target.rsplit_once(":r").map_or(target, |(pc, _)| pc);
+        let (target, _) = crate::query::split_register_suffix(target);
         // QIDX's function directory cannot disambiguate a short pointer
         // from a native data coordinate observed only in a function body.
-        let (index, selectors, dependencies) = self.selection(target, self.index.needs_data_evidence(value))?;
-        let roots = dependencies.roots(index, selectors, value, options)?;
+        let needs_data = self.index.needs_data_evidence(value);
+        let reg_slot = {
+            let (index, selectors, _) = self.selection(target, needs_data)?;
+            let (subj, reg_sel) = crate::query::parse_register_subject(index, value)?;
+            if reg_sel.is_some() {
+                let entry = selectors.select_exact_first(index, options.overlay, subj.strip_prefix("fn:").unwrap_or(subj))?;
+                selectors.body_slot(entry)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = reg_slot {
+            self.decode(slot).map_err(|e| e.to_string())?;
+        }
+        let index = if needs_data || self.selectors.needs_call_evidence(&self.index, target) {
+            self.full.as_ref().expect("loaded full index")
+        } else {
+            &self.index
+        };
+        let selectors = &self.selectors;
+        let dependencies = &self.dependencies;
+        let decoded = &self.decoded;
+        let roots = dependencies.roots_with_inputs(index, selectors, value, options, |entry| {
+            selectors.body_slot(entry)
+                .and_then(|slot| decoded.get(&slot))
+                .or_else(|| index.functions.iter().find(|f| f.entry == entry))
+                .map(|f| f.local().inputs.as_slice())
+        })?;
         for slot in roots.root_slots() { self.decode(slot).map_err(|e| e.to_string())?; }
         let plan = self.dependencies.expand(&self.index, roots, options, |i| &self.decoded[&i])?;
         for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }

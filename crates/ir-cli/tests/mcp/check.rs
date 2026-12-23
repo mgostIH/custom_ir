@@ -412,7 +412,8 @@ fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
         let mut mcp = Client::start(&["--elf",elf,"--index",index]);
         for tool in ["decompile_pseudo", "export_ir"] {
             let body = mcp.tool(tool, json!({"target":"masked_result","assume_default_mxcsr":request_mxcsr}), true);
-            assert!(output(&body).contains("another loader model, load base, or analysis contract"), "{body}");
+            let text = output(&body);
+            assert!(text.contains("Index contract mismatch:") && text.contains("assume_default_mxcsr"), "{body}");
         }
         mcp.finish();
     }

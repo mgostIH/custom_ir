@@ -110,13 +110,14 @@ macro_rules! query_usage {
         --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
         --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
         --callers TARGET | --callees TARGET | --function TARGET | --address PC | --symbol NAME\n      \
-        --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
+        --xrefs TARGET [--exact-only] | --refs-from FUNC | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
+        --field-search +0xN [--width BITS] [--reads-only|--writes-only] [--evidence all|sites|shapes] [--limit N] [--result-offset N]\n      \
         --field-deps TARGET [--offset +0xN] [--direction backward|forward]\n        \
             [--effect decrease|increase|zero|any] [--hops N]  Payload dependencies (1 hop by default, max 16)\n      \
             Offset matches by unbounded modular arithmetic are listed separately from exact and bounded starts.\n      \
-        --layout SELECTOR          Observed fields of a global, table, or function (optional :rN input)\n      \
+        --layout SELECTOR          Observed fields of a global, table, or function (optional :rN or :rcx input)\n      \
         --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
         LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
         TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
@@ -131,10 +132,12 @@ macro_rules! query_usage {
         --find PATTERN             Case-insensitive substring over raw and demangled function names and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
         --indirect-tables [SELECTOR] Located tables/fields and corroborated dispatch slots (table base or slot address)\n    \
-        --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
+        --table-entries TABLE      Retained dispatch-slot entries for a table base or range (exact-base RTTI/symbols only)\n    \
+        --indirect-sites [TARGET] [--open-only] [--slot +0xN] [--vptr +0xM] [--limit N] [--result-offset N]\n    \
         --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
         --by-loss                   Group --open-breakdown by transfer, frontier and budget\n    \
-        --limit N                  Alias for --witness-limit N only with --open-breakdown\n    \
+        --limit N                  Result limit for --indirect-sites, --table-entries, --field-search, or alias for --witness-limit with --open-breakdown\n    \
+        --result-offset N          Pagination start offset for --indirect-sites, --table-entries, and --field-search\n    \
         --witness-limit N          Cap examples (0 suppresses them); default 3 for --who-touches, --global-struct,\n                               \
         --indirect-sites and --indirect-tables; 5 for --call-paths, --open-breakdown and --xrefs\n                               \
         (possible unbounded overlaps only); 12 for --transitive-effects\n    \
@@ -347,6 +350,17 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
                 options.queries.push(("--field-accesses".into(), Some(selector)));
             }
+            QueryRequest::FieldSearch { offset, width, reads_only, writes_only, evidence, limit, result_offset } => {
+                options.witnesses.offset = Some(service::query_offset(&offset)?);
+                options.witnesses.field_width = width.map(service::check_width).transpose()?;
+                options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
+                if let Some(ev) = evidence.as_deref() {
+                    options.witnesses.field_evidence = crate::query::FieldEvidence::parse(ev)?;
+                }
+                options.witnesses.result_limit = limit;
+                options.witnesses.result_offset = result_offset;
+                options.queries.push(("--field-search".into(), Some(offset)));
+            }
             QueryRequest::Layout { selector } => {
                 options.queries.push(("--layout".into(), Some(check_selector("--layout", &selector)?)));
             }
@@ -386,16 +400,27 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
-            QueryRequest::IndirectSites { selector, open_only, witness_limit } => {
+            QueryRequest::IndirectSites { selector, open_only, slot, vptr, limit, result_offset, witness_limit } => {
                 if let Some(s) = &selector { service::query_value("--indirect-sites", s)?; }
                 options.queries.push(("--indirect-sites".into(), selector));
                 options.witnesses.open_only = open_only;
+                options.witnesses.slot = slot.as_deref().map(|s| service::signed_displacement("--slot", s)).transpose()?;
+                options.witnesses.vptr = vptr.as_deref().map(|v| service::signed_displacement("--vptr", v)).transpose()?;
+                options.witnesses.result_limit = limit;
+                options.witnesses.result_offset = result_offset;
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
             QueryRequest::IndirectTables { selector, witness_limit } => {
                 if let Some(s) = &selector { service::query_value("--indirect-tables", s)?; }
                 options.queries.push(("--indirect-tables".into(), selector));
+                options.witnesses.limit = witness_limit;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+            }
+            QueryRequest::TableEntries { selector, limit, result_offset, witness_limit } => {
+                options.queries.push(("--table-entries".into(), Some(check_selector("--table-entries", &selector)?)));
+                options.witnesses.result_limit = limit;
+                options.witnesses.result_offset = result_offset;
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
@@ -451,8 +476,9 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
-            QueryRequest::Xrefs { selector, witness_limit } => {
+            QueryRequest::Xrefs { selector, exact_only, witness_limit } => {
                 options.queries.push(("--xrefs".into(), Some(check_selector("--xrefs", &selector)?)));
+                options.witnesses.exact_only = exact_only;
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
@@ -604,6 +630,44 @@ impl IndexOptions {
                 "--stats" | "--failures" | "--unknown-causes" | "--list-functions" | "--open-breakdown" =>
                     result.queries.push((flag.into(), None)),
                 "--open-only" => result.witnesses.open_only = true,
+                "--exact-only" => result.witnesses.exact_only = true,
+                "--slot" => {
+                    let slot = service::signed_displacement("--slot", value()?.to_str().unwrap_or_default())?;
+                    if result.witnesses.slot.replace(slot).is_some() { return Err("repeated --slot".into()); }
+                }
+                "--vptr" => {
+                    let vptr = service::signed_displacement("--vptr", value()?.to_str().unwrap_or_default())?;
+                    if result.witnesses.vptr.replace(vptr).is_some() { return Err("repeated --vptr".into()); }
+                }
+                "--width" => {
+                    let bits = value()?.to_str().and_then(|s| s.parse::<u16>().ok())
+                        .ok_or("--width expects a positive bit width such as 8, 16, 32, or 64")?;
+                    let width = service::check_width(bits)?;
+                    if result.witnesses.field_width.replace(width).is_some() { return Err("repeated --width".into()); }
+                }
+                "--evidence" => {
+                    let ev = crate::query::FieldEvidence::parse(value()?.to_str().unwrap_or_default())?;
+                    result.witnesses.field_evidence = ev;
+                }
+                "--result-offset" => {
+                    let ro = value()?.to_str().and_then(|s| s.parse::<usize>().ok())
+                        .ok_or("--result-offset expects a nonnegative decimal offset")?;
+                    if result.witnesses.result_offset.replace(ro).is_some() {
+                        return Err("repeated --result-offset".into());
+                    }
+                }
+                "--field-search" => {
+                    let raw = value()?.into_string().map_err(|_| "--field-search requires UTF-8")?;
+                    let offset = service::query_offset(&raw)?;
+                    if result.witnesses.offset.replace(offset).is_some() {
+                        return Err("repeated --field-search / --offset".into());
+                    }
+                    result.queries.push((flag.into(), Some(raw)));
+                }
+                "--table-entries" => {
+                    let target = value()?.into_string().map_err(|_| "--table-entries requires UTF-8")?;
+                    result.queries.push((flag.into(), Some(target)));
+                }
                 "--indirect-tables" | "--indirect-sites" => {
                     let selector = if args.peek().is_some_and(|next| !next.to_string_lossy().starts_with('-')) {
                         Some(args.next().expect("peeked selector").into_string().map_err(|_| format!("{flag} requires UTF-8"))?)
@@ -695,14 +759,20 @@ impl IndexOptions {
                         direction == Direction::Writes || previous == Direction::Writes,
                     )?;
                 }
-                "--witness-limit" | "--limit" => {
-                    let spelling = if flag == "--limit" { "--limit" } else { "--witness-limit" };
-                    if let Some(first) = limit_flag.replace(spelling) {
-                        return Err(if first == flag { format!("repeated {flag}") }
-                            else { "--limit and --witness-limit specify the same cap; choose one".into() });
+                "--limit" => {
+                    let parsed = value()?.to_str().and_then(|s| s.parse().ok())
+                        .ok_or("--limit expects a nonnegative decimal limit")?;
+                    if result.witnesses.result_limit.replace(parsed).is_some() {
+                        return Err("repeated --limit".into());
                     }
-                    result.witnesses.limit = Some(value()?.to_str().and_then(|s| s.parse().ok())
-                        .ok_or_else(|| format!("{flag} expects a nonnegative decimal limit"))?);
+                }
+                "--witness-limit" => {
+                    let parsed = value()?.to_str().and_then(|s| s.parse().ok())
+                        .ok_or("--witness-limit expects a nonnegative decimal limit")?;
+                    if result.witnesses.limit.replace(parsed).is_some() {
+                        return Err("repeated --witness-limit".into());
+                    }
+                    limit_flag = Some("--witness-limit");
                 }
                 "--offset" => {
                     let offset = service::query_offset(value()?.to_str().unwrap_or_default())?;
@@ -804,6 +874,14 @@ impl IndexOptions {
                 .unwrap_or_default();
             return Err(format!("index queries require --query-index FILE{hint}"));
         }
+        if result.queries.iter().any(|(f, _)| f == "--open-breakdown")
+            && let Some(parsed) = result.witnesses.result_limit.take()
+        {
+            if result.witnesses.limit.replace(parsed).is_some() {
+                return Err("--limit and --witness-limit specify the same cap; choose one".into());
+            }
+            limit_flag = Some("--limit");
+        }
         result.validate_query_filters(limit_flag)?;
         Ok((result, rest))
     }
@@ -826,6 +904,24 @@ impl IndexOptions {
         }
         let globals = has("--who-touches") || has("--global-struct");
         if self.witnesses.open_only && !has("--indirect-sites") { return Err("--open-only requires --indirect-sites".into()); }
+        if self.witnesses.exact_only && !has("--xrefs") { return Err("--exact-only requires --xrefs".into()); }
+        if (self.witnesses.slot.is_some() || self.witnesses.vptr.is_some()) && !has("--indirect-sites") {
+            return Err("--slot and --vptr require --indirect-sites".into());
+        }
+        let field_search = has("--field-search");
+        if (self.witnesses.field_width.is_some() || self.witnesses.field_evidence != crate::query::FieldEvidence::All) && !field_search {
+            return Err("--width and --evidence require --field-search".into());
+        }
+        let paged = has("--indirect-sites") || has("--table-entries") || field_search;
+        if self.witnesses.result_offset.is_some() && !paged {
+            return Err("--result-offset requires --indirect-sites, --table-entries, or --field-search".into());
+        }
+        if self.witnesses.result_limit.is_some() && !paged {
+            return Err(format!(
+                "--limit requires --open-breakdown, --indirect-sites, --table-entries, or --field-search; {}",
+                self.limit_hint()
+            ));
+        }
         if self.max_depth.is_some() && !(has("--transitive-effects") || has("--call-paths")) {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
@@ -841,13 +937,13 @@ impl IndexOptions {
         }
         if !has("--open-breakdown") {
             if self.witnesses.by_loss { return Err("--by-loss requires --open-breakdown".into()); }
-            if limit_flag == Some("--limit") {
-                return Err(format!("--limit requires --open-breakdown; {}", self.limit_hint()));
+            if self.witnesses.result_limit.is_some() && !paged {
+                return Err(format!("--limit requires --open-breakdown, --indirect-sites, --table-entries, or --field-search; {}", self.limit_hint()));
             }
         }
         if !globals && (self.witnesses.include_possible || self.witnesses.selector_breakdown
-            || !has("--field-accesses") && (self.witnesses.direction != Direction::Any || !deps && self.witnesses.offset.is_some())) {
-            return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses".into());
+            || !has("--field-accesses") && !field_search && (self.witnesses.direction != Direction::Any || !deps && self.witnesses.offset.is_some())) {
+            return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses and --field-search".into());
         }
         if self.witnesses.all && let Some(flag) = limit_flag {
             return Err(format!("--all-witnesses and {flag} are mutually exclusive"));

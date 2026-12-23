@@ -174,9 +174,13 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         writeln!(out, "// inline_leaves={}; inlined_calls={}; pruned_reads={}; forwarded_slots={}",
             query.inline_leaves, stats.inlined_calls, stats.pruned_reads, stats.forwarded_slots).map_err(io_error)?;
         if query.probe || query.saturate { crate::opt::write_probe(out, probe).map_err(io_error)?; }
-        for issue in discovery.graph.diagnostics.iter().filter(|d| d.function == entry) {
-            writeln!(out, "// before specialization: {:?} at {:#x}/ctx{}", issue.kind, issue.source.pc, issue.source.context.0).map_err(io_error)?;
-        }
+        ir_report::pseudo::write_diagnostics(
+            out,
+            discovery.graph.diagnostics.iter().filter(|d| d.function == entry),
+            verbose || strict,
+            true,
+            "before specialization: ",
+        ).map_err(io_error)?;
         if matches!(format, Format::Text | Format::Ir) {
             crate::emit::replay_sites(out, &residual.function, &residual.provenance).map_err(io_error)?;
             writeln!(out, "{}", residual.function).map_err(io_error)?;

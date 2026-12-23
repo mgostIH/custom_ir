@@ -259,6 +259,7 @@ pub(crate) fn analyze_frame_registers(
     analyze_frame_registers_inner(f, None, image, abi, entry_arg, frame, calls, spills)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_frame_registers_cfg(
     f: &Function,
     cfg: ir_core::verified::VerifiedCfg<'_>,

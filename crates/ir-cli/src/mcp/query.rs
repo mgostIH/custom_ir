@@ -41,6 +41,8 @@ struct Query {
     include_local: bool,
     #[serde(default)]
     open_only: bool,
+    #[serde(default)]
+    exact_only: bool,
     #[serde(default, deserialize_with = "present_number")]
     max_depth: Option<usize>,
     #[serde(default)]
@@ -53,6 +55,18 @@ struct Query {
     writes_only: bool,
     #[serde(default, deserialize_with = "present_string")]
     offset: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    slot: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    vptr: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    width: Option<u16>,
+    #[serde(default, deserialize_with = "present_string")]
+    evidence: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    limit: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    result_offset: Option<usize>,
     #[serde(default)]
     by_loss: bool,
     #[serde(default, deserialize_with = "present_string")]
@@ -209,10 +223,11 @@ pub(super) fn query_touches(arguments: Value, context: &mut ToolContext<'_, '_, 
 pub(super) fn query_index(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let request: Query = parse(arguments)?;
     let limit = query_witness_limit(request.witness_limit, request.all_witnesses)?;
-    let query = QueryRequest::from_allowlisted(
-        &request.option, request.arg, request.include_local, request.open_only, request.include_possible,
-        request.selector_breakdown, request.reads_only, request.writes_only, request.max_depth,
-        request.offset, limit, request.by_loss,
+    let query = QueryRequest::from_allowlisted_with_filters(
+        &request.option, request.arg, request.include_local, request.open_only, request.exact_only,
+        request.include_possible, request.selector_breakdown, request.reads_only, request.writes_only,
+        request.max_depth, request.offset, request.slot, request.vptr, request.width, request.evidence,
+        request.limit, request.result_offset, limit, request.by_loss,
     ).and_then(QueryRequest::validate).map_err(invalid)?;
     run_validated_query(context, query, request.format)
 }
