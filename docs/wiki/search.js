@@ -74,14 +74,14 @@
     {
       title: "CLI, MCP Server & Showcase Demos",
       url: "cli-mcp-examples.html",
-      summary: "All 26 custom-ir subcommands, 58 MCP tools with startup capability gates and loopback boundary, and 6 zero-copyright runnable demos in examples/.",
-      keywords: "cli custom-ir mcp tools json-rpc loopback examples demos 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop"
+      summary: "All 27 custom-ir subcommands (incl. search-image), 59 MCP tools with startup capability gates and loopback boundary, and 6 zero-copyright runnable demos in examples/.",
+      keywords: "cli custom-ir mcp tools json-rpc loopback examples demos search-image literals field-search table-entries overlay search 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop"
     },
     {
       title: "Evidence, Benchmarks & Limitations",
       url: "evidence-history.html",
-      summary: "Measured Round 62 (V32), Round 63 (V33), and Round 64 (V34) certification tables, V34 corpus hits, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
-      keywords: "evidence certification benchmark round 62 round 63 round 64 profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
+      summary: "Measured Round 62 (V32), Round 63 (V33), Round 64 (V34), and Round 65 (frozen V34 parity) certification tables, V34 corpus hits, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
+      keywords: "evidence certification benchmark round 62 round 63 round 64 round 65 profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
     },
     {
       title: "Public README Blueprint",

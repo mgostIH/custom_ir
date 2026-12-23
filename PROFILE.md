@@ -5204,3 +5204,37 @@ All other 14 targets had `0` `CapturedTarget`, `0` `secondary_rtti`, `0` `linked
 - **Emerald QIDX v15:** `99,365,225` B, repeated-build SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (0-byte diff on `--stats`, `--function Random`, `--open-breakdown` JSON parity).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round64-b7501fca-evidence.tar.gz` (`17,660` B; SHA-256 `b1e98b7daac0fd533ecc3e068b419ef7e37092304ac3107464e85eb504f304d8`; `7/7` `sha256sum -c` OK, `0` forbidden files).
+
+## 67 — Round 65
+
+Frozen Rust commit: `e087a87f` (`tools/cert_round.py --jobs 12`, fast mode for frozen **Schema V34 / QIDX v15** vs. R64 V34 `b7501fca`; total wall `15m56s`, B.1 wall `365.085 s`, quiet host, RAM build in `/tmp/custom_ir-target`).
+
+| Target | Left jobs | R64 → R65 s (B.2) | Left s → j12 s (B.1) | Warm s (Reused / Misses) | V34 Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 1 | 0.011101 → 0.010972 | 0.019621 → 0.009548 | 0.008984 (22 / 0) | 6,991 (`251d4b106fae`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 1 | 0.016055 → 0.015178 | 0.030371 → 0.014842 | 0.012085 (29 / 0) | 8,364 (`bc21c94b03e0`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 1 | 0.012869 → 0.012304 | 0.023074 → 0.011085 | 0.009028 (18 / 0) | 7,404 (`0e6e085c9992`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 1 | 0.083613 → 0.083544 | 0.214511 → 0.083391 | 0.048594 (100 / 0) | 27,440 (`6d8c1b2c9ed6`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 1 | 0.013584 → 0.014137 | 0.024153 → 0.012115 | 0.009372 (25 / 0) | 7,426 (`f068c2668173`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 1 | 0.020589 → 0.020443 | 0.028036 → 0.018888 | 0.01054 (22 / 0) | 6,893 (`55da37c705b1`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 1 | 0.026368 → 0.026616 | 0.045036 → 0.025938 | 0.011513 (23 / 0) | 6,773 (`2bd3b52b190b`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 1 | 0.015287 → 0.015165 | 0.02363 → 0.014555 | 0.011142 (21 / 0) | 7,111 (`b04e6577cb5c`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 1 | 7.894756 → 7.900126 | 32.425289 → 11.675747 | 0.977765 (577 / 0) | 360,962 (`e18c89005e7c`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 4 | 10.623531 → 11.012816 | 26.8808 → 14.464467 | 5.150259 (15,878 / 0) | 7,768,921 (`a2a038416666`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 1 | 4.260282 → 4.194207 | 34.895705 → 6.309572 | 1.305489 (2,300 / 0) | 1,130,794 (`59e89149568d`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1 | 1.481624 → 1.51738 | 6.884502 → 1.679565 | 0.304654 (185 / 0) | 268,606 (`dc6f1cbd734b`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 4 | 15.712718 → 15.713912 | 27.508128 → 20.848632 | 2.151819 (1,470 / 0) | 2,752,367 (`54bfdaf73907`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 4 | 23.207041 → 23.155793 | 63.556226 → 23.419081 | 3.933617 (3,838 / 0) | 5,506,845 (`ec19a1454437`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 1 | 4.422197 → 4.384277 | 34.292052 → 5.749306 | 3.540407 (5,361 / 0) | 14,211,897 (`f0c1baa390ee`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.alone` | 1 | 0.447594 → 0.454429 | 2.516542 → 0.473763 | 0.388978 (1,071 / 0) | 939,231 (`a0ac358c050a`) | 329 / 542 / 1,646 / 775 |
+| `libcocos2d.linked` | 1 | 4.408547 → 4.399702 | 25.557712 → 4.323584 | 3.599815 (5,361 / 0) | 14,176,422 (`762d696b68d9`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.linked` | 1 | 2.085915 → 2.139249 | 5.165031 → 2.221703 | 2.07737 (1,071 / 0) | 647,049 (`2cd8d34949cc`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked` | 4 | 45.619756 → 45.490253 | 122.168037 → 74.095559 | 17.179255 (16,119 / 0) | 11,887,452 (`4354738807da`) | 24,510 / 9,926 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 1 | 2.084555 → 2.091075 | 5.137743 → 2.225727 | 2.065087 (1,071 / 0) | 647,193 (`2b01e1b94df2`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 4 | 44.860233 → 44.889086 | 122.531524 → 73.967734 | 17.069775 (16,119 / 0) | 11,988,094 (`b84cb05145c3`) | 23,484 / 10,952 / 61,234 / 16,060 |
+
+- **Exact parity & monotonicity:** `21/21` bit-identical `j1/j4 == j12`, `21/21` byte-identical R64↔R65 V34 archives (`0` diffs, `0` soundness deltas, `0` lost exhaustive, `0` open → exhaustive, `0` lost return PCs, `0` lost returns), `21/21` `cold == warm` (`0` warm misses).
+- **Emerald QIDX v15:** `99,365,225` B, repeated-build SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64; 0-byte diff Archive == QIDX == MCP on `--stats` 3,680 B, `--function Random` 6,702 B, `--open-breakdown` 4,467 B, and `--field-search +0x4 --limit 5` 2,532 B).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **`PlayLayer` (`0x1407d59b8`) retention note:** In both standalone and linked `GeometryDash.linked`, `--table-entries 0x1407d59b8` reports `0` retained `slot_inventory` words and surfaces `6` corroborated `FieldWriter` witnesses (`+0x1c8`, `+0x408`, `+0x430`, `+0x480`) in the separate `unretained_placements` lane (exact-base `PlayLayer [RTTI]` label only).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round65-e087a87f-evidence.tar.gz` (`19,110` B; SHA-256 `158f4b98051c2a5605adca326f1ab07701f12236d155f0c9aaef6b38241110e4`; `11/11` `sha256sum -c` OK, `0` forbidden files).

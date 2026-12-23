@@ -77,7 +77,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; isolates the native invocation boundary |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `runtime`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `verify`, `check`, `why`, `compare`, `learn`, `mcp`, `n64`, `elf`, `pe` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `runtime`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `search-image`, `verify`, `check`, `why`, `compare`, `learn`, `mcp`, `n64`, `elf`, `pe` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |

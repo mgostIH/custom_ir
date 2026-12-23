@@ -61,7 +61,7 @@
       
 <p>Every major round runs quiet-host release certification via <code>tools/cert_round.py</code> across <strong>21 targets</strong> (9 ELF binaries, GBA ARM/Thumb ROM+ELF, N64 MIPS III ROM, and 10 standalone/linked PE32+ EXE/DLL configurations including <code>+optin</code>).</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#r64">Round 64 certification (Schema V34)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#r64">Round 64 certification (Schema V34)</a></li><li><a href="#r65">Round 65 certification (Frozen V34)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
 
 <h2 id="r62">Round 62 certification baseline (Schema V32)</h2>
 <p>Copied verbatim from <code>PROFILE.md §64</code> — frozen Rust commit <code>ff7ce2e5</code> (test/scorecard commit <code>ce8376ac</code>; total cert wall <code>15m30s</code>, B.1 wall <code>353.382 s</code>; <code>21/21</code> bit-identical <code>j1/j4 == j12</code>, <code>21/21</code> byte-identical R61 ↔ R62, <code>21/21</code> <code>cold == warm</code> with <code>0</code> warm misses, <code>0</code> lost exhaustive, <code>0</code> lost returns):</p>
@@ -159,7 +159,24 @@
   <li><strong>Evidence archive:</strong> <code>custom_ir-round64-b7501fca-evidence.tar.gz</code> (<code>17,660</code> B, SHA-256 <code>b1e98b7daac0fd533ecc3e068b419ef7e37092304ac3107464e85eb504f304d8</code>; <code>7/7</code> <code>sha256sum -c</code> OK, <code>0</code> forbidden files).</li>
 </ul>
 
-<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62–64)</h2>
+<h2 id="r65">Round 65 certification (Frozen Schema V34)</h2>
+<div class="mbox ok">
+  <strong>Passed (<code>e087a87f</code>, 15m56s, B.1 wall 365.085 s vs. R64 <code>b7501fca</code>):</strong>
+  <code>0</code> lines changed in <code>versions.toml</code> &amp; <code>Cargo.lock</code> &middot;
+  <code>21/21</code> bit-identical <code>j1/j4 == j12</code> V34 archives &middot;
+  <code>21/21</code> exact byte-for-byte R64↔R65 V34 parity (<code>0</code> diffs, <code>0</code> soundness deltas) &middot;
+  <code>21/21</code> <code>cold == warm</code> (<code>0</code> warm misses) &middot;
+  <code>4/4</code> live <code>trace-audit v2</code> clean (<code>0</code> ambiguous, <code>0</code> discrepancies).
+</div>
+<ul>
+  <li><strong>Static &amp; policy gates:</strong> <code>check_solver_pin.sh</code> OK; <code>check_workspace_policy.py</code> OK; <strong>9/9</strong> <code>cargo tree --all-features</code> isolation checks (incl. <code>ir-image</code> and <code>ir-analysis</code> free of <code>arch-x86</code>); <code>clippy --workspace --all-targets -- -D warnings</code> <strong>0 workspace warnings</strong>; <strong>184</strong> external <code>Cargo.lock</code> tuples unchanged.</li>
+  <li><strong>Test suites (all PASS):</strong> unfiltered workspace <strong>3,636 passed / 0 failed / 35 ignored</strong> (230 suites); doctests <strong>72 passed / 0 failed</strong> (31 suites); Python <code>tools</code> <strong>70/70</strong>, <code>contracts/runtime</code> <strong>11/11</strong>, <code>tools/trace</code> <strong>17/17</strong> (<code>node</code> absent); <code>examples/run_all.sh</code> <strong>6/6</strong>; release <code>mcp</code> <strong>120/120</strong>; release <code>ir-fuzz --test oracles</code> <strong>44/44</strong> (2 Z3-gated ignored; <code>z3</code> not in <code>PATH</code>); <code>ir-gdb-adapter</code> <strong>9/9</strong>; <code>attestation</code> <strong>1/1</strong>; <code>mgba_conformance</code> <strong>4/4</strong>; <code>o32_fixture</code> <strong>3/3</strong>; <code>ir-lean --ignored</code> <strong>17/17</strong>; <code>emerald_receipt --ignored</code> <strong>3/3</strong>; <code>x86_benchmarks --ignored</code> <strong>3/3</strong>.</li>
+  <li><strong>Emerald QIDX v15:</strong> <code>99,365,225</code> B, repeated-build SHA-256 <code>ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a</code> (bit-identical to R64; 0-byte diff Archive == QIDX == MCP across <code>--stats</code>, <code>--function Random</code>, <code>--open-breakdown</code>, and <code>--field-search +0x4 --limit 5</code>).</li>
+  <li><strong>Key R65 features &amp; QA:</strong> <code>arch-x86</code> decoupled from <code>ir-analysis</code>; <code>search-image</code> / <code>--literals</code> / <code>--field-search</code> / <code>--table-entries</code> (incl. separate paged <code>unretained_placements</code> lane) / <code>--indirect-sites --slot/--vptr/--format json</code> / <code>:rcx</code> selectors / <code>overlay search</code> / grouped <code>eval --eval-call-sites</code>. Full 21-row matrix in <code>PROFILE.md §67</code>.</li>
+  <li><strong>Evidence archive:</strong> <code>custom_ir-round65-e087a87f-evidence.tar.gz</code> (<code>19,110</code> B, SHA-256 <code>158f4b98051c2a5605adca326f1ab07701f12236d155f0c9aaef6b38241110e4</code>; <code>11/11</code> <code>sha256sum -c</code> OK, <code>0</code> forbidden files).</li>
+</ul>
+
+<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62–65)</h2>
 <ul>
   <li><code>c_sys_easy</code>: 10 closed, 0 ambiguous, 0 discrepancies.</li>
   <li><code>c_sys_medium</code>: 18 corroborated, 0 ambiguous, 0 discrepancies.</li>
@@ -178,7 +195,7 @@
   </ul>
 </div>
 
-      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63 | Round 64</div>
+      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63 | Round 64 | Round 65</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
