@@ -102,34 +102,40 @@ fn signal_fd() -> io::Result<(File, libc::sigset_t)> {
 }
 
 /// During Run, watch for peer shutdown without consuming a future request.
-fn poll(signals: &mut File, reading: bool, cancelled: &AtomicBool) -> io::Result<bool> {
-    let input = if reading { libc::POLLIN } else { libc::POLLRDHUP };
+/// During initial exec wait (`watch_stdin = None`), wait only on `signals` so
+/// bytes already written before pipe close still reach the protocol decoder.
+fn poll(signals: &mut File, watch_stdin: Option<bool>, cancelled: &AtomicBool) -> io::Result<bool> {
     let mut fds = [
-        libc::pollfd { fd: libc::STDIN_FILENO, events: input, revents: 0 },
         libc::pollfd { fd: signals.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: if watch_stdin == Some(true) { libc::POLLIN } else { libc::POLLRDHUP },
+            revents: 0,
+        },
     ];
-    // SAFETY: poll has exclusive access to both initialized entries until it returns.
-    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+    let count = if watch_stdin.is_some() { 2 } else { 1 };
+    // SAFETY: poll has exclusive access to the initialized prefix until it returns.
+    if unsafe { libc::poll(fds.as_mut_ptr(), count, -1) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    if fds[1].revents != 0 {
+    if fds[0].revents != 0 {
         let mut info = [0; size_of::<libc::signalfd_siginfo>()];
         signals.read_exact(&mut info)?;
         let signo = i32::from_ne_bytes(info.first_chunk().copied().expect("ssi_signo"));
         if matches!(signo, libc::SIGTERM | libc::SIGINT) {
             cancelled.store(true, Ordering::Relaxed);
-            if !reading { return Err(io::ErrorKind::BrokenPipe.into()); }
+            if watch_stdin != Some(true) { return Err(io::ErrorKind::BrokenPipe.into()); }
             return Ok(false);
         }
     }
-    if !reading && fds[0].revents != 0 { return Err(io::ErrorKind::BrokenPipe.into()); }
-    Ok(fds[0].revents != 0)
+    if watch_stdin == Some(false) && fds[1].revents != 0 { return Err(io::ErrorKind::BrokenPipe.into()); }
+    Ok(watch_stdin == Some(true) && fds[1].revents != 0)
 }
 
 impl Read for ProtocolInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while !self.cancelled.load(Ordering::Relaxed) {
-            if !self.stdin.buffer().is_empty() || poll(&mut self.signals, true, &self.cancelled)? {
+            if !self.stdin.buffer().is_empty() || poll(&mut self.signals, Some(true), &self.cancelled)? {
                 return self.stdin.read(buf);
             }
         }
@@ -187,7 +193,7 @@ impl Tracee {
         }
         let pid = cmd.spawn()?.id() as libc::pid_t;
         let mut child = Self { pid, reaped: false, signals, cancelled };
-        let status = child.wait()?;
+        let status = child.wait(false)?;
         if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
             return Err(io::Error::other("missing initial exec stop"));
         }
@@ -199,7 +205,7 @@ impl Tracee {
 
     pub fn proc(&self, name: &str) -> String { format!("/proc/{}/{name}", self.pid) }
 
-    fn wait(&mut self) -> io::Result<i32> {
+    fn wait(&mut self, watch_stdin: bool) -> io::Result<i32> {
         loop {
             // SAFETY: waitid fills one native siginfo_t without consuming the
             // status. The child PID still pins its process-group ID here.
@@ -219,14 +225,14 @@ impl Tracee {
                 self.reaped = libc::WIFEXITED(status) || libc::WIFSIGNALED(status);
                 return Ok(status);
             }
-            poll(&mut self.signals, false, &self.cancelled)?;
+            poll(&mut self.signals, watch_stdin.then_some(false), &self.cancelled)?;
         }
     }
 
     pub fn resume(&mut self, mode: Resume, signal: i32) -> io::Result<Stop> {
         let op = match mode { Resume::Step => libc::PTRACE_SINGLESTEP, Resume::Continue => libc::PTRACE_CONT };
         self.command(op, 0, signal as u64)?;
-        let status = self.wait()?;
+        let status = self.wait(true)?;
         if libc::WIFEXITED(status) { return Ok(Stop::Exited(libc::WEXITSTATUS(status))); }
         if libc::WIFSIGNALED(status) { return Ok(Stop::Killed(libc::WTERMSIG(status))); }
         if !libc::WIFSTOPPED(status) || status >> 16 != 0 { return Ok(Stop::Unsupported); }

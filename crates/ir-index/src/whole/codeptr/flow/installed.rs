@@ -798,19 +798,46 @@ impl World<'_, '_, '_> {
             && self.writes.get(&target).is_some_and(|w| !w.unaccounted())
     }
 
+    /// Returns `Some((placed_entry, needs_stack_frame))` when `target` is a
+    /// bound, modeled, non-retiring linked import safe to cross after `vptr`
+    /// has been captured. Rejects indexed/strided writes through actuals;
+    /// untraced actuals (such as stack-allocated out-params, since
+    /// `Slice::register` omits `SP`) require `stack_frame` (`AbiPrivateLocals`)
+    /// so private spills stay disjoint.
+    fn is_modeled_linked_crossing(&self, call: &Block, target: Address, abi: &Abi<'_>) -> Option<(Address, bool)> {
+        if self.links.retiring.contains(&target) {
+            return None;
+        }
+        let &entry = self.links.captured_helpers.get(&target)?;
+        let (summary, places) = self.links.effects?.get(&target)?;
+        if !summary.captured_helper_eligible(abi, places) { return None; }
+        let mut needs_stack_frame = false;
+        let unsafe_write = summary.writes_through_actuals(abi.args, |r, _, _, indexed| {
+            if indexed { return true; }
+            match call.argument(r) {
+                Some(arg) => arg.index.stride != 0,
+                None => { needs_stack_frame = true; false }
+            }
+        });
+        (!unsafe_write).then_some((entry, needs_stack_frame))
+    }
+
     // Captured-target mode: once the vptr load `start.at` executes, its SSA
     // value feeds the immutable dispatch slot directly. Pre-capture blocks
     // keep the full strict store/null/call checks; post-capture blocks permit
-    // only independently modeled non-retiring local direct calls (no virtual,
-    // opaque, retiring, or unknown-store crossings in v1).
+    // only independently modeled non-retiring local direct calls and bound
+    // modeled linked imports (no virtual, opaque, retiring, or unknown-store
+    // crossings).
     fn captured_epoch(&self, site: &IndirectSite, start: Demand, slot_load: At, p: &InstalledProducer,
-        work: &mut Work) -> Option<(Vec<u32>, Vec<CapturedCrossing>)> {
+        abi: &Abi<'_>, work: &mut Work) -> Option<(Vec<u32>, Vec<CapturedCrossing>, bool, bool)> {
         let body = self.bodies[&start.owner].0;
         let Base::Result(def, _) = start.value.base else { return None };
         let mut at = site.block;
         let mut path = vec![at.0];
         let mut crossed = Vec::new();
         let mut captured = false;
+        let mut has_linked = false;
+        let mut needs_stack_frame = false;
         loop {
             if path.len() > 256 { return None; }
             let b = work.slice(body, &start, At::end(at), Walk::Chain)?;
@@ -855,7 +882,7 @@ impl World<'_, '_, '_> {
                     || slot_pos == load_pos && start.at.index >= slot_load.index {
                     return None;
                 }
-                return Some((path, crossed));
+                return Some((path, crossed, has_linked, needs_stack_frame));
             }
             if path.contains(&prev.0) { return None; }
             path.push(prev.0);
@@ -868,12 +895,18 @@ impl World<'_, '_, '_> {
             }
             let target = call.callee?;
             if !captured {
-                if !self.is_modeled_direct_crossing(target) {
+                if self.is_modeled_direct_crossing(target) {
+                    if crossed.len() == 32 { return work.limit(BudgetKind::CallDepth, &start, At::end(at)); }
+                    crossed.push(CapturedCrossing::Direct { block: at.0, target: target.into() });
+                } else if let Some((entry, nsf)) = self.is_modeled_linked_crossing(call, target, abi) {
+                    if crossed.len() == 32 { return work.limit(BudgetKind::CallDepth, &start, At::end(at)); }
+                    has_linked = true;
+                    needs_stack_frame |= nsf;
+                    crossed.push(CapturedCrossing::LinkedImport { block: at.0, target: target.into(), entry: entry.into() });
+                } else {
                     work.stop(start, At::end(at), Blocker::InterveningCallClobber)?;
                     return None;
                 }
-                if crossed.len() == 32 { return work.limit(BudgetKind::CallDepth, &start, At::end(at)); }
-                crossed.push(CapturedCrossing::Direct { block: at.0, target: target.into() });
             } else {
                 if self.links.retiring.contains(&target)
                     || !self.bodies.get(&target).is_some_and(|(_, row)| row.pre_capture_helper_eligible())
@@ -982,12 +1015,13 @@ impl World<'_, '_, '_> {
             return true;
         }
         let mut cap_work = live_work.fork_attempt(live_work.remaining);
-        if let Some((path, crossings)) = self.captured_epoch(site, start, d.at, p, &mut cap_work) {
+        if let Some((path, crossings, has_linked, needs_stack_frame)) = self.captured_epoch(site, start, d.at, p, abi, &mut cap_work) {
             if cap_work.exhausted.is_some() { *work = cap_work; return true; }
             let mut proof = start.proof;
             proof.include(cap_work.conditions);
-            proof.conditions.stack_frame |= stamp.stack_frame;
+            proof.conditions.stack_frame |= stamp.stack_frame || has_linked || needs_stack_frame;
             proof.conditions.open_call_preservation |= stamp.open_call_preservation || !crossings.is_empty();
+            proof.conditions.linked_library |= has_linked;
             proof.conditions.observed_vptr_stability = false;
             if linked.is_some() {
                 proof.conditions.linked_library = true;

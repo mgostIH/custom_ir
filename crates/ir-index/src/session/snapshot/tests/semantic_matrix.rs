@@ -2139,3 +2139,329 @@ fn captured_target_replay_rejects_tampered_witnesses() -> Result {
         ("unresolved_indirect pre-capture helper", |i| i.functions[5].edit_machine().effects.unresolved_indirect = true),
     ], &[("--function", "consumer")])
 }
+
+#[test]
+fn captured_target_linked_import_and_secondary_rtti_replay_validation() -> Result {
+    use ir_analysis::codeptr::flow::{ExportFlow, Generation, InstalledReturn, ReturnArm};
+    use crate::{CapturedCrossing, CapturedRead, InstalledLoad, InstalledMode, InstalledProducer, LinkedCapturedHelper, SecondaryRttiWitness};
+
+    // --- Part A: CapturedCrossing::LinkedImport ---
+    let mut index = fixture(&["consumer", "produce", "method", "allocator"]);
+    index.header.semantic_contract.placement = crate::ImagePlacement::Pe32Plus {
+        load_base: 0x1000, loader: crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+    };
+    index.header.semantic_contract.execution_mode = crate::ExecutionMode::X86Long;
+    let [reader, producer, target, allocator] = std::array::from_fn(|i| index.functions[i].entry);
+    let import_pc = Pc(0, 0x9000);
+    let placed_entry = Pc(0, 0x7e00_0000_0050);
+    index.objects.push(crate::ObjectName {
+        base: import_pc.1, size: 0, name: "lib.dll!helper".into(), provenance: Some(crate::ObjectProvenance::PeImport),
+    });
+    index.header.semantic_contract.linked_exports.push(crate::whole::LinkedLibrary {
+        name: "lib.dll".into(), declared: false, sha1: "b".repeat(40), exports_sha256: "c".repeat(64),
+        bound: 1, placement: ir_analysis::effects::Placement { start: 0, end: 0x1000, window: 0x7e00_0000_0000 },
+    });
+    index.header.semantic_contract.linked_captured_helpers.push(LinkedCapturedHelper { binding: import_pc, entry: placed_entry });
+    let p_row = &mut index.functions[1];
+    p_row.edit_identity().blocks = 3;
+    call(p_row, 0, producer, allocator);
+    let s = Stamp { returned: true, register: 0, ..stamp(producer) };
+    let origin = InstalledReturn {
+        chain: vec![ReturnArm {
+            owner: producer, route: vec![1, 0], source: producer, tail: false,
+            null: vec![vec![2]], alternatives: vec![], reloads: vec![], cleanup_slots: vec![],
+        }],
+        generation: Generation { block: 0, source: producer, publication: None },
+        constructor: None,
+    };
+    let mut prod = InstalledProducer::new(origin.clone(), vec![s], vec![(1, 0)]);
+    let flow = ExportFlow { entry: producer, stamps: vec![s], extents: vec![], installed: Some(origin), fresh: None };
+    let tables = vec![crate::DispatchTable { base: s.table, bits: 64, big_endian: false, targets: vec![target, target] }];
+    prod.bind_prefix(&flow, &tables);
+    p_row.edit_joined().installed_tables.clone_from(&tables);
+    p_row.edit_joined().installations.extend(prod.installations());
+    p_row.edit_joined().installed_return = Some(Box::new(prod));
+
+    let row = &mut index.functions[0];
+    row.edit_identity().blocks = 3;
+    row.edit_identity().ops = 4;
+    call(row, 0, reader, producer);
+    call(row, 1, Pc(0, reader.1 + 1), import_pc);
+    row.edit_joined().installed_predecessors = vec![(1, 0), (2, 1)];
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    let conditions = CodePtrConditions { stack_frame: true, open_call_preservation: true, linked_library: true, ..Default::default() };
+    let mut r = site(Pc(0, reader.1 + 2), target, IndirectReason::InstalledTargetCaptured, IndirectEvidence {
+        installed: Some(Box::new(InstalledLoad {
+            binding: producer,
+            call: 0,
+            load: (1, 0),
+            displacement: 0,
+            evidence: InstalledMode::CapturedTarget {
+                slot_load: (2, 0),
+                transfer: 2,
+                path: vec![2, 1, 0],
+                crossings: vec![CapturedCrossing::LinkedImport { block: 1, target: import_pc, entry: placed_entry }],
+            },
+        })),
+        conditions,
+        slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+        writers: vec![FieldWriter { conditions, block: 1, ..writer(producer, target, 0x4008) }],
+        derivation: Some(crate::TargetDerivation::All),
+        ..Default::default()
+    });
+    r.block = Some(2);
+    row.edit_joined().installed_loads.push(r.installed_load(reader).expect("load seal"));
+    row.edit_joined().captured_reads.push(CapturedRead {
+        transfer: 2, call: 0, vptr_load: (1, 0), slot_load: (2, 0), displacement: 0, slot_offset: 8,
+        conditions: CodePtrConditions::default(),
+    });
+    row.edit_joined().indirect_sites = Some(vec![r]);
+    fn revise(i: &mut Index, change: impl FnOnce(&mut IndirectRecord)) {
+        let row = &mut i.functions[0];
+        let entry = row.entry;
+        let site = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[0];
+        change(site);
+        row.edit_joined().installed_loads[0] = site.installed_load(entry).expect("seal");
+    }
+    matrix(&index, &[
+        ("missing linked_captured_helpers binding", |i| i.header.semantic_contract.linked_captured_helpers.clear()),
+        ("non-import target in linked_captured_helpers", |i| {
+            let local = i.functions[3].entry;
+            i.header.semantic_contract.linked_captured_helpers[0].binding = local;
+        }),
+        ("cross-context linked_captured_helpers entry", |i| {
+            i.header.semantic_contract.linked_captured_helpers[0].entry.0 = 1;
+        }),
+        ("unbound linked library window", |i| i.header.semantic_contract.linked_exports[0].bound = 0),
+        ("duplicate unsorted linked_captured_helpers", |i| {
+            let h = i.header.semantic_contract.linked_captured_helpers[0];
+            i.header.semantic_contract.linked_captured_helpers.push(h);
+        }),
+        ("Direct variant for import crossing", |i| revise(i, |s| {
+            let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            let CapturedCrossing::LinkedImport { block, target, .. } = crossings[0] else { unreachable!() };
+            crossings[0] = CapturedCrossing::Direct { block, target };
+        })),
+        ("mismatched helper entry in semantic contract", |i| {
+            i.header.semantic_contract.linked_captured_helpers[0].entry.1 += 1;
+        }),
+        ("mismatched PE DLL prefix for helper import", |i| {
+            let binding = i.header.semantic_contract.linked_captured_helpers[0].binding.1;
+            let obj = i.objects.iter_mut().find(|o| o.base == binding).expect("import obj");
+            obj.name = "other.dll!helper".into();
+        }),
+        ("ElfImport provenance rejected for PE helper", |i| {
+            let binding = i.header.semantic_contract.linked_captured_helpers[0].binding.1;
+            let obj = i.objects.iter_mut().find(|o| o.base == binding).expect("import obj");
+            obj.provenance = Some(crate::ObjectProvenance::ElfImport);
+            obj.name = "helper".into();
+        }),
+        ("PE helper with sysv ABI rejected", |i| {
+            i.header.semantic_contract.abi = "sysv".into();
+        }),
+        ("helper binding inside library window rejected", |i| {
+            let old = i.header.semantic_contract.linked_captured_helpers[0].binding;
+            let in_window = Pc(0, 0x7e00_0000_0010);
+            i.header.semantic_contract.linked_captured_helpers[0].binding = in_window;
+            let obj = i.objects.iter_mut().find(|o| o.base == old.1).expect("import obj");
+            obj.base = in_window.1;
+            i.functions[0].edit_call_facts().direct[1].1 = in_window;
+            i.functions[0].edit_joined().calls[1].target = in_window;
+            revise(i, |s| {
+                let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+                let CapturedCrossing::LinkedImport { block, entry, .. } = crossings[0] else { unreachable!() };
+                crossings[0] = CapturedCrossing::LinkedImport { block, target: in_window, entry };
+            });
+        }),
+        ("helper binding colliding with local function row", |i| {
+            let local = i.functions[3].entry;
+            let old = i.header.semantic_contract.linked_captured_helpers[0].binding;
+            i.header.semantic_contract.linked_captured_helpers[0].binding = local;
+            let obj = i.objects.iter_mut().find(|o| o.base == old.1).expect("import obj");
+            obj.base = local.1;
+            i.functions[0].edit_call_facts().direct[1].1 = local;
+            i.functions[0].edit_joined().calls[1].target = local;
+            revise(i, |s| {
+                let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+                let CapturedCrossing::LinkedImport { block, entry, .. } = crossings[0] else { unreachable!() };
+                crossings[0] = CapturedCrossing::LinkedImport { block, target: local, entry };
+            });
+        }),
+        ("helper-only contract with invalid ABI", |i| {
+            i.header.semantic_contract.abi = "unknown".into();
+        }),
+        ("incompatible linked factory entry for helper binding", |i| {
+            let h = i.header.semantic_contract.linked_captured_helpers[0];
+            let other_entry = Pc(h.entry.0, h.entry.1 + 0x10);
+            i.header.semantic_contract.linked_exports[0].declared = true;
+            i.header.semantic_contract.linked_factories.push((
+                crate::LinkedStamp {
+                    binding: h.binding,
+                    entry: other_entry,
+                    stamp: Stamp {
+                        returned: true, register: 0, offset: 0,
+                        table: 0x7e00_0000_0200, writer: other_entry, store: other_entry,
+                        stack_frame: false, open_call_preservation: false,
+                    },
+                },
+                ir_analysis::memory::Freshness {
+                    fresh_unaliased: true, depth: 1, aliases: 0, nullable: false,
+                    allocator: other_entry, bits: 64, register: 0, min_bytes: 16,
+                    fresh_except_escaped_to: None,
+                },
+            ));
+        }),
+        ("same-entry declared factory and modeled helper contradiction", |i| {
+            let h = i.header.semantic_contract.linked_captured_helpers[0];
+            let other_binding = Pc(h.binding.0, h.binding.1 + 0x10);
+            i.objects.push(crate::ObjectName {
+                base: other_binding.1, size: 0, name: "lib.dll!factory_alias".into(),
+                provenance: Some(crate::ObjectProvenance::PeImport),
+            });
+            i.header.semantic_contract.linked_exports[0].declared = true;
+            i.header.semantic_contract.linked_factories.push((
+                crate::LinkedStamp {
+                    binding: other_binding,
+                    entry: h.entry,
+                    stamp: Stamp {
+                        returned: true, register: 0, offset: 0,
+                        table: 0x7e00_0000_0200, writer: h.entry, store: h.entry,
+                        stack_frame: false, open_call_preservation: false,
+                    },
+                },
+                ir_analysis::memory::Freshness {
+                    fresh_unaliased: true, depth: 1, aliases: 0, nullable: false,
+                    allocator: h.entry, bits: 64, register: 0, min_bytes: 16,
+                    fresh_except_escaped_to: None,
+                },
+            ));
+        }),
+        ("helper entry inside published linked dispatch table", |i| {
+            let table_addr = 0x7e00_0000_0100u64;
+            let code_witness = Pc(0, 0x7e00_0000_0200);
+            i.linked_dispatch_entries.push(code_witness);
+            i.linked_dispatch.push(crate::DispatchTable {
+                base: table_addr, bits: 64, big_endian: false, targets: vec![code_witness, code_witness],
+            });
+            i.header.semantic_contract.linked_captured_helpers[0].entry = Pc(0, table_addr);
+            revise(i, |s| {
+                let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+                let CapturedCrossing::LinkedImport { block, target, .. } = crossings[0] else { unreachable!() };
+                crossings[0] = CapturedCrossing::LinkedImport { block, target, entry: Pc(0, table_addr) };
+            });
+        }),
+        ("missing linked_library condition", |i| revise(i, |s| {
+            s.evidence.conditions.linked_library = false;
+            s.evidence.writers[0].conditions.linked_library = false;
+        })),
+        ("missing stack_frame condition on LinkedImport", |i| revise(i, |s| {
+            s.evidence.conditions.stack_frame = false;
+            s.evidence.writers[0].conditions.stack_frame = false;
+        })),
+        ("stability flag set on LinkedImport", |i| revise(i, |s| {
+            s.evidence.conditions.observed_vptr_stability = true;
+            s.evidence.writers[0].conditions.observed_vptr_stability = true;
+        })),
+        ("tampered crossing block", |i| revise(i, |s| {
+            let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            let CapturedCrossing::LinkedImport { target, entry, .. } = crossings[0] else { unreachable!() };
+            crossings[0] = CapturedCrossing::LinkedImport { block: 0, target, entry };
+        })),
+        ("tampered crossing entry", |i| revise(i, |s| {
+            let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            let CapturedCrossing::LinkedImport { block, target, entry } = crossings[0] else { unreachable!() };
+            crossings[0] = CapturedCrossing::LinkedImport { block, target, entry: Pc(entry.0, entry.1 + 1) };
+        })),
+    ], &[("--function", "consumer")])?;
+
+    // --- Part B: negative-vptr secondary_rtti replay validation ---
+    let mut rtti = fixture(&["consumer", "ctor", "target"]);
+    let [owner, ctor, tgt] = std::array::from_fn(|i| rtti.functions[i].entry);
+    let (prim_table, sec_table) = (0x10_000u64, 0x10_100u64);
+    let ctor_row = &mut rtti.functions[1];
+    ctor_row.edit_identity().blocks = 2;
+    ctor_row.edit_identity().ops = 4;
+    ctor_row.edit_joined().receiver_stores = vec![
+        FreshStore { block: 0, instruction: 1, source: ctor, table: prim_table, receiver_offset: 0 },
+        FreshStore { block: 0, instruction: 3, source: Pc(0, ctor.1 + 3), table: sec_table, receiver_offset: 16 },
+    ];
+    ctor_row.edit_joined().secondary_tables = vec![
+        crate::DispatchTable { base: prim_table, bits: 64, big_endian: false, targets: vec![tgt, tgt] },
+        crate::DispatchTable { base: sec_table, bits: 64, big_endian: false, targets: vec![owner, owner] },
+    ];
+    let owner_row = &mut rtti.functions[0];
+    owner_row.edit_identity().blocks = 1;
+    owner_row.edit_identity().ops = 2;
+    owner_row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    let mut rs = site(owner, tgt, IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset, IndirectEvidence {
+        slot: Some(DispatchSlot { offset: 8, vptr: Some(-16) }),
+        writers: vec![FieldWriter { block: 0, instruction: 1, ..writer(ctor, tgt, prim_table + 8) }],
+        derivation: Some(crate::TargetDerivation::All),
+        secondary_rtti: vec![SecondaryRttiWitness {
+            primary_table: prim_table,
+            secondary_table: sec_table,
+            primary_store: (ctor, 0, 1),
+            secondary_store: (Pc(0, ctor.1 + 3), 0, 3),
+            constructor: ctor,
+            displacement: 16,
+            type_descriptor: 0x20_000,
+            target: tgt,
+            conditions: CodePtrConditions::default(),
+        }],
+        ..Default::default()
+    });
+    rs.block = Some(0);
+    rs.origin = SiteOrigin::TableRun;
+    owner_row.edit_joined().indirect_sites = Some(vec![rs]);
+    matrix(&rtti, &[
+        ("positive vptr rejected", |i| {
+            i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].evidence.slot = Some(DispatchSlot { offset: 8, vptr: Some(16) });
+        }),
+        ("owner missing from secondary table", |i| {
+            let other = i.functions[2].entry;
+            i.functions[1].edit_joined().secondary_tables[1].targets = vec![other, other];
+        }),
+        ("primary table slot mismatch", |i| {
+            let other = i.functions[0].entry;
+            i.functions[1].edit_joined().secondary_tables[0].targets = vec![other, other];
+        }),
+        ("missing receiver store", |i| {
+            i.functions[1].edit_joined().receiver_stores.pop();
+        }),
+        ("secondary_rtti marked exhaustive", |i| {
+            i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].completeness = Completeness::Exhaustive;
+        }),
+        ("identical primary and secondary store coordinates", |i| {
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].evidence.secondary_rtti[0];
+            s.secondary_store = s.primary_store;
+        }),
+        ("secondary witness stack_frame missing on site", |i| {
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0];
+            s.evidence.secondary_rtti[0].conditions.stack_frame = true;
+            s.evidence.conditions.stack_frame = false;
+        }),
+        ("secondary witness open_call_preservation missing on site", |i| {
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0];
+            s.evidence.secondary_rtti[0].conditions.open_call_preservation = true;
+            s.evidence.conditions.open_call_preservation = false;
+        }),
+        ("secondary_rtti with incomplete writer inventory", |i| {
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0];
+            s.evidence.scan_incomplete = true;
+        }),
+        ("overlapping secondary_tables prefixes rejected", |i| {
+            let prim = i.functions[1].joined().secondary_tables[0].base;
+            i.functions[1].edit_joined().secondary_tables[1].base = prim + 8;
+            i.functions[1].edit_joined().receiver_stores[1].table = prim + 8;
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].evidence.secondary_rtti[0];
+            s.secondary_table = prim + 8;
+        }),
+        ("cross-constructor conflicting immutable word rejected", |i| {
+            let prim = i.functions[1].joined().secondary_tables[0].base;
+            let other = i.functions[0].entry;
+            i.functions[2].edit_joined().secondary_tables = vec![
+                crate::DispatchTable { base: prim + 8, bits: 64, big_endian: false, targets: vec![other, other] },
+            ];
+        }),
+    ], &[("--function", "consumer")])
+}

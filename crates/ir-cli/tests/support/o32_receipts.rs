@@ -232,14 +232,17 @@ fn o32_big_endian_delay_slots_and_replayed_swapped_model() -> Result<()> {
     }
     Ok(())
 }
-const ROM: &str = "/home/dennis/Desktop/Super Mario 64 (USA).n64";
 #[test]
 fn admitted_live_boot_pair_and_memory_dependence() -> Result<()> {
     use ir_image::n64::{BOOT_START, Image};
-    if !Path::new(ROM).try_exists()? {
+    let Some(rom) = std::env::var_os("CUSTOM_IR_SM64_ROM") else {
+        return Ok(());
+    };
+    let rom = Path::new(&rom);
+    if !rom.try_exists()? {
         return Ok(());
     }
-    let image = Image::parse(fs::read(ROM)?)?;
+    let image = Image::parse(fs::read(rom)?)?;
     assert_eq!(image.entry, at(0xffff_ffff_8024_6000));
     const ROOT: u64 = 0xffff_ffff_8029_2a20;
     const CHILD: u64 = 0xffff_ffff_8029_ab94;
@@ -330,10 +333,9 @@ fn admitted_live_boot_pair_and_memory_dependence() -> Result<()> {
     );
     for address in ["0x8033b06c", "0xffffffff8033b06c"] {
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args(["check", "--n64"])
+            .arg(rom)
             .args([
-                "check",
-                "--n64",
-                ROM,
                 "--entry",
                 "0x802471a4",
                 "--ram",

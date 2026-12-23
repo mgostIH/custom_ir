@@ -470,6 +470,42 @@ impl ExportSummary {
             && !self.effects.memory_writes.iter().any(|w| matches!(w.base,WireBase::Loaded {..} | WireBase::LoadedFrom {..}))
     }
 
+    /// Whether this export summary is independently modeled, free of declared
+    /// contracts, opaque calls, unresolved indirects, device I/O, trap resumes,
+    /// barriers, host observations, retirement, proved receipts, unplaceable
+    /// memory writes, and out-of-frame stack writes, and therefore eligible as
+    /// a post-capture `CapturedTarget` crossing.
+    pub fn captured_helper_eligible(&self, abi: &arch_common::Abi<'_>, placements: &[Placement]) -> bool {
+        let home_lo = i64::from(abi.call_return_stack_adjust);
+        let home_hi = home_lo.saturating_add(i64::from(abi.call_stack_home));
+        let placement = Places(placements);
+        self.validate().is_ok()
+            && !self.uses_declared_contract()
+            && !self.interface.opaque
+            && !self.interface.declared_noreturn
+            && !self.returns.never
+            && self.interface.sp_exit == Some(home_lo)
+            && self.receiver_writes_known()
+            && !self.effects.flags.iter().any(|flag| matches!(flag.as_str(), "device_read" | "proved_receipt"))
+            && !self.effects.out_writes.iter().any(|w| w.return_min_bytes.is_some())
+            && !self.effects.memory_writes.iter().any(|w| {
+                !matches!(w.get(placement), Ok(Some(_)))
+                    || (matches!(w.base, WireBase::Stack) && (
+                        w.address_bits != abi.pointer_width.bits()
+                            || w.bits == 0
+                            || w.stride.is_some()
+                            || w.arithmetic != WireArithmetic::Native
+                            || w.offset.checked_add(i64::from(w.bits.div_ceil(8))).is_none_or(|end| {
+                                if w.offset < 0 {
+                                    end > 0
+                                } else {
+                                    !(w.offset >= home_lo && end <= home_hi)
+                                }
+                            })
+                    ))
+            })
+    }
+
     /// A conditional live-object assumption cannot override a recorded
     /// lifetime operation or a write through one of this call's actuals.
     pub fn conflicts_with_receiver(&self, args: &[RegId], overlaps: impl FnMut(RegId,i64,u16,bool)->bool) -> bool {

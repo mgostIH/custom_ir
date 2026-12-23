@@ -669,8 +669,11 @@ impl PublishedSummary {
                     receiver_offset: w.displacement,
                 };
                 let slot_bound = site.evidence.slot.is_some_and(|slot| {
-                    dispatch::layout(&ctor.joined().secondary_tables, w.secondary_table)
-                        .and_then(|t| t.slot(slot.offset)) == Some(w.target)
+                    slot.vptr == Some(-w.displacement)
+                        && dispatch::layout(&ctor.joined().secondary_tables, w.secondary_table)
+                            .is_some_and(|t| t.targets.contains(&self.entry))
+                        && dispatch::layout(&ctor.joined().secondary_tables, w.primary_table)
+                            .and_then(|t| t.slot(slot.offset)) == Some(w.target)
                 });
                 if ctor.failure().is_some()
                     || ctor.local().unmodeled_here
@@ -929,7 +932,9 @@ impl PublishedSummary {
             let (_,abi) = query::register_model(header).ok_or("missing secondary table ABI")?;
             let (bits, big) = dispatch::word_format(abi);
             if self.failure().is_some() || big || bits != 64
-                || !self.joined().secondary_tables.is_sorted_by(|a,b| a.base < b.base)
+                || !self.joined().secondary_tables.is_sorted_by(|a,b| {
+                    a.geometry().zip(b.geometry()).is_some_and(|((_, end), (start, _))| end <= start)
+                })
                 || self.joined().secondary_tables.iter().any(|t| t.geometry().is_none() || !t.matches(bits, false))
             {
                 return Err(format!("invalid secondary table prefix in {}", self.entry));
@@ -976,6 +981,7 @@ impl PublishedSummary {
                     || e.linked_table.is_some()
                     || !e.linked_exports.is_empty()
                     || e.writer_accounting.is_some()
+                    || !e.full_writer_inventory()
                     || e.derivation != Some(TargetDerivation::All)
                     || e.secondary_rtti.iter().any(|w| w.displacement <= 0 || w.displacement % step as i64 != 0
                         || w.primary_table == 0 || w.secondary_table == 0 || w.primary_table == w.secondary_table
@@ -984,10 +990,14 @@ impl PublishedSummary {
                         || w.type_descriptor == w.primary_table || w.type_descriptor == w.secondary_table
                         || (w.primary_store.1, w.primary_store.2) == (w.secondary_store.1, w.secondary_store.2)
                         || w.primary_store.0.0 != w.constructor.0 || w.secondary_store.0.0 != w.constructor.0
+                        || w.conditions.stack_frame && !e.conditions.stack_frame
+                        || w.conditions.open_call_preservation && !e.conditions.open_call_preservation
                         || w.conditions.observed_vptr_stability || w.conditions.fresh_unaliased
                         || w.conditions.declared_body || w.conditions.proved_receipt
                         || w.conditions.linked_library || w.conditions.initial_data_section
-                        || e.slot.is_none_or(|s| s.vptr != Some(w.displacement) || w.secondary_table.checked_add_signed(s.offset).is_none())
+                        || e.slot.is_none_or(|s| {
+                            s.vptr != Some(-w.displacement) || w.primary_table.checked_add_signed(s.offset).is_none()
+                        })
                         || !site.targets.contains(&w.target))
                 {
                     return Err(format!("invalid secondary RTTI witness in {}", self.entry));
@@ -1221,9 +1231,27 @@ impl Index {
         slots
     }
 
-    pub(super) fn validate_slots(slots: &[(u64, u16, Pc)]) -> Result<(), String> {
+    pub(super) fn slot_word_bytes(header: &Header) -> Option<u64> {
+        query::register_model(header).map(|(_, abi)| u64::from(dispatch::word_format(abi).0 / 8))
+    }
+
+    pub(super) fn validate_slots(slots: &[(u64, u16, Pc)], word_bytes: Option<u64>) -> Result<(), String> {
         if !slots.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1)) {
             return Err("conflicting immutable dispatch slot owners".into());
+        }
+        if let Some(step) = word_bytes {
+            let mut by_addr = Vec::with_capacity(slots.len());
+            for &(base, index, target) in slots {
+                let addr = base
+                    .checked_add(u64::from(index).checked_mul(step).ok_or("dispatch slot address overflow")?)
+                    .ok_or("dispatch slot address overflow")?;
+                by_addr.push((addr, target));
+            }
+            by_addr.sort_unstable();
+            by_addr.dedup();
+            if !by_addr.is_sorted_by(|a, b| a.0 < b.0) {
+                return Err("conflicting immutable dispatch word addresses".into());
+            }
         }
         Ok(())
     }
@@ -1251,8 +1279,11 @@ impl Index {
             })
             || witnesses.is_empty() != self.linked_dispatch.is_empty()
             || !witnesses.is_sorted_by(|a, b| a < b)
-            // Every slot must name a witness, and no witness may be in any table.
+            // Every slot must name a witness, and no witness or linked helper may be in any table.
             || witnesses.iter().any(|pc| windows.at(pc.1).is_none() || dispatch::contains_address(&self.linked_dispatch, pc.1))
+            || self.header.semantic_contract.linked_captured_helpers.iter().any(|h| {
+                dispatch::contains_address(&self.linked_dispatch, h.entry.1)
+            })
             || self.linked_dispatch.iter().any(|table| {
                 format != Some((table.bits,table.big_endian))
                 || !table.geometry().and_then(|(base, end)| Some((end, windows.at(base)?)))
@@ -1292,6 +1323,9 @@ impl Index {
         }
         let window = self.validate_linked_layout()?;
         self.validate_aliases(&window, |entry| entries.contains_key(&entry))?;
+        if header.semantic_contract.linked_captured_helpers.iter().any(|h| entries.contains_key(&h.binding)) {
+            return Err("linked captured helper binding collides with a local function".into());
+        }
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
@@ -1371,7 +1405,7 @@ impl Index {
                 }
             }
         }
-        Self::validate_slots(&self.slot_inventory())?;
+        Self::validate_slots(&self.slot_inventory(), Self::slot_word_bytes(&self.header))?;
         Ok(())
     }
 

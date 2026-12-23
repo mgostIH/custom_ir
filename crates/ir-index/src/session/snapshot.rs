@@ -109,7 +109,7 @@ impl Snapshot {
         dependencies.numeric.validate_admission(&index.header).map_err(invalid)?;
         let certified = annotations == index.annotations && objects == index.objects
             && dependencies.certificate(&selectors,&index,&stats,&slots) == query_digest;
-        Index::validate_slots(&slots).map_err(invalid)?;
+        Index::validate_slots(&slots, Index::slot_word_bytes(&index.header)).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
             return Err(invalid("linked dispatch disagrees with immutable slot directory"));
@@ -159,6 +159,9 @@ impl Snapshot {
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
         index.validate_aliases(&windows, |pc| selectors.body_slot(pc).is_some()).map_err(invalid)?;
+        if index.header.semantic_contract.linked_captured_helpers.iter().any(|h| selectors.body_slot(h.binding).is_some()) {
+            return Err(invalid("linked captured helper binding collides with a local function"));
+        }
         let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
         let mut snapshot = Self { index, stats, selectors, dependencies, authority, rows, slots, windows, imports, cache, archive, archive_digest, certified,
             decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };

@@ -3,7 +3,7 @@
 # asserts exact agreement.
 
 [schema]
-index_version = 33
+index_version = 34
 
 [qidx]
 version = 15

@@ -246,6 +246,9 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             }
         }
         codeptr::record_scopes(catalog,indices,&collected,&mut joined,abi,image);
+        // Run additive secondary RTTI corroboration after `flow::resolve` so it never
+        // suppresses stronger caller-derived value-flow evidence; `virtual_word()`
+        // forbids negative-vptr and `secondary_rtti` sites from `LiveEpoch` pinning.
         codeptr::corroborate_secondary_rtti(catalog,indices,&collected,&mut joined,abi,image);
         for (entry, checks) in std::mem::take(&mut joined.callback_checks) {
             for (check,site) in checks.iter().zip(joined.records[&entry].iter().filter(|s| s.observed_callback())) {

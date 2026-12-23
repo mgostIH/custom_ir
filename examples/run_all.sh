@@ -93,16 +93,91 @@ fi
 grep -qi "counterexample" "$TMP/demo02.bad.txt"
 echo "  demo02 OK: PROVED + mutant counterexample (rc=$BAD_RC)"
 
-echo "=== Demo 03: Compositional Helper + Caller Inspection (pseudo + pseudo-json) ==="
-cc -O1 -no-pie -g0 "$ROOT/examples/03_compositional_receipts/demo.c" -o "$TMP/demo03.elf"
-"$BIN" elf "$TMP/demo03.elf" --symbol caller --format pseudo-json >"$TMP/demo03.json"
+echo "=== Demo 03: Compositional Receipts (verify helper -> eliminate in caller -> pseudo-json) ==="
+cc -O2 -fno-omit-frame-pointer -no-pie -g0 "$ROOT/examples/03_compositional_receipts/demo.c" -o "$TMP/demo03.elf"
+cat >"$TMP/helper03.ir" <<'IR'
+fn @spec(%x: bv64) -> bv64 {
+bb0:
+  %d: bv64 = shl %x, 1:bv64
+  %r: bv64 = add %d, 1:bv64
+  ret %r
+}
+IR
+cat >"$TMP/caller03.ir" <<'IR'
+fn @spec(%x: bv64) -> bv64 {
+bb0:
+  %q: bv64 = shl %x, 2:bv64
+  %r: bv64 = add %q, 4:bv64
+  ret %r
+}
+IR
+cat >"$TMP/contract03.json" <<'JSON'
+{
+  "registers": [
+    {"id": "rdi", "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}
+  ],
+  "regions": [],
+  "binary_args": [],
+  "spec_args": [{"register": "rdi"}],
+  "outputs": [{"binary": {"register": "rax"}, "spec": {"return": 0}}],
+  "preserved": [],
+  "binary_exit": "return",
+  "binary_bus": "flat",
+  "spec_bus": "flat"
+}
+JSON
+cat >"$TMP/contract03_caller.json" <<'JSON'
+{
+  "registers": [
+    {"id": "rdi", "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}},
+    {"id": "rsp", "init": {"fixed": "0x6ffffff8:bv64"}},
+    {"id": "rax", "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}},
+    {"id": "rbp", "init": {"range": {"width": 64, "lo": 0, "hi": "0xffffffffffffffff"}}}
+  ],
+  "regions": [
+    {"base": {"entry_sp": -32}, "kind": "ram", "bytes": [{"fill": {"count": 32, "value": 0, "free": 255}}]}
+  ],
+  "binary_args": [],
+  "spec_args": [{"register": "rdi"}],
+  "outputs": [{"binary": {"register": "rax"}, "spec": {"return": 0}}],
+  "preserved": ["rbp"],
+  "binary_exit": "return",
+  "binary_bus": "flat",
+  "spec_bus": "flat"
+}
+JSON
+"$BIN" verify --elf "$TMP/demo03.elf" --symbol double_plus_one --spec "$TMP/helper03.ir" \
+    --contract "$TMP/contract03.json" --sat --require exact-total \
+    --export-summary "$TMP/receipts03" --format json >"$TMP/demo03.helper.json"
+"$BIN" verify --elf "$TMP/demo03.elf" --symbol caller --spec "$TMP/caller03.ir" \
+    --contract "$TMP/contract03_caller.json" --sat --require exact-total \
+    --callee-summary "$TMP/receipts03" --export-summary "$TMP/receipts03_caller" \
+    --format json >"$TMP/demo03.caller.json"
+"$BIN" elf "$TMP/demo03.elf" --symbol caller --receipts "$TMP/receipts03_caller" --format pseudo-json >"$TMP/demo03.json"
 python3 -c '
 import json, sys
-doc = json.load(open(sys.argv[1]))
-assert doc["format"] == "custom-ir-pseudo-json" and doc["format_version"] == 1
-assert doc["functions"] and doc["functions"][0]["accounting_verified"] is True
-print("  demo03 OK: caller pseudo-json emitted")
-' "$TMP/demo03.json"
+helper = json.load(open(sys.argv[1]))
+caller = json.load(open(sys.argv[2]))
+pseudo = json.load(open(sys.argv[3]))
+assert helper["verdict"] == "proved_equivalent", helper
+assert caller["verdict"] == "proved_equivalent", caller
+tel = caller["telemetry"]
+assert tel["eliminated_callee_activations"] >= 2, tel
+assert len(tel["eliminated_sites"]) >= 2, tel
+assert pseudo["format"] == "custom-ir-pseudo-json" and pseudo["format_version"] == 1
+caller_entry = tel["eliminated_sites"][0]["caller"]
+expected_entry = f"{caller_entry['"'"'addr'"'"']}/ctx{caller_entry['"'"'context'"'"']}"
+matches = [f for f in pseudo["functions"] if f["entry"] == expected_entry]
+assert len(matches) == 1, [f["entry"] for f in pseudo["functions"]]
+fn = matches[0]
+assert fn["accounting_verified"] is True, fn
+anns = fn["site_receipt_annotations"]
+distinct = {(a["call_block"], a["invocation"]) for a in anns}
+assert len(distinct) >= 2, anns
+blocks_by_id = {b["id"]: b for b in fn["blocks"]}
+assert all(blocks_by_id[a["call_block"]]["term"]["receipt_annotations"] for a in anns), anns
+print("  demo03 OK: helper PROVED, caller eliminated=", tel["eliminated_callee_activations"], "sites=", len(distinct))
+' "$TMP/demo03.helper.json" "$TMP/demo03.caller.json" "$TMP/demo03.json"
 
 echo "=== Demo 04: Live Dynamic Loop (ir-linux-adapter probe -> trace-audit) ==="
 cc -O0 -no-pie -g0 "$ROOT/examples/04_live_dynamic_loop/demo.c" -o "$TMP/demo04.elf"
@@ -180,7 +255,7 @@ PY
 PASSED=$((PASSED + 1))
 
 if [[ "$SKIPPED" -eq 0 ]]; then
-    echo "All $PASSED Round 62 showcase demos PASSED."
+    echo "All $PASSED showcase demos PASSED."
 else
     echo "$PASSED passed, $SKIPPED skipped (build missing adapters to run all 6)."
 fi

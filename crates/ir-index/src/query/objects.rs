@@ -130,7 +130,7 @@ impl Atlas {
             }
         }
         let slots = index.slot_inventory();
-        Index::validate_slots(&slots)?;
+        Index::validate_slots(&slots, Index::slot_word_bytes(&index.header))?;
         for (base, slot, target) in slots {
             a.methods.entry(base).or_default().push((slot, target));
         }

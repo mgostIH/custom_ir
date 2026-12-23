@@ -34,6 +34,8 @@ pub(in crate::whole) struct Bindings<'a> {
     /// Direct calls name the local binding, virtual words the placed entry.
     pub methods: BTreeMap<Address, Vec<&'a ExportSummary>>,
     pub installed: BTreeMap<Address, crate::InstalledProducer>,
+    /// Bound, modeled, non-retiring linked imports eligible for post-capture crossings, mapped to placed entries.
+    pub captured_helpers: BTreeMap<Address, Address>,
     pub effects: Option<&'a BTreeMap<Address,(ExportSummary,Vec<Placement>)>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub factories: BTreeMap<Address, ir_analysis::codeptr::flow::fresh::ObjectState>,
@@ -59,6 +61,9 @@ impl<'a> Transport<'a> {
                 let placed = Address { pc, ..entry };
                 if summary.may_retire() { bindings.retiring.insert(placed); }
                 bindings.methods.entry(placed).or_default().push(summary);
+                if summary.captured_helper_eligible(abi, places) {
+                    bindings.captured_helpers.insert(binding, placed);
+                }
             }
             let (Some(tables), Some(flow)) = (self.tables, &summary.flow) else { continue };
             if flow.fresh.is_some() && summary.validate().is_err() { continue; }

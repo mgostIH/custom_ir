@@ -546,7 +546,7 @@ cargo run --release --locked -p emerald-save --example inspect_module -- --dossi
 cargo run --release --locked -p arch-mips --example inspect_n64 -- --dossier --fixture
 for n in 16 32; do
   cargo run --release --locked -p arch-mips --example inspect_n64 -- \
-    --dossier --rom '/home/dennis/Desktop/Super Mario 64 (USA).n64' --max-functions "$n"
+    --dossier --rom '/path/to/sm64.n64' --max-functions "$n"
 done
 ```
 

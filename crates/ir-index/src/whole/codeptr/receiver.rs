@@ -90,7 +90,11 @@ pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::JoinedEntry],
         let receiver_offset = facts.table_store_offsets[j].1;
         if block.0 < row.blocks && instruction < row.ops as usize && source.0 == row.entry.0
             && table != 0 && table.is_multiple_of(step) && receiver_offset % step as i64 == 0 {
-            row.joined_mut().receiver_stores.push(crate::FreshStore { block:block.0,instruction,source,table,receiver_offset });
+            let store = crate::FreshStore { block:block.0,instruction,source,table,receiver_offset };
+            let stores = &mut row.joined_mut().receiver_stores;
+            if let Err(pos) = stores.binary_search_by_key(&(store.block, store.instruction), |s| (s.block, s.instruction)) {
+                stores.insert(pos, store);
+            }
         }
     }
     let access = ir_core::ast::Access { width:abi.pointer_displacement.word_width(abi.pointer_width),
@@ -144,9 +148,10 @@ const MAX_SECONDARY_WALK_STEPS: usize = 65_536;
 /// Verify that two vptr installations (primary at offset 0 and secondary at
 /// `disp > 0`) on the same incoming `this` receiver coexist on a unique
 /// predecessor chain with no intervening call, clobber, unresolved tail,
-/// potentially aliasing store, or overwrite of either vptr slot. Returns any
-/// `stack_frame` or address conditions incurred when skipping disjoint local
-/// stores, charging every examined block, store, and CFG edge to `steps`.
+/// potentially aliasing store, or overwrite of either vptr slot between the
+/// two stores (or afterward within the second store's own block). Post-install
+/// member-constructor calls in subsequent blocks are allowed because this
+/// emits strictly non-excluding `Corroborated` layout evidence.
 fn chain_between(
     body: &ir_analysis::codeptr::flow::Body,
     first: (u32, usize),
@@ -183,28 +188,6 @@ fn chain_between(
     };
     let (fb, fi) = first;
     let (sb, si) = second;
-    let post_block_clean = |start: u32, steps: &mut usize, cond_check: &mut dyn FnMut(&ir_analysis::codeptr::flow::Store) -> bool| -> bool {
-        if body.blocks.len() > 64 { return false; }
-        let mut queue = vec![start];
-        let mut visited = BTreeSet::from([start]);
-        while let Some(cur) = queue.pop() {
-            if !charge(steps, 1 + body.blocks.len()) { return false; }
-            let Some(cb) = body.blocks.get(cur as usize) else { return false };
-            if cb.clobber.is_some() || cb.callee.is_some() || cb.indirect_call || cb.unresolved_tail { return false; }
-            if cur != start
-                && (!charge(steps, cb.stores.len()) || !cb.stores.iter().all(&mut *cond_check))
-            {
-                return false;
-            }
-            for (next, nb) in body.blocks.iter().enumerate() {
-                let next_id = next as u32;
-                if nb.predecessors.contains(&BlockId(cur)) && visited.insert(next_id) {
-                    queue.push(next_id);
-                }
-            }
-        }
-        true
-    };
     if fb == sb {
         if fi == si { return None; }
         let b = body.blocks.get(fb as usize)?;
@@ -214,7 +197,6 @@ fn chain_between(
         for s in &b.stores {
             if s.index > lo && s.index != hi && !check_store(s) { return None; }
         }
-        if !post_block_clean(fb, steps, &mut check_store) { return None; }
         return Some(cond);
     }
     let mut at = sb;
@@ -229,7 +211,6 @@ fn chain_between(
             if !check_store(s) { return None; }
         }
         if at == fb {
-            if !post_block_clean(sb, steps, &mut check_store) { return None; }
             return Some(cond);
         }
         let &[prev] = b.predecessors.as_slice() else { return None };
@@ -238,6 +219,56 @@ fn chain_between(
         at = prev.0;
     }
     None
+}
+
+fn reaching_vptr_clean(
+    body: &ir_analysis::codeptr::flow::Body,
+    vptr_at: ir_analysis::codeptr::flow::At,
+    this: RegId,
+    offset: i64,
+    width: Width,
+    steps: &mut usize,
+) -> Option<crate::CodePtrConditions> {
+    use ir_analysis::codeptr::flow::Base;
+    use ir_analysis::memory::Span;
+    let demand = Span::scalar(offset, width.bits());
+    let mut cond = crate::CodePtrConditions::default();
+    let mut pending = vec![(vptr_at.block, Some(vptr_at.index))];
+    let mut seen_prefix = false;
+    let mut seen_full = BTreeSet::new();
+    while let Some((block_id, limit)) = pending.pop() {
+        if limit.is_some() {
+            if seen_prefix { continue; }
+            seen_prefix = true;
+        } else {
+            if seen_full.len() >= 64 && !seen_full.contains(&block_id) { return None; }
+            if !seen_full.insert(block_id) { continue; }
+        }
+        let b = body.blocks.get(block_id.0 as usize)?;
+        let next_steps = steps.checked_sub(1 + b.stores.len() + b.predecessors.len())?;
+        *steps = next_steps;
+        if b.clobber.is_some() { return None; }
+        for s in &b.stores {
+            if limit.is_some_and(|end| s.index >= end) { continue; }
+            if let Some(addr) = s.address {
+                super::join_conditions(&mut cond, addr.conditions.into());
+            }
+            if body.disjoint_local(s, Base::Entry(this)) {
+                cond.stack_frame |= s.local.is_some();
+                continue;
+            }
+            let addr = s.address?;
+            if addr.base != Base::Entry(this) { return None; }
+            let span = Span::scalar(addr.offset, s.access.width.bits()).extend(0, addr.index.stride, addr.index.last);
+            if span.overlaps(demand, width) { return None; }
+        }
+        for &prev in &b.predecessors {
+            let pb = body.blocks.get(prev.0 as usize)?;
+            if pb.callee.is_some() || pb.indirect_call || pb.unresolved_tail { return None; }
+            pending.push((prev, None));
+        }
+    }
+    Some(cond)
 }
 
 fn coexisting_install_epoch(
@@ -253,9 +284,10 @@ fn coexisting_install_epoch(
         .or_else(|| (first.0 != second.0).then(|| chain_between(body, second, first, this, disp, width, steps)).flatten())
 }
 
-/// Additive, strictly non-excluding secondary RTTI corroboration. Runs outside
-/// `join/slots/scan.rs` and never modifies `family_bases`, `Scope::Family`,
-/// `ReceiverScan::Scoped`, completeness, or `trace-audit` exclusions.
+/// Additive, strictly non-excluding negative-`vptr` secondary-to-primary RTTI
+/// corroboration. Runs outside `join/slots/scan.rs` and never modifies
+/// `family_bases`, `Scope::Family`, `ReceiverScan::Scoped`, or negative
+/// `trace-audit` exclusions.
 pub(in crate::whole) fn corroborate_secondary_rtti(
     catalog: &mut [crate::whole::JoinedEntry],
     indices: &BTreeMap<Address, usize>,
@@ -382,18 +414,24 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
         let mut total_edges: usize = sites.iter().map(|s| s.targets.len()).sum();
         let mut total_writers: usize = sites.iter().map(|s| s.evidence.writers.len()).sum();
         for site in sites.iter_mut() {
-            // Strictly non-excluding: never touch Exhaustive, Open, Scoped,
-            // Linked, WriterAccounting, InstalledLoad, or Fresh sites, and
-            // never change completeness or reason.
+            // Strictly non-excluding: never touch Exhaustive, Scoped, Linked,
+            // WriterAccounting, InstalledLoad, or Fresh sites. Only negative-vptr
+            // secondary->primary TableRun sites participate (promoting eligible
+            // Open sites to Corroborated, never Exhaustive).
+            let Some(slot) = site.evidence.slot else { continue };
+            let Some(raw_vptr) = slot.vptr else { continue };
+            if raw_vptr >= 0 { continue; }
+            let Some(disp) = raw_vptr.checked_neg() else { continue };
+            let was_open = site.completeness == crate::Completeness::Open;
             if site.origin != crate::SiteOrigin::TableRun
-                || site.completeness != crate::Completeness::Corroborated
+                || !matches!(site.completeness, crate::Completeness::Open | crate::Completeness::Corroborated)
+                || (!was_open && site.evidence.derivation != Some(crate::TargetDerivation::All))
                 || site.evidence.receiver_scan.is_some()
                 || site.evidence.installed.is_some()
                 || site.evidence.fresh.is_some()
                 || site.evidence.linked_table.is_some()
                 || !site.evidence.linked_exports.is_empty()
                 || site.evidence.writer_accounting.is_some()
-                || site.evidence.derivation != Some(crate::TargetDerivation::All)
                 || !site.evidence.full_writer_inventory()
                 || matches!(
                     site.block.and_then(|b| at(collected.get(&owner)?, BlockId(b))),
@@ -415,20 +453,66 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                 crate::SiteKind::TrampolineCall => None,
             };
             let Some(consumer) = consumer else { continue };
-            if consumer.extension.is_some()
+            let consumer_block = consumer.block;
+            if matches!(at(item, consumer_block), Some((DispatchReceiver::Store(_), _)))
+                || consumer.extension.is_some()
                 || consumer.transfer != Some(ir_analysis::codeptr::Transfer::Context(owner.context))
             {
                 continue;
             }
-            let Some(slot) = site.evidence.slot else { continue };
-            let Some(disp) = slot.vptr else { continue };
             let Some(ir_analysis::codeptr::Origin::Slot { offset, vptr: Some(v), access: load, linked_table: None }) =
                 consumer.origin.as_ref() else { continue };
-            if *offset != slot.offset || *v != disp || load.width != access.width || load.endian != access.endian {
+            if *offset != slot.offset || *v != raw_vptr || load.width != access.width || load.endian != access.endian {
                 continue;
             }
+            let Some(&owner_idx) = indices.get(&owner) else { continue };
+            let Some(owner_body) = catalog[owner_idx].flow.as_ref() else { continue };
+            let dispatch_vptr = || {
+                let d = owner_body.dispatches.get(&consumer_block)?;
+                if d.offset != slot.offset { return None; }
+                let &(vp, va) = owner_body.reads.get(&d.table)?;
+                let mut c = crate::CodePtrConditions::from(owner_body.frame_conditions);
+                super::join_conditions(&mut c, d.conditions.into());
+                if let Some(&(sp, _)) = owner_body.reads.get(&d.target) {
+                    super::join_conditions(&mut c, sp.conditions.into());
+                }
+                super::join_conditions(&mut c, vp.conditions.into());
+                Some((d.table, vp, va, c))
+            };
+            let target_vptr = || {
+                let target = owner_body.blocks.get(consumer_block.0 as usize)?.target?;
+                let ir_analysis::codeptr::flow::Base::Load(slot_at) = target.base else { return None };
+                let &(slot_path, _) = owner_body.reads.get(&slot_at)?;
+                if slot_path.offset != slot.offset || slot_path.index.stride != 0 { return None; }
+                let ir_analysis::codeptr::flow::Base::Load(vptr_at) = slot_path.base else { return None };
+                let &(vp, va) = owner_body.reads.get(&vptr_at)?;
+                let mut c = crate::CodePtrConditions::from(owner_body.frame_conditions);
+                super::join_conditions(&mut c, target.conditions.into());
+                super::join_conditions(&mut c, slot_path.conditions.into());
+                super::join_conditions(&mut c, vp.conditions.into());
+                Some((vptr_at, vp, va, c))
+            };
+            // Fall back to the addressed target chain when a spilled vptr leaves
+            // the raw dispatch record pointing at a reload absent from `Body::reads`.
+            let Some((vptr_at, vptr_path, vptr_access, mut consumer_cond)) = dispatch_vptr().or_else(target_vptr) else {
+                continue;
+            };
+            if vptr_path.base != ir_analysis::codeptr::flow::Base::Entry(this)
+                || vptr_path.offset != raw_vptr
+                || vptr_path.index.stride != 0
+                || vptr_access.width != access.width
+                || vptr_access.endian != access.endian
+            {
+                continue;
+            }
+            let Some(reach_cond) = reaching_vptr_clean(owner_body, vptr_at, this, raw_vptr, access.width, &mut walk_steps) else {
+                continue;
+            };
+            super::join_conditions(&mut consumer_cond, reach_cond);
             let Some(slot_index) = crate::dispatch::slot_index(slot.offset, bits) else { continue };
             let Some(pairs) = by_disp.get(&disp) else { continue };
+            let site_before_abi = site.evidence.conditions.abi();
+            let mut promoted = false;
             for pair in pairs {
                 let Some(next_budget) = match_budget.checked_sub(1) else {
                     exhausted = true;
@@ -436,10 +520,14 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                 };
                 match_budget = next_budget;
                 if site.evidence.secondary_rtti.len() >= MAX_SECONDARY_WITNESSES { break; }
-                let Some(run) = joined.prefixes.get(&pair.secondary_table) else { continue };
-                let Some(&target) = run.words.get(slot_index) else { continue };
+                let Some(sec_run) = joined.prefixes.get(&pair.secondary_table) else { continue };
+                let Some(prim_run) = joined.prefixes.get(&pair.primary_table) else { continue };
+                if !sec_run.words.iter().take(crate::dispatch::MAX_WORDS).any(|&pc| pc == owner) {
+                    continue;
+                }
+                let Some(&target) = prim_run.words.get(slot_index) else { continue };
                 if target.context != owner.context || !indices.contains_key(&target) { continue; }
-                let Some(slot_addr) = pair.secondary_table.checked_add_signed(slot.offset) else { continue };
+                let Some(slot_addr) = pair.primary_table.checked_add_signed(slot.offset) else { continue };
                 // Re-decode the slot word directly under the consumer's ABI/access semantics (including alignment).
                 if image.read(slot_addr, *load)
                     .and_then(|w| abi.code_pointer.decode(w.low_u64()))
@@ -474,8 +562,30 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                 {
                     continue;
                 }
+                let make_table = |base: u64, run: &super::leaf::Run| crate::DispatchTable {
+                    base, bits, big_endian: false,
+                    targets: run.words.iter().take(crate::dispatch::MAX_WORDS).copied().map(crate::Pc::from).collect(),
+                };
+                let overlaps = |a: &crate::DispatchTable, b: &crate::DispatchTable| {
+                    a.geometry().zip(b.geometry()).is_some_and(|((a0, a1), (b0, b1))| a0 < b1 && b0 < a1)
+                };
+                let sec_table_rec = make_table(pair.secondary_table, sec_run);
+                let prim_table_rec = make_table(pair.primary_table, prim_run);
+                let existing_tables = &catalog[ctor_idx].analysis.joined().secondary_tables;
+                if overlaps(&sec_table_rec, &prim_table_rec)
+                    || existing_tables.iter().any(|t| {
+                        (t.base != sec_table_rec.base && overlaps(t, &sec_table_rec))
+                            || (t.base != prim_table_rec.base && overlaps(t, &prim_table_rec))
+                    })
+                {
+                    continue;
+                }
+                let mut pair_conditions = pair.conditions;
+                super::join_conditions(&mut pair_conditions, consumer_cond);
                 let target_pc = crate::Pc::from(target);
                 let mut added = false;
+                let before_abi = site.evidence.conditions.abi();
+                let source_for_upgrade = site.source;
                 if !site.targets.contains(&target_pc) {
                     if site.targets.len() >= 16 || total_edges >= super::MAX_FUNCTION_EDGES
                         || site.evidence.writers.len() >= super::MAX_WRITERS_PER_SITE
@@ -487,26 +597,25 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                     if site.evidence.writers.iter().any(|w| w.base == slot_addr && w.target == target_pc) {
                         continue;
                     }
-                    let base_kind = if pair.conditions.abi() || site.evidence.conditions.abi() {
+                    let base_kind = if pair_conditions.abi() || before_abi {
                         crate::EdgeKind::IndirectAbi
                     } else {
                         crate::EdgeKind::IndirectTableRun
                     };
                     let kind = super::joined_edge_kind(base_kind, site.evidence.conditions.initial_data_section, false);
-                    let before_abi = site.evidence.conditions.abi();
                     site.targets.push(target_pc);
                     site.targets.sort_unstable();
                     site.evidence.writers.push(crate::FieldWriter {
                         function: pair.constructor,
-                        source: Some(pair.secondary_store.0),
-                        block: pair.secondary_store.1,
-                        instruction: pair.secondary_store.2,
+                        source: Some(pair.primary_store.0),
+                        block: pair.primary_store.1,
+                        instruction: pair.primary_store.2,
                         target: target_pc,
                         base: slot_addr,
                         stride: 0,
                         count: Some(1),
                         parameter: None,
-                        conditions: pair.conditions,
+                        conditions: pair_conditions,
                     });
                     joined.edges.entry(owner).or_default().push(crate::CallEdge {
                         target: target_pc, kind, source, reads: None, location: Some(slot_addr), args: Vec::new(),
@@ -517,15 +626,11 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                     total_edges += 1;
                     total_writers += 1;
                     added = true;
-                    if !before_abi && pair.conditions.abi() {
-                        for w in &mut site.evidence.writers {
-                            super::join_conditions(&mut w.conditions, pair.conditions);
-                        }
-                        if let Some(edges) = joined.edges.get_mut(&owner) {
-                            for e in edges.iter_mut().filter(|e| e.source == source && e.kind == crate::EdgeKind::IndirectTableRun && site.targets.contains(&e.target)) {
-                                e.kind = crate::EdgeKind::IndirectAbi;
-                            }
-                        }
+                    if was_open && !promoted {
+                        site.completeness = crate::Completeness::Corroborated;
+                        site.evidence.derivation = Some(crate::TargetDerivation::All);
+                        site.reason = Some(crate::IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset);
+                        promoted = true;
                     }
                 }
                 let witness = crate::SecondaryRttiWitness {
@@ -537,24 +642,50 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
                     displacement: pair.displacement,
                     type_descriptor: pair.type_descriptor,
                     target: target_pc,
-                    conditions: pair.conditions,
+                    conditions: pair_conditions,
                 };
-                if !site.evidence.secondary_rtti.contains(&witness) {
-                    if added {
-                        super::join_conditions(&mut site.evidence.conditions, pair.conditions);
-                    }
+                let inserted_witness = !site.evidence.secondary_rtti.contains(&witness) && (!was_open || promoted);
+                if inserted_witness {
+                    super::join_conditions(&mut site.evidence.conditions, pair_conditions);
                     store_map.insert(p_key, p_store);
                     store_map.insert(s_key, s_store);
                     let ctor_joined = catalog[ctor_idx].analysis.joined_mut();
-                    if let Err(pos) = ctor_joined.secondary_tables.binary_search_by_key(&pair.secondary_table, |t| t.base) {
-                        let targets = run.words.iter().take(crate::dispatch::MAX_WORDS)
-                            .copied().map(crate::Pc::from).collect();
-                        ctor_joined.secondary_tables.insert(pos, crate::DispatchTable {
-                            base: pair.secondary_table, bits, big_endian: false, targets,
-                        });
-                    }
+                    let insert_table = |tables: &mut Vec<crate::DispatchTable>, table: crate::DispatchTable| {
+                        if let Err(pos) = tables.binary_search_by_key(&table.base, |t| t.base) {
+                            tables.insert(pos, table);
+                        }
+                    };
+                    insert_table(&mut ctor_joined.secondary_tables, sec_table_rec);
+                    insert_table(&mut ctor_joined.secondary_tables, prim_table_rec);
                     site.evidence.secondary_rtti.push(witness);
                 }
+                if (added || inserted_witness) && !before_abi && pair_conditions.abi() {
+                    for w in &mut site.evidence.writers {
+                        super::join_conditions(&mut w.conditions, pair_conditions);
+                    }
+                    if let Some(source) = source_for_upgrade
+                        && let Some(edges) = joined.edges.get_mut(&owner)
+                    {
+                        for e in edges.iter_mut().filter(|e| e.source == source && e.kind == crate::EdgeKind::IndirectTableRun && site.targets.contains(&e.target)) {
+                            e.kind = crate::EdgeKind::IndirectAbi;
+                        }
+                    }
+                }
+            }
+            if promoted {
+                joined.uncorroborated.remove(&(owner, consumer_block));
+                joined.profile.uncorroborated = joined.uncorroborated.len();
+                if let Some(losses) = joined.losses.get_mut(&owner) {
+                    losses.retain(|loss| (loss.source, loss.block, loss.kind) != (site.source, site.block, site.kind));
+                    if losses.is_empty() {
+                        joined.losses.remove(&owner);
+                    }
+                }
+                joined.profile.partial += 1;
+                joined.profile.open = joined.profile.open.saturating_sub(1);
+            }
+            if (!was_open || promoted) && !site_before_abi && site.evidence.conditions.abi() {
+                joined.profile.abi_conditional += 1;
             }
             site.evidence.secondary_rtti.sort();
             if exhausted { break 'match_sites; }
@@ -1170,62 +1301,62 @@ mod tests {
         let abi = &arch_common::abi::WIN64;
         let this = abi.args[0].0;
         let base = 0x1_0000u64;
-        let mut buf = [0u8; 512];
-        // Layout:
-        //   primary vtable at base+0x08 (COL ptr at base+0x00, slot0 at base+0x08, slot1 at base+0x10)
-        //   secondary vtable at base+0x28 (COL ptr at base+0x20, slot0 at base+0x28, slot1 at base+0x30)
-        //   primary COL at base+0x40 (offset=0, cdOffset=0, type=base+0x100, hierarchy=base+0x80, pSelf=0x40)
-        //   secondary COL at base+0x60 (offset=16, cdOffset=0, type=base+0x100, hierarchy=base+0x80, pSelf=0x60)
-        //   hierarchy at base+0x80 (count=2, array=base+0x90)
-        //   array at base+0x90 -> [base+0xa0, base+0xc0]
-        //   self BaseClassDesc at base+0xa0 (type=0x100, numContained=1, pmd=(0,-1,0))
-        //   secondary BaseClassDesc at base+0xc0 (type=0x120, numContained=0, pmd=(16,-1,0))
+        let mut buf = [0u8; 768];
+        // Layout for primary/secondary pair 1 (e.g. CCLayerColor):
+        //   primary vtable at base+0x08 (COL at base+0x40, slot0=target_a, slot1=target_a)
+        //   secondary vtable at base+0x28 (COL at base+0x60, slot0=caller, slot1=caller)
+        // Layout for primary/secondary pair 2 (e.g. CCLayerGradient):
+        //   primary vtable at base+0x108 (COL at base+0x140, slot0=target_b, slot1=target_b)
+        //   secondary vtable at base+0x128 (COL at base+0x160, slot0=caller, slot1=caller)
         let prim_table = base + 0x08;
         let sec_table = base + 0x28;
-        let prim_col = base + 0x40;
-        let sec_col = base + 0x60;
+        let prim_table2 = base + 0x108;
+        let sec_table2 = base + 0x128;
         let target_a = Address { context: ContextId(0), pc: 0x2_0000 };
         let target_b = Address { context: ContextId(0), pc: 0x2_0040 };
         let ctor = Address { context: ContextId(0), pc: 0x2_0100 };
+        let ctor2 = Address { context: ContextId(0), pc: 0x2_0180 };
         let caller = Address { context: ContextId(0), pc: 0x2_0200 };
         let put64 = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
         let put32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        put64(&mut buf, 0x00, prim_col);
-        put64(&mut buf, 0x08, target_a.pc);
-        put64(&mut buf, 0x10, target_a.pc);
-        put64(&mut buf, 0x20, sec_col);
-        put64(&mut buf, 0x28, target_b.pc);
-        put64(&mut buf, 0x30, target_b.pc);
-        // Primary COL
-        put32(&mut buf, 0x40, 1); put32(&mut buf, 0x44, 0); put32(&mut buf, 0x48, 0);
-        put32(&mut buf, 0x4c, 0x100); put32(&mut buf, 0x50, 0x80); put32(&mut buf, 0x54, 0x40);
-        // Secondary COL
-        put32(&mut buf, 0x60, 1); put32(&mut buf, 0x64, 16); put32(&mut buf, 0x68, 0);
-        put32(&mut buf, 0x6c, 0x100); put32(&mut buf, 0x70, 0x80); put32(&mut buf, 0x74, 0x60);
-        // Hierarchy + array
-        put32(&mut buf, 0x88, 2); put32(&mut buf, 0x8c, 0x90);
-        put32(&mut buf, 0x90, 0xa0); put32(&mut buf, 0x94, 0xc0);
-        // Self BaseClassDesc
-        put32(&mut buf, 0xa0, 0x100); put32(&mut buf, 0xa4, 1);
-        put32(&mut buf, 0xa8, 0); put32(&mut buf, 0xac, (-1i32) as u32); put32(&mut buf, 0xb0, 0);
-        // Secondary BaseClassDesc (mdisp=16, pdisp=-1)
-        put32(&mut buf, 0xc0, 0x120); put32(&mut buf, 0xc4, 0);
-        put32(&mut buf, 0xc8, 16); put32(&mut buf, 0xcc, (-1i32) as u32); put32(&mut buf, 0xd0, 0);
+        let fill_pair = |b: &mut [u8], off: usize, td: u32, base_td: u32, prim_tgt: u64, sec_tgt: u64| {
+            put64(b, off, base + off as u64 + 0x40);
+            put64(b, off + 0x08, prim_tgt);
+            put64(b, off + 0x10, prim_tgt);
+            put64(b, off + 0x20, base + off as u64 + 0x60);
+            put64(b, off + 0x28, sec_tgt);
+            put64(b, off + 0x30, sec_tgt);
+            // Primary COL
+            put32(b, off + 0x40, 1); put32(b, off + 0x44, 0); put32(b, off + 0x48, 0);
+            put32(b, off + 0x4c, td); put32(b, off + 0x50, (off + 0x80) as u32); put32(b, off + 0x54, (off + 0x40) as u32);
+            // Secondary COL
+            put32(b, off + 0x60, 1); put32(b, off + 0x64, 16); put32(b, off + 0x68, 0);
+            put32(b, off + 0x6c, td); put32(b, off + 0x70, (off + 0x80) as u32); put32(b, off + 0x74, (off + 0x60) as u32);
+            // Hierarchy + array
+            put32(b, off + 0x88, 2); put32(b, off + 0x8c, (off + 0x90) as u32);
+            put32(b, off + 0x90, (off + 0xa0) as u32); put32(b, off + 0x94, (off + 0xc0) as u32);
+            // Self BaseClassDesc (mdisp=0, pdisp=-1, vdisp=0)
+            put32(b, off + 0xa0, td); put32(b, off + 0xa4, 1);
+            put32(b, off + 0xa8, 0); put32(b, off + 0xac, (-1i32) as u32); put32(b, off + 0xb0, 0);
+            // Secondary BaseClassDesc (mdisp=16, pdisp=-1, vdisp=0)
+            put32(b, off + 0xc0, base_td); put32(b, off + 0xc4, 0);
+            put32(b, off + 0xc8, 16); put32(b, off + 0xcc, (-1i32) as u32); put32(b, off + 0xd0, 0);
+        };
+        fill_pair(&mut buf, 0x000, 0x200, 0x220, target_a.pc, caller.pc);
+        fill_pair(&mut buf, 0x100, 0x240, 0x220, target_b.pc, caller.pc);
 
-        let build_and_check = |bytes: &[u8], ctor_body: &str| -> Result<Vec<crate::SecondaryRttiWitness>, String> {
-            let spans = [(base, bytes)];
-            let image = ReadOnlyImage::new(&spans)?;
+        let make_ctor = |addr: Address, ctor_body: &str, p_tab: u64, s_tab: u64| -> Result<(crate::whole::JoinedEntry, Collected), String> {
             let ctor_fn = parse(ctor_body)?;
             let mut sources = ir_core::provenance::Provenance::new();
             for (bi, b) in ctor_fn.blocks.iter().enumerate() {
                 for (ii, _) in b.insts.iter().enumerate() {
                     sources.insert(Site::Inst(BlockId(bi as u32), ii), vec![ir_core::provenance::SourceInst {
-                        address: Address { context: ContextId(0), pc: ctor.pc + (bi as u64) * 16 + ii as u64 },
+                        address: Address { context: ContextId(0), pc: addr.pc + (bi as u64) * 16 + ii as u64 },
                         bytes: Box::default(),
                     }].into());
                 }
                 sources.insert(Site::Term(BlockId(bi as u32)), vec![ir_core::provenance::SourceInst {
-                    address: Address { context: ContextId(0), pc: ctor.pc + (bi as u64) * 16 + 15 },
+                    address: Address { context: ContextId(0), pc: addr.pc + (bi as u64) * 16 + 15 },
                     bytes: Box::default(),
                 }].into());
             }
@@ -1234,23 +1365,61 @@ mod tests {
             let p_site = Site::Inst(BlockId(0), 1);
             let s_site = Site::Inst(BlockId(0), 3);
             let facts = Facts {
-                table_stores: vec![(p_site, prim_table), (s_site, sec_table)],
+                table_stores: vec![(p_site, p_tab), (s_site, s_tab)],
                 table_store_offsets: vec![(p_site, 0), (s_site, 16)],
                 receiver_table_stores: vec![(p_site, Default::default())],
                 secondary_receiver_stores: vec![SecondaryReceiverStore { site: s_site, displacement: 16, conditions: Default::default() }],
                 ..Default::default()
             };
-            let collected_ctor = Collected {
+            let coll = Collected {
                 facts,
                 sources: BTreeMap::new(),
                 writer_sources: BTreeMap::from([
-                    (p_site, crate::Pc(0, ctor.pc + 1)),
-                    (s_site, crate::Pc(0, ctor.pc + 3)),
+                    (p_site, crate::Pc(0, addr.pc + 1)),
+                    (s_site, crate::Pc(0, addr.pc + 3)),
                 ]),
                 discovery: Default::default(),
                 callbacks: Default::default(),
             };
-            collected_ctor.validate()?;
+            coll.validate()?;
+            let mut e = crate::whole::JoinedEntry::fixture(addr, String::new());
+            e.set_flow(flow);
+            Ok((e, coll))
+        };
+
+        let make_caller_ir = |reg: RegId, vptr_off: i64, prefix: &str| -> Result<(crate::whole::JoinedEntry, Collected), String> {
+            let op = if vptr_off < 0 {
+                format!("sub %p, {}:bv64", -vptr_off)
+            } else {
+                format!("add %p, {vptr_off}:bv64")
+            };
+            let caller_ir = format!(
+                "fn @caller() -> () {{ entry:
+                 %p: bv64 = read_reg[{}, bv64]
+                 %vp: bv64 = {op}
+                 {prefix}
+                 %vt: bv64 = read_mem[bv64, le, align=1] %vp
+                 %sl: bv64 = add %vt, 8:bv64
+                 %fn: bv64 = read_mem[bv64, le, align=1] %sl
+                 call 0:bv32, %fn, done
+                 done: ret }}", reg.0
+            );
+            let caller_fn = parse(&caller_ir)?;
+            let mut sources = ir_core::provenance::Provenance::new();
+            for (bi, b) in caller_fn.blocks.iter().enumerate() {
+                for (ii, _) in b.insts.iter().enumerate() {
+                    sources.insert(Site::Inst(BlockId(bi as u32), ii), vec![ir_core::provenance::SourceInst {
+                        address: Address { context: ContextId(0), pc: caller.pc + (bi as u64) * 16 + ii as u64 },
+                        bytes: Box::default(),
+                    }].into());
+                }
+                sources.insert(Site::Term(BlockId(bi as u32)), vec![ir_core::provenance::SourceInst {
+                    address: Address { context: ContextId(0), pc: caller.pc + (bi as u64) * 16 + 15 },
+                    bytes: Box::default(),
+                }].into());
+            }
+            let flow = ir_analysis::codeptr::flow::collect(&caller_fn, abi,
+                ir_analysis::frame::FrameContract::AbiPrivateLocals, &sources, &|_, _| None);
             let caller_access = ir_core::ast::Access { width: abi.pointer_width, endian: ir_core::ast::Endian::Little, align: 1 };
             let caller_facts = Facts {
                 sites: vec![ir_analysis::codeptr::IndirectSite {
@@ -1258,61 +1427,98 @@ mod tests {
                     forwarded: false,
                     transfer: Some(ir_analysis::codeptr::Transfer::Context(ContextId(0))),
                     origin: Some(ir_analysis::codeptr::Origin::Slot {
-                        offset: 8, vptr: Some(16), access: caller_access, linked_table: None,
+                        offset: 8, vptr: Some(vptr_off), access: caller_access, linked_table: None,
                     }),
                     extension: None,
                     conditions: Default::default(),
                 }],
                 ..Default::default()
             };
-            let collected_caller = Collected {
+            let mut e = crate::whole::JoinedEntry::fixture(caller, String::new());
+            e.set_flow(flow);
+            Ok((e, Collected {
                 facts: caller_facts,
                 sources: BTreeMap::new(),
                 writer_sources: BTreeMap::new(),
                 discovery: Default::default(),
                 callbacks: Default::default(),
-            };
-            let collected = BTreeMap::from([(ctor, collected_ctor), (caller, collected_caller)]);
-            let make_entry = |addr: Address, flow_opt| {
-                let mut e = crate::whole::JoinedEntry::fixture(addr, String::new());
-                if let Some(fl) = flow_opt { e.set_flow(fl); }
-                e
-            };
-            let mut catalog = vec![
-                make_entry(ctor, Some(flow)),
-                make_entry(target_a, None),
-                make_entry(target_b, None),
-                make_entry(caller, None),
-            ];
+            }))
+        };
+
+        let make_caller = |reg: RegId, vptr_off: i64| make_caller_ir(reg, vptr_off, "");
+        let run_with_caller = |bytes: &[u8], ctor_body: &str, ctor2_body: Option<&str>, vptr_off: i64, start_open: bool, sec_has_caller: bool, reg: RegId, prefix: &str|
+            -> Result<(crate::IndirectRecord, Vec<crate::DispatchTable>, usize, usize, usize), String>
+        {
+            let spans = [(base, bytes)];
+            let image = ReadOnlyImage::new(&spans)?;
+            let (e1, c1) = make_ctor(ctor, ctor_body, prim_table, sec_table)?;
+            let (caller_entry, caller_coll) = make_caller_ir(reg, vptr_off, prefix)?;
+            let mut collected = BTreeMap::from([
+                (ctor, c1),
+                (caller, caller_coll),
+            ]);
+            let make_entry = |addr: Address| crate::whole::JoinedEntry::fixture(addr, String::new());
+            let mut catalog = vec![e1, make_entry(target_a), make_entry(target_b), caller_entry];
+            let sec_member = if sec_has_caller { caller } else { target_a };
+            let mut prefixes = BTreeMap::from([
+                (prim_table, crate::whole::codeptr::leaf::Run::immutable(vec![target_a, target_a])),
+                (sec_table, crate::whole::codeptr::leaf::Run::immutable(vec![sec_member, sec_member])),
+            ]);
+            if let Some(body2) = ctor2_body {
+                let (e2, c2) = make_ctor(ctor2, body2, prim_table2, sec_table2)?;
+                catalog.push(e2);
+                collected.insert(ctor2, c2);
+                prefixes.insert(prim_table2, crate::whole::codeptr::leaf::Run::immutable(vec![target_b, target_b]));
+                prefixes.insert(sec_table2, crate::whole::codeptr::leaf::Run::immutable(vec![caller, caller]));
+            }
             let indices: BTreeMap<_, _> = catalog.iter().enumerate().map(|(i, e)| (Address::from(e.analysis.entry), i)).collect();
-            let mut joined = crate::whole::codeptr::Joined {
-                edges: BTreeMap::new(), targets: BTreeSet::new(), records: BTreeMap::new(),
-                registry_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(), callback_checks: BTreeMap::new(),
-                uncorroborated: BTreeSet::new(), profile: Default::default(), leaf_vtables: BTreeMap::new(),
-                prefixes: BTreeMap::from([(sec_table, crate::whole::codeptr::leaf::Run::immutable(vec![target_b, target_b]))]),
-                membership_incomplete: false, omitted_members: BTreeSet::new(), leaf_relays: BTreeMap::new(),
-                losses: BTreeMap::new(), producers: BTreeMap::new(), certified_dispatches: BTreeSet::new(),
-            };
             let site = crate::IndirectRecord {
                 block: Some(0), source: Some(caller.into()), kind: crate::SiteKind::ComputedCall,
                 origin: crate::SiteOrigin::TableRun, location: None,
-                completeness: crate::Completeness::Corroborated,
-                reason: Some(crate::IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset),
-                targets: vec![target_a.into()],
+                completeness: if start_open { crate::Completeness::Open } else { crate::Completeness::Corroborated },
+                reason: Some(if start_open {
+                    crate::IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot
+                } else {
+                    crate::IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset
+                }),
+                targets: Vec::new(),
                 evidence: crate::IndirectEvidence {
-                    slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(16) }),
-                    derivation: Some(crate::TargetDerivation::All),
+                    slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(vptr_off) }),
+                    derivation: (!start_open).then_some(crate::TargetDerivation::All),
                     ..Default::default()
                 },
             };
-            joined.records.insert(caller, vec![site]);
+            let mut losses = BTreeMap::new();
+            let mut uncorroborated = BTreeSet::new();
+            let mut open = 0;
+            let mut partial = 0;
+            if start_open {
+                open = 1;
+                uncorroborated.insert((caller, BlockId(0)));
+                losses.insert(caller, vec![crate::FlowLoss::new(&site, caller.into(), ir_analysis::codeptr::flow::Blocker::UnresolvedReceiver)]);
+            } else {
+                partial = 1;
+            }
+            let mut joined = crate::whole::codeptr::Joined {
+                edges: BTreeMap::new(), targets: BTreeSet::new(), records: BTreeMap::from([(caller, vec![site])]),
+                registry_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(), callback_checks: BTreeMap::new(),
+                uncorroborated,
+                profile: crate::whole::codeptr::IndirectProfile { open, partial, ..Default::default() },
+                leaf_vtables: BTreeMap::new(),
+                prefixes,
+                membership_incomplete: false, omitted_members: BTreeSet::new(), leaf_relays: BTreeMap::new(),
+                losses, producers: BTreeMap::new(), certified_dispatches: BTreeSet::new(),
+            };
             corroborate_secondary_rtti(&mut catalog, &indices, &collected, &mut joined, abi, &image);
-            let out = &joined.records[&caller][0];
-            assert_eq!(out.completeness, crate::Completeness::Corroborated);
-            assert!(out.evidence.receiver_scan.is_none());
-            assert!(out.targets.contains(&target_a.into()));
-            Ok(out.evidence.secondary_rtti.clone())
+            let out = joined.records[&caller][0].clone();
+            let sec_tables = catalog[0].analysis.joined().secondary_tables.clone();
+            let rem_losses = joined.losses.get(&caller).map_or(0, Vec::len);
+            Ok((out, sec_tables, joined.profile.open, joined.profile.partial, rem_losses))
         };
+        let run = |bytes: &[u8], ctor_body: &str, ctor2_body: Option<&str>, vptr_off: i64, start_open: bool, sec_has_caller: bool| {
+            run_with_caller(bytes, ctor_body, ctor2_body, vptr_off, start_open, sec_has_caller, RegId(this), "")
+        };
+
         let good_ctor = format!(
             "fn @ctor() -> () {{ entry:
              %p: bv64 = read_reg[{this}, bv64]
@@ -1321,28 +1527,75 @@ mod tests {
              write_mem[bv64, le, align=1] %q, {sec_table:#x}:bv64
              ret }}"
         );
-        let w = build_and_check(&buf, &good_ctor)?;
-        assert_eq!(w.len(), 1);
-        assert_eq!(w[0].primary_table, prim_table);
-        assert_eq!(w[0].secondary_table, sec_table);
-        assert_eq!(w[0].target, target_b.into());
-        assert_eq!(w[0].displacement, 16);
-        assert_eq!(w[0].type_descriptor, base + 0x100);
+        let good_ctor2 = format!(
+            "fn @ctor2() -> () {{ entry:
+             %p: bv64 = read_reg[{this}, bv64]
+             write_mem[bv64, le, align=1] %p, {prim_table2:#x}:bv64
+             %q: bv64 = add %p, 16:bv64
+             write_mem[bv64, le, align=1] %q, {sec_table2:#x}:bv64
+             ret }}"
+        );
+        // Positive 1: Open negative-vptr site promotes to Corroborated (never Exhaustive),
+        // preserves BOTH subclass targets (non-excluding), stores both table prefixes,
+        // updates profile counts, and clears flow_losses.
+        let (out, sec_tables, open, partial, rem_losses) = run(&buf, &good_ctor, Some(&good_ctor2), -16, true, true)?;
+        assert_eq!(out.completeness, crate::Completeness::Corroborated);
+        assert_eq!(out.reason, Some(crate::IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset));
+        assert_eq!(out.evidence.derivation, Some(crate::TargetDerivation::All));
+        assert!(out.evidence.receiver_scan.is_none());
+        assert_eq!(out.targets, [target_a.into(), target_b.into()]);
+        assert_eq!(out.evidence.secondary_rtti.len(), 2);
+        assert_eq!(out.evidence.secondary_rtti[0].primary_table, prim_table);
+        assert_eq!(out.evidence.secondary_rtti[0].secondary_table, sec_table);
+        assert_eq!(out.evidence.secondary_rtti[0].target, target_a.into());
+        assert_eq!(out.evidence.secondary_rtti[1].primary_table, prim_table2);
+        assert_eq!(out.evidence.secondary_rtti[1].target, target_b.into());
+        assert_eq!(sec_tables.iter().map(|t| t.base).collect::<Vec<_>>(), [prim_table, sec_table]);
+        assert_eq!((open, partial, rem_losses), (0, 1, 0));
+
+        // Positive 2: post-install member-constructor call in successor block IS accepted.
+        let post_call_ctor = format!(
+            "fn @ctor() -> () {{ entry:
+             %p: bv64 = read_reg[{this}, bv64]
+             write_mem[bv64, le, align=1] %p, {prim_table:#x}:bv64
+             %q: bv64 = add %p, 16:bv64
+             write_mem[bv64, le, align=1] %q, {sec_table:#x}:bv64
+             jump tail
+             tail:
+             call 0:bv32, 0x20000:bv64, done
+             done:
+             ret }}"
+        );
+        let (post_out, ..) = run(&buf, &post_call_ctor, None, -16, true, true)?;
+        assert_eq!(post_out.evidence.secondary_rtti.len(), 1);
+        assert_eq!(post_out.targets, [target_a.into()]);
+
+        // Negative 0: positive vptr (+16) is rejected (dead path removed).
+        let (pos_out, ..) = run(&buf, &good_ctor, None, 16, false, true)?;
+        assert!(pos_out.evidence.secondary_rtti.is_empty());
+
+        // Negative 0b: consumer absent from secondary table rejected.
+        let mut absent = buf;
+        put64(&mut absent, 0x28, target_a.pc);
+        put64(&mut absent, 0x30, target_a.pc);
+        let (absent_out, ..) = run(&absent, &good_ctor, None, -16, true, false)?;
+        assert_eq!(absent_out.completeness, crate::Completeness::Open);
+        assert!(absent_out.evidence.secondary_rtti.is_empty());
 
         // Negative 1: virtual base (pdisp = 0) rejected.
         let mut virt = buf;
         put32(&mut virt, 0xcc, 0);
-        assert!(build_and_check(&virt, &good_ctor)?.is_empty());
+        assert!(run(&virt, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 2: construction table (constructor_offset != 0) rejected.
         let mut ctor_tab = buf;
         put32(&mut ctor_tab, 0x68, 4);
-        assert!(build_and_check(&ctor_tab, &good_ctor)?.is_empty());
+        assert!(run(&ctor_tab, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 3: mismatched COL offset rejected.
         let mut bad_disp = buf;
         put32(&mut bad_disp, 0x64, 24);
-        assert!(build_and_check(&bad_disp, &good_ctor)?.is_empty());
+        assert!(run(&bad_disp, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 4: overwritten primary store after secondary store (same block) rejected.
         let overwritten = format!(
@@ -1354,21 +1607,7 @@ mod tests {
              write_mem[bv64, le, align=1] %p, {sec_table:#x}:bv64
              ret }}"
         );
-        assert!(build_and_check(&buf, &overwritten)?.is_empty());
-
-        // Negative 4b: overwritten primary store in a successor block rejected.
-        let overwritten_next = format!(
-            "fn @ctor() -> () {{ entry:
-             %p: bv64 = read_reg[{this}, bv64]
-             write_mem[bv64, le, align=1] %p, {prim_table:#x}:bv64
-             %q: bv64 = add %p, 16:bv64
-             write_mem[bv64, le, align=1] %q, {sec_table:#x}:bv64
-             jump tail
-             tail:
-             write_mem[bv64, le, align=1] %p, {sec_table:#x}:bv64
-             ret }}"
-        );
-        assert!(build_and_check(&buf, &overwritten_next)?.is_empty());
+        assert!(run(&buf, &overwritten, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 5: aliasing write through a second parameter between stores rejected.
         let alias_ctor = format!(
@@ -1381,36 +1620,26 @@ mod tests {
              write_mem[bv64, le, align=1] %q, {sec_table:#x}:bv64
              ret }}", abi.args[1].0
         );
-        assert!(build_and_check(&buf, &alias_ctor)?.is_empty());
+        assert!(run(&buf, &alias_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
-        // Negative 6: non-8-byte-aligned type_descriptor (0x104) rejected.
+        // Negative 6: non-8-byte-aligned type_descriptor (0x204) rejected.
         let mut bad_td = buf;
-        put32(&mut bad_td, 0x4c, 0x104);
-        put32(&mut bad_td, 0x6c, 0x104);
-        put32(&mut bad_td, 0xa0, 0x104);
-        assert!(build_and_check(&bad_td, &good_ctor)?.is_empty());
+        put32(&mut bad_td, 0x4c, 0x204);
+        put32(&mut bad_td, 0x6c, 0x204);
+        put32(&mut bad_td, 0xa0, 0x204);
+        assert!(run(&bad_td, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 8: non-zero self PMD mdisp rejected.
         let mut bad_self_pmd = buf;
         put32(&mut bad_self_pmd, 0xa8, 16);
-        assert!(build_and_check(&bad_self_pmd, &good_ctor)?.is_empty());
+        assert!(run(&bad_self_pmd, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Negative 9: secondary-only self PMD (no distinct non-self base) rejected.
         let mut self_only = buf;
         put32(&mut self_only, 0x88, 1);
         put32(&mut self_only, 0xa4, 0);
         put32(&mut self_only, 0xa8, 16);
-        assert!(build_and_check(&self_only, &good_ctor)?.is_empty());
-
-        // Negative 7: unresolved_tail exit in post-store walk rejected.
-        let mut steps = MAX_SECONDARY_WALK_STEPS;
-        let tail_fn = parse(&good_ctor)?;
-        let mut tail_flow = ir_analysis::codeptr::flow::collect(
-            &tail_fn, abi, ir_analysis::frame::FrameContract::AbiPrivateLocals,
-            &ir_core::provenance::Provenance::new(), &|_, _| None,
-        ).map_err(|e| format!("{e:?}"))?;
-        tail_flow.blocks[0].unresolved_tail = true;
-        assert!(coexisting_install_epoch(&tail_flow, (0, 1), (0, 3), abi.args[0], 16, abi.pointer_width, &mut steps).is_none());
+        assert!(run(&self_only, &good_ctor, None, -16, true, true)?.0.evidence.secondary_rtti.is_empty());
 
         // Collected::validate rejects invalid secondary_receiver_stores (zero disp, unaligned, duplicate with primary).
         let bad = Collected {
@@ -1424,6 +1653,166 @@ mod tests {
             discovery: Default::default(), callbacks: Default::default(),
         };
         assert!(bad.validate().is_err());
+
+        // Negative 10: negative-vptr load derived from a non-`this` register (arg1) rejected.
+        let (other_reg_out, ..) = run_with_caller(&buf, &good_ctor, None, -16, true, true, abi.args[1], "")?;
+        assert_eq!(other_reg_out.completeness, crate::Completeness::Open);
+        assert!(other_reg_out.evidence.secondary_rtti.is_empty());
+
+        // Negative 11: dominating partial byte overwrite of [this - 16] before vptr load rejected.
+        let (clobbered_out, ..) = run_with_caller(
+            &buf, &good_ctor, None, -16, true, true, RegId(this),
+            "write_mem[bv8, le, align=1] %vp, 0:bv8",
+        )?;
+        assert_eq!(clobbered_out.completeness, crate::Completeness::Open);
+        assert!(clobbered_out.evidence.secondary_rtti.is_empty());
+
+        // Negative 12: loop backedge into vptr-load block with post-load overwrite of [this - 16] rejected.
+        let loop_ir = format!(
+            "fn @caller() -> () {{
+             entry:
+               jump loop
+             loop:
+               %p: bv64 = read_reg[{this}, bv64]
+               %vp: bv64 = sub %p, 16:bv64
+               %vt: bv64 = read_mem[bv64, le, align=1] %vp
+               %sl: bv64 = add %vt, 8:bv64
+               %fn: bv64 = read_mem[bv64, le, align=1] %sl
+               write_mem[bv8, le, align=1] %vp, 0:bv8
+               %c: bv1 = read_input[0, bv1]
+               br_if %c, loop, go
+             go:
+               call 0:bv32, %fn, done
+             done:
+               ret }}"
+        );
+        let loop_fn = parse(&loop_ir)?;
+        let mut loop_sources = ir_core::provenance::Provenance::new();
+        for (bi, b) in loop_fn.blocks.iter().enumerate() {
+            for (ii, _) in b.insts.iter().enumerate() {
+                loop_sources.insert(Site::Inst(BlockId(bi as u32), ii), vec![ir_core::provenance::SourceInst {
+                    address: Address { context: ContextId(0), pc: caller.pc + (bi as u64) * 16 + ii as u64 },
+                    bytes: Box::default(),
+                }].into());
+            }
+            loop_sources.insert(Site::Term(BlockId(bi as u32)), vec![ir_core::provenance::SourceInst {
+                address: Address { context: ContextId(0), pc: caller.pc + (bi as u64) * 16 + 15 },
+                bytes: Box::default(),
+            }].into());
+        }
+        let loop_flow = ir_analysis::codeptr::flow::collect(&loop_fn, abi,
+            ir_analysis::frame::FrameContract::AbiPrivateLocals, &loop_sources, &|_, _| None);
+        let mut loop_entry = crate::whole::JoinedEntry::fixture(caller, String::new());
+        loop_entry.set_flow(loop_flow);
+        let spans = [(base, &buf[..])];
+        let image = ReadOnlyImage::new(&spans)?;
+        let (e1, c1) = make_ctor(ctor, &good_ctor, prim_table, sec_table)?;
+        let loop_access = ir_core::ast::Access { width: abi.pointer_width, endian: ir_core::ast::Endian::Little, align: 1 };
+        let loop_collected = BTreeMap::from([
+            (ctor, c1),
+            (caller, Collected {
+                facts: Facts {
+                    sites: vec![ir_analysis::codeptr::IndirectSite {
+                        block: BlockId(2), forwarded: false,
+                        transfer: Some(ir_analysis::codeptr::Transfer::Context(ContextId(0))),
+                        origin: Some(ir_analysis::codeptr::Origin::Slot { offset: 8, vptr: Some(-16), access: loop_access, linked_table: None }),
+                        extension: None, conditions: Default::default(),
+                    }],
+                    ..Default::default()
+                },
+                sources: BTreeMap::new(), writer_sources: BTreeMap::new(), discovery: Default::default(), callbacks: Default::default(),
+            }),
+        ]);
+        let make_entry = |addr: Address| crate::whole::JoinedEntry::fixture(addr, String::new());
+        let mut loop_catalog = vec![e1, make_entry(target_a), make_entry(target_b), loop_entry];
+        let loop_indices: BTreeMap<_, _> = loop_catalog.iter().enumerate().map(|(i, e)| (Address::from(e.analysis.entry), i)).collect();
+        let loop_site = crate::IndirectRecord {
+            block: Some(2), source: Some(caller.into()), kind: crate::SiteKind::ComputedCall,
+            origin: crate::SiteOrigin::TableRun, location: None,
+            completeness: crate::Completeness::Open,
+            reason: Some(crate::IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot),
+            targets: Vec::new(),
+            evidence: crate::IndirectEvidence { slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(-16) }), ..Default::default() },
+        };
+        let mut loop_joined = crate::whole::codeptr::Joined {
+            edges: BTreeMap::new(), targets: BTreeSet::new(), records: BTreeMap::from([(caller, vec![loop_site])]),
+            registry_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(), callback_checks: BTreeMap::new(),
+            uncorroborated: BTreeSet::from([(caller, BlockId(2))]),
+            profile: crate::whole::codeptr::IndirectProfile { open: 1, ..Default::default() },
+            leaf_vtables: BTreeMap::new(),
+            prefixes: BTreeMap::from([
+                (prim_table, crate::whole::codeptr::leaf::Run::immutable(vec![target_a, target_a])),
+                (sec_table, crate::whole::codeptr::leaf::Run::immutable(vec![caller, caller])),
+            ]),
+            membership_incomplete: false, omitted_members: BTreeSet::new(), leaf_relays: BTreeMap::new(),
+            losses: BTreeMap::new(), producers: BTreeMap::new(), certified_dispatches: BTreeSet::new(),
+        };
+        corroborate_secondary_rtti(&mut loop_catalog, &loop_indices, &loop_collected, &mut loop_joined, abi, &image);
+        assert_eq!(loop_joined.records[&caller][0].completeness, crate::Completeness::Open);
+        assert!(loop_joined.records[&caller][0].evidence.secondary_rtti.is_empty());
+
+        // Regression: negative-vptr sites must never serve as singleton LiveEpoch pins
+        // (even before corroborate_secondary_rtti runs), and running corroborate_secondary_rtti
+        // after flow::resolve must preserve an independent caller-derived target (target_b)
+        // while additively corroborating target_a.
+        let spans = [(base, &buf[..])];
+        let image = ReadOnlyImage::new(&spans)?;
+        let (e1, c1) = make_ctor(ctor, &good_ctor, prim_table, sec_table)?;
+        let (e2, c2) = make_ctor(ctor2, &good_ctor2, prim_table2, sec_table2)?;
+        let (caller_entry, caller_coll) = make_caller(RegId(this), -16)?;
+        let collected = BTreeMap::from([
+            (ctor, c1),
+            (ctor2, c2),
+            (caller, caller_coll),
+        ]);
+        let make_entry = |addr: Address| crate::whole::JoinedEntry::fixture(addr, String::new());
+        let mut catalog = vec![e1, e2, make_entry(target_a), make_entry(target_b), caller_entry];
+        let indices: BTreeMap<_, _> = catalog.iter().enumerate().map(|(i, e)| (Address::from(e.analysis.entry), i)).collect();
+        let caller_derived_site = crate::IndirectRecord {
+            block: Some(0), source: Some(caller.into()), kind: crate::SiteKind::ComputedCall,
+            origin: crate::SiteOrigin::TableRun, location: Some(prim_table2 + 8),
+            completeness: crate::Completeness::Corroborated,
+            reason: Some(crate::IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset),
+            targets: vec![target_b.into()],
+            evidence: crate::IndirectEvidence {
+                slot: Some(crate::DispatchSlot { offset: 8, vptr: Some(-16) }),
+                derivation: Some(crate::TargetDerivation::All),
+                writers: vec![crate::FieldWriter {
+                    function: ctor2.into(), source: Some(crate::Pc(0, ctor2.pc + 1)),
+                    block: 0, instruction: 1, target: target_b.into(), base: prim_table2 + 8,
+                    stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
+                }],
+                ..Default::default()
+            },
+        };
+        // Negative-vptr site cannot be pinned by LiveEpoch even before secondary RTTI runs.
+        assert_eq!(caller_derived_site.virtual_word(), None);
+        let mut joined = crate::whole::codeptr::Joined {
+            edges: BTreeMap::new(), targets: BTreeSet::from([target_b]),
+            records: BTreeMap::from([(caller, vec![caller_derived_site])]),
+            registry_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(), callback_checks: BTreeMap::new(),
+            uncorroborated: BTreeSet::new(),
+            profile: crate::whole::codeptr::IndirectProfile { partial: 1, ..Default::default() },
+            leaf_vtables: BTreeMap::new(),
+            prefixes: BTreeMap::from([
+                (prim_table, crate::whole::codeptr::leaf::Run::immutable(vec![target_a, target_a])),
+                (sec_table, crate::whole::codeptr::leaf::Run::immutable(vec![caller, caller])),
+                (prim_table2, crate::whole::codeptr::leaf::Run::immutable(vec![target_b, target_b])),
+                (sec_table2, crate::whole::codeptr::leaf::Run::immutable(vec![caller, caller])),
+            ]),
+            membership_incomplete: false, omitted_members: BTreeSet::new(), leaf_relays: BTreeMap::new(),
+            losses: BTreeMap::new(), producers: BTreeMap::new(), certified_dispatches: BTreeSet::new(),
+        };
+        corroborate_secondary_rtti(&mut catalog, &indices, &collected, &mut joined, abi, &image);
+        let widened = &joined.records[&caller][0];
+        assert_eq!(widened.targets, [target_a.into(), target_b.into()]);
+        assert_eq!(widened.virtual_word(), None);
+        // Even a single-target secondary_rtti site must not serve as a LiveEpoch pin.
+        let mut single = widened.clone();
+        single.targets.truncate(1);
+        single.evidence.writers.truncate(1);
+        single.evidence.secondary_rtti.truncate(1);
+        assert_eq!(single.virtual_word(), None);
         Ok(())
     }
 }

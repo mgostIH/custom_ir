@@ -533,6 +533,136 @@ impl<'a> Session<'a> {
             ConclusionScope::Machine,
             true,
         );
+        Self::attach_premise_tags(admission, &mut notes);
+        notes
+    }
+
+    /// Project verified elimination notes onto an unpruned canonical display
+    /// body. Uses the exact IR-key match when identical; otherwise verifies that
+    /// canonicalizing the receipt's admitted `machine_original()` under
+    /// `CANONICAL` and this session's admitted readonly view (matched-cartridge
+    /// spans for GBA, `image.numeric()` for ELF/PE, restricted by `project` if
+    /// any) yields the exact `caller_body` IR key, and requires a strict 1-to-1
+    /// bijection of every `(source_pc, direct_target)` call site before
+    /// remapping `call_block`.
+    pub fn site_notes_canonical(
+        &self,
+        entry: Address,
+        caller_body: &ir_analysis::body::CanonicalBody,
+        project: Option<&ir_analysis::project::Project>,
+    ) -> Vec<EliminatedSiteNote> {
+        use ir_core::{
+            ast::{BlockId, Operand, Term},
+            provenance::Site,
+        };
+        use ir_sat::receipt::Admission;
+        use std::collections::BTreeMap;
+        let Some(admission) = self.plan.receipt(entry) else { return Vec::new(); };
+        let Some(program) = self.plan.program(entry) else { return Vec::new(); };
+        let Some(telemetry) = self.plan.site_telemetry(entry) else { return Vec::new(); };
+        let expected_ir_key = *ir_sat::receipt::ir_key(program.original().function()).bytes();
+        let actual_ir_key = *ir_sat::receipt::ir_key(caller_body.function()).bytes();
+        if actual_ir_key == expected_ir_key {
+            return self.site_notes(entry, caller_body);
+        }
+        let Some(orig_body) = program.machine_original() else { return Vec::new(); };
+        let numeric;
+        let gba_elf;
+        let gba_cart;
+        let base_spans: &[(u64, &[u8])] = match self.image.bytes() {
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
+                numeric = self.image.numeric();
+                numeric.spans()
+            }
+            ImageBytes::Gba { rom, symbols: Some(symbols) } => {
+                let Ok(parsed) = gba_image::parse_elf(symbols) else { return Vec::new(); };
+                gba_elf = parsed;
+                let Ok(cart) = ExecutableRom::new(&gba_elf, rom) else { return Vec::new(); };
+                gba_cart = cart;
+                gba_cart.readonly()
+            }
+            ImageBytes::Gba { symbols: None, .. } | ImageBytes::N64(_) => {
+                return Vec::new();
+            }
+        };
+        let spans = match project {
+            Some(project) => {
+                let Ok(binding) = crate::workspace::Identity::image(self.image).bind(Some(project)) else {
+                    return Vec::new();
+                };
+                binding.readonly(base_spans).into_owned()
+            }
+            None => base_spans.to_vec(),
+        };
+        let Ok(readonly) = ir_passes::ReadOnlyImage::new(&spans) else {
+            return Vec::new();
+        };
+        let Ok(verified_orig) = ir_passes::VerifiedBody::canonical(
+            orig_body.function().clone(),
+            orig_body.provenance().clone(),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(expected_canonical) = ir_passes::canonicalize(verified_orig, &readonly) else {
+            return Vec::new();
+        };
+        if *ir_sat::receipt::ir_key(expected_canonical.transformed.body.function()).bytes() != actual_ir_key {
+            return Vec::new();
+        }
+        type CallKey = (Address, Option<u64>);
+        type CallMaps = (BTreeMap<BlockId, CallKey>, BTreeMap<CallKey, BlockId>);
+        let call_map = |function: &ir_core::ast::Function, prov: &ir_core::provenance::Provenance| -> Option<CallMaps> {
+            let mut by_block = BTreeMap::new();
+            let mut by_key = BTreeMap::new();
+            for (i, block) in function.blocks.iter().enumerate() {
+                let Term::Call { target, .. } = &block.term else { continue };
+                let id = BlockId(i as u32);
+                let bundle = prov.get(&Site::Term(id))?;
+                let first = bundle.first()?.address;
+                if bundle.iter().any(|s| s.address != first) {
+                    return None;
+                }
+                let direct = match target {
+                    Operand::Imm(imm) if imm.width().bits() <= 64 => Some(imm.low_u64()),
+                    Operand::Imm(_) | Operand::Value(_) => None,
+                };
+                let key = (first, direct);
+                if by_key.insert(key, id).is_some() {
+                    return None;
+                }
+                by_block.insert(id, key);
+            }
+            Some((by_block, by_key))
+        };
+        let Some((raw_by_block, raw_by_key)) = call_map(orig_body.function(), orig_body.provenance()) else { return Vec::new(); };
+        let Some((_, disp_by_key)) = call_map(caller_body.function(), caller_body.provenance()) else { return Vec::new(); };
+        if raw_by_key.len() != disp_by_key.len() || !raw_by_key.keys().all(|k| disp_by_key.contains_key(k)) {
+            return Vec::new();
+        }
+        let claim = match admission {
+            Admission::Closed(_) => "receipt_closed",
+            Admission::Conditional(_) => "receipt_conditional",
+        };
+        let mut notes = CheckedApplicationProjection::site_receipt_annotations_from_telemetry(
+            telemetry,
+            expected_ir_key,
+            caller_body.id(),
+            entry,
+            claim,
+            ConclusionScope::Machine,
+            true,
+        );
+        for note in &mut notes {
+            let Some(key) = raw_by_block.get(&note.call_block) else { return Vec::new(); };
+            let Some(&mapped) = disp_by_key.get(key) else { return Vec::new(); };
+            note.call_block = mapped;
+        }
+        Self::attach_premise_tags(admission, &mut notes);
+        notes
+    }
+
+    fn attach_premise_tags(admission: &ir_sat::receipt::Admission, notes: &mut [EliminatedSiteNote]) {
+        use ir_sat::receipt::Admission;
         if let Admission::Conditional(cond) = admission {
             let premise_tags: Vec<String> = cond
                 .evidence()
@@ -547,7 +677,7 @@ impl<'a> Session<'a> {
                     s
                 })
                 .collect();
-            for note in &mut notes {
+            for note in notes {
                 for tag in &premise_tags {
                     if !note.premises.contains(tag) {
                         note.premises.push(tag.clone());
@@ -556,7 +686,6 @@ impl<'a> Session<'a> {
                 note.premises.sort();
             }
         }
-        notes
     }
 
     fn root(&self, image: &AdmittedImage, entry: Address) -> Result<Program, Refusal> {

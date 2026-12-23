@@ -5,7 +5,7 @@ use ir_analysis::codeptr::flow::{ExportFlow, InstalledReturn, Stamp};
 use crate::session::sha256::serialized;
 
 pub(crate) const PREMISE: &str = "observed-vptr-stability: bound imports and pinned non-cleanup virtual calls (including secondary slot zero and positive slots on other receivers) preserve this live, non-null object's generation and installed vptr; no retirement or replacement (corroboration only)";
-pub(crate) const CAPTURED_PREMISE: &str = "captured-target: pre-call vtable load feeds the immutable dispatch slot across modeled non-retiring local direct calls only; no claim about receiver liveness or vptr preservation after capture (corroboration only)";
+pub(crate) const CAPTURED_PREMISE: &str = "captured-target: pre-call vtable load feeds the immutable dispatch slot across modeled non-retiring local direct calls and bound modeled linked imports only; no claim about receiver liveness or vptr preservation after capture (corroboration only)";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +38,7 @@ pub enum LiveCall {
 #[serde(rename_all="snake_case",deny_unknown_fields)]
 pub enum CapturedCrossing {
     Direct { block: u32, target: Pc },
+    LinkedImport { block: u32, target: Pc, entry: Pc },
 }
 
 /// Independent canonical read witness for `InstalledMode::CapturedTarget`.
@@ -169,16 +170,52 @@ impl SemanticContract {
     }
 
     pub(crate) fn validate_installed_bindings(&self, objects: &[ObjectName]) -> Result<(),String> {
+        if self.linked_installations.is_empty() && self.linked_captured_helpers.is_empty() { return Ok(()); }
+        let (_, abi) = query::contract_model(self).ok_or("installed returns without ABI")?;
+        let mut imports: BTreeMap<Pc, Vec<&ObjectName>> = BTreeMap::new();
+        for obj in objects.iter().filter(|o| o.size == 0 && !o.name.trim().is_empty()) {
+            if let Some(pc) = obj.import_entry() {
+                imports.entry(pc).or_default().push(obj);
+            }
+        }
+        if !self.linked_captured_helpers.is_empty() {
+            let is_pe = matches!(self.placement, ImagePlacement::Pe32Plus { .. }) && self.abi == "win64";
+            let is_elf = matches!(self.placement, ImagePlacement::Elf64 { .. }) && self.abi == "sysv";
+            if (!is_pe && !is_elf)
+                || !self.linked_captured_helpers.is_sorted_by(|a, b| a.binding < b.binding)
+                || self.linked_captured_helpers.iter().any(|h| {
+                    let Some(objs) = imports.get(&h.binding) else { return true };
+                    let Some(lib) = self.library_for(h.entry.1) else { return true };
+                    h.entry.0 != h.binding.0
+                        || self.library_for(h.binding.1).is_some()
+                        || lib.bound == 0
+                        || abi.code_pointer.decode(h.entry.1).is_none()
+                        || !objs.iter().any(|obj| {
+                            if is_pe {
+                                obj.provenance == Some(ObjectProvenance::PeImport)
+                                    && obj.name.split_once('!').is_some_and(|(dll, sym)| {
+                                        !sym.is_empty() && lib.name.eq_ignore_ascii_case(dll)
+                                    })
+                            } else {
+                                obj.provenance == Some(ObjectProvenance::ElfImport)
+                            }
+                        })
+                        || self.linked_factories.iter().any(|(l, _)| l.binding == h.binding || l.entry == h.entry)
+                        || self.linked_installations.iter().any(|(b, p)| {
+                            *b == h.binding && p.origin.chain.first().is_some_and(|a| a.owner != h.entry)
+                        })
+                })
+            {
+                return Err("invalid linked captured helper binding".into());
+            }
+        }
         if self.linked_installations.is_empty() { return Ok(()); }
-        let (_,abi) = query::contract_model(self).ok_or("installed returns without ABI")?;
-        let imports: BTreeSet<_> = objects.iter().filter(|o| o.size == 0 && !o.name.trim().is_empty())
-            .filter_map(ObjectName::import_entry).collect();
         if !self.linked_installations.is_sorted_by(|a,b| a.0 < b.0) || self.linked_installations.iter().any(|(binding,p)| {
             let Some(first) = p.origin.chain.first() else { return true };
             let Some(lib) = self.library_for(first.owner.1) else { return true };
             let placement = lib.placement;
             let inside = |v:u64| v.checked_sub(placement.window).is_some_and(|off| off < placement.end-placement.start);
-            lib.bound == 0 || !imports.contains(binding) || !p.positions.is_empty() || !p.valid(first.owner,abi)
+            lib.bound == 0 || !imports.contains_key(binding) || !p.positions.is_empty() || !p.valid(first.owner,abi)
                 || self.linked_factories.iter().any(|(l,_)| l.binding == *binding || l.entry == first.owner)
                 || p.stamps.iter().any(|s| !inside(s.writer.1) || !inside(s.store.1) || !inside(s.table))
                 || p.origin.chain.iter().any(|a| !inside(a.owner.1) || !inside(a.source.1))
@@ -194,10 +231,13 @@ impl IndirectRecord {
     /// claiming to cross it. A singleton target alone does not pin a table.
     pub(crate) fn virtual_word(&self) -> Option<(u64,i64,Pc)> {
         let e = &self.evidence;
-        let slot = e.slot?.offset;
+        let slot_info = e.slot?;
+        let slot = slot_info.offset;
         let &[target] = self.targets.as_slice() else { return None };
         if self.kind != SiteKind::ComputedCall || self.origin == SiteOrigin::Constant || self.completeness != Completeness::Corroborated
-            || !e.full_writer_inventory() || e.derivation != Some(TargetDerivation::All) { return None; }
+            || !e.full_writer_inventory() || e.derivation != Some(TargetDerivation::All)
+            || slot_info.vptr.is_some_and(|v| v < 0)
+            || !e.secondary_rtti.is_empty() { return None; }
         let table = match (e.linked_table, e.linked_exports.as_slice(), e.writers.as_slice()) {
             (Some(table), [], []) => table,
             (None, [link], []) => link.stamp.table,
@@ -291,7 +331,7 @@ impl PublishedSummary {
         false
     }
 
-    fn valid_captured_path<'a>(&self, load: &InstalledLoad, req: &RequiredCrossings<'_>,
+    fn valid_captured_path<'a>(&self, contract: &SemanticContract, load: &InstalledLoad, req: &RequiredCrossings<'_>,
         imports: &BTreeSet<Pc>, lookup: &impl Fn(Pc)->Option<&'a Self>) -> bool {
         let InstalledMode::CapturedTarget { slot_load, transfer, path, crossings } = &load.evidence else { return false };
         let (slot_load, transfer) = (*slot_load, *transfer);
@@ -318,9 +358,15 @@ impl PublishedSummary {
         for &b in &path[1..=load_pos] {
             if req.virtual_calls.contains_key(&b) { return false; }
             if let Some(&t) = req.direct.get(&b) {
-                let Some(CapturedCrossing::Direct { block, target }) = calls.next().copied() else { return false };
-                if block != b || target != t || imports.contains(&t)
-                    || !lookup(t).is_some_and(Self::modeled_non_retiring) { return false; }
+                match calls.next().copied() {
+                    Some(CapturedCrossing::Direct { block, target })
+                        if block == b && target == t && !imports.contains(&t)
+                            && lookup(t).is_some_and(Self::modeled_non_retiring) => {}
+                    Some(CapturedCrossing::LinkedImport { block, target, entry })
+                        if block == b && target == t && imports.contains(&t)
+                            && contract.linked_captured_helper(t).is_some_and(|h| h.entry == entry) => {}
+                    _ => return false,
+                }
             }
         }
         if calls.next().is_some() { return false; }
@@ -533,7 +579,7 @@ impl PublishedSummary {
                 }
                 InstalledMode::CapturedTarget { slot_load, transfer, crossings, .. } => {
                     if site.block != Some(*transfer)
-                        || !self.valid_captured_path(load, &req, imports, &lookup) {
+                        || !self.valid_captured_path(contract, load, &req, imports, &lookup) {
                         return Err(format!("invalid captured target path in {} at {:?}",self.entry,site.source));
                     }
                     let Some(actual_read) = captured_reads.next().copied() else {
@@ -547,9 +593,11 @@ impl PublishedSummary {
                     {
                         return Err(format!("unbound captured read witness in {} at {:?}",self.entry,site.source));
                     }
+                    let has_linked = crossings.iter().any(|x| matches!(x, CapturedCrossing::LinkedImport { .. }));
                     if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
                         || site.reason != Some(IndirectReason::InstalledTargetCaptured) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
                         || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
+                        || has_linked && (!c.linked_library || !c.stack_frame)
                         || (stamp.open_call_preservation || !crossings.is_empty()) && !c.open_call_preservation
                         || crossings.len() > 32 || c.observed_vptr_stability {
                         return Err(format!("invalid captured target conditions in {} at {:?}",self.entry,site.source));

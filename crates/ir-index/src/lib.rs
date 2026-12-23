@@ -33,7 +33,7 @@ pub mod scorecard;
 mod semantic;
 mod ownership;
 pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource};
-pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
+pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, LinkedCapturedHelper, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::{QueryPresentation, WorkspaceSession};
 pub mod symbol;
@@ -1507,7 +1507,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 33;
+pub const CURRENT_SCHEMA_VERSION: u32 = 34;
 pub const QIDX_VERSION: u32 = 15;
 
 fn check_schema_version(version: u32) -> Result<(), String> {

@@ -1148,3 +1148,211 @@ fn captured_target_resolves_without_optin_and_rejects_unsound_cases() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn captured_target_linked_import_crossing_and_rejections() -> Result<(), String> {
+    use ir_analysis::effects::{Effects, ExportSummary, MemoryRegion, Placement, RegionBase, Stride};
+    use ir_analysis::stride::AddressArithmetic;
+    let abi = &arch_common::abi::WIN64;
+    let this = abi.args[0].0;
+    let sp = abi.stack_pointer.0;
+    let placed_entry = at(0x7e00_0000_0040);
+    let placement = Placement { start: 0, end: 0x1000, window: 0x7e00_0000_0000 };
+    let clean_scheme = {
+        let mut wire = serde_json::to_value(ExportSummary::opaque_declared(abi)).map_err(|e| e.to_string())?;
+        wire["interface"]["opaque"] = false.into();
+        wire["interface"]["unmodeled"] = false.into();
+        wire["interface"]["sp_exit"] = 8i64.into();
+        wire["interface"]["declared_noreturn"] = false.into();
+        serde_json::from_value::<ExportSummary>(wire).map_err(|e| e.to_string())?.import(&[])?.1
+    };
+    let run = |owner_body: &str, summary: Option<ExportSummary>, bind_source: bool| -> Result<IndirectRecord, String> {
+        let mut case = WorldCase::new(Forward, abi)?;
+        case.code.insert(at(OWNER), function(owner_body)?);
+        let mut items = BTreeMap::new();
+        let mut catalog = Vec::new();
+        let mut spans_buf = Vec::new();
+        for &(addr, word) in &[
+            (TABLE, REUSE), (TABLE + 8, FIRST_1), (TABLE + 16, FIRST_2),
+            (OTHER_TABLE, REUSE), (OTHER_TABLE + 8, SECOND_1),
+        ] {
+            spans_buf.push((addr, word.to_le_bytes()));
+        }
+        let spans: Vec<_> = spans_buf.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+        let image = ReadOnlyImage::new(&spans)?;
+        let word = |pc| match pc {
+            TABLE | OTHER_TABLE => Some(at(REUSE)),
+            n if n == TABLE + 8 => Some(at(FIRST_1)),
+            n if n == TABLE + 16 => Some(at(FIRST_2)),
+            n if n == OTHER_TABLE + 8 => Some(at(SECOND_1)),
+            _ => None,
+        };
+        let loader = leaf::LeafVtables { word: &word, leaf_end: &|_| None };
+        for (&owner, f) in &case.code {
+            let mut item = local_function(owner, f, abi);
+            let body = item.flow.as_ref().expect("flow");
+            let mut evidence = collected();
+            for (i, b) in body.blocks.iter().enumerate() {
+                let id = BlockId(i as u32);
+                for store in &b.stores {
+                    if let (Some(a), Some(v)) = (store.address, store.value)
+                        && let Base::Static(t @ (TABLE | OTHER_TABLE)) = v.base
+                    {
+                        let site = Site::Inst(id, store.index);
+                        if let Some(source) = store.source { evidence.writer_sources.insert(site, source.into()); }
+                        evidence.facts.table_stores.push((site, t));
+                        evidence.facts.table_store_offsets.push((site, a.offset));
+                    }
+                }
+                if b.indirect_call {
+                    evidence.sources.insert(id, crate::Pc(0, owner.pc + i as u64));
+                    evidence.facts.sites.push(IndirectSite {
+                        forwarded: false, block: id, transfer: Some(Transfer::Context(owner.context)),
+                        conditions: Default::default(), extension: None, origin: None,
+                    });
+                }
+            }
+            item.analysis.edit_identity().blocks = f.blocks.len() as u32;
+            item.analysis.edit_identity().ops = f.blocks.iter().map(|b| b.insts.len() as u32).sum();
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if let ir_core::ast::Term::Call { target: ir_core::ast::Operand::Imm(ref t), .. } = b.term {
+                    item.analysis.edit_call_facts().direct.push((
+                        bi as u32,
+                        at(t.low_u64()).into(),
+                        Some(crate::Pc(0, owner.pc + bi as u64)),
+                    ));
+                }
+            }
+            items.insert(owner, evidence);
+            catalog.push(item);
+        }
+        for target in [REUSE, FIRST_1, FIRST_2, SECOND_1] { items.insert(at(target), collected()); }
+        let mut joined = super::super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        let imports = summary.as_ref().map(|s| BTreeMap::from([(at(IMPORT), (s.clone(), vec![placement]))]));
+        let sources = bind_source.then(|| BTreeMap::from([(at(IMPORT), "lib.dll!helper".to_owned())]));
+        let entries = BTreeMap::from([(at(IMPORT), at(0x40))]);
+        let mut transport = Transport {
+            imports: imports.as_ref(),
+            sources: sources.as_ref(),
+            entries: Some(&entries),
+            ..Default::default()
+        };
+        transport.links = transport.bind(abi);
+        if summary.is_some() && bind_source {
+            assert_eq!(
+                transport.links.captured_helpers.contains_key(&at(IMPORT)),
+                summary.as_ref().is_some_and(|s| s.captured_helper_eligible(abi, &[placement]))
+            );
+            assert!(transport.links.methods.contains_key(&placed_entry));
+        }
+        resolve(&catalog, &items, &mut joined, abi, &image, None, Some(loader), &|_| Default::default(), transport);
+        Ok(joined.records[&at(OWNER)].last().cloned().expect("dispatch record"))
+    };
+    let owner_body = format!(
+        "call 0:bv32, {OUTER}:bv64, cap
+       cap:
+         %obj: bv64 = read_reg[0, bv64]
+         %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+         %sp: bv64 = read_reg[{sp}, bv64]
+         %tmp: bv64 = sub %sp, 16:bv64
+         write_reg[{this}, bv64] %tmp
+         call 0:bv32, {IMPORT}:bv64, use_it
+       use_it:
+         %slot: bv64 = add %vptr, 8:bv64
+         %fn: bv64 = read_mem[bv64, le, align=1] %slot
+         write_reg[{this}, bv64] %obj
+         call 0:bv32, %fn, done
+       done: ret"
+    );
+    // Positive: modeled clean import writing a scalar field through its stack-temp arg.
+    let mut clean_eff = Effects::default();
+    clean_eff.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Register(abi.args[0]), offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B32, stride: None,
+    });
+    let row = run(&owner_body, Some(ExportSummary::new(&clean_eff, &clean_scheme)), true)?;
+    assert_eq!(row.completeness, Completeness::Corroborated, "{row:?}");
+    assert_eq!(row.reason, Some(IndirectReason::InstalledTargetCaptured));
+    assert!(!row.evidence.conditions.observed_vptr_stability);
+    assert!(row.evidence.conditions.linked_library);
+    assert!(row.evidence.conditions.open_call_preservation);
+    assert!(row.evidence.conditions.stack_frame);
+    let load = row.evidence.installed.as_ref().expect("captured load");
+    assert_eq!(load.captured_crossings(), [crate::CapturedCrossing::LinkedImport { block: 1, target: at(IMPORT).into(), entry: placed_entry.into() }]);
+
+    // Positive: in-range global write stays wholly inside placement [0, 0x1000).
+    let mut in_range_global = clean_eff.clone();
+    in_range_global.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Global(0x800), offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B32, stride: None,
+    });
+    assert_eq!(run(&owner_body, Some(ExportSummary::new(&in_range_global, &clean_scheme)), true)?.completeness, Completeness::Corroborated);
+
+    // Negative cases: missing source binding, retiring, device_read, unknown_call, out-of-frame stack write, indexed arg write,
+    // relocation-straddling global write, non-native stack address width.
+    assert_eq!(run(&owner_body, Some(ExportSummary::new(&clean_eff, &clean_scheme)), false)?.completeness, Completeness::Open);
+    let retiring = ExportSummary::new(&Effects { may_retire: true, ..clean_eff.clone() }, &clean_scheme);
+    let dev_read = ExportSummary::new(&Effects { device_read: true, ..clean_eff.clone() }, &clean_scheme);
+    let proved_rcpt = ExportSummary::new(&Effects { proved_receipt: true, ..clean_eff.clone() }, &clean_scheme);
+    let unk_call = ExportSummary::new(&Effects { unknown_call: true, ..clean_eff.clone() }, &clean_scheme);
+    let mut oob_stack = clean_eff.clone();
+    oob_stack.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Stack, offset: 64,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B64, stride: None,
+    });
+    let mut straddle_stack = clean_eff.clone();
+    straddle_stack.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Stack, offset: -4,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B64, stride: None,
+    });
+    let mut ret_slot_stack = clean_eff.clone();
+    ret_slot_stack.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Stack, offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B64, stride: None,
+    });
+    let mut narrow_stack_addr = clean_eff.clone();
+    narrow_stack_addr.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Stack, offset: 8,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B32, width: Width::B32, stride: None,
+    });
+    let mut straddle_global = clean_eff.clone();
+    straddle_global.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Global(0xffc), offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B64, stride: None,
+    });
+    let never_returns = {
+        let mut wire = serde_json::to_value(ExportSummary::new(&clean_eff, &clean_scheme)).map_err(|e| e.to_string())?;
+        wire["returns"]["never"] = true.into();
+        serde_json::from_value::<ExportSummary>(wire).map_err(|e| e.to_string())?
+    };
+    let bad_sp_exit = {
+        let mut wire = serde_json::to_value(ExportSummary::new(&clean_eff, &clean_scheme)).map_err(|e| e.to_string())?;
+        wire["interface"]["sp_exit"] = 16i64.into();
+        serde_json::from_value::<ExportSummary>(wire).map_err(|e| e.to_string())?
+    };
+    let mut indexed = Effects::default();
+    indexed.memory_writes.insert(MemoryRegion {
+        base: RegionBase::Register(abi.args[0]), offset: 0,
+        arithmetic: AddressArithmetic::Native, address_width: Width::B64, width: Width::B32,
+        stride: Some(Stride { step: 4, index_bounds: Some((0, 4)) }),
+    });
+    for (label, bad) in [
+        ("retiring", retiring),
+        ("device_read", dev_read),
+        ("proved_receipt", proved_rcpt),
+        ("unknown_call", unk_call),
+        ("oob_stack", ExportSummary::new(&oob_stack, &clean_scheme)),
+        ("straddle_stack", ExportSummary::new(&straddle_stack, &clean_scheme)),
+        ("ret_slot_stack", ExportSummary::new(&ret_slot_stack, &clean_scheme)),
+        ("narrow_stack_addr", ExportSummary::new(&narrow_stack_addr, &clean_scheme)),
+        ("straddle_global", ExportSummary::new(&straddle_global, &clean_scheme)),
+        ("never_returns", never_returns),
+        ("bad_sp_exit", bad_sp_exit),
+        ("indexed", ExportSummary::new(&indexed, &clean_scheme)),
+    ] {
+        let res = run(&owner_body, Some(bad), true)?;
+        assert_eq!(res.completeness, Completeness::Open, "{label}: {res:?}");
+    }
+    Ok(())
+}

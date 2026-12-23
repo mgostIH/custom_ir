@@ -432,6 +432,8 @@ impl Index {
                                 match *step {
                                     crate::CapturedCrossing::Direct { block, target } =>
                                         write!(out, "direct bb{block} -> {target}")?,
+                                    crate::CapturedCrossing::LinkedImport { block, target, entry } =>
+                                        write!(out, "linked-import bb{block} -> {target} ({entry})")?,
                                 }
                             }
                             write!(out, "]")?;

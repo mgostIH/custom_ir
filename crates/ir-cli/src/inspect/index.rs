@@ -106,6 +106,24 @@ impl Linking {
                 semantic.linked_factories.push((link, origin));
             }
         }
+        // Populate after `summary.flow` pruning above so the replay contract
+        // matches `Transport::bind` identically.
+        for (&binding, (summary, places)) in &self.imports {
+            if self.sources.contains_key(&binding)
+                && let Some(p) = places.first()
+                && let Some(entry) = self.entries.get(&binding).copied()
+                    .or_else(|| summary.flow.as_ref().map(|f| f.entry.into()))
+                && (p.start..p.end).contains(&entry.pc)
+                && let Some(pc) = p.window.checked_add(entry.pc - p.start)
+                && summary.captured_helper_eligible(abi, places)
+            {
+                semantic.linked_captured_helpers.push(ir_index::LinkedCapturedHelper {
+                    binding: binding.into(),
+                    entry: Address { pc, ..entry }.into(),
+                });
+            }
+        }
+        semantic.linked_captured_helpers.sort_unstable();
     }
 }
 

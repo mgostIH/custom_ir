@@ -33,6 +33,19 @@ pub struct SemanticContract {
     pub linked_factories: Vec<(crate::LinkedStamp, ir_analysis::memory::Freshness)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_installations: Vec<(Pc, crate::InstalledProducer)>,
+    /// Placed identity of each bound, modeled, non-retiring linked import
+    /// eligible as a post-capture `CapturedTarget` crossing, sorted by binding PC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_captured_helpers: Vec<LinkedCapturedHelper>,
+}
+
+/// Replay-bound identity of a linked import eligible as a post-capture
+/// `CapturedTarget` crossing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedCapturedHelper {
+    pub binding: Pc,
+    pub entry: Pc,
 }
 
 /// Query-time authority. None of these decisions is part of the archive.
@@ -234,6 +247,11 @@ impl SemanticContract {
 
     pub fn has_declarations(&self) -> bool {
         !self.declared.is_empty() || self.linked_exports.iter().any(|library| library.declared)
+    }
+
+    pub(crate) fn linked_captured_helper(&self, binding: Pc) -> Option<LinkedCapturedHelper> {
+        let i = self.linked_captured_helpers.binary_search_by_key(&binding, |h| h.binding).ok()?;
+        Some(self.linked_captured_helpers[i])
     }
 
     pub(crate) fn exclusive_allocator(&self, entry: Pc) -> bool {

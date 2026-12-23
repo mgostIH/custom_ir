@@ -44,6 +44,7 @@ impl PublishedSummary {
                 for call in load.captured_crossings() {
                     match *call {
                         crate::CapturedCrossing::Direct { target, .. } => add(target),
+                        crate::CapturedCrossing::LinkedImport { .. } => {}
                     }
                 }
                 if let crate::InstalledMode::CapturedTarget { path, .. } = &load.evidence
