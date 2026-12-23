@@ -72,6 +72,7 @@ graph LR
 | `ir-runtime` | Pure safe Rust dynamic execution & observation engine: branch-aware `EventJournal`, `IrEvalMachine`, `diff_exec`/`find_divergence`, and rollback orchestration over `ir-protocol` (`IRPB\x06`) |
 | `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |
 | `ir-mgba-adapter` | Reversible GBA (ARM7TDMI) live observation, watchpoints, key schedules, and savestate/savedata checkpoints over mGBA; the C FFI boundary is isolated in `ffi.rs` and `c/mgba_shim.{h,c}` |
+| `ir-gdb-adapter` | Pure-Rust (`#![forbid(unsafe_code)]`) GDB RSP client bridging TCP stubs (QEMU, hardware debuggers) to `IRPB\x06` with mandatory pre-`Hello` executable-byte attestation |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
 | `ir-cranelift` | Native JIT/AOT from verified IR; isolates the native invocation boundary |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |

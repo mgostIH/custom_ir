@@ -5089,3 +5089,35 @@ Frozen Rust commit: `2f8a44b2` (`tools/cert_round.py --jobs 12`, fast mode for f
 - **Emerald QIDX v15:** bit-identical to R57–R60 (`160e4d29bc7eb2b1837c4610cf03ff3a967e23f90fdab6d3cee33b8a6ea571c7`, `99,365,225` B, magic `IRQIDX\x0f\0`).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round61-2f8a44b2-evidence.tar.gz` (`98,898` B; SHA-256 `1d831e3a2c57b5c63ddb38ad093fb8c08d135b8366d8448569d0307ee7dc8c52`; `14/14` OK).
+
+## 64 — Round 62
+
+Frozen Rust commit: `ff7ce2e5` (test/scorecard commit `ce8376ac`; `tools/cert_round.py --jobs 12`, fast mode for frozen **Schema V32 / QIDX v15** vs. R61 `2f8a44b2`; total wall `15m30s`, B.1 wall `353.382 s`, quiet host, RAM build in `/tmp/custom_ir-target`, isolated baseline in `/tmp/custom_ir-baseline-target`).
+
+| Target | Left jobs | R61 → R62 s (B.2) | Left s → j12 s (B.1) | Warm s (Reused / Misses) | V32 Bytes (SHA-256, `== R61`) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 1 | 0.010 → 0.010 | 0.022 → 0.010 | 0.008 (22 / 0) | 6,990 (`add94349c27f`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 1 | 0.014 → 0.015 | 0.032 → 0.014 | 0.012 (29 / 0) | 8,363 (`97169dd11320`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 1 | 0.012 → 0.012 | 0.025 → 0.011 | 0.010 (18 / 0) | 7,405 (`f66ba7907957`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 1 | 0.076 → 0.078 | 0.204 → 0.079 | 0.047 (100 / 0) | 27,442 (`55c82f731749`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 1 | 0.013 → 0.013 | 0.024 → 0.012 | 0.008 (25 / 0) | 7,424 (`a1053c0924c0`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 1 | 0.020 → 0.020 | 0.027 → 0.019 | 0.009 (22 / 0) | 6,893 (`707e9eaef7d2`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 1 | 0.027 → 0.027 | 0.046 → 0.025 | 0.011 (23 / 0) | 6,771 (`505b7e2a5306`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 1 | 0.015 → 0.015 | 0.023 → 0.014 | 0.011 (21 / 0) | 7,110 (`41239d66716a`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 1 | 7.742 → 7.757 | 31.997 → 11.251 | 0.957 (577 / 0) | 360,964 (`200417ff848f`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 4 | 10.841 → 10.756 | 26.853 → 14.029 | 4.997 (15,878 / 0) | 7,768,920 (`6a2ef34b6c2a`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 1 | 4.107 → 4.154 | 34.773 → 6.050 | 1.294 (2,300 / 0) | 1,130,794 (`6f1e66e492a1`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1 | 1.477 → 1.466 | 6.715 → 1.688 | 0.271 (185 / 0) | 268,606 (`e3556e2cee8a`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 4 | 15.365 → 15.447 | 27.089 → 20.403 | 2.090 (1,470 / 0) | 2,752,367 (`3961f7742ea4`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 4 | 22.701 → 22.641 | 62.109 → 22.516 | 3.827 (3,838 / 0) | 5,506,845 (`6ff1e69157f6`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 1 | 4.281 → 4.255 | 33.609 → 5.562 | 3.473 (5,361 / 0) | 14,212,181 (`845eea72316c`) | 658 / 2,150 / 2,230 / 5,549 |
+| `libExtensions.alone` | 1 | 0.436 → 0.422 | 2.476 → 0.453 | 0.387 (1,071 / 0) | 932,499 (`1453dbbff4d9`) | 343 / 528 / 1,646 / 775 |
+| `libcocos2d.linked` | 1 | 4.313 → 4.279 | 24.778 → 4.264 | 3.471 (5,361 / 0) | 14,173,993 (`546f04b6a525`) | 658 / 2,150 / 2,230 / 5,549 |
+| `libExtensions.linked` | 1 | 2.039 → 2.052 | 5.049 → 2.210 | 2.038 (1,071 / 0) | 636,644 (`50559ff0020e`) | 343 / 528 / 1,646 / 775 |
+| `GeometryDash.linked` | 4 | 44.141 → 43.941 | 120.300 → 68.674 | 16.723 (16,119 / 0) | 11,746,026 (`62d1e7939a0d`) | 24,877 / 9,559 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 1 | 2.058 → 2.040 | 5.040 → 2.217 | 2.024 (1,071 / 0) | 636,774 (`e5043ffd8242`) | 343 / 528 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 4 | 44.020 → 44.275 | 118.911 → 68.760 | 16.848 (16,119 / 0) | 11,970,550 (`63d15f0e4920`) | 23,488 / 10,948 / 61,234 / 16,060 |
+
+- **Exact parity & monotonicity:** `21/21` bit-identical `j1 == j12` (`j4 == j12` on giants), `21/21` byte-for-byte identical R61 ↔ R62 V32 archives, `21/21` `cold == warm` (`0` warm misses), `0` lost exhaustive, `0` open → exhaustive, `0` lost return PCs, `0` lost returns.
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round62-ff7ce2e5-evidence.tar.gz` (`11,674` B; SHA-256 `bb5c43dc2899021dc11f74a1f8825a11bcba8838974f5360c4c176642e8fa49e`; contains `cert_b_summary.md`, `cert_b_summary.json`, `SHA256SUMS`).

@@ -9,6 +9,33 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 62 freeze and live certification
+
+Frozen Rust commit on `master`: `ff7ce2e5` (`ff7ce2e5374f98e50ffbcff5fab1e8134dba37f3`;
+test/scorecard commit `ce8376ac`; preceded by `e95fbc6c` Astra High pre-freeze fixes,
+`c132b9a8` blind Helium High QA fixes, `f738b846` Checkpoint B Sol Max 46-finding
+hardening, `3e3731c1` Checkpoint B Pass 2 fixes, `f7477358` Checkpoint B Pass 1 fixes,
+`db320eae` `62.5` demos/adversarial audit/SetEnum serde fix, `79796159` `62.4`
+`ir-gdb-adapter`, `6e739dcc` Checkpoint A Sol Max + Astra High fixes, `268769fd`
+Checkpoint A Pass 2, `16856160` Checkpoint A Pass 1, and `e41f7a04` `62.1`–`62.3`),
+completing **"Universal GDB Runtime, Open Extensibility, Verified Static Upgrades &
+Launch Showcase"** from `d0efc834` (R61 docs freeze; frozen R61 Rust `2f8a44b2`).
+
+Release binaries built from `ff7ce2e5`:
+- `custom-ir`: `5345bb4c645c3f526cabbc4aa07bd1b27254f2b3704ec5c0da2eb28e39a5a631`
+- `ir-linux-adapter`: `94002a7d71ec075aae23629805ea159969b98caabba74729a07e677b5eff9ac0`
+- `ir-mgba-adapter`: `286eb9a35895730a2c113bc8f536f8bfbe421465208c5a5c3270e58eb2122825`
+- `ir-gdb-adapter`: `d7b49ee8a261a9793a5f150757859403e45af4d7d3aac5117819e013e9ada461`
+- Baseline R61 (`2f8a44b2`, isolated `/tmp/custom_ir-baseline-target` via `tools/build_baseline.sh`): `e23173d2093f89d1f6c2f509e1d897881ba5a8a192a1c2244f5ef48779f44599`
+
+Key Round 62 deliverables:
+- **25th workspace crate `ir-gdb-adapter` (`#![forbid(unsafe_code)]`, zero new external crates):** pure-Rust GDB Remote Serial Protocol (RSP) client bridging TCP targets (`qemu-x86_64`, `qemu-mips`, hardware stubs) to `IRPB v6` with mandatory pre-`Hello` executable-byte attestation over the exact SHA-1-checked in-memory image buffer, RLE `*` decoding, `O<hex>` console-output draining, async `%...#xx` notification skipping, `qOffsets` `Text=`/`TextSeg=` handling, `target.xml` + `xi:include` + multi-segment/section `libraries.xml`, unavailable `xx` register-slot preservation, XML-less MIPS32/MIPS64 width detection, `vCont;s:<tid>` single-thread stepping, frame-checked `return_bp`, atomic `apply` preflight, and loopback-only MCP `backend: "gdb"`.
+- **Format & dependency hygiene:** all 11 existing formats frozen (Schema V32, QIDX v15, Receipt v5, IRPB v6, Trace v2, `propose-v2`, Overlay v2, `hypotheses`/`assumptions`/`workspace_build`/`accepted_premises` v1); added `[pseudo_json] = 1` in `versions.toml` and `tools/check_workspace_policy.py`; `Cargo.lock` diff is strictly the 7-line `ir-gdb-adapter` entry (`0` new external crates); `AUDITED_CRATES` stays at 3.
+- **Launch showcase & ergonomics:** 6 zero-copyright MIT demos in `examples/` (`examples/run_all.sh`, all 6 passing including live `ir-linux-adapter` + `trace-audit` and live `qemu-x86_64 -g` + `ir-gdb-adapter` asserting `Hit` + `complete=true` + `Exited`); `adversarial_surface` tests; `tools/pseudo_scorecard.py` hardcoded path scrub; `Format::is_pseudo_family()`; `deserialize_u64_key_map` `MapAccess` visitor for duplicate-rejecting `SetEnum`; bare `#define <GUARD>` include-guard skipping in `c_header.rs`; `drop(cmd)` instant-EOF fix in `AdapterProcess::start_command` (cutting immediate adapter failures from `5s+` timeout to `0.004s`) and clean `RuntimeError::Display`.
+- **Deferred cleanly to Round 63 (Schema V33) per Astra High:** unconditional `CapturedTarget` installed-load witness and additive non-excluding `secondary_receiver_stores` RTTI corroboration (documented in [`docs/r63_v33_plan.md`](docs/r63_v33_plan.md)).
+- **Reviews & QA:** Checkpoint A (`Helium High` ×2 → `gpt-6.2-sol` + `gpt-6.1-sol` + `gpt-6.3-astra`), Checkpoint B (`Helium High` ×2 → `gpt-6.2-sol` 46 findings, zero policy hits → all fixed), Blind `Helium High` stranger RE QA (zero blockers/panics; instant-EOF + CLI/help polish fixed), and `gpt-6.3-astra` `high` final rating (**8.0/10** overall; 9.0 static/index, 9.0 MCP loopback boundary, 8.7 receipts/verification, 8.4 pseudo/pseudo-json; all 7 V32-compatible pre-freeze findings fixed).
+- **Certification on exact frozen `ff7ce2e5`/`ce8376ac` (all PASS):** `check_solver_pin.sh`; `check_workspace_policy.py`; workspace `clippy --all-targets -- -D warnings`; unfiltered `cargo test --locked --offline --workspace --no-fail-fast` (after aligning 3 test expectations in `ce8376ac`: `inspect` 58/58, `mcp` 120/120 debug & release); `--doc` doctests; Python `unittest` (`tools` 68/68, `contracts/runtime` 11/11, `tools/trace` 17/17); release `ir-fuzz --test oracles` (44/44, 2 ignored); `arch-x86 native_differential`; `arch-mips qemu_differential` (2/2, 1 ignored); `emerald_receipt -- --ignored` (3/3, 98.94s); `x86_benchmarks -- --ignored` (3/3, 2.82s); `o32_fixture` (3/3); `emerald-save --test damage_alignment -- --ignored` (1/1, 8.77s); `ir-lean -- --ignored` (**17/17 Lean 4 proofs**, 34s); `ir-linux-adapter`; `ir-gdb-adapter` (5 unit + 2 mock + 2 live QEMU); `./examples/run_all.sh` (6/6); quiet-host **`tools/cert_round.py --jobs 12`** (`15m30s`, B.1 wall `353.382 s`, vs. R61 `2f8a44b2`): **`21/21` `j1/j4 == j12` bit-identical V32 archives**, **`21/21` exact byte-for-byte R61↔R62 parity**, **`21/21` `cold == warm` (`0` warm misses)**, **`0` soundness deltas**, **`4/4` live `trace-audit` v2 clean** (`0` ambiguous, `0` discrepancies). Evidence archive: `/home/dennis/.cache/custom_ir-round62-ff7ce2e5-evidence.tar.gz` (`11,674` B, SHA-256 `bb5c43dc2899021dc11f74a1f8825a11bcba8838974f5360c4c176642e8fa49e`). See [PROFILE §64](PROFILE.md#64--round-62) for full tables.
+
 ## Round 61 freeze and live certification
 
 Frozen Rust commit on `master`: `2f8a44b2` (`2f8a44b21424e4572287c604620cd5726b3db9fd`;
