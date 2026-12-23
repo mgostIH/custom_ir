@@ -246,6 +246,7 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
             }
         }
         codeptr::record_scopes(catalog,indices,&collected,&mut joined,abi,image);
+        codeptr::corroborate_secondary_rtti(catalog,indices,&collected,&mut joined,abi,image);
         for (entry, checks) in std::mem::take(&mut joined.callback_checks) {
             for (check,site) in checks.iter().zip(joined.records[&entry].iter().filter(|s| s.observed_callback())) {
                 check.bindings(entry.into(),site,|b| catalog[indices[&b.owner().into()]].analysis.joined_mut().callback_bindings.push(b.clone()));
@@ -326,7 +327,20 @@ pub(super) fn record_indirect(joined: codeptr::Joined, abi: &Abi<'_>, catalog: &
                 site.evidence.load_source = None;
             }
             if let Some(load) = site.installed_load(row.entry) { row.joined_mut().installed_loads.push(load); }
+            if let Some(installed) = site.evidence.installed.as_deref()
+                && installed.is_captured()
+                && let Some(slot) = site.evidence.slot
+                && let Some(body) = &item.flow
+            {
+                let certified_dispatch = site.block.is_some_and(|b| joined.certified_dispatches.contains(&(a, ir_core::ast::BlockId(b))));
+                if let Some(witness) = codeptr::flow::captured_read_witness(body, site, slot.offset, installed.displacement, certified_dispatch) {
+                    row.joined_mut().captured_reads.push(witness);
+                } else {
+                    debug_assert!(false, "missing captured_read_witness for CapturedTarget site in {} at {:?}", row.entry, site.source);
+                }
+            }
         }
+        row.joined_mut().captured_reads.sort_unstable();
         row.joined_mut().indirect_sites = Some(sites);
     }
     for (a, losses) in joined.losses { catalog[indices[&a]].analysis.joined_mut().flow_losses = losses; }

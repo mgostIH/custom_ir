@@ -28,6 +28,7 @@ mod rejection;
 mod writers;
 mod pairs;
 pub(in crate::whole) mod preservation;
+pub(in crate::whole) use installed::captured_read_witness;
 pub(in crate::whole) use linked::Transport;
 
 const MAX_ALTERNATIVES: usize = 16;
@@ -1249,6 +1250,47 @@ impl Work {
         work
     }
 
+    fn fork_attempt(&mut self, remaining: usize) -> Self {
+        Self {
+            remaining,
+            fuel_tag: self.fuel_tag,
+            pending: Vec::new(),
+            tables: BTreeMap::new(),
+            exhausted: None,
+            refusals: RefusalState::default(),
+            stop: None,
+            publications: 0,
+            lookup: self.lookup,
+            exporting: self.exporting,
+            check_return: false,
+            reached_return: false,
+            installed: None,
+            site_block: self.site_block,
+            crossings: self.crossings.take(),
+            conditions: CodePtrConditions::default(),
+        }
+    }
+
+    fn reclaim_crossings(&mut self, from: &mut Self) {
+        if self.crossings.is_none() {
+            self.crossings = from.crossings.take();
+        }
+    }
+
+    fn merge_failure(&mut self, mut from: Self) {
+        self.remaining = from.remaining;
+        self.reclaim_crossings(&mut from);
+        self.publications += from.publications;
+        self.refusals.scan_incomplete |= from.refusals.scan_incomplete;
+        self.refusals.target_set_incomplete |= from.refusals.target_set_incomplete;
+        self.refusals.site_writer_cap = self.refusals.site_writer_cap.max(from.refusals.site_writer_cap);
+        if let Some(new) = from.stop
+            && self.stop.is_none_or(|old| old.hops < new.hops)
+        {
+            self.stop = Some(new);
+        }
+    }
+
     // Even skipping a disjoint write uses its address derivation.
     fn examine(&mut self, store: &Store) {
         self.conditions.stack_frame |= store.local.is_some();
@@ -2370,8 +2412,21 @@ pub(in crate::whole) fn resolve(catalog: &[JoinedEntry], collected: &BTreeMap<Ad
             work.lookup = query.lookup.then_some(query.offset);
             let pins = installed::Pins { rows, indices:&indices };
             let row = &rows[i];
+            let allow_captured = row.block.is_some_and(|b| b == site.block.0)
+                && world.bodies.get(&owner).is_some_and(|(_, consumer)| {
+                    consumer.failure().is_none()
+                        && !consumer.machine().declared
+                        && !consumer.local().unmodeled_here
+                        && !consumer.local().proved_receipt
+                });
             let handled = transport.facts.resolve(&world, &query, &mut work)
-                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),&mut work);
+                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),allow_captured,&mut work);
+            if work.installed.as_ref().is_some_and(crate::InstalledLoad::is_captured)
+                && let Some(read) = world.bodies.get(&owner).and_then(|(b, _)| b.dispatches.get(&site.block))
+                && transport.facts.certified(owner, read.table)
+            {
+                joined.certified_dispatches.insert((owner, site.block));
+            }
             let complete = (handled || world.providers(query.start, &mut work).is_some()) && work.exhausted.is_none();
             if let Some(ledger) = transport.attempts.as_deref_mut() && let Some(attempts) = work.crossings.take() {
                 ledger.insert((owner,site.block),*attempts);
@@ -2536,6 +2591,7 @@ pub(in crate::whole) fn resolve(catalog: &[JoinedEntry], collected: &BTreeMap<Ad
                 row.evidence.installed = Some(Box::new(load));
             }
             row.reason = Some(if row.evidence.placement_witnesses_omitted != 0 { IndirectReason::SiteWritersCap }
+                else if row.evidence.installed.as_deref().is_some_and(crate::InstalledLoad::is_captured) { IndirectReason::InstalledTargetCaptured }
                 else if row.evidence.installed.is_some() { IndirectReason::InstalledReturnAssumingFieldsUnchanged }
                 else if pair.is_some() { IndirectReason::SeparatedFatPointer }
                 else if candidates.values().all(|(_, p, _)| p.reason(query.dispatch) == reason) { reason }
@@ -2564,8 +2620,13 @@ pub(in crate::whole) fn resolve(catalog: &[JoinedEntry], collected: &BTreeMap<Ad
                     source, reads: None, location: Some(slot), args: Vec::new() });
                 joined.targets.insert(target);
                 profile.edges += 1;
+                let premise_note = if row.evidence.installed.as_deref().is_some_and(crate::InstalledLoad::is_captured) {
+                    "assumes executed path, live non-null object, aligned RAM disjoint from stack, and captured vtable pointer reached dispatch unchanged (no post-capture vptr stability assumed)"
+                } else {
+                    "assumes executed path, live non-null object, aligned RAM disjoint from stack and no intervening field change across aliases or calls"
+                };
                 joined.leaf_relays.entry(owner).or_default().push(format!(
-                    "value-flow {:#x} -> {:#x}: table={table:#x} slot={slot:#x} call={:?} return={:?} member={:?} parent={:?} element={:?} registration={:?} postcondition={}; assumes executed path, live non-null object, aligned RAM disjoint from stack and no intervening field change across aliases or calls",
+                    "value-flow {:#x} -> {:#x}: table={table:#x} slot={slot:#x} call={:?} return={:?} member={:?} parent={:?} element={:?} registration={:?} postcondition={}; {premise_note}",
                     source.1, target.pc, proof.caller, proof.returned, proof.member, proof.parent, proof.container, proof.registration, proof.postcondition));
             }
             profile.flow_sites += 1;

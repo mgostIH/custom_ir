@@ -124,6 +124,7 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
             "installed_load":evidence.installed,
             "installed_return":evidence.installed.as_ref().and_then(|load|load.producer(index)),
             "stability_premise":evidence.conditions.observed_vptr_stability.then_some(ir_index::InstalledLoad::PREMISE),
+            "captured_premise":evidence.installed.as_deref().filter(|l| l.is_captured()).map(|_| ir_index::InstalledLoad::CAPTURED_PREMISE),
             "linked_table":evidence.linked_table,"linked_exports":evidence.linked_exports,
             "parameter_table":evidence.parameter_table,"writer_accounting":evidence.writer_accounting,
             "fat_pointer":evidence.fat_pointer,"boot_memory":evidence.boot_memory,"frontier":loss}})

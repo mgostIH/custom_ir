@@ -658,6 +658,19 @@ pub fn replay(
 /// The tape is always treated as explicit (including when empty): any
 /// `read_input[0, bv16]` site executed during replay must be present in
 /// `choices` rather than defaulting to zero.
+fn decode_unique_choices(choices: &[crate::spec::ChoiceEntry]) -> Result<Vec<(ChoiceKey, u16)>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut keyed = Vec::with_capacity(choices.len());
+    for entry in choices {
+        let (key, val) = ChoiceKey::from_entry(entry)?;
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate choice key in explicit tape at {:?}", key.inst));
+        }
+        keyed.push((key, val));
+    }
+    Ok(keyed)
+}
+
 pub fn replay_with_choices(
     binary: &Function,
     spec: &Function,
@@ -666,7 +679,7 @@ pub fn replay_with_choices(
     block_budget: u64,
     choices: &[crate::spec::ChoiceEntry],
 ) -> Result<(Observations, Observations), String> {
-    let keyed: Vec<(ChoiceKey, u16)> = choices.iter().map(ChoiceKey::from_entry).collect::<Result<_, _>>()?;
+    let keyed = decode_unique_choices(choices)?;
     let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, &keyed, true)?;
     Ok((actual, expected))
 }
@@ -771,7 +784,7 @@ pub fn replay_with_axioms_and_choices(
     block_budget: u64,
     choices: &[crate::spec::ChoiceEntry],
 ) -> Result<(Observations, Observations), String> {
-    let keyed: Vec<(ChoiceKey, u16)> = choices.iter().map(ChoiceKey::from_entry).collect::<Result<_, _>>()?;
+    let keyed = decode_unique_choices(choices)?;
     let (actual, expected, _) = replay_with_callees_inner(binary, spec, c, case, block_budget, &keyed, &[], None, false, true)?;
     Ok((actual, expected))
 }
@@ -1696,6 +1709,157 @@ mod tests {
         callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(live_callee));
         c_live.site_axioms = Some(std::sync::Arc::new(callee_plan));
         assert!(replay_with_callees(&caller, &spec, &c_live, &case_callee, 16, &[], &[], None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_replay_regression_corpus() -> Result<(), String> {
+        use ir_core::ast::Width;
+        use ir_analysis::receipt::{Moment, Precondition, Predicate, Requirement, ValueSource};
+        let mut c = Contract {
+            binary_bus: Bus::Flat,
+            spec_bus: Bus::Flat,
+            symbolic_undefined_flags: true,
+            binary_args: vec![Source::Register(RegId(0))],
+            spec_args: vec![Source::Register(RegId(0))],
+            outputs: vec![(Output::Return(0), Output::Return(0))],
+            ..Default::default()
+        };
+        c.registers.insert(RegId(0), crate::spec::WordInit::Full(Width::B64));
+        let target = arch_common::MachineTarget::X86_SYSV;
+        let sp = target.abi().stack_pointer;
+        c.registers.insert(sp, crate::spec::WordInit::Full(Width::B64));
+        let spec = parse("fn @spec(%x: bv64) -> bv64 { entry: ret %x }")?;
+        let resume_outer = target.pc(ir_core::ast::ContextId(0), 0x1004).map_err(|e| e.to_string())?;
+        let bound_outer = target.return_boundary(resume_outer).map_err(|e| e.to_string())?;
+        let resume_inner = target.pc(ir_core::ast::ContextId(0), 0x2004).map_err(|e| e.to_string())?;
+        let bound_inner = target.return_boundary(resume_inner).map_err(|e| e.to_string())?;
+        let addr_a = ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 0x2000 };
+        let addr_b = ir_core::provenance::Address { context: ir_core::ast::ContextId(0), pc: 0x3000 };
+
+        // Nested call: caller -> callee_a -> callee_b (reads two repeated undef choices).
+        let caller = parse(
+            "fn @caller(%x: bv64) -> bv64 {
+            entry:
+                call 0:bv32, 0x2000:bv64, cont
+            cont:
+                %r: bv64 = read_reg[0, bv64]
+                %sum: bv64 = add %x, %r
+                ret %sum
+            }"
+        )?;
+        let callee_a = parse(
+            "fn @callee_a() -> () {
+            entry:
+                write_reg[4, bv64] 0x3ff8:bv64
+                call 0:bv32, 0x3000:bv64, inner_cont
+            inner_cont:
+                write_reg[4, bv64] 0x4008:bv64
+                indirect_jump 0:bv32, 0x1004:bv64
+            }"
+        )?;
+        let callee_b = parse(
+            "fn @callee_b() -> () {
+            entry:
+                %u0: bv16 = read_input[0, bv16]
+                %u1: bv16 = read_input[0, bv16]
+                %a: bv64 = zext[bv64] %u0
+                %b: bv64 = zext[bv64] %u1
+                %s: bv64 = add %a, %b
+                write_reg[0, bv64] %s
+                write_reg[4, bv64] 0x4000:bv64
+                indirect_jump 0:bv32, 0x2004:bv64
+            }"
+        )?;
+        let mut plan = crate::spec::SiteAxiomPlan::default();
+        plan.callee_bodies.insert(addr_a, std::sync::Arc::new(callee_a));
+        plan.callee_bodies.insert(addr_b, std::sync::Arc::new(callee_b));
+        plan.call_resumes.insert((None, BlockId(0)), (resume_outer.address(), bound_outer));
+        plan.call_resumes.insert((Some(addr_a), BlockId(0)), (resume_inner.address(), bound_inner));
+        let mut c_nested = c.clone();
+        c_nested.site_axioms = Some(std::sync::Arc::new(plan.clone()));
+        let mut registers = BTreeMap::new();
+        registers.insert(RegId(0), Bits::from_u64(Width::B64, 0x100));
+        registers.insert(sp, Bits::from_u64(Width::B64, 0x4000));
+        let case = Case { registers, memory: Vec::new() };
+
+        let mut cursor = ChoiceCursor::default();
+        let mut cur_a = cursor.child(BlockId(0));
+        let mut cur_b = cur_a.child(BlockId(0));
+        let k0 = cur_b.key(&c_nested, true, Site::Inst(BlockId(0), 0));
+        let k1 = cur_b.key(&c_nested, true, Site::Inst(BlockId(0), 1));
+        // (1) Missing tape fails closed.
+        assert!(replay_with_axioms_and_choices(&caller, &spec, &c_nested, &case, 32, &[]).is_err());
+        // (2) Nested call with distinct repeated choices succeeds.
+        let (out, _) = replay_with_axioms_and_choices(
+            &caller, &spec, &c_nested, &case, 32, &[k0.to_entry(3), k1.to_entry(7)],
+        )?;
+        assert_eq!(out.outputs[0].low_u64(), 0x10a);
+        // (3) Mismatched resume target fails closed.
+        let mut bad_plan = plan;
+        bad_plan.call_resumes.insert((Some(addr_a), BlockId(0)), (resume_outer.address(), bound_outer));
+        let mut c_bad_resume = c.clone();
+        c_bad_resume.site_axioms = Some(std::sync::Arc::new(bad_plan));
+        assert!(replay_with_axioms_and_choices(
+            &caller, &spec, &c_bad_resume, &case, 32, &[k0.to_entry(3), k1.to_entry(7)],
+        ).is_err());
+        // (3b) Swapped/extra tape entries fail closed.
+        assert!(replay_with_axioms_and_choices(
+            &caller, &spec, &c_nested, &case, 32, &[k0.to_entry(3), k1.to_entry(7), k0.to_entry(9)],
+        ).is_err());
+        assert!(replay_with_axioms_and_choices(
+            &caller, &spec, &c_nested, &case, 32, &[k1.to_entry(7)],
+        ).is_err());
+        // (4) Entry precondition: passing conditional premise succeeds; failing fails closed.
+        let pass_body = std::sync::Arc::new(
+            ir_core::verified::OwnedVerifiedFunction::verify(parse(
+                "fn @is_100(%x: bv64) -> bv1 {
+                entry:
+                    %ok: bv1 = eq %x, 0x100:bv64
+                    ret %ok
+                }"
+            )?).map_err(|e| e.to_string())?,
+        );
+        let pass_pred = Predicate::check_mapped(
+            pass_body,
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B64)].into(),
+            &[],
+            &[],
+        )?;
+        let mut c_pass = c_nested.clone();
+        c_pass.requires = Some(Precondition {
+            conjuncts: Box::new([Requirement::Predicate(pass_pred)]),
+        });
+        let (out_pass, _) = replay_with_axioms_and_choices(
+            &caller, &spec, &c_pass, &case, 32, &[k0.to_entry(3), k1.to_entry(7)],
+        )?;
+        assert_eq!(out_pass.outputs[0].low_u64(), 0x10a);
+        let pred_body = std::sync::Arc::new(
+            ir_core::verified::OwnedVerifiedFunction::verify(parse(
+                "fn @is_999(%x: bv64) -> bv1 {
+                entry:
+                    %ok: bv1 = eq %x, 0x999:bv64
+                    ret %ok
+                }"
+            )?).map_err(|e| e.to_string())?,
+        );
+        let pred = Predicate::check_mapped(
+            pred_body,
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B64)].into(),
+            &[],
+            &[],
+        )?;
+        let mut c_pre = c_nested;
+        c_pre.requires = Some(Precondition {
+            conjuncts: Box::new([Requirement::Predicate(pred)]),
+        });
+        assert!(replay_with_axioms_and_choices(
+            &caller, &spec, &c_pre, &case, 32, &[k0.to_entry(3), k1.to_entry(7)],
+        ).is_err());
         Ok(())
     }
 }

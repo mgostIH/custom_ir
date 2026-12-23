@@ -406,21 +406,37 @@ impl Index {
                 }
                 if let Some(slot) = &site.evidence.slot { write!(out, " {slot}")?; }
                 if let Some(load) = &site.evidence.installed {
-                    write!(out, " installed-return {} bb{} vptr-load=bb{}:{} crossings=[",
-                        load.binding, load.call, load.load.0, load.load.1)?;
-                    for (i, step) in load.crossings.iter().enumerate() {
-                        if i != 0 { write!(out, ", ")?; }
-                        match *step {
-                            crate::LiveCall::Import { block, target } =>
-                                write!(out, "import bb{block} -> {target}")?,
-                            crate::LiveCall::Virtual { block, table, slot, target } => {
-                                let placed = !site.evidence.linked_exports.is_empty();
-                                write!(out, "virtual bb{block} table={} slot={} -> {}",
-                                    names.address(table, placed), Offset(slot.into()), names.pc(target, placed))?;
+                    match &load.evidence {
+                        crate::InstalledMode::LiveEpoch { crossings } => {
+                            write!(out, " installed-return {} bb{} vptr-load=bb{}:{} crossings=[",
+                                load.binding, load.call, load.load.0, load.load.1)?;
+                            for (i, step) in crossings.iter().enumerate() {
+                                if i != 0 { write!(out, ", ")?; }
+                                match *step {
+                                    crate::LiveCall::Import { block, target } =>
+                                        write!(out, "import bb{block} -> {target}")?,
+                                    crate::LiveCall::Virtual { block, table, slot, target } => {
+                                        let placed = !site.evidence.linked_exports.is_empty();
+                                        write!(out, "virtual bb{block} table={} slot={} -> {}",
+                                            names.address(table, placed), Offset(slot.into()), names.pc(target, placed))?;
+                                    }
+                                }
                             }
+                            write!(out, "]")?;
+                        }
+                        crate::InstalledMode::CapturedTarget { slot_load, transfer, crossings, .. } => {
+                            write!(out, " captured-target {} bb{} vptr-load=bb{}:{} slot-load=bb{}:{} transfer=bb{transfer} crossings=[",
+                                load.binding, load.call, load.load.0, load.load.1, slot_load.0, slot_load.1)?;
+                            for (i, step) in crossings.iter().enumerate() {
+                                if i != 0 { write!(out, ", ")?; }
+                                match *step {
+                                    crate::CapturedCrossing::Direct { block, target } =>
+                                        write!(out, "direct bb{block} -> {target}")?,
+                                }
+                            }
+                            write!(out, "]")?;
                         }
                     }
-                    write!(out, "]")?;
                 }
                 if let (Some(table), [target]) = (site.evidence.linked_table, site.targets.as_slice()) {
                     write!(out, " linked table {} target {}", names.address(table, true), names.pc(*target, true))?;
@@ -878,6 +894,9 @@ impl fmt::Display for UnsourcedCall<'_> {
             out.write_str(" initial_data_section_not_exhaustive (candidate from writable initial data section)")?;
         }
         if site.evidence.conditions.observed_vptr_stability { write!(out," {}",crate::InstalledLoad::PREMISE)?; }
+        if site.evidence.installed.as_deref().is_some_and(crate::InstalledLoad::is_captured) {
+            write!(out, " {}", crate::InstalledLoad::CAPTURED_PREMISE)?;
+        }
         Ok(())
     }
 }

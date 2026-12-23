@@ -825,6 +825,7 @@ pub(super) fn summarize(
                     read_input: local.read_input,
                     guarded: local.guarded,
                     range_specialized: local.range_specialized,
+                    may_retire: local.may_retire,
                 },
                 local_blockers: layout_blockers,
                 ..Default::default()

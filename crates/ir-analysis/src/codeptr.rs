@@ -305,6 +305,11 @@ pub struct Facts {
     /// Table stores whose destination is based on the incoming first argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_table_stores: Vec<(Site, Conditions)>,
+    /// Positive-displacement table stores rooted at the incoming first argument
+    /// (secondary C++ vptr installations). Additive corroboration only; never
+    /// used for family exclusion or completeness promotion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_receiver_stores: Vec<SecondaryReceiverStore>,
     /// Entry dispatches whose open-call premise concerns only receiver registers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub register_only_receivers: Vec<BlockId>,
@@ -322,6 +327,13 @@ pub struct Facts {
     /// Constant caller arguments for deferred table lookup. Do not treat
     /// these data addresses themselves as executable entries.
     pub table_arguments: Vec<(Address, RegId, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SecondaryReceiverStore {
+    pub site: Site,
+    pub displacement: i64,
+    pub conditions: Conditions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -760,9 +772,25 @@ fn collect_impl<const SITES_ONLY: bool>(
                         let mut conditions = Conditions::default();
                         if dispatch.is_some() && let Some(&receiver) = cx.abi.args.first()
                             && let Some(pointer) = trace.receiver_pointer(Root::Value(address, id), &mut conditions)
-                            && pointer.base == PointerBase::Register(receiver) && pointer.offset == 0
+                            && pointer.base == PointerBase::Register(receiver)
                         {
-                            facts.receiver_table_stores.push((site, conditions));
+                            let ptr_disp = if access.width == Width::B32 {
+                                pointer.offset as i32 as i64
+                            } else {
+                                pointer.offset as i64
+                            };
+                            if pointer.offset == 0 {
+                                facts.receiver_table_stores.push((site, conditions));
+                            } else if ptr_disp > 0
+                                && ptr_disp == k
+                                && k % i64::from(access.width.bits() / 8) == 0
+                            {
+                                facts.secondary_receiver_stores.push(SecondaryReceiverStore {
+                                    site,
+                                    displacement: k,
+                                    conditions,
+                                });
+                            }
                         }
                     }
                 }

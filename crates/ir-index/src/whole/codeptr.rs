@@ -43,7 +43,7 @@ pub(super) mod flow;
 pub(super) mod leaf;
 mod pipeline;
 mod receiver;
-pub(super) use receiver::{call_preserves_entry_vptr, record_scopes};
+pub(super) use receiver::{call_preserves_entry_vptr, corroborate_secondary_rtti, record_scopes};
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;
@@ -206,11 +206,25 @@ impl Collected {
         if !facts.receiver_table_stores.is_sorted_by(|a, b| a.0 < b.0) {
             return Err("duplicate or out-of-order receiver table store site".into());
         }
-        if !facts.register_only_receivers.is_sorted_by(|a, b| a < b) {
-            return Err("duplicate or out-of-order register-only receiver block".into());
-        }
         if !facts.table_stores.is_sorted_by(|a, b| a.0 < b.0) {
             return Err("duplicate or out-of-order table store site".into());
+        }
+        if !facts.secondary_receiver_stores.is_sorted_by(|a, b| a.site < b.site)
+            || facts.secondary_receiver_stores.iter().any(|s| {
+                !matches!(s.site, Site::Inst(..))
+                    || s.displacement <= 0
+                    || s.displacement % 4 != 0
+                    || facts.receiver_table_stores.binary_search_by_key(&s.site, |r| r.0).is_ok()
+                    || facts.table_stores.binary_search_by_key(&s.site, |t| t.0).is_err()
+                    || facts.table_store_offsets.binary_search_by_key(&s.site, |t| t.0)
+                        .ok()
+                        .is_none_or(|i| facts.table_store_offsets[i].1 != s.displacement)
+            })
+        {
+            return Err("invalid secondary receiver table store".into());
+        }
+        if !facts.register_only_receivers.is_sorted_by(|a, b| a < b) {
+            return Err("duplicate or out-of-order register-only receiver block".into());
         }
         let sites = facts.sites.iter().chain(&facts.tail_sites).filter_map(|site| {
             if let Some(Origin::Table { location, .. } | Origin::Field(location)) = &site.origin { Some(location) } else { None }
@@ -562,6 +576,7 @@ pub(super) struct Joined {
     pub leaf_relays: BTreeMap<Address, Vec<String>>,
     pub losses: BTreeMap<Address, Vec<crate::FlowLoss>>,
     pub producers: BTreeMap<Address, crate::InstalledProducer>,
+    pub certified_dispatches: BTreeSet<(Address, BlockId)>,
 }
 
 impl IndirectRecord {

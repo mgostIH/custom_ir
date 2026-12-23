@@ -2,7 +2,7 @@
 //! allocates fresh memory. Derive only sourced final stores, never a table
 //! inferred from type names, call order alone, or a failed initializer.
 use super::*;
-use crate::{InstalledLoad, InstalledProducer, Installation, LiveCall, LinkedStamp, Pc};
+use crate::{CapturedCrossing, CapturedRead, InstalledLoad, InstalledMode, InstalledProducer, Installation, LiveCall, LinkedStamp, Pc};
 use ir_analysis::codeptr::flow::{Generation, InstalledReturn, ReturnArm, ReturnPath, Stamp};
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ type Stability<'a> = Option<(&'a BTreeSet<Address>, Pins<'a>)>;
 pub(super) fn reserve_slots(load:&InstalledLoad, pins:Pins<'_>, world:&World<'_, '_, '_>,
     slots:&mut BTreeMap<Address,BTreeSet<(u64,u16)>>) -> bool {
     let mut pending = Vec::new();
-    for call in &load.crossings {
+    for call in load.live_crossings() {
         let LiveCall::Virtual {block,table,slot,target} = *call else { continue };
         let Some(prior) = pins.prior(BlockId(block)) else { return false };
         if prior.evidence.installed.is_some() || world.links.tables.is_some_and(|m| m.contains_key(&table))
@@ -792,8 +792,107 @@ impl World<'_, '_, '_> {
         }
     }
 
+    fn is_modeled_direct_crossing(&self, target: Address) -> bool {
+        self.bodies.get(&target).is_some_and(|(_, row)| row.modeled_non_retiring())
+            && !self.links.retiring.contains(&target)
+            && self.writes.get(&target).is_some_and(|w| !w.unaccounted())
+    }
+
+    // Captured-target mode: once the vptr load `start.at` executes, its SSA
+    // value feeds the immutable dispatch slot directly. Pre-capture blocks
+    // keep the full strict store/null/call checks; post-capture blocks permit
+    // only independently modeled non-retiring local direct calls (no virtual,
+    // opaque, retiring, or unknown-store crossings in v1).
+    fn captured_epoch(&self, site: &IndirectSite, start: Demand, slot_load: At, p: &InstalledProducer,
+        work: &mut Work) -> Option<(Vec<u32>, Vec<CapturedCrossing>)> {
+        let body = self.bodies[&start.owner].0;
+        let Base::Result(def, _) = start.value.base else { return None };
+        let mut at = site.block;
+        let mut path = vec![at.0];
+        let mut crossed = Vec::new();
+        let mut captured = false;
+        loop {
+            if path.len() > 256 { return None; }
+            let b = work.slice(body, &start, At::end(at), Walk::Chain)?;
+            if b.clobber.is_some() {
+                work.stop(start, At::end(at), Blocker::UnresolvedReceiver)?;
+                return None;
+            }
+            for s in b.stores.iter().rev() {
+                work.examine(s);
+                if body.disjoint_local(s, start.value.base) { continue; }
+                let post_capture = !captured && (at != start.at.block || s.index > start.at.index);
+                if post_capture {
+                    // Reject unknown-address stores even after capture so a
+                    // potentially aliasing/volatile write cannot clobber spills.
+                    if s.address.is_none() {
+                        work.stop_store(start, at, s)?;
+                        return None;
+                    }
+                    continue;
+                }
+                if s.address.is_none_or(|addr| addr.base != start.value.base || addr.index.stride != 0
+                    || p.stamps.iter().any(|stamp| self.overlap(stamp.offset, addr.offset, s.access.width.bits()))) {
+                    work.stop_store(start, at, s)?;
+                    return None;
+                }
+            }
+            captured |= at == start.at.block;
+            let &[prev] = b.predecessors.as_slice() else {
+                work.stop(start, At::end(at), Blocker::IncompatibleBranchAlternatives)?;
+                return None;
+            };
+            if body.null_edges.get(&(prev, at)) == Some(&start.value.base) {
+                work.stop(start, At::end(prev), Blocker::UnresolvedReceiver)?;
+                return None;
+            }
+            if prev == def {
+                if !captured { return None; }
+                path.push(def.0);
+                let slot_pos = path.iter().position(|&id| id == slot_load.block.0)?;
+                let load_pos = path.iter().position(|&id| id == start.at.block.0)?;
+                if slot_pos > load_pos || load_pos >= path.len() - 1
+                    || slot_pos == load_pos && start.at.index >= slot_load.index {
+                    return None;
+                }
+                return Some((path, crossed));
+            }
+            if path.contains(&prev.0) { return None; }
+            path.push(prev.0);
+            at = prev;
+            let call = &body.blocks[at.0 as usize];
+            if call.callee.is_none() && !call.indirect_call { continue; }
+            if call.indirect_call {
+                work.stop(start, At::end(at), Blocker::InterveningCallClobber)?;
+                return None;
+            }
+            let target = call.callee?;
+            if !captured {
+                if !self.is_modeled_direct_crossing(target) {
+                    work.stop(start, At::end(at), Blocker::InterveningCallClobber)?;
+                    return None;
+                }
+                if crossed.len() == 32 { return work.limit(BudgetKind::CallDepth, &start, At::end(at)); }
+                crossed.push(CapturedCrossing::Direct { block: at.0, target: target.into() });
+            } else {
+                if self.links.retiring.contains(&target)
+                    || !self.bodies.get(&target).is_some_and(|(_, row)| row.pre_capture_helper_eligible())
+                {
+                    work.stop(start, At::end(at), Blocker::InterveningCallClobber)?;
+                    return None;
+                }
+                for stamp in &p.stamps {
+                    if !self.preserves_result(call, &start, at, stamp.offset, work)? {
+                        work.stop(start, At::end(at), Blocker::InterveningCallClobber)?;
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn installed_query(&self, site:&IndirectSite, query:&Query, abi:&Abi<'_>, stability:Stability<'_>,
-        work:&mut Work) -> bool {
+        allow_captured:bool, work:&mut Work) -> bool {
         if !query.dispatch { return false; }
         let d = query.start;
         let Base::Load(load) = d.value.base else { return false };
@@ -817,8 +916,7 @@ impl World<'_, '_, '_> {
         start.proof.include(body.frame_conditions.into());
         start.proof.include((self.premises)(d.owner));
         if linked.is_none() && self.ordinary_epoch(site,start,p,abi,work).is_some() {
-            let mut ordinary = Work::new(work.remaining);
-            ordinary.fuel_tag = work.fuel_tag;
+            let mut ordinary = work.fork_attempt(work.remaining);
             let resolved = self.providers(d,&mut ordinary).is_some();
             if ordinary.exhausted.is_some() { *work = ordinary; return true; }
             work.remaining = ordinary.remaining;
@@ -827,39 +925,98 @@ impl World<'_, '_, '_> {
                 *work = ordinary;
                 return true;
             }
+            work.merge_failure(ordinary);
         }
         if work.exhausted.is_some() { return true; }
-        let Some(crossings) = self.epoch(site, start, p, abi, stability, work) else { return true };
-        if !crossings.is_empty() && stability.is_none() {
-            work.stop(start,At::end(match crossings[0] {
-                LiveCall::Import {block,..} | LiveCall::Virtual {block,..} => BlockId(block),
-            }),Blocker::InterveningCallClobber);
+        let mut live_work = work.fork_attempt(work.remaining);
+        let live_crossings = self.epoch(site, start, p, abi, stability, &mut live_work);
+        if live_work.exhausted.is_some() { *work = live_work; return true; }
+        if let Some(crossings) = live_crossings {
+            let mut ok = true;
+            if !crossings.is_empty() && stability.is_none() {
+                live_work.stop(start,At::end(match crossings[0] {
+                    LiveCall::Import {block,..} | LiveCall::Virtual {block,..} => BlockId(block),
+                }),Blocker::InterveningCallClobber);
+                ok = false;
+            }
+            if ok && crossings.is_empty() {
+                // Deliberately run the ordinary demand. Neither a generation
+                // witness nor a verified prefix is a call/store alias exemption.
+                live_work.check_return = true;
+                let reached = self.read(start.prepend(0).expect("single read"),&mut live_work).is_some() && live_work.reached_return;
+                live_work.check_return = false;
+                ok = reached;
+            }
+            if live_work.exhausted.is_some() { *work = live_work; return true; }
+            if ok {
+                let mut proof = start.proof;
+                proof.include(live_work.conditions);
+                proof.conditions.stack_frame |= stamp.stack_frame;
+                proof.conditions.open_call_preservation |= stamp.open_call_preservation || !crossings.is_empty();
+                proof.conditions.observed_vptr_stability = !crossings.is_empty();
+                if linked.is_some() {
+                    proof.conditions.linked_library = true;
+                    proof.linked = Some(LinkedStamp {binding:binding.into(),entry:p.origin.chain[0].owner,stamp});
+                } else {
+                    let (block,index) = p.positions[i];
+                    proof.include((self.premises)(binding));
+                    proof.writer = Some(Writer {owner:stamp.writer.into(),at:At {block:BlockId(block),index},source:stamp.store.into()});
+                    proof.installation = true;
+                }
+                live_work.installed = Some(InstalledLoad {
+                    binding: binding.into(),
+                    call: def.0,
+                    load: (load.block.0, load.index),
+                    displacement: offset,
+                    evidence: InstalledMode::LiveEpoch { crossings },
+                });
+                live_work.tables.insert(stamp.table,proof);
+                *work = live_work;
+                return true;
+            }
+        }
+        // Try unconditional captured-target mode only after LiveEpoch declines.
+        // Never set `observed_vptr_stability` and never rely on stability opt-in.
+        if !allow_captured {
+            *work = live_work;
             return true;
         }
-        if crossings.is_empty() {
-            // Deliberately run the ordinary demand. Neither a generation
-            // witness nor a verified prefix is a call/store alias exemption.
-            work.check_return = true;
-            let reached = self.read(start.prepend(0).expect("single read"),work).is_some() && work.reached_return;
-            work.check_return = false;
-            if !reached { return true; }
+        let mut cap_work = live_work.fork_attempt(live_work.remaining);
+        if let Some((path, crossings)) = self.captured_epoch(site, start, d.at, p, &mut cap_work) {
+            if cap_work.exhausted.is_some() { *work = cap_work; return true; }
+            let mut proof = start.proof;
+            proof.include(cap_work.conditions);
+            proof.conditions.stack_frame |= stamp.stack_frame;
+            proof.conditions.open_call_preservation |= stamp.open_call_preservation || !crossings.is_empty();
+            proof.conditions.observed_vptr_stability = false;
+            if linked.is_some() {
+                proof.conditions.linked_library = true;
+                proof.linked = Some(LinkedStamp {binding:binding.into(),entry:p.origin.chain[0].owner,stamp});
+            } else {
+                let (block,index) = p.positions[i];
+                proof.include((self.premises)(binding));
+                proof.writer = Some(Writer {owner:stamp.writer.into(),at:At {block:BlockId(block),index},source:stamp.store.into()});
+                proof.installation = true;
+            }
+            cap_work.installed = Some(InstalledLoad {
+                binding: binding.into(),
+                call: def.0,
+                load: (load.block.0, load.index),
+                displacement: offset,
+                evidence: InstalledMode::CapturedTarget {
+                    slot_load: (d.at.block.0, d.at.index),
+                    transfer: site.block.0,
+                    path,
+                    crossings,
+                },
+            });
+            cap_work.tables.insert(stamp.table, proof);
+            *work = cap_work;
+            return true;
         }
-        let mut proof = start.proof;
-        proof.include(work.conditions);
-        proof.conditions.stack_frame |= stamp.stack_frame;
-        proof.conditions.open_call_preservation |= stamp.open_call_preservation || !crossings.is_empty();
-        proof.conditions.observed_vptr_stability = !crossings.is_empty();
-        if linked.is_some() {
-            proof.conditions.linked_library = true;
-            proof.linked = Some(LinkedStamp {binding:binding.into(),entry:p.origin.chain[0].owner,stamp});
-        } else {
-            let (block,index) = p.positions[i];
-            proof.include((self.premises)(binding));
-            proof.writer = Some(Writer {owner:stamp.writer.into(),at:At {block:BlockId(block),index},source:stamp.store.into()});
-            proof.installation = true;
-        }
-        work.installed = Some(InstalledLoad {binding:binding.into(),call:def.0,load:(load.block.0,load.index),displacement:offset,crossings});
-        work.tables.insert(stamp.table,proof);
+        if cap_work.exhausted.is_some() { *work = cap_work; return true; }
+        live_work.merge_failure(cap_work);
+        *work = live_work;
         true
     }
 
@@ -918,4 +1075,39 @@ impl World<'_, '_, '_> {
             pending = next.into_iter().collect();
         }
     }
+}
+
+pub(in crate::whole) fn captured_read_witness(body: &Body, site: &IndirectRecord, slot_offset: i64, displacement: i64, certified_dispatch: bool) -> Option<CapturedRead> {
+    let transfer = site.block?;
+    let block = body.blocks.get(transfer as usize)?;
+    let (slot_at, vptr_at, value_cond, target_cond) = if certified_dispatch && let Some(read) = body.dispatches.get(&BlockId(transfer)) {
+        if read.offset != slot_offset { return None; }
+        let value_cond = body.reads.get(&read.target).map_or(Default::default(), |&(v, _)| v.conditions);
+        (read.target, read.table, value_cond, Default::default())
+    } else {
+        let target = block.target?;
+        let Base::Load(at) = target.base else { return None };
+        let &(value, _) = body.reads.get(&at)?;
+        if value.offset != slot_offset { return None; }
+        let Base::Load(vptr) = value.base else { return None };
+        (at, vptr, value.conditions, target.conditions)
+    };
+    let &(receiver, _) = body.reads.get(&vptr_at)?;
+    let Base::Result(call, _) = receiver.base else { return None };
+    if receiver.offset != displacement || vptr_at == slot_at || vptr_at.block == call || transfer == call.0 {
+        return None;
+    }
+    let mut conditions = crate::CodePtrConditions::from(body.frame_conditions);
+    conditions.stack_frame |= receiver.conditions.stack_frame || value_cond.stack_frame || target_cond.stack_frame;
+    conditions.open_call_preservation |= receiver.conditions.open_call_preservation
+        || value_cond.open_call_preservation || target_cond.open_call_preservation;
+    Some(CapturedRead {
+        transfer,
+        call: call.0,
+        vptr_load: (vptr_at.block.0, vptr_at.index),
+        slot_load: (slot_at.block.0, slot_at.index),
+        displacement,
+        slot_offset,
+        conditions,
+    })
 }

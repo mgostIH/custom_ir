@@ -547,7 +547,7 @@ pub(super) fn publish(mut context: JoinContext<'_, '_, '_>, boot_memory: Option<
         callback_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(),
         prefixes: leaf_runs.tables, membership_incomplete: leaf_runs.membership_incomplete || leaf_runs.exhausted,
         omitted_members: leaf_runs.omitted_members,
-        leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new() }
+        leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new(), certified_dispatches: BTreeSet::new() }
 }
 fn proof_size(item: &Collected, site: &IndirectSite) -> usize {
     let local = match &site.origin {

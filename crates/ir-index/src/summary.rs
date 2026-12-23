@@ -232,6 +232,8 @@ pub struct JoinedEvidence {
     pub fresh_stores: Vec<FreshStore>,
     /// Canonical table installations referenced by receiver-specific searches.
     pub receiver_stores: Vec<FreshStore>,
+    /// Independent immutable secondary vtable prefixes referenced by `secondary_rtti` witnesses.
+    pub secondary_tables: Vec<DispatchTable>,
     pub returning_tails: Vec<(u32, Pc, Pc)>,
     pub callback_checks: Vec<ownership::CallbackCheck>,
     /// Actual operands from the supplying calls, independent of consumers.
@@ -250,6 +252,8 @@ pub struct JoinedEvidence {
     pub installed_tables: Vec<DispatchTable>,
     /// Unique L1 predecessors, in block-key order, for live crossing checks.
     pub installed_predecessors: Vec<(u32,u32)>,
+    /// Independent L1 capture-read witnesses for `CapturedTarget` replay.
+    pub captured_reads: Vec<CapturedRead>,
     pub confined_return: Option<Box<ownership::ConfinedReturn>>,
     pub callback_stores: Vec<ownership::CallbackStore>,
     pub registry_checks: Vec<ownership::RegistryCheck>,

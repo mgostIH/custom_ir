@@ -134,6 +134,8 @@ struct Joined {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receiver_stores: Vec<FreshStore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secondary_tables: Vec<DispatchTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     returning_tails: Vec<(u32, Pc, Pc)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     callback_checks: Vec<ownership::CallbackCheck>,
@@ -159,6 +161,8 @@ struct Joined {
     installed_tables: Vec<DispatchTable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     installed_predecessors: Vec<(u32,u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    captured_reads: Vec<CapturedRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confined_return: Option<Box<ownership::ConfinedReturn>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

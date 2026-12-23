@@ -887,7 +887,7 @@ fn conditional_register_and_initializer_targets_cannot_be_promoted() -> Result {
 #[test]
 fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     use ir_analysis::codeptr::flow::{Generation,InstalledReturn,ReturnArm,ExportFlow};
-    use crate::{InstalledProducer,InstalledLoad,LiveCall};
+    use crate::{InstalledMode,InstalledProducer,InstalledLoad,LiveCall};
     let mut index = fixture(&["consumer","produce","method","allocate","import"]);
     let [reader,producer,target,allocator,import] = std::array::from_fn(|i| index.functions[i].entry);
     index.header.semantic_contract.assumptions.observed_vptr_stability = true;
@@ -923,7 +923,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     let conditions = CodePtrConditions {observed_vptr_stability:true,open_call_preservation:true,..Default::default()};
     let mut r = site(Pc(0,reader.1+2),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
         installed:Some(Box::new(InstalledLoad {binding:producer,call:0,load:(2,1),displacement:0,
-            crossings:vec![LiveCall::Import {block:1,target:import}]})),
+            evidence:InstalledMode::LiveEpoch { crossings:vec![LiveCall::Import {block:1,target:import}] }})),
         conditions,slot:Some(DispatchSlot {offset:8,vptr:Some(0)}),
         writers:vec![FieldWriter {conditions,block:1,..writer(producer,target,0x4008)}],
         derivation:Some(crate::TargetDerivation::All),..Default::default()
@@ -934,7 +934,10 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     matrix(&index,&[
         ("disabled premise",|i| i.header.semantic_contract.assumptions.observed_vptr_stability = false),
         ("non-import crossing",|i| i.objects.clear()),
-        ("suppressed crossing",|i| evidence(i).installed.as_mut().expect("load").crossings.clear()),
+        ("suppressed crossing",|i| {
+            let crate::InstalledMode::LiveEpoch { crossings } = &mut evidence(i).installed.as_mut().expect("load").evidence else { unreachable!() };
+            crossings.clear();
+        }),
         ("stripped premise",|i| evidence(i).conditions.observed_vptr_stability = false),
         ("load epoch",|i| evidence(i).installed.as_mut().expect("load").load.1 += 1),
         ("lost writer",|i| i.functions[1].edit_joined().installations.clear()),
@@ -969,7 +972,8 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         }),
         ("load before binding terminator",|i| revise_load(i,|s| s.evidence.installed.as_mut().expect("load").load.0 = 0)),
         ("empty epoch with stripped premise",|i| revise_load(i,|s| {
-            s.evidence.installed.as_mut().expect("load").crossings.clear();
+            let crate::InstalledMode::LiveEpoch { crossings } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            crossings.clear();
             s.evidence.conditions.observed_vptr_stability = false;
             s.evidence.writers[0].conditions = s.evidence.conditions;
         })),
@@ -1012,11 +1016,13 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     next.block = Some(3);
     let load = next.evidence.installed.as_mut().expect("load");
     load.load.0 = 3;
-    load.crossings.insert(0,LiveCall::Virtual {block:2,table:s.table,slot:8,target});
+    let crate::InstalledMode::LiveEpoch { crossings: next_crossings } = &mut load.evidence else { unreachable!() };
+    next_crossings.insert(0,LiveCall::Virtual {block:2,table:s.table,slot:8,target});
     joined.installed_loads.push(next.installed_load(reader).expect("load"));
     sites.push(next);
     fn crossings(s:&mut IndirectRecord) -> &mut Vec<LiveCall> {
-        &mut s.evidence.installed.as_mut().expect("load").crossings
+        let crate::InstalledMode::LiveEpoch { crossings } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+        crossings
     }
     // A real second installation has the same slot number but another
     // word. Resealing the load must not make those words interchangeable.
@@ -1165,7 +1171,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     row.edit_joined().transitive_globals = GlobalFootprint::unknown();
     call(row,0,caller,binding);
     let mut r = site(Pc(0,caller.1+1),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
-        installed:Some(Box::new(crate::InstalledLoad {binding,call:0,load:(1,0),displacement:320,crossings:vec![]})),
+        installed:Some(Box::new(crate::InstalledLoad {binding,call:0,load:(1,0),displacement:320,
+            evidence:crate::InstalledMode::LiveEpoch { crossings:vec![] }})),
         linked_exports:vec![crate::LinkedStamp {binding,entry,stamp:s}],
         conditions:CodePtrConditions {linked_library:true,..Default::default()},
         slot:Some(DispatchSlot {offset:8,vptr:Some(320)}),derivation:Some(crate::TargetDerivation::All),..Default::default()
@@ -1204,7 +1211,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     second.evidence.conditions.open_call_preservation = true;
     let load = second.evidence.installed.as_mut().expect("load");
     load.load.0 = 2;
-    load.crossings.push(crate::LiveCall::Virtual {block:1,table:s.table,slot:8,target});
+    let crate::InstalledMode::LiveEpoch { crossings: load_crossings } = &mut load.evidence else { unreachable!() };
+    load_crossings.push(crate::LiveCall::Virtual {block:1,table:s.table,slot:8,target});
     joined.installed_loads.push(second.installed_load(caller).expect("load seal"));
     sites.push(second);
 
@@ -1235,7 +1243,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
         let row = &mut i.functions[0];
         let entry = row.entry;
         let r = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[1];
-        let crate::LiveCall::Virtual {block,table,slot,target} = &mut r.evidence.installed.as_mut().expect("load").crossings[0]
+        let crate::InstalledMode::LiveEpoch { crossings } = &mut r.evidence.installed.as_mut().expect("load").evidence else { panic!("expected live epoch") };
+        let crate::LiveCall::Virtual {block,table,slot,target} = &mut crossings[0]
             else { panic!("expected virtual crossing") };
         change(block,table,slot,target);
         row.edit_joined().installed_loads[1] = r.installed_load(entry).expect("load seal");
@@ -1245,7 +1254,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
             let row = &mut i.functions[0];
             let entry = row.entry;
             let r = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[1];
-            r.evidence.installed.as_mut().expect("load").crossings.clear();
+            let crate::InstalledMode::LiveEpoch { crossings } = &mut r.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            crossings.clear();
             r.evidence.conditions.observed_vptr_stability = false;
             row.edit_joined().installed_loads[1] = r.installed_load(entry).expect("load seal");
         }),
@@ -1937,4 +1947,195 @@ fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
     ], BODY)?;
     matrix(&numeric(), &[BAD_ROOT, ("lost callee write", |i| i.functions[1].edit_joined().transitive_globals.writes.clear())],
         &[("--function", "caller")])
+}
+
+#[test]
+fn captured_target_replay_rejects_tampered_witnesses() -> Result {
+    use ir_analysis::codeptr::flow::{ExportFlow, Generation, InstalledReturn, ReturnArm};
+    use crate::{CapturedCrossing, CapturedRead, InstalledLoad, InstalledMode, InstalledProducer};
+    let mut index = fixture(&["consumer", "produce", "method", "allocator", "helper"]);
+    let [reader, producer, target, allocator, helper] = std::array::from_fn(|i| index.functions[i].entry);
+    let p_row = &mut index.functions[1];
+    p_row.edit_identity().blocks = 3;
+    call(p_row, 0, producer, allocator);
+    let s = Stamp { returned: true, register: 0, ..stamp(producer) };
+    let origin = InstalledReturn {
+        chain: vec![ReturnArm {
+            owner: producer, route: vec![1, 0], source: producer, tail: false,
+            null: vec![vec![2]], alternatives: vec![], reloads: vec![], cleanup_slots: vec![],
+        }],
+        generation: Generation { block: 0, source: producer, publication: None },
+        constructor: None,
+    };
+    let mut prod = InstalledProducer::new(origin.clone(), vec![s], vec![(1, 0)]);
+    let flow = ExportFlow { entry: producer, stamps: vec![s], extents: vec![], installed: Some(origin), fresh: None };
+    let tables = vec![crate::DispatchTable { base: s.table, bits: 64, big_endian: false, targets: vec![target, target] }];
+    prod.bind_prefix(&flow, &tables);
+    p_row.edit_joined().installed_tables.clone_from(&tables);
+    p_row.edit_joined().installations.extend(prod.installations());
+    p_row.edit_joined().installed_return = Some(Box::new(prod));
+
+    let h_row = &mut index.functions[4];
+    h_row.edit_identity().blocks = 1;
+    h_row.edit_identity().ops = 1;
+
+    let row = &mut index.functions[0];
+    row.edit_identity().blocks = 3;
+    row.edit_identity().ops = 4;
+    call(row, 0, reader, producer);
+    call(row, 1, Pc(0, reader.1 + 1), helper);
+    row.edit_joined().installed_predecessors = vec![(1, 0), (2, 1)];
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    let conditions = CodePtrConditions { open_call_preservation: true, ..Default::default() };
+    let mut r = site(Pc(0, reader.1 + 2), target, IndirectReason::InstalledTargetCaptured, IndirectEvidence {
+        installed: Some(Box::new(InstalledLoad {
+            binding: producer,
+            call: 0,
+            load: (1, 0),
+            displacement: 0,
+            evidence: InstalledMode::CapturedTarget {
+                slot_load: (2, 0),
+                transfer: 2,
+                path: vec![2, 1, 0],
+                crossings: vec![CapturedCrossing::Direct { block: 1, target: helper }],
+            },
+        })),
+        conditions,
+        slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+        writers: vec![FieldWriter { conditions, block: 1, ..writer(producer, target, 0x4008) }],
+        derivation: Some(crate::TargetDerivation::All),
+        ..Default::default()
+    });
+    r.block = Some(2);
+    row.edit_joined().installed_loads.push(r.installed_load(reader).expect("load seal"));
+    row.edit_joined().captured_reads.push(CapturedRead {
+        transfer: 2, call: 0, vptr_load: (1, 0), slot_load: (2, 0), displacement: 0, slot_offset: 8,
+        conditions: CodePtrConditions::default(),
+    });
+    row.edit_joined().indirect_sites = Some(vec![r]);
+
+    fn revise_cap(i: &mut Index, change: impl FnOnce(&mut IndirectRecord)) {
+        let row = &mut i.functions[0];
+        let entry = row.entry;
+        let site = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[0];
+        change(site);
+        row.edit_joined().installed_loads[0] = site.installed_load(entry).expect("seal");
+    }
+
+    matrix(&index, &[
+        ("missing captured_reads", |i| i.functions[0].edit_joined().captured_reads.clear()),
+        ("mismatched slot_load", |i| i.functions[0].edit_joined().captured_reads[0].slot_load = (2, 1)),
+        ("mismatched vptr_load", |i| i.functions[0].edit_joined().captured_reads[0].vptr_load = (1, 1)),
+        ("missing direct crossing", |i| revise_cap(i, |s| {
+            let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+            crossings.clear();
+        })),
+        ("extra fabricated crossing", |i| {
+            let h = i.functions[4].entry;
+            revise_cap(i, |s| {
+                let InstalledMode::CapturedTarget { crossings, .. } = &mut s.evidence.installed.as_mut().expect("load").evidence else { unreachable!() };
+                crossings.push(CapturedCrossing::Direct { block: 1, target: h });
+            });
+        }),
+        ("retiring helper", |i| i.functions[4].edit_machine().effects.may_retire = true),
+        ("unmodeled helper", |i| i.functions[4].edit_local().unmodeled = true),
+        ("unknown_call helper", |i| i.functions[4].edit_machine().effects.unknown_call = true),
+        ("declared helper", |i| i.functions[4].edit_machine().declared = true),
+        ("stability flag set", |i| revise_cap(i, |s| {
+            s.evidence.conditions.observed_vptr_stability = true;
+            s.evidence.writers[0].conditions.observed_vptr_stability = true;
+        })),
+        ("wrong reason", |i| revise_cap(i, |s| s.reason = Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged))),
+        ("exhaustive promotion", |i| revise_cap(i, |s| s.completeness = Completeness::Exhaustive)),
+        ("broken predecessor path", |i| { i.functions[0].edit_joined().installed_predecessors.pop(); }),
+        ("slot precedes load in same block", |i| {
+            revise_cap(i, |s| {
+                let load = s.evidence.installed.as_mut().expect("load");
+                load.load = (2, 2);
+                let InstalledMode::CapturedTarget { slot_load, .. } = &mut load.evidence else { unreachable!() };
+                *slot_load = (2, 1);
+            });
+            i.functions[0].edit_joined().captured_reads[0].vptr_load = (2, 2);
+            i.functions[0].edit_joined().captured_reads[0].slot_load = (2, 1);
+        }),
+        ("orphan captured_read", |i| {
+            i.functions[0].edit_joined().captured_reads.push(CapturedRead {
+                transfer: 1, call: 0, vptr_load: (1, 0), slot_load: (2, 0), displacement: 0, slot_offset: 8,
+                conditions: CodePtrConditions::default(),
+            });
+            i.functions[0].edit_joined().captured_reads.sort_unstable();
+        }),
+        ("unsatisfied captured_read stack_frame premise", |i| {
+            i.functions[0].edit_joined().captured_reads[0].conditions.stack_frame = true;
+        }),
+    ], &[("--function", "consumer")])?;
+
+    // QIDX lazy decode must also pull pre-capture direct-call callees into closure.
+    let mut precap = fixture(&["consumer", "produce", "method", "allocator", "helper", "pre_helper"]);
+    let [reader, producer, target, allocator, helper, pre_helper] = std::array::from_fn(|i| precap.functions[i].entry);
+    let p_row = &mut precap.functions[1];
+    p_row.edit_identity().blocks = 3;
+    call(p_row, 0, producer, allocator);
+    let s = Stamp { returned: true, register: 0, ..stamp(producer) };
+    let origin = InstalledReturn {
+        chain: vec![ReturnArm {
+            owner: producer, route: vec![1, 0], source: producer, tail: false,
+            null: vec![vec![2]], alternatives: vec![], reloads: vec![], cleanup_slots: vec![],
+        }],
+        generation: Generation { block: 0, source: producer, publication: None },
+        constructor: None,
+    };
+    let mut prod = InstalledProducer::new(origin.clone(), vec![s], vec![(1, 0)]);
+    let flow = ExportFlow { entry: producer, stamps: vec![s], extents: vec![], installed: Some(origin), fresh: None };
+    let tables = vec![crate::DispatchTable { base: s.table, bits: 64, big_endian: false, targets: vec![target, target] }];
+    prod.bind_prefix(&flow, &tables);
+    p_row.edit_joined().installed_tables.clone_from(&tables);
+    p_row.edit_joined().installations.extend(prod.installations());
+    p_row.edit_joined().installed_return = Some(Box::new(prod));
+    for idx in [4usize, 5usize] {
+        precap.functions[idx].edit_identity().blocks = 1;
+        precap.functions[idx].edit_identity().ops = 1;
+    }
+    let row = &mut precap.functions[0];
+    row.edit_identity().blocks = 4;
+    row.edit_identity().ops = 4;
+    call(row, 0, reader, producer);
+    call(row, 1, Pc(0, reader.1 + 1), pre_helper);
+    call(row, 2, Pc(0, reader.1 + 2), helper);
+    row.edit_joined().installed_predecessors = vec![(1, 0), (2, 1), (3, 2)];
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    let conditions = CodePtrConditions { open_call_preservation: true, ..Default::default() };
+    let mut r = site(Pc(0, reader.1 + 3), target, IndirectReason::InstalledTargetCaptured, IndirectEvidence {
+        installed: Some(Box::new(InstalledLoad {
+            binding: producer,
+            call: 0,
+            load: (2, 0),
+            displacement: 0,
+            evidence: InstalledMode::CapturedTarget {
+                slot_load: (3, 0),
+                transfer: 3,
+                path: vec![3, 2, 1, 0],
+                crossings: vec![CapturedCrossing::Direct { block: 2, target: helper }],
+            },
+        })),
+        conditions,
+        slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+        writers: vec![FieldWriter { conditions, block: 1, ..writer(producer, target, 0x4008) }],
+        derivation: Some(crate::TargetDerivation::All),
+        ..Default::default()
+    });
+    r.block = Some(3);
+    row.edit_joined().installed_loads.push(r.installed_load(reader).expect("load seal"));
+    row.edit_joined().captured_reads.push(CapturedRead {
+        transfer: 3, call: 0, vptr_load: (2, 0), slot_load: (3, 0), displacement: 0, slot_offset: 8,
+        conditions: CodePtrConditions::default(),
+    });
+    row.edit_joined().indirect_sites = Some(vec![r]);
+    // Phase-stability regression: pre_helper occupying a vtable slot 0 remains valid on replay.
+    precap.functions[5].edit_joined().method_slots.push((s.table + 0x100, 0));
+    matrix(&precap, &[
+        ("retiring pre-capture helper", |i| i.functions[5].edit_machine().effects.may_retire = true),
+        ("unknown_call pre-capture helper", |i| i.functions[5].edit_machine().effects.unknown_call = true),
+        ("unresolved_indirect pre-capture helper", |i| i.functions[5].edit_machine().effects.unresolved_indirect = true),
+    ], &[("--function", "consumer")])
 }

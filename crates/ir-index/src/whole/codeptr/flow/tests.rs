@@ -107,7 +107,7 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
                         reason:None,targets:vec![method.into()],evidence:Default::default()}];
                     let pins = installed::Pins {rows:&rows,indices:&BTreeMap::from([(BlockId(1),0)])};
                     let load = crate::InstalledLoad {binding:at(0x800).into(),call:0,load:(2,0),displacement:0,
-                        crossings:vec![crate::LiveCall::Virtual {block:1,table,slot:i64::from(last.1)*8,target:method.into()}]};
+                        evidence:crate::InstalledMode::LiveEpoch { crossings:vec![crate::LiveCall::Virtual {block:1,table,slot:i64::from(last.1)*8,target:method.into()}] }};
                     // All 64 other memberships are mandatory: reject before
                     // publishing a crossing rather than evict another pin.
                     joined.reserved_slots.insert(method,(0..last.1).map(|i| (table,i)).collect());
@@ -2849,7 +2849,7 @@ fn later_numbered_virtual_call_pins_a_word_but_never_overrides_bound_effects() -
         } else {
             assert_eq!(rows[0].targets,[target.into()]);
             let load = rows[0].evidence.installed.as_ref().expect("installed");
-            assert_eq!(load.crossings,[crate::LiveCall::Virtual {block:3,table:stamp.table,slot:8,target:target.into()},
+            assert_eq!(load.live_crossings(),[crate::LiveCall::Virtual {block:3,table:stamp.table,slot:8,target:target.into()},
                 crate::LiveCall::Import {block:1,target:factory.into()}]);
         }
     }

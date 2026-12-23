@@ -136,6 +136,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             "installed_load":row.evidence.installed,
             "installed_return":row.evidence.installed.as_ref().and_then(|load| load.producer(snapshot)),
             "stability_premise":row.evidence.conditions.observed_vptr_stability.then_some(ir_index::InstalledLoad::PREMISE),
+            "captured_premise":row.evidence.installed.as_deref().filter(|l| l.is_captured()).map(|_| ir_index::InstalledLoad::CAPTURED_PREMISE),
             "writer_accounting":row.evidence.writer_accounting.map(|accounting|json!({
                 "accounting":accounting, "writers":row.evidence.writers,
                 "scope":"observed code-pointer stores only; opaque or external writers may add targets"

@@ -859,6 +859,7 @@ fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item =
             | IndirectReason::RegistrationFlowAssumingFieldsUnchanged
             | IndirectReason::ReturnedStampAssumingFieldsUnchanged
             | IndirectReason::ValueFlowAssumingFieldsUnchanged)), "fields", C::default()),
+        (reason == Some(IndirectReason::InstalledTargetCaptured), "captured-target", C::default()),
         (reason == Some(IndirectReason::ContainerFlowAssumingElementsUnchanged), "elements", C::default()),
         (matches!(reason, Some(
             IndirectReason::MemberStampAssumingVptrUnchanged
@@ -921,6 +922,7 @@ impl PseudoPlan<'_> {
                         "static-elf" => "static ELF candidates only; runtime symbol aliases or relocations can change the target",
                         "registration" => "no_external_runtime_registration_override: assumes no external runtime registration override",
                         "fields" => "assumes published fields remain unchanged",
+                        "captured-target" => "captured target: assumes the loaded vtable pointer reached dispatch unchanged; does not assume the object's vptr stayed unchanged after capture",
                         "elements" => "assumes container elements remain unchanged",
                         "stable-vptr" => "assumes the receiver vptr remains unchanged",
                         "confined" => "assumes only derived pointers or publication reloads access the allocation through dispatch",

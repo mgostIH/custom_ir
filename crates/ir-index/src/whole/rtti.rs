@@ -21,10 +21,27 @@ pub(super) struct Locator {
     at: u64,
     table: u64,
     pub image_base: u64,
+    pub offset: u32,
     pub primary: bool,
     pub constructor_offset: u32,
     pub class: u64,
     pub hierarchy: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BasePmd {
+    pub mdisp: i32,
+    pub pdisp: i32,
+    pub vdisp: i32,
+}
+
+pub(super) struct SecondaryMeta {
+    pub image_base: u64,
+    pub offset: u32,
+    pub class: u64,
+    pub hierarchy: u64,
+    pub bases: BTreeSet<u64>,
+    pub base_pmds: Vec<(u64, BasePmd)>,
 }
 
 // The rev-1 locator contains its own RVA, so the base calculation also works
@@ -36,12 +53,19 @@ pub(super) fn locator(image: &ReadOnlyImage<'_>, table: u64) -> Option<Locator> 
     let image_base = at.checked_sub(u64::from(field(20)?))?;
     if !image_base.is_multiple_of(4096) { return None; }
     let rva = |off| image_base.checked_add(u64::from(field(off)?));
-    Some(Locator { at, table, image_base, primary: field(4)? == 0, constructor_offset: field(8)?, class: rva(12)?, hierarchy: rva(16)? })
+    let offset = field(4)?;
+    Some(Locator { at, table, image_base, offset, primary: offset == 0, constructor_offset: field(8)?, class: rva(12)?, hierarchy: rva(16)? })
 }
 
 /// Validate rev-1 hierarchy metadata including the first (self) base entry.
 pub(super) fn visit_bases(
     image: &ReadOnlyImage<'_>, locator: &Locator, class_len: u64, mut visit: impl FnMut(u64),
+) -> Option<()> {
+    visit_bases_with_pmd(image, locator, class_len, |member, _| visit(member))
+}
+
+pub(super) fn visit_bases_with_pmd(
+    image: &ReadOnlyImage<'_>, locator: &Locator, class_len: u64, mut visit: impl FnMut(u64, BasePmd),
 ) -> Option<()> {
     let word = |at: u64, off: u64| u32::try_from(integer(image, at.checked_add(off)?, Width::B32)?).ok();
     let rva = |at, off| locator.image_base.checked_add(u64::from(word(at, off)?));
@@ -62,15 +86,41 @@ pub(super) fn visit_bases(
         let descendants = word(entry, 4)?;
         if member == locator.image_base || descendants >= count - i
             || i == 0 && (member != locator.class || descendants != count - 1) { return None; }
+        let pmd = BasePmd {
+            mdisp: word(entry, 8)? as i32,
+            pdisp: word(entry, 12)? as i32,
+            vdisp: word(entry, 16)? as i32,
+        };
         let i = i as usize * 2 + 4;
         spans[i] = span(entry, 28, 3)?;
         spans[i + 1] = span(member, if member == locator.class { class_len } else { 16 }, 4)?;
-        visit(member);
+        visit(member, pmd);
     }
     let spans = &mut spans[..4 + count as usize * 2];
     spans.sort_unstable();
     if spans.windows(2).any(|p| p[0] != p[1] && p[0].1 > p[1].0) { return None; }
     Some(())
+}
+
+/// Parse complete-object MSVC rev-1 RTTI metadata including PMD displacements
+/// for additive secondary-vptr corroboration. Returns `None` for construction
+/// tables (`constructor_offset != 0`) or malformed metadata.
+pub(super) fn secondary_metadata(image: &ReadOnlyImage<'_>, table: u64) -> Option<SecondaryMeta> {
+    let loc = locator(image, table)?;
+    if loc.constructor_offset != 0 || loc.class == 0 || loc.class == loc.image_base || !loc.class.is_multiple_of(8) {
+        return None;
+    }
+    let mut bases = BTreeSet::new();
+    let mut base_pmds = Vec::new();
+    visit_bases_with_pmd(image, &loc, 16, |member, pmd| {
+        bases.insert(member);
+        base_pmds.push((member, pmd));
+    })?;
+    // Require a zero-displacement self descriptor at index 0.
+    if base_pmds.first().copied() != Some((loc.class, BasePmd { mdisp: 0, pdisp: -1, vdisp: 0 })) {
+        return None;
+    }
+    Some(SecondaryMeta { image_base: loc.image_base, offset: loc.offset, class: loc.class, hierarchy: loc.hierarchy, bases, base_pmds })
 }
 
 fn readonly_bytes<'a>(image: &ReadOnlyImage<'a>, at: u64) -> Option<&'a [u8]> {

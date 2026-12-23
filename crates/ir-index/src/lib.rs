@@ -21,7 +21,7 @@ mod indirect_reason;
 pub use indirect_reason::IndirectReason;
 pub use ir_analysis::codeptr::flow::{BudgetKind, FlowRejection};
 mod installed;
-pub use installed::{InstalledProducer, InstalledLoad, Installation, LiveCall};
+pub use installed::{CapturedCrossing, CapturedRead, InstalledLoad, InstalledMode, InstalledProducer, Installation, LiveCall};
 mod numeric;
 pub use numeric::{CallerRanges, EntryCoverage, EntryWitness, ReturnRange};
 mod field_deps;
@@ -581,6 +581,23 @@ pub struct ReceiverScope {
     pub words: Vec<(u64,Pc)>,
 }
 
+/// Additive, strictly non-excluding witness tying a secondary vptr store to a
+/// primary vptr store of the same complete RTTI type and nonvirtual hierarchy.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryRttiWitness {
+    pub primary_table: u64,
+    pub secondary_table: u64,
+    pub primary_store: (Pc, u32, usize),
+    pub secondary_store: (Pc, u32, usize),
+    pub constructor: Pc,
+    pub displacement: i64,
+    pub type_descriptor: u64,
+    pub target: Pc,
+    #[serde(default, skip_serializing_if = "CodePtrConditions::is_empty")]
+    pub conditions: CodePtrConditions,
+}
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -630,6 +647,9 @@ pub struct IndirectEvidence {
     pub installed: Option<Box<InstalledLoad>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<ir_analysis::memory::Freshness>,
+    /// Additive, strictly non-excluding secondary-vptr RTTI corroboration witnesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_rtti: Vec<SecondaryRttiWitness>,
 }
 
 impl IndirectEvidence {
@@ -656,7 +676,7 @@ impl IndirectEvidence {
             && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty()
             && self.parameter_table.is_none() && self.writers.is_empty() && self.full_writer_inventory()
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
-            && self.installed.is_none()
+            && self.installed.is_none() && self.secondary_rtti.is_empty()
     }
 }
 
@@ -1218,6 +1238,9 @@ pub struct EffectFlags {
     /// Uses an effect summary selected by a proved range at a call site.
     #[serde(default, skip_serializing_if = "is_false")]
     pub range_specialized: bool,
+    /// May release, resize, or retire an object or allocation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub may_retire: bool,
 }
 
 /// What a call that establishes incoming link bit `bit` imports from a
@@ -1484,7 +1507,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 32;
+pub const CURRENT_SCHEMA_VERSION: u32 = 33;
 pub const QIDX_VERSION: u32 = 15;
 
 fn check_schema_version(version: u32) -> Result<(), String> {

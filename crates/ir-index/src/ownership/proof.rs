@@ -38,9 +38,28 @@ impl PublishedSummary {
                     add(load.binding);
                     for target in &site.targets { add(*target); }
                 }
-                for call in &load.crossings {
+                for call in load.live_crossings() {
                     if let crate::LiveCall::Virtual {target,..} = *call { add(target); }
                 }
+                for call in load.captured_crossings() {
+                    match *call {
+                        crate::CapturedCrossing::Direct { target, .. } => add(target),
+                    }
+                }
+                if let crate::InstalledMode::CapturedTarget { path, .. } = &load.evidence
+                    && let Some(load_pos) = path.iter().position(|&b| b == load.load.0)
+                    && let Some(pre) = path.get(load_pos + 1..path.len().saturating_sub(1))
+                {
+                    for &(block, target, _) in &self.call_facts().direct {
+                        if pre.contains(&block) {
+                            add(target);
+                        }
+                    }
+                }
+            }
+            for w in &site.evidence.secondary_rtti {
+                add(w.constructor);
+                add(w.target);
             }
         }
         for check in &self.joined().callback_checks { check.dependencies(&mut add); }

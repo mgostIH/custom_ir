@@ -476,15 +476,15 @@ impl PublishedSummary {
             scope.words.iter().filter_map(move |&(address,pc)|
                 Some((address.checked_sub(u64::try_from(scope.slot.offset).ok()?)?,index? as u16,pc)))
         });
-        let layouts = self.joined().installed_tables.iter().flat_map(|table| table.targets.iter().enumerate()
-            .map(|(i,&pc)| (table.base,i as u16,pc)));
+        let layouts = self.joined().installed_tables.iter().chain(&self.joined().secondary_tables)
+            .flat_map(|table| table.targets.iter().enumerate().map(|(i,&pc)| (table.base,i as u16,pc)));
         self.joined().method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words).chain(layouts)
             .chain(self.local_crossings(header).map(|(_,_,table,slot,target)| (table,slot,target)))
     }
 
     pub(super) fn local_crossings<'a>(&'a self, header: &'a Header) -> impl Iterator<Item = (Pc, u32, u64, u16, Pc)> + 'a {
         self.joined().indirect_sites.iter().flatten().filter_map(|s| s.evidence.installed.as_deref())
-            .flat_map(move |load| load.crossings.iter().filter_map(move |call| {
+            .flat_map(move |load| load.live_crossings().iter().filter_map(move |call| {
                 let LiveCall::Virtual { block,table,slot,target } = *call else { return None };
                 if header.semantic_contract.library_for(table).is_some() { return None; }
                 let (_,abi) = query::register_model(header)?;
@@ -522,7 +522,7 @@ impl PublishedSummary {
                 return Err(format!("invalid linked export witness in {}", self.entry));
             }
             if let Some(load) = &site.evidence.installed
-                && load.crossings.iter().any(|call| matches!(*call,LiveCall::Virtual {table,slot,target,..}
+                && load.live_crossings().iter().any(|call| matches!(*call,LiveCall::Virtual {table,slot,target,..}
                     if windows.at(table).is_some()
                         && dispatch::layout(tables,table).and_then(|t| t.slot(slot)) != Some(target))) {
                 return Err(format!("unvalidated linked live slot in {}",self.entry));
@@ -650,6 +650,47 @@ impl PublishedSummary {
                 return Err(format!("invalid confined escape in {}", self.entry));
             }
             site.validate_ownership_refs(self, &lookup)?;
+            for w in &site.evidence.secondary_rtti {
+                let Some(ctor) = lookup(w.constructor) else {
+                    return Err(format!("missing secondary RTTI constructor in {}", self.entry));
+                };
+                let p_store = FreshStore {
+                    block: w.primary_store.1,
+                    instruction: w.primary_store.2,
+                    source: w.primary_store.0,
+                    table: w.primary_table,
+                    receiver_offset: 0,
+                };
+                let s_store = FreshStore {
+                    block: w.secondary_store.1,
+                    instruction: w.secondary_store.2,
+                    source: w.secondary_store.0,
+                    table: w.secondary_table,
+                    receiver_offset: w.displacement,
+                };
+                let slot_bound = site.evidence.slot.is_some_and(|slot| {
+                    dispatch::layout(&ctor.joined().secondary_tables, w.secondary_table)
+                        .and_then(|t| t.slot(slot.offset)) == Some(w.target)
+                });
+                if ctor.failure().is_some()
+                    || ctor.local().unmodeled_here
+                    || ctor.machine().declared
+                    || ctor.joined().declared_here
+                    || ctor.local().proved_receipt
+                    || ctor.joined().proved_receipt_here
+                    || ctor.authority().is_unbound()
+                    || w.primary_store.1 >= ctor.blocks
+                    || w.primary_store.2 >= ctor.ops as usize
+                    || w.secondary_store.1 >= ctor.blocks
+                    || w.secondary_store.2 >= ctor.ops as usize
+                    || ctor.joined().receiver_stores.binary_search(&p_store).is_err()
+                    || ctor.joined().receiver_stores.binary_search(&s_store).is_err()
+                    || !slot_bound
+                    || lookup(w.target).is_none()
+                {
+                    return Err(format!("invalid secondary RTTI reference in {}", self.entry));
+                }
+            }
         }
         for (entry, store) in self.joined().indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
             if lookup(entry).is_none_or(|writer| !writer.joined().fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
@@ -884,6 +925,16 @@ impl PublishedSummary {
                 return Err(format!("invalid receiver store in {}",self.entry));
             }
         }
+        if !self.joined().secondary_tables.is_empty() {
+            let (_,abi) = query::register_model(header).ok_or("missing secondary table ABI")?;
+            let (bits, big) = dispatch::word_format(abi);
+            if self.failure().is_some() || big || bits != 64
+                || !self.joined().secondary_tables.is_sorted_by(|a,b| a.base < b.base)
+                || self.joined().secondary_tables.iter().any(|t| t.geometry().is_none() || !t.matches(bits, false))
+            {
+                return Err(format!("invalid secondary table prefix in {}", self.entry));
+            }
+        }
         let mut scopes = self.joined().receiver_scopes.iter();
         for site in self.joined().indirect_sites.iter().flatten() {
             let e = &site.evidence;
@@ -911,6 +962,36 @@ impl PublishedSummary {
                     || e.writer_accounting.is_some() || site.origin == SiteOrigin::Constant && !target_cap)
             {
                 return Err(format!("invalid indirect evidence completeness in {}", self.entry));
+            }
+            if !e.secondary_rtti.is_empty() {
+                let (_,abi) = query::register_model(header).ok_or("missing secondary RTTI ABI")?;
+                let step = u64::from(dispatch::word_format(abi).0 / 8);
+                if e.secondary_rtti.len() > 8
+                    || !e.secondary_rtti.is_sorted_by(|a, b| a < b)
+                    || site.origin != SiteOrigin::TableRun
+                    || site.completeness != Completeness::Corroborated
+                    || e.receiver_scan.is_some()
+                    || e.installed.is_some()
+                    || e.fresh.is_some()
+                    || e.linked_table.is_some()
+                    || !e.linked_exports.is_empty()
+                    || e.writer_accounting.is_some()
+                    || e.derivation != Some(TargetDerivation::All)
+                    || e.secondary_rtti.iter().any(|w| w.displacement <= 0 || w.displacement % step as i64 != 0
+                        || w.primary_table == 0 || w.secondary_table == 0 || w.primary_table == w.secondary_table
+                        || !w.primary_table.is_multiple_of(step) || !w.secondary_table.is_multiple_of(step)
+                        || w.type_descriptor == 0 || !w.type_descriptor.is_multiple_of(step)
+                        || w.type_descriptor == w.primary_table || w.type_descriptor == w.secondary_table
+                        || (w.primary_store.1, w.primary_store.2) == (w.secondary_store.1, w.secondary_store.2)
+                        || w.primary_store.0.0 != w.constructor.0 || w.secondary_store.0.0 != w.constructor.0
+                        || w.conditions.observed_vptr_stability || w.conditions.fresh_unaliased
+                        || w.conditions.declared_body || w.conditions.proved_receipt
+                        || w.conditions.linked_library || w.conditions.initial_data_section
+                        || e.slot.is_none_or(|s| s.vptr != Some(w.displacement) || w.secondary_table.checked_add_signed(s.offset).is_none())
+                        || !site.targets.contains(&w.target))
+                {
+                    return Err(format!("invalid secondary RTTI witness in {}", self.entry));
+                }
             }
             if site.evidence.receiver_scan.is_some() {
                 let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;

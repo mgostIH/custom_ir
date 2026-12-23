@@ -457,7 +457,7 @@ fn guarded_initializers_and_ordinary_crossing_vetoes() -> Result<(),String> {
                 assert_eq!(row.completeness,Completeness::Open);
             } else {
                 assert_eq!(row.targets,[target.into()]);
-                assert!(row.evidence.installed.is_some_and(|p| p.crossings.is_empty()));
+                assert!(row.evidence.installed.is_some_and(|p| p.live_crossings().is_empty()));
             }
         }
     }
@@ -806,7 +806,7 @@ fn primary_secondary_and_other_receiver_live_epochs() -> Result<(),String> {
                 assert_eq!(row.targets,[actual.into()]);
                 assert!(row.evidence.conditions.observed_vptr_stability);
                 let table = if other {TABLE} else {OTHER_TABLE};
-                assert_eq!(row.evidence.installed.expect("epoch").crossings,
+                assert_eq!(row.evidence.installed.expect("epoch").live_crossings(),
                     [crate::LiveCall::Virtual {block:1,slot,table,target:at(target).into()}]);
             } else {
                 assert_eq!(row.completeness,Completeness::Open,"{shape:?} {row:?}");
@@ -909,6 +909,242 @@ fn concrete_dispatch_kills_return_prover_mutants() -> Result<(),String> {
         assert_eq!(row.completeness,Completeness::Corroborated,"inactive {shape:?}: {row:?}");
         assert!(row.evidence.installed.is_some(), "unrelated prover for {shape:?}");
         assert!(!witnessed(&row),"surviving {shape:?}: {row:?} vs {traces:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_target_resolves_without_optin_and_rejects_unsound_cases() -> Result<(), String> {
+    const HELPER: u64 = 0x700;
+    for abi in [&arch_common::abi::WIN64, &arch_common::abi::SYSV] {
+        let this = abi.args[0].0;
+        let run = |owner_body: &str, helper_body: &str, opt_in: bool, helper_unmodeled: bool, helper_retire: bool|
+            -> Result<(IndirectRecord, BTreeMap<Address, Vec<IndirectRecord>>), String> {
+            let mut case = WorldCase::new(Forward, abi)?;
+            case.code.insert(at(HELPER), function(helper_body)?);
+            case.code.insert(at(OWNER), function(owner_body)?);
+            let mut items = BTreeMap::new();
+            let mut catalog = Vec::new();
+            let mut spans_buf = Vec::new();
+            for &(addr, word) in &[
+                (TABLE, REUSE), (TABLE + 8, FIRST_1), (TABLE + 16, FIRST_2),
+                (OTHER_TABLE, REUSE), (OTHER_TABLE + 8, SECOND_1),
+            ] {
+                spans_buf.push((addr, word.to_le_bytes()));
+            }
+            let spans: Vec<_> = spans_buf.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+            let image = ReadOnlyImage::new(&spans)?;
+            let word = |pc| match pc {
+                TABLE | OTHER_TABLE => Some(at(REUSE)),
+                n if n == TABLE + 8 => Some(at(FIRST_1)),
+                n if n == TABLE + 16 => Some(at(FIRST_2)),
+                n if n == OTHER_TABLE + 8 => Some(at(SECOND_1)),
+                _ => None,
+            };
+            let loader = leaf::LeafVtables { word: &word, leaf_end: &|_| None };
+            for (&owner, f) in &case.code {
+                let mut item = local_function(owner, f, abi);
+                let body = item.flow.as_ref().expect("flow");
+                let mut evidence = collected();
+                for (i, b) in body.blocks.iter().enumerate() {
+                    let id = BlockId(i as u32);
+                    for store in &b.stores {
+                        if let (Some(a), Some(v)) = (store.address, store.value)
+                            && let Base::Static(t @ (TABLE | OTHER_TABLE)) = v.base
+                        {
+                            let site = Site::Inst(id, store.index);
+                            if let Some(source) = store.source { evidence.writer_sources.insert(site, source.into()); }
+                            evidence.facts.table_stores.push((site, t));
+                            evidence.facts.table_store_offsets.push((site, a.offset));
+                        }
+                    }
+                    if b.indirect_call {
+                        evidence.sources.insert(id, crate::Pc(0, owner.pc + i as u64));
+                        evidence.facts.sites.push(IndirectSite {
+                            forwarded: false, block: id, transfer: Some(Transfer::Context(owner.context)),
+                            conditions: Default::default(), extension: None, origin: None,
+                        });
+                    }
+                }
+                item.analysis.edit_identity().blocks = f.blocks.len() as u32;
+                item.analysis.edit_identity().ops = f.blocks.iter().map(|b| b.insts.len() as u32).sum();
+                if owner == at(HELPER) {
+                    if helper_unmodeled {
+                        item.analysis.edit_local().unmodeled_here = true;
+                        item.analysis.edit_local().unmodeled = true;
+                    }
+                    if helper_retire {
+                        item.analysis.edit_machine().effects.may_retire = true;
+                    }
+                }
+                for (bi, b) in f.blocks.iter().enumerate() {
+                    if let ir_core::ast::Term::Call { target: ir_core::ast::Operand::Imm(ref t), .. } = b.term {
+                        item.analysis.edit_call_facts().direct.push((
+                            bi as u32,
+                            at(t.low_u64()).into(),
+                            Some(crate::Pc(0, owner.pc + bi as u64)),
+                        ));
+                    }
+                }
+                items.insert(owner, evidence);
+                catalog.push(item);
+            }
+            for target in [REUSE, FIRST_1, FIRST_2, SECOND_1] { items.insert(at(target), collected()); }
+            let mut joined = super::super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+                &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+            let imports = BTreeSet::from([at(IMPORT)]);
+            let mut transport = Transport { observed_vptr_stability: opt_in.then_some(&imports), ..Default::default() };
+            transport.links = transport.bind(abi);
+            resolve(&catalog, &items, &mut joined, abi, &image, None, Some(loader), &|_| Default::default(), transport);
+            let rec = joined.records[&at(OWNER)].last().cloned().expect("dispatch record");
+            Ok((rec, joined.records.clone()))
+        };
+        // Helper clobbers `obj->vptr` AFTER `vptr` was already captured into %vptr!
+        let mutating_helper = format!(
+            "%q: bv64 = read_reg[{this}, bv64]
+             write_mem[bv64, le, align=1] %q, {OTHER_TABLE}:bv64
+             ret"
+        );
+        // Pattern A: vptr loaded in capture block, slot loaded AFTER helper call.
+        let captured_then_call = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, {HELPER}:bv64, use_it
+           use_it:
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        // Positive: resolves WITHOUT observed_vptr_stability opt-in!
+        let (row, _) = run(&captured_then_call, &mutating_helper, false, false, false)?;
+        assert_eq!(row.completeness, Completeness::Corroborated, "{row:?}");
+        assert_eq!(row.reason, Some(IndirectReason::InstalledTargetCaptured));
+        assert!(!row.evidence.conditions.observed_vptr_stability);
+        assert_eq!(row.targets, [at(FIRST_1).into()]);
+        let load = row.evidence.installed.as_ref().expect("captured load");
+        assert!(load.is_captured());
+        assert_eq!(load.captured_crossings(), [crate::CapturedCrossing::Direct { block: 1, target: at(HELPER).into() }]);
+
+        // Pattern B: both vptr and slot loaded BEFORE helper call terminating capture block.
+        let slot_then_call = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, {HELPER}:bv64, use_it
+           use_it:
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (row_b, _) = run(&slot_then_call, &mutating_helper, false, false, false)?;
+        assert_eq!(row_b.completeness, Completeness::Corroborated, "{row_b:?}");
+        assert_eq!(row_b.reason, Some(IndirectReason::InstalledTargetCaptured));
+        assert!(!row_b.evidence.conditions.observed_vptr_stability);
+        assert_eq!(row_b.targets, [at(FIRST_1).into()]);
+
+        // Negative 1: unmodeled helper MUST stay Open.
+        let (neg_unmod, _) = run(&captured_then_call, &mutating_helper, false, true, false)?;
+        assert_eq!(neg_unmod.completeness, Completeness::Open, "{neg_unmod:?}");
+
+        // Negative 2: retiring helper MUST stay Open.
+        let (neg_retire, _) = run(&captured_then_call, &mutating_helper, false, false, true)?;
+        assert_eq!(neg_retire.completeness, Completeness::Open, "{neg_retire:?}");
+
+        // Negative 3: reload-after-call MUST stay Open (vptr read after mutating helper).
+        let reload_after_call = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, {HELPER}:bv64, use_it
+           use_it:
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (neg_reload, _) = run(&reload_after_call, &mutating_helper, false, false, false)?;
+        assert_eq!(neg_reload.completeness, Completeness::Open, "{neg_reload:?}");
+
+        // Negative 4a: pre-capture replacement with another vtable resolves via
+        // LocalStampAssumingFieldsUnchanged to SECOND_1, never InstalledTargetCaptured.
+        let pre_capture_replace = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             write_mem[bv64, le, align=1] %obj, {OTHER_TABLE}:bv64
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (neg_pre, _) = run(&pre_capture_replace, &mutating_helper, false, false, false)?;
+        assert!(neg_pre.evidence.installed.is_none(), "{neg_pre:?}");
+        assert_eq!(neg_pre.targets, [at(SECOND_1).into()], "{neg_pre:?}");
+
+        // Negative 4b: pre-capture clobber with non-vtable MUST stay Open.
+        let pre_capture_clobber = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             write_mem[bv64, le, align=1] %obj, 0:bv64
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (neg_pre_clobber, _) = run(&pre_capture_clobber, &mutating_helper, false, false, false)?;
+        assert_eq!(neg_pre_clobber.completeness, Completeness::Open, "{neg_pre_clobber:?}");
+
+        // Negative 5: post-capture unknown-address store MUST stay Open.
+        let unknown_post_store = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             %ext: bv64 = read_reg[{this}, bv64]
+             write_mem[bv64, le, align=1] %ext, 0:bv64
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (neg_store, _) = run(&unknown_post_store, &mutating_helper, false, false, false)?;
+        assert_eq!(neg_store.completeness, Completeness::Open, "{neg_store:?}");
+
+        // Negative 6: post-capture external import call MUST stay Open.
+        let post_import = format!(
+            "call 0:bv32, {OUTER}:bv64, cap
+           cap:
+             %obj: bv64 = read_reg[0, bv64]
+             %vptr: bv64 = read_mem[bv64, le, align=1] %obj
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, {IMPORT}:bv64, use_it
+           use_it:
+             %slot: bv64 = add %vptr, 8:bv64
+             %fn: bv64 = read_mem[bv64, le, align=1] %slot
+             write_reg[{this}, bv64] %obj
+             call 0:bv32, %fn, done
+           done: ret"
+        );
+        let (neg_imp, _) = run(&post_import, &mutating_helper, false, false, false)?;
+        assert_eq!(neg_imp.completeness, Completeness::Open, "{neg_imp:?}");
     }
     Ok(())
 }

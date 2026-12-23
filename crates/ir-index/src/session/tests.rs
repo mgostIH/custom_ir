@@ -321,9 +321,9 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache: format 14 (expected 15)");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&31u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&32u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
-    reject("unsupported index version 31 (expected 32)");
+    reject("unsupported index version 32 (expected 33)");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");
     reject("directory SHA-256 mismatch");
     let mut wrong_dir = valid.clone();
@@ -360,11 +360,11 @@ fn previous_archive_is_rejected_by_index_and_workspace_readers() -> Result<(), B
     let cache = dir.path().join("cache.qidx");
     let mut json = Vec::new();
     fixture().write(&mut json)?;
-    let old = std::str::from_utf8(&json)?.replacen("\"version\":32", "\"version\":31", 1);
+    let old = std::str::from_utf8(&json)?.replacen("\"version\":33", "\"version\":32", 1);
     let mut gzip = GzBuilder::new().write(fs::File::create(&source)?, Compression::fast());
     std::io::Write::write_all(&mut gzip, old.as_bytes())?;
     gzip.finish()?;
-    let expected = "unsupported index version 31 (expected 32)";
+    let expected = "unsupported index version 32 (expected 33)";
     assert_eq!(Index::read(old.as_bytes()).expect_err("V30 JSON"), expected);
     assert_eq!(Index::read(std::io::BufReader::new(fs::File::open(&source)?)).expect_err("V30 archive"), expected);
     assert!(WorkspaceSession::open(&source).err().expect("V30 session").contains(expected));

@@ -179,6 +179,16 @@ fn plan_to_json(
             })
         })
         .collect();
+    let mut receipts_by_block: Vec<Vec<Value>> = (0..plan.body.blocks.len()).map(|_| Vec::new()).collect();
+    if !strict
+        && let Some(proofs) = plan.sat_proofs()
+    {
+        for ann in &proofs.site_receipts {
+            if let Some(slot) = receipts_by_block.get_mut(ann.call_block.0 as usize) {
+                slot.push(receipt_annotation_json(ann));
+            }
+        }
+    }
     let mut blocks = Vec::with_capacity(plan.body.blocks.len());
     for (n, block) in plan.body.blocks.iter().enumerate() {
         let b_id = BlockId(n as u32);
@@ -205,10 +215,38 @@ fn plan_to_json(
                 | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
                 | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Observe(_) => "op",
             };
+            let op_detail = match &inst.op {
+                Op::ReadMem(_) => "read_mem",
+                Op::WriteMem(_) => "write_mem",
+                Op::ReadReg(..) => "read_reg",
+                Op::WriteReg(..) => "write_reg",
+                Op::Const(_) => "const",
+                Op::Unary(_) => "unary",
+                Op::Binary(_) => "binary",
+                Op::Adc => "adc",
+                Op::Sbb => "sbb",
+                Op::Select => "select",
+                Op::Extract { .. } => "extract",
+                Op::Concat => "concat",
+                Op::ZExt(_) => "zext",
+                Op::SExt(_) => "sext",
+                Op::Trunc(_) => "trunc",
+                Op::LaneMap { .. } => "lane_map",
+                Op::ByteSelect => "byte_select",
+                Op::Fp(_) => "fp",
+                Op::ReadInput(..) => "read_input",
+                Op::Havoc(_) => "havoc",
+                Op::Trap(_) => "trap",
+                Op::Barrier(_) => "barrier",
+                Op::DeviceRead(..) => "device_read",
+                Op::DeviceWrite(..) => "device_write",
+                Op::Observe(_) => "observe",
+            };
             insts.push(json!({
                 "index": i,
                 "site": format!("bb{n}:{i}"),
                 "op_kind": op_kind,
+                "op_detail": op_detail,
                 "ir": rendered,
                 "results": inst.results.iter().map(|b| json!({"id": format!("%{}", b.id.0), "width_bits": b.width.bits()})).collect::<Vec<_>>(),
                 "args": inst.args.iter().map(fmt_operand).collect::<Vec<_>>(),
@@ -279,19 +317,7 @@ fn plan_to_json(
                     })
                 })
         };
-        let receipts: Vec<Value> = if strict {
-            Vec::new()
-        } else {
-            plan.sat_proofs()
-                .map(|p| {
-                    p.site_receipts
-                        .iter()
-                        .filter(|ann| ann.call_block == b_id)
-                        .map(receipt_annotation_json)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let receipts: Vec<Value> = std::mem::take(&mut receipts_by_block[n]);
         blocks.push(json!({
             "id": format!("bb{n}"),
             "params": block_params,

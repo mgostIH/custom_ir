@@ -5,6 +5,7 @@ use ir_analysis::codeptr::flow::{ExportFlow, InstalledReturn, Stamp};
 use crate::session::sha256::serialized;
 
 pub(crate) const PREMISE: &str = "observed-vptr-stability: bound imports and pinned non-cleanup virtual calls (including secondary slot zero and positive slots on other receivers) preserve this live, non-null object's generation and installed vptr; no retirement or replacement (corroboration only)";
+pub(crate) const CAPTURED_PREMISE: &str = "captured-target: pre-call vtable load feeds the immutable dispatch slot across modeled non-retiring local direct calls only; no claim about receiver liveness or vptr preservation after capture (corroboration only)";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,18 +34,73 @@ pub enum LiveCall {
     Virtual { block: u32, table: u64, slot: i64, target: Pc },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case",deny_unknown_fields)]
+pub enum CapturedCrossing {
+    Direct { block: u32, target: Pc },
+}
+
+/// Independent canonical read witness for `InstalledMode::CapturedTarget`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedRead {
+    pub transfer: u32,
+    pub call: u32,
+    pub vptr_load: (u32, usize),
+    pub slot_load: (u32, usize),
+    pub displacement: i64,
+    pub slot_offset: i64,
+    #[serde(default)]
+    pub conditions: CodePtrConditions,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
+pub enum InstalledMode {
+    LiveEpoch {
+        crossings: Vec<LiveCall>,
+    },
+    CapturedTarget {
+        slot_load: (u32, usize),
+        transfer: u32,
+        /// Unique predecessor chain from `transfer` back to the defining call.
+        path: Vec<u32>,
+        /// Modeled direct local crossings strictly after `load` and before `transfer`.
+        crossings: Vec<CapturedCrossing>,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledLoad {
     pub binding: Pc,
     pub call: u32,
-    pub load: (u32,usize),
+    pub load: (u32, usize),
     pub displacement: i64,
-    pub crossings: Vec<LiveCall>,
+    pub evidence: InstalledMode,
 }
 
 impl InstalledLoad {
     pub const PREMISE: &'static str = PREMISE;
+    pub const CAPTURED_PREMISE: &'static str = CAPTURED_PREMISE;
+
+    pub fn is_captured(&self) -> bool {
+        matches!(self.evidence, InstalledMode::CapturedTarget { .. })
+    }
+
+    pub fn live_crossings(&self) -> &[LiveCall] {
+        match &self.evidence {
+            InstalledMode::LiveEpoch { crossings } => crossings,
+            InstalledMode::CapturedTarget { .. } => &[],
+        }
+    }
+
+    pub fn captured_crossings(&self) -> &[CapturedCrossing] {
+        match &self.evidence {
+            InstalledMode::LiveEpoch { .. } => &[],
+            InstalledMode::CapturedTarget { crossings, .. } => crossings,
+        }
+    }
 
     pub fn producer<'a>(&self,index: &'a Index) -> Option<&'a InstalledProducer> {
         index.header.semantic_contract.installed(self.binding).or_else(|| index.functions.iter()
@@ -181,12 +237,41 @@ enum Crossing<'a> {
     Virtual(&'a IndirectRecord),
 }
 
+struct RequiredCrossings<'a> {
+    direct: BTreeMap<u32, Pc>,
+    virtual_calls: BTreeMap<u32, &'a IndirectRecord>,
+}
+
 impl PublishedSummary {
+    /// Whether this local function summary is independently modeled, free of
+    /// unmodeled instructions, declared contracts, receipts, opaque calls,
+    /// unresolved indirects, trap resumes, device I/O, or retirement effects.
+    pub fn modeled_non_retiring(&self) -> bool {
+        let e = &self.machine().effects;
+        self.failure().is_none()
+            && !self.machine().declared
+            && !self.joined().declared_here
+            && !self.local().unmodeled_here
+            && !self.local().unmodeled
+            && !self.local().proved_receipt
+            && !self.joined().proved_receipt_here
+            && !self.authority().is_unbound()
+            && self.local().effects_mode.is_none()
+            && self.transfers().returns_mode.is_none()
+            && !e.may_retire
+            && !e.unknown_call
+            && !e.unknown_write
+            && !e.unresolved_indirect
+            && !e.trap_resumes
+            && !e.device_read
+            && !e.device_write
+    }
+
     // Block numbers need not be topological. Replay the unique predecessor
     // chain from the transfer back to the binding, consuming each crossing
     // exactly once in the reverse order used by the epoch walk.
-    fn ordered_crossings(&self, mut block: u32, load: &InstalledLoad, required:&BTreeMap<u32,Crossing<'_>>) -> bool {
-        let mut calls = load.crossings.iter();
+    fn ordered_crossings(&self, mut block: u32, load: &InstalledLoad, crossings: &[LiveCall], required:&BTreeMap<u32,Crossing<'_>>) -> bool {
+        let mut calls = crossings.iter();
         let mut captured = false;
         for _ in 0..self.joined().installed_predecessors.len() {
             captured |= block == load.load.0;
@@ -204,6 +289,51 @@ impl PublishedSummary {
             }
         }
         false
+    }
+
+    fn valid_captured_path<'a>(&self, load: &InstalledLoad, req: &RequiredCrossings<'_>,
+        imports: &BTreeSet<Pc>, lookup: &impl Fn(Pc)->Option<&'a Self>) -> bool {
+        let InstalledMode::CapturedTarget { slot_load, transfer, path, crossings } = &load.evidence else { return false };
+        let (slot_load, transfer) = (*slot_load, *transfer);
+        if path.len() < 2 || path.len() > self.joined().installed_predecessors.len() + 1
+            || path[0] != transfer || path[path.len()-1] != load.call
+            || slot_load.0 >= self.blocks || slot_load.1 >= self.ops as usize
+            || load.load == slot_load || transfer >= self.blocks { return false; }
+        let mut seen = BTreeSet::new();
+        for &b in path {
+            if b >= self.blocks || !seen.insert(b) { return false; }
+        }
+        for pair in path.windows(2) {
+            let Ok(i) = self.joined().installed_predecessors.binary_search_by_key(&pair[0], |p| p.0) else { return false };
+            if self.joined().installed_predecessors[i].1 != pair[1] { return false; }
+        }
+        let Some(slot_pos) = path.iter().position(|&b| b == slot_load.0) else { return false };
+        let Some(load_pos) = path.iter().position(|&b| b == load.load.0) else { return false };
+        if slot_pos > load_pos || load_pos >= path.len() - 1 || slot_pos == load_pos && load.load.1 >= slot_load.1 {
+            return false;
+        }
+        // Post-capture segment: strictly before `transfer`'s terminator and at or after `load.0`
+        // (including `load.0`'s own terminating call, which executes after `load`).
+        let mut calls = crossings.iter();
+        for &b in &path[1..=load_pos] {
+            if req.virtual_calls.contains_key(&b) { return false; }
+            if let Some(&t) = req.direct.get(&b) {
+                let Some(CapturedCrossing::Direct { block, target }) = calls.next().copied() else { return false };
+                if block != b || target != t || imports.contains(&t)
+                    || !lookup(t).is_some_and(Self::modeled_non_retiring) { return false; }
+            }
+        }
+        if calls.next().is_some() { return false; }
+        // Pre-capture segment: strictly between `load.call` and `load.0`. No imports,
+        // no virtual/trampoline calls, and no retiring/unmodeled/failed direct calls.
+        for &b in &path[load_pos+1..path.len()-1] {
+            if req.virtual_calls.contains_key(&b) { return false; }
+            if let Some(&t) = req.direct.get(&b)
+                && (imports.contains(&t) || lookup(t).is_none_or(|r| !r.pre_capture_helper_eligible())) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn matches_export(&self, flow: &ExportFlow, tables: &[DispatchTable]) -> bool {
@@ -267,27 +397,59 @@ impl PublishedSummary {
                 }
             }
         }
+        if !self.joined().captured_reads.is_empty() {
+            let (_,abi) = query::register_model(header).ok_or("missing captured read ABI")?;
+            let step = i64::from(abi.pointer_width.bits()/8);
+            if self.failure().is_some() || self.machine().declared || self.local().unmodeled_here || self.local().proved_receipt
+                || !self.joined().captured_reads.is_sorted_by(|a,b| a.transfer < b.transfer)
+                || self.joined().captured_reads.iter().any(|r| r.transfer >= self.blocks || r.call >= self.blocks
+                    || r.transfer == r.call || r.vptr_load.0 == r.call
+                    || r.vptr_load.0 >= self.blocks || r.vptr_load.1 >= self.ops as usize
+                    || r.slot_load.0 >= self.blocks || r.slot_load.1 >= self.ops as usize
+                    || r.vptr_load == r.slot_load || r.displacement < 0 || r.slot_offset < 0
+                    || r.displacement % step != 0 || r.slot_offset % step != 0
+                    || r.conditions.observed_vptr_stability || r.conditions.fresh_unaliased
+                    || r.conditions.declared_body || r.conditions.proved_receipt
+                    || r.conditions.linked_library || r.conditions.initial_data_section) {
+                return Err(format!("invalid captured reads in {}",self.entry));
+            }
+        }
         // Reconstruct the complete crossing inventory from independent
         // machine call facts and computed sites, never the load's own list.
         // Folded direct calls have a computed row as well as a direct fact.
         let mut required = BTreeMap::new();
+        let mut req = RequiredCrossings { direct: BTreeMap::new(), virtual_calls: BTreeMap::new() };
         if !self.joined().installed_loads.is_empty() {
             required.extend(self.call_facts().direct.iter().filter_map(|&(b,t,_)|
                 imports.contains(&t).then_some((b,Crossing::Import(t)))));
+            for &(b,t,_) in &self.call_facts().direct {
+                if req.direct.insert(b,t).is_some() {
+                    return Err("conflicting direct call facts".into());
+                }
+            }
             for site in self.joined().indirect_sites.iter().flatten() {
                 if site.kind == SiteKind::ComputedCall && site.evidence.derivation != Some(TargetDerivation::FoldedCall)
                     && let Some(b) = site.block && required.insert(b,Crossing::Virtual(site)).is_some() {
                     return Err("conflicting crossing classifications".into());
                 }
+                if matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
+                    && site.evidence.derivation != Some(TargetDerivation::FoldedCall)
+                    && let Some(b) = site.block
+                    && req.virtual_calls.insert(b,site).is_some()
+                {
+                    return Err("conflicting virtual crossing classifications".into());
+                }
             }
         }
         let mut loads = self.joined().installed_loads.iter();
+        let mut captured_reads = self.joined().captured_reads.iter();
         for site in self.joined().indirect_sites.iter().flatten() {
             let e = &site.evidence;
             let c = e.conditions;
             let Some(load) = e.installed.as_deref() else {
                 if c.observed_vptr_stability || e.writers.iter().any(|w| w.conditions.observed_vptr_stability)
-                    || site.reason == Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged) || e.linked_exports.iter().any(|l|
+                    || matches!(site.reason, Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged | IndirectReason::InstalledTargetCaptured))
+                    || e.linked_exports.iter().any(|l|
                         header.semantic_contract.installed(l.binding).is_some() || header.semantic_contract.linked_installations.iter()
                             .any(|(_,p)| p.origin.chain.first().is_some_and(|a| a.owner == l.entry))) {
                     return Err("missing installed return proof".into());
@@ -321,54 +483,85 @@ impl PublishedSummary {
                 return Err(format!("invalid installed writer or slot in {} at {:?}",self.entry,site.source));
             }
             if !self.has_call(load.call,load.binding,None) || load.load.0 >= self.blocks || load.load.1 >= self.ops as usize
-                || load.load.0 == load.call || site.block.is_none_or(|b| b == load.call || !self.ordered_crossings(b,load,&required))
-                || site.source.is_none() {
+                || load.load.0 == load.call || site.block.is_none_or(|b| b == load.call) || site.source.is_none() {
                 return Err(format!("invalid installation coordinates in {} at {:?}",self.entry,site.source));
             }
-            if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
-                || site.reason != Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
-                || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
-                || (stamp.open_call_preservation || !load.crossings.is_empty()) && !c.open_call_preservation
-                || load.crossings.len() > 32
-                || c.observed_vptr_stability == load.crossings.is_empty() || c.observed_vptr_stability && !contract.assumptions.observed_vptr_stability
-                || load.crossings.iter().any(|call| match *call {
-                    LiveCall::Import { .. } => false, // Exact direct binding checked by ordered_crossings.
-                    LiveCall::Virtual { block,table,slot,target } => {
-                        let Some(Crossing::Virtual(prior)) = required.get(&block) else { return true };
-                        let Some(index) = dispatch::slot_index(slot,bits) else { return true };
-                        if target.0 != self.entry.0
-                            || producer.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)) { return true; }
-                        let word = prior.virtual_word();
-                        let pin = word == Some((table,slot,target));
-                        if word.is_some() && !pin { return true; }
-                        if let Some(other) = prior.evidence.installed.as_deref()
-                            && (other.call != load.call || other.binding != load.binding) {
-                            let other = contract.installed(other.binding).or_else(|| lookup(other.binding)?.joined().installed_return.as_deref());
-                            // Its own load and prefix are checked independently.
-                            return !pin || slot == 0 || other.is_none_or(|p| p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)));
-                        }
-                        // A writer address supplies a candidate table, never
-                        // the independent immutable word. Foreign words are
-                        // checked against the placed dispatch directory.
-                        if contract.library_for(table).is_none() {
-                            let Some(method) = lookup(target) else { return true };
-                            if producer.stamps.iter().any(|s| s.table == table) {
-                                if local_word(table,slot) != Some(target) { return true; }
-                            } else if method.joined().method_slots.binary_search(&(table,index as u16)).is_err() { return true; }
-                        }
-                        let same = producer.stamps.iter().any(|s| s.table == table && (slot != 0 || s.offset > 0)
-                            && prior.evidence.slot == Some(DispatchSlot {offset:slot,vptr:Some(s.offset)}));
-                        if !same { return !pin || slot == 0 || prior.evidence.installed.is_some(); }
-                        !pin && !prior.compatible_subobject(table,slot,target)
+            match &load.evidence {
+                InstalledMode::LiveEpoch { crossings } => {
+                    if site.block.is_none_or(|b| !self.ordered_crossings(b,load,crossings,&required)) {
+                        return Err(format!("invalid installation coordinates in {} at {:?}",self.entry,site.source));
                     }
-                }) {
-                return Err(format!("invalid installed load conditions in {} at {:?}",self.entry,site.source));
+                    if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
+                        || site.reason != Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
+                        || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
+                        || (stamp.open_call_preservation || !crossings.is_empty()) && !c.open_call_preservation
+                        || crossings.len() > 32
+                        || c.observed_vptr_stability == crossings.is_empty() || c.observed_vptr_stability && !contract.assumptions.observed_vptr_stability
+                        || crossings.iter().any(|call| match *call {
+                            LiveCall::Import { .. } => false, // Exact direct binding checked by ordered_crossings.
+                            LiveCall::Virtual { block,table,slot,target } => {
+                                let Some(Crossing::Virtual(prior)) = required.get(&block) else { return true };
+                                let Some(index) = dispatch::slot_index(slot,bits) else { return true };
+                                if target.0 != self.entry.0
+                                    || producer.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)) { return true; }
+                                let word = prior.virtual_word();
+                                let pin = word == Some((table,slot,target));
+                                if word.is_some() && !pin { return true; }
+                                if let Some(other) = prior.evidence.installed.as_deref()
+                                    && (other.call != load.call || other.binding != load.binding) {
+                                    let other = contract.installed(other.binding).or_else(|| lookup(other.binding)?.joined().installed_return.as_deref());
+                                    // Its own load and prefix are checked independently.
+                                    return !pin || slot == 0 || other.is_none_or(|p| p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)));
+                                }
+                                // A writer address supplies a candidate table, never
+                                // the independent immutable word. Foreign words are
+                                // checked against the placed dispatch directory.
+                                if contract.library_for(table).is_none() {
+                                    let Some(method) = lookup(target) else { return true };
+                                    if producer.stamps.iter().any(|s| s.table == table) {
+                                        if local_word(table,slot) != Some(target) { return true; }
+                                    } else if method.joined().method_slots.binary_search(&(table,index as u16)).is_err() { return true; }
+                                }
+                                let same = producer.stamps.iter().any(|s| s.table == table && (slot != 0 || s.offset > 0)
+                                    && prior.evidence.slot == Some(DispatchSlot {offset:slot,vptr:Some(s.offset)}));
+                                if !same { return !pin || slot == 0 || prior.evidence.installed.is_some(); }
+                                !pin && !prior.compatible_subobject(table,slot,target)
+                            }
+                        }) {
+                        return Err(format!("invalid installed load conditions in {} at {:?}",self.entry,site.source));
+                    }
+                }
+                InstalledMode::CapturedTarget { slot_load, transfer, crossings, .. } => {
+                    if site.block != Some(*transfer)
+                        || !self.valid_captured_path(load, &req, imports, &lookup) {
+                        return Err(format!("invalid captured target path in {} at {:?}",self.entry,site.source));
+                    }
+                    let Some(actual_read) = captured_reads.next().copied() else {
+                        return Err(format!("unbound captured read witness in {} at {:?}",self.entry,site.source));
+                    };
+                    if actual_read.transfer != *transfer || actual_read.call != load.call
+                        || actual_read.vptr_load != load.load || actual_read.slot_load != *slot_load
+                        || actual_read.displacement != load.displacement || actual_read.slot_offset != slot.offset
+                        || actual_read.conditions.stack_frame && !c.stack_frame
+                        || actual_read.conditions.open_call_preservation && !c.open_call_preservation
+                    {
+                        return Err(format!("unbound captured read witness in {} at {:?}",self.entry,site.source));
+                    }
+                    if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
+                        || site.reason != Some(IndirectReason::InstalledTargetCaptured) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
+                        || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
+                        || (stamp.open_call_preservation || !crossings.is_empty()) && !c.open_call_preservation
+                        || crossings.len() > 32 || c.observed_vptr_stability {
+                        return Err(format!("invalid captured target conditions in {} at {:?}",self.entry,site.source));
+                    }
+                }
             }
             if loads.next().copied() != site.installed_load(self.entry) {
                 return Err(format!("unbound installed load in {} at {:?}",self.entry,site.source));
             }
         }
         if loads.next().is_some() { return Err("orphan installed load".into()); }
+        if captured_reads.next().is_some() { return Err("orphan captured read".into()); }
         Ok(())
     }
 }

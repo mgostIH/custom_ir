@@ -306,6 +306,16 @@ impl PublishedSummary {
             && !self.joined().method_slots.iter().any(|&(_, slot)| slot < 2)
     }
 
+    /// Phase-stable pre-capture helper eligibility shared between `flow::resolve`
+    /// and post-`record_layouts` replay so layout population cannot diverge.
+    pub(crate) fn pre_capture_helper_eligible(&self) -> bool {
+        self.eligible_fresh_writer() && !self.machine().declared && !self.local().linked_library
+            && !self.machine().effects.unknown_call && !self.machine().effects.unresolved_indirect
+            && !self.machine().effects.host_observer && !self.machine().local_unresolved
+            && !self.machine().effects.may_retire && !self.joined().declared_here
+            && !self.joined().proved_receipt_here
+    }
+
     /// Never change P1's top. Only a closed leaf with a complete accounting
     /// of its top contributors can be refined by a second, exact L1 walk.
     pub(crate) fn preservation(&self, publications: &[Publication], regions: &[GlobalRegion],
