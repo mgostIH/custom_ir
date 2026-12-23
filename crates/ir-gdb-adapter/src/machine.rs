@@ -2,11 +2,11 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use ir_protocol::{
-    AddrSpan, Bits, Capability, ContextId, Coord, Endian, Epoch, EventPayload, FaultKind,
-    ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine,
-    ObservedVptr, PartialState, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure,
-    RegId, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason,
-    StopReport, TargetAddr, Trigger, resolve_return, validate_regs,
+    AddrSpan, AttestationReport, Bits, Capability, ContextId, Coord, Endian, Epoch, EventPayload,
+    FaultKind, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine,
+    ObservableMachine, ObservedVptr, PartialState, ProbeId, ProbeMode, ProbeSpec, Projection,
+    ProjectionFailure, RegId, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta,
+    StateQuery, StopReason, StopReport, TargetAddr, Trigger, resolve_return, validate_regs,
 };
 
 use crate::{
@@ -23,10 +23,14 @@ pub enum CloseMode {
 #[derive(Clone, Debug)]
 pub struct GdbConfig {
     pub contract: ImageContract,
+    pub attestation: AttestationReport,
     pub objects: Vec<LoadedObject>,
-    /// Verified executable spans in runtime VA coordinates (falls back to
-    /// `contract.placement.mapping_spans` only when empty in direct tests).
+    /// Verified executable spans in runtime VA coordinates (for attestation/write-overlap).
     pub exec_spans: Vec<AddrSpan>,
+    /// Allowed probe spans in runtime VA coordinates (defaults to `exec_spans`).
+    pub probe_spans: Vec<AddrSpan>,
+    /// Expected relocated bytes for stop-time reverification when `VerifiedAtStop`.
+    pub reverify_spans: Vec<(AddrSpan, Vec<u8>)>,
     pub layout: RegLayout,
     pub max_events: usize,
     pub close_mode: CloseMode,
@@ -51,8 +55,11 @@ struct ReturnWatch {
 pub struct GdbMachine {
     client: RspClient,
     contract: ImageContract,
+    attestation: AttestationReport,
     objects: Vec<LoadedObject>,
     exec_spans: Vec<AddrSpan>,
+    probe_spans: Vec<AddrSpan>,
+    reverify_spans: Vec<(AddrSpan, Vec<u8>)>,
     layout: RegLayout,
     epoch: Epoch,
     next_probe: u64,
@@ -90,11 +97,19 @@ impl GdbMachine {
         } else {
             config.exec_spans
         };
+        let probe_spans = if config.probe_spans.is_empty() {
+            exec_spans.clone()
+        } else {
+            config.probe_spans
+        };
         Self {
             client,
             contract: config.contract,
+            attestation: config.attestation,
             objects: config.objects,
             exec_spans,
+            probe_spans,
+            reverify_spans: config.reverify_spans,
             layout: config.layout,
             epoch: Epoch(0),
             next_probe: 1,
@@ -163,7 +178,68 @@ impl GdbMachine {
     }
 
     fn is_executable_runtime(&self, runtime_va: u64) -> bool {
+        self.probe_spans.iter().any(|s| s.contains(runtime_va))
+    }
+
+    fn is_attested_runtime(&self, runtime_va: u64) -> bool {
         self.exec_spans.iter().any(|s| s.contains(runtime_va))
+    }
+
+    fn downgrade_unverified(&mut self, reason: &str) {
+        if self.attestation.evidence_level == ir_protocol::EvidenceLevel::VerifiedAtStop {
+            self.attestation.evidence_level = ir_protocol::EvidenceLevel::Unverified;
+            self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(reason.into()));
+        }
+    }
+
+    fn reverify_at_stop(&mut self) -> Result<(), RuntimeError> {
+        if self.attestation.evidence_level != ir_protocol::EvidenceLevel::VerifiedAtStop {
+            return Ok(());
+        }
+        if self.exited.is_some() {
+            self.downgrade_unverified("target exited before stop-time executable reverification");
+            return Ok(());
+        }
+        if self.reverify_spans.is_empty() {
+            self.downgrade_unverified("no retained expected bytes for stop-time reverification");
+            return Ok(());
+        }
+        let spans = self.reverify_spans.clone();
+        for (span, expected) in spans {
+            match self.client.read_memory_classified(span.start, expected.len()) {
+                Ok(actual) if actual == expected => {}
+                Ok(_) => {
+                    self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+                    self.attestation.verified_bytes = 0;
+                    self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(format!(
+                        "executable bytes changed at stop inside {:#x}..{:#x}",
+                        span.start,
+                        span.start.saturating_add(span.len)
+                    )));
+                    return Ok(());
+                }
+                Err(crate::rsp::ReadMemError::StubError(err)) => {
+                    self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+                    self.attestation.verified_bytes = 0;
+                    self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(format!(
+                        "stop-time executable reverification failed at {:#x}: {err}",
+                        span.start
+                    )));
+                    return Ok(());
+                }
+                Err(crate::rsp::ReadMemError::Transport(err)) => {
+                    self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+                    self.attestation.verified_bytes = 0;
+                    self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(format!(
+                        "stop-time reverification transport failure at {:#x}: {err}",
+                        span.start
+                    )));
+                    self.abort_transport();
+                    return Err(RuntimeError::RemoteIo);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push_event(&mut self, probe_id: ProbeId, payload: EventPayload) -> Result<(), RuntimeError> {
@@ -566,11 +642,20 @@ impl GdbMachine {
         Ok(report)
     }
 
+    fn abort_transport(&mut self) {
+        self.closed = true;
+        self.client.abort_close();
+    }
+
     fn shutdown(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
+        if self.client.is_desynced() {
+            self.client.abort_close();
+            return;
+        }
         match self.close_mode {
             CloseMode::Detach => {
                 let _ = self.client.detach();
@@ -591,6 +676,10 @@ impl Drop for GdbMachine {
 impl ObservableMachine for GdbMachine {
     fn contract(&self) -> &ImageContract {
         &self.contract
+    }
+
+    fn attestation(&self) -> AttestationReport {
+        self.attestation.clone()
     }
 
     fn loaded_objects(&self) -> &[LoadedObject] {
@@ -637,6 +726,9 @@ impl ObservableMachine for GdbMachine {
             .ok_or(RuntimeError::InvalidAddress(coord.addr))?;
         if !self.is_executable_runtime(runtime_addr) {
             return Err(RuntimeError::InvalidAddress(coord.addr));
+        }
+        if !self.is_attested_runtime(runtime_addr) {
+            self.downgrade_unverified("probe installed inside unattested ROM/MMIO gap");
         }
         if self.find_probe_at(runtime_addr, coord.context).is_some() {
             return Err(RuntimeError::InvalidProbe);
@@ -823,6 +915,7 @@ impl ObservableMachine for GdbMachine {
                                 };
                                 let (cur_rt, cur_ctx) = self.loc_runtime(cur_loc);
                                 if let Some(id) = self.find_probe_at(cur_rt, cur_ctx) {
+                                    self.reverify_at_stop()?;
                                     let spec = self.probes[&id.0].spec.clone();
                                     let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
                                     match self.emit_probe_events(id, &spec, cur_loc, &cur_regs, &mut steps, Some(limit))? {
@@ -933,6 +1026,7 @@ impl ObservableMachine for GdbMachine {
                                     }
                                 }
                                 if let Some(id) = self.find_probe_at(stop_rt, stop_ctx) {
+                                    self.reverify_at_stop()?;
                                     let spec = self.probes[&id.0].spec.clone();
                                     let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
                                     match self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps, None)? {
@@ -978,10 +1072,11 @@ impl ObservableMachine for GdbMachine {
         if let Some(w) = return_watch
             && w.owns_bp
             && !terminal_stop
+            && !self.closed
+            && (self.client.is_desynced() || self.client.remove_sw_breakpoint(w.pc, w.kind).is_err())
         {
-            self.client
-                .remove_sw_breakpoint(w.pc, w.kind)
-                .map_err(|_| RuntimeError::RemoteIo)?;
+            self.abort_transport();
+            return Err(RuntimeError::RemoteIo);
         }
         match result {
             Err(RuntimeError::EventQueueFull) if self.capped => {
@@ -990,6 +1085,7 @@ impl ObservableMachine for GdbMachine {
                     Some(done) => done.location,
                     None => self.read_state()?.2,
                 };
+                self.reverify_at_stop()?;
                 Ok(StopReport {
                     location: loc,
                     epoch: self.epoch,
@@ -997,7 +1093,14 @@ impl ObservableMachine for GdbMachine {
                     steps,
                 })
             }
-            other => other,
+            Ok(report) => {
+                self.reverify_at_stop()?;
+                Ok(report)
+            }
+            Err(err) => {
+                self.downgrade_unverified("run returned error before stop-time reverification");
+                Err(err)
+            }
         }
     }
 
@@ -1013,6 +1116,19 @@ impl MutableMachine for GdbMachine {
             return Err(RuntimeError::UnsupportedCapability(Capability::Mutate));
         }
         validate_regs(self.contract.target, &delta.regs)?;
+        // Preflight every nonempty memory range before mutating any register or memory.
+        let mut exec_overlap = None;
+        for (addr, bytes) in &delta.mem {
+            if bytes.is_empty() {
+                continue;
+            }
+            let span = AddrSpan::new(*addr, bytes.len() as u64)?;
+            if exec_overlap.is_none()
+                && self.exec_spans.iter().chain(&self.probe_spans).any(|s| s.overlaps(span))
+            {
+                exec_overlap = Some(span.start);
+            }
+        }
         let mut raw_slots = self.client.read_regs_slots().map_err(|_| RuntimeError::RemoteIo)?;
         let mut writes = Vec::with_capacity(delta.regs.len());
         // Preflight every register write before mutating the target.
@@ -1041,10 +1157,30 @@ impl MutableMachine for GdbMachine {
                 .write_regs_raw(&full)
                 .map_err(|_| RuntimeError::RemoteIo)?;
         }
+        if let Some(start) = exec_overlap {
+            // Mark diverged and advance code generation before writing so even a
+            // partial mid-flight RSP M failure cannot leave base-image authority intact.
+            self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+            self.attestation.verified_bytes = 0;
+            self.attestation.code_generation = self.attestation.code_generation.next()?;
+            self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(format!(
+                "write overlapped executable image span at {start:#x}"
+            )));
+        }
         for (addr, bytes) in &delta.mem {
-            self.client
-                .write_memory(*addr, bytes)
-                .map_err(|_| RuntimeError::RemoteIo)?;
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Err(err) = self.client.write_memory(*addr, bytes) {
+                self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+                self.attestation.verified_bytes = 0;
+                if exec_overlap.is_none() {
+                    self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(format!(
+                        "memory write failed at {addr:#x}: {err}"
+                    )));
+                }
+                return Err(RuntimeError::RemoteIo);
+            }
         }
         if !delta.regs.is_empty() || !delta.mem.is_empty() {
             self.last_handled_probe = None;

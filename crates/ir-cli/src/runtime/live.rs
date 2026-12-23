@@ -140,6 +140,7 @@ impl<'a> Image<'a> {
 
     fn open(&self, adapter: &Path, args: &[String], deadline: Instant, cap: usize) -> Result<AdapterProcess, String> {
         let mut process = AdapterProcess::start(adapter, self.input.path, args, deadline, cap, &self.expected).map_err(runtime_error)?;
+        process.set_forward_stderr(self.input.forward_stderr);
         let actual = &process.machine().contract().placement;
         let mut expected = self.expected.placement.mapping_spans.iter().map(|s| Some(AddrSpan { start: s.start.checked_add(actual.runtime_base)?, len: s.len })).collect::<Option<Vec<_>>>()
             .ok_or("runtime mapping overflows")?;
@@ -326,8 +327,9 @@ fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[Strin
         Err(error) => return Err(runtime_error(error)),
     };
     let events = machine.drain_events().map_err(runtime_error)?;
+    let attestation = machine.attestation();
     if events.len() > cap { return Err(format!("adapter exceeded the {cap} event limit")); }
-    Ok(Recording::with_objects(contract, objects, events, stop, TruncationReason::EventLimit))
+    Ok(Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit))
 }
 
 pub(crate) fn probe(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>, options: ObserveArgs,
@@ -441,7 +443,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
             StopReason::Exited(code) => BoundaryKind::Exited(code),
             StopReason::Fault(fault) => BoundaryKind::Fault(fault),
             StopReason::StepLimit => BoundaryKind::StepLimit,
-            StopReason::ProbeHit(_) | StopReason::Returned(_) | StopReason::ExternalBoundary(_) | StopReason::MissingMemorySpan(_) =>
+            StopReason::ProbeHit(_) | StopReason::Returned(_) | StopReason::ExternalBoundary(_) | StopReason::MissingMemorySpan(_) | StopReason::Interrupted =>
                 return Err(format!("did not reach entry {addr:#x}: {:?}", stop.reason)),
         };
         let report = DifferentialReport::StoppedAtBoundary { side: DiffSide::Live, kind };

@@ -1,16 +1,16 @@
-//! # IRPB v6 wire format
+//! # IRPB v7 wire format
 //!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
-//! `6`, `5` message tag, `6..8` flags (`u16`, zero in v6), `8..12` body size
+//! `7`, `5` message tag, `6..8` flags (`u16`, zero in v7), `8..12` body size
 //! (`u32`, at most 16 MiB), then exactly that many body bytes. The message tag
 //! is not repeated in the body. `Error` ends the exchange, not the session;
 //! malformed framing closes the stream. Unknown tags/flags are rejected.
 //!
 //! ```text
 //! tag  request body                      tag  response body
-//! 01   Hello: target, sha1, static:u64    81   HelloResponse: image, capabilities:u16, vec<LoadedObject>
+//! 01   Hello: target, sha1, static:u64    81   HelloResponse: image, capabilities:u16, vec<LoadedObject>, AttestationReport
 //! 02   Snapshot: StateQuery              82   SnapshotResponse: PartialState
 //! 03   Install: ProbeSpec                83   InstallResponse: ProbeId
 //! 04   Remove: ProbeId                   84   RemoveResponse: empty
@@ -20,12 +20,17 @@
 //! 08   Checkpoint: empty                 88   CheckpointResponse: CheckpointId
 //! 09   Restore: CheckpointId             89   RestoreResponse: empty
 //! 0a   ReleaseCheckpoint: CheckpointId   8a   ReleaseCheckpointResponse: empty
+//! 0b   ListThreads: empty                8b   ListThreadsResponse: vec<ThreadInfo>
+//! 0c   SelectThread: string              8c   SelectThreadResponse: empty
+//! 0d   Interrupt: empty                  8d   InterruptResponse: StopReport
+//! 0e   QueryAttestation: empty           8e   QueryAttestationResponse: AttestationReport
 //!                                         ff   Error: RuntimeError
 //! ```
 //!
 //! Capabilities: observe `1`, mutate `2`, reversible `4`, hardware watchpoints
-//! `8`; observing is required, the other bits are independent. Hardware
-//! watchpoints advertise a mechanism, not permission to install probes.
+//! `8`, async interrupt `16`, threads `32`; observing is required, the other
+//! bits are independent. Hardware watchpoints advertise a mechanism, not
+//! permission to install probes.
 //! There is no implicit request retry. End the session by closing the stream.
 //! A drain page commits only after its complete frame is written; `more` asks
 //! the client for a further page (at most 1024 per drain). An unencodable head
@@ -111,7 +116,7 @@ use ir_core::ast::{Endian, TrapReason};
 
 use arch_common::{AbiId, BinaryFormat, Isa, MachineTarget, TargetProfile};
 use crate::TokenEncoding;
-use crate::{AccessKind, AddrSpan, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
+use crate::{AccessKind, AddrSpan, AttestationReport, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, CodeGeneration, Coord, Epoch, EvidenceLevel, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MAX_ATTESTATION_DETAIL_BYTES, MAX_THREADS, MAX_THREAD_ID_BYTES, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnGoal, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, ThreadInfo, TraceLoss, TransferKind, Trigger, WriteDelta, validate_thread_id};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -120,7 +125,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -130,7 +135,9 @@ pub const CAP_OBSERVE: u16 = 1;
 pub const CAP_MUTATE: u16 = 2;
 pub const CAP_REVERSIBLE: u16 = 4;
 pub const CAP_HW_WATCHPOINT: u16 = 8;
-const CAP_MASK: u16 = CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE | CAP_HW_WATCHPOINT;
+pub const CAP_ASYNC_INTERRUPT: u16 = 16;
+pub const CAP_THREADS: u16 = 32;
+const CAP_MASK: u16 = CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE | CAP_HW_WATCHPOINT | CAP_ASYNC_INTERRUPT | CAP_THREADS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities(u16);
@@ -141,7 +148,14 @@ impl Capabilities {
     }
     pub const fn bits(self) -> u16 { self.0 }
     pub const fn supports(self, c: Capability) -> bool {
-        let bit = match c { Capability::Observe => CAP_OBSERVE, Capability::Mutate => CAP_MUTATE, Capability::Reversible => CAP_REVERSIBLE, Capability::HardwareWatchpoint => CAP_HW_WATCHPOINT };
+        let bit = match c {
+            Capability::Observe => CAP_OBSERVE,
+            Capability::Mutate => CAP_MUTATE,
+            Capability::Reversible => CAP_REVERSIBLE,
+            Capability::HardwareWatchpoint => CAP_HW_WATCHPOINT,
+            Capability::AsyncInterrupt => CAP_ASYNC_INTERRUPT,
+            Capability::Threads => CAP_THREADS,
+        };
         self.0 & bit != 0
     }
 }
@@ -149,7 +163,7 @@ impl Capabilities {
 #[derive(Debug)]
 pub enum Message {
     Hello { target: MachineTarget, sha1: ImageDigest, static_base: u64 },
-    HelloResponse { contract: ImageContract, capabilities: Capabilities, objects: Vec<LoadedObject> },
+    HelloResponse { contract: ImageContract, capabilities: Capabilities, objects: Vec<LoadedObject>, attestation: AttestationReport },
     Snapshot(StateQuery),
     SnapshotResponse(PartialState),
     Install(ProbeSpec),
@@ -168,6 +182,14 @@ pub enum Message {
     RestoreResponse,
     ReleaseCheckpoint(CheckpointId),
     ReleaseCheckpointResponse,
+    ListThreads,
+    ListThreadsResponse(Vec<ThreadInfo>),
+    SelectThread(String),
+    SelectThreadResponse,
+    Interrupt,
+    InterruptResponse(StopReport),
+    QueryAttestation,
+    QueryAttestationResponse(AttestationReport),
     Error(RuntimeError),
 }
 
@@ -341,6 +363,94 @@ impl Wire for ObjectOffset {
     fn get(input: &mut Decoder<'_>) -> Result<Self> { Ok(Self(u64::get(input)?)) }
 }
 
+structure!(CodeGeneration, u64);
+
+union!(EvidenceLevel, invalid, {
+    0 => Diverged,
+    1 => Unverified,
+    2 => Sampled,
+    3 => VerifiedAtStop,
+    4 => VerifiedInterval,
+});
+
+fn bounded_string(input: &mut Decoder<'_>, max: usize) -> Result<String> {
+    let bytes = input.blob(max)?;
+    String::from_utf8(bytes).map_err(|_| ProtocolError::InvalidUtf8)
+}
+
+fn validate_thread_list(threads: &[ThreadInfo]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current_count = 0usize;
+    for t in threads {
+        t.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        if !seen.insert(t.id.as_str()) {
+            return Err(ProtocolError::InvalidValue);
+        }
+        if t.current {
+            current_count += 1;
+            if current_count > 1 {
+                return Err(ProtocolError::InvalidValue);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Wire for AttestationReport {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        self.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        self.evidence_level.put(out)?;
+        self.code_generation.put(out)?;
+        self.verified_bytes.put(out)?;
+        self.total_exec_bytes.put(out)?;
+        self.detail.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let evidence_level = Wire::get(input)?;
+        let code_generation = Wire::get(input)?;
+        let verified_bytes = Wire::get(input)?;
+        let total_exec_bytes = Wire::get(input)?;
+        let detail = match u8::get(input)? {
+            0 => None,
+            1 => Some(bounded_string(input, MAX_ATTESTATION_DETAIL_BYTES)?),
+            _ => return Err(ProtocolError::InvalidValue),
+        };
+        let report = Self {
+            evidence_level,
+            code_generation,
+            verified_bytes,
+            total_exec_bytes,
+            detail,
+        };
+        report.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        Ok(report)
+    }
+}
+
+impl Wire for ThreadInfo {
+    const MAX_ELEMENTS: usize = MAX_THREADS;
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        self.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        if let Some(loc) = self.location {
+            validate_location(out.arch, loc, &std::collections::BTreeMap::new(), None)?;
+        }
+        self.id.put(out)?;
+        self.current.put(out)?;
+        self.location.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let id = bounded_string(input, MAX_THREAD_ID_BYTES)?;
+        let current = Wire::get(input)?;
+        let location: Option<TargetAddr> = Wire::get(input)?;
+        if let Some(loc) = location {
+            validate_location(input.arch, loc, &std::collections::BTreeMap::new(), input.placement)?;
+        }
+        let info = Self { id, current, location };
+        info.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        Ok(info)
+    }
+}
+
 impl Wire for LoadedObject {
     fn put(&self, out: &mut Encoder) -> Result<()> {
         self.id.put(out)?;
@@ -362,19 +472,103 @@ impl Wire for LoadedObject {
     }
 }
 
-union!(Message, ProtocolError::UnknownMessage, {
-    0x01 => Hello { target, sha1, static_base }, 0x81 => HelloResponse { contract, capabilities, objects },
-    0x02 => Snapshot(query), 0x82 => SnapshotResponse(state),
-    0x03 => Install(spec), 0x83 => InstallResponse(id),
-    0x04 => Remove(id), 0x84 => RemoveResponse,
-    0x05 => Run(goal), 0x85 => RunResponse(stop),
-    0x06 => DrainEvents, 0x86 => DrainEventsResponse { more, events },
-    0x07 => Apply(delta), 0x87 => ApplyResponse,
-    0x08 => Checkpoint, 0x88 => CheckpointResponse(id),
-    0x09 => Restore(id), 0x89 => RestoreResponse,
-    0x0a => ReleaseCheckpoint(id), 0x8a => ReleaseCheckpointResponse,
-    0xff => Error(error),
-});
+impl Wire for Message {
+    fn known_tag(tag: u8) -> bool {
+        matches!(tag, 0x01..=0x0e | 0x81..=0x8e | 0xff)
+    }
+    fn get_tag(tag: u8, input: &mut Decoder<'_>) -> Result<Self> {
+        match tag {
+            0x01 => Ok(Self::Hello { target: Wire::get(input)?, sha1: Wire::get(input)?, static_base: Wire::get(input)? }),
+            0x81 => Ok(Self::HelloResponse { contract: Wire::get(input)?, capabilities: Wire::get(input)?, objects: Wire::get(input)?, attestation: Wire::get(input)? }),
+            0x02 => Ok(Self::Snapshot(Wire::get(input)?)),
+            0x82 => Ok(Self::SnapshotResponse(Wire::get(input)?)),
+            0x03 => Ok(Self::Install(Wire::get(input)?)),
+            0x83 => Ok(Self::InstallResponse(Wire::get(input)?)),
+            0x04 => Ok(Self::Remove(Wire::get(input)?)),
+            0x84 => Ok(Self::RemoveResponse),
+            0x05 => Ok(Self::Run(Wire::get(input)?)),
+            0x85 => Ok(Self::RunResponse(Wire::get(input)?)),
+            0x06 => Ok(Self::DrainEvents),
+            0x86 => Ok(Self::DrainEventsResponse { more: Wire::get(input)?, events: Wire::get(input)? }),
+            0x07 => Ok(Self::Apply(Wire::get(input)?)),
+            0x87 => Ok(Self::ApplyResponse),
+            0x08 => Ok(Self::Checkpoint),
+            0x88 => Ok(Self::CheckpointResponse(Wire::get(input)?)),
+            0x09 => Ok(Self::Restore(Wire::get(input)?)),
+            0x89 => Ok(Self::RestoreResponse),
+            0x0a => Ok(Self::ReleaseCheckpoint(Wire::get(input)?)),
+            0x8a => Ok(Self::ReleaseCheckpointResponse),
+            0x0b => Ok(Self::ListThreads),
+            0x8b => {
+                let threads: Vec<ThreadInfo> = Wire::get(input)?;
+                validate_thread_list(&threads)?;
+                Ok(Self::ListThreadsResponse(threads))
+            }
+            0x0c => {
+                let id = bounded_string(input, MAX_THREAD_ID_BYTES)?;
+                validate_thread_id(&id).map_err(|_| ProtocolError::InvalidValue)?;
+                Ok(Self::SelectThread(id))
+            }
+            0x8c => Ok(Self::SelectThreadResponse),
+            0x0d => Ok(Self::Interrupt),
+            0x8d => {
+                let stop: StopReport = Wire::get(input)?;
+                validate_location(input.arch, stop.location, &std::collections::BTreeMap::new(), input.placement)?;
+                Ok(Self::InterruptResponse(stop))
+            }
+            0x0e => Ok(Self::QueryAttestation),
+            0x8e => Ok(Self::QueryAttestationResponse(Wire::get(input)?)),
+            0xff => Ok(Self::Error(Wire::get(input)?)),
+            _ => Err(ProtocolError::UnknownMessage(tag)),
+        }
+    }
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        match self {
+            Self::Hello { target, sha1, static_base } => { 0x01u8.put(out)?; target.put(out)?; sha1.put(out)?; static_base.put(out) }
+            Self::HelloResponse { contract, capabilities, objects, attestation } => { 0x81u8.put(out)?; contract.put(out)?; capabilities.put(out)?; objects.put(out)?; attestation.put(out) }
+            Self::Snapshot(query) => { 0x02u8.put(out)?; query.put(out) }
+            Self::SnapshotResponse(state) => { 0x82u8.put(out)?; state.put(out) }
+            Self::Install(spec) => { 0x03u8.put(out)?; spec.put(out) }
+            Self::InstallResponse(id) => { 0x83u8.put(out)?; id.put(out) }
+            Self::Remove(id) => { 0x04u8.put(out)?; id.put(out) }
+            Self::RemoveResponse => 0x84u8.put(out),
+            Self::Run(goal) => { 0x05u8.put(out)?; goal.put(out) }
+            Self::RunResponse(stop) => { 0x85u8.put(out)?; stop.put(out) }
+            Self::DrainEvents => 0x06u8.put(out),
+            Self::DrainEventsResponse { more, events } => { 0x86u8.put(out)?; more.put(out)?; events.put(out) }
+            Self::Apply(delta) => { 0x07u8.put(out)?; delta.put(out) }
+            Self::ApplyResponse => 0x87u8.put(out),
+            Self::Checkpoint => 0x08u8.put(out),
+            Self::CheckpointResponse(id) => { 0x88u8.put(out)?; id.put(out) }
+            Self::Restore(id) => { 0x09u8.put(out)?; id.put(out) }
+            Self::RestoreResponse => 0x89u8.put(out),
+            Self::ReleaseCheckpoint(id) => { 0x0au8.put(out)?; id.put(out) }
+            Self::ReleaseCheckpointResponse => 0x8au8.put(out),
+            Self::ListThreads => 0x0bu8.put(out),
+            Self::ListThreadsResponse(threads) => {
+                validate_thread_list(threads)?;
+                0x8bu8.put(out)?;
+                threads.put(out)
+            }
+            Self::SelectThread(id) => {
+                validate_thread_id(id).map_err(|_| ProtocolError::InvalidValue)?;
+                0x0cu8.put(out)?;
+                id.put(out)
+            }
+            Self::SelectThreadResponse => 0x8cu8.put(out),
+            Self::Interrupt => 0x0du8.put(out),
+            Self::InterruptResponse(stop) => {
+                validate_location(out.arch, stop.location, &std::collections::BTreeMap::new(), None)?;
+                0x8du8.put(out)?;
+                stop.put(out)
+            }
+            Self::QueryAttestation => 0x0eu8.put(out),
+            Self::QueryAttestationResponse(attestation) => { 0x8eu8.put(out)?; attestation.put(out) }
+            Self::Error(error) => { 0xffu8.put(out)?; error.put(out) }
+        }
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> { Self::get_tag(u8::get(input)?, input) }
+}
 union!(Isa, invalid, { 1 => X86_64, 2 => Gba, 3 => MipsO32 });
 union!(BinaryFormat, invalid, { 1 => Elf, 2 => Pe, 3 => GbaRom, 4 => N64, 5 => Raw });
 union!(AbiId, invalid, { 1 => SysV, 2 => Win64, 3 => Aapcs, 4 => O32 });
@@ -392,7 +586,7 @@ impl Wire for MachineTarget {
     }
 }
 union!(Endian, invalid, { 0 => Little, 1 => Big });
-union!(Capability, invalid, { 0 => Observe, 1 => Mutate, 2 => Reversible, 3 => HardwareWatchpoint });
+union!(Capability, invalid, { 0 => Observe, 1 => Mutate, 2 => Reversible, 3 => HardwareWatchpoint, 4 => AsyncInterrupt, 5 => Threads });
 union!(MemoryOp, invalid, { 0 => Read, 1 => Write });
 union!(AccessKind, invalid, { 0 => Read, 1 => Write, 2 => ReadWrite });
 union!(TransferKind, invalid, { 0 => IndirectCall, 1 => IndirectJump, 2 => DirectCall });
@@ -453,7 +647,7 @@ union!(Boundary, invalid, { 0 => ExternalCall(target), 1 => ExternalJump(target)
 union!(ProjectionFailure, invalid, { 0 => MissingRegister(reg), 1 => MissingMemorySpan(span), 2 => InvalidAddress(addr), 3 => CaptureTooLarge });
 union!(TraceLoss, invalid, { 0 => ExternalVptrWithoutSample, 1 => MipsSnapshot });
 union!(StopReason, invalid, {
-    0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span),
+    0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span), 7 => Interrupted,
 });
 union!(ObservedVptr, invalid, { 0 => Module(addr), 1 => External(addr) });
 union!(EventPayload, invalid, {

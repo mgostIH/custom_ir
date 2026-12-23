@@ -71,10 +71,14 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
     }
     let req: runtime::session::StartRequest = parse(arguments)?;
     let res = context.sessions.start(context.live, context.gba_rom, req).map(|mut value| {
-        let too_large = value.get("gba_scope").is_some()
-            && serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() + 1 > context.cap);
-        if too_large && let Some(obj) = value.as_object_mut() {
-            obj.remove("gba_scope");
+        for key in ["gba_scope", "attestation", "evidence_level", "code_generation"] {
+            let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
+            if fits {
+                break;
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove(key);
+            }
         }
         value
     });

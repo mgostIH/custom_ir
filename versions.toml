@@ -20,7 +20,7 @@ propose_tag = "custom-ir-proof-propose-v2"
 version = 2
 
 [irpb]
-version = 6
+version = 7
 magic = "IRPB"
 
 [overlay]

@@ -6,7 +6,7 @@ use arch_common::MachineTarget;
 use crate::{AddrSpan, CheckpointId, Coord, Epoch, ImageDigest, ProbeId, TargetAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
+pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint, AsyncInterrupt, Threads }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Boundary {

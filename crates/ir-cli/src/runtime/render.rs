@@ -48,6 +48,7 @@ pub(super) fn stop_reason_label(reason: StopReason) -> String {
         StopReason::Exited(code) => format!("exited:{code}"),
         StopReason::StepLimit => "step_limit".into(),
         StopReason::ProbeHit(_) => "probe_hit".into(),
+        StopReason::Interrupted => "interrupted".into(),
     }
 }
 fn target(t: TargetAddr) -> Value {
@@ -92,6 +93,7 @@ fn boundary(arch: MachineTarget, kind: BoundaryKind) -> Value {
         BoundaryKind::StepLimit => json!({"kind":"StepLimit"}),
         BoundaryKind::Exited(code) => json!({"kind":"Exited","code":code}),
         BoundaryKind::ProbeHit(id) => json!({"kind":"ProbeHit","probe_id":id.0}),
+        BoundaryKind::Interrupted => json!({"kind":"Interrupted"}),
     }
 }
 enum StopDetail {
@@ -114,6 +116,7 @@ fn stop_detail(reason: StopReason) -> StopDetail {
         StopReason::Exited(code) => BoundaryKind::Exited(code),
         StopReason::StepLimit => BoundaryKind::StepLimit,
         StopReason::ProbeHit(id) => BoundaryKind::ProbeHit(id),
+        StopReason::Interrupted => BoundaryKind::Interrupted,
     })
 }
 

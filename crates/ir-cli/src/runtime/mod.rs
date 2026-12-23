@@ -109,6 +109,7 @@ pub(crate) struct LiveImage<'a> {
     pub path: &'a Path,
     pub elf: &'a elf::Executable,
     pub target: ExecutionTarget<'a>,
+    pub forward_stderr: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +317,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     let mut gdb_endpoint_b: Option<String> = None;
     let mut runtime_base: Option<u64> = None;
     let mut on_close: Option<String> = None;
+    let mut allow_unverified = false;
     let mut real_dir: Option<PathBuf> = None;
     let mut save_path: Option<PathBuf> = None;
     let mut state_path: Option<PathBuf> = None;
@@ -351,6 +353,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 if observe.plan_open || observe.plan_all { return Err("supply only one --plan-open or --plan-all".into()); }
                 observe.plan_open = flag == "--plan-open";
                 observe.plan_all = flag == "--plan-all";
+                continue;
+            }
+            "--allow-unverified" => {
+                if std::mem::replace(&mut allow_unverified, true) {
+                    return Err("repeated --allow-unverified".into());
+                }
                 continue;
             }
             "--arm" if !observing => { force_arm = true; continue; }
@@ -465,6 +473,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 timeout_ms: gba_timeout_ms,
                 on_close: on_close.unwrap_or_else(|| "detach".into()),
                 adapter,
+                allow_unverified,
             };
             let mut index = index.map(WorkspaceSession::open).transpose()?;
             let format = format.unwrap_or(Format::Text);
@@ -490,8 +499,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
         || gdb_endpoint_b.is_some()
         || runtime_base.is_some()
         || on_close.is_some()
+        || allow_unverified
     {
-        return Err("--pe, --n64, --gdb-b, --runtime-base, and --on-close require --gdb".into());
+        return Err("--pe, --n64, --gdb-b, --runtime-base, --on-close, and --allow-unverified require --gdb".into());
     }
     if rom_path.is_some() || real_dir.is_some() {
         #[cfg(not(unix))]
@@ -551,7 +561,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     // Selecting a live runtime subcommand is the explicit CLI opt-in.
     let target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), &bytes, None)
         .map_err(|e| e.to_string())?;
-    let image = LiveImage { path, elf: &elf, target: target.for_execution(ExecutionPermission::opt_in()) };
+    let image = LiveImage { path, elf: &elf, target: target.for_execution(ExecutionPermission::opt_in()), forward_stderr: true };
     let mut index = index.map(WorkspaceSession::open).transpose()?;
     let format = format.unwrap_or(Format::Text);
     match command.as_str() {

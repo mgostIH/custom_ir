@@ -132,6 +132,10 @@ pub(super) struct ObjectRefresh {
 pub(super) struct Image {
     pub contract: ImageContract,
     pub objects: Vec<LoadedObject>,
+    pub exec_spans: Vec<AddrSpan>,
+    exec_file_spans: Vec<(AddrSpan, u64)>,
+    exe_file: File,
+    pub exec_bytes: u64,
     main_file: FileId,
     active: BTreeMap<ObjectKey, LoadedObject>,
     next_object_id: u32,
@@ -172,7 +176,7 @@ impl Image {
                 elf::PT_PHDR => declared = Some(start),
                 elf::PT_LOAD if len != 0 => {
                     if file_len > len { return Err(RuntimeError::RemoteIo); }
-                    loads.push((AddrSpan::new(start, len)?, p.p_flags(Le)));
+                    loads.push((AddrSpan::new(start, len)?, p.p_offset(Le), file_len, p.p_flags(Le)));
                     let Some(delta) = offset.checked_sub(p.p_offset(Le)) else { continue; };
                     // binfmt_elf uses the last PT_LOAD covering e_phoff.
                     if delta < file_len { covering = Some(start + delta); }
@@ -187,11 +191,37 @@ impl Image {
         }
         let mut placement = Placement { static_base: 0, runtime_base: base, mapping_spans: Vec::new() };
         let mut non_code = Vec::new();
-        for (span, flags) in loads {
+        let mut exec_spans = Vec::new();
+        let mut exec_file_spans = Vec::new();
+        let mut exec_bytes = 0u64;
+        for (span, file_off, file_len, flags) in loads {
             let start = placement.static_to_runtime(span.start).ok_or(RuntimeError::InvalidSpan(span))?;
             let mapped = AddrSpan::new(start, span.len)?;
             placement.mapping_spans.push(mapped);
-            if flags & elf::PF_X != elf::PF_X { non_code.push(mapped); }
+            if flags & elf::PF_X != elf::PF_X {
+                non_code.push(mapped);
+            } else {
+                // Verify and count only the file-backed executable bytes actually compared.
+                if file_len > 0 {
+                    let f_start = usize::try_from(file_off).map_err(|_| RuntimeError::RemoteIo)?;
+                    let f_end = f_start.checked_add(usize::try_from(file_len).map_err(|_| RuntimeError::RemoteIo)?)
+                        .ok_or(RuntimeError::RemoteIo)?;
+                    let disk = bytes.get(f_start..f_end).ok_or(RuntimeError::RemoteIo)?;
+                    let mut live = vec![0u8; 64 * 1024];
+                    let mut pos = 0usize;
+                    while pos < disk.len() {
+                        let take = live.len().min(disk.len() - pos);
+                        let addr = start.checked_add(pos as u64).ok_or(RuntimeError::RemoteIo)?;
+                        if child.read(addr, &mut live[..take]) != take || live[..take] != disk[pos..pos + take] {
+                            return Err(RuntimeError::RemoteIo);
+                        }
+                        pos += take;
+                    }
+                    exec_file_spans.push((AddrSpan::new(start, file_len)?, file_off));
+                    exec_bytes = exec_bytes.saturating_add(file_len);
+                }
+                exec_spans.push(mapped);
+            }
         }
         let sha1 = ImageDigest(ir_protocol::image_sha1(&bytes));
         let refresh = scan_loaded_objects(child, main_file.1, &placement.mapping_spans, &BTreeMap::new(), 1)?;
@@ -199,6 +229,10 @@ impl Image {
         Ok(Self {
             contract: ImageContract { target: MachineTarget::X86_SYSV, sha1, placement },
             objects,
+            exec_spans,
+            exec_file_spans,
+            exe_file: exe,
+            exec_bytes,
             main_file,
             active: refresh.next_active,
             next_object_id: refresh.next_id,
@@ -246,6 +280,53 @@ impl Image {
     // Internal return continuations may be external to the main image.
     pub fn executable(&self, pc: u64) -> bool {
         !self.non_code.iter().any(|span| span.contains(pc))
+    }
+
+    /// Check that every file-backed main-image executable extent remains mapped
+    /// non-writable, backed by the attested executable inode, and byte-identical
+    /// outside owned software breakpoint (`INT3`) addresses.
+    pub fn verify_exec_maps_immutable(&mut self, child: &Tracee, breakpoints: &[u64]) -> bool {
+        let Ok(maps) = Mapping::all(child) else { return false; };
+        for &(span, file_off) in &self.exec_file_spans {
+            let Some(end) = span.end() else { return false; };
+            let mut pos = span.start;
+            while pos < end {
+                let Some(m) = maps.iter().find(|m| m.start <= pos && pos < m.end) else {
+                    return false;
+                };
+                if m.writable || !m.executable || m.backing.inode != self.main_file.1 {
+                    return false;
+                }
+                pos = m.end.min(end);
+            }
+            if self.exe_file.seek(SeekFrom::Start(file_off)).is_err() {
+                return false;
+            }
+            let mut disk = vec![0u8; 64 * 1024];
+            let mut live = vec![0u8; 64 * 1024];
+            let mut off = 0u64;
+            while off < span.len {
+                let take = disk.len().min((span.len - off) as usize);
+                let Some(addr) = span.start.checked_add(off) else { return false; };
+                if self.exe_file.read_exact(&mut disk[..take]).is_err()
+                    || child.read(addr, &mut live[..take]) != take
+                {
+                    return false;
+                }
+                if live[..take] != disk[..take] {
+                    for i in 0..take {
+                        if live[i] != disk[i] {
+                            let cur = addr + i as u64;
+                            if !(live[i] == 0xcc && breakpoints.contains(&cur)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                off += take as u64;
+            }
+        }
+        true
     }
 }
 

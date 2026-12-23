@@ -40,7 +40,7 @@ fn exact_header_and_x86_register_order() {
     let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), RFLAGS];
     let message = Message::Snapshot(StateQuery { regs: regs.to_vec(), mem_spans: vec![] });
     let bytes = encode(&message);
-    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 6, 2, 0, 0, 44, 0, 0, 0]);
+    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 7, 2, 0, 0, 44, 0, 0, 0]);
     assert_eq!(bytes[12..16], [18, 0, 0, 0]);
     assert_eq!(bytes[16..52].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
     let Some(Message::Snapshot(query)) = read_message(&mut bytes.as_slice(), ARCH).expect("decode") else { panic!("snapshot frame"); };
@@ -65,9 +65,9 @@ fn hello_and_image_require_a_bound_profile_triple() {
     let image = contract();
     let hello = encode(&Message::Hello { target: ARCH, sha1: image.sha1, static_base: 0 });
     let response = encode(&Message::HelloResponse {
-        contract: image, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![],
+        contract: image, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![], attestation: AttestationReport::default(),
     });
-    assert_eq!(&hello[..15], b"IRPB\x06\x01\0\0\x1f\0\0\0\x01\x01\x01");
+    assert_eq!(&hello[..15], b"IRPB\x07\x01\0\0\x1f\0\0\0\x01\x01\x01");
     for (isa, format, abi, tags) in [
         (Isa::X86_64, BinaryFormat::Elf, AbiId::SysV, [1, 1, 1]),
         (Isa::X86_64, BinaryFormat::Pe, AbiId::Win64, [1, 2, 2]),
@@ -227,7 +227,7 @@ fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
     let wrong = ImageContract { sha1: ImageDigest([8; 20]), ..expected.clone() };
     let both_wrong = ImageContract { target: MachineTarget::GBA, ..wrong.clone() };
     let coordinate_wrong = ImageContract { placement: Placement { static_base: 0x4000, ..expected.placement.clone() }, ..expected.clone() };
-    let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability"), objects: Vec::new() });
+    let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability"), objects: Vec::new(), attestation: AttestationReport::default() });
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(wrong)), Vec::new(), &expected), Err(RuntimeError::DigestMismatch { .. })));
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(both_wrong)), Vec::new(), &expected), Err(RuntimeError::ArchitectureMismatch { .. })));
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(coordinate_wrong)), Vec::new(), &expected), Err(RuntimeError::StaticPlacementMismatch { .. })));
@@ -235,7 +235,7 @@ fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
 
 #[test]
 fn unadvertised_capabilities_never_send_a_request() {
-    let bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
+    let bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() });
     let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
     assert!(matches!(machine.checkpoint(), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
     assert!(matches!(machine.restore(CheckpointId(1)), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
@@ -248,7 +248,7 @@ fn unadvertised_capabilities_never_send_a_request() {
 
 #[test]
 fn unexpected_reply_poisons_the_session() {
-    let mut bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
+    let mut bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() });
     bytes.extend(encode(&Message::RemoveResponse));
     let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
     assert!(matches!(machine.run(RunUntil::Steps(1)), Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse))));
@@ -307,7 +307,7 @@ fn snapshot_requires_contiguous_coverage_across_permission_boundaries() {
             mem.insert(DATA + offset, vec![3, 4], true).expect("writable suffix");
         }
         let state = PartialState { location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(1), chase_ends: vec![] };
-        let mut wire = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![] });
+        let mut wire = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: vec![], attestation: AttestationReport::default() });
         wire.extend(encode(&Message::SnapshotResponse(state.clone())));
         let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &contract()).expect("hello");
         let result = client.snapshot(&query);
@@ -322,7 +322,7 @@ fn reversible_inventory_tracks_only_successful_checkpoint_operations() {
     let obj = LoadedObject { id: crate::ObjectId(1), digest: ImageDigest([1; 20]), runtime_base: DATA,
         spans: vec![AddrSpan { start: DATA, len: 8 }], name: None };
     let messages = [
-        Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE | CAP_REVERSIBLE).expect("caps"), objects: vec![] },
+        Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE | CAP_REVERSIBLE).expect("caps"), objects: vec![], attestation: AttestationReport::default() },
         Message::DrainEventsResponse { more: false, events: vec![] },
         Message::CheckpointResponse(id),
         Message::DrainEventsResponse { more: false, events: vec![RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(0),
@@ -355,7 +355,7 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     let mut image = contract();
     image.placement.runtime_base = 0x2000;
     image.placement.mapping_spans[0].start += 0x2000;
-    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() });
     for (pc, valid) in [(0x2000 + ENTRY.addr, true), (ENTRY.addr, false)] {
         let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(1), regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
         let mut wire = hello.clone();
@@ -410,7 +410,7 @@ fn page(more: bool, epochs: &[u64]) -> Message {
 #[test]
 fn drain_rejects_decreasing_epochs_within_and_between_pages() {
     let image = contract();
-    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() });
     for pages in [
         vec![page(false, &[3, 2])],
         vec![page(true, &[3]), page(true, &[2]), page(false, &[4])],
@@ -434,7 +434,7 @@ fn drain_rejects_decreasing_epochs_within_and_between_pages() {
 fn drain_discards_prefix_and_continuation_after_a_framed_page_error() {
     let image = contract();
     let turns = [
-        Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() },
+        Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() },
         page(true, &[3]), Message::Error(RuntimeError::FrameTooLarge(12)), page(false, &[2]),
         page(false, &[5]),
     ];
@@ -447,7 +447,7 @@ fn drain_discards_prefix_and_continuation_after_a_framed_page_error() {
 #[test]
 fn terminal_more_pages_cannot_keep_a_drain_request_running() {
     let image = contract();
-    let mut wire = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
+    let mut wire = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new(), attestation: AttestationReport::default() });
     let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } };
     let page = encode(&Message::DrainEventsResponse { more: true, events: vec![event] });
     for _ in 0..protocol::MAX_DRAIN_PAGES { wire.extend(&page); }
@@ -519,7 +519,7 @@ fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
         ..StateDelta::default()
     };
     let wire = encode(&Message::Apply(delta.clone()));
-    assert_eq!(wire[4], 6);
+    assert_eq!(wire[4], 7);
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::Apply(got) if got == delta));
 
@@ -558,7 +558,7 @@ fn signal_and_architectural_fault_use_distinct_wire_tags() {
 }
 
 #[test]
-fn interrupt_boundary_round_trips_in_v6() {
+fn interrupt_boundary_round_trips_in_v7() {
     let image = contract();
     let loc = TargetAddr::Module(ENTRY);
     let report = StopReport {
@@ -568,7 +568,7 @@ fn interrupt_boundary_round_trips_in_v6() {
         steps: 12,
     };
     let wire = encode(&Message::RunResponse(report));
-    assert_eq!(wire[4], 6);
+    assert_eq!(wire[4], 7);
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::RunResponse(got) if got == report));
 }

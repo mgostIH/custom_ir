@@ -1,4 +1,4 @@
-//! Pure-Rust safe GDB Remote Serial Protocol (RSP) adapter for IRPB v6.
+//! Pure-Rust safe GDB Remote Serial Protocol (RSP) adapter for IRPB v7.
 //!
 //! Advertises `CAP_OBSERVE | CAP_MUTATE` (no `CAP_REVERSIBLE`, no
 //! `CAP_HW_WATCHPOINT`), verifies bound remote executable bytes before accepting

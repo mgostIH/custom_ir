@@ -1,4 +1,4 @@
-//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v6`).
+//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v7`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -469,8 +469,10 @@ pub(super) fn run_probe(
     }
     let stop = machine.run(RunUntil::Steps(max_steps)).map_err(|e| e.to_string())?;
     let events = machine.drain_events().map_err(|e| e.to_string())?;
+    let attestation = machine.attestation();
     let recording = Recording {
         contract,
+        attestation,
         objects: Vec::new(),
         events,
         stop,

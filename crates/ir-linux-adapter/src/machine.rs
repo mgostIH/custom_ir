@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use ir_protocol::{
-    AddrSpan, Epoch, ImageContract, MutableMachine, ObservableMachine, PartialState, Probe, ProbeId,
-    ProbeSpec, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport,
-    TargetAddr, TransferKind, Trigger,
+    AddrSpan, AttestationReport, Epoch, EvidenceLevel, ImageContract, MutableMachine,
+    ObservableMachine, PartialState, Probe, ProbeId, ProbeSpec, RunUntil, RuntimeError,
+    RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind,
+    Trigger,
 };
 
 use crate::sys::Tracee;
@@ -27,6 +28,7 @@ struct Installed {
 pub struct LinuxPtraceMachine {
     child: Tracee,
     image: Image,
+    attestation: AttestationReport,
     regs: Registers,
     memory: Memory,
     watches: Watches,
@@ -39,18 +41,36 @@ pub struct LinuxPtraceMachine {
     consumed_exec: bool,
     pending_signal: i32,
     terminal: Option<StopReason>,
+    exit_verified: bool,
     poisoned: bool,
 }
 
 impl LinuxPtraceMachine {
     pub fn new(child: Tracee) -> Result<Self> {
         let image = Image::attest(&child)?;
+        // Verified at attach, probe/observation stops, non-terminal run stops,
+        // and PTRACE_EVENT_EXIT (not kernel-enforced seccomp against transient
+        // revert-before-stop writes between stops).
+        let attestation = AttestationReport::verified_interval(image.exec_bytes);
         let regs = Registers::load(&child)?;
         Ok(Self {
-            child, image, regs, memory: Memory::default(), watches: Watches::default(),
+            child, image, attestation, regs, memory: Memory::default(), watches: Watches::default(),
             probes: BTreeMap::new(), next_id: 1, events: EventQueue::new(), epoch: Epoch::default(),
-            return_goal: None, saved_slot: None, consumed_exec: false, pending_signal: 0, terminal: None, poisoned: false,
+            return_goal: None, saved_slot: None, consumed_exec: false, pending_signal: 0, terminal: None,
+            exit_verified: false, poisoned: false,
         })
+    }
+
+    pub(super) fn verify_exec_immutable(&mut self) {
+        if self.terminal.is_some() || self.attestation.evidence_level == EvidenceLevel::Diverged {
+            return;
+        }
+        let bps: Vec<u64> = self.memory.breakpoint_addrs().collect();
+        if !self.image.verify_exec_maps_immutable(&self.child, &bps) {
+            self.attestation.evidence_level = EvidenceLevel::Diverged;
+            self.attestation.verified_bytes = 0;
+            self.attestation.detail = Some("executable segment mapping or bytes diverged at stop".into());
+        }
     }
 
     fn location(&self) -> TargetAddr { self.image.location(self.regs.gp.rip) }
@@ -81,8 +101,18 @@ impl LinuxPtraceMachine {
 
     fn commit(&mut self, delta: &StateDelta, staged: Registers) -> Result<()> {
         for (addr, bytes) in &delta.mem {
+            if bytes.is_empty() {
+                continue;
+            }
             if !self.child.write(*addr, bytes) {
                 return Err(RuntimeError::MissingMemorySpan(AddrSpan { start: *addr, len: bytes.len() as u64 }));
+            }
+            let span = AddrSpan::new(*addr, bytes.len() as u64)?;
+            if self.image.exec_spans.iter().any(|s| s.overlaps(span)) {
+                self.attestation.evidence_level = EvidenceLevel::Diverged;
+                self.attestation.verified_bytes = 0;
+                self.attestation.code_generation = self.attestation.code_generation.next()?;
+                self.attestation.detail = Some(format!("write overlapped executable image span at {:#x}", span.start));
             }
         }
         if !delta.regs.is_empty() {
@@ -102,6 +132,8 @@ impl LinuxPtraceMachine {
 
 impl ObservableMachine for LinuxPtraceMachine {
     fn contract(&self) -> &ImageContract { &self.image.contract }
+
+    fn attestation(&self) -> AttestationReport { self.attestation.clone() }
 
     fn loaded_objects(&self) -> &[ir_protocol::LoadedObject] { &self.image.objects }
 
@@ -160,10 +192,12 @@ impl ObservableMachine for LinuxPtraceMachine {
         if let RunUntil::Trigger(id) = until && !self.probes.contains_key(&id) {
             return Err(RuntimeError::UnknownProbe(id));
         }
-        match self.execute(until) {
+        let result = match self.execute(until) {
             Err(error @ (RuntimeError::Io(_) | RuntimeError::RemoteIo)) => Err(self.poison(error)),
             result => result,
-        }
+        };
+        self.verify_exec_immutable();
+        result
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>> {

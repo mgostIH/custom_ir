@@ -1,4 +1,4 @@
-//! GDB RSP runtime orchestration over the out-of-process `ir-gdb-adapter` (`IRPB v6`).
+//! GDB RSP runtime orchestration over the out-of-process `ir-gdb-adapter` (`IRPB v7`).
 
 use std::{
     collections::BTreeMap,
@@ -48,6 +48,8 @@ pub(super) struct GdbTarget {
     pub sha1: ImageDigest,
     pub exec_spans: Vec<ExecSpanArg>,
     pub map_spans: Vec<AddrSpan>,
+    pub probe_spans: Vec<AddrSpan>,
+    pub reloc_dir64_specs: Vec<(u64, u64, u8)>,
     pub elf: Option<elf::Executable>,
     pub pe_exports: BTreeMap<String, u64>,
     pub raw_bytes: Vec<u8>,
@@ -167,6 +169,8 @@ impl GdbTarget {
             sha1,
             exec_spans,
             map_spans,
+            probe_spans: Vec::new(),
+            reloc_dir64_specs: Vec::new(),
             elf: elf_opt,
             pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
@@ -175,9 +179,14 @@ impl GdbTarget {
 
     pub(super) fn load_pe(path: &Path) -> Result<Self, String> {
         let bytes = read_regular_bounded(path)?;
+        Self::from_pe_bytes(path, bytes)
+    }
+
+    pub(super) fn from_pe_bytes(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
         let parsed = pe::Executable::load(&bytes, None)?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let mut exec_spans = Vec::new();
+        let mut reloc_dir64_specs = Vec::new();
         for m in parsed.mappings() {
             if m.len > 0 {
                 exec_spans.push(ExecSpanArg {
@@ -185,8 +194,18 @@ impl GdbTarget {
                     static_va: m.guest.pc,
                     len: m.len,
                 });
+                // Collect DIR64 relocation slots overlapping the sampled head/tail windows.
+                let head = m.len.min(4096);
+                reloc_dir64_specs.extend(parsed.dir64_relocs_in(m.guest.pc, head));
+                if m.len > 4096 {
+                    let tail = (m.len - 4096).min(4096);
+                    let tail_va = m.guest.pc + (m.len - tail);
+                    reloc_dir64_specs.extend(parsed.dir64_relocs_in(tail_va, tail));
+                }
             }
         }
+        reloc_dir64_specs.sort_unstable();
+        reloc_dir64_specs.dedup();
         let map_spans: Vec<AddrSpan> = parsed
             .section_spans()
             .into_iter()
@@ -213,6 +232,8 @@ impl GdbTarget {
             sha1,
             exec_spans,
             map_spans,
+            probe_spans: Vec::new(),
+            reloc_dir64_specs,
             elf: None,
             pe_exports,
             raw_bytes: bytes,
@@ -230,21 +251,37 @@ impl GdbTarget {
         }
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let len = (bytes.len() as u64).min(0x0200_0000);
-        let span = AddrSpan::new(0x0800_0000, len).map_err(|e| e.to_string())?;
+        let map_span = AddrSpan::new(gba_image::ROM, len).map_err(|e| e.to_string())?;
+        // Split immutable ROM spans around the Game Pak GPIO/RTC MMIO window
+        // (0x0800_00c0..0x0800_0100) while keeping `map_spans` contiguous.
+        let header_cap = gba_image::HEADER_END - gba_image::ROM;
+        let foldable_off = gba_image::FOLDABLE_START - gba_image::ROM;
+        let mut exec_spans = vec![ExecSpanArg {
+            file_offset: 0,
+            static_va: gba_image::ROM,
+            len: len.min(header_cap),
+        }];
+        if len > foldable_off {
+            exec_spans.push(ExecSpanArg {
+                file_offset: foldable_off,
+                static_va: gba_image::FOLDABLE_START,
+                len: len - foldable_off,
+            });
+        }
         Ok(Self {
             image_path: path.to_path_buf(),
             target: MachineTarget::GBA,
             isa_flag: "gba",
             abi_flag: "aapcs",
             format_flag: "gba",
-            static_base: 0x0800_0000,
+            static_base: gba_image::ROM,
             sha1,
-            exec_spans: vec![ExecSpanArg {
-                file_offset: 0,
-                static_va: 0x0800_0000,
-                len,
-            }],
-            map_spans: vec![span],
+            exec_spans,
+            map_spans: vec![map_span],
+            // Allow probing valid code inside the excluded 0x0800_00c0..0x0800_0100 window
+            // (installing there downgrades `VerifiedAtStop` to `Sampled`).
+            probe_spans: vec![map_span],
+            reloc_dir64_specs: Vec::new(),
             elf: None,
             pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
@@ -253,6 +290,10 @@ impl GdbTarget {
 
     pub(super) fn load_n64(path: &Path) -> Result<Self, String> {
         let bytes = read_regular_bounded(path)?;
+        Self::from_n64_bytes(path, bytes)
+    }
+
+    pub(super) fn from_n64_bytes(path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
         let image = n64::Image::parse(bytes.clone())?;
         if image.order != n64::ByteOrder::Z64 {
             return Err(format!(
@@ -278,6 +319,8 @@ impl GdbTarget {
                 len: boot_len,
             }],
             map_spans: vec![span],
+            probe_spans: Vec::new(),
+            reloc_dir64_specs: Vec::new(),
             elf: None,
             pe_exports: BTreeMap::new(),
             raw_bytes: bytes,
@@ -296,6 +339,7 @@ impl GdbTarget {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn command(
         &self,
         adapter: &Path,
@@ -304,6 +348,7 @@ impl GdbTarget {
         timeout_ms: u64,
         max_events: usize,
         on_close: &str,
+        allow_unverified: bool,
     ) -> Command {
         let mut cmd = Command::new(adapter);
         cmd.arg("--connect")
@@ -329,6 +374,9 @@ impl GdbTarget {
         if let Some(rb) = runtime_base {
             cmd.arg("--runtime-base").arg(format!("{rb:#x}"));
         }
+        if allow_unverified {
+            cmd.arg("--allow-unverified");
+        }
         for s in &self.exec_spans {
             cmd.arg("--exec-span")
                 .arg(format!("{:#x}:{:#x}:{:#x}", s.file_offset, s.static_va, s.len));
@@ -336,6 +384,18 @@ impl GdbTarget {
         for s in &self.map_spans {
             cmd.arg("--map-span")
                 .arg(format!("{:#x}:{:#x}", s.start, s.len));
+        }
+        for s in &self.probe_spans {
+            cmd.arg("--probe-span")
+                .arg(format!("{:#x}:{:#x}", s.start, s.len));
+        }
+        for chunk in self.reloc_dir64_specs.chunks(64) {
+            let list = chunk
+                .iter()
+                .map(|(off, word, backed)| format!("{off:#x}:{word:#x}:{backed}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg("--reloc-dir64-off").arg(list);
         }
         cmd
     }
@@ -463,6 +523,7 @@ pub(super) struct GdbRunArgs {
     pub timeout_ms: Option<u64>,
     pub on_close: String,
     pub adapter: Option<PathBuf>,
+    pub allow_unverified: bool,
 }
 
 pub(super) fn run_probe(
@@ -499,6 +560,7 @@ pub(super) fn run_probe(
         timeout_ms,
         max_events,
         &gdb.on_close,
+        gdb.allow_unverified,
     );
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
@@ -508,9 +570,10 @@ pub(super) fn run_probe(
     let stop = proc.machine().run(RunUntil::Exit).map_err(|e| e.to_string())?;
     let events = proc.machine().drain_events().map_err(|e| e.to_string())?;
     let contract = proc.machine().contract().clone();
+    let attestation = proc.machine().attestation();
     let objects = proc.machine().loaded_objects().to_vec();
     let _ = proc.close_and_reap();
-    let recording = Recording::with_objects(contract, objects, events, stop, TruncationReason::EventLimit);
+    let recording = Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit);
     if let Some(path) = trace_out {
         let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
         let mut file = std::fs::OpenOptions::new()
@@ -554,7 +617,7 @@ pub(super) fn run_diverge(
         return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
     }
     let collect = |ep: &str| -> Result<Recording, String> {
-        let cmd = target.command(&adapter, ep, gdb.runtime_base, timeout_ms, max_events, &gdb.on_close);
+        let cmd = target.command(&adapter, ep, gdb.runtime_base, timeout_ms, max_events, &gdb.on_close, gdb.allow_unverified);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
         for spec in &specs {
@@ -563,9 +626,10 @@ pub(super) fn run_diverge(
         let stop = proc.machine().run(RunUntil::Exit).map_err(|e| e.to_string())?;
         let events = proc.machine().drain_events().map_err(|e| e.to_string())?;
         let contract = proc.machine().contract().clone();
+        let attestation = proc.machine().attestation();
         let objects = proc.machine().loaded_objects().to_vec();
         let _ = proc.close_and_reap();
-        Ok(Recording::with_objects(contract, objects, events, stop, TruncationReason::EventLimit))
+        Ok(Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit))
     };
     let rec_a = collect(&gdb.endpoint)?;
     let rec_b = collect(endpoint_b)?;
@@ -631,6 +695,7 @@ pub(super) fn run_return_check(
         timeout_ms,
         1024,
         &gdb.on_close,
+        gdb.allow_unverified,
     );
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
@@ -657,7 +722,8 @@ pub(super) fn run_return_check(
         | StopReason::Exited(_)
         | StopReason::Fault(_)
         | StopReason::ExternalBoundary(_)
-        | StopReason::MissingMemorySpan(_) => "StoppedAtBoundary",
+        | StopReason::MissingMemorySpan(_)
+        | StopReason::Interrupted => "StoppedAtBoundary",
     };
     if format == Format::Json {
         writeln!(

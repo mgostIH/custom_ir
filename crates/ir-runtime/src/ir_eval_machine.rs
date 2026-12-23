@@ -330,6 +330,9 @@ impl EventQueue {
 
 const DEFAULT_CHECKPOINT_BUDGET: CheckpointBudget = CheckpointBudget { max_checkpoints: 64, max_total_bytes: 256 * 1024 * 1024 };
 
+/// Note: `IrProgram` units are immutable for the machine's lifetime. `apply`
+/// rejects writes overlapping any active, caller, or pending frame's instruction
+/// provenance spans, but cannot inspect unexecuted cached units inside `P`.
 pub struct IrEvalMachine<'a, P> {
     contract: ImageContract,
     program: P,
@@ -851,6 +854,33 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         let arch = self.contract.target;
         ir_protocol::contract::validate_regs(arch, &delta.regs)?;
         let state = &self.state.state;
+        // Reject live memory writes that overlap any currently active lifted instruction's
+        // provenance range so `IrEvalMachine` can never silently execute stale IR.
+        for (addr, bytes) in &delta.mem {
+            if bytes.is_empty() {
+                continue;
+            }
+            let write_span = AddrSpan::new(*addr, bytes.len() as u64)?;
+            let caller_units = self.state.callers.iter().filter_map(|caller| match caller {
+                Caller::Ir(frame) => Some(frame.unit),
+                Caller::Native { .. } => None,
+            });
+            let active_units = self.state.frame.iter().map(|f| f.unit)
+                .chain(caller_units)
+                .chain(self.state.pending.iter().map(|(u, _)| *u));
+            for unit in active_units {
+                if let Some(prov) = unit.provenance {
+                    for bundle in prov.values() {
+                        for inst in bundle.iter() {
+                            let code_span = AddrSpan::new(inst.address.pc, inst.bytes.len().max(1) as u64)?;
+                            if code_span.overlaps(write_span) {
+                                return Err(RuntimeError::ReadOnlyMemory(code_span));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let pc = arch.bank().pc;
         let gba = arch.profile().isa() == arch_common::Isa::Gba;
         let mode = arch_common::registers::gba::T;

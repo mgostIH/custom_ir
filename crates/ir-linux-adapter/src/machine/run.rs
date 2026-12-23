@@ -184,14 +184,14 @@ impl LinuxPtraceMachine {
             self.events.begin();
             let fired = if displaced {
                 self.epoch.advance()?;
-                if !self.consumed_exec { self.observe_exec(run)?; }
+                let verified = if !self.consumed_exec { self.observe_exec(run)? } else { false };
                 if run.hit.is_some() {
                     self.consumed_exec = true;
                     continue;
                 }
                 self.consumed_exec = false;
                 let mark = self.events.mark();
-                self.prepare_transfers(&mut transfers)?;
+                self.prepare_transfers(&mut transfers, verified)?;
                 self.memory.patch(&self.child, pc, false)?;
                 let fired = self.resume(Resume::Step)?;
                 if self.terminal.is_none() { self.memory.patch(&self.child, pc, true)?; }
@@ -216,8 +216,12 @@ impl LinuxPtraceMachine {
         }
     }
 
-    fn observe_exec(&mut self, run: &mut Run) -> Result<()> {
-        let TargetAddr::Module(at) = self.location() else { return Ok(()); };
+    fn observe_exec(&mut self, run: &mut Run) -> Result<bool> {
+        let TargetAddr::Module(at) = self.location() else { return Ok(false); };
+        let has_match = self.probes.values().any(|entry| entry.probe.trigger == Trigger::Exec(at));
+        if has_match {
+            self.verify_exec_immutable();
+        }
         let (probes, mut obs) = self.observation();
         for entry in probes.values() {
             if entry.probe.trigger == Trigger::Exec(at) {
@@ -225,11 +229,19 @@ impl LinuxPtraceMachine {
                 run.mark(&entry.probe);
             }
         }
-        Ok(())
+        Ok(has_match)
     }
 
-    fn prepare_transfers(&mut self, samples: &mut Vec<TransferSample>) -> Result<()> {
+    fn prepare_transfers(&mut self, samples: &mut Vec<TransferSample>, already_verified: bool) -> Result<()> {
         let TargetAddr::Module(site) = self.location() else { return Ok(()); };
+        if !already_verified
+            && self.probes.values().any(|entry| {
+                entry.transfer.is_some()
+                    && matches!(entry.probe.trigger, Trigger::Transfer { at, .. } | Trigger::CallBoundary(at) if at == site)
+            })
+        {
+            self.verify_exec_immutable();
+        }
         let (probes, mut obs) = self.observation();
         for entry in probes.values() {
             let Some(kind) = entry.transfer else { continue; };
@@ -242,6 +254,9 @@ impl LinuxPtraceMachine {
 
     fn publish(&mut self, run: &mut Run, transfers: Vec<TransferSample>, fired: u64) -> Result<()> {
         let hits = self.watches.sample(&self.child, &self.memory, fired);
+        if !transfers.is_empty() || hits.iter().any(Option::is_some) {
+            self.verify_exec_immutable();
+        }
         let location = self.location();
         let (probes, mut obs) = self.observation();
         for sample in transfers {
@@ -269,8 +284,44 @@ impl LinuxPtraceMachine {
         let signal = std::mem::take(&mut self.pending_signal);
         self.memory.invalidate_maps();
         match self.child.resume(mode, signal)? {
-            Stop::Exited(code) => self.terminal = Some(StopReason::Exited(code)),
+            Stop::ExitEvent => {
+                // Verify executable mappings and bytes while the tracee is still stopped inside do_exit().
+                self.verify_exec_immutable();
+                self.exit_verified = true;
+                match self.child.resume(Resume::Continue, 0)? {
+                    Stop::Exited(code) => self.terminal = Some(StopReason::Exited(code)),
+                    Stop::Killed(signal) => {
+                        self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
+                    }
+                    Stop::ExitEvent | Stop::Unsupported => {
+                        eprintln!("runtime adapter: unsupported process stop; observation incomplete");
+                        return Err(RuntimeError::RemoteIo);
+                    }
+                    Stop::Signal { signal, code } => {
+                        self.exit_verified = false;
+                        self.regs = Registers::load(&self.child)?;
+                        if signal == libc::SIGTRAP { return self.trap(context, code); }
+                        self.pending_signal = signal;
+                        return Ok(None);
+                    }
+                }
+            }
+            Stop::Exited(code) => {
+                if !self.exit_verified
+                    && self.attestation.evidence_level == ir_protocol::EvidenceLevel::VerifiedInterval
+                {
+                    self.attestation.evidence_level = ir_protocol::EvidenceLevel::Unverified;
+                    self.attestation.detail = Some("tracee exited without PTRACE_EVENT_EXIT verification".into());
+                }
+                self.terminal = Some(StopReason::Exited(code));
+            }
             Stop::Killed(signal) => {
+                if !self.exit_verified
+                    && self.attestation.evidence_level == ir_protocol::EvidenceLevel::VerifiedInterval
+                {
+                    self.attestation.evidence_level = ir_protocol::EvidenceLevel::Unverified;
+                    self.attestation.detail = Some("tracee terminated by signal without PTRACE_EVENT_EXIT verification".into());
+                }
                 self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
             }
             Stop::Unsupported => {

@@ -97,7 +97,7 @@ fn compare_stop(pa: &Placement, oa: &[LoadedObject], a: StopReason, pb: &Placeme
         | (S::Fault(FaultKind::MisalignedMemory(a)), S::Fault(FaultKind::MisalignedMemory(b))) =>
             (!same_span(pa, a, pb, b)).then_some(DivergenceKind::EventKind),
         (S::Returned(a), S::Returned(b)) => (norm_target(oa, a) != norm_target(ob, b)).then_some(DivergenceKind::ControlTarget),
-        (S::StepLimit | S::ProbeHit(_) | S::Returned(_) | S::Exited(_) | S::Fault(_) | S::ExternalBoundary(_) | S::MissingMemorySpan(_), _) =>
+        (S::StepLimit | S::ProbeHit(_) | S::Returned(_) | S::Exited(_) | S::Fault(_) | S::ExternalBoundary(_) | S::MissingMemorySpan(_) | S::Interrupted, _) =>
             (a != b).then_some(DivergenceKind::EventKind),
     }
 }
@@ -327,14 +327,16 @@ pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &m
         let initial_objects = machine.loaded_objects().to_vec();
         machine.apply(a)?;
         let stop = machine.run(until)?;
-        let a = Recording::with_objects(machine.contract().clone(), initial_objects, machine.drain_events()?, stop, TruncationReason::StepLimit);
+        let att_a = machine.attestation();
+        let a = Recording::with_attestation(machine.contract().clone(), att_a, initial_objects, machine.drain_events()?, stop, TruncationReason::StepLimit);
         guard.rewind()?;
         let machine = guard.machine();
         machine.drain_events()?;
         let objects_b = machine.loaded_objects().to_vec();
         machine.apply(b)?;
         let stop = machine.run(until)?;
-        let b = Recording::with_objects(machine.contract().clone(), objects_b, machine.drain_events()?, stop, TruncationReason::StepLimit);
+        let att_b = machine.attestation();
+        let b = Recording::with_attestation(machine.contract().clone(), att_b, objects_b, machine.drain_events()?, stop, TruncationReason::StepLimit);
         Ok(find_divergence(&a, &b))
     })();
     guard.finish_with(result)?

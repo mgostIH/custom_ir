@@ -237,7 +237,7 @@ pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) 
         cause: match &b.cause {
             BranchCause::Root => Cause::Root,
             BranchCause::Restore(id) => Cause::Restore { checkpoint: id.0 },
-            BranchCause::Mutation(delta) => Cause::Mutation { registers: registers(&delta.regs),
+            BranchCause::Mutation { delta, .. } => Cause::Mutation { registers: registers(&delta.regs),
                 memory: delta.mem.iter().map(|(at, bytes)| (*at, hex(bytes))).collect(), inputs: delta.inputs.clone() },
         },
     }).collect();
@@ -435,7 +435,7 @@ mod tests {
             src: coord(owner + 1), owner: Some(coord(owner)), dst: coord(target).into(),
             kind: TransferKind::IndirectCall, vptr: None, vptr_offset: None,
         }};
-        let mut journal = EventJournal::from_events(contract, vec![row.clone()], Completeness::Complete)?;
+        let mut journal = EventJournal::from_events_with_attestation(contract, ir_protocol::AttestationReport::verified_interval(0), vec![row.clone()], Completeness::Complete)?;
         let out = render_proposal(&propose(select(&journal, Default::default())?, &image)?, None)?;
         let elf = ir_image::elf::Executable::load(&raw, None)?;
         assert_eq!(elf.base, 0x5555_5555_4000);
@@ -486,7 +486,7 @@ mod tests {
         let contract = ImageContract { target: image.target(), sha1: image.digest().parse()?, placement: Placement {
             static_base: 0x1000, runtime_base: 0x1000, mapping_spans: vec![AddrSpan::new(0x1000, 0x20)?],
         } };
-        let mut journal = EventJournal::new(SessionId::FIRST, contract, vec![])?;
+        let mut journal = EventJournal::new_with_attestation(SessionId::FIRST, contract, vec![], ir_protocol::AttestationReport::verified_interval(0x20))?;
         let src = Coord { context: 0, addr: 0x1000 };
         let seed = journal.capture(StateQuery::default(), PartialState { location: src.into(), chase_ends: vec![],
             regs: Default::default(), mem: MemoryMap::default(), epoch: Epoch(0) })?;

@@ -505,6 +505,10 @@ impl ObservableMachine for MgbaMachine {
         &self.contract
     }
 
+    fn attestation(&self) -> ir_protocol::AttestationReport {
+        ir_protocol::AttestationReport::verified_interval(u64::from(self.rom_size))
+    }
+
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
         query.validate()?;
         let cpu = self.core.read_cpu();

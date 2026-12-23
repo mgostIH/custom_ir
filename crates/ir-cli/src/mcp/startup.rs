@@ -256,7 +256,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             let bytes = generation.source().expect("live ELF source");
             live_target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), bytes, None)
                 .map_err(|e| e.to_string())?;
-            Some(crate::runtime::LiveImage { path, elf, target: live_target.for_execution(ExecutionPermission::opt_in()) })
+            Some(crate::runtime::LiveImage { path, elf, target: live_target.for_execution(ExecutionPermission::opt_in()), forward_stderr: false })
         } else { None };
         let gba = gba_rom.as_ref().map(|(path, sha1, len)| {
             let symbols = image.and_then(|img| match img.bytes() {

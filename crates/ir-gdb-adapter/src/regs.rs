@@ -1,4 +1,4 @@
-//! Architecture register layout mapping between GDB RSP packets and IRPB v6.
+//! Architecture register layout mapping between GDB RSP packets and IRPB v7.
 use std::collections::BTreeMap;
 
 use ir_protocol::{Bits, Endian, Isa, MachineTarget, RegId, Width, registers, validate_regs};

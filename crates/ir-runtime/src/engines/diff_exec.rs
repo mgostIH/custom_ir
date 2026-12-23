@@ -24,7 +24,7 @@ pub enum DiffSide { Live, Ir }
 pub enum BoundaryKind {
     MissingMemorySpan(AddrSpan), ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord),
     Interrupt(TargetAddr), Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
-    Exited(i32), ProbeHit(ir_protocol::ProbeId),
+    Exited(i32), ProbeHit(ir_protocol::ProbeId), Interrupted,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +103,7 @@ fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &Image
         StopReason::StepLimit => BoundaryKind::StepLimit,
         StopReason::Exited(code) => BoundaryKind::Exited(code),
         StopReason::ProbeHit(id) => BoundaryKind::ProbeHit(id),
+        StopReason::Interrupted => BoundaryKind::Interrupted,
     };
     Err(boundary(side, kind))
 }

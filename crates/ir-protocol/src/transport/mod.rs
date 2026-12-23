@@ -3,17 +3,18 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, io::{Read, Write}, sync::Arc};
 
 use arch_common::MachineTarget;
-use crate::{Capability, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
+use crate::{AttestationReport, Capability, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, ThreadInfo, insert_loaded_object, validate_loaded_objects};
 use crate::check_epoch;
 
 pub mod protocol;
-pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
+pub use protocol::{CAP_ASYNC_INTERRUPT, CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, CAP_THREADS, Capabilities};
 use protocol::{Message, read_expected, write_message};
 
 pub struct TransportMachine<R, W> {
     reader: R,
     writer: W,
     contract: ImageContract,
+    attestation: AttestationReport,
     objects: Arc<Vec<LoadedObject>>,
     inventories: BTreeMap<u64, Arc<Vec<LoadedObject>>>,
     pending: VecDeque<RuntimeEvent>,
@@ -30,18 +31,41 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         write_message(&mut writer, arch, &Message::Hello { target: arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
         let response = required(&mut reader, arch, None, |tag| matches!(tag, 0x81 | 0xff))?;
         if let Message::Error(error) = response { return Err(error); }
-        let Message::HelloResponse { contract, capabilities, objects } = response else {
+        let Message::HelloResponse { contract, capabilities, objects, attestation } = response else {
             return Err(ProtocolError::UnexpectedResponse.into());
         };
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
         validate_loaded_objects(&objects)?;
+        attestation.validate()?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, objects: Arc::new(objects), inventories: BTreeMap::new(),
+        Ok(Self { reader, writer, contract, attestation, objects: Arc::new(objects), inventories: BTreeMap::new(),
             pending: VecDeque::new(), pending_bytes: 0, capabilities, closed: false })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
+
+    pub fn refresh_attestation(&mut self) -> Result<AttestationReport, RuntimeError> {
+        let res = self.exchange(Message::QueryAttestation, 0x8e, |message| {
+            if let Message::QueryAttestationResponse(report) = message { Some(report) } else { None }
+        }).and_then(|updated| {
+            updated.validate()?;
+            Ok(updated)
+        });
+        match res {
+            Ok(updated) => {
+                self.attestation.merge_conservative(&updated);
+                Ok(self.attestation.clone())
+            }
+            Err(err) => {
+                // Fail closed so stale verified status cannot survive a failed refresh.
+                self.attestation.evidence_level = crate::EvidenceLevel::Diverged;
+                self.attestation.verified_bytes = 0;
+                self.attestation.detail = Some(crate::truncate_attestation_detail(format!("failed to refresh attestation: {err}")));
+                Err(err)
+            }
+        }
+    }
 
     pub fn into_streams(self) -> (R, W) { (self.reader, self.writer) }
     pub fn streams_mut(&mut self) -> (&mut R, &mut W) { (&mut self.reader, &mut self.writer) }
@@ -129,6 +153,11 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     }
 
     fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+        let mut sent = false;
+        self.send_tracked(request, tag, &mut sent, response)
+    }
+
+    fn send_tracked<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, sent: &mut bool, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         if self.closed { return Err(ProtocolError::Closed.into()); }
         if let Err(error) = request(&mut self.writer, self.contract.target) {
             // Encoding happens before any write. Only an I/O failure makes the
@@ -136,6 +165,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
             if matches!(error, RuntimeError::Io(_)) { self.closed = true; }
             return Err(error);
         }
+        *sent = true;
         match required(&mut self.reader, self.contract.target, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
             Ok(Message::Error(error)) => Err(error),
             Ok(message) => response(message).ok_or_else(|| { self.closed = true; ProtocolError::UnexpectedResponse.into() }),
@@ -163,6 +193,8 @@ fn required(input: &mut impl Read, arch: MachineTarget, placement: Option<&Place
 impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     fn contract(&self) -> &ImageContract { &self.contract }
 
+    fn attestation(&self) -> AttestationReport { self.attestation.clone() }
+
     fn loaded_objects(&self) -> &[LoadedObject] { &self.objects }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
@@ -176,7 +208,21 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
         spec.validate_for_arch(self.contract.target)?;
-        self.exchange(Message::Install(spec), 0x83, |message| if let Message::InstallResponse(id) = message { Some(id) } else { None })
+        let id = self.exchange(Message::Install(spec), 0x83, |message| if let Message::InstallResponse(id) = message { Some(id) } else { None })?;
+        if let Err(err) = self.refresh_attestation() {
+            // Preserve the acknowledged ProbeId so the caller does not orphan it,
+            // while failing closed without ever upgrading from Diverged.
+            self.attestation.evidence_level = if self.closed {
+                crate::EvidenceLevel::Diverged
+            } else {
+                self.attestation.evidence_level.meet(crate::EvidenceLevel::Unverified)
+            };
+            self.attestation.verified_bytes = 0;
+            self.attestation.detail = Some(crate::truncate_attestation_detail(format!(
+                "attestation refresh after install failed: {err}"
+            )));
+        }
+        Ok(id)
     }
 
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
@@ -184,7 +230,11 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
-        self.exchange(Message::Run(until), 0x85, |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None })
+        let stop = self.exchange(Message::Run(until), 0x85, |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None })?;
+        if !self.closed {
+            self.refresh_attestation()?;
+        }
+        Ok(stop)
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
@@ -197,13 +247,54 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
         out.extend(remote);
         Ok(out)
     }
+
+    fn list_threads(&mut self) -> Result<Vec<ThreadInfo>, RuntimeError> {
+        require(self.capabilities, Capability::Threads)?;
+        self.exchange(Message::ListThreads, 0x8b, |message| {
+            if let Message::ListThreadsResponse(threads) = message { Some(threads) } else { None }
+        })
+    }
+
+    fn select_thread(&mut self, thread_id: &str) -> Result<(), RuntimeError> {
+        require(self.capabilities, Capability::Threads)?;
+        self.exchange(Message::SelectThread(thread_id.to_owned()), 0x8c, |message| {
+            matches!(message, Message::SelectThreadResponse).then_some(())
+        })
+    }
+
+    fn interrupt(&mut self) -> Result<StopReport, RuntimeError> {
+        require(self.capabilities, Capability::AsyncInterrupt)?;
+        let stop = self.exchange(Message::Interrupt, 0x8d, |message| {
+            if let Message::InterruptResponse(stop) = message { Some(stop) } else { None }
+        })?;
+        if !self.closed {
+            self.refresh_attestation()?;
+        }
+        Ok(stop)
+    }
 }
 
 impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Mutate)?;
         crate::contract::validate_regs(self.contract.target, &delta.regs)?;
-        self.send(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, |message| matches!(message, Message::ApplyResponse).then_some(()))
+        let mut sent = false;
+        let result = self.send_tracked(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, &mut sent, |message| matches!(message, Message::ApplyResponse).then_some(()));
+        if result.is_err() && (sent || self.closed) && self.closed {
+            // Ambiguous transmission or lost reply: never keep cached verified status.
+            self.attestation.evidence_level = crate::EvidenceLevel::Diverged;
+            self.attestation.verified_bytes = 0;
+            self.attestation.detail = Some(crate::truncate_attestation_detail(
+                "apply reply lost or transport failed; execution state is diverged".into(),
+            ));
+        } else if sent && !self.closed {
+            // Sync CodeGeneration / Diverged status after both success and non-fatal failure.
+            let refresh = self.refresh_attestation();
+            if result.is_ok() {
+                refresh?;
+            }
+        }
+        result
     }
 }
 
@@ -348,10 +439,15 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
         write_message(&mut writer, arch, &Message::Error(error))?;
         return Ok(());
     }
-    write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities, objects })?;
+    let attestation = machine.attestation();
+    if let Err(error) = attestation.validate() {
+        write_message(&mut writer, arch, &Message::Error(error))?;
+        return Ok(());
+    }
+    write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities, objects, attestation })?;
     let mut leases = SessionLeases { machine, ids: BTreeSet::new(), release };
     let mut pending = VecDeque::new();
-    while let Some(request) = read_expected(&mut reader, arch, None, |tag| (0x02..=0x0a).contains(&tag))? {
+    while let Some(request) = read_expected(&mut reader, arch, None, |tag| (0x02..=0x0e).contains(&tag))? {
         let mut dispatch = |machine: &mut M, request: OptionalRequest| {
             require(capabilities, request.capability())?;
             optional(machine, request)
@@ -415,7 +511,17 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                         }
                     })
             }
-            Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse { .. } | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::ReleaseCheckpointResponse | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
+            Message::ListThreads => require(capabilities, Capability::Threads)
+                .and_then(|()| leases.machine.list_threads())
+                .map(Message::ListThreadsResponse),
+            Message::SelectThread(id) => require(capabilities, Capability::Threads)
+                .and_then(|()| leases.machine.select_thread(&id))
+                .map(|()| Message::SelectThreadResponse),
+            Message::Interrupt => require(capabilities, Capability::AsyncInterrupt)
+                .and_then(|()| leases.machine.interrupt())
+                .map(Message::InterruptResponse),
+            Message::QueryAttestation => Ok(Message::QueryAttestationResponse(leases.machine.attestation())),
+            Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse { .. } | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::ReleaseCheckpointResponse | Message::ListThreadsResponse(_) | Message::SelectThreadResponse | Message::InterruptResponse(_) | Message::QueryAttestationResponse(_) | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
         };
         let reply = response.unwrap_or_else(Message::Error);
         if let Err(error) = write_message(&mut writer, arch, &reply) {

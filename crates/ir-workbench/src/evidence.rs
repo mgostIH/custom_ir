@@ -15,14 +15,24 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt};
 use arch_common::{Rva, Transfer};
 use ir_image::AdmittedImage;
 use ir_protocol::{
-    Completeness, ContextId, Coord, EventPayload, ImageContract, ProbeId, TargetAddr, TransferKind,
+    CodeGeneration, Completeness, ContextId, Coord, EventPayload, EvidenceLevel, ImageContract,
+    ProbeId, TargetAddr, TransferKind,
 };
 use ir_runtime::journal::{
-    Branch, BranchId, CapturedSnapshot, Cursor, EventJournal, RecordingSegment, Sequence, SnapshotId,
+    Branch, BranchCause, BranchId, CapturedSnapshot, Cursor, EventJournal, RecordingSegment,
+    Sequence, SnapshotId,
 };
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum EvidenceError { UnknownBranch, InvalidInterval, IneligibleSeed, ImageMismatch }
+pub enum EvidenceError {
+    UnknownBranch,
+    InvalidInterval,
+    IneligibleSeed,
+    ImageMismatch,
+    UnverifiedEvidence(EvidenceLevel),
+    MutatedLineage,
+    CodeGenerationMutated(CodeGeneration),
+}
 impl fmt::Display for EvidenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "runtime evidence: {self:?}") }
 }
@@ -256,8 +266,31 @@ fn propose_inner<'j>(
 ) -> Result<UntrustedProposal<'j>, EvidenceError> {
     let EvidenceSelection { journal, lineage, seed } = selection;
     if !matches_image(journal.contract(), image) { return Err(EvidenceError::ImageMismatch); }
-    if let Some(s) = seed && !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
-        return Err(EvidenceError::IneligibleSeed);
+    for (branch, _) in &lineage.ancestry {
+        if matches!(branch.cause, BranchCause::Mutation { .. }) {
+            return Err(EvidenceError::MutatedLineage);
+        }
+    }
+    let mut saw_evidence = false;
+    for s in &lineage.segments {
+        saw_evidence = true;
+        if !s.evidence.allows_attribution() {
+            return Err(EvidenceError::UnverifiedEvidence(s.evidence));
+        }
+        if !s.code_generation.is_initial() {
+            return Err(EvidenceError::CodeGenerationMutated(s.code_generation));
+        }
+    }
+    if let Some(s) = seed {
+        if !s.evidence.allows_attribution() {
+            return Err(EvidenceError::UnverifiedEvidence(s.evidence));
+        }
+        if !s.code_generation.is_initial() {
+            return Err(EvidenceError::CodeGenerationMutated(s.code_generation));
+        }
+        if !s.state.module_coord().is_ok_and(|at| executable(image, at)) {
+            return Err(EvidenceError::IneligibleSeed);
+        }
     }
     let mut attr_cache = BTreeMap::<Coord, Result<Coord, Exclusion>>::new();
     let mut rows = Vec::new();
@@ -267,6 +300,13 @@ fn propose_inner<'j>(
             .is_ok_and(|i| c.sequence <= lineage.ancestry[i].1.sequence))
         {
             continue;
+        }
+        saw_evidence = true;
+        if !o.evidence.allows_attribution() {
+            return Err(EvidenceError::UnverifiedEvidence(o.evidence));
+        }
+        if !o.code_generation.is_initial() {
+            return Err(EvidenceError::CodeGenerationMutated(o.code_generation));
         }
         for e in &o.projections {
             let (site, dst, raw_owner, kind) = match e.payload {
@@ -296,6 +336,15 @@ fn propose_inner<'j>(
                 None => (None, None, None),
             };
             rows.push((o.cursor, e.probe_id, site, dst, raw_owner, owner, owner_source, attr_err, kind));
+        }
+    }
+    if !saw_evidence {
+        let att = journal.attestation();
+        if !att.evidence_level.allows_attribution() {
+            return Err(EvidenceError::UnverifiedEvidence(att.evidence_level));
+        }
+        if !att.code_generation.is_initial() {
+            return Err(EvidenceError::CodeGenerationMutated(att.code_generation));
         }
     }
     // Check negative evidence before admitting any subset, including an

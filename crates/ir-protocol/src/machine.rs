@@ -1,7 +1,7 @@
 use arch_common::{MachineTarget, ReturnAddress};
 use ir_core::{ast::{ContextId, Endian, RegId, Width}, provenance::Address};
 
-use crate::{AddrSpan, Boundary, Coord, Epoch, FaultKind, ImageContract, LoadedObject, MemoryMap, PartialState, ProbeId, ProbeSpec, RuntimeError, RuntimeEvent, StateDelta, StateQuery, TargetAddr, state::{read_word, relative}};
+use crate::{AddrSpan, AttestationReport, Boundary, Coord, Epoch, FaultKind, ImageContract, LoadedObject, MemoryMap, PartialState, ProbeId, ProbeSpec, RuntimeError, RuntimeEvent, StateDelta, StateQuery, TargetAddr, ThreadInfo, state::{read_word, relative}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckpointId(pub u64);
@@ -110,6 +110,7 @@ pub enum StopReason {
     Fault(FaultKind),
     ExternalBoundary(Boundary),
     MissingMemorySpan(AddrSpan),
+    Interrupted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,6 +134,7 @@ pub enum Completeness { Complete, Truncated(TruncationReason) }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Recording {
     pub contract: ImageContract,
+    pub attestation: AttestationReport,
     pub objects: Vec<LoadedObject>,
     pub events: Vec<RuntimeEvent>,
     pub stop: StopReport,
@@ -140,24 +142,47 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Fail-closed constructor (`EvidenceLevel::Unverified`). Backends and
+    /// tests that establish verification should call [`Self::with_attestation`].
     pub fn new(contract: ImageContract, events: Vec<RuntimeEvent>, stop: StopReport, on_limit: TruncationReason) -> Self {
         Self::with_objects(contract, Vec::new(), events, stop, on_limit)
     }
 
     pub fn with_objects(contract: ImageContract, objects: Vec<LoadedObject>, events: Vec<RuntimeEvent>, stop: StopReport, on_limit: TruncationReason) -> Self {
+        Self::with_attestation(contract, AttestationReport::default(), objects, events, stop, on_limit)
+    }
+
+    pub fn with_attestation(
+        contract: ImageContract,
+        attestation: AttestationReport,
+        objects: Vec<LoadedObject>,
+        events: Vec<RuntimeEvent>,
+        stop: StopReport,
+        on_limit: TruncationReason,
+    ) -> Self {
         let completeness = if stop.reason == StopReason::StepLimit { Completeness::Truncated(on_limit) } else { Completeness::Complete };
-        Self { contract, objects, events, stop, completeness }
+        Self { contract, attestation, objects, events, stop, completeness }
     }
 }
 
 pub trait ObservableMachine {
     fn contract(&self) -> &ImageContract;
+    fn attestation(&self) -> AttestationReport { AttestationReport::default() }
     fn loaded_objects(&self) -> &[LoadedObject] { &[] }
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError>;
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError>;
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError>;
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError>;
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError>;
+    fn list_threads(&mut self) -> Result<Vec<ThreadInfo>, RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability(crate::Capability::Threads))
+    }
+    fn select_thread(&mut self, _thread_id: &str) -> Result<(), RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability(crate::Capability::Threads))
+    }
+    fn interrupt(&mut self) -> Result<StopReport, RuntimeError> {
+        Err(RuntimeError::UnsupportedCapability(crate::Capability::AsyncInterrupt))
+    }
 }
 
 pub trait MutableMachine: ObservableMachine {

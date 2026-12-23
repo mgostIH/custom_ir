@@ -1,5 +1,5 @@
-//! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`
-//! and GBA `ir-mgba-adapter`) over `IRPB v6`.
+//! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`,
+//! GBA `ir-mgba-adapter`, and GDB `ir-gdb-adapter`) over `IRPB v7`.
 //!
 //! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
 //! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
@@ -187,9 +187,15 @@ impl LiveSession {
             _ => Completeness::Complete,
         };
         let charge = self.journal.inventory_charge(self.process.as_mut().expect("drained process").machine().loaded_objects());
+        let attestation = self.process.as_mut().expect("drained process").machine().attestation();
         if !events.is_empty() || stop.is_some() || charge != 0 {
             self.retain(256 + charge + events.iter().map(ir_protocol::RuntimeEvent::retained_bytes).sum::<usize>(), stop)?;
         }
+        self.journal.record_attestation(&attestation).map_err(|e| {
+            self.journal.close_gap(Gap::InvalidDrain, stop);
+            self.terminate(format!("invalid attestation report: {e}"));
+            e.to_string()
+        })?;
         let inventory = self.process.as_mut().expect("drained process").machine().loaded_objects();
         self.journal.append(events, stop, completeness, Some(inventory)).map_err(|e| {
             self.journal.close_gap(Gap::InvalidDrain, stop);
@@ -254,6 +260,9 @@ impl SessionManager {
                 if request.boot_frames.is_some() {
                     return Err("boot_frames applies only to GBA runtime sessions".into());
                 }
+                if request.allow_unverified {
+                    return Err("allow_unverified applies only to the gdb backend".into());
+                }
                 let image = linux.ok_or("Linux session requires --elf and --allow-live-runtime at startup")?;
                 if request.args.len() > MAX_ARGUMENTS
                     || request.args.iter().any(|a| a.len() > MAX_ARGUMENT_BYTES || a.contains('\0'))
@@ -295,6 +304,9 @@ impl SessionManager {
                 }
                 if request.max_events.is_some() {
                     return Err("max_events does not apply to GBA runtime sessions".into());
+                }
+                if request.allow_unverified {
+                    return Err("allow_unverified applies only to the gdb backend".into());
                 }
                 let gba = gba_rom.ok_or("GBA session requires --rom or --real with --allow-live-runtime at startup")?;
                 if !std::fs::metadata(gba.path).map_err(|e| format!("{}: {e}", gba.path.display()))?.is_file() {
@@ -399,13 +411,16 @@ impl SessionManager {
                 };
                 let expected = gdb_target.expected_contract()?;
                 let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", None)?;
-                let cmd = gdb_target.command(&adapter, endpoint, runtime_base, timeout_ms, max_events, "detach");
+                let cmd = gdb_target.command(&adapter, endpoint, runtime_base, timeout_ms, max_events, "detach", request.allow_unverified);
                 let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
                 (proc, op_timeout, admitted)
             }
         };
         let mut process = process;
+        // MCP session close must never hang or sleep waiting to flush child stderr.
+        process.set_forward_stderr(false);
         let contract = process.machine().contract().clone();
+        let attestation = process.machine().attestation();
         let objects: Vec<Value> = process
             .machine()
             .loaded_objects()
@@ -422,8 +437,13 @@ impl SessionManager {
         let inventory = process.machine().loaded_objects();
         let retained = inventory_bytes(inventory);
         if retained > MAX_HISTORY_BYTES { return Err("initial object inventory exceeds journal retention limit".into()); }
-        let journal = EventJournal::new(SessionId::new(id).map_err(|e| e.to_string())?, contract.clone(), inventory.to_vec())
-            .map_err(|e| e.to_string())?;
+        let journal = EventJournal::new_with_attestation(
+            SessionId::new(id).map_err(|e| e.to_string())?,
+            contract.clone(),
+            inventory.to_vec(),
+            attestation.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         self.next_id = id;
         self.sessions.insert(
             id,
@@ -444,6 +464,15 @@ impl SessionManager {
             "state": "live",
             "arch": super::render::arch_json(contract.target),
             "sha1": contract.sha1.to_string(),
+            "evidence_level": attestation.evidence_level.as_str(),
+            "code_generation": attestation.code_generation.0,
+            "attestation": {
+                "evidence_level": attestation.evidence_level.as_str(),
+                "code_generation": attestation.code_generation.0,
+                "verified_bytes": attestation.verified_bytes,
+                "total_exec_bytes": attestation.total_exec_bytes,
+                "detail": attestation.detail,
+            },
             "objects": objects,
             "provenance": "Observed",
         });
@@ -893,6 +922,8 @@ pub(crate) struct StartRequest {
     pub gdb_endpoint: Option<String>,
     #[serde(default)]
     pub runtime_base: Option<String>,
+    #[serde(default)]
+    pub allow_unverified: bool,
 }
 
 #[derive(Deserialize)]

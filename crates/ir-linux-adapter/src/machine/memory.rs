@@ -33,6 +33,10 @@ impl Memory {
 
     pub fn armed(&self, pc: u64) -> bool { self.points.contains_key(&pc) }
 
+    pub fn breakpoint_addrs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.points.keys().copied()
+    }
+
     pub fn arm(&mut self, child: &Tracee, image: &Image, pc: u64, transfer_len: Option<u64>) -> Result<()> {
         if !image.executable(pc) { return Err(RuntimeError::InvalidProbe); }
         let backing = Mapping::patch_site(self.mappings(child)?, pc).ok_or(RuntimeError::InvalidProbe)?;

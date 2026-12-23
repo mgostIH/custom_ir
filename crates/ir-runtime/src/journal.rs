@@ -6,10 +6,10 @@
 use std::{collections::BTreeMap, mem::size_of_val, num::NonZeroU64, sync::Arc};
 
 use ir_protocol::{
-    CheckpointId, Completeness, Coord, Epoch, EventPayload, ImageContract, LoadedObject,
-    PartialState, Recording, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason,
-    StopReport, TargetAddr, TruncationReason, check_epoch, insert_loaded_object, validate_loaded_objects,
-    validate_position, validate_regs,
+    AttestationReport, CheckpointId, CodeGeneration, Completeness, Coord, Epoch, EventPayload,
+    EvidenceLevel, ImageContract, LoadedObject, PartialState, Recording, RuntimeError,
+    RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TruncationReason,
+    check_epoch, insert_loaded_object, validate_loaded_objects, validate_position, validate_regs,
 };
 
 macro_rules! id {
@@ -46,6 +46,8 @@ pub struct ObservedOccurrence {
     pub cursor: Cursor,
     pub epoch: Epoch,
     pub mapping: MappingGeneration,
+    pub evidence: EvidenceLevel,
+    pub code_generation: CodeGeneration,
     pub projections: Box<[RuntimeEvent]>,
 }
 
@@ -55,6 +57,8 @@ pub struct CapturedSnapshot {
     pub at: Cursor,
     pub image: Arc<ImageContract>,
     pub mapping: MappingGeneration,
+    pub evidence: EvidenceLevel,
+    pub code_generation: CodeGeneration,
     pub query: StateQuery,
     pub state: PartialState,
 }
@@ -68,11 +72,17 @@ pub struct Branch {
     pub head: Cursor,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MutationScope {
+    DataOnly,
+    Code { new_generation: CodeGeneration },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BranchCause {
     Root,
     Restore(CheckpointId),
-    Mutation(StateDelta),
+    Mutation { delta: StateDelta, scope: MutationScope },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,6 +90,8 @@ pub struct CheckpointBinding {
     pub at: Cursor,
     pub image: Arc<ImageContract>,
     pub mapping: MappingGeneration,
+    pub evidence: EvidenceLevel,
+    pub code_generation: CodeGeneration,
     pub objects: Arc<[LoadedObject]>,
 }
 
@@ -91,6 +103,8 @@ pub struct RecordingSegment {
     pub after: Cursor,
     pub through: Cursor,
     pub mapping: MappingGeneration,
+    pub evidence: EvidenceLevel,
+    pub code_generation: CodeGeneration,
     pub stop: Option<StopReport>,
     pub objects: Arc<[LoadedObject]>,
     pub completeness: Completeness,
@@ -101,6 +115,7 @@ pub struct RecordingSegment {
 #[derive(Debug)]
 pub struct EventJournal {
     image: Arc<ImageContract>,
+    attestation: AttestationReport,
     cursor: Cursor,
     mapping: MappingGeneration,
     last_mapping: MappingGeneration,
@@ -121,31 +136,58 @@ pub fn inventory_bytes(objects: &[LoadedObject]) -> usize {
 }
 
 impl EventJournal {
+    /// Fail-closed constructor (`EvidenceLevel::Unverified`). Call
+    /// [`Self::new_with_attestation`] when backend verification is available.
     pub fn new(session: SessionId, contract: ImageContract, objects: Vec<LoadedObject>) -> Result<Self, RuntimeError> {
+        Self::new_with_attestation(session, contract, objects, AttestationReport::default())
+    }
+
+    pub fn new_with_attestation(
+        session: SessionId,
+        contract: ImageContract,
+        objects: Vec<LoadedObject>,
+        attestation: AttestationReport,
+    ) -> Result<Self, RuntimeError> {
         contract.placement.validate()?;
         validate_loaded_objects(&objects)?;
+        attestation.validate()?;
         let cursor = Cursor { session, branch: BranchId::FIRST, sequence: Sequence::FIRST };
         let root = Branch { id: cursor.branch, parent: None, cause: BranchCause::Root, start: cursor, head: cursor };
         Ok(Self {
-            image: Arc::new(contract), cursor, mapping: MappingGeneration::FIRST, last_mapping: MappingGeneration::FIRST, last_epoch: Epoch(0),
+            image: Arc::new(contract), attestation, cursor, mapping: MappingGeneration::FIRST, last_mapping: MappingGeneration::FIRST, last_epoch: Epoch(0),
             branches: [(root.id, root)].into(), checkpoints: BTreeMap::new(), snapshots: BTreeMap::new(),
             occurrences: Vec::new(), segments: Vec::new(), objects: objects.into(),
         })
     }
 
     pub fn from_recording(recording: Recording) -> Result<Self, RuntimeError> {
-        let mut journal = Self::new(SessionId::FIRST, recording.contract, recording.objects)?;
+        let mut journal = Self::new_with_attestation(SessionId::FIRST, recording.contract, recording.objects, recording.attestation)?;
         journal.append(recording.events, Some(recording.stop), recording.completeness, None)?;
         Ok(journal)
     }
 
     pub fn from_events(contract: ImageContract, events: Vec<RuntimeEvent>, completeness: Completeness) -> Result<Self, RuntimeError> {
-        let mut journal = Self::new(SessionId::FIRST, contract, vec![])?;
+        Self::from_events_with_attestation(contract, AttestationReport::default(), events, completeness)
+    }
+
+    pub fn from_events_with_attestation(
+        contract: ImageContract,
+        attestation: AttestationReport,
+        events: Vec<RuntimeEvent>,
+        completeness: Completeness,
+    ) -> Result<Self, RuntimeError> {
+        let mut journal = Self::new_with_attestation(SessionId::FIRST, contract, vec![], attestation)?;
         journal.append(events, None, completeness, None)?;
         Ok(journal)
     }
 
     pub fn contract(&self) -> &ImageContract { &self.image }
+    pub fn attestation(&self) -> &AttestationReport { &self.attestation }
+    pub fn record_attestation(&mut self, report: &AttestationReport) -> Result<(), RuntimeError> {
+        report.validate()?;
+        self.attestation.merge_conservative(report);
+        Ok(())
+    }
     pub fn cursor(&self) -> Cursor { self.cursor }
     pub fn mapping(&self) -> MappingGeneration { self.mapping }
     pub fn inventory_charge(&self, objects: &[LoadedObject]) -> usize {
@@ -248,7 +290,12 @@ impl EventJournal {
                 }
             }
             self.occurrences.push(ObservedOccurrence {
-                cursor: self.cursor, epoch, mapping: self.mapping, projections: projections.into_boxed_slice(),
+                cursor: self.cursor,
+                epoch,
+                mapping: self.mapping,
+                evidence: self.attestation.evidence_level,
+                code_generation: self.attestation.code_generation,
+                projections: projections.into_boxed_slice(),
             });
         }
         self.last_epoch = epoch;
@@ -260,7 +307,18 @@ impl EventJournal {
         gap: Option<Gap>, omitted_projections: usize) {
         self.cursor = through;
         self.branches.get_mut(&through.branch).expect("active branch").head = through;
-        self.segments.push(RecordingSegment { after, through, mapping: self.mapping, stop, objects: self.objects.clone(), completeness, gap, omitted_projections });
+        self.segments.push(RecordingSegment {
+            after,
+            through,
+            mapping: self.mapping,
+            evidence: self.attestation.evidence_level,
+            code_generation: self.attestation.code_generation,
+            stop,
+            objects: self.objects.clone(),
+            completeness,
+            gap,
+            omitted_projections,
+        });
     }
 
     /// An uncertain drain or retention overrun permanently closes this history.
@@ -277,7 +335,12 @@ impl EventJournal {
         self.usable()?;
         if self.checkpoints.contains_key(&id.0) { return Err(RuntimeError::Trace("duplicate checkpoint".into())); }
         self.checkpoints.insert(id.0, CheckpointBinding {
-            at: self.cursor, image: self.image.clone(), mapping: self.mapping, objects: self.objects.clone(),
+            at: self.cursor,
+            image: self.image.clone(),
+            mapping: self.mapping,
+            evidence: self.attestation.evidence_level,
+            code_generation: self.attestation.code_generation,
+            objects: self.objects.clone(),
         });
         Ok(())
     }
@@ -300,7 +363,27 @@ impl EventJournal {
     }
 
     pub fn apply(&mut self, delta: StateDelta) -> Result<Cursor, RuntimeError> {
-        self.fork(self.cursor, self.mapping, BranchCause::Mutation(delta))
+        let current = self.attestation.clone();
+        self.apply_scoped(delta, MutationScope::DataOnly, &current)
+    }
+
+    pub fn apply_scoped(
+        &mut self,
+        delta: StateDelta,
+        scope: MutationScope,
+        attestation: &AttestationReport,
+    ) -> Result<Cursor, RuntimeError> {
+        attestation.validate()?;
+        let mut next = self.attestation.clone();
+        next.merge_conservative(attestation);
+        if let MutationScope::Code { new_generation } = scope
+            && new_generation > next.code_generation
+        {
+            next.code_generation = new_generation;
+        }
+        let cursor = self.fork(self.cursor, self.mapping, BranchCause::Mutation { delta, scope })?;
+        self.attestation = next;
+        Ok(cursor)
     }
 
     fn fork(&mut self, parent: Cursor, mapping: MappingGeneration, cause: BranchCause) -> Result<Cursor, RuntimeError> {
@@ -324,7 +407,14 @@ impl EventJournal {
         let id = self.snapshots.last_key_value().map_or(Ok(SnapshotId::FIRST), |(id, _)| id.next())?;
         self.last_epoch = state.epoch;
         self.snapshots.insert(id, CapturedSnapshot {
-            id, at: self.cursor, image: self.image.clone(), mapping: self.mapping, query, state,
+            id,
+            at: self.cursor,
+            image: self.image.clone(),
+            mapping: self.mapping,
+            evidence: self.attestation.evidence_level,
+            code_generation: self.attestation.code_generation,
+            query,
+            state,
         });
         Ok(id)
     }
@@ -353,15 +443,22 @@ impl EventJournal {
             || self.segments.binary_search_by_key(&at.sequence, |s| s.through.sequence).is_ok_and(|i| self.segments[i].through == at));
         if !on_path(seed.at) || !boundary(after) || !boundary(through) || seed.at.sequence > after.sequence
             || after.sequence >= through.sequence || seed.image != self.image || seed.state.location != TargetAddr::Module(entry)
-            || self.image.placement.module_rva(entry.addr).is_none() { return None; }
+            || self.image.placement.module_rva(entry.addr).is_none()
+            || !seed.evidence.allows_attribution()
+            || !seed.code_generation.is_initial()
+        {
+            return None;
+        }
         let intervenes = |at: Cursor| seed.at.sequence < at.sequence && at.sequence <= through.sequence && on_path(at);
         if path.iter().any(|at| {
             let b = &self.branches[&at.branch];
-            intervenes(b.start) && matches!(b.cause, BranchCause::Mutation(_))
+            intervenes(b.start) && matches!(b.cause, BranchCause::Mutation { .. })
         }) { return None; }
         let mut execution = false;
         for s in self.segments.iter().filter(|s| intervenes(s.through)) {
             if s.through.sequence <= after.sequence || s.mapping != seed.mapping || s.gap.is_some() || s.omitted_projections != 0
+                || !s.evidence.allows_attribution()
+                || !s.code_generation.is_initial()
                 || matches!(s.completeness, Completeness::Truncated(TruncationReason::EventLimit)) { return None; }
             execution = true;
         }

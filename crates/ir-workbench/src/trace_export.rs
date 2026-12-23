@@ -13,7 +13,7 @@ use ir_index::trace::{EdgeKind, Trace};
 use serde::Serialize;
 
 use arch_common::MachineTarget;
-use ir_protocol::{AddrSpan, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TransferKind};
+use ir_protocol::{AddrSpan, CodeGeneration, Completeness, Coord, EventPayload, EvidenceLevel, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TransferKind};
 
 /// Counts and branch-lineage disclosure for a successful IR trace v2 projection.
 /// Several events can be represented by a single count-bearing record; unsupported
@@ -194,10 +194,39 @@ fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
         .and_then(|trace| trace.bind_isa(contract.target.profile().isa().as_str())).map_err(RuntimeError::Trace)
 }
 
+fn require_unpatched_evidence(level: EvidenceLevel, code_generation: CodeGeneration) -> Result<(), RuntimeError> {
+    if !level.allows_attribution() {
+        return Err(RuntimeError::Trace(format!(
+            "refusing unpatched Trace v2 export: runtime evidence level is {} (requires verified_at_stop or verified_interval)",
+            level.as_str()
+        )));
+    }
+    if !code_generation.is_initial() {
+        return Err(RuntimeError::Trace(format!(
+            "refusing unpatched Trace v2 export: code generation {} is mutated (base image_sha1 is not authoritative)",
+            code_generation.0
+        )));
+    }
+    Ok(())
+}
+
 /// Preserve journal truncation and disclose projection omissions and multi-branch flattening.
 /// `branch_count` reports total source branches; `branches_flattened` is true only when
 /// more than one branch actually contributed a retained record or edge occurrence.
 pub fn to_ir_trace_v2_with_report(journal: &ir_runtime::EventJournal) -> Result<(String, TraceProjectionReport), RuntimeError> {
+    let att = journal.attestation();
+    require_unpatched_evidence(att.evidence_level, att.code_generation)?;
+    if journal.branches().values().any(|b| matches!(b.cause, ir_runtime::journal::BranchCause::Mutation { .. })) {
+        return Err(RuntimeError::Trace(
+            "refusing unpatched Trace v2 export: journal contains live mutation branch(es)".into(),
+        ));
+    }
+    for s in journal.segments() {
+        require_unpatched_evidence(s.evidence, s.code_generation)?;
+    }
+    for o in journal.occurrences() {
+        require_unpatched_evidence(o.evidence, o.code_generation)?;
+    }
     let branch_count = journal.branches().len();
     let events = journal.occurrences().iter()
         .flat_map(|o| o.projections.iter().map(|e| (o.cursor.branch, o.cursor.sequence.get(), e)));
@@ -213,6 +242,14 @@ pub fn to_ir_trace_v2_branch_with_report(
 ) -> Result<(String, TraceProjectionReport), RuntimeError> {
     let path = journal.ancestry(branch)?;
     let branches = journal.branches();
+    for limit in &path {
+        if matches!(branches[&limit.branch].cause, ir_runtime::journal::BranchCause::Mutation { .. }) {
+            return Err(RuntimeError::Trace(format!(
+                "refusing unpatched Trace v2 export: selected lineage includes mutated branch {}",
+                limit.branch.get()
+            )));
+        }
+    }
     let spans: Vec<_> = path.iter()
         .map(|limit| (limit.branch, limit.session, branches[&limit.branch].start.sequence, limit.sequence))
         .collect();
@@ -222,6 +259,20 @@ pub fn to_ir_trace_v2_branch_with_report(
             at.session == session && start <= at.sequence && at.sequence <= limit
         })
     };
+    let mut saw_segment = false;
+    for s in journal.segments().iter().filter(|s| on_path(s.through)) {
+        saw_segment = true;
+        require_unpatched_evidence(s.evidence, s.code_generation)?;
+    }
+    let mut saw_occ = false;
+    for o in journal.occurrences().iter().filter(|o| on_path(o.cursor)) {
+        saw_occ = true;
+        require_unpatched_evidence(o.evidence, o.code_generation)?;
+    }
+    if !saw_segment && !saw_occ {
+        let att = journal.attestation();
+        require_unpatched_evidence(att.evidence_level, att.code_generation)?;
+    }
     let completeness = journal.segments().iter()
         .filter(|s| on_path(s.through))
         .map(|s| s.completeness)
@@ -236,6 +287,8 @@ pub fn to_ir_trace_v2_branch_with_report(
 }
 
 fn recording_text(recording: &Recording) -> Result<String, RuntimeError> {
+    recording.attestation.validate()?;
+    require_unpatched_evidence(recording.attestation.evidence_level, recording.attestation.code_generation)?;
     let events = recording.events.iter().map(|e| (ir_runtime::journal::BranchId::FIRST, e.epoch.0, e));
     serialize(&recording.contract, events, recording.completeness, 1, None).map(|(text, _)| text)
 }
@@ -254,11 +307,11 @@ pub fn to_ir_trace_v2(recording: &Recording) -> Result<Trace, RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_protocol::{AccessKind, Epoch, ImageDigest, MemoryMap, PartialState, Placement, ProbeId, RuntimeEvent, StopReason, StopReport, TruncationReason};
+    use ir_protocol::{AccessKind, AttestationReport, Epoch, ImageDigest, MemoryMap, PartialState, Placement, ProbeId, RuntimeEvent, StopReason, StopReport, TruncationReason};
 
     fn recording(contract: &ImageContract, events: &[RuntimeEvent]) -> Recording {
         let stop = StopReport { location: events[0].payload.location(), epoch: Epoch(99), reason: StopReason::Exited(0), steps: 1 };
-        Recording::new(contract.clone(), events.to_vec(), stop, TruncationReason::EventLimit)
+        Recording::with_attestation(contract.clone(), AttestationReport::verified_interval(0), vec![], events.to_vec(), stop, TruncationReason::EventLimit)
     }
 
     fn export(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<Trace, RuntimeError> {
@@ -306,7 +359,7 @@ mod tests {
             stop_location: location, watched: AddrSpan { start: 0x5030, len: 8 }, trigger: AccessKind::ReadWrite, delta: None,
         } };
         let stop = StopReport { location, epoch: Epoch(2), reason: StopReason::StepLimit, steps: 1 };
-        let recording = Recording::new(contract, vec![event], stop, TruncationReason::EventLimit);
+        let recording = Recording::with_attestation(contract, AttestationReport::verified_interval(0), vec![], vec![event], stop, TruncationReason::EventLimit);
         let text = to_ir_trace_v2_json(&recording).expect("export");
         let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(doc["truncated"], true);
@@ -391,7 +444,7 @@ mod tests {
 mod journal_tests {
     use super::*;
     use ir_core::ast::Width;
-    use ir_protocol::{Epoch, ImageDigest, Placement, StopReport, StopReason, TruncationReason, WriteDelta};
+    use ir_protocol::{AttestationReport, Epoch, ImageDigest, Placement, StopReport, StopReason, TruncationReason, WriteDelta};
     use ir_runtime::EventJournal;
 
     const SITE: Coord = Coord { context: 0, addr: 0x1010 };
@@ -427,7 +480,7 @@ mod journal_tests {
                 delta: Some(WriteDelta { old_bytes: vec![0x42], new_bytes: vec![0x93] }) }),
             stop(6),
         ];
-        let journal = EventJournal::from_events(contract.clone(), events.clone(), Completeness::Complete).expect("journal");
+        let journal = EventJournal::from_events_with_attestation(contract.clone(), AttestationReport::verified_interval(0), events.clone(), Completeness::Complete).expect("journal");
         let (text, report) = to_ir_trace_v2_with_report(&journal).expect("projection");
         assert_eq!(report, TraceProjectionReport {
             input_events: 8, projected_records: 3, dropped_events: 4,
@@ -439,7 +492,7 @@ mod journal_tests {
         assert_eq!(records.last().expect("aggregated edge")["count"], 2);
         assert_eq!(journal.contract(), &contract);
         assert!(journal.events().eq(&events));
-        let recording = Recording::new(contract, events, StopReport {
+        let recording = Recording::with_attestation(contract, AttestationReport::verified_interval(0), vec![], events, StopReport {
             location: SITE.into(), epoch: Epoch(6), reason: StopReason::Exited(0), steps: 6,
         }, TruncationReason::EventLimit);
         assert_eq!(text, to_ir_trace_v2_json(&recording).expect("existing exporter"));
@@ -448,7 +501,7 @@ mod journal_tests {
     #[test]
     fn projection_preserves_both_recording_truncation_reasons() {
         for reason in [TruncationReason::StepLimit, TruncationReason::EventLimit] {
-            let recording = Recording::new(contract(), vec![], StopReport {
+            let recording = Recording::with_attestation(contract(), AttestationReport::verified_interval(0), vec![], vec![], StopReport {
                 location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6,
             }, reason);
             let expected = to_ir_trace_v2_json(&recording).expect("direct projection");
@@ -463,7 +516,7 @@ mod journal_tests {
 
     #[test]
     fn multi_branch_journal_discloses_flattening_and_supports_branch_selection() {
-        let mut journal = EventJournal::new(ir_runtime::journal::SessionId::FIRST, contract(), vec![]).expect("journal");
+        let mut journal = EventJournal::new_with_attestation(ir_runtime::journal::SessionId::FIRST, contract(), vec![], AttestationReport::verified_interval(0)).expect("journal");
         let root_branch = journal.cursor().branch;
         let hit = |epoch| event(epoch, 1, EventPayload::Hit { coord: SITE, regs: BTreeMap::new() });
         let sibling_transfer = event(2, 1, EventPayload::Transfer {

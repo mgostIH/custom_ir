@@ -7,7 +7,7 @@ fn contract() -> ImageContract {
         static_base: 0x1000, runtime_base: 0x2000, mapping_spans: vec![AddrSpan { start: 0x2010, len: 0x20 }],
     } }
 }
-fn journal() -> EventJournal { EventJournal::new(SessionId::FIRST, contract(), vec![]).expect("journal") }
+fn journal() -> EventJournal { EventJournal::new_with_attestation(SessionId::FIRST, contract(), vec![], ir_protocol::AttestationReport::verified_interval(0)).expect("journal") }
 fn object() -> LoadedObject {
     LoadedObject { id: ObjectId(1), digest: ImageDigest([7; 20]), runtime_base: 0x4000,
         spans: vec![AddrSpan { start: 0x4000, len: 16 }], name: Some("fixture".into()) }
@@ -170,7 +170,7 @@ fn entry_seed_rejects_late_even_after_eventless_run_and_rejects_interventions() 
                 let mut delta = StateDelta::default();
                 delta.inputs.insert(0, 0x201);
                 let at = j.apply(delta.clone()).expect("apply");
-                assert_eq!(j.branches()[&at.branch].cause, BranchCause::Mutation(delta));
+                assert_eq!(j.branches()[&at.branch].cause, BranchCause::Mutation { delta, scope: MutationScope::DataOnly });
             }
             1 => j.close_gap(Gap::Transport, None),
             2 => j.append(vec![event(2, 0, EventPayload::ObjectMapped { object: object() })], None, Completeness::Complete, None).expect("mapping"),

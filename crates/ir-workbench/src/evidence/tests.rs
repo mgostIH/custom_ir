@@ -15,7 +15,7 @@ fn fixture() -> (AdmittedImage, EventJournal) {
     let c = ImageContract { target: image.target(), sha1: image.digest().parse().expect("digest"), placement: Placement {
         static_base: SITE.addr, runtime_base: SITE.addr, mapping_spans: vec![AddrSpan { start: SITE.addr, len: 0x20 }],
     } };
-    (image, EventJournal::new(SessionId::FIRST, c, vec![]).expect("journal"))
+    (image, EventJournal::new_with_attestation(SessionId::FIRST, c, vec![], ir_protocol::AttestationReport::verified_interval(0x20)).expect("journal"))
 }
 fn row(probe: u64, dst: TargetAddr, owner: Option<Coord>, kind: TransferKind) -> RuntimeEvent {
     RuntimeEvent { probe_id: ProbeId(probe), epoch: Epoch(5), payload: EventPayload::Transfer { src: SITE, dst, kind,
@@ -90,7 +90,7 @@ fn excluded_kinds_missing_owner_and_non_call_instruction_stay_visible() {
         Exclusion::IndirectJump, Exclusion::CallSample, Exclusion::UnauthenticatedSource]);
     let mut wrong = j.contract().clone();
     wrong.placement.mapping_spans[0].len -= 1;
-    let wrong = EventJournal::from_events(wrong, vec![], Completeness::Complete).expect("valid other placement");
+    let wrong = EventJournal::from_events_with_attestation(wrong, ir_protocol::AttestationReport::verified_interval(0x20), vec![], Completeness::Complete).expect("valid other placement");
     assert!(matches!(propose(select(&wrong, Default::default()).expect("path"), &image), Err(EvidenceError::ImageMismatch)));
 }
 

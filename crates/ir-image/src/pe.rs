@@ -156,6 +156,8 @@ pub struct Executable {
     relocations: usize,
     /// File-backed, aligned DIR64 words in immutable non-executable sections.
     table_fixups: Vec<Rva>,
+    /// All validated DIR64 relocation RVAs across mapped sections (for runtime attestation).
+    dir64_rvas: Vec<Rva>,
     config_slots: usize,
     pub guard_dispatch: Option<u64>,
 }
@@ -197,7 +199,7 @@ impl Executable {
             functions: Default::default(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_slots: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
-            readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
+            readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), dir64_rvas: Vec::new(), config_slots: 0,
             guard_dispatch: None,
             decoded_code: Default::default(),
             initial_data: Vec::new(),
@@ -759,8 +761,38 @@ struct Imports {
 }
 
 impl Executable {
+    /// File offsets, zero-padded original 8-byte LE words, and file-backed byte
+    /// lengths (`1..=8`) of validated DIR64 relocation slots overlapping
+    /// `[static_va, static_va + len)`, including slots straddling zero-fill.
+    pub fn dir64_relocs_in(&self, static_va: u64, len: u64) -> Vec<(u64, u64, u8)> {
+        let Some(end_va) = static_va.checked_add(len) else { return Vec::new(); };
+        let mut relocs = Vec::new();
+        for &rva in &self.dir64_rvas {
+            let slot_va = at(self.base, rva).pc;
+            let Some(slot_end) = slot_va.checked_add(8) else { continue; };
+            if slot_va >= end_va || slot_end <= static_va {
+                continue;
+            }
+            if let Some(sec) = self.section(rva) {
+                let delta = rva.0.saturating_sub(sec.start.0);
+                if delta < sec.backed {
+                    let mut word = [0u8; 8];
+                    let backed_avail = (sec.backed - delta).min(8) as usize;
+                    let src_start = delta as usize;
+                    word[..backed_avail].copy_from_slice(&sec.bytes[src_start..src_start + backed_avail]);
+                    let orig_word = u64::from_le_bytes(word);
+                    relocs.push((u64::from(sec.offset) + u64::from(delta), orig_word, backed_avail as u8));
+                }
+            }
+        }
+        relocs.sort_unstable();
+        relocs.dedup();
+        relocs
+    }
+
     fn finish(&mut self, dirs: &[Option<Span>; 16], entry: Rva, fixups: BTreeMap<Rva, Rva>, size: u32, rebased: bool) -> Result<(), String> {
         self.relocations = fixups.len();
+        self.dir64_rvas = fixups.keys().copied().collect();
         let mut metadata = Metadata {
             image: self, fixups: &fixups,
             spans: dirs.iter().enumerate().filter(|(i, _)| *i != IAT).filter_map(|(_, &span)| span)

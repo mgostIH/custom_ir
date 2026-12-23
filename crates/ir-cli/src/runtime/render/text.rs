@@ -212,6 +212,7 @@ impl Context<'_> {
             BoundaryKind::StepLimit => f.write_str("step limit"),
             BoundaryKind::Exited(code) => write!(f, "exit {code}"),
             BoundaryKind::ProbeHit(id) => write!(f, "hit probe {}", id.0),
+            BoundaryKind::Interrupted => f.write_str("interrupted"),
         })
     }
 

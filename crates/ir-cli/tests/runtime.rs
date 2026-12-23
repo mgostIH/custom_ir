@@ -397,7 +397,7 @@ fn hardware_filters_do_not_assert_exact_operations_and_slices_are_unique() {
     let stop = wire.run(RunUntil::Exit).expect("observe");
     let events = wire.drain_events().expect("drain");
     assert!(events.iter().any(|e| matches!(e.payload, EventPayload::WatchHit { watched, trigger: AccessKind::ReadWrite, delta: None, .. } if watched == span)));
-    let recording = ir_protocol::Recording::new(wire.contract().clone(), events, stop, ir_protocol::TruncationReason::EventLimit);
+    let recording = ir_protocol::Recording::with_attestation(wire.contract().clone(), wire.attestation(), vec![], events, stop, ir_protocol::TruncationReason::EventLimit);
     let trace = ir_workbench::to_ir_trace_v2(&recording).expect("multiple distinct captures");
     assert_eq!(trace.snapshots.len(), 2);
     assert!(trace.mem_ranges.is_empty());

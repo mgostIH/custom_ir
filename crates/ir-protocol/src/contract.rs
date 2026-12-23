@@ -48,6 +48,217 @@ pub struct ImageDigest(pub [u8; 20]);
 
 /// Maximum retained loaded-object descriptors per session or recording.
 pub const MAX_LOADED_OBJECTS: usize = 4096;
+/// Maximum threads returned by a bounded thread enumeration.
+pub const MAX_THREADS: usize = 256;
+/// Maximum UTF-8 byte length of a backend thread identifier.
+pub const MAX_THREAD_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of an attestation diagnostic string.
+pub const MAX_ATTESTATION_DETAIL_BYTES: usize = 4096;
+
+/// Ordered runtime byte-correspondence evidence tier.
+///
+/// The ordering is strictly monotonic from least trusted (`Diverged`) to most
+/// trusted (`VerifiedInterval`), so [`EvidenceLevel::meet`] (`min`) is
+/// conservative and absorbing on `Diverged`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum EvidenceLevel {
+    /// A runtime mismatch or uncertain partial write invalidated trust.
+    Diverged,
+    /// No reliable byte correspondence was established (free interactive tinkering).
+    #[default]
+    Unverified,
+    /// Endpoint/header sample matched expected bytes; unverified interior bytes remain.
+    Sampled,
+    /// Exact required spans matched expected bytes at a stop boundary.
+    VerifiedAtStop,
+    /// Backend guarantees required bytes remained immutable across the interval.
+    VerifiedInterval,
+}
+
+impl EvidenceLevel {
+    /// Conservative lattice meet: never upgrades trust and absorbs `Diverged`.
+    pub const fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Diverged, _) | (_, Self::Diverged) => Self::Diverged,
+            (Self::Unverified, _) | (_, Self::Unverified) => Self::Unverified,
+            (Self::Sampled, _) | (_, Self::Sampled) => Self::Sampled,
+            (Self::VerifiedAtStop, _) | (_, Self::VerifiedAtStop) => Self::VerifiedAtStop,
+            (Self::VerifiedInterval, Self::VerifiedInterval) => Self::VerifiedInterval,
+        }
+    }
+
+    /// True only when required bytes were fully verified (`VerifiedAtStop` or `VerifiedInterval`).
+    pub const fn allows_attribution(self) -> bool {
+        matches!(self, Self::VerifiedAtStop | Self::VerifiedInterval)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Diverged => "diverged",
+            Self::Unverified => "unverified",
+            Self::Sampled => "sampled",
+            Self::VerifiedAtStop => "verified_at_stop",
+            Self::VerifiedInterval => "verified_interval",
+        }
+    }
+}
+
+/// Monotonic executable-code revision counter parallel to `MappingGeneration`.
+/// Zero denotes the unmodified startup base image.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CodeGeneration(pub u64);
+
+impl CodeGeneration {
+    pub const INITIAL: Self = Self(0);
+
+    pub const fn is_initial(self) -> bool { self.0 == 0 }
+
+    pub fn next(self) -> Result<Self, RuntimeError> {
+        self.0.checked_add(1).map(Self).ok_or(RuntimeError::IdExhausted)
+    }
+}
+
+/// Explicit attestation and code-revision state reported by a runtime backend.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AttestationReport {
+    pub evidence_level: EvidenceLevel,
+    pub code_generation: CodeGeneration,
+    pub verified_bytes: u64,
+    pub total_exec_bytes: u64,
+    pub detail: Option<String>,
+}
+
+/// Truncate an attestation diagnostic cleanly to `MAX_ATTESTATION_DETAIL_BYTES`
+/// on a UTF-8 character boundary.
+pub fn truncate_attestation_detail(mut text: String) -> String {
+    if text.len() <= MAX_ATTESTATION_DETAIL_BYTES {
+        return text;
+    }
+    let mut end = MAX_ATTESTATION_DETAIL_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+impl AttestationReport {
+    pub fn verified_interval(total_exec_bytes: u64) -> Self {
+        Self {
+            evidence_level: EvidenceLevel::VerifiedInterval,
+            code_generation: CodeGeneration::INITIAL,
+            verified_bytes: total_exec_bytes,
+            total_exec_bytes,
+            detail: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        if self.detail.as_ref().is_some_and(|s| s.len() > MAX_ATTESTATION_DETAIL_BYTES) {
+            return Err(RuntimeError::FrameTooLarge(self.detail.as_ref().map_or(0, |s| s.len() as u64)));
+        }
+        if self.verified_bytes > self.total_exec_bytes {
+            return Err(RuntimeError::Protocol(crate::ProtocolError::InvalidValue));
+        }
+        match self.evidence_level {
+            EvidenceLevel::Diverged if self.verified_bytes != 0 => {
+                return Err(RuntimeError::Protocol(crate::ProtocolError::InvalidValue));
+            }
+            EvidenceLevel::VerifiedAtStop | EvidenceLevel::VerifiedInterval
+                if self.verified_bytes != self.total_exec_bytes =>
+            {
+                return Err(RuntimeError::Protocol(crate::ProtocolError::InvalidValue));
+            }
+            EvidenceLevel::Sampled
+                if self.total_exec_bytes == 0 || self.verified_bytes >= self.total_exec_bytes =>
+            {
+                return Err(RuntimeError::Protocol(crate::ProtocolError::InvalidValue));
+            }
+            EvidenceLevel::Diverged
+            | EvidenceLevel::Unverified
+            | EvidenceLevel::Sampled
+            | EvidenceLevel::VerifiedAtStop
+            | EvidenceLevel::VerifiedInterval => {}
+        }
+        Ok(())
+    }
+
+    /// Combine with a newer observation without ever upgrading `evidence_level`
+    /// or rewinding `code_generation`.
+    pub fn merge_conservative(&mut self, other: &Self) {
+        let prev = self.evidence_level;
+        if other.code_generation > self.code_generation {
+            self.code_generation = other.code_generation;
+        }
+        // Incompatible nonzero total executable byte counts invalidate combined trust.
+        if self.total_exec_bytes != 0
+            && other.total_exec_bytes != 0
+            && self.total_exec_bytes != other.total_exec_bytes
+        {
+            self.evidence_level = EvidenceLevel::Diverged;
+            self.verified_bytes = 0;
+            self.total_exec_bytes = self.total_exec_bytes.max(other.total_exec_bytes);
+            self.detail = Some(truncate_attestation_detail(
+                other.detail.clone().unwrap_or_else(|| "incompatible total_exec_bytes across attestation reports".into()),
+            ));
+            return;
+        }
+        let next_total = if other.total_exec_bytes != 0 {
+            other.total_exec_bytes
+        } else {
+            self.total_exec_bytes
+        };
+        let mut next_level = prev.meet(other.evidence_level);
+        let mut next_verified = if next_level == EvidenceLevel::Diverged {
+            0
+        } else {
+            self.verified_bytes.min(other.verified_bytes)
+        };
+        if next_level.allows_attribution() && next_verified < next_total {
+            next_level = if next_total > 0 { EvidenceLevel::Sampled } else { EvidenceLevel::Unverified };
+        }
+        if next_level == EvidenceLevel::Diverged {
+            next_verified = 0;
+        }
+        self.evidence_level = next_level;
+        self.verified_bytes = next_verified;
+        self.total_exec_bytes = next_total;
+        if other.evidence_level == EvidenceLevel::Diverged || next_level < prev {
+            let msg = other.detail.clone().unwrap_or_else(|| {
+                format!(
+                    "evidence downgraded from {} to {}",
+                    prev.as_str(),
+                    next_level.as_str()
+                )
+            });
+            self.detail = Some(truncate_attestation_detail(msg));
+        } else if self.detail.is_none() {
+            self.detail = other.detail.clone().map(truncate_attestation_detail);
+        }
+    }
+}
+
+/// Validate a backend thread identifier (nonempty, bounded, no ASCII control bytes).
+pub fn validate_thread_id(id: &str) -> Result<(), RuntimeError> {
+    if id.is_empty() || id.len() > MAX_THREAD_ID_BYTES || id.bytes().any(|b| b.is_ascii_control()) {
+        return Err(RuntimeError::Protocol(crate::ProtocolError::InvalidValue));
+    }
+    Ok(())
+}
+
+/// Bounded descriptor for a live thread exposed by multi-threaded backends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadInfo {
+    pub id: String,
+    pub current: bool,
+    pub location: Option<TargetAddr>,
+}
+
+impl ThreadInfo {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        validate_thread_id(&self.id)
+    }
+}
 
 /// Adapter-assigned identifier for a runtime-loaded executable object.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

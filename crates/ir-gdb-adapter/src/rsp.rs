@@ -40,6 +40,7 @@ pub struct RspClient {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     no_ack: bool,
+    desynced: bool,
     pub current_thread: Option<String>,
     pub features: StubFeatures,
 }
@@ -193,6 +194,22 @@ fn parse_error_reply(text: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReadMemError {
+    /// The stub answered synchronously with an RSP error reply (`E..`).
+    StubError(String),
+    /// Transport timeout, EOF, or malformed framing; stream sync may be lost.
+    Transport(String),
+}
+
+impl std::fmt::Display for ReadMemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StubError(s) | Self::Transport(s) => f.write_str(s),
+        }
+    }
+}
+
 impl RspClient {
     pub fn connect(addr: &str, timeout: Duration) -> Result<Self, String> {
         let addrs: Vec<_> = addr
@@ -231,6 +248,7 @@ impl RspClient {
             reader: BufReader::new(stream),
             writer,
             no_ack: false,
+            desynced: false,
             current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
@@ -256,6 +274,7 @@ impl RspClient {
             reader: BufReader::new(stream),
             writer,
             no_ack: false,
+            desynced: false,
             current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
@@ -290,31 +309,42 @@ impl RspClient {
                 feats.swbreak = true;
             }
         }
-        if feats.no_ack
-            && let Ok(ack_res) = self.query("QStartNoAckMode")
-            && ack_res == "OK"
-        {
-            self.no_ack = true;
-        }
-        if let Ok(vcont) = self.query("vCont?")
-            && let Some(rest) = vcont.strip_prefix("vCont")
-        {
-            for tok in rest.split(';').filter(|t| !t.is_empty()) {
-                match tok {
-                    "s" => feats.vcont_step = true,
-                    "S" => feats.vcont_step_tid = true,
-                    "c" => feats.vcont_cont = true,
-                    "C" => feats.vcont_cont_tid = true,
-                    _ => {}
-                }
+        if feats.no_ack {
+            match self.query("QStartNoAckMode") {
+                Ok(ack_res) if ack_res == "OK" => self.no_ack = true,
+                Ok(_) => {}
+                Err(e) if self.desynced => return Err(e),
+                Err(_) => {}
             }
         }
+        match self.query("vCont?") {
+            Ok(vcont) => {
+                if let Some(rest) = vcont.strip_prefix("vCont") {
+                    for tok in rest.split(';').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "s" => feats.vcont_step = true,
+                            "S" => feats.vcont_step_tid = true,
+                            "c" => feats.vcont_cont = true,
+                            "C" => feats.vcont_cont_tid = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Err(e) if self.desynced => return Err(e),
+            Err(_) => {}
+        }
         self.features = feats;
-        if let Ok(qc) = self.query("qC")
-            && let Some(tid) = qc.strip_prefix("QC")
-            && !tid.is_empty()
-        {
-            self.current_thread = Some(tid.to_string());
+        match self.query("qC") {
+            Ok(qc) => {
+                if let Some(tid) = qc.strip_prefix("QC")
+                    && !tid.is_empty()
+                {
+                    self.current_thread = Some(tid.to_string());
+                }
+            }
+            Err(e) if self.desynced => return Err(e),
+            Err(_) => {}
         }
         Ok(())
     }
@@ -345,7 +375,22 @@ impl RspClient {
         Ok(())
     }
 
+    pub fn is_desynced(&self) -> bool {
+        self.desynced
+    }
+
     fn send_raw(&mut self, payload: &[u8]) -> Result<(), String> {
+        if self.desynced {
+            return Err("RSP stream is desynchronized or closed".into());
+        }
+        let res = self.send_raw_inner(payload);
+        if res.is_err() {
+            self.desynced = true;
+        }
+        res
+    }
+
+    fn send_raw_inner(&mut self, payload: &[u8]) -> Result<(), String> {
         let frame = frame_packet(payload);
         for _ in 0..MAX_RETRIES {
             self.writer
@@ -379,6 +424,17 @@ impl RspClient {
     }
 
     fn recv_raw(&mut self) -> Result<Vec<u8>, String> {
+        if self.desynced {
+            return Err("RSP stream is desynchronized or closed".into());
+        }
+        let res = self.recv_raw_inner();
+        if res.is_err() {
+            self.desynced = true;
+        }
+        res
+    }
+
+    fn recv_raw_inner(&mut self) -> Result<Vec<u8>, String> {
         for _ in 0..MAX_RETRIES {
             // Skip stray acks/newlines/notifications before packet start '$'.
             loop {
@@ -517,6 +573,10 @@ impl RspClient {
     }
 
     pub fn read_memory(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        self.read_memory_classified(addr, len).map_err(|e| e.to_string())
+    }
+
+    pub fn read_memory_classified(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, ReadMemError> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -529,16 +589,21 @@ impl RspClient {
         while remaining > 0 {
             let take = remaining.min(chunk_size);
             let cmd = format!("m{cur:x},{take:x}");
-            let reply = self.query_checked(&cmd)?;
-            let bytes = hex_decode(&reply)?;
+            let reply = self.query(&cmd).map_err(ReadMemError::Transport)?;
+            if let Some(err) = parse_error_reply(&reply) {
+                return Err(ReadMemError::StubError(format!("{cmd}: {err}")));
+            }
+            let bytes = hex_decode(&reply).map_err(ReadMemError::Transport)?;
             if bytes.len() != take {
-                return Err(format!(
+                return Err(ReadMemError::Transport(format!(
                     "short memory read at {cur:#x}: expected {take} bytes, got {}",
                     bytes.len()
-                ));
+                )));
             }
             out.extend_from_slice(&bytes);
-            cur = cur.checked_add(take as u64).ok_or("memory address overflow")?;
+            cur = cur
+                .checked_add(take as u64)
+                .ok_or_else(|| ReadMemError::Transport("memory address overflow".into()))?;
             remaining -= take;
         }
         Ok(out)
@@ -617,6 +682,7 @@ impl RspClient {
             }
             return Ok(parsed);
         }
+        self.desynced = true;
         Err("exceeded maximum console output packets waiting for RSP stop reply".into())
     }
 
@@ -733,6 +799,13 @@ impl RspClient {
         let _ = self.set_timeout(Duration::from_millis(500));
         let _ = self.send_raw(b"k");
         Ok(())
+    }
+
+    /// Close the RSP socket immediately without transmitting another packet
+    /// (used after transport timeout/desynchronization).
+    pub fn abort_close(&mut self) {
+        self.desynced = true;
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
     }
 }
 

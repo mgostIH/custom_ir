@@ -1,4 +1,4 @@
-//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v6 on stdio.
+//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v7 on stdio.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -11,7 +11,7 @@ use std::{
 
 use ir_gdb_adapter::{
     AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient,
-    attest::{attest_remote_bytes, read_and_sha1},
+    attest::{RelocSpec, attest_remote_bytes_with_relocs, read_and_sha1},
     xml::fetch_target_xml,
 };
 use ir_protocol::{
@@ -21,7 +21,9 @@ use ir_protocol::{
 
 const USAGE: &str = "\
 Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VADDR:LEN [...]
-                      [--map-span VADDR:LEN ...]
+                      [--map-span VADDR:LEN ...] [--probe-span VADDR:LEN ...]
+                      [--reloc-dir64-off OFF[:ORIG_WORD_HEX:BACKED_LEN][,...]]
+                      [--allow-unverified]
                       [--isa x86_64|mips|gba] [--abi sysv|win64|o32|aapcs]
                       [--format elf|pe|n64|gba|raw] [--static-base HEX] [--runtime-base HEX]
                       [--expect-sha1 HEX] [--timeout-ms N] [--max-events N]
@@ -69,6 +71,9 @@ fn run() -> Result<(), String> {
     let mut close_mode = CloseMode::Detach;
     let mut spans = Vec::new();
     let mut map_spans = Vec::new();
+    let mut probe_spans = Vec::new();
+    let mut reloc_specs = Vec::new();
+    let mut allow_unverified = false;
 
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -82,6 +87,29 @@ fn run() -> Result<(), String> {
             "--image" => image = Some(PathBuf::from(next()?)),
             "--exec-span" => spans.push(parse_span(&next()?)?),
             "--map-span" => map_spans.push(parse_map_span(&next()?)?),
+            "--probe-span" => probe_spans.push(parse_map_span(&next()?)?),
+            "--reloc-dir64-off" => {
+                for tok in next()?.split(',').filter(|s| !s.is_empty()) {
+                    let mut parts = tok.split(':');
+                    let off_s = parts.next().ok_or("empty --reloc-dir64-off entry")?;
+                    let file_offset = parse_u64(off_s, "reloc-dir64-off")?;
+                    let orig_word = match (parts.next(), parts.next(), parts.next()) {
+                        (None, None, None) => None,
+                        (Some(word_s), Some(len_s), None) => {
+                            let word = parse_u64(word_s, "reloc-dir64-word")?;
+                            let backed = len_s
+                                .parse::<u8>()
+                                .ok()
+                                .filter(|&n| (1..=8).contains(&n))
+                                .ok_or_else(|| format!("invalid reloc backed_len {len_s:?}; expected 1..=8"))?;
+                            Some((word, backed))
+                        }
+                        _ => return Err(format!("invalid --reloc-dir64-off entry {tok:?}; expected OFF or OFF:WORD:BACKED_LEN")),
+                    };
+                    reloc_specs.push(RelocSpec { file_offset, orig_word });
+                }
+            }
+            "--allow-unverified" => allow_unverified = true,
             "--isa" => {
                 isa = match next()?.as_str() {
                     "x86_64" | "x86" => Isa::X86_64,
@@ -169,8 +197,10 @@ fn run() -> Result<(), String> {
         base_layout
     };
 
-    // Mandatory remote executable-byte attestation against the exact SHA-1-checked buffer BEFORE IRPB Hello.
-    let remote = attest_remote_bytes(
+    // Remote executable-byte attestation against the exact SHA-1-checked buffer BEFORE IRPB Hello.
+    reloc_specs.sort_by_key(|r| (r.file_offset, r.orig_word));
+    reloc_specs.dedup();
+    let remote = attest_remote_bytes_with_relocs(
         &mut client,
         &image_bytes,
         &image,
@@ -179,7 +209,14 @@ fn run() -> Result<(), String> {
         runtime_base,
         &spans,
         &map_spans,
+        &reloc_specs,
+        allow_unverified,
     )?;
+    let slide = remote.placement.runtime_base.wrapping_sub(static_base);
+    let probe_spans_runtime = probe_spans
+        .into_iter()
+        .map(|s| AddrSpan::new(s.start.wrapping_add(slide), s.len).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
     let contract = ImageContract {
         target,
         sha1,
@@ -189,8 +226,11 @@ fn run() -> Result<(), String> {
         client,
         GdbConfig {
             contract,
+            attestation: remote.attestation,
             objects: remote.objects,
             exec_spans: remote.exec_spans_runtime,
+            probe_spans: probe_spans_runtime,
+            reverify_spans: remote.reverify_spans,
             layout,
             max_events,
             close_mode,

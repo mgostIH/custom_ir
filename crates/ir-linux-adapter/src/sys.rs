@@ -43,6 +43,7 @@ fn prctl(option: libc::c_int, value: libc::c_ulong) -> io::Result<()> {
 
 pub enum Stop {
     Signal { signal: i32, code: i32 },
+    ExitEvent,
     Exited(i32),
     Killed(i32),
     Unsupported,
@@ -198,7 +199,7 @@ impl Tracee {
             return Err(io::Error::other("missing initial exec stop"));
         }
         let options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK
-            | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC;
+            | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACEEXIT;
         child.command(libc::PTRACE_SETOPTIONS, 0, options as u64)?;
         Ok((child, input, output))
     }
@@ -235,6 +236,9 @@ impl Tracee {
         let status = self.wait(true)?;
         if libc::WIFEXITED(status) { return Ok(Stop::Exited(libc::WEXITSTATUS(status))); }
         if libc::WIFSIGNALED(status) { return Ok(Stop::Killed(libc::WTERMSIG(status))); }
+        if libc::WIFSTOPPED(status) && (status >> 16) == libc::PTRACE_EVENT_EXIT {
+            return Ok(Stop::ExitEvent);
+        }
         if !libc::WIFSTOPPED(status) || status >> 16 != 0 { return Ok(Stop::Unsupported); }
         // SAFETY: GETSIGINFO writes exactly one siginfo_t; only inspect it on success.
         unsafe {
