@@ -39,7 +39,7 @@ pub mod elf;
 pub mod n64;
 pub mod pe;
 mod view;
-pub use view::{LoadedExecutable, NumericView, ReadonlyPurpose, Span, StaticDispatchView, foldable_rom, guard_instruction};
+pub use view::{ImageSpan, LoadedExecutable, NumericView, ReadonlyPurpose, Span, SpanScope, StaticDispatchView, foldable_rom, guard_instruction};
 use view::{ReadView, reject_unverified};
 
 pub enum ImageSource<'a> {

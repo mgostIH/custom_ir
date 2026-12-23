@@ -198,11 +198,11 @@ pub(super) fn query_function(name: &str) -> Value {
 pub(super) fn query_index(name: &str) -> Value {
     tool(name, "Run a read-only index query; --call-paths takes FROM and TO separated by a newline. \
         Filter callees with include_local, indirect sites with open_only/slot/vptr (signed byte hex offsets) and limit/result_offset, \
-        --xrefs with exact_only, --field-search with width/reads_only/writes_only/evidence/limit/result_offset, \
+        --xrefs with exact_only, --refs-from with preview (startup-bound image only), --field-search with width/reads_only/writes_only/evidence/limit/result_offset, \
         --table-entries with limit/result_offset/witness_limit, and call paths or transitive effects with max_depth. \
         Global queries accept include_possible, selector_breakdown, reads_only or writes_only, and offset.",
         json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string(), "format": text_format(),
-            "include_local":boolean(),"open_only":boolean(),"exact_only":boolean(),
+            "include_local":boolean(),"open_only":boolean(),"exact_only":boolean(),"preview":boolean(),
             "max_depth":{"type":"integer","minimum":0},
             "include_possible":boolean(),"selector_breakdown":boolean(),"reads_only":boolean(),"writes_only":boolean(),
             "offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
@@ -257,6 +257,22 @@ pub(super) fn read_image_bytes(name: &str) -> Value {
     tool(name, "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
         json!({"address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
             "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"])
+}
+
+pub(super) fn search_image(name: &str) -> Value {
+    tool(name, "Search concrete mapped spans of the startup-bound guest image for text (expanding suffix hits to containing literals), raw hex bytes, or ABI-aware pointer candidates. Correlates with the startup index when bound; never reads a request-supplied path.",
+        json!({
+            "text": string(),
+            "bytes": string(),
+            "pointer": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
+            "encoding": {"type": "string", "enum": ["all", "utf8", "utf16le", "utf16be"]},
+            "ignore_case": boolean(),
+            "scope": {"type": "string", "enum": ["readonly", "initial"]},
+            "referenced": boolean(),
+            "limit": {"type": "integer", "minimum": 0},
+            "result_offset": {"type": "integer", "minimum": 0},
+            "format": text_format()
+        }), &[])
 }
 
 pub(super) fn eval_function(name: &str) -> Value {

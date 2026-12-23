@@ -47,18 +47,23 @@ pub(super) fn preview(bytes: &[u8], limit: usize) -> Value {
     let prefix = &bytes[..bytes.len().min(limit)];
     let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
     let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
-    let nul = prefix.iter().position(|&b| b == 0);
-    let utf8 = match nul {
-        Some(end) => std::str::from_utf8(&prefix[..end]).ok().filter(|s| safe(s)).map(str::to_owned),
-        None => utf8.filter(|s| safe(s)),
+    let c_policy = ir_eval::bytes::DecodePolicy {
+        min_chars: 1,
+        max_bytes: prefix.len(),
+        terminator: ir_eval::bytes::TerminatorPolicy::RequiredNul,
+        allow_whitespace_controls: false,
+        reject_format_chars: true,
     };
-    let words = prefix.as_chunks::<2>().0;
-    let utf16le = match words.iter().position(|word| *word == [0, 0]) {
-        Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
-            .collect::<Result<String, _>>()
-            .ok()
-            .filter(|s| safe(s)),
-        None => utf16le.filter(|s| safe(s)),
+    let utf8 = if prefix.contains(&0) {
+        ir_eval::bytes::decode_text(prefix, ir_eval::bytes::TextEncoding::Utf8, c_policy).map(|d| d.text)
+    } else {
+        utf8.filter(|s| safe(s))
+    };
+    let has_wide_nul = prefix.as_chunks::<2>().0.contains(&[0, 0]);
+    let utf16le = if has_wide_nul {
+        ir_eval::bytes::decode_text(prefix, ir_eval::bytes::TextEncoding::Utf16Le, c_policy).map(|d| d.text)
+    } else {
+        utf16le.filter(|s| safe(s))
     };
     json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
 }
@@ -174,6 +179,40 @@ pub(crate) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> 
             )?;
         }
         writeln!(out, "Summary: {}", value["summary"])?;
+        if let Some(groups) = value["grouped_results"].as_array() && !groups.is_empty() {
+            writeln!(out, "Grouped results (bounded concrete observations; not general claims):")?;
+            for g in groups {
+                write!(out, "  {}× {}", g["count"], g["verdict_kind"])?;
+                if let Some(text) = g["decoded"].as_str() {
+                    write!(out, " decoded={text:?}")?;
+                } else if let Some(hex) = g["hex"].as_str() {
+                    write!(out, " hex={hex}")?;
+                }
+                if let Some(reason) = g["reason"].as_str() {
+                    write!(out, " reason={reason:?}")?;
+                }
+                if g["call_args_truncated"] == true {
+                    write!(out, " [call_args_truncated]")?;
+                }
+                if g["preview_truncated"] == true {
+                    write!(out, " [preview_truncated]")?;
+                }
+                if g["stopped_at_uninitialized_byte"] == true {
+                    write!(out, " [stopped_at_uninitialized_byte]")?;
+                }
+                writeln!(out)?;
+                if let Some(sites) = g["sites"].as_array() {
+                    for s in sites.iter().take(5) {
+                        writeln!(out, "    {}@{} call={} prov={}",
+                            s["caller_name"].as_str().unwrap_or(""),
+                            s["caller"], s["call_pc"], s["caller_provenance"])?;
+                    }
+                    if sites.len() > 5 {
+                        writeln!(out, "    ... plus {} more site(s)", sites.len() - 5)?;
+                    }
+                }
+            }
+        }
     } else {
         writeln!(out, "{} after {} IR steps", value["verdict"], value["steps"])?;
         for key in ["inputs", "final_regs", "return_values", "buffers", "inspected_memory", "smt_concretization"] {
@@ -185,6 +224,126 @@ pub(crate) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> 
     Ok(())
 }
 
+type GroupKey = (String, Option<String>, Option<String>, Option<String>, bool, bool);
+
+fn verdict_detail(verdict: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(reason) = verdict["reason"].as_str() {
+        parts.push(reason.to_owned());
+    }
+    if let Some(detail) = verdict["detail"].as_str() {
+        parts.push(detail.to_owned());
+    }
+    if let Some(arr) = verdict["target"].as_array() && arr.len() == 2 {
+        parts.push(format!("target=ctx{}:{}", arr[0], arr[1]));
+    } else if let Some(target) = verdict["target"].as_str() {
+        parts.push(format!("target={target}"));
+    } else if let Some(target) = verdict["target"].as_u64() {
+        parts.push(format!("target={target:#x}"));
+    }
+    if let Some(addr) = verdict["address"].as_str() {
+        parts.push(format!("address={addr}"));
+    } else if let Some(addr) = verdict["address"].as_u64() {
+        parts.push(format!("address={addr:#x}"));
+    }
+    if let Some(d) = verdict["depth"].as_u64() {
+        parts.push(format!("depth={d}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+pub(super) fn grouped_results(rows: &[Value]) -> Value {
+    let mut groups = BTreeMap::<GroupKey, Vec<&Value>>::new();
+    for row in rows {
+        let verdict_kind = row["verdict"]["kind"].as_str().unwrap_or("Unknown").to_owned();
+        let reason = verdict_detail(&row["verdict"]);
+        let observation = first_observation(row);
+        let preview = observation.map(|o| &o["preview"]);
+        let decoded_text = preview.and_then(decoded_preview).map(str::to_owned);
+        let hex = preview.and_then(|p| p["hex"].as_str()).filter(|h| !h.is_empty()).map(str::to_owned);
+        let preview_truncated = observation.is_some_and(|o| o["truncated"] == true)
+            || all_observations(row).any(|o| o["truncated"] == true);
+        let stopped_uninit = observation.is_some_and(|o| o["stopped_at_uninitialized_byte"] == true)
+            || all_observations(row).any(|o| o["stopped_at_uninitialized_byte"] == true);
+        groups
+            .entry((verdict_kind, decoded_text, hex, reason, preview_truncated, stopped_uninit))
+            .or_default()
+            .push(row);
+    }
+    let out: Vec<Value> = groups
+        .into_iter()
+        .map(|((verdict_kind, decoded_text, hex, reason, preview_truncated, stopped_uninit), members)| {
+            let truncated = members.iter().any(|r| r["call_args_truncated"] == true);
+            let sites: Vec<Value> = members
+                .iter()
+                .map(|r| {
+                    json!({
+                        "caller_name": r["caller_name"],
+                        "caller": r["caller"],
+                        "call_pc": r["call_pc"],
+                        "caller_provenance": r["caller_provenance"],
+                        "steps": r["steps"],
+                    })
+                })
+                .collect();
+            json!({
+                "verdict_kind": verdict_kind,
+                "count": members.len(),
+                "decoded": decoded_text,
+                "hex": hex,
+                "reason": reason,
+                "call_args_truncated": truncated,
+                "preview_truncated": preview_truncated,
+                "stopped_at_uninitialized_byte": stopped_uninit,
+                "sites": sites,
+            })
+        })
+        .collect();
+    Value::Array(out)
+}
+
+fn all_observations(row: &Value) -> impl Iterator<Item = &Value> {
+    row["inspected_memory"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(row["buffers"].as_object().into_iter().flat_map(|buffers| buffers.values()))
+}
+
+fn observation_iter(row: &Value) -> impl Iterator<Item = &Value> {
+    all_observations(row)
+        .filter(|observation| observation["preview"]["hex"].as_str().is_some_and(|hex| !hex.is_empty()))
+}
+
+fn first_observation(row: &Value) -> Option<&Value> {
+    let mut candidates = observation_iter(row);
+    let first = candidates.next()?;
+    if decoded_preview(&first["preview"]).is_some() {
+        Some(first)
+    } else {
+        candidates.find(|o| decoded_preview(&o["preview"]).is_some()).or(Some(first))
+    }
+}
+
+fn decoded_preview(preview: &Value) -> Option<&str> {
+    let utf8 = preview["utf8"].as_str();
+    let utf16 = preview["utf16le"].as_str();
+    match (utf8, utf16) {
+        (Some(prefix), Some(wide))
+            if wide.len() > prefix.len()
+                && wide.starts_with(prefix)
+                && preview["hex"].as_str().is_some_and(|hex| hex.ends_with("0000")) =>
+        {
+            Some(wide)
+        }
+        _ => utf8.or(utf16),
+    }
+}
+
+fn first_preview(row: &Value) -> Option<&Value> {
+    first_observation(row).map(|o| &o["preview"])
+}
+
 pub(super) fn record_overlay_ops(result: &Value) -> Result<Vec<ir_workbench::workspace::tx::EditOp>, String> {
     use ir_index::overlay::{OverlayProvenance, SiteNote, Stamped, site_key};
     use ir_workbench::workspace::tx::EditOp;
@@ -192,43 +351,17 @@ pub(super) fn record_overlay_ops(result: &Value) -> Result<Vec<ir_workbench::wor
     fn pc(value: &Value) -> Result<Pc, String> {
         serde_json::from_value(value.clone()).map_err(|e| format!("missing evaluated site coordinate: {e}"))
     }
-    fn previews(row: &Value) -> impl Iterator<Item = &Value> {
-        row["inspected_memory"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(row["buffers"].as_object().into_iter().flat_map(|buffers| buffers.values()))
-            .map(|observation| &observation["preview"])
-            .filter(|preview| preview["hex"].as_str().is_some_and(|hex| !hex.is_empty()))
-    }
-    fn decoded(preview: &Value) -> Option<&str> {
-        let utf8 = preview["utf8"].as_str();
-        let utf16 = preview["utf16le"].as_str();
-        match (utf8, utf16) {
-            (Some(prefix), Some(wide))
-                if wide.len() > prefix.len()
-                    && wide.starts_with(prefix)
-                    && preview["hex"].as_str().is_some_and(|hex| hex.ends_with("0000")) =>
-            {
-                Some(wide)
-            }
-            _ => utf8.or(utf16),
-        }
-    }
 
     let mut ops = Vec::new();
     let mut record = |row: &Value, entry: &Value, source: &Value| -> Result<(), String> {
         if !matches!(row["verdict"]["kind"].as_str(), Some("Returned" | "StoppedAtPc")) {
             return Ok(());
         }
-        let mut candidates = previews(row);
-        let Some(first) = candidates.next() else {
+        let Some(preview) = first_preview(row) else {
             return Ok(());
         };
-        let preview =
-            if decoded(first).is_some() { first } else { candidates.find(|p| decoded(p).is_some()).unwrap_or(first) };
         let key = site_key(pc(entry)?, pc(source)?).to_string();
-        let decoded_string = decoded(preview).map(str::to_owned);
+        let decoded_string = decoded_preview(preview).map(str::to_owned);
         let decoded_utf16le =
             preview["utf16le"].as_str().filter(|wide| Some(*wide) != decoded_string.as_deref()).map(str::to_owned);
         let note = SiteNote {

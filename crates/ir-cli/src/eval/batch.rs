@@ -135,7 +135,8 @@ fn batch(image: &Image, index: &mut WorkspaceSession, mut opts: BatchOptions) ->
     Ok(json!({"image_sha1":image.digest(), "entry":sites.target, "target":requested,
         "index_sha1":index.header().semantic_contract.sha1, "index_version":ir_index::CURRENT_SCHEMA_VERSION, "forced":opts.force,
         "target_provenance":target.as_ref().map(EvidenceProvenance::from),
-        "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "call_args_truncated":sites.call_args_truncated,
+        "blocking_effects":blockers, "contracts":contracts, "call_sites":rows, "grouped_results":render::grouped_results(&rows),
+        "call_args_truncated":sites.call_args_truncated,
         "summary":{"returned":run.returned, "skipped":run.skipped, "failed":failed, "omitted":omitted, "steps":run.steps,
             "lifted_functions":run.resolver.lift_count(),
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))

@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::fmt;
 use std::ops::ControlFlow;
 
+pub mod bytes;
 pub mod memory;
 pub mod pure;
 #[cfg(test)]

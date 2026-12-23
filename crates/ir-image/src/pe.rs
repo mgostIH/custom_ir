@@ -425,6 +425,79 @@ impl Executable {
         s.bytes.get(offset as usize..s.backed as usize)
     }
 
+    pub(crate) fn image_spans(&self, scope: crate::SpanScope) -> Vec<crate::ImageSpan<'_>> {
+        fn section_name(s: &Section) -> &str {
+            let len = s.name.iter().position(|&b| b == 0).unwrap_or(s.name.len());
+            std::str::from_utf8(&s.name[..len]).ok().filter(|name| {
+                !name.is_empty() && name.bytes().all(|b| matches!(b, b' '..=b'~'))
+            }).unwrap_or("PE section")
+        }
+        let mut out = Vec::new();
+        match scope {
+            crate::SpanScope::ConcreteReadonly => {
+                for (start_va, bytes) in self.readonly(ReadonlyPurpose::EvalNumeric) {
+                    if bytes.is_empty() { continue; }
+                    let Some(rva) = va_to_rva(self.base, VAddr(start_va)) else { continue };
+                    let Some(section) = self.section(rva) else { continue };
+                    if section.start == Rva(0) || section.bytes.is_empty() { continue; }
+                    out.push(crate::ImageSpan {
+                        start: start_va,
+                        end: start_va + bytes.len() as u64,
+                        name: section_name(section),
+                        bytes,
+                        immutable: true,
+                        initial_only: false,
+                        executable: section.flags & EXECUTE != 0,
+                        excluded_note: (!self.import_slots.is_empty()).then_some("synthetic import slots excluded"),
+                    });
+                }
+            }
+            crate::SpanScope::InitialMapped => {
+                for section in &self.sections {
+                    if section.start == Rva(0) || section.bytes.is_empty() { continue; }
+                    let section_end = section.end();
+                    let mut spans = Vec::new();
+                    append_without_holes(&mut spans, (section.start, section_end), &self.import_slots);
+                    let had_hole = spans.len() != 1 || spans[0] != (section.start, section_end);
+                    for (lo, hi) in spans {
+                        let mut cursor = lo;
+                        let start_idx = self.readonly.partition_point(|&(_, r_hi)| r_hi <= lo);
+                        let mut emit = |a: Rva, b: Rva, immutable: bool| {
+                            if a >= b { return; }
+                            let start_va = at(self.base, a).pc;
+                            let bytes = &section.bytes[(a - section.start) as usize..(b - section.start) as usize];
+                            if bytes.is_empty() { return; }
+                            out.push(crate::ImageSpan {
+                                start: start_va,
+                                end: start_va + bytes.len() as u64,
+                                name: section_name(section),
+                                bytes,
+                                immutable,
+                                initial_only: !immutable,
+                                executable: section.flags & EXECUTE != 0,
+                                excluded_note: had_hole.then_some("synthetic import slots excluded"),
+                            });
+                        };
+                        for &(r_lo, r_hi) in &self.readonly[start_idx..] {
+                            if r_lo >= hi { break; }
+                            if r_lo > cursor {
+                                emit(cursor, r_lo.min(hi), false);
+                            }
+                            let imm_lo = r_lo.max(cursor);
+                            let imm_hi = r_hi.min(hi);
+                            emit(imm_lo, imm_hi, true);
+                            cursor = imm_hi;
+                        }
+                        if cursor < hi {
+                            emit(cursor, hi, false);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn byte_span(&self, address: u64) -> Option<crate::Span<'_>> {
         let rva = va_to_rva(self.base, VAddr(address))?;
         let s = self.section(rva)?;
@@ -443,6 +516,17 @@ impl Executable {
         let start = address.saturating_sub(self.base);
         let past = self.import_slots.partition_point(|&(_, hi)| u64::from(hi.0) <= start);
         self.import_slots.get(past).is_some_and(|&(lo, _)| u64::from(lo.0) < end.saturating_sub(self.base))
+    }
+
+    pub(crate) fn concrete_prefix(&self, address: u64, len: usize) -> Option<usize> {
+        let start = u64::from(va_to_rva(self.base, VAddr(address))?.0);
+        let end = start.checked_add(len as u64)?;
+        let past = self.import_slots.partition_point(|&(_, hi)| u64::from(hi.0) <= start);
+        match self.import_slots.get(past) {
+            Some(&(lo, _)) if u64::from(lo.0) <= start => None,
+            Some(&(lo, _)) if u64::from(lo.0) < end => Some((u64::from(lo.0) - start) as usize),
+            _ => Some(len),
+        }
     }
 
     pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {

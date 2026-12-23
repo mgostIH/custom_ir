@@ -147,6 +147,7 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(index_scorecard, query::index_scorecard).requires(&[RequiresIndex]),
         tool!(query_call_sites, query::query_call_sites).requires(&[RequiresIndex]),
         tool!(read_image_bytes, evaluate::read_image_bytes).requires(&[RequiresTarget]).metadata(Metadata::None),
+        tool!(search_image, evaluate::search_image).requires(&[RequiresTarget]).metadata(Metadata::None),
         tool!(eval_function, evaluate::eval_function).requires(&[RequiresTarget]),
         tool!(eval_snapshot, evaluate::eval_snapshot).requires(&[RequiresTarget]),
         tool!(eval_call_sites, evaluate::eval_call_sites).requires(&[RequiresTarget, RequiresIndex]),

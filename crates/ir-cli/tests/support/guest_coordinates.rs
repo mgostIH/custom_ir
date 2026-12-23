@@ -60,7 +60,7 @@ fn short_and_extended_guest_coordinates_select_identical_evidence() {
         assert_eq!(preview["hex"], "112211");
         assert_eq!(preview["immutable"], false);
         reports.push(preview);
-        let xrefs = paired(&mut mcp, &["query", index, "--xrefs", &address, "--format", "json"], 0,
+        let xrefs = paired(&mut mcp, &["query", index, "--n64", rom, "--xrefs", &address, "--format", "json"], 0,
             "query_index", json!({"option":"--xrefs", "arg":address, "format":"json"}));
         let refs = xrefs["references"].as_array().expect("references");
         assert_eq!((refs.len(), refs.iter().filter(|r| r["exact"] == true).count()), (1, 1));

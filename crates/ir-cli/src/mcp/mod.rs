@@ -149,6 +149,10 @@ impl<'a> Active<'a> {
         archive_header(&self.archive)
     }
 
+    pub(super) fn is_bound(&self) -> bool {
+        matches!(self.archive, Archive::Bound(_))
+    }
+
     pub(super) fn report_snapshot(&mut self) -> Result<&ir_index::Index, String> {
         match &mut self.archive {
             Archive::Bound(pinned) => pinned.report_snapshot(),

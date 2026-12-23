@@ -873,6 +873,106 @@ impl Executable {
 
     pub fn data_ranges(&self) -> &[(u64, u64)] { &self.data_ranges }
 
+    pub(crate) fn image_spans(&self, scope: crate::SpanScope) -> Vec<crate::ImageSpan<'_>> {
+        let subtract = |(mut start, end): (u64, u64), holes: &[(u64, u64)]| {
+            let mut kept = Vec::new();
+            let first = holes.partition_point(|&(_, hi)| hi <= start);
+            for &(lo, hi) in &holes[first..] {
+                if lo >= end { break; }
+                if lo > start { kept.push((start, lo)); }
+                start = start.max(hi);
+            }
+            if start < end { kept.push((start, end)); }
+            kept
+        };
+        fn push_split<'a>(
+            out: &mut Vec<crate::ImageSpan<'a>>,
+            sections: &'a [(u64, u64, String)],
+            code: &[(VAddr, VAddr, FileOffset)],
+            base: u64,
+            bytes: &'a [u8],
+            immutable: bool,
+            note: Option<&'static str>,
+        ) {
+            let is_exec = |start: u64, end: u64| {
+                code.iter().any(|&(VAddr(lo), VAddr(hi), _)| lo < end && start < hi)
+            };
+            let mut cursor = base;
+            let limit = base + bytes.len() as u64;
+            while cursor < limit {
+                let sec = sections.iter().find(|(s, e, _)| *s <= cursor && cursor < *e);
+                let (seg_end, name) = match sec {
+                    Some((_, e, name)) => ((*e).min(limit), name.as_str()),
+                    None => {
+                        let next = sections.partition_point(|(s, _, _)| *s <= cursor);
+                        let e = sections.get(next).map_or(limit, |s| s.0.min(limit));
+                        (e, "PT_LOAD")
+                    }
+                };
+                if seg_end <= cursor { break; }
+                let slice = &bytes[(cursor - base) as usize..(seg_end - base) as usize];
+                out.push(crate::ImageSpan {
+                    start: cursor,
+                    end: seg_end,
+                    name,
+                    bytes: slice,
+                    immutable,
+                    initial_only: !immutable,
+                    executable: is_exec(cursor, seg_end),
+                    excluded_note: note,
+                });
+                cursor = seg_end;
+            }
+        }
+        let mut out = Vec::new();
+        match scope {
+            crate::SpanScope::ConcreteReadonly => {
+                let note = (!self.unverified_ranges.is_empty()).then_some("unverified/relocated bytes excluded");
+                for (start, bytes) in self.memory_spans(&self.eval_readonly) {
+                    if !bytes.is_empty() {
+                        push_split(&mut out, &self.sections, &self.code, start, bytes, true, note);
+                    }
+                }
+            }
+            crate::SpanScope::InitialMapped => {
+                for (VAddr(seg_start), data) in &self.memory {
+                    let seg_end = seg_start + data.len() as u64;
+                    let unverified_note = self.unverified_ranges.iter()
+                        .any(|&(lo, hi)| lo < seg_end && *seg_start < hi)
+                        .then_some("unverified/relocated bytes excluded");
+                    for (lo, hi) in subtract((*seg_start, seg_end), &self.unverified_ranges) {
+                        let slice = &data[(lo - seg_start) as usize..(hi - seg_start) as usize];
+                        if slice.is_empty() { continue; }
+                        let immutable = self.immutable_bytes(lo, slice.len());
+                        if immutable {
+                            push_split(&mut out, &self.sections, &self.code, lo, slice, true, unverified_note);
+                        } else {
+                            // Sub-split around concrete readonly extents so immutable ranges keep their label.
+                            let mut cursor = lo;
+                            let first = self.eval_readonly.partition_point(|&(_, e)| e <= cursor);
+                            for &(ro_lo, ro_hi) in &self.eval_readonly[first..] {
+                                if ro_lo >= hi { break; }
+                                let r0 = ro_lo.max(cursor);
+                                let r1 = ro_hi.min(hi);
+                                if r0 > cursor {
+                                    push_split(&mut out, &self.sections, &self.code, cursor, &data[(cursor - seg_start) as usize..(r0 - seg_start) as usize], false, unverified_note);
+                                }
+                                if r1 > r0 {
+                                    push_split(&mut out, &self.sections, &self.code, r0, &data[(r0 - seg_start) as usize..(r1 - seg_start) as usize], true, unverified_note);
+                                }
+                                cursor = r1;
+                            }
+                            if cursor < hi {
+                                push_split(&mut out, &self.sections, &self.code, cursor, &data[(cursor - seg_start) as usize..(hi - seg_start) as usize], false, unverified_note);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn byte_span(&self, address: u64) -> Option<crate::Span<'_>> {
         let i = self.memory.partition_point(|(start, _)| *start <= VAddr(address)).checked_sub(1)?;
         let (VAddr(segment), bytes) = &self.memory[i];
@@ -891,6 +991,16 @@ impl Executable {
         address.checked_add(len as u64).is_none_or(|end|
             self.unverified_ranges.get(self.unverified_ranges.partition_point(|&(_, end)| end <= address))
                 .is_some_and(|&(start, _)| start < end))
+    }
+
+    pub(crate) fn concrete_prefix(&self, address: u64, len: usize) -> Option<usize> {
+        let end = address.checked_add(len as u64)?;
+        let past = self.unverified_ranges.partition_point(|&(_, hi)| hi <= address);
+        match self.unverified_ranges.get(past) {
+            Some(&(lo, _)) if lo <= address => None,
+            Some(&(lo, _)) if lo < end => Some((lo - address) as usize),
+            _ => Some(len),
+        }
     }
 
     pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {

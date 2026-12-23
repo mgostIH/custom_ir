@@ -11,6 +11,7 @@ mod callee_view;
 pub use callee_view::CalleeView;
 pub(crate) mod service;
 pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
+pub use references::{LiteralJoinIndex, ReferencePoint};
 mod fields;
 pub use fields::FieldEvidence;
 mod lookup;
@@ -62,6 +63,7 @@ pub(super) struct WitnessOptions {
     pub(super) by_loss: bool,
     pub(super) open_only: bool,
     pub(super) exact_only: bool,
+    pub(super) preview: bool,
     pub(super) slot: Option<i64>,
     pub(super) vptr: Option<i64>,
     pub(super) result_limit: Option<usize>,
@@ -76,7 +78,7 @@ impl WitnessOptions {
     }
 
     /// The requested row limit, or this query's default.
-    fn cap(self, default: usize) -> usize {
+    pub(crate) fn cap(self, default: usize) -> usize {
         if self.all { usize::MAX } else { self.limit.unwrap_or(default) }
     }
 }
@@ -232,7 +234,7 @@ impl Index {
                 let layouts = globals::synthesize(self)?;
                 let layout_query = option == "--global-struct";
                 let query = WitnessQuery::new(selector, options.witnesses, layout_query, &layouts, &self.header.semantic_contract.memory_regions);
-                let preview = if layout_query && !query.range.is_empty() {
+                let preview = if !query.range.is_empty() {
                     options.image.and_then(|image| image(selector.start(), query.preview_length()))
                 } else { None };
                 if options.json { query.render_selector_json(&names, &layouts, value, preview.as_ref(), &mut out) }
@@ -256,8 +258,8 @@ impl Index {
                     })
                 }
             }
-            "--xrefs" => self.xrefs(&names, required()?, options.json, options.witnesses, &mut out),
-            "--refs-from" => self.refs_from(&names, required()?, options.json, &mut out),
+            "--xrefs" => self.xrefs(&names, required()?, options.json, options.witnesses, options.image, &mut out),
+            "--refs-from" => self.refs_from(&names, required()?, options.json, options.witnesses.preview, options.image, &mut out),
             "--call-sites" => self.call_sites(&names, required()?, options.json, &mut out),
             "--stats" | "--top-globals" => {
                 let mut report = serde_json::Value::Null;

@@ -33,6 +33,7 @@ pub use proof::{resolve_elf_frames, resolve_pe_frames};
 mod query;
 mod runtime;
 mod scorecard;
+mod search_image;
 mod standalone;
 pub mod target;
 mod trace_audit;
@@ -57,6 +58,7 @@ Commands:
            (the same as custom-ir inspect --query-index INDEX ...)
   audit    Check indexed caller consistency or prove dead conditional edges
   read-bytes  Read a bounded byte preview from a supplied guest image
+  search-image  Search immutable or initial mapped bytes for text, hex bytes, or ABI pointers
   eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
@@ -90,7 +92,9 @@ Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX --open-breakdown [--by-loss] [--limit N|--all-witnesses] [--format text|json] [--cache FILE]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
-       custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH [--base HEX]
+       custom-ir query INDEX --global-struct|--who-touches|--xrefs SELECTOR (--pe|--elf|--real|--n64) PATH [--base HEX]
+       custom-ir query INDEX --refs-from FUNC --preview (--pe|--elf|--real|--n64) PATH [--base HEX]
+       custom-ir query INDEX (--pe|--elf|--real|--n64) PATH --literals PATTERN [--encoding all|utf8|utf16le|utf16be] [--ignore-case] [--scope readonly|initial] [--referenced] [--limit N] [--result-offset N] [--format text|json]
        custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
        custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
        custom-ir query INDEX --layout SELECTOR [--trace FILE [--trace-base HEX] [--snapshot FILE]]
@@ -132,6 +136,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("audit"), _)) => finish("audit", strings(rest).and_then(|args| stdout(|out| audit::run(args, out)))),
         Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
+        Some((Some("search-image"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("search-image"), _)) => finish("search-image", strings(rest).and_then(|args| stdout(|out| search_image::run(args, out)))),
         Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("eval"), _)) => finish("eval", strings(rest).and_then(|args| stdout(|out| eval::run(args, out)))),
         Some((Some("opt"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
@@ -250,6 +256,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         }
         Some((Some("audit"), _)) => audit::USAGE,
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
+        Some((Some("search-image"), _)) => search_image::USAGE,
         Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("opt"), _)) => opt::USAGE,
         Some((Some("trace-audit"), _)) => trace_audit::USAGE,

@@ -10,6 +10,30 @@ pub struct Span<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Traversal scope for [`AdmittedImage::mapped_spans`].
+/// Never admits synthetic `StaticDispatchView` loader bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpanScope {
+    /// Concrete runtime-immutable bytes only (empty for mutable N64 boot RAM).
+    ConcreteReadonly,
+    /// Initial mapped bytes including mutable sections and N64 boot payload,
+    /// explicitly marked `initial_only` when not proven runtime-immutable.
+    InitialMapped,
+}
+
+/// Borrowed mapped byte interval from an [`AdmittedImage`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageSpan<'a> {
+    pub start: u64,
+    pub end: u64,
+    pub name: &'a str,
+    pub bytes: &'a [u8],
+    pub immutable: bool,
+    pub initial_only: bool,
+    pub executable: bool,
+    pub excluded_note: Option<&'static str>,
+}
+
 /// Dispatch admits loader-bound symbols; evaluation and numeric proofs
 /// require actual immutable bytes, never synthetic addresses.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -176,6 +200,16 @@ impl AdmittedImage {
         }
     }
 
+    /// Return the prefix length starting at `address` free of synthetic/unverified loader holes.
+    /// Returns `None` if `address` itself lies inside an unverified loader slot.
+    pub fn concrete_prefix(&self, address: u64, len: usize) -> Option<usize> {
+        match &self.bytes {
+            ImageBytes::Elf(image) => image.concrete_prefix(address, len),
+            ImageBytes::Pe(image) => image.concrete_prefix(address, len),
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => Some(len),
+        }
+    }
+
     pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {
         match &self.bytes {
             ImageBytes::Pe(image) => image.immutable_bytes(address, len),
@@ -183,6 +217,70 @@ impl AdmittedImage {
             ImageBytes::Gba { rom, .. } => address >= FOLDABLE_START && address.checked_add(len as u64)
                 .is_some_and(|past| past <= ROM + rom.len() as u64),
             ImageBytes::N64(_) => false,
+        }
+    }
+
+    pub fn mapped_spans(&self, scope: SpanScope) -> Vec<ImageSpan<'_>> {
+        match &self.bytes {
+            ImageBytes::Pe(image) => image.image_spans(scope),
+            ImageBytes::Elf(image) => image.image_spans(scope),
+            ImageBytes::Gba { rom, .. } => match scope {
+                SpanScope::ConcreteReadonly => foldable_rom(rom).into_iter().map(|(start, bytes)| ImageSpan {
+                    start,
+                    end: start + bytes.len() as u64,
+                    name: "cartridge ROM",
+                    bytes,
+                    immutable: true,
+                    initial_only: false,
+                    executable: true,
+                    excluded_note: None,
+                }).collect(),
+                SpanScope::InitialMapped => {
+                    let mut spans = Vec::new();
+                    let header_end = (rom.len() as u64).min(FOLDABLE_START - ROM) as usize;
+                    if header_end > 0 {
+                        spans.push(ImageSpan {
+                            start: ROM,
+                            end: ROM + header_end as u64,
+                            name: "cartridge header",
+                            bytes: &rom[..header_end],
+                            immutable: false,
+                            initial_only: true,
+                            executable: true,
+                            excluded_note: None,
+                        });
+                    }
+                    if let Some((start, bytes)) = foldable_rom(rom) {
+                        spans.push(ImageSpan {
+                            start,
+                            end: start + bytes.len() as u64,
+                            name: "cartridge ROM",
+                            bytes,
+                            immutable: true,
+                            initial_only: false,
+                            executable: true,
+                            excluded_note: None,
+                        });
+                    }
+                    spans
+                }
+            },
+            ImageBytes::N64(image) => match scope {
+                SpanScope::ConcreteReadonly => Vec::new(),
+                SpanScope::InitialMapped => {
+                    let range = image.kernel_range();
+                    vec![ImageSpan {
+                        start: range.start,
+                        end: range.end,
+                        name: "boot payload (initial-only)",
+                        bytes: image.payload(),
+                        immutable: false,
+                        initial_only: true,
+                        executable: true,
+                        excluded_note: Some("N64 boot RAM is mutable; initial bytes only"),
+                    }]
+                }
+            },
         }
     }
 

@@ -140,6 +140,25 @@ impl Form {
         self.hits(access, point, byte_width(access.width))
     }
 
+    /// Return the single concrete start address of a singleton progression, if non-wrapping.
+    pub(super) fn singleton_address(self, access: &Access) -> Option<u64> {
+        self.progression(access).map(|p| p.first as u64)
+    }
+
+    /// Test whether a strided access can overlap any byte in `[start, end)`.
+    /// Returns `None` if a wrapping/unbounded progression exceeds the 4096-byte scan cap.
+    pub(super) fn strided_hits_range(self, access: &Access, start: u64, end: u64) -> Option<bool> {
+        if start >= end { return Some(false); }
+        if !access.cell && let Some(p) = self.progression(access) {
+            return Some(Progression { width: byte_width(access.width), ..p }
+                .intersects(&(u128::from(start)..u128::from(end))));
+        }
+        if end.saturating_sub(start) > 4096 {
+            return None;
+        }
+        Some((start..end).any(|point| self.strided_hits(access, point)))
+    }
+
     fn hits(self, access: &Access, point: u64, bytes: u128) -> bool {
         if !access.cell && let Some(p) = self.progression(access) {
             let point = u128::from(point);

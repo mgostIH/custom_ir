@@ -25,7 +25,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("query", "query_index query_function query_call_sites query_field_accesses query_field_deps query_layout query_touches index_stats find_symbols open_breakdown",
         "cache cached-query project overlay allow-sha1-mismatch"),
     ("query", "query_call_sites", "format"),
-    ("query", "", "write-query-cache batch batch-format keep-going"),
+    ("query", "", "write-query-cache batch batch-format keep-going literals encoding scope ignore-case referenced"),
     ("audit", "audit", "elf pe real n64 base checkout cache"),
     // The contract is inline on MCP. File-backed images and legacy tables
     // stay on the CLI; --scaffold selects a distinct, index-bound tool.
@@ -48,7 +48,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("inspect", "slice_function", "function:target slice-to:seed slice-from:seed view mem2reg format"),
     ("inspect", "specialize_function", "function:target specialize:regs include-initial-data closed-image inline-leaves probe saturate pseudo-strict:strict smt-prune verbose format"),
     ("opt", "opt_ir", "specialize simplify cse saturate probe smt-prune validate format"),
-    ("query", "query_index", "format limit witness-limit all-witnesses by-loss include-local max-depth open-only exact-only include-possible selector-breakdown reads-only writes-only offset slot vptr width evidence result-offset"),
+    ("query", "query_index", "format limit witness-limit all-witnesses by-loss include-local max-depth open-only exact-only preview include-possible selector-breakdown reads-only writes-only offset slot vptr width evidence result-offset"),
     ("query", "index_stats", "stats:format top-globals format"),
     ("query", "open_breakdown", "open-breakdown:format by-loss limit:witness_limit witness-limit all-witnesses format"),
     ("query", "query_function", "function:selector format"),
@@ -144,7 +144,7 @@ fn probe_queries(covered: &BTreeMap<&str, BTreeSet<String>>) {
         assert!(accepts(""), "invalid query probe: {query}");
         for extra in ["", "--format text", "--format json", "--limit 1", "--result-offset 0", "--all-witnesses", "--witness-limit 1",
             "--offset +0x0", "--slot +0x0", "--vptr +0x0", "--width 4", "--evidence sites", "--reads-only", "--writes-only",
-            "--include-possible", "--selector-breakdown", "--by-loss", "--open-only", "--exact-only", "--include-local",
+            "--include-possible", "--selector-breakdown", "--by-loss", "--open-only", "--exact-only", "--preview", "--include-local",
             "--max-depth 1", "--direction backward", "--hops 1", "--effect any"] {
             if !accepts(extra) { continue; }
             for flag in query.split_whitespace().chain(extra.split_whitespace()).filter_map(|s| s.strip_prefix("--")) {

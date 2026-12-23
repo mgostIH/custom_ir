@@ -165,6 +165,24 @@ impl std::fmt::Display for Reference {
     }
 }
 
+fn classify_stride(access: &crate::Access, form: crate::globals::Form) -> StrideGeometry {
+    if access.stride == 0 {
+        StrideGeometry::None
+    } else {
+        match access.bounds {
+            Some((lo, hi)) if lo == hi => StrideGeometry::Singleton,
+            Some(_) if form.progression(access).is_some() => StrideGeometry::Bounded,
+            Some(_) => StrideGeometry::BoundedWrapping,
+            None => StrideGeometry::Unbounded,
+        }
+    }
+}
+
+fn call_arg_corroborated(row: &PublishedSummary, addr: u64, source: Option<Pc>) -> bool {
+    row.local().data_refs.binary_search(&DataRef { addr, source }).is_ok()
+        || row.local().accesses.iter().any(|a| a.source == source && a.direct_addr() == Some(addr))
+}
+
 fn accesses(row: &PublishedSummary, point: Option<u64>) -> impl Iterator<Item = Reference> + '_ {
     row.local().accesses.iter().filter_map(move |access| {
         if access.cell { return None; }
@@ -179,16 +197,7 @@ fn accesses(row: &PublishedSummary, point: Option<u64>) -> impl Iterator<Item = 
             };
             if !hit { return None; }
         }
-        let geometry = if access.stride == 0 {
-            StrideGeometry::None
-        } else {
-            match access.bounds {
-                Some((lo, hi)) if lo == hi => StrideGeometry::Singleton,
-                Some(_) if form.progression(access).is_some() => StrideGeometry::Bounded,
-                Some(_) => StrideGeometry::BoundedWrapping,
-                None => StrideGeometry::Unbounded,
-            }
-        };
+        let geometry = classify_stride(access, form);
         let kind = if access.write { Kind::Write } else { Kind::Read };
         Some(Reference { stride: (access.stride != 0).then_some(access.stride), bounds: access.bounds, geometry,
             places: access.places, guarded: access.guarded,
@@ -205,9 +214,7 @@ fn arguments(row: &PublishedSummary, addr: u64) -> impl Iterator<Item = Referenc
         let CallArgValue::Const { v } = arg.value else { return None };
         if v != addr { return None; }
         let source = Some(edge.source);
-        let corroborated = row.local().data_refs.binary_search(&DataRef { addr, source }).is_ok()
-            || row.local().accesses.iter().any(|a| a.source == source && a.direct_addr() == Some(addr));
-        let kind = if corroborated { Kind::CallArgument } else { Kind::CallArgumentValue };
+        let kind = if call_arg_corroborated(row, addr, source) { Kind::CallArgument } else { Kind::CallArgumentValue };
         Some(Reference::new(addr, source, kind))
     }))
 }
@@ -223,7 +230,261 @@ fn write_json(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     writeln!(out)
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct ReferencePoint {
+    pub address: u64,
+    /// Exclusive end address (`address + 1` for point operands/args, `address + access_bytes` for direct memory ops).
+    pub end: u64,
+    pub owner: Pc,
+    pub owner_name: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Pc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stride: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<&'static str>,
+    pub exact: bool,
+    pub possible_strided: bool,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    pub places: u8,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub guarded: bool,
+}
+
+/// Read-only reference projection used by image-backed literal and pointer search.
+/// Direct/point/singleton entries are sorted by `address` so callers perform a single-pass
+/// interval/point join without invoking `--xrefs` per literal; non-singleton strided accesses
+/// live in `strided` and are queried separately as possible geometric overlaps.
+#[derive(Clone, Debug, Default)]
+pub struct LiteralJoinIndex {
+    pub references: Vec<ReferencePoint>,
+    strided: Vec<(ReferencePoint, crate::Access)>,
+    max_span_back: u64,
+    pub table_words: BTreeMap<u64, Vec<(u64, u16, Pc)>>,
+    pub function_entries: BTreeSet<Pc>,
+    pub truncated_functions: usize,
+    pub call_args_truncated_functions: usize,
+}
+
+impl LiteralJoinIndex {
+    fn material_range(&self, lit_start: u64, lit_end: u64) -> (usize, usize, u128, u128) {
+        let start = u128::from(lit_start);
+        let end = u128::from(lit_end).max(start + 1);
+        let floor = lit_start.saturating_sub(self.max_span_back);
+        let lo = self.references.partition_point(|r| r.address < floor);
+        let hi = self.references.partition_point(|r| u128::from(r.address) < end);
+        (lo, hi, start, end)
+    }
+
+    /// Check whether any material (direct, singleton, operand, or corroborated call-arg)
+    /// reference overlaps `[lit_start, lit_end)` without cloning witness rows.
+    pub fn has_material_reference(&self, lit_start: u64, lit_end: u64) -> bool {
+        let (lo, hi, start, end) = self.material_range(lit_start, lit_end);
+        self.references[lo..hi].iter().any(|point| {
+            let p_start = u128::from(point.address);
+            let p_end = u128::from(point.end).max(p_start + 1);
+            p_start < end && start < p_end
+        })
+    }
+
+    /// Collect up to `cap` material references overlapping `[lit_start, lit_end)`, returning
+    /// `(witnesses, total_count)`. Only clones retained rows.
+    pub fn material_references(&self, lit_start: u64, lit_end: u64, cap: usize) -> (Vec<ReferencePoint>, usize) {
+        let (lo, hi, start, end) = self.material_range(lit_start, lit_end);
+        let mut total = 0usize;
+        let mut kept = Vec::new();
+        for point in &self.references[lo..hi] {
+            let p_start = u128::from(point.address);
+            let p_end = u128::from(point.end).max(p_start + 1);
+            if p_start < end && start < p_end {
+                total += 1;
+                if kept.len() < cap {
+                    kept.push(point.clone());
+                }
+            }
+        }
+        (kept, total)
+    }
+
+    /// Collect up to `cap` non-singleton strided accesses whose geometry can overlap
+    /// `[lit_start, lit_end)`, bounded by the shared query-wide `work_budget`.
+    /// Returns `(witnesses, total_count, incomplete)`.
+    pub fn overlapping_strided(
+        &self,
+        lit_start: u64,
+        lit_end: u64,
+        cap: usize,
+        work_budget: &mut usize,
+    ) -> (Vec<ReferencePoint>, usize, bool) {
+        let lit_end = lit_end.max(lit_start.saturating_add(1));
+        let span_len = lit_end.saturating_sub(lit_start).max(1);
+        let mut total = 0usize;
+        let mut kept = Vec::new();
+        let mut incomplete = false;
+        for (point, access) in &self.strided {
+            let Ok(form) = crate::globals::Form::validate(access) else { continue };
+            let cost = if !access.cell && form.progression(access).is_some() {
+                1usize
+            } else {
+                let width_bytes = u64::from(access.width).div_ceil(8).max(1);
+                usize::try_from(span_len.saturating_mul(width_bytes)).unwrap_or(usize::MAX).max(1)
+            };
+            if cost > *work_budget {
+                *work_budget = 0;
+                incomplete = true;
+                break;
+            }
+            *work_budget -= cost;
+            match form.strided_hits_range(access, lit_start, lit_end) {
+                Some(true) => {
+                    total += 1;
+                    if kept.len() < cap {
+                        kept.push(point.clone());
+                    }
+                }
+                Some(false) => {}
+                None => incomplete = true,
+            }
+        }
+        (kept, total, incomplete)
+    }
+}
+
 impl Index {
+    pub fn literal_join_index(&self) -> LiteralJoinIndex {
+        let mut references = Vec::new();
+        let mut strided = Vec::new();
+        let mut function_entries = BTreeSet::new();
+        let mut truncated_functions = 0usize;
+        let mut call_args_truncated_functions = 0usize;
+        let step = Index::slot_word_bytes(&self.header);
+        for f in &self.functions {
+            function_entries.insert(f.entry);
+            if f.local().data_refs_truncated { truncated_functions += 1; }
+            if f.local().call_args_truncated { call_args_truncated_functions += 1; }
+            for access in &f.local().accesses {
+                if access.cell { continue; }
+                let Ok(form) = crate::globals::Form::validate(access) else { continue };
+                let addr = form.coordinate(access, access.offset);
+                let bytes = u64::from(access.width).div_ceil(8).max(1);
+                let geometry = classify_stride(access, form);
+                let possible_strided = matches!(geometry, StrideGeometry::BoundedWrapping | StrideGeometry::Unbounded);
+                let exact = matches!(geometry, StrideGeometry::None | StrideGeometry::Singleton);
+                let geo_label = match geometry {
+                    StrideGeometry::None => None,
+                    StrideGeometry::Singleton => Some("singleton"),
+                    StrideGeometry::Bounded => Some("bounded"),
+                    StrideGeometry::BoundedWrapping => Some("bounded_wrapping"),
+                    StrideGeometry::Unbounded => Some("unbounded"),
+                };
+                let is_singleton = geometry == StrideGeometry::Singleton;
+                let concrete_addr = if is_singleton {
+                    form.singleton_address(access).unwrap_or(addr)
+                } else {
+                    addr
+                };
+                let point = ReferencePoint {
+                    address: concrete_addr,
+                    end: if access.stride == 0 || is_singleton {
+                        concrete_addr.saturating_add(bytes)
+                    } else {
+                        concrete_addr.saturating_add(1)
+                    },
+                    owner: f.entry,
+                    owner_name: f.name.clone(),
+                    kind: if access.write { "write" } else { "read" },
+                    source: access.source,
+                    block: None,
+                    width: Some(access.width),
+                    stride: (access.stride != 0).then_some(access.stride),
+                    bounds: access.bounds,
+                    geometry: geo_label,
+                    exact,
+                    possible_strided,
+                    places: access.places,
+                    guarded: access.guarded,
+                };
+                if access.stride == 0 || is_singleton {
+                    references.push(point);
+                } else {
+                    strided.push((point, access.clone()));
+                }
+            }
+            for r in &f.local().data_refs {
+                references.push(ReferencePoint {
+                    address: r.addr,
+                    end: r.addr.saturating_add(1),
+                    owner: f.entry,
+                    owner_name: f.name.clone(),
+                    kind: "operand",
+                    source: r.source,
+                    block: None,
+                    width: None,
+                    stride: None,
+                    bounds: None,
+                    geometry: None,
+                    exact: true,
+                    possible_strided: false,
+                    places: 0,
+                    guarded: false,
+                });
+            }
+            for edge in &f.joined().calls {
+                let source = Some(edge.source);
+                for arg in &edge.args {
+                    let CallArgValue::Const { v } = arg.value else { continue };
+                    // Omit uncorroborated numeric matches so coincidental integers cannot
+                    // mark raw literal hits as "recorded references".
+                    if !call_arg_corroborated(f, v, source) { continue; }
+                    references.push(ReferencePoint {
+                        address: v,
+                        end: v.saturating_add(1),
+                        owner: f.entry,
+                        owner_name: f.name.clone(),
+                        kind: "call_argument",
+                        source,
+                        block: None,
+                        width: None,
+                        stride: None,
+                        bounds: None,
+                        geometry: None,
+                        exact: true,
+                        possible_strided: false,
+                        places: 0,
+                        guarded: false,
+                    });
+                }
+            }
+        }
+        references.sort_unstable_by_key(|r| (r.address, r.end, r.owner, r.source, r.kind));
+        let max_span_back = references.iter().map(|r| r.end.saturating_sub(r.address)).max().unwrap_or(1);
+        let mut table_words = BTreeMap::<u64, Vec<(u64, u16, Pc)>>::new();
+        for (table, slot_index, target) in self.slot_inventory() {
+            if let Some(bytes) = step
+                && let Some(off) = u64::from(slot_index).checked_mul(bytes)
+                && let Some(word_addr) = table.checked_add(off)
+            {
+                table_words.entry(word_addr).or_default().push((table, slot_index, target));
+            }
+        }
+        LiteralJoinIndex {
+            references,
+            strided,
+            max_span_back,
+            table_words,
+            function_entries,
+            truncated_functions,
+            call_args_truncated_functions,
+        }
+    }
+
     fn import_addresses(&self, range: &Range<u128>) -> BTreeSet<u64> {
         self.objects.iter().filter(|o| o.import_entry().is_some() && range.contains(&u128::from(o.base)))
             .map(|o| o.base).collect()
@@ -247,23 +508,55 @@ impl Index {
                 || exact_call(f, |pc| pc.1 == addr))
     }
 
-    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions, out: &mut impl Write) -> io::Result<()> {
+    /// Resolve an `--xrefs` target selector to its canonical guest address and optional function PC.
+    pub(super) fn resolve_xref_address_with_names(&self, names: &Names<'_>, value: &str) -> Result<(u64, Option<Pc>, bool), String> {
         let functions = names.callee_view();
-        let named = self.resolve_named_global(names, value).map_err(io::Error::other)?;
+        let named = self.resolve_named_global(names, value)?;
         let exact_function = !value.starts_with("0x") && !value.starts_with("0X")
             && !value.starts_with(|c: char| c.is_ascii_digit())
             && !self.matching_functions(names, value, NameTier::Exact).is_empty();
-        let (addr, target) = if let Some(selector) = named {
-            (selector.start(), None)
+        if let Some(selector) = named {
+            Ok((selector.start(), None, true))
         } else if let Some(raw) = hex_address(value).filter(|_| !exact_function) {
-            (self.reference_address(names, raw).map_err(io::Error::other)?, None)
+            Ok((self.reference_address(names, raw)?, None, false))
         } else {
-            let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
-            (target.1, Some(target))
-        };
+            let target = self.select_function(names, value, functions)?;
+            Ok((target.1, Some(target), true))
+        }
+    }
+
+    /// Public wrapper resolving an `--xrefs` selector to `(addr, optional_function_pc)`
+    /// with the same overlay, project, and hardware layers as `Index::xrefs`.
+    pub fn resolve_xref_target(
+        &self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&ir_analysis::project::Project>,
+        hardware: Option<super::HardwareNames<'_>>,
+    ) -> Result<(u64, Option<Pc>), String> {
+        let mut names = self.query_names(project, hardware);
+        names.sidecar = overlay;
+        self.resolve_xref_address_with_names(&names, value).map(|(addr, pc, _)| (addr, pc))
+    }
+
+    /// Public wrapper resolving an `--xrefs` selector with the same overlay, project, and hardware layers.
+    pub fn resolve_xref_address(
+        &self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&ir_analysis::project::Project>,
+        hardware: Option<super::HardwareNames<'_>>,
+    ) -> Result<u64, String> {
+        self.resolve_xref_target(value, overlay, project, hardware).map(|(addr, _)| addr)
+    }
+
+    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions,
+        image: Option<&crate::display::ImageReader<'_>>, out: &mut impl Write) -> io::Result<()> {
+        let functions = names.callee_view();
+        let (addr, target, is_named_or_target) = self.resolve_xref_address_with_names(names, value).map_err(io::Error::other)?;
         let point = u128::from(addr);
         let imports = self.import_addresses(&(point..point + 1));
-        let known_address = named.is_some() || target.is_some() || self.known_reference_address(names, addr);
+        let known_address = is_named_or_target || self.known_reference_address(names, addr);
         let truncated_functions = functions.values().filter(|f| f.local().data_refs_truncated).count();
         let call_args_truncated_functions = functions.values().filter(|f| f.local().call_args_truncated).count();
         let rows = functions.values().flat_map(|f| {
@@ -294,6 +587,7 @@ impl Index {
             remaining -= 1;
             true
         });
+        let target_preview = image.and_then(|img| img(addr, 64));
         let slot_nav = super::tables::function_slot_nav(self, names, target, addr, witnesses.cap(5), !witnesses.exact_only);
         #[derive(Serialize)]
         struct Row<'a> {
@@ -333,12 +627,18 @@ impl Index {
                 if let Some(note) = overlay.global(addr) { result["overlay_global"] = serde_json::json!(note); }
                 if let Some(note) = target.and_then(|pc| overlay.function(pc)) { result["overlay_target"] = serde_json::json!(note); }
             }
+            if let Some(preview) = &target_preview {
+                result["image_preview"] = serde_json::to_value(preview).unwrap_or_default();
+            }
             return write_json(out, &result);
         }
         write!(out, "Cross-references to {value:?} ({addr:#x})")?;
         if let Some(global) = names.sidecar.and_then(|o| o.global(addr))
             && let Some(name) = &global.name { write!(out, " [overlay:{}] {}", name.provenance, name.value)?; }
         writeln!(out, ":")?;
+        if let Some(preview) = &target_preview {
+            writeln!(out, "  {preview}")?;
+        }
         let render = |out: &mut dyn Write, f: &PublishedSummary, reference: Reference| {
             writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))
         };
@@ -429,27 +729,66 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn refs_from(&self, names: &Names<'_>, value: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn refs_from(
+        &self,
+        names: &Names<'_>,
+        value: &str,
+        json: bool,
+        preview: bool,
+        image: Option<&crate::display::ImageReader<'_>>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if preview && image.is_none() {
+            return Err(io::Error::other(
+                "--preview requires a matching guest image bound to the active index (--pe/--elf/--real/--n64 on CLI, or matching startup image in MCP)",
+            ));
+        }
         let functions = names.callee_view();
         let pc = self.select_function(names, value, functions).map_err(io::Error::other)?;
         let f = functions.get(pc).ok_or_else(|| io::Error::other(format!("no indexed body for {pc}")))?;
         let mut refs = BTreeMap::<u64, BTreeSet<Reference>>::new();
-        for reference in accesses(f, None).chain(operands(f)) {
+        for access in &f.local().accesses {
+            if access.cell { continue; }
+            let Ok(form) = crate::globals::Form::validate(access) else { continue };
+            let origin = form.coordinate(access, access.offset);
+            let geometry = classify_stride(access, form);
+            let row_addr = if geometry == StrideGeometry::Singleton {
+                form.singleton_address(access).unwrap_or(origin)
+            } else {
+                origin
+            };
+            let kind = if access.write { Kind::Write } else { Kind::Read };
+            let reference = Reference {
+                stride: (access.stride != 0).then_some(access.stride),
+                bounds: access.bounds,
+                geometry,
+                places: access.places,
+                guarded: access.guarded,
+                ..Reference::new(origin, access.source, kind)
+            };
+            refs.entry(row_addr).or_default().insert(reference);
+        }
+        for reference in operands(f) {
             refs.entry(reference.addr).or_default().insert(reference);
         }
+        let concrete_preview = |set: &BTreeSet<Reference>| {
+            preview && set.iter().any(|r| r.stride.is_none() || r.geometry == StrideGeometry::Singleton)
+        };
         #[derive(Serialize)]
         struct Row<'a> {
             address: u64, label: String, references: BTreeSet<Reference>,
+            #[serde(skip_serializing_if = "Option::is_none")] image_preview: Option<crate::display::ImagePreview>,
             #[serde(skip_serializing_if = "Vec::is_empty")] overlay_sites: Vec<(Pc, &'a crate::overlay::SiteNote)>,
         }
         let label = |addr| names.object_at(addr).to_string();
         if json {
             let references: Vec<_> = refs.into_iter().map(|(address, references)| {
+                let image_preview = if concrete_preview(&references) { image.and_then(|img| img(address, 64)) } else { None };
                 let overlay_sites = references.iter().filter_map(|r| {
                     let pc = r.source?;
                     Some((pc, names.site_note(f.entry, Some(pc))?))
                 }).collect();
-                Row { address, label: label(address), references, overlay_sites }
+                Row { address, label: label(address), references, image_preview, overlay_sites }
             }).collect();
             let mut result = serde_json::json!({"function": pc, "function_name": f.name,
                 "data_refs_truncated": f.local().data_refs_truncated, "references": references});
@@ -461,6 +800,9 @@ impl Index {
         writeln!(out, "Data references from {}:", FnName(names, Some(f), pc))?;
         for (addr, references) in refs {
             writeln!(out, "  {}", label(addr))?;
+            if concrete_preview(&references) && let Some(p) = image.and_then(|img| img(addr, 64)) {
+                writeln!(out, "    {p}")?;
+            }
             for reference in references {
                 writeln!(out, "    {reference}{}", names.site_label(f.entry, reference.source))?;
             }
@@ -550,7 +892,7 @@ mod tests {
     fn xrefs(index: &Index, target: &str) -> serde_json::Value {
         let names = index.query_names(None, None);
         let mut bytes = Vec::new();
-        index.xrefs(&names, target, true, Default::default(), &mut bytes).expect("xrefs query");
+        index.xrefs(&names, target, true, Default::default(), None, &mut bytes).expect("xrefs query");
         serde_json::from_slice(&bytes).expect("xrefs JSON")
     }
 
@@ -680,7 +1022,7 @@ mod tests {
             assert_eq!(selectors.select(&index, spelling), Ok(body));
             assert_eq!(index.select_entry_for_presentation(spelling, None), Ok(body));
             let mut out = Vec::new();
-            index.refs_from(&names, spelling, true, &mut out).expect("body evidence");
+            index.refs_from(&names, spelling, true, false, None, &mut out).expect("body evidence");
             let json: serde_json::Value = serde_json::from_slice(&out).expect("refs from");
             assert_eq!(json["references"][0]["address"], 0x1234);
         }
@@ -758,7 +1100,7 @@ mod tests {
         let mut names = index.query_names(None, None);
         names.sidecar = Some(&overlay);
         let mut bytes = Vec::new();
-        index.xrefs(&names, "80000300", true, Default::default(), &mut bytes).expect("xrefs query");
+        index.xrefs(&names, "80000300", true, Default::default(), None, &mut bytes).expect("xrefs query");
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).expect("xrefs JSON")["address"], alias);
     }
 
@@ -804,8 +1146,8 @@ mod tests {
         let names = index.query_names(None, None);
         for from in [false, true] {
             let render = |json, out: &mut Vec<u8>| {
-                if from { index.refs_from(&names, "reader", json, out) }
-                else { index.xrefs(&names, "0x2001", json, Default::default(), out) }
+                if from { index.refs_from(&names, "reader", json, false, None, out) }
+                else { index.xrefs(&names, "0x2001", json, Default::default(), None, out) }
             };
             let mut out = Vec::new();
             render(true, &mut out).expect("JSON references");
@@ -980,5 +1322,70 @@ mod tests {
         let text = std::str::from_utf8(&out).expect("function text");
         assert!(text.lines().any(|line| line.contains("indirect:initial_data")
             && line.contains("at 0x1114") && line.contains("[ABI-conditional (open-call preservation)]")), "{text}");
+    }
+
+    #[test]
+    fn literal_join_index_matches_strided_interior_and_wrapping_overlaps() {
+        let mut f = PublishedSummary::fixture();
+        f.edit_identity().entry = Pc(0, 0x1100);
+        f.edit_identity().name = "scanner".into();
+        f.edit_local().accesses = vec![
+            // Bounded non-wrapping stride touching 0x2000, 0x2004, 0x2008, 0x200c, 0x2010.
+            crate::Access {
+                base: 0x2000, offset: 0, width: 16, write: false, stride: 4,
+                bounds: Some((0, 4)), address_bits: 64, source: Some(Pc(0, 0x1104)),
+                ..Default::default()
+            },
+            // Unbounded stride hitting even offsets starting at 0x3000.
+            crate::Access {
+                base: 0x3000, offset: 0, width: 8, write: true, stride: 8,
+                bounds: None, address_bits: 64, source: Some(Pc(0, 0x1108)),
+                ..Default::default()
+            },
+            // Direct 4-byte access starting before a literal and overlapping its first byte.
+            crate::Access {
+                base: 0x4000, offset: 0, width: 32, write: false, stride: 0,
+                bounds: None, address_bits: 64, source: Some(Pc(0, 0x110c)),
+                ..Default::default()
+            },
+        ];
+        let index = Index { functions: vec![f], ..Default::default() };
+        let join = index.literal_join_index();
+        assert_eq!(join.references.len(), 1, "direct access only in sorted references");
+        assert_eq!(join.references[0].end, 0x4004);
+        let mut budget = 100_000usize;
+        let (hit_interior, _, inc1) = join.overlapping_strided(0x2009, 0x200f, 5, &mut budget);
+        assert!(!inc1);
+        assert_eq!(hit_interior.len(), 1);
+        assert_eq!(hit_interior[0].source, Some(Pc(0, 0x1104)));
+        assert_eq!(hit_interior[0].geometry, Some("bounded"));
+        assert!(join.overlapping_strided(0x200a, 0x200c, 5, &mut budget).0.is_empty());
+        let (hit_unbounded, _, inc2) = join.overlapping_strided(0x3010, 0x3014, 5, &mut budget);
+        assert!(!inc2);
+        assert_eq!(hit_unbounded.len(), 1);
+        assert_eq!(hit_unbounded[0].source, Some(Pc(0, 0x1108)));
+        assert!(hit_unbounded[0].possible_strided);
+        assert!(join.overlapping_strided(0x3011, 0x3017, 5, &mut budget).0.is_empty());
+        let (oversized, total_over, inc3) = join.overlapping_strided(0x3000, 0x5000, 5, &mut budget);
+        assert!(oversized.is_empty() && total_over == 0 && inc3, "unbounded span > 4096 must report incomplete");
+        assert!(!join.has_material_reference(0x3000, 0x3010), "unbounded stride must not count as material ref");
+        let mut zero_budget = 0usize;
+        assert!(join.overlapping_strided(0x3010, 0x3014, 5, &mut zero_budget).2, "exhausted budget must report incomplete");
+
+        // Singleton nonzero bound projects to concrete element address, not origin.
+        let mut s = PublishedSummary::fixture();
+        s.edit_identity().entry = Pc(0, 0x1200);
+        s.edit_identity().name = "singleton".into();
+        s.edit_local().accesses = vec![crate::Access {
+            base: 0x2000, offset: 0, width: 32, write: false, stride: 4,
+            bounds: Some((2, 2)), address_bits: 64, source: Some(Pc(0, 0x1204)),
+            ..Default::default()
+        }];
+        let sjoin = Index { functions: vec![s], ..Default::default() }.literal_join_index();
+        assert!(sjoin.has_material_reference(0x2008, 0x200c));
+        assert!(!sjoin.has_material_reference(0x2000, 0x2004), "origin must not match singleton [2,2]");
+        let (srefs, stotal) = sjoin.material_references(0x2008, 0x200c, 5);
+        assert_eq!(stotal, 1);
+        assert_eq!((srefs[0].address, srefs[0].end, srefs[0].geometry), (0x2008, 0x200c, Some("singleton")));
     }
 }

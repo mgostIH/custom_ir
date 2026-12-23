@@ -27,6 +27,91 @@ pub(super) fn read_image_bytes(arguments: Value, context: &mut ToolContext<'_, '
     Ok(image_bytes::write_preview(out, &preview, true).map_err(|error| error.to_string()))
 }
 
+pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        bytes: Option<String>,
+        #[serde(default)]
+        pointer: Option<ImageAddress>,
+        #[serde(default)]
+        encoding: Option<crate::search_image::EncodingChoice>,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        scope: crate::search_image::ScopeChoice,
+        #[serde(default)]
+        referenced: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        result_offset: Option<usize>,
+        #[serde(default)]
+        format: crate::format::TextFormat,
+    }
+    let ToolContext { active, out, bound, spec, .. } = context;
+    let image = bound.map(|bound| bound.image);
+    let r: Request = parse(arguments)?;
+    let mode = match (r.text, r.bytes, r.pointer) {
+        (Some(pattern), None, None) => crate::search_image::SearchMode::Text {
+            pattern,
+            encoding: r.encoding.unwrap_or_default(),
+            ignore_case: r.ignore_case,
+        },
+        (None, Some(hex), None) => {
+            if r.encoding.is_some() || r.ignore_case {
+                return Err(invalid("encoding and ignore_case require text"));
+            }
+            crate::search_image::SearchMode::Bytes { hex }
+        }
+        (None, None, Some(addr)) => {
+            if r.encoding.is_some() || r.ignore_case {
+                return Err(invalid("encoding and ignore_case require text"));
+            }
+            if r.referenced {
+                return Err(invalid("referenced is only supported with text or bytes"));
+            }
+            let parsed = match addr {
+                ImageAddress::Number(n) => n,
+                ImageAddress::Hex(s) => image_bytes::parse_address(&s)
+                    .ok_or_else(|| invalid("invalid pointer address"))?,
+            };
+            crate::search_image::SearchMode::Pointer { address: parsed }
+        }
+        (None, None, None) => return Err(invalid("search_image requires one of text, bytes, or pointer")),
+        _ => return Err(invalid("text, bytes, and pointer are mutually exclusive")),
+    };
+    let req = crate::search_image::SearchRequest {
+        mode,
+        scope: r.scope,
+        referenced_only: r.referenced,
+        limit: r.limit,
+        result_offset: r.result_offset.unwrap_or(0),
+    };
+    let json = r.format == crate::format::TextFormat::Json;
+    let image = match spec.target(image) {
+        Ok(image) => image,
+        Err(message) => return Ok(Err(message.into())),
+    };
+    let is_bound = active.as_ref().is_some_and(super::Active::is_bound);
+    let result = if is_bound {
+        match active.as_mut().expect("bound active index").with_bound_session(|session| {
+            crate::search_image::search_bound(image, Some(session), req, json, out)
+        }) {
+            Ok(inner) => inner,
+            Err(message) => Err(message),
+        }
+    } else if req.referenced_only {
+        Err("referenced requires a matching index bound to the startup image".into())
+    } else {
+        crate::search_image::search_bound(image, None, req, json, out)
+    };
+    Ok(result)
+}
+
 pub(super) fn eval_function(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let ToolContext { active, out, bound, spec, .. } = context;
     let image = bound.map(|bound| bound.image);

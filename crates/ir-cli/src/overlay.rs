@@ -39,6 +39,7 @@ pub(crate) const USAGE: &str = "Usage: custom-ir overlay init --output PATH (--p
   custom-ir overlay import-dwarf --elf PATH --overlay PATH [--base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
   custom-ir overlay import-trace --trace FILE --overlay PATH [--index INDEX | --image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
       [--base HEX] [--overlay-base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
+  custom-ir overlay search --overlay PATH [--pattern TEXT] [--provenance PROV] [--kind all|fn|global|struct|enum|site] [--limit N] [--format text|json]
   custom-ir overlay apply-batch --batch FILE --overlay PATH [--image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
       [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
 Overlay v2 data is presentation-only; hypotheses live in hypotheses.jsonl and never supply proof premises.";
@@ -234,6 +235,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let (mut dry_run, mut bitflags) = (false, false);
     let mut image = ImageOptions::default();
     let (mut trace_path, mut index_path, mut batch_path) = (None, None, None);
+    let (mut pattern_arg, mut provenance_arg, mut kind_arg, mut format_arg, mut limit_arg) = (None, None, None, None, None);
     let mut overlay_base = None;
     while let Some(flag) = args.next() {
         match (command.as_str(), flag.as_str()) {
@@ -273,10 +275,15 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("import-c", "--header") => &mut header,
             ("import-c", "--ptr-bits") => &mut ptr_bits,
             ("import-c", "--abi") => &mut abi,
+            ("search", "--pattern") => &mut pattern_arg,
+            ("search", "--provenance") => &mut provenance_arg,
+            ("search", "--kind") => &mut kind_arg,
+            ("search", "--format") => &mut format_arg,
+            ("search", "--limit") => &mut limit_arg,
             (
                 "import-c" | "import-dwarf" | "import-trace" | "apply-batch" | "migrate" | "undo"
                 | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "delete-struct"
-                | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note",
+                | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note" | "search",
                 "--overlay",
             ) => &mut path,
             ("import-dwarf", "--base") => &mut base,
@@ -294,6 +301,31 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }
     let expected_rev = parse_revision(revision.as_deref())?;
     match command.as_str() {
+        "search" => {
+            let path = PathBuf::from(path.ok_or("overlay search requires --overlay")?);
+            let existing = read_existing_overlay(&path, true)?;
+            let limit = limit_arg.as_deref()
+                .map(|s| s.parse::<usize>().map_err(|_| "--limit expects a nonnegative decimal count"))
+                .transpose()?;
+            let json = match format_arg.as_deref() {
+                None | Some("text") => false,
+                Some("json") => true,
+                Some(other) => return Err(format!("--format {other}: expected text or json")),
+            };
+            let kind = kind_arg.as_deref().unwrap_or("all");
+            if !matches!(kind, "all" | "fn" | "global" | "struct" | "enum" | "site") {
+                return Err(format!("--kind {kind}: expected all, fn, global, struct, enum, or site"));
+            }
+            overlay_search(
+                &existing,
+                pattern_arg.as_deref(),
+                provenance_arg.as_deref(),
+                kind,
+                limit,
+                json,
+                out,
+            )
+        }
         "migrate" => {
             let path = PathBuf::from(path.ok_or("overlay migrate requires --overlay")?);
             let (hyp_count, rev) = tx::migrate_v1_to_v2(&path)?;
@@ -697,6 +729,137 @@ fn trace_hypothesis_ops(image_sha1: &str, trace: ir_index::trace::Trace) -> Resu
         }
     }
     Ok(ops)
+}
+
+fn overlay_search(
+    overlay: &Overlay,
+    pattern: Option<&str>,
+    provenance_filter: Option<&str>,
+    kind_filter: &str,
+    limit: Option<usize>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let normalize_prov = |s: &str| -> String {
+        s.chars().filter(|c| !matches!(c, '-' | '_')).flat_map(char::to_lowercase).collect()
+    };
+    let valid_provenances = [
+        OverlayProvenance::Analyst,
+        OverlayProvenance::Agent,
+        OverlayProvenance::Imported,
+        OverlayProvenance::EvaluatedConstant,
+        OverlayProvenance::Rtti,
+        OverlayProvenance::DebugInfo,
+        OverlayProvenance::ObservedHypothesis,
+    ];
+    let prov_needle = if let Some(raw) = provenance_filter {
+        let norm = normalize_prov(raw);
+        if !valid_provenances.iter().any(|p| normalize_prov(&p.to_string()) == norm) {
+            return Err(format!(
+                "--provenance {raw:?}: expected analyst, agent, imported, evaluated-constant, rtti, debug-info, or observed-hypothesis"
+            ));
+        }
+        Some(norm)
+    } else {
+        None
+    };
+    let needle = pattern.map(str::to_lowercase);
+    let mut hits = Vec::<serde_json::Value>::new();
+    let matches_text = |text: &str| needle.as_deref().is_none_or(|n| text.to_lowercase().contains(n));
+    let matches_prov = |prov: &str| prov_needle.as_deref().is_none_or(|p| normalize_prov(prov) == p);
+    let mut push = |kind: &str, key: &str, field: &str, value: &str, prov: &str| {
+        if (kind_filter == "all" || kind_filter == kind) && matches_text(value) && matches_prov(prov) {
+            hits.push(serde_json::json!({
+                "kind": kind,
+                "key": key,
+                "field": field,
+                "value": value,
+                "provenance": prov,
+            }));
+        }
+    };
+    for (key, note) in &overlay.functions {
+        if let Some(s) = &note.name { push("fn", key, "name", &s.value, &s.provenance.to_string()); }
+        if let Some(s) = &note.comment { push("fn", key, "comment", &s.value, &s.provenance.to_string()); }
+        if let Some(s) = &note.return_hint {
+            let prov = s.provenance.to_string();
+            if let Some(name) = &s.value.name { push("fn", key, "return_name", name, &prov); }
+            if let Some(ty) = &s.value.type_hint { push("fn", key, "return_type", ty, &prov); }
+            if let Some(en) = &s.value.enum_ref { push("fn", key, "return_enum", en, &prov); }
+        }
+        for (reg, s) in &note.param_names { push("fn", key, &format!("param:{reg}"), &s.value, &s.provenance.to_string()); }
+        for (reg, s) in &note.param_types { push("fn", key, &format!("param_type:{reg}"), &s.value, &s.provenance.to_string()); }
+        for local in &note.locals {
+            let prov = local.name.provenance.to_string();
+            push("fn", key, "local", &local.name.value, &prov);
+            if let Some(s) = &local.type_hint { push("fn", key, "local_type", &s.value, &s.provenance.to_string()); }
+            if let Some(en) = &local.enum_ref { push("fn", key, "local_enum", en, &prov); }
+            if let Some(c) = &local.comment { push("fn", key, "local_comment", &c.value, &c.provenance.to_string()); }
+        }
+    }
+    for (key, note) in &overlay.globals {
+        if let Some(s) = &note.name { push("global", key, "name", &s.value, &s.provenance.to_string()); }
+        if let Some(s) = &note.type_hint { push("global", key, "type", &s.value, &s.provenance.to_string()); }
+        if let Some(s) = &note.comment { push("global", key, "comment", &s.value, &s.provenance.to_string()); }
+    }
+    for (name, def) in &overlay.structs {
+        // Struct and enum names carry no independent provenance stamp; do not borrow a child's stamp.
+        push("struct", name, "name", name, "unstamped");
+        for f in &def.fields {
+            let fprov = f.provenance.to_string();
+            let off = ir_index::display::Offset(i128::from(f.offset));
+            push("struct", name, &format!("field:{off}"), &f.name, &fprov);
+            if let Some(t) = &f.type_hint {
+                push("struct", name, &format!("field_type:{off}"), t, &fprov);
+            }
+            if let Some(en) = &f.enum_ref {
+                push("struct", name, &format!("field_enum:{off}"), en, &fprov);
+            }
+            if let Some(c) = &f.comment {
+                push("struct", name, &format!("field_comment:{off}"), c, &fprov);
+            }
+        }
+    }
+    for (name, def) in &overlay.enums {
+        push("enum", name, "name", name, "unstamped");
+        for (val, label) in &def.members {
+            push("enum", name, &format!("member:{val:#x}"), &label.value, &label.provenance.to_string());
+        }
+    }
+    for (key, note) in &overlay.site_notes {
+        let eval_prov = note.evaluated_provenance.map_or_else(|| "unstamped".to_owned(), |p| p.to_string());
+        if let Some(s) = &note.comment { push("site", key, "comment", &s.value, &s.provenance.to_string()); }
+        if let Some(s) = &note.decoded_string { push("site", key, "decoded_string", s, &eval_prov); }
+        if let Some(s) = &note.decoded_utf16le { push("site", key, "decoded_utf16le", s, &eval_prov); }
+        if let Some(s) = &note.evaluated_bytes_hex { push("site", key, "evaluated_bytes_hex", s, &eval_prov); }
+    }
+    let total = hits.len();
+    if let Some(cap) = limit { hits.truncate(cap); }
+    let omitted = total.saturating_sub(hits.len());
+    if json {
+        let doc = serde_json::json!({
+            "query": "overlay-search",
+            "total_matches": total,
+            "omitted_matches": omitted,
+            "matches": hits,
+        });
+        serde_json::to_writer(&mut *out, &doc).map_err(|e| e.to_string())?;
+        return writeln!(out).map_err(|e| e.to_string());
+    }
+    writeln!(out, "Overlay search: {total} match(es) (presentation-only; not proof premises)").map_err(|e| e.to_string())?;
+    for h in &hits {
+        writeln!(out, "  {} {} {}={} [{}]",
+            ir_eval::bytes::escape_safe_text(h["kind"].as_str().unwrap_or("")),
+            ir_eval::bytes::escape_safe_text(h["key"].as_str().unwrap_or("")),
+            ir_eval::bytes::escape_safe_text(h["field"].as_str().unwrap_or("")),
+            ir_eval::bytes::escape_safe_text(h["value"].as_str().unwrap_or("")),
+            ir_eval::bytes::escape_safe_text(h["provenance"].as_str().unwrap_or("")))
+            .map_err(|e| e.to_string())?;
+    }
+    if omitted != 0 {
+        writeln!(out, "  ... {omitted} match(es) omitted (adjust --limit)").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn read_regular(path: &Path, max: usize) -> Result<Vec<u8>, String> {

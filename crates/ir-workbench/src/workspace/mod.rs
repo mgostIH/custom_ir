@@ -57,6 +57,9 @@ impl IndependentIndex {
     pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl std::io::Write) -> Result<(), String> {
         self.0.query(option, arg, out)
     }
+    pub fn literal_join_index(&mut self) -> Result<ir_index::LiteralJoinIndex, String> {
+        self.0.literal_join_index()
+    }
     pub fn execute_bound(
         &mut self,
         query: &ir_index::ValidatedQuery,
@@ -91,6 +94,27 @@ impl PinnedIndex<'_> {
     pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl std::io::Write) -> Result<(), String> {
         self.0.query(option, arg, out)
     }
+    pub fn literal_join_index(&mut self) -> Result<ir_index::LiteralJoinIndex, String> {
+        self.0.literal_join_index()
+    }
+    pub fn resolve_xref_target(
+        &mut self,
+        value: &str,
+        overlay: Option<&Overlay>,
+        project: Option<&Project>,
+        hardware: Option<ir_index::driver::HardwareNames<'_>>,
+    ) -> Result<(u64, Option<ir_analysis::Pc>), String> {
+        self.0.resolve_xref_target(value, overlay, project, hardware)
+    }
+    pub fn resolve_xref_address(
+        &mut self,
+        value: &str,
+        overlay: Option<&Overlay>,
+        project: Option<&Project>,
+        hardware: Option<ir_index::driver::HardwareNames<'_>>,
+    ) -> Result<u64, String> {
+        self.0.resolve_xref_address(value, overlay, project, hardware)
+    }
     pub fn execute_bound(
         &mut self,
         query: &ir_index::ValidatedQuery,
@@ -109,6 +133,20 @@ impl PinnedIndex<'_> {
             "generation-pinned WorkspaceSession semantic contract was swapped"
         );
         result
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bound_query_with_xrefs(
+        &mut self,
+        options: &ir_index::driver::IndexOptions,
+        out: &mut impl std::io::Write,
+        hardware: Option<ir_index::driver::HardwareNames<'_>>,
+        image: Option<&ir_index::display::ImageReader<'_>>,
+        overlay: Option<&Overlay>,
+        trace: Option<&ir_index::trace::Trace>,
+        project: Option<&Project>,
+        enrich_xref: Option<&mut ir_index::driver::XrefEnricher<'_>>,
+    ) -> Result<(), String> {
+        options.run_bound_query_with_xrefs(self.0, out, hardware, image, overlay, trace, project, enrich_xref)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn run_bound_query(

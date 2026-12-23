@@ -4,6 +4,12 @@ use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest};
 use crate::HardwareLookup;
 use ir_analysis::project::{Annotations, FunctionAnnotation, Project};
 use crate::whole::RunProfile;
+
+/// Read-only hook invoked per `--xrefs` query inside [`IndexOptions::run_bound_query_with_xrefs`].
+/// Receives a borrowed [`crate::LiteralJoinIndex`] instead of `&mut WorkspaceSession` so callers
+/// cannot replace a generation-pinned archive.
+pub type XrefEnricher<'a> =
+    dyn FnMut(&crate::LiteralJoinIndex, u64, Option<ir_analysis::Pc>, Vec<u8>, bool, usize, &mut dyn Write) -> Result<(), String> + 'a;
 use flate2::{Compression, write::GzEncoder};
 use serde::Serialize;
 use std::{
@@ -110,7 +116,7 @@ macro_rules! query_usage {
         --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
         --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
         --callers TARGET | --callees TARGET | --function TARGET | --address PC | --symbol NAME\n      \
-        --xrefs TARGET [--exact-only] | --refs-from FUNC | --call-sites TARGET\n      \
+        --xrefs TARGET [--exact-only] | --refs-from FUNC [--preview] | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
         --field-search +0xN [--width BITS] [--reads-only|--writes-only] [--evidence all|sites|shapes] [--limit N] [--result-offset N]\n      \
@@ -482,8 +488,9 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
-            QueryRequest::RefsFrom { selector, witness_limit } => {
+            QueryRequest::RefsFrom { selector, preview, witness_limit } => {
                 options.queries.push(("--refs-from".into(), Some(check_selector("--refs-from", &selector)?)));
+                options.witnesses.preview = preview;
                 options.witnesses.limit = witness_limit;
                 limit_flag = witness_limit.map(|_| "--witness-limit");
             }
@@ -631,6 +638,7 @@ impl IndexOptions {
                     result.queries.push((flag.into(), None)),
                 "--open-only" => result.witnesses.open_only = true,
                 "--exact-only" => result.witnesses.exact_only = true,
+                "--preview" => result.witnesses.preview = true,
                 "--slot" => {
                     let slot = service::signed_displacement("--slot", value()?.to_str().unwrap_or_default())?;
                     if result.witnesses.slot.replace(slot).is_some() { return Err("repeated --slot".into()); }
@@ -905,6 +913,7 @@ impl IndexOptions {
         let globals = has("--who-touches") || has("--global-struct");
         if self.witnesses.open_only && !has("--indirect-sites") { return Err("--open-only requires --indirect-sites".into()); }
         if self.witnesses.exact_only && !has("--xrefs") { return Err("--exact-only requires --xrefs".into()); }
+        if self.witnesses.preview && !has("--refs-from") { return Err("--preview requires --refs-from".into()); }
         if (self.witnesses.slot.is_some() || self.witnesses.vptr.is_some()) && !has("--indirect-sites") {
             return Err("--slot and --vptr require --indirect-sites".into());
         }
@@ -1073,27 +1082,62 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>, project: Option<&Project>,
     ) -> Result<(), String> {
+        self.run_bound_query_with_xrefs(session, out, hardware, image, overlay, trace, project, None)
+    }
+
+    /// Per-query `--xrefs` enrichment hook invoked inside the query dispatch loop
+    /// so multi-query invocations never concatenate multiple JSON documents into one buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bound_query_with_xrefs(
+        &self, session: &mut WorkspaceSession, out: &mut impl Write, hardware: Option<HardwareNames<'_>>,
+        image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
+        trace: Option<&crate::trace::Trace>, project: Option<&Project>,
+        mut enrich_xref: Option<&mut XrefEnricher<'_>>,
+    ) -> Result<(), String> {
         if let Some(trace) = trace { trace.check_query_header(session.header()).map_err(|error| error.to_string())?; }
-        if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
-            return Err("guest image flags require --global-struct".into());
+        if image.is_some()
+            && !self.queries.iter().any(|(flag, _)| {
+                matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from")
+            })
+        {
+            return Err("guest image flags require --global-struct, --who-touches, --xrefs, or --refs-from".into());
         }
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project, hardware, self.query_options());
         }
         let mut call_paths = self.call_paths.iter().map(|(from, to)| (from.as_str(), to.as_str()));
         let base = QueryOptions { image, overlay, trace, ..self.query_options() };
+        let mut cached_join: Option<crate::LiteralJoinIndex> = None;
         for (flag, value) in &self.queries {
             let options = if flag == "--call-paths" {
                 QueryOptions { call_paths: call_paths.next(), ..base }
             } else { base };
-            session.query_with_options(flag, value.as_deref(), &mut *out, project, hardware, options)?;
+            if flag == "--xrefs"
+                && let Some(val) = value.as_deref()
+                && let Some(enrich) = enrich_xref.as_deref_mut()
+            {
+                let mut buf = Vec::new();
+                session.query_with_options(flag, Some(val), &mut buf, project, hardware, options)?;
+                let (target_addr, target_pc) = session.resolve_xref_target(val, overlay, project, hardware)?;
+                let join = match &cached_join {
+                    Some(existing) => existing,
+                    None => cached_join.insert(session.literal_join_index()?),
+                };
+                enrich(join, target_addr, target_pc, buf, self.json, self.witness_cap(5), out)?;
+            } else {
+                session.query_with_options(flag, value.as_deref(), &mut *out, project, hardware, options)?;
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn primary_query(&self) -> Option<(&str, Option<&str>)> {
+    pub fn primary_query(&self) -> Option<(&str, Option<&str>)> {
         self.queries.first().map(|(flag, arg)| (flag.as_str(), arg.as_deref()))
     }
+
+    pub fn is_json(&self) -> bool { self.json }
+
+    pub fn witness_cap(&self, default: usize) -> usize { self.witnesses.cap(default) }
 
     pub(crate) fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,

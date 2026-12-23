@@ -43,6 +43,8 @@ struct Query {
     open_only: bool,
     #[serde(default)]
     exact_only: bool,
+    #[serde(default)]
+    preview: bool,
     #[serde(default, deserialize_with = "present_number")]
     max_depth: Option<usize>,
     #[serde(default)]
@@ -136,12 +138,33 @@ fn run_validated_query(context: &mut ToolContext<'_, '_, '_>, query: ValidatedQu
     if format == Format::Json && !query.supports_json() {
         return Err(invalid(format!("{} does not support JSON with the supplied query options", query.request().flag())));
     }
-    let ToolContext { active, out, overlay, trace, project, spec, .. } = context;
+    let ToolContext { active, bound, out, overlay, trace, project, spec, .. } = context;
+    // Never mix startup image bytes into Archive::Independent or differently placed Archive::PieRuntime.
+    let bound = (*bound).filter(|_| active.as_ref().is_some_and(super::Active::is_bound));
+    let preview = |at, len| bound.and_then(|b| b.image.exact_preview(at, len));
+    let is_xrefs = query.request().flag() == "--xrefs";
     Ok(spec.with_index(active, |active| {
         let hardware = crate::inspect::indexed_hardware(&active.header().semantic_contract.isa);
+        let image = bound.map(|_| &preview as &ir_index::display::ImageReader<'_>);
+        if is_xrefs && let Some(b) = bound {
+            let mut buf = Vec::new();
+            active.execute_bound(&query, QueryPresentation {
+                hardware, json: format == Format::Json, overlay: overlay.value.as_ref(),
+                trace: trace.map(|t| t.trace), image, project: *project, ..Default::default()
+            }, &mut buf)?;
+            let QueryRequest::Xrefs { selector: target_sel, witness_limit, .. } = query.request() else {
+                unreachable!("is_xrefs verified");
+            };
+            let (target_addr, target_pc) = active.with_bound_session(|session| {
+                session.resolve_xref_target(target_sel, overlay.value.as_ref(), *project, hardware)
+            })??;
+            let join = active.with_bound_session(|session| session.literal_join_index())??;
+            let cap = witness_limit.unwrap_or(5);
+            return crate::search_image::append_xref_pointers(b.image, Some(&join), target_addr, target_pc, buf, format == Format::Json, cap, out);
+        }
         active.execute_bound(&query, QueryPresentation {
             hardware, json: format == Format::Json, overlay: overlay.value.as_ref(),
-            trace: trace.map(|t| t.trace), project: *project, ..Default::default()
+            trace: trace.map(|t| t.trace), image, project: *project, ..Default::default()
         }, out)
     }))
 }
@@ -228,6 +251,6 @@ pub(super) fn query_index(arguments: Value, context: &mut ToolContext<'_, '_, '_
         request.include_possible, request.selector_breakdown, request.reads_only, request.writes_only,
         request.max_depth, request.offset, request.slot, request.vptr, request.width, request.evidence,
         request.limit, request.result_offset, limit, request.by_loss,
-    ).and_then(QueryRequest::validate).map_err(invalid)?;
+    ).and_then(|q| q.with_preview(request.preview)).and_then(QueryRequest::validate).map_err(invalid)?;
     run_validated_query(context, query, request.format)
 }

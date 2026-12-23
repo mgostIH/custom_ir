@@ -616,9 +616,7 @@ impl<'a> PseudoPlan<'a> {
             .partition_point(|&(base, _)| base <= addr)
             .checked_sub(1)?];
         let tail = bytes.get(usize::try_from(addr - base).ok()?..)?;
-        let end = tail.iter().take(81).position(|&b| b == 0)?;
-        let text = std::str::from_utf8(&tail[..end]).ok()?;
-        (end >= 3 && text.chars().all(|c| !c.is_control())).then_some(text)
+        ir_passes::bytes::decode_utf8_cstr_borrowed(tail, 3, 80)
     }
 
     fn expression(&self, out: &mut impl Write, inst: &Inst, site: Option<Site>) -> io::Result<()> {

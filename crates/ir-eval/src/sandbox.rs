@@ -4,7 +4,7 @@ use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site, SourceInst},
 };
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 const ALIGN: u64 = 16;
 const DELAY_SLOT_OFFSET: u64 = 4;
@@ -1713,10 +1713,7 @@ impl BytePreview {
     pub fn new(bytes: &[u8], max_len: usize) -> Self {
         let complete = bytes.len() <= max_len;
         let bytes = &bytes[..bytes.len().min(max_len)];
-        let mut hex = String::new();
-        for byte in bytes {
-            write!(hex, "{byte:02x}").expect("writing to String");
-        }
+        let hex = crate::bytes::encode_hex(bytes);
         let utf8 = if complete {
             bytes.strip_suffix(&[0]).unwrap_or(bytes)
         } else {
@@ -1724,7 +1721,7 @@ impl BytePreview {
         };
         let utf8 = std::str::from_utf8(utf8)
             .ok()
-            .filter(|s| printable(s))
+            .filter(|s| s.chars().all(crate::bytes::is_eval_printable))
             .map(str::to_owned);
         let utf16 = if complete {
             bytes.strip_suffix(&[0, 0]).unwrap_or(bytes)
@@ -1738,15 +1735,9 @@ impl BytePreview {
                 char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
                     .collect::<Result<String, _>>()
                     .ok()
-                    .filter(|s| printable(s))
+                    .filter(|s| s.chars().all(crate::bytes::is_eval_printable))
             })
             .flatten();
         Self { hex, utf8, utf16le }
     }
-}
-
-fn printable(string: &str) -> bool {
-    string
-        .chars()
-        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
 }

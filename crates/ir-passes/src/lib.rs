@@ -1,5 +1,6 @@
 //! Register promotion, canonicalization and specialization under an explicit observation contract.
 pub use ir_core::{MemoryContract, observation::{HostBus, ObservationContract}};
+pub use ir_eval::bytes;
 use ir_core::{ast::Function, provenance::Provenance, verify::verify};
 
 /// Pass diagnostics include the offending source site where available.

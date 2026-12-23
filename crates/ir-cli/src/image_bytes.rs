@@ -248,25 +248,34 @@ impl Image {
 
     pub(crate) fn preview_at(&self, address: GuestDataAddr, length: usize) -> Option<ImagePreview> {
         let (address, span) = self.locate(address.get())?;
-        let length = length.min(span.bytes.len()).min(MAX_LENGTH);
+        let max_len = length.min(span.bytes.len()).min(MAX_LENGTH);
+        let length = self.admitted.concrete_prefix(address, max_len)?;
+        if length == 0 { return None; }
         Some(self.preview(address, span, length))
+    }
+
+    /// Exact-address preview for archive queries: never re-resolves a raw
+    /// coordinate to a different guest address.
+    pub(crate) fn exact_preview(&self, at: u64, length: usize) -> Option<ImagePreview> {
+        let address = self.data_address(at).ok().filter(|address| address.get() == at)?;
+        self.preview_at(address, length)
     }
 
     fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {
         let immutable = self.immutable_bytes(address, length);
         let bytes = &span.bytes[..length];
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        let digits = b"0123456789abcdef";
-        for &byte in bytes {
-            hex.push(char::from(digits[usize::from(byte >> 4)]));
-            hex.push(char::from(digits[usize::from(byte & 15)]));
-        }
-        let valid = std::str::from_utf8(bytes).unwrap_or_else(|error| {
-            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("UTF-8 validator's prefix")
-        });
-        let utf8 = valid.chars().take_while(|&ch| printable(ch)).collect();
-        let words = bytes.as_chunks::<2>().0.iter().map(|&word| u16::from_le_bytes(word));
-        let utf16le = char::decode_utf16(words).map_while(|ch| ch.ok().filter(|&ch| printable(ch))).collect();
+        let hex = ir_eval::bytes::encode_hex(bytes);
+        let policy = ir_eval::bytes::DecodePolicy {
+            min_chars: 0,
+            max_bytes: length,
+            terminator: ir_eval::bytes::TerminatorPolicy::BoundedPrefix,
+            allow_whitespace_controls: false,
+            reject_format_chars: true,
+        };
+        let utf8 = ir_eval::bytes::decode_text(bytes, ir_eval::bytes::TextEncoding::Utf8, policy)
+            .map(|d| d.text).unwrap_or_default();
+        let utf16le = ir_eval::bytes::decode_text(bytes, ir_eval::bytes::TextEncoding::Utf16Le, policy)
+            .map(|d| d.text).unwrap_or_default();
         let section = span.name.chars().map(|ch| if printable(ch) { ch } else { '\u{fffd}' }).collect();
         ImagePreview { address, length, section, section_start: span.start, section_end: span.end, immutable, hex, utf8, utf16le }
     }
@@ -282,8 +291,7 @@ pub(crate) fn validate_selector(target: &str) -> Result<(), String> {
 }
 
 pub(crate) fn printable(ch: char) -> bool {
-    !ch.is_control() && !matches!(ch, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+    ir_eval::bytes::is_safe_printable(ch)
 }
 
 pub(crate) fn parse_address(text: &str) -> Option<u64> {

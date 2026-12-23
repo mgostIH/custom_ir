@@ -103,7 +103,7 @@ pub enum QueryRequest {
     TransitiveEffects { selector: String, max_depth: Option<usize>, witness_limit: Option<usize> },
     Failures { witness_limit: Option<usize> },
     Xrefs { selector: String, exact_only: bool, witness_limit: Option<usize> },
-    RefsFrom { selector: String, witness_limit: Option<usize> },
+    RefsFrom { selector: String, preview: bool, witness_limit: Option<usize> },
     ListFunctions,
 }
 
@@ -138,6 +138,15 @@ impl QueryRequest {
             Self::Xrefs { .. } => "--xrefs",
             Self::RefsFrom { .. } => "--refs-from",
             Self::ListFunctions => "--list-functions",
+        }
+    }
+
+    pub fn with_preview(self, preview: bool) -> Result<Self, String> {
+        if !preview { return Ok(self); }
+        if let Self::RefsFrom { selector, witness_limit, .. } = self {
+            Ok(Self::RefsFrom { selector, preview: true, witness_limit })
+        } else {
+            Err(format!("--preview is only supported on --refs-from (got {})", self.flag()))
         }
     }
 
@@ -281,7 +290,7 @@ impl QueryRequest {
             "--transitive-effects" => no_filters(Self::TransitiveEffects { selector: need(option)?, max_depth, witness_limit }),
             "--failures" => no_filters(Self::Failures { witness_limit }),
             "--xrefs" => no_filters(Self::Xrefs { selector: need(option)?, exact_only, witness_limit }),
-            "--refs-from" => no_filters(Self::RefsFrom { selector: need(option)?, witness_limit }),
+            "--refs-from" => no_filters(Self::RefsFrom { selector: need(option)?, preview: false, witness_limit }),
             "--call-sites" => no_filters(Self::CallSites { selector: need(option)? }),
             "--list-functions" => no_filters(Self::ListFunctions),
             "--open-breakdown" => no_filters(Self::OpenBreakdown { by_loss, witness_limit: witness_limit.or(limit) }),
@@ -530,7 +539,7 @@ mod tests {
             QueryRequest::TransitiveEffects { selector: "caller".into(), max_depth: Some(2), witness_limit: Some(4) },
             QueryRequest::Failures { witness_limit: None },
             QueryRequest::Xrefs { selector: "0x4000".into(), exact_only: false, witness_limit: Some(4) },
-            QueryRequest::RefsFrom { selector: "caller".into(), witness_limit: None },
+            QueryRequest::RefsFrom { selector: "caller".into(), preview: false, witness_limit: None },
             QueryRequest::ListFunctions,
         ];
         assert_eq!(requests.len(), 28);

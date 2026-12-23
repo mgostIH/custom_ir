@@ -21,6 +21,7 @@ pub struct QueryPresentation<'a> {
     pub project: Option<&'a Project>,
     pub overlay: Option<&'a crate::overlay::Overlay>,
     pub trace: Option<&'a crate::trace::Trace>,
+    pub image: Option<&'a crate::display::ImageReader<'a>>,
     /// `None` uses the query default, `Some(0)` omits examples, and
     /// `Some(usize::MAX)` requests every witness.
     pub witness_limit: Option<usize>,
@@ -85,7 +86,7 @@ impl WorkspaceSession {
         presentation: QueryPresentation<'_>,
         out: impl Write,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, hardware, witness_limit, by_loss } = presentation;
+        let QueryPresentation { json, project, overlay, trace, image, hardware, witness_limit, by_loss } = presentation;
         if witness_limit.is_some() || by_loss {
             return Err("witness_limit and by_loss belong on QueryRequest, not QueryPresentation".into());
         }
@@ -96,6 +97,7 @@ impl WorkspaceSession {
         options.json = json;
         options.overlay = overlay;
         options.trace = trace;
+        options.image = image;
         let (flag, arg) = query.options().primary_query().ok_or("missing validated query")?;
         self.query_with_options(flag, arg, out, project, hardware, options)
     }
@@ -126,6 +128,28 @@ impl WorkspaceSession {
         Ok(Scorecard::from_index(self.full_index()?, false))
     }
 
+    /// Resolve an `--xrefs` selector structurally to `(addr, optional_function_pc)` without scraping formatted output.
+    pub fn resolve_xref_target(
+        &mut self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&Project>,
+        hardware: Option<HardwareNames<'_>>,
+    ) -> Result<(u64, Option<ir_analysis::Pc>), String> {
+        self.full_index()?.resolve_xref_target(value, overlay, project, hardware)
+    }
+
+    /// Resolve an `--xrefs` selector structurally to its guest address without scraping formatted output.
+    pub fn resolve_xref_address(
+        &mut self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&Project>,
+        hardware: Option<HardwareNames<'_>>,
+    ) -> Result<u64, String> {
+        self.full_index()?.resolve_xref_address(value, overlay, project, hardware)
+    }
+
     /// Run one query with the same arguments and text output as [`Index::query`].
     pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_options(option, arg, out, None, None, QueryOptions::default())
@@ -147,14 +171,14 @@ impl WorkspaceSession {
     pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
         presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, witness_limit, by_loss, hardware } = presentation;
+        let QueryPresentation { json, project, overlay, trace, image, witness_limit, by_loss, hardware } = presentation;
         if by_loss && option != "--open-breakdown" { return Err("by_loss requires --open-breakdown".into()); }
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
         if let Some(trace) = trace { trace.check_query_header(self.header()).map_err(|error| error.to_string())?; }
         let witnesses = WitnessOptions { limit: witness_limit, by_loss, ..Default::default() };
-        self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
+        self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, image, witnesses, ..Default::default() })
     }
 
     /// All presentation candidates, including names with no indexed body.
@@ -264,6 +288,11 @@ impl WorkspaceSession {
         // Project overlays change function selection; whole-graph requests
         // need the input rows themselves, not just the selector directory.
         self.full_index()?.query_with_options(option, arg, out, project, hardware, options)
+    }
+
+    /// Build a sorted read-only reference directory for single-pass literal and pointer joins.
+    pub fn literal_join_index(&mut self) -> Result<crate::LiteralJoinIndex, String> {
+        Ok(self.full_index()?.literal_join_index())
     }
 
     fn full_index(&mut self) -> Result<&Index, String> {
