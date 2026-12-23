@@ -957,6 +957,8 @@ fn analyze_impl(
         }
         let base = result.constraints.count;
         let remaining = limit.saturating_sub(base);
+        let mut extracted_locals = Vec::with_capacity(members.len());
+        let mut total_local_nodes = 0usize;
         for &i in &members {
             let addr = addresses[i];
             let f = &fs[&addr];
@@ -1069,11 +1071,25 @@ fn analyze_impl(
                 &mut t.functions.entry(addr).or_default().retypd
             }));
             let local = extract(addr, f, abi, &known, frame, context, source);
+            total_local_nodes = total_local_nodes.saturating_add(local.graph.count);
+            extracted_locals.push((i, addr, literals, ranges, local));
+        }
+        let region_footprint_only = footprint_only
+            || (fallbacks && guard.is_none() && total_local_nodes > remaining);
+        if region_footprint_only && !footprint_only {
+            if let Some(t) = times.as_deref_mut() {
+                t.partial_regions.extend(members.iter().map(|&i| addresses[i]));
+            }
+            for &i in &members {
+                withheld[i] = true;
+            }
+        }
+        for (i, addr, literals, ranges, local) in extracted_locals {
             result.immutable_literals.extend(
                 literals.into_iter().map(|(site, literal)| ((addr, site), literal)),
             );
             result.ranges.insert(addr, ranges);
-            let offset = if footprint_only {
+            let offset = if region_footprint_only {
                 // Cell grounding uses the original node namespace and exact
                 // generating flows, not solved or imported type constraints.
                 let limit = if guard.is_some() { remaining } else { usize::MAX - base };
@@ -1148,7 +1164,7 @@ fn analyze_impl(
             let offset = local_offsets[i];
             for (&block, call) in calls {
                 let site = remap_signature(&call.signature, |n| rebase(n, offset));
-                if footprint_only {
+                if region_footprint_only {
                     // The call keeps its interface; nothing is typed.
                 } else if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
                     if component[j] == id {
@@ -1226,8 +1242,11 @@ fn analyze_impl(
                 );
             }
         }
-        if footprint_only {
+        if region_footprint_only {
             result.constraints.count = base + region.count;
+            if !footprint_only {
+                result.types.resize(base + region.count, Inferred::default());
+            }
             if let Some((wanted, out)) = &mut exports {
                 for &i in &members {
                     let addr = addresses[i];
@@ -1297,6 +1316,17 @@ fn analyze_impl(
                         }
                     }
                 }
+            }
+            Err(error) if fallbacks && guard.is_none() && region_type_budget(&error) => {
+                if let Some((_, _, partials, _)) = lists.as_mut() {
+                    partials.extend(members.iter().map(|&i| addresses[i]));
+                }
+                for &i in &members {
+                    withheld[i] = true;
+                }
+                result.constraints.count = base + region.count;
+                result.types.resize(base + region.count, Inferred::default());
+                continue;
             }
             Err(error) => return Err(error),
         };

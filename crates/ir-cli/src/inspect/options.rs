@@ -25,6 +25,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 or a relocatable PE (default: its preferred image base)
   --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
                                 bits clear at each modeled SSE instruction; RC and flags stay dynamic
+  --use-index-assumptions        ELF/PE with --index: explicitly adopt the matched index's MXCSR policy
+                                (mutually exclusive with --assume-default-mxcsr; never silent)
   --index-exports               ELF/PE: add summaries and dispatch tables for --link
                                 (export names are indexed by default)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
@@ -136,6 +138,7 @@ pub(crate) struct Options {
     pub limits: Limits,
     pub assume_aligned_loads: bool,
     pub assume_default_mxcsr: bool,
+    pub use_index_assumptions: bool,
     pub emit_ir: bool,
     pub export_ir: Option<PathBuf>,
     pub slices: Vec<String>,
@@ -343,6 +346,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
             "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
+            "--use-index-assumptions" => options.use_index_assumptions = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
             "--observed-vptr-stability" => options.observed_vptr_stability = true,
             "--index-exports" => options.index_exports = true,
@@ -477,6 +481,17 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.assume_default_mxcsr && !executable && source.as_deref() != Some("--help") {
         return Err("--assume-default-mxcsr requires --elf or --pe".into());
+    }
+    if options.use_index_assumptions && source.as_deref() != Some("--help") {
+        if !executable {
+            return Err("--use-index-assumptions requires --elf or --pe".into());
+        }
+        if options.index_file.is_none() || options.index.index_out.is_some() {
+            return Err("--use-index-assumptions requires --index FILE (not --index-all)".into());
+        }
+        if options.assume_default_mxcsr {
+            return Err("--use-index-assumptions and --assume-default-mxcsr are mutually exclusive".into());
+        }
     }
     if (options.index_exports || !options.links.is_empty()) && !executable {
         return Err("--index-exports and --link require --elf or --pe".into());

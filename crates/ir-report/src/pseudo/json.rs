@@ -419,18 +419,20 @@ pub fn render_pseudo_json(
         let fn_json = plan_to_json(&plan, overlay, function_options.strict).map_err(io::Error::other)?;
         functions.push(fn_json);
     }
-    let doc = json!({
-        "format": "custom-ir-pseudo-json",
-        "format_version": PSEUDO_JSON_VERSION,
-        "isa": input.isa,
-        "abi": input.abi_name,
-        "view": format!("{:?}", input.view),
-        "frame": format!("{:?}", input.frame),
-        "memory": format!("{:?}", input.memory),
-        "strict": opts.strict,
-        "functions": functions,
-    });
-    serde_json::to_writer_pretty(&mut *out, &doc).map_err(io::Error::other)?;
+    let mut doc = serde_json::Map::new();
+    doc.insert("format".into(), json!("custom-ir-pseudo-json"));
+    doc.insert("format_version".into(), json!(PSEUDO_JSON_VERSION));
+    doc.insert("isa".into(), json!(input.isa));
+    doc.insert("abi".into(), json!(input.abi_name));
+    doc.insert("view".into(), json!(format!("{:?}", input.view)));
+    doc.insert("frame".into(), json!(format!("{:?}", input.frame)));
+    doc.insert("memory".into(), json!(format!("{:?}", input.memory)));
+    doc.insert("strict".into(), json!(opts.strict));
+    if let Some(notice) = input.supplements.type_notice {
+        doc.insert("type_analysis_notice".into(), json!(notice));
+    }
+    doc.insert("functions".into(), json!(functions));
+    serde_json::to_writer_pretty(&mut *out, &Value::Object(doc)).map_err(io::Error::other)?;
     writeln!(out)
 }
 

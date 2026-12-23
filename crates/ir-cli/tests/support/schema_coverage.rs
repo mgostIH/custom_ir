@@ -13,6 +13,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
         "elf pe real n64 base checkout project rom arm thumb hardware fixture"),
     ("inspect", "decompile_pseudo export_ir", "overlay allow-sha1-mismatch format"),
     ("inspect", "decompile_pseudo export_ir slice_function", "index"),
+    ("inspect", "", "use-index-assumptions"),
     ("inspect", "decompile_pseudo", "trace receipts"),
     ("inspect", "", "export-ir"),
     ("inspect", "decompile_pseudo export_ir slice_function specialize_function", "immutable-boot-payload immutable-boot-rodata"),

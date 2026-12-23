@@ -742,6 +742,9 @@ pub fn render_pseudo(
         input.view, input.frame, input.memory)?;
     let detailed = opts.strict || opts.verbose;
     image_contract(out, input, opts)?;
+    if let Some(notice) = input.supplements.type_notice {
+        writeln!(out, "// Notice: {}", render::note_text(notice))?;
+    }
     let fallback;
     let opts = if let EffectRun::Unavailable(error) = &effect_run {
         writeln!(out, "{}; retaining L1 effects verbatim.", effects_diagnostic(error))?;

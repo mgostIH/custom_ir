@@ -2585,7 +2585,13 @@ use crate::summary::FunctionOutcome;
         if self.mxcsr_sites != 0 {
             writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
         }
-        writeln!(out, "image: {} {} {} view={}", header.semantic_contract.sha1, header.semantic_contract.isa, header.semantic_contract.abi, header.semantic_contract.view.as_str())?;
+        let mxcsr_policy = if header.semantic_contract.isa == "x86" {
+            match header.semantic_contract.assumptions.assume_default_mxcsr {
+                crate::MxcsrAssumption::Checked => " MXCSR policy: checked",
+                crate::MxcsrAssumption::DefaultControlsAtOpSites => " MXCSR policy: default-controls-at-op-sites",
+            }
+        } else { "" };
+        writeln!(out, "image: {} {} {} view={}{mxcsr_policy}", header.semantic_contract.sha1, header.semantic_contract.isa, header.semantic_contract.abi, header.semantic_contract.view.as_str())?;
         let (bodies, contracts): (Vec<_>, Vec<_>) = header.contracts.iter()
             .partition(|contract| contract.starts_with(crate::whole::DECLARED_BODY_PREFIX));
         if !contracts.is_empty() {

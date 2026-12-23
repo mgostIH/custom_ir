@@ -320,6 +320,14 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
         } else {
             options.assume_default_mxcsr
         }
+    } else if options.use_index_assumptions
+        && let Some(index_path) = options.index_file.as_deref()
+    {
+        let session = ir_index::WorkspaceSession::open(index_path)?;
+        let mxcsr = session.header().semantic_contract.assumptions.assume_default_mxcsr
+            == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+        options.assume_default_mxcsr = mxcsr;
+        mxcsr
     } else {
         options.assume_default_mxcsr
     };

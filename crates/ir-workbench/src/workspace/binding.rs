@@ -106,7 +106,7 @@ impl<'a> Identity<'a> {
                 ir_index::MxcsrAssumption::DefaultControlsAtOpSites =>
                     "Remove --assume-default-mxcsr or rebuild the index with it.",
                 ir_index::MxcsrAssumption::Checked =>
-                    "Pass --assume-default-mxcsr or rebuild the index without it.",
+                    "Pass --assume-default-mxcsr (or explicit --use-index-assumptions) or rebuild the index without it.",
             });
         }
         if diffs.is_empty() {

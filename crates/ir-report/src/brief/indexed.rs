@@ -190,6 +190,12 @@ pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
 
 pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
+    let mxcsr = if index.contract().isa == "x86" {
+        match index.contract().assumptions.assume_default_mxcsr {
+            ir_index::MxcsrAssumption::Checked => "; MXCSR policy: checked",
+            ir_index::MxcsrAssumption::DefaultControlsAtOpSites => "; MXCSR policy: default-controls-at-op-sites",
+        }
+    } else { "" };
     if !verbose {
         let declared = if index.contract().has_declarations() {
             "; rows marked declared-contract rest on function bodies the project declares"
@@ -197,9 +203,9 @@ pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
         let proved = if !index.contract().proved.is_empty() {
             "; rows marked proved-receipt rest on exact proof receipts"
         } else { "" };
-        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?} (report only{declared}{proved}; --verbose for assumptions)", index.contract().view.as_str());
+        return writeln!(out, "Indexed evidence: matched image, ISA and ABI; snapshot view={:?}{mxcsr} (report only{declared}{proved}; --verbose for assumptions)", index.contract().view.as_str());
     }
-    writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?} (separate from live L1); report only, no bodies imported or completeness changed", index.contract().view.as_str())?;
+    writeln!(out, "Indexed callee evidence: matched image SHA-1, ISA and ABI; snapshot view={:?}{mxcsr} (separate from live L1); report only, no bodies imported or completeness changed", index.contract().view.as_str())?;
     for contract in &index.header.contracts {
         writeln!(out, "  Index assumption: {contract:?}")?;
     }
