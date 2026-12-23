@@ -344,13 +344,13 @@ impl StatusRegisterModel {
                 .then_some(capture)
         };
         let capture = polarity(high, 14)?;
-        self.control_origin(values, capture, 0x6000)?;
+        let origin = self.control_origin(values, capture, 0x6000)?;
         if values.width(directed) != Width::B1 { return None; }
         let directed = values.def(directed)?;
         let (Op::Binary(Binary::Xor), [a, b]) = (&directed.inst.op, directed.inst.args.as_slice()) else { return None; };
         for (low, high) in [(a, b), (b, a)] {
             if polarity(low, 13) == Some(capture) && polarity(high, 14) == Some(capture) {
-                return Some(capture);
+                return Some(origin);
             }
         }
         None

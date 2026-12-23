@@ -2328,8 +2328,13 @@ fn failed_snapshot_retains_the_call_push_without_asserting_a_callback_only_when_
             let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, snapshot,
                 (FrameContract::AbiPrivateLocals, &abi));
             assert!(!text.contains("host observes state"), "{text}");
-            for write in ["0x1005", "rip = ", "cf = "] {
+            assert_eq!(text.contains("state-retained: failed-analysis"), retain, "{text}");
+            for write in ["0x1005", "rip=", "cf="] {
                 assert_eq!(text.contains(write), retain, "{write}: {text}");
+            }
+            if retain {
+                assert!(text.contains("push_return64.le(0x1005);"), "{text}");
+                assert!(text.contains("commit {"), "{text}");
             }
         }
     }
@@ -2439,13 +2444,14 @@ fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
                 memory, None, Some(&index), (frame, &abi),
             );
             assert_eq!(spill_store_at(&text, "@0x1008"), conservative || host, "{text}");
-            let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf = 0x1;" };
-            let pc = if strict { "write_reg[rip, bv64]" } else { "rip = 0x1010;" };
+            let carry = if strict { "write_reg[cf, bv1] 1:bv1;" } else { "cf=0x1:bv1" };
+            let pc = if strict { "write_reg[rip, bv64]" } else { "rip=0x1010:bv64" };
             assert_eq!(text.contains(carry), conservative || host, "{text}");
             assert_eq!(text.contains(pc), conservative || host, "{text}");
             if !conservative {
                 let call = text.lines().find(|line| line.contains("indexed_trap_target(")).unwrap();
                 assert_eq!(call.contains("host observes state"), host, "{text}");
+                assert!(!(host && call.contains("state-retained: failed-analysis")), "{text}");
                 assert_eq!(call.contains("open call: arity unproved"), open, "{text}");
             }
         }
@@ -2507,7 +2513,7 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
-        assert_eq!(text.contains("cf = 0x1;"), barrier, "{text}");
+        assert_eq!(text.contains("cf=0x1:bv1"), barrier, "{text}");
     }
 }
 
@@ -2534,7 +2540,7 @@ fn record_only_indexed_tail_reaches_a_barrier() {
         },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
-    assert!(spill_store_at(&text, "@0x1008") && text.contains("cf = 0x1;"), "{text}");
+    assert!(spill_store_at(&text, "@0x1008") && text.contains("cf=0x1:bv1"), "{text}");
 }
 
 #[test]
@@ -4845,6 +4851,163 @@ join(%r: bv64):
     assert!(slice_text.contains("May-dependence on normal success at the seed, not executable IR or a reachability proof."), "{slice_text}");
     assert!(slice_text.contains("seed bb3:0 -> raw L1 fallback:"), "{slice_text}");
     assert!(slice_text.contains("seed bb3:1 -> bb3:term (folded"), "{slice_text}");
+}
+
+#[test]
+fn ssa_join_masked_fp_demand_and_zext_rounding_origin() {
+    let make = |tail: &str| format!("fn @join(%cond: bv1) -> bv1 {{
+entry:
+    %m: bv32 = read_reg[23, bv32]
+    %s: bv32 = or %m, 0x1:bv32
+    write_reg[23, bv32] %s
+    br_if %cond, left, right
+left:
+    jump merge(%s)
+right:
+    jump merge(%m)
+merge(%joined: bv32):
+    {tail}
+}}");
+    let control_only = Fixture::new(&make("%b13: bv1 = extract[13, bv1] %joined\n    %b14: bv1 = extract[14, bv1] %joined\n    %x: bv1 = xor %b13, %b14\n    %rm2: bv2 = concat %x, %b14\n    %rm3: bv3 = zext[bv3] %rm2\n    %bit: bv1 = extract[0, bv1] %rm3\n    ret %bit"));
+    let text = control_only.show(false);
+    assert!(text.contains("MXCSR sticky writes: 1 elided, 0 retained"), "{text}");
+    assert!(!text.contains("mxcsr = ") && !text.contains("| 0x1:bv32"), "{text}");
+
+    let sticky_read = Fixture::new(&make("%bit: bv1 = extract[0, bv1] %joined\n    ret %bit"));
+    let kept = sticky_read.show(false);
+    // Dead architectural write is elided, while the SSA sticky value stays live for %joined[0].
+    assert!(kept.contains("| 0x1:bv32") && !kept.contains("mxcsr = "), "{kept}");
+
+    let reg_read = Fixture::new(&make("%live: bv32 = read_reg[23, bv32]\n    %bit: bv1 = extract[0, bv1] %live\n    ret %bit"));
+    let reg_kept = reg_read.show(false);
+    assert!(!reg_kept.contains("MXCSR sticky writes: 1 elided"), "{reg_kept}");
+    assert!(reg_kept.contains("mxcsr = "), "{reg_kept}");
+
+    // Direct rounding origin normalization with a real Op::Fp and ZExt(bv3) mode:
+    // keep %s independently live (via bit 0) so aliasing cannot hide capture->origin.
+    let fp_rounding = Fixture::new("fn @round(%a: bv32, %b: bv32) -> bv32 {
+entry:
+    %m: bv32 = read_reg[23, bv32]
+    %s: bv32 = or %m, 0x1:bv32
+    write_reg[23, bv32] %s
+    %b13: bv1 = extract[13, bv1] %s
+    %b14: bv1 = extract[14, bv1] %s
+    %x: bv1 = xor %b13, %b14
+    %rm2: bv2 = concat %x, %b14
+    %rm3: bv3 = zext[bv3] %rm2
+    %res: bv32, %fl: bv5 = fadd[f32, daz=off, ftz=off, nan=first_negative, tininess=after, trap_subnormal=off] %a, %b, %rm3
+    %mix: bv32 = xor %res, %s
+    ret %mix
+}");
+    let fp_text = fp_rounding.show(false);
+    assert!(fp_text.contains("MXCSR sticky writes: 1 elided, 0 retained"), "{fp_text}");
+    let m_var = fp_text.lines()
+        .find(|line| line.contains("read_reg<bv32>(mxcsr)"))
+        .and_then(|line| line.trim_start().split(':').next())
+        .unwrap_or_else(|| panic!("missing mxcsr read:\n{fp_text}"));
+    let expected_rm = format!("= rm({m_var});");
+    assert!(fp_text.lines().any(|line| line.trim_end().ends_with(&expected_rm)),
+        "expected {expected_rm} from control_origin:\n{fp_text}");
+    assert!(fp_text.contains(&format!("({m_var} | 0x1:bv32)")),
+        "expected un-aliased sticky SSA value:\n{fp_text}");
+
+    // Interprocedural masked SSA-join rounding callee must not retain the caller's sticky write.
+    let mut interproc = Fixture::new("fn @caller(%cond: bv1) -> bv1 {
+entry:
+    %m: bv32 = read_reg[23, bv32]
+    %s: bv32 = or %m, 0x1:bv32
+    write_reg[23, bv32] %s
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret %cond
+}");
+    interproc.functions.insert(CALLEE, parse("fn @callee(%cond: bv1) -> bv1 {
+entry:
+    %m: bv32 = read_reg[23, bv32]
+    br_if %cond, left, right
+left:
+    jump merge(%m)
+right:
+    %m2: bv32 = or %m, 0x1:bv32
+    jump merge(%m2)
+merge(%joined: bv32):
+    %b13: bv1 = extract[13, bv1] %joined
+    %b14: bv1 = extract[14, bv1] %joined
+    %x: bv1 = xor %b13, %b14
+    %rm2: bv2 = concat %x, %b14
+    %rm3: bv3 = zext[bv3] %rm2
+    %bit: bv1 = extract[0, bv1] %rm3
+    ret %bit
+}").unwrap());
+    let interproc_text = interproc.show(false);
+    assert!(interproc_text.contains("MXCSR sticky writes: 1 elided, 0 retained"), "{interproc_text}");
+    assert!(!interproc_text.contains("mxcsr = "), "{interproc_text}");
+}
+
+#[test]
+fn retained_call_push_rejects_modified_ret_or_unusual_delta() {
+    let build = |ret_pc: u64, delta: u64, prefix_write: &str, push_prov: bool, sp_prov: Option<u64>| {
+        let mut fixture = Fixture::new(&format!("fn @caller() -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    {prefix_write}
+    %next: bv64 = sub %sp, {delta}:bv64
+    write_mem[bv64, le, align=1] %next, {ret_pc:#x}:bv64
+    write_reg[4, bv64] %next
+    write_reg[16, bv64] 0x2000:bv64
+    write_reg[17, bv1] 1:bv1
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}}"));
+        let push_idx = usize::from(!prefix_write.is_empty()) + 2;
+        let source = SourceInst { address: address(0x1000), bytes: Box::from([0xe8, 0, 0, 0, 0]) };
+        let prov = fixture.provenance.entry(ENTRY).or_default();
+        if push_prov {
+            prov.insert(Site::Inst(BlockId(0), push_idx), Arc::from([source.clone()]));
+        }
+        if let Some(sp_pc) = sp_prov {
+            prov.insert(Site::Inst(BlockId(0), push_idx + 1), Arc::from([SourceInst { address: address(sp_pc), bytes: Box::from([0x48, 0x83, 0xec, 0x08]) }]));
+        }
+        prov.insert(Site::Term(BlockId(0)), Arc::from([source]));
+        fixture
+    };
+    let mut row = PublishedSummary::fixture();
+    row.edit_identity().entry = CALLEE.into();
+    row.fixture_failure("analysis failed".into());
+    let index = observer_index(vec![row]);
+
+    let exact = build(0x1005, 8, "", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(exact.contains("push_return64.le(0x1005);"), "{exact}");
+    assert!(exact.contains("*(bvN*)(sp - N/8) = ret; sp -= N/8"), "{exact}");
+    assert!(exact.contains("commit {"), "{exact}");
+    assert!(exact.contains("state-retained: failed-analysis"), "{exact}");
+
+    let bad_ret = build(0x1006, 8, "", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(!bad_ret.contains("push_return64.le("), "{bad_ret}");
+    assert!(bad_ret.contains("0x1006"), "{bad_ret}");
+
+    let bad_delta = build(0x1005, 16, "", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(!bad_delta.contains("push_return64.le("), "{bad_delta}");
+    assert!(bad_delta.contains("0x1005"), "{bad_delta}");
+
+    // A write preceding the push that reads pre-push SP must stay before push_return64.le.
+    let pre_write = build(0x1005, 8, "write_reg[1, bv64] %sp", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let push_pos = pre_write.find("push_return64.le(0x1005);").unwrap_or_else(|| panic!("{pre_write}"));
+    let rcx_pos = pre_write.find("rcx = ").unwrap_or_else(|| panic!("{pre_write}"));
+    assert!(rcx_pos < push_pos, "write before push moved past push_return64.le:\n{pre_write}");
+
+    // Missing push provenance or distinct SP-write provenance must reject push collapsing.
+    let no_prov = build(0x1005, 8, "", false, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(!no_prov.contains("push_return64.le("), "{no_prov}");
+    let split_prov = build(0x1005, 8, "", true, Some(0x0ff8)).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(!split_prov.contains("push_return64.le("), "{split_prov}");
+
+    // PreciseFaults retention must be labeled as a contract reason, not failed-analysis.
+    let precise = build(0x1005, 8, "", true, None).render(&PseudoOptions::default(), MemoryContract::PreciseFaults, None, None);
+    assert!(precise.contains("state-retained: contract"), "{precise}");
+    assert!(!precise.contains("state-retained: failed-analysis"), "{precise}");
+    assert!(precise.contains("*(bvN*)(sp - N/8) = ret; sp -= N/8"), "{precise}");
 }
 
 #[test]

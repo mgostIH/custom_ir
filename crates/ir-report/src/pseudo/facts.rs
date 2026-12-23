@@ -115,12 +115,23 @@ impl<'a> Values<'a> {
     }
 
     /// Walk SSA demands to status captures, transferring bit masks through
-    /// exact projections. Unsupported operations and wide words are opaque.
+    /// exact projections and SSA block parameters (bounded monotone union).
+    /// Returns `true` if the work budget was exhausted (caller must widen).
     fn fp_demands(
-        &self, model: StatusRegisterModel, work: &mut Vec<(&'a Operand, u64)>, demanded: &mut HashMap<ValueId, u64>,
+        &self,
+        model: StatusRegisterModel,
+        joins: &SsaJoins<'a>,
+        work: &mut Vec<(&'a Operand, u64)>,
+        demanded: &mut HashMap<ValueId, u64>,
         mut capture: impl FnMut(Def<'a>),
-    ) {
+    ) -> bool {
+        const MAX_STEPS: usize = 8192;
+        let mut steps = 0usize;
         while let Some((arg, mask)) = work.pop() {
+            steps += 1;
+            if steps > MAX_STEPS {
+                return true;
+            }
             let Some(id) = value(arg) else { continue; };
             let width = self.width(arg).bits();
             let mask = if width < 64 { mask & ((1u64 << width) - 1) } else { mask };
@@ -128,6 +139,14 @@ impl<'a> Values<'a> {
             let new = mask & !*old;
             if new == 0 { continue; }
             *old |= new;
+            if let Some(&(block, param_idx)) = joins.params.get(&id) {
+                for edge in &joins.incoming[block] {
+                    if let Some(incoming_arg) = edge.args.get(param_idx) {
+                        work.push((incoming_arg, new));
+                    }
+                }
+                continue;
+            }
             let Some(def) = self.def(arg) else { continue; };
             let reads = match (&def.inst.op, def.inst.args.as_slice()) {
                 (Op::ReadReg(r, _), []) if *r == model.reg => {
@@ -159,6 +178,28 @@ impl<'a> Values<'a> {
             };
             if !reads { work.extend(def.inst.args.iter().map(|arg| (arg, u64::MAX))); }
         }
+        false
+    }
+}
+
+struct SsaJoins<'a> {
+    params: HashMap<ValueId, (usize, usize)>,
+    incoming: Vec<Vec<&'a Edge>>,
+}
+
+impl<'a> SsaJoins<'a> {
+    fn build(body: &'a Function) -> Self {
+        let mut params = HashMap::new();
+        let mut incoming = vec![Vec::new(); body.blocks.len()];
+        for (n, block) in body.blocks.iter().enumerate() {
+            for (i, param) in block.params.iter().enumerate() {
+                params.insert(param.id, (n, i));
+            }
+            for edge in block.term.edges() {
+                incoming[index(edge.block)].push(edge);
+            }
+        }
+        Self { params, incoming }
     }
 }
 
@@ -169,7 +210,7 @@ pub(super) fn value(arg: &Operand) -> Option<ValueId> {
     }
 }
 
-pub(super) fn term_operands(term: &Term) -> impl Iterator<Item = &Operand> {
+pub(super) fn term_non_edge_operands(term: &Term) -> impl Iterator<Item = &Operand> {
     let (a, b, results) = match term {
         Term::BranchIf { cond, .. } => (Some(cond), None, [].as_slice()),
         Term::IndirectJump { context, target } | Term::Call { context, target, .. } =>
@@ -177,7 +218,11 @@ pub(super) fn term_operands(term: &Term) -> impl Iterator<Item = &Operand> {
         Term::Return(args) => (None, None, args.as_slice()),
         Term::Jump(_) | Term::TrapExit(_) => (None, None, [].as_slice()),
     };
-    a.into_iter().chain(b).chain(results).chain(term.edges().flat_map(|edge| &edge.args))
+    a.into_iter().chain(b).chain(results)
+}
+
+pub(super) fn term_operands(term: &Term) -> impl Iterator<Item = &Operand> {
+    term_non_edge_operands(term).chain(term.edges().flat_map(|edge| &edge.args))
 }
 
 pub(super) fn flag(input: &Input<'_>, reg: RegId, width: Width) -> u8 {
@@ -575,6 +620,7 @@ fn fp_register(input: &Input<'_>) -> Option<RegId> {
 struct StatusCaptures {
     status: HashSet<ValueId>,
     sticky_writes: HashSet<Site>,
+    exhausted: bool,
 }
 
 fn fp_status_captures<'a>(
@@ -584,7 +630,7 @@ fn fp_status_captures<'a>(
     let mut work = Vec::new();
     let mut captures = StatusCaptures::default();
     for (n, b) in body.blocks.iter().enumerate() {
-        work.extend(term_operands(&b.term).map(|arg| (arg, u64::MAX)));
+        work.extend(term_non_edge_operands(&b.term).map(|arg| (arg, u64::MAX)));
         for (i, inst) in b.insts.iter().enumerate() {
             if inst.op.is_total_pure() { continue; }
             if inst.op == Op::WriteReg(reg, Width::B32) && model.sticky_parts(values, &inst.args[0]).is_some()
@@ -603,7 +649,8 @@ fn fp_status_captures<'a>(
             }
         }
     }
-    values.fp_demands(model, &mut work, &mut HashMap::new(), |def| {
+    let joins = SsaJoins::build(body);
+    captures.exhausted = values.fp_demands(model, &joins, &mut work, &mut HashMap::new(), |def| {
         captures.status.insert(def.inst.results[0].id);
     });
     captures
@@ -719,10 +766,12 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
                     let sticky = captures.as_ref().is_some_and(|captures| captures.sticky_writes.contains(&Site::Inst(id, i)));
                     if !sticky { read = Demand::Absent; kills = true; }
                 }
-                if matches!(inst.op, Op::ReadReg(r, _) if r == reg)
-                    && captures.as_ref().is_none_or(|captures| captures.status.contains(&inst.results[0].id))
-                {
-                    read = Demand::Witnessed;
+                if matches!(inst.op, Op::ReadReg(r, _) if r == reg) {
+                    if captures.as_ref().is_none_or(|captures| captures.status.contains(&inst.results[0].id)) {
+                        read = Demand::Witnessed;
+                    } else if captures.as_ref().is_some_and(|captures| captures.exhausted) {
+                        read = read.max(Demand::Possible);
+                    }
                 }
             }
             transfers.push((read, kills, returns));
@@ -775,14 +824,18 @@ fn fp_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BTree
         let values = Values::new(body);
         let cfg = std::cell::OnceCell::new();
         let block_adrift = adrift.get(&entry).map(Vec::as_slice);
-        if body.blocks.iter().enumerate().any(|(n, b)| {
+        let body_observes_snapshot = body.blocks.iter().enumerate().any(|(n, b)| {
             b.insts.iter().any(|inst| observes_snapshot(input, &values, inst))
                 || matches!(b.term, Term::TrapExit(_)) && terminal_snapshot(&Match {
                     input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values, adrift: block_adrift,
                 }, n)
-        })
-            || !fp_status_captures(input, &values, body, reg, &cfg).status.is_empty()
-        { readers.insert(entry, Demand::Witnessed); }
+        });
+        let captures = fp_status_captures(input, &values, body, reg, &cfg);
+        if body_observes_snapshot || !captures.status.is_empty() {
+            readers.insert(entry, Demand::Witnessed);
+        } else if captures.exhausted {
+            Demand::Possible.record(&mut readers, entry);
+        }
         for (n, b) in body.blocks.iter().enumerate() {
             let block = BlockId(n as u32);
             let target = call_target(input, entry, block, &b.term);
@@ -793,6 +846,7 @@ fn fp_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BTree
                 } else if calls::indexed_callee(input, callee).is_some_and(|row| row.local().inputs.contains(&reg.0)) {
                     let demand = if calls::indexed_witnesses(input, callee).contains(&reg.0) { edge } else { Demand::Possible };
                     demand.record(&mut readers, entry);
+                    demand.record(&mut readers, callee);
                 }
             }
         }
@@ -1676,8 +1730,13 @@ pub(super) fn observes_snapshot(input: &Input<'_>, values: &Values<'_>, inst: &I
         let mode = inst.args.last().expect("FP rounding operand");
         let valid_mode = values.small(mode).is_some_and(|bits| bits <= 3)
             || values.width(mode).bits() <= 2
-            || values.def(mode).is_some_and(|def| matches!(def.inst.op, Op::Concat)
-                && values.small(&def.inst.args[0]) == Some(0) && values.width(&def.inst.args[1]).bits() <= 2);
+            || values.def(mode).is_some_and(|def| {
+                matches!(def.inst.op, Op::Concat)
+                    && values.small(&def.inst.args[0]) == Some(0)
+                    && values.width(&def.inst.args[1]).bits() <= 2
+                || matches!(def.inst.op, Op::ZExt(Width::B3))
+                    && values.width(&def.inst.args[0]).bits() <= 2
+            });
         return fp.policy.trap_subnormal || !valid_mode;
     }
     input.memory.register_effect(&inst.op) != RegisterEffect::Preserve
@@ -1736,7 +1795,8 @@ pub(super) struct ElidedStatus {
 #[allow(clippy::too_many_arguments, reason = "borrowed CFG, ABI and rendering facts")]
 pub(super) fn elide_status<'a>(
     input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
-    dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], guard_controls: &[Option<&'a Operand>],
+    dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], edge_starts: Option<&[usize]>,
+    guard_controls: &[Option<&'a Operand>],
     observes: impl Fn(usize, RegId) -> bool,
     tails: &[bool], omitted: &[bool], observes_return: bool,
 ) -> (HashMap<ValueId, &'a Operand>, ElidedStatus) {
@@ -1769,9 +1829,11 @@ pub(super) fn elide_status<'a>(
     }
     if updates.is_empty() { return (aliases, ElidedStatus { elided: 0, retained: unelidable_retained }); }
 
+    let joins = SsaJoins::build(body);
     let mut work = Vec::new();
     for (n, b) in body.blocks.iter().enumerate() {
-        work.extend(rendered[n].iter().copied().map(|arg| {
+        let non_edge_len = edge_starts.map_or(rendered[n].len(), |starts| starts[n]);
+        work.extend(rendered[n][..non_edge_len].iter().copied().map(|arg| {
             let mask = if guard_controls[n].is_some_and(|control| std::ptr::eq(arg, control)) {
                 !model.status()
             } else { u64::MAX };
@@ -1788,7 +1850,10 @@ pub(super) fn elide_status<'a>(
     let mut live = vec![false; body.blocks.len()];
     let mut kept = HashSet::new();
     loop {
-        values.fp_demands(model, &mut work, &mut demanded, |def| { reads.insert(def.site); });
+        if values.fp_demands(model, &joins, &mut work, &mut demanded, |def| { reads.insert(def.site); }) {
+            // Budget exhausted: widen conservatively and skip elision/aliasing.
+            return (HashMap::new(), ElidedStatus { elided: 0, retained: unelidable_retained + updates.len() });
+        }
         let before = |n: usize, live: &[bool], kept: &mut HashSet<_>, work: &mut Vec<_>| {
             let b = &body.blocks[n];
             let machine_return = input.analysis.frames.get(&entry)

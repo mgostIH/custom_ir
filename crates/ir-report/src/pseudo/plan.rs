@@ -187,6 +187,8 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) dispatches: HashMap<usize, Dispatch<'a, 'a>>,
     pub(super) status_model: Option<StatusRegisterModel>,
     pub(super) dominated_controls: usize,
+    pub(super) retained_summaries: Vec<Option<RetainedCallSummary<'a>>>,
+    pub(super) retained_sites: HashSet<Site>,
     pub(super) statements: Vec<Vec<Statement<'a>>>,
     pub(super) terms: Vec<PlanDisposition>,
     pub(super) folded_assignments: HashSet<Site>,
@@ -354,6 +356,8 @@ impl<'a> PseudoPlan<'a> {
             dispatches: HashMap::new(),
             status_model: StatusRegisterModel::fp(input),
             dominated_controls: 0,
+            retained_summaries: Vec::new(),
+            retained_sites: HashSet::new(),
             statements: Vec::new(),
             terms: Vec::new(),
             folded_assignments: HashSet::new(),
@@ -432,7 +436,7 @@ impl<'a> PseudoPlan<'a> {
                 let edge_starts = listing.push_live_edges(&hidden);
                 let calls = &listing.call_args;
                 (listing.aliases, listing.elided_status) = elide_status(input, entry, body, &listing.cfg, &listing.values, &mut listing.dead,
-                    &listing.rendered, &controls, |n, reg| {
+                    &listing.rendered, Some(&edge_starts), &controls, |n, reg| {
                         let call = &calls[n];
                         callbacks[n] || call.observation.retains_state() || observations.reads.observes_fp_status(entry, BlockId(n as u32), call.target)
                             || call.target.is_none_or(|target| !input.functions.contains_key(&target))
@@ -500,6 +504,7 @@ impl<'a> PseudoPlan<'a> {
         if !opts.strict && !opts.verbose {
             listing.plan_return_joins(&mut hidden);
             listing.plan_call_legend();
+            listing.plan_retained_summaries();
         }
         listing.layout = listing.structure(loop_cfg.as_ref().unwrap_or(&listing.cfg), hidden);
         listing.account();
@@ -1210,6 +1215,7 @@ impl<'a> PseudoPlan<'a> {
 
     pub(super) fn visible(&self, n: usize, i: usize, inst: &Inst) -> bool {
         !self.dead[n][i]
+            && !self.retained_sites.contains(&Site::Inst(BlockId(n as u32), i))
             && !inst
                 .results
                 .first()
@@ -1518,9 +1524,21 @@ pub(super) enum ElisionReason {
     DominatedControlGuard, DominatedAlignmentGuard, FrameAlignment, DeadStatusUpdate, DeadRegister, UnusedProducer,
 }
 
+pub(super) struct RetainedPush {
+    pub site: Site,
+    pub sp_site: Site,
+    pub bits: u16,
+    pub return_pc: u64,
+}
+
+pub(super) struct RetainedCallSummary<'a> {
+    pub push: Option<RetainedPush>,
+    pub writes: Vec<(Site, RegId, Width, &'a Operand)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SummaryKind {
-    Frame, FpStatusUpdate, StructuredTransfer, ReturnJoin,
+    Frame, FpStatusUpdate, StructuredTransfer, ReturnJoin, RetainedState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1550,6 +1568,136 @@ impl Statement<'_> {
 }
 
 impl<'a> PseudoPlan<'a> {
+    fn plan_retained_summaries(&mut self) {
+        self.retained_summaries = (0..self.body.blocks.len()).map(|_| None).collect();
+        if self.input.isa != "x86" {
+            return;
+        }
+        let abi = self.input.abi;
+        let sp = abi.stack_pointer;
+        let expected_offset = i64::from(abi.call_return_stack_adjust).wrapping_neg();
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            if !self.call_args[n].observation.retains_state() || !matches!(block.term, Term::Call { .. }) {
+                continue;
+            }
+            let id = BlockId(n as u32);
+            let mut writes_rev: Vec<(usize, Site, RegId, Width, &'a Operand)> = Vec::new();
+            let mut sp_write: Option<usize> = None;
+            let mut push_candidate: Option<usize> = None;
+            for (i, inst) in block.insts.iter().enumerate().rev() {
+                if !self.visible(n, i, inst) {
+                    if matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_) | Op::Trap(_) | Op::Barrier(_) | Op::Observe(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))
+                        || self.input.memory.register_effect(&inst.op) != ir_core::memory::RegisterEffect::Preserve
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                match inst.op {
+                    Op::WriteReg(reg, width) => {
+                        if reg == sp {
+                            if sp_write.is_some() || push_candidate.is_some() {
+                                break;
+                            }
+                            sp_write = Some(i);
+                        }
+                        writes_rev.push((i, Site::Inst(id, i), reg, width, &inst.args[0]));
+                    }
+                    Op::WriteMem(access)
+                        if push_candidate.is_none()
+                            && sp_write.is_some()
+                            && access.width == abi.pointer_width
+                            && access.endian == Endian::Little
+                            && access.align == 1
+                            && writes_rev.last().is_some_and(|(idx, ..)| Some(*idx) == sp_write) =>
+                    {
+                        push_candidate = Some(i);
+                        // Stop collecting so writes preceding the push stay in place before it.
+                        break;
+                    }
+                    Op::Observe(_)
+                    | Op::Const(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Adc
+                    | Op::Sbb
+                    | Op::Select
+                    | Op::Extract { .. }
+                    | Op::Concat
+                    | Op::ZExt(_)
+                    | Op::SExt(_)
+                    | Op::Trunc(_)
+                    | Op::LaneMap { .. }
+                    | Op::ByteSelect
+                    | Op::Fp(_)
+                    | Op::ReadReg(..)
+                    | Op::ReadMem(_)
+                    | Op::WriteMem(_)
+                    | Op::ReadInput(..)
+                    | Op::Havoc(_)
+                    | Op::Trap(_)
+                    | Op::Barrier(_)
+                    | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..) => break,
+                }
+            }
+            let push = if let (Some(push_idx), Some(sp_idx)) = (push_candidate, sp_write)
+                && push_idx < sp_idx
+                && let Some(source) = self.annotations.provenance.and_then(|p| p.get(&Site::Term(id))).and_then(|b| b.first())
+                && !source.bytes.is_empty()
+                && let Some(next_pc) = source.address.pc.checked_add(source.bytes.len() as u64)
+                && block.insts[push_idx + 1..].iter().enumerate().all(|(rel, other)| {
+                    !matches!(other.op, Op::ReadMem(_) | Op::WriteMem(_))
+                        && !matches!(other.op, Op::ReadReg(r, _) if r == sp)
+                        && (push_idx + 1 + rel == sp_idx || !matches!(other.op, Op::WriteReg(r, _) if r == sp))
+                        && self.input.memory.register_effect(&other.op) == ir_core::memory::RegisterEffect::Preserve
+                })
+                && block.insts[sp_idx].op == Op::WriteReg(sp, abi.pointer_width)
+                && block.insts[push_idx].args[0] == block.insts[sp_idx].args[0]
+                && self.values.small(&block.insts[push_idx].args[1]) == Some(next_pc)
+                && self.annotations.provenance.and_then(|p| p.get(&Site::Inst(id, push_idx))).and_then(|b| b.first()) == Some(source)
+                && self.annotations.provenance.and_then(|p| p.get(&Site::Inst(id, sp_idx))).and_then(|b| b.first()).is_none_or(|s| s == source)
+                && let Some((base, offset)) = self.values.base_offset(&block.insts[sp_idx].args[0])
+                && offset == expected_offset
+                && self.values.def(base).is_some_and(|def| {
+                    def.inst.op == Op::ReadReg(sp, abi.pointer_width)
+                        && super::facts::register_unchanged(self.input, self.body, &self.cfg, def.site, Site::Inst(id, sp_idx), sp)
+                })
+            {
+                Some(RetainedPush {
+                    site: Site::Inst(id, push_idx),
+                    sp_site: Site::Inst(id, sp_idx),
+                    bits: abi.pointer_width.bits(),
+                    return_pc: next_pc,
+                })
+            } else {
+                None
+            };
+            if push.is_some() {
+                writes_rev.retain(|(idx, _, _, _, _)| Some(*idx) != sp_write);
+            } else if let Some(push_idx) = push_candidate {
+                // Drop any writes preceding an unverified push store so original order holds verbatim.
+                writes_rev.retain(|(idx, _, _, _, _)| *idx > push_idx);
+            }
+            writes_rev.reverse();
+            if push.is_none() && writes_rev.len() < 2 {
+                continue;
+            }
+            if let Some(p) = &push {
+                self.retained_sites.insert(p.site);
+                self.retained_sites.insert(p.sp_site);
+            }
+            let writes: Vec<_> = writes_rev
+                .into_iter()
+                .map(|(_, site, reg, width, arg)| {
+                    self.retained_sites.insert(site);
+                    (site, reg, width, arg)
+                })
+                .collect();
+            self.retained_summaries[n] = Some(RetainedCallSummary { push, writes });
+        }
+    }
+
     fn account(&mut self) {
         use PlanDisposition::*;
         let mut traps = vec![None; self.body.blocks.len()];
@@ -1589,6 +1737,7 @@ impl<'a> PseudoPlan<'a> {
                 let disposition = if self.opts.strict { PreservedFallback }
                 else if let Some((owner, true)) = traps[n] { Elided(guard_reason(owner)) }
                 else if self.folded_assignments.contains(&site) { FoldedInto(Site::Term(id)) }
+                else if self.retained_sites.contains(&site) { Summarized(SummaryKind::RetainedState) }
                 else if self.dead[n][i] {
                     match inst.op {
                         Op::WriteReg(reg, w) if StatusRegisterModel::for_register(self.input, reg, w).is_some() =>
@@ -1699,9 +1848,22 @@ impl<'a> PseudoPlan<'a> {
             if !term || !valid(Site::Term(id), self.terms[n]) { return Err(format!("missing or invalid terminator bb{n}")); }
             if self.statements[n].len() != b.insts.len() { return Err(format!("instruction count mismatch bb{n}")); }
             for (i, stmt) in self.statements[n].iter().enumerate() {
-                if !std::ptr::eq(stmt.inst, &b.insts[i]) || !valid(Site::Inst(id, i), stmt.disposition)
+                let site = Site::Inst(id, i);
+                if !std::ptr::eq(stmt.inst, &b.insts[i]) || !valid(site, stmt.disposition)
                     || stmt.visible() != self.visible(n, i, stmt.inst) || stmt.visible() && !instructions
                 { return Err(format!("missing or invalid instruction bb{n}:{i}")); }
+                if matches!(stmt.disposition, Summarized(SummaryKind::RetainedState)) {
+                    let owned = matches!(b.term, Term::Call { .. })
+                        && self.call_args[n].observation.retains_state()
+                        && self.retained_sites.contains(&site)
+                        && self.retained_summaries.get(n).and_then(Option::as_ref).is_some_and(|summary| {
+                            summary.push.as_ref().is_some_and(|p| p.site == site || p.sp_site == site)
+                                || summary.writes.iter().any(|&(w, _, _, _)| w == site)
+                        });
+                    if !owned || !instructions {
+                        return Err(format!("invalid retained summary at bb{n}:{i}"));
+                    }
+                }
                 if matches!(stmt.disposition, Elided(_) | Summarized(SummaryKind::Frame))
                     && !proved_trap_blocks[n]
                     && matches!(stmt.inst.op, Op::Fp(_) | Op::Observe(_) | Op::Havoc(_) | Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))

@@ -1337,6 +1337,52 @@ impl PseudoPlan<'_> {
             if args.observation == Observation::Host {
                 notes.field(out)?;
                 write!(out, "host observes state")?;
+                if self.opts.verbose && let Some(target) = args.target {
+                    write!(out, " (witness: {:#x}/ctx{} host observer)", target.pc, target.context.0)?;
+                }
+            } else if args.observation == Observation::Conservative {
+                notes.field(out)?;
+                if !abi_elisions(self.input) {
+                    write!(out, "state-retained: contract")?;
+                    if self.opts.verbose {
+                        write!(out, " (witness: frame={:?}, memory={:?})", self.input.frame, self.input.memory)?;
+                    }
+                } else if let Some(target) = args.target {
+                    let failed = (!self.input.functions.contains_key(&target))
+                        .then_some(self.input.supplements.index)
+                        .flatten()
+                        .filter(|idx| idx.matches_canonical_register_contract(self.input) && !locally_replaced(self.input, target))
+                        .and_then(|idx| idx.summary(target))
+                        .and_then(|row| row.failure());
+                    if let Some(reason) = failed {
+                        write!(out, "state-retained: failed-analysis")?;
+                        if self.opts.verbose {
+                            let bounded = if reason.chars().count() > 80 {
+                                let prefix: String = reason.chars().take(80).collect();
+                                format!("{prefix}...")
+                            } else {
+                                reason.to_owned()
+                            };
+                            write!(out, " (witness: {:#x}/ctx{} failed snapshot row: {})",
+                                target.pc, target.context.0, super::render::note_text(&bounded))?;
+                        }
+                    } else if self.input.functions.contains_key(&target) && !self.effects.contains_key(&target) {
+                        write!(out, "state-retained: missing-summary")?;
+                        if self.opts.verbose {
+                            write!(out, " (witness: {:#x}/ctx{} missing resident summary)", target.pc, target.context.0)?;
+                        }
+                    } else {
+                        write!(out, "state-retained: conservative")?;
+                        if self.opts.verbose {
+                            write!(out, " (witness: {:#x}/ctx{} conservative observer)", target.pc, target.context.0)?;
+                        }
+                    }
+                } else {
+                    write!(out, "state-retained: conservative")?;
+                    if self.opts.verbose {
+                        write!(out, " (witness: indirect/conservative observer)")?;
+                    }
+                }
             }
             if !state.calls.compact_tags && !args.assumed_preserved.is_empty() {
                 notes.field(out)?;

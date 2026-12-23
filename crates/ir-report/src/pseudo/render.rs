@@ -786,6 +786,7 @@ impl<'a> PseudoPlan<'a> {
                     let term = &self.body.blocks[n].term;
                     let site = Site::Term(BlockId(n as u32));
                     if matches!(term, Term::Call { .. }) {
+                        self.emit_retained_state_in(out, state, n, depth)?;
                         indent(out, depth)?;
                         self.call(out, state, n, term)?;
                         self.trace(out, state, site, false)?;
@@ -1208,6 +1209,8 @@ impl<'a> PseudoPlan<'a> {
                 && self.uses.get(&r.id) == Some(&(Site::Term(b), 1)))
                 && self.dispatches.get(&n).is_some_and(|d| d.field.as_ref().is_some_and(|field| field.inferred()))
         });
+        let retained_push = self.retained_summaries.iter().any(|s| s.as_ref().is_some_and(|s| s.push.is_some()));
+        let retained_commit = self.retained_summaries.iter().any(|s| s.as_ref().is_some_and(|s| !s.writes.is_empty()));
         let notes = [
             fields.then_some("field_N: inferred hex byte offset N (mN = -N)."),
             elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
@@ -1225,6 +1228,8 @@ impl<'a> PseudoPlan<'a> {
             denormal_f64.then_some("denormal_f64(a[, b]): subnormal source(s) without NaN operand."),
             insert_low8.then_some("insert_low8(x:bv64, v:bv8):bv64 = concat(x[63:8], v)."),
             insert_low32.then_some("insert_low32(x:bv128, v:bv32):bv128 = concat(x[127:32], v)."),
+            retained_push.then_some("push_returnN.le(ret): *(bvN*)(sp - N/8) = ret; sp -= N/8 (retained before transfer)."),
+            retained_commit.then_some("commit { ... }: ordered pre-call register writes retained before transfer."),
             self.folded_call_reads.then_some("Redundant call-result captures use the unchanged register in their continuation."),
             rounding.then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
         ];
@@ -2284,6 +2289,7 @@ impl<'a> PseudoPlan<'a> {
                 return writeln!(out, "}}");
             }
             Term::Call { continuation, .. } => {
+                self.emit_retained_state_in(out, state, n, depth)?;
                 indent(out, depth)?;
                 self.call(out, state, n, term)?;
                 if !self.opts.strict && !self.opts.verbose && !self.return_joins.contains_key(&index(continuation.block)) {
@@ -2350,6 +2356,41 @@ impl<'a> PseudoPlan<'a> {
         write!(out, ";")?;
         self.trace(out, state, site, false)?;
         writeln!(out)
+    }
+
+    fn emit_retained_state_in(&self, out: &mut impl Write, state: &mut RenderState, n: usize, depth: usize) -> io::Result<()> {
+        let Some(summary) = self.retained_summaries.get(n).and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        if let Some(push) = &summary.push {
+            indent(out, depth)?;
+            write!(out, "push_return{}.le({:#x});", push.bits, push.return_pc)?;
+            state.statement_sites.clear();
+            let started = self.trace_part(out, state, push.site, false)?;
+            self.trace_part(out, state, push.sp_site, started)?;
+            writeln!(out)?;
+        }
+        if !summary.writes.is_empty() {
+            indent(out, depth)?;
+            write!(out, "commit {{ ")?;
+            for (idx, &(_, reg, width, arg)) in summary.writes.iter().enumerate() {
+                if idx != 0 { write!(out, ", ")?; }
+                if state.uniform_reg(reg, width) {
+                    write!(out, "{}=", self.reg(reg))?;
+                } else {
+                    write!(out, "{}:{width}=", self.reg(reg))?;
+                }
+                self.operand_in(out, state, arg, false)?;
+            }
+            write!(out, " }};")?;
+            state.statement_sites.clear();
+            let mut started = false;
+            for &(site, _, _, _) in &summary.writes {
+                started = self.trace_part(out, state, site, started)?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
     }
 
     fn receipt_notes(&self, out: &mut impl Write, block: usize) -> io::Result<()> {
