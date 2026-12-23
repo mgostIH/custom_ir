@@ -91,7 +91,14 @@
   <li><code>canonical</code> (default): faithful L1 SSA without speculative promotion.</li>
   <li><code>guided</code>: fact-guided simplification using known constant/index facts.</li>
   <li><code>clean</code> (<code>--mem2reg</code>): promotes private stack locals; implies <code>clean</code> and explicitly excludes <code>strict</code>.</li>
-  <li><code>slice</code>: narrows output to blocks/values relevant to a target site or register.</li>
+  <li><code>slice</code>: narrows output to blocks/values relevant to a target site or register; <code>--slice-to</code> / <code>--slice-from --format pseudo</code> projects the slice site set onto <code>PseudoPlan</code> with explicit may-dependence disclaimers, link-bit and SMT branch premises, and raw L1 fallbacks.</li>
+</ul>
+
+<h2 id="r66">Round 66 compression, windowing &amp; resilience</h2>
+<ul>
+  <li><strong>Exact non-strict token compression (<code>--pseudo-strict</code> remains bit-identical):</strong> hoists uniform FP policies (<code>FP0</code>), aggregates proved alignment guards, omits unambiguous <code>:bvN</code> suffixes, uses function-relative <code>@+0x...</code> PCs, interns exact repeated <code>post</code> (demanded post-call register values, never clobber lists) and <code>in</code> register sets plus <code>[O,A,S,U,Us]</code> tuples, and prints model-recognized <code>sse_status</code>/<code>sse_complete</code>, <code>insert_low8</code>/<code>insert_low32</code>, and visible retained-state <code>push_return</code>/<code>commit</code> summaries.</li>
+  <li><strong>Measured wins (<code>tools/pseudo_scorecard.py</code>):</strong> <code>PlayLayer</code> (<code>0x140512390</code>) indexed checked <code>138,580 B → 103,237 B</code> (<code>-25.5%</code>), tokens <code>32,440 → 22,258</code> (<code>-31.4%</code>), <code>FPPol 0</code>, <code>Cct6 0</code>; compact <code>--function 0x140470d30</code> <code>27,814 B → 12,299 B</code> (<code>-55.8%</code>, exact <code>QIDX == MCP</code> parity).</li>
+  <li><strong>Flat windows &amp; bounded fallback:</strong> <code>--around-pc</code>, <code>--blocks</code>, <code>--radius-blocks</code>, and <code>--limit-blocks</code> (PE/ELF/GBA/N64 CLI &amp; MCP) project complete plans into flat blocks with explicit omission counts and <code>external defs</code>; typed report fallback (<code>analyze_for_report</code>) catches only <code>region_type_budget</code> and retains lifted IR and effects with explicit partial-type notices.</li>
 </ul>
 
       <div class="catlinks"><strong>Categories:</strong> Reporting | Pseudocode | JSON | Overlays</div>

@@ -372,7 +372,12 @@ effects; a possible clobber is not a definite result.
   Compact indirect calls show statically corroborated singleton targets
   inline and reference shared contract notes in the function header.
   `--root-only` limits printed bodies to the requested roots; field-budget
-  fallback retains lifted IR and effects with partial types. MXCSR-control
+  fallback retains lifted IR and effects with partial types. Round 66 adds
+  sound non-strict compression (`FP0` policy hoisting, `sse_status`/`sse_complete`,
+  `insert_low8`/`insert_low32`, exact `post`/`in` call interning, visible
+  retained-state `push_return`/`commit` summaries), flat pseudo windows
+  (`--around-pc`, `--blocks`, `--radius-blocks`, `--limit-blocks`, incl. N64 CLI
+  and MCP), and slice-to-pseudo projection (`--slice-to`/`--slice-from --format pseudo`). MXCSR-control
   guards are separate from unmodeled instructions; `--assume-default-mxcsr`
   omits those guards under the default-control precondition.
   Use `--slice-to` for a backward slice or `--slice-from` for a forward

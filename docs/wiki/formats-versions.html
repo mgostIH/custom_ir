@@ -63,7 +63,7 @@
 
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 65 tree — all 12 frozen)</caption>
+  <caption>All entries in <code>versions.toml</code> (current Round 66 tree — all 12 frozen)</caption>
   <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R64</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
@@ -84,7 +84,7 @@
 
 <h2>Cutover &amp; compatibility policy</h2>
 <div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33 for tagged <code>InstalledMode</code> and <code>secondary_rtti</code>, Round 64 bumped <em>only</em> Schema 33 → 34 for replay-bound <code>CapturedCrossing::LinkedImport</code> / <code>linked_captured_helpers</code> and negative-<code>vptr</code> secondary→primary RTTI corroboration, and Round 65 kept all 12 entries 100% frozen (<code>0</code> lines changed in <code>versions.toml</code>), restoring exact <code>21/21</code> byte-identical V34 parity vs. R64.
+  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33 for tagged <code>InstalledMode</code> and <code>secondary_rtti</code>, Round 64 bumped <em>only</em> Schema 33 → 34 for replay-bound <code>CapturedCrossing::LinkedImport</code> / <code>linked_captured_helpers</code> and negative-<code>vptr</code> secondary→primary RTTI corroboration, and Rounds 65–66 kept all 12 entries 100% frozen (<code>0</code> lines changed in <code>versions.toml</code>), preserving exact <code>21/21</code> byte-identical V34 parity across R64, R65, and R66.
 </div>
 
       <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v6</div>
