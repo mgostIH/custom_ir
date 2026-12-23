@@ -5008,6 +5008,58 @@ done:
     assert!(precise.contains("state-retained: contract"), "{precise}");
     assert!(!precise.contains("state-retained: failed-analysis"), "{precise}");
     assert!(precise.contains("*(bvN*)(sp - N/8) = ret; sp -= N/8"), "{precise}");
+
+    // An intervening memory read between push store and SP write rejects push collapsing.
+    let mut mem_between = Fixture::new("fn @caller() -> () {
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %next: bv64 = sub %sp, 8:bv64
+    write_mem[bv64, le, align=1] %next, 0x1005:bv64
+    %obs: bv64 = read_mem[bv64, le, align=1] %next
+    write_reg[4, bv64] %next
+    write_reg[1, bv64] %obs
+    write_reg[16, bv64] 0x2000:bv64
+    call 0:bv32, 0x2000:bv64, done
+done:
+    ret
+}");
+    let source = SourceInst { address: address(0x1000), bytes: Box::from([0xe8, 0, 0, 0, 0]) };
+    let prov = mem_between.provenance.entry(ENTRY).or_default();
+    prov.insert(Site::Inst(BlockId(0), 2), Arc::from([source.clone()]));
+    prov.insert(Site::Term(BlockId(0)), Arc::from([source]));
+    let mem_text = mem_between.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(!mem_text.contains("push_return64.le("), "{mem_text}");
+    assert!(mem_text.contains("0x1005"), "{mem_text}");
+}
+
+#[test]
+fn nonresident_unsourced_indirect_candidate_keeps_mxcsr_sticky_write() {
+    let fixture = Fixture::new("fn @caller(%target: bv64) -> () {
+entry:
+    %m: bv32 = read_reg[23, bv32]
+    %s: bv32 = or %m, 0x1:bv32
+    write_reg[23, bv32] %s
+    call 0:bv32, %target, done
+done:
+    ret
+}");
+    let mut caller_row = PublishedSummary::fixture();
+    caller_row.edit_identity().entry = ENTRY.into();
+    caller_row.edit_joined().calls.push(ir_index::CallEdge {
+        target: CALLEE.into(),
+        kind: ir_index::EdgeKind::IndirectField,
+        source: ENTRY.into(),
+        reads: None,
+        location: None,
+        args: Vec::new(),
+    });
+    let mut callee_row = PublishedSummary::fixture();
+    callee_row.edit_identity().entry = CALLEE.into();
+    callee_row.edit_local().inputs = vec![23];
+    let index = observer_index(vec![caller_row, callee_row]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("mxcsr = "), "expected sticky write kept for nonresident unsourced candidate:\n{text}");
+    assert!(!text.contains("MXCSR sticky writes: 1 elided"), "{text}");
 }
 
 #[test]

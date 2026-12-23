@@ -434,7 +434,9 @@ pub(crate) fn reverse_slot_candidates(
         let delta = slot_addr - anchor.base;
         let slot_index = word_bytes.filter(|&s| delta.is_multiple_of(s)).map(|s| delta / s);
         let byte_offset = i64::try_from(delta).ok();
-        let competing = table_bases.range((anchor.base + 1)..=slot_addr).next().is_some();
+        let competing = anchor.base.checked_add(1)
+            .filter(|&start| start <= slot_addr)
+            .is_some_and(|start| table_bases.range(start..=slot_addr).next().is_some());
         let anchor_label = ExactLabel { name: anchor.name.clone(), provenance: "RTTI" };
         let clean_name = crate::display::text_token(&anchor.name);
         let mut emitted_t3 = false;
@@ -1099,4 +1101,85 @@ pub(super) fn write_entries(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Header, ObjectName, ObjectProvenance, PublishedSummary, SemanticContract};
+
+    #[test]
+    fn reverse_slot_candidates_rank_all_four_tiers() {
+        let mut caller = PublishedSummary::fixture();
+        caller.edit_identity().entry = Pc(0, 0x4000);
+        let mut site = IndirectRecord {
+            source: Some(Pc(0, 0x4010)),
+            block: Some(0),
+            kind: SiteKind::ComputedCall,
+            origin: SiteOrigin::Field,
+            completeness: Completeness::Corroborated,
+            location: None,
+            reason: None,
+            targets: vec![Pc(0, 0x5000)],
+            evidence: crate::IndirectEvidence::default(),
+        };
+        site.evidence.slot = Some(DispatchSlot { offset: 0x10, vptr: Some(0) });
+        site.evidence.writers.push(crate::FieldWriter {
+            function: Pc(0, 0x4000),
+            source: Some(Pc(0, 0x4010)),
+            block: 0,
+            instruction: 0,
+            base: 0x9010,
+            stride: 0,
+            count: Some(1),
+            target: Pc(0, 0x5000),
+            parameter: None,
+            conditions: CodePtrConditions::default(),
+        });
+        caller.edit_joined().indirect_sites = Some(vec![site]);
+
+        let mut target_fn = PublishedSummary::fixture();
+        target_fn.edit_identity().entry = Pc(0, 0x5000);
+        target_fn.edit_joined().method_slots.push((0x9000, 0));
+        let index = Index {
+            header: Header {
+                semantic_contract: SemanticContract::new(&"e".repeat(40), "x86", "win64", Default::default()),
+                ..Header::default()
+            },
+            functions: vec![caller, target_fn],
+            objects: vec![
+                ObjectName { base: 0x9000, size: 0, name: "PlayLayer".into(), provenance: Some(ObjectProvenance::Rtti) },
+            ],
+            ..Index::default()
+        };
+        let names = index.query_names(None, None);
+
+        let read_all_code = |addr: u64| matches!(addr, 0x9000 | 0x9008 | 0x9010 | 0x9018).then_some((0x5000, true));
+        let is_code = |w: u64| w == 0x5000;
+        let probe = ImageWordProbe { word_bytes: 8, read_word: &read_all_code, is_code_addr: &is_code };
+
+        // Slot 0 (0x9000): Tier 1 retained word + Tier 3 RTTI candidate (ranked strictly 1 then 3).
+        let t1 = reverse_slot_candidates(&index, &names, 0x9000, Some(&probe));
+        assert_eq!(t1.iter().map(|c| c.tier).collect::<Vec<_>>(), vec![1, 3], "{t1:?}");
+        assert_eq!(t1[0].kind, SlotCandidateTier::RetainedWord);
+        assert!(t1[1].label.contains("table extent not retained/proved"), "{t1:?}");
+
+        // Slot 2 (0x9010): Tier 2 corroborated unretained + Tier 3 RTTI run candidate.
+        let t2 = reverse_slot_candidates(&index, &names, 0x9010, Some(&probe));
+        assert_eq!(t2.iter().map(|c| c.tier).collect::<Vec<_>>(), vec![2, 3], "{t2:?}");
+        assert_eq!(t2[0].kind, SlotCandidateTier::CorroboratedUnretained);
+        assert!(t2[1].label.contains("PlayLayer [RTTI] +0x10, slot 2"), "{t2:?}");
+        assert_eq!(t2[1].run_words, Some(4));
+
+        // Without image probe: Tier 2 falls back to Tier 4 (unproved nearest RTTI label).
+        let no_probe = reverse_slot_candidates(&index, &names, 0x9010, None);
+        assert_eq!(no_probe.iter().map(|c| c.tier).collect::<Vec<_>>(), vec![2, 4], "{no_probe:?}");
+        assert_eq!(no_probe[1].kind, SlotCandidateTier::NearestRttiUnproved);
+
+        // Hole at 0x9008 prevents Tier 3 promotion for 0x9010, emitting Tier 4 instead.
+        let read_hole = |addr: u64| matches!(addr, 0x9000 | 0x9010).then_some((0x5000, true));
+        let hole_probe = ImageWordProbe { word_bytes: 8, read_word: &read_hole, is_code_addr: &is_code };
+        let with_hole = reverse_slot_candidates(&index, &names, 0x9010, Some(&hole_probe));
+        assert_eq!(with_hole.iter().map(|c| c.tier).collect::<Vec<_>>(), vec![2, 4], "{with_hole:?}");
+    }
 }

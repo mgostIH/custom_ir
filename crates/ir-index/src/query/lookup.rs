@@ -1207,3 +1207,39 @@ impl Index {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod compact_tests {
+    use crate::{CallEdge, EdgeKind, Header, Index, Pc, PublishedSummary, SemanticContract};
+
+    #[test]
+    fn compact_function_folds_exact_same_site_and_hoists_repeated_premises() {
+        let mut f = PublishedSummary::fixture();
+        f.edit_identity().entry = Pc(0, 0x1000);
+        f.edit_joined().calls = vec![
+            CallEdge { target: Pc(0, 0x2000), kind: EdgeKind::Direct, source: Pc(0, 0x1010), reads: None, location: None, args: Vec::new() },
+            CallEdge { target: Pc(0, 0x2010), kind: EdgeKind::Direct, source: Pc(0, 0x1010), reads: None, location: None, args: Vec::new() },
+            CallEdge { target: Pc(0, 0x2020), kind: EdgeKind::Direct, source: Pc(0, 0x1010), reads: Some(Vec::new()), location: None, args: Vec::new() },
+        ];
+        let premise = "postcondition=false; assumes executed path, live non-null object, aligned RAM disjoint from stack and no intervening field change across aliases or calls";
+        f.fit_notes(false).extend([
+            format!("value-flow 0x1010 -> 0x2000: table=0x9000 slot=0x9010 call={{pc: 4112, ok: true}} {premise}"),
+            format!("value-flow 0x1010 -> 0x2010: table=0x9000 slot=0x9010 call={{pc: 4112, ok: true}} {premise}"),
+        ]);
+        let index = Index {
+            header: Header {
+                semantic_contract: SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()),
+                ..Header::default()
+            },
+            functions: vec![f],
+            ..Index::default()
+        };
+        let mut out = Vec::new();
+        index.query("--function", Some("0x1000"), &mut out).expect("compact query");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("[0x2000/ctx0, 0x2010/ctx0] at 0x1010/ctx0 continuation-reads=unknown"), "{text}");
+        assert!(text.contains("0x2020/ctx0 at 0x1010/ctx0 continuation-reads=[]"), "{text}");
+        assert!(text.contains("call=<omitted> [P0]"), "{text}");
+        assert!(text.contains(&format!("    [P0] {premise} (--verbose for raw detail)")), "{text}");
+    }
+}
