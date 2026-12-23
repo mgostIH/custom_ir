@@ -30,7 +30,7 @@
       <div class="wiki-brand-title">custom_ir</div>
       <div class="wiki-brand-sub">The Technical Encyclopedia</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html" class="active">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html" class="active">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -114,7 +114,7 @@
 <ol>
   <li><strong><code>01_incremental_re</code>:</strong> Compile C demo → index → <code>overlay init</code> + <code>import-c</code> + <code>apply-batch</code> + <code>undo</code> → <code>pseudo-json v1</code> verified with <code>accounting_verified == true</code>.</li>
   <li><strong><code>02_mba_verify</code>:</strong> SMT-prove an obfuscated MBA addition matches <code>add %x, %y</code> (<code>PROVED</code>), then verify a 1-bit mutant returns a concrete counterexample.</li>
-  <li><strong><code>03_compositional_receipts</code>:</strong> Helper + caller inspection emitting verified <code>pseudo-json v1</code>.</li>
+  <li><strong><code>03_compositional_receipts</code>:</strong> Verifies <code>double_plus_one</code> against its IR spec (<code>PROVED</code>, saved receipt), proves <code>caller</code> using that receipt (eliminating both call sites: <code>eliminated=2 sites=2</code>), and emits <code>pseudo-json v1</code> with <code>site_receipt_annotations</code> and block-level <code>term.receipt_annotations</code>.</li>
   <li><strong><code>04_live_dynamic_loop</code>:</strong> Live <code>ir-linux-adapter</code> <code>ptrace</code> probe with <code>--plan-open</code> followed by clean <code>trace-audit v2</code>.</li>
   <li><strong><code>05_gdb_remote_loop</code>:</strong> Remote GDB RSP probing of <code>qemu-x86_64 -g</code> through pure-Rust <code>ir-gdb-adapter</code> (attested, complete, exited cleanly).</li>
   <li><strong><code>06_mcp_agent_loop</code>:</strong> Scripted stdio JSON-RPC session invoking <code>initialize</code>, <code>tools/list</code>, <code>decompile_pseudo</code>, <code>assumption_add</code>, <code>assumption_list</code>, and <code>overlay_apply_batch</code>.</li>
@@ -124,7 +124,7 @@
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
       IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>

@@ -64,7 +64,7 @@ graph LR
 | `ir-eval` | Reference interpreter, `MachineEnv` host trait, softfloat |
 | `ir-passes` | L0→L1 canonicalization, CSE/DCE, egglog saturation with per-ISA rule packs |
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
-| `ir-index` | Whole-program streaming analysis (`whole`), Schema V33 gzipped NDJSON index, QIDX v15 typed `StatsSummary` cache (`IRQIDX\x0f\0`), closed typed `QueryRequest`/`ValidatedQuery` API (unconditionally free of `ir-sat`/solver/JIT crates) |
+| `ir-index` | Whole-program streaming analysis (`whole`), Schema V34 gzipped NDJSON index, QIDX v15 typed `StatsSummary` cache (`IRQIDX\x0f\0`), closed typed `QueryRequest`/`ValidatedQuery` API (unconditionally free of `ir-sat`/solver/JIT crates) |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays, borrowed `PseudoPlan` pseudocode planner/renderer |
 | `ir-protocol` | Target-adapter wire contract, machine traits, `EventPayload`, `PartialState`, `ProbeSpec`, `CheckpointStore`, and `IRPB\x06` binary framing/codec (depends only on `arch-common` and `ir-core`) |
 | `ir-image` | Verified ELF (including bounded `ir-image::dwarf` notes), PE, N64, and GBA byte loaders and admission behind sealed `StaticDispatchView` / `NumericView` |
@@ -399,7 +399,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V32 archive or QIDX v15 session over stdio.
+- `mcp` serves a retained Schema V34 archive or QIDX v15 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -545,11 +545,12 @@ formats — `custom-ir-receipts-v5`, `custom-ir-proof-dag-v5`, and
 obligations, eager CNF/DRAT checks, SMT UNSAT re-verification, exhaustive
 enumeration, and inductive proof DAGs on every reopen). Legacy
 `facts/summaries.jsonl` receipts and hash-only seals are rejected rather than
-upgraded. **Schema V32**, **QIDX v15** (`IRQIDX\x0f\0`), **IRPB v6**, and
-**`custom-ir-proof-propose-v2`** are clean cutovers with zero legacy shims; static
-`codeptr` frame-assisted crossings are strictly transient and evidence-carrying
-(`observed_vptr_stability = false`) and are explicitly refused for V32
-persistence.
+upgraded. **Schema V34**, **QIDX v15** (`IRQIDX\x0f\0`), **IRPB v6**, and
+**`custom-ir-proof-propose-v2`** are clean cutovers with zero legacy shims;
+`InstalledMode::CapturedTarget` witnesses (including bound `linked_import`
+crossings) and negative-`vptr` `secondary_rtti` witnesses are strictly
+corroborating (`observed_vptr_stability = false` on `CapturedTarget`, never
+excluding).
 
 ### Real Emerald ROM
 
@@ -891,7 +892,7 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V32. Each function includes direct and transitive global
+Indexes use Schema V34. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a

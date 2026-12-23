@@ -38,8 +38,8 @@
     {
       title: "L2 Analysis & Whole-Program Index",
       url: "analysis-index.html",
-      summary: "Retypd SCC-condensed solver, value/frame/effect analysis, streaming Schema V33 index, QIDX v15 cache, SCC reuse, CapturedTarget & secondary RTTI.",
-      keywords: "retypd analysis index schema v33 qidx v15 scc reuse capturedtarget liveepoch secondary rtti pmd col geometrydash"
+      summary: "Retypd SCC-condensed solver, value/frame/effect analysis, streaming Schema V34 index, QIDX v15 cache, SCC reuse, CapturedTarget (LinkedImport) & negative-vptr secondary RTTI.",
+      keywords: "retypd analysis index schema v34 qidx v15 scc reuse capturedtarget linkedimport liveepoch secondary rtti pmd col geometrydash libextensions libcocos2d"
     },
     {
       title: "Pseudocode & Structured Reports",
@@ -68,8 +68,8 @@
     {
       title: "Formats & Wire Versions",
       url: "formats-versions.html",
-      summary: "All 12 versioned formats from versions.toml (Schema V33, QIDX v15, Receipt v5 tags, Trace v2, IRPB v6, Overlay v2, Pseudo JSON v1) and cutover policy.",
-      keywords: "versions.toml schema v33 qidx v15 receipt v5 trace v2 irpb v6 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json"
+      summary: "All 12 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v6, Overlay v2, Pseudo JSON v1) and cutover policy.",
+      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v6 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json"
     },
     {
       title: "CLI, MCP Server & Showcase Demos",
@@ -80,8 +80,8 @@
     {
       title: "Evidence, Benchmarks & Limitations",
       url: "evidence-history.html",
-      summary: "Measured Round 62 (V32) and Round 63 (V33) certification tables, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
-      keywords: "evidence certification benchmark round 62 round 63 profile report limitations non-claims emerald sm64 geometrydash sqlite3 fmod"
+      summary: "Measured Round 62 (V32), Round 63 (V33), and Round 64 (V34) certification tables, V34 corpus hits, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
+      keywords: "evidence certification benchmark round 62 round 63 round 64 profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
     },
     {
       title: "Public README Blueprint",

@@ -30,7 +30,7 @@
       <div class="wiki-brand-title">custom_ir</div>
       <div class="wiki-brand-sub">The Technical Encyclopedia</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html" class="active">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html" class="active">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -75,7 +75,7 @@
     <tr><th>Rust <code>tests/</code> LOC</th><td><strong>106,745</strong> (97,611 + 9,134)</td></tr>
     <tr><th>Target ISAs</th><td>ARMv4T/Thumb, MIPS III (O32), x86-64 subset</td></tr>
     <tr><th>Binary formats</th><td>ELF64, PE32+, GBA cart, N64 ROM</td></tr>
-    <tr><th>Current formats</th><td>Index <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot; IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; Overlay <strong>v2</strong></td></tr>
+    <tr><th>Current formats</th><td>Index <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot; IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; Overlay <strong>v2</strong></td></tr>
     <tr><th>Interfaces</th><td>26 CLI commands &middot; 58 MCP tools</td></tr>
     <tr><th>Unsafe policy</th><td>Workspace <code>forbid</code>; <strong>3</strong> audited crates; <code>sat-smt</code> <code>forbid</code></td></tr>
   </tbody>
@@ -117,7 +117,7 @@
   <rect x="462" y="20" width="142" height="62" rx="4" fill="#f5f3ff" stroke="#5a3696" stroke-width="1.4"/>
   <text x="533" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L2 Analysis &amp; Index</text>
   <text x="533" y="61" text-anchor="middle" font-size="10" fill="#54595d">Retypd, value-flow</text>
-  <text x="533" y="74" text-anchor="middle" font-size="10" fill="#54595d">Schema V33 / QIDX v15</text>
+  <text x="533" y="74" text-anchor="middle" font-size="10" fill="#54595d">Schema V34 / QIDX v15</text>
 
   <rect x="634" y="20" width="176" height="62" rx="4" fill="#fef6e7" stroke="#ac6600" stroke-width="1.4"/>
   <text x="722" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Reports, CLI &amp; MCP</text>
@@ -150,7 +150,7 @@
   <line x1="258" y1="124" x2="660" y2="82" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3" marker-end="url(#arr)"/>
   <line x1="604" y1="157" x2="632" y2="157" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3"/>
 </svg>
-  <div class="diagram-caption"><strong>Figure 1.</strong> End-to-end architecture connecting binary admission, lossless L0/L1 IR, additive L2 whole-program indexing (Schema V33), proof-backed L3 verification on <code>sat_solver</code>, live runtime adapters (<code>IRPB v6</code>), and analyst/agent interfaces.</div>
+  <div class="diagram-caption"><strong>Figure 1.</strong> End-to-end architecture connecting binary admission, lossless L0/L1 IR, additive L2 whole-program indexing (Schema V34), proof-backed L3 verification on <code>sat_solver</code>, live runtime adapters (<code>IRPB v6</code>), and analyst/agent interfaces.</div>
 </div>
 
 <div class="mp-grid">
@@ -167,7 +167,7 @@
     <h2>Deep dives: What makes it unusual</h2>
     <ul>
       <li><strong><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></strong> — Kissat-style CDCL, DRAT proofs, and <code>#![forbid(unsafe_code)]</code> <code>sat-smt</code> outperforming Z3 4.15.3 by ~9.6× geomean on the 1,096-query corpus.</li>
-      <li><strong><a href="analysis-index.html">L2 Analysis &amp; Schema V33 Index</a></strong> — SCC-condensed Retypd solver, deterministic parallel indexing, Track 63.1 <code>CapturedTarget</code>, and non-excluding secondary RTTI corroboration.</li>
+      <li><strong><a href="analysis-index.html">L2 Analysis &amp; Schema V34 Index</a></strong> — SCC-condensed Retypd solver, deterministic parallel indexing, active <code>CapturedTarget</code> (<code>363</code> GD hits across linked imports), and negative-<code>vptr</code> secondary RTTI corroboration (<code>19</code> real-world sites).</li>
       <li><strong><a href="verification-smt.html">Verification, Receipts &amp; Lean 4</a></strong> — Exact equivalence, inductive proofs, <code>receipts v5</code>, axiom-audited Lean 4 kernels, and 5-oracle fuzzing.</li>
       <li><strong><a href="runtime-adapters.html">Runtime, Adapters &amp; Trace Audit</a></strong> — Reversible mGBA, Linux <code>ptrace</code>, and pure-Rust GDB RSP with mandatory pre-<code>Hello</code> attestation.</li>
     </ul>
@@ -183,21 +183,21 @@
   <section class="mp-box gray">
     <h2>Evidence &amp; README planning</h2>
     <ul>
-      <li><strong><a href="evidence-history.html">Evidence, Benchmarks &amp; Limitations</a></strong> — Measured certification matrices (Round 62 V32 &amp; Round 63 V33 status), Lean/fuzz/trace-audit logs, and honest non-claims.</li>
+      <li><strong><a href="evidence-history.html">Evidence, Benchmarks &amp; Limitations</a></strong> — Measured certification matrices (Round 62 V32, Round 63 V33 &amp; Round 64 V34), Lean/fuzz/trace-audit logs, and honest non-claims.</li>
       <li><strong><a href="readme-blueprint.html">Public README Blueprint</a></strong> — Concrete proposal for what to put on page 1 of a public README versus keeping in deep docs.</li>
     </ul>
   </section>
 </div>
 
 <div class="mbox ok">
-  <strong>Offline browsing tip:</strong> Press <code>/</code> on any page to jump straight to the instant client-side search box across all 14 articles, crate names, wire formats, and Round 63 features. No web server or network access is needed.
+  <strong>Offline browsing tip:</strong> Press <code>/</code> on any page to jump straight to the instant client-side search box across all 14 articles, crate names, wire formats, and Round 64 features. No web server or network access is needed.
 </div>
 
       <div class="catlinks"><strong>Categories:</strong> Overview | custom_ir | sat_solver | Documentation</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
       IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>

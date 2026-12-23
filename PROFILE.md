@@ -5155,3 +5155,52 @@ Frozen Rust commit: `8eda135e` (`tools/cert_round.py --jobs 12 --baseline-versio
 - **Emerald QIDX v15:** `99,365,225` B, SHA-256 `d9b3b4dcd6a9f1c46c84460dcbb3df1c4ecc8805f96ff9830ee359962bd09022`.
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round63-8eda135e-evidence.tar.gz` (`12,703` B; SHA-256 `d0c84b95ca1d3206ea1d5427cb627bb32fede932bd0fb37d33cec1b2e251e84b`; contains `cert_b_summary.md`, `cert_b_summary.json`, `SHA256SUMS`).
+
+## 66 — Round 64
+
+Frozen Rust commit: `b7501fca` (`tools/cert_round.py --jobs 12 --baseline-version 33`, fast mode for **Schema V34 / QIDX v15** vs. R63 V33 `8eda135e`; B.1 wall `360.086 s`, B.2+B.3 wall `9m44s`, quiet host, RAM build in `/tmp/custom_ir-target`).
+
+| Target | Left jobs | R63 → R64 s (B.2) | Left s → j12 s (B.1) | Warm s (Reused / Misses) | V34 Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 1 | 0.011 → 0.010 | 0.021 → 0.010 | 0.009 (22 / 0) | 6,991 (`251d4b106fae`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 1 | 0.016 → 0.015 | 0.032 → 0.015 | 0.012 (29 / 0) | 8,364 (`bc21c94b03e0`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 1 | 0.013 → 0.011 | 0.025 → 0.012 | 0.009 (18 / 0) | 7,404 (`0e6e085c9992`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 1 | 0.080 → 0.078 | 0.214 → 0.082 | 0.050 (100 / 0) | 27,440 (`6d8c1b2c9ed6`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 1 | 0.013 → 0.013 | 0.026 → 0.012 | 0.008 (25 / 0) | 7,426 (`f068c2668173`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 1 | 0.019 → 0.019 | 0.029 → 0.020 | 0.010 (22 / 0) | 6,893 (`55da37c705b1`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 1 | 0.026 → 0.026 | 0.046 → 0.026 | 0.011 (23 / 0) | 6,773 (`2bd3b52b190b`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 1 | 0.015 → 0.014 | 0.025 → 0.016 | 0.011 (21 / 0) | 7,111 (`b04e6577cb5c`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 1 | 7.729 → 7.705 | 32.430 → 11.944 | 0.968 (577 / 0) | 360,962 (`e18c89005e7c`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 4 | 10.931 → 10.978 | 26.994 → 14.661 | 5.037 (15,878 / 0) | 7,768,921 (`a2a038416666`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 1 | 4.229 → 4.189 | 35.729 → 6.106 | 1.309 (2,300 / 0) | 1,130,794 (`59e89149568d`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1 | 1.475 → 1.504 | 6.816 → 1.667 | 0.291 (185 / 0) | 268,606 (`dc6f1cbd734b`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 4 | 15.759 → 15.734 | 27.429 → 20.678 | 2.297 (1,470 / 0) | 2,752,367 (`54bfdaf73907`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 4 | 23.239 → 23.000 | 63.403 → 23.365 | 3.871 (3,838 / 0) | 5,506,845 (`ec19a1454437`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 1 | 4.262 → 4.311 | 34.576 → 5.808 | 3.540 (5,361 / 0) | 14,211,897 (`f0c1baa390ee`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.alone` | 1 | 0.421 → 0.434 | 2.434 → 0.485 | 0.381 (1,071 / 0) | 939,231 (`a0ac358c050a`) | 329 / 542 / 1,646 / 775 |
+| `libcocos2d.linked` | 1 | 4.162 → 4.300 | 25.461 → 4.358 | 3.537 (5,361 / 0) | 14,176,422 (`762d696b68d9`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.linked` | 1 | 2.035 → 2.064 | 5.093 → 2.217 | 2.024 (1,071 / 0) | 647,049 (`2cd8d34949cc`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked` | 4 | 44.340 → 44.401 | 120.376 → 70.882 | 16.998 (16,119 / 0) | 11,887,452 (`4354738807da`) | 24,510 / 9,926 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 1 | 2.080 → 2.045 | 5.084 → 2.245 | 2.005 (1,071 / 0) | 647,193 (`2b01e1b94df2`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 4 | 44.456 → 45.334 | 120.500 → 71.051 | 16.937 (16,119 / 0) | 11,988,094 (`b84cb05145c3`) | 23,484 / 10,952 / 61,234 / 16,060 |
+
+### V33 → V34 additive corroboration & corpus-hit audit
+
+| Target | Sites | CapturedTarget | LinkedImport crossings | Stability viol | secondary_rtti (witnesses) | Pos-vptr / Non-corrob viol | linked_captured_helpers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `libcocos2d.alone` | 5,038 | 0 | 0 | 0 | 1 (8) | 0 / 0 | 0 |
+| `libExtensions.alone` | 2,517 | 0 | 0 | 0 | 14 (54) | 0 / 0 | 0 |
+| `libcocos2d.linked` | 5,038 | 0 | 0 | 0 | 1 (8) | 0 / 0 | 1 |
+| `libExtensions.linked` | 2,517 | 0 | 0 | 0 | 14 (54) | 0 / 0 | 152 |
+| `GeometryDash.linked` | 95,670 | 363 | 363 | 0 | 4 (7) | 0 / 0 | 244 |
+| `libExtensions.linked+optin` | 2,517 | 0 | 0 | 0 | 14 (54) | 0 / 0 | 152 |
+| `GeometryDash.linked+optin` | 95,670 | 0 | 0 | 0 | 4 (7) | 0 / 0 | 244 |
+
+All other 14 targets had `0` `CapturedTarget`, `0` `secondary_rtti`, `0` `linked_captured_helpers`, and `0` site diffs vs. R63 V33.
+
+- **Exact parity & monotonicity:** `21/21` bit-identical `j1 == j12` (`j4 == j12` on giants), `21/21` strict V33→V34 additive-corroboration pass (`0` lost exhaustive, `0` changed exhaustive targets, `0` open → exhaustive, `0` lost return PCs, `0` lost returns, `0` unexpected site diffs), `21/21` `cold == warm` (`0` warm misses).
+- **GD `+optin` transition:** all `363` `GeometryDash.linked` `CapturedTarget` sites (`0` setting `observed_vptr_stability`) transition to `corroborated:live_epoch` under `--observed-vptr-stability`.
+- **Spot audit:** `0x140091580→0x1400915c8` (`GeometryDash.linked`) `corroborated` via `linked_import` (`observed_vptr_stability: false`); `0x14003fd10` (`GeometryDash.linked`) `corroborated` with both `0x14003fd70` and `0x140144a40` (3 witnesses); `0x18006b2b0` (`libcocos2d.linked`) `corroborated` with 8 witnesses (8 ctors); `0x1800528ad` (`libcocos2d.linked`) remained `open` (ctor `0x180050920` recorded `rec_stores=1, sec_stores=0` after soundness tightening).
+- **Emerald QIDX v15:** `99,365,225` B, repeated-build SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (0-byte diff on `--stats`, `--function Random`, `--open-breakdown` JSON parity).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round64-b7501fca-evidence.tar.gz` (`17,660` B; SHA-256 `b1e98b7daac0fd533ecc3e068b419ef7e37092304ac3107464e85eb504f304d8`; `7/7` `sha256sum -c` OK, `0` forbidden files).

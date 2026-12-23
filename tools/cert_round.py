@@ -215,9 +215,91 @@ def _normalize_v32_installed(details_json):
     return details_json
 
 
-def soundness(baseline, candidate, baseline_version=None):
+def _conditions_monotonic(old_cond, new_cond):
+    return all(new_cond.get(k) is True for k, v in old_cond.items() if v is True)
+
+
+def _validate_v33_to_v34_change(key, old_entry, new_entry, candidate):
+    """Allow only additive non-excluding V34 corroborations (secondary_rtti or
+    captured_target crossing a bound linked_import); reject everything else."""
+    old_state, old_targets, old_details_json = old_entry
+    new_state, new_targets, new_details_json = new_entry
+    if old_state == 'exhaustive' or new_state != 'corroborated':
+        raise ValueError(f'{candidate}: disallowed V33->V34 state change {old_state}->{new_state} at {key}')
+    if not old_targets.issubset(new_targets) or not new_targets:
+        raise ValueError(f'{candidate}: disallowed V33->V34 target change at {key}')
+    old_details = json.loads(old_details_json)
+    new_details = json.loads(new_details_json)
+    old_ev = old_details.get('evidence', {})
+    new_ev = new_details.get('evidence', {})
+    if not _conditions_monotonic(old_ev.get('conditions', {}), new_ev.get('conditions', {})):
+        raise ValueError(f'{candidate}: V33->V34 dropped condition at {key}')
+
+    # Lane A: negative-vptr secondary_rtti additive corroboration.
+    sr = new_ev.get('secondary_rtti')
+    if sr:
+        slot = new_ev.get('slot')
+        if not (isinstance(sr, list) and 1 <= len(sr) <= 8
+                and old_state in ('open', 'corroborated')
+                and old_details.get('origin') == new_details.get('origin') == 'table_run'
+                and isinstance(slot, dict) and slot == old_ev.get('slot')
+                and type(slot.get('vptr')) is int and slot['vptr'] < 0
+                and all(type(w.get('displacement')) is int and w['displacement'] > 0
+                        and slot['vptr'] == -w['displacement']
+                        and isinstance(w.get('target'), list) and tuple(w['target']) in new_targets
+                        for w in sr)):
+            raise ValueError(f'{candidate}: invalid V34 secondary_rtti change at {key}')
+        want_reason = ('slot_of_readonly_tables_stored_at_the_vptr_offset'
+                       if old_state == 'open' else old_details.get('reason'))
+        if new_details.get('reason') != want_reason:
+            raise ValueError(f'{candidate}: unexpected V34 secondary_rtti reason at {key}: {new_details.get("reason")!r}')
+        for field in (set(old_details) | set(new_details)) - {'evidence', 'reason'}:
+            if old_details.get(field) != new_details.get(field):
+                raise ValueError(f'{candidate}: unexpected V34 secondary_rtti field {field!r} at {key}')
+        for field in (set(old_ev) | set(new_ev)) - {'conditions', 'derivation', 'secondary_rtti', 'writers'}:
+            if old_ev.get(field) != new_ev.get(field):
+                raise ValueError(f'{candidate}: unexpected V34 secondary_rtti evidence field {field!r} at {key}')
+        old_writers = {json.dumps(w, sort_keys=True, separators=(',', ':')) for w in old_ev.get('writers', ())}
+        new_writers = {json.dumps(w, sort_keys=True, separators=(',', ':')) for w in new_ev.get('writers', ())}
+        if not old_writers.issubset(new_writers):
+            raise ValueError(f'{candidate}: V34 secondary_rtti dropped writer at {key}')
+        return 'secondary_rtti'
+
+    # Lane B: captured_target crossing at least one bound linked_import.
+    inst = new_ev.get('installed')
+    iev = inst.get('evidence', {}) if isinstance(inst, dict) else {}
+    if isinstance(inst, dict) and iev.get('mode') == 'captured_target':
+        crossings = iev.get('crossings')
+        cond = new_ev.get('conditions', {})
+        has_linked = isinstance(crossings, list) and any(
+            isinstance(c, dict) and set(c) == {'linked_import'}
+            and isinstance(c['linked_import'], dict)
+            and {'block', 'target', 'entry'}.issubset(c['linked_import'])
+            for c in crossings
+        )
+        if not (old_state == 'open' and 'installed' not in old_ev and has_linked
+                and not cond.get('observed_vptr_stability')
+                and cond.get('linked_library') is True
+                and cond.get('open_call_preservation') is True
+                and new_details.get('reason') == 'installed_target_captured'):
+            raise ValueError(f'{candidate}: invalid V34 captured_target change at {key}')
+        if 'slot' in old_ev and old_ev['slot'] != new_ev.get('slot'):
+            raise ValueError(f'{candidate}: V34 captured_target changed slot at {key}')
+        for field in (set(old_details) | set(new_details)) - {'evidence', 'reason', 'origin'}:
+            if old_details.get(field) != new_details.get(field):
+                raise ValueError(f'{candidate}: unexpected V34 captured_target field {field!r} at {key}')
+        if old_details.get('origin') not in (new_details.get('origin'), 'unclassified') and new_details.get('origin') != 'table_run':
+            raise ValueError(f'{candidate}: unexpected V34 captured_target origin at {key}')
+        return 'captured_linked_import'
+
+    raise ValueError(f'{candidate}: changed indirect_sites at {key}')
+
+
+def soundness(baseline, candidate, baseline_version=None, candidate_version=None):
     old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, baseline_version)
-    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, INDEX_VERSION)
+    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(
+        candidate, INDEX_VERSION if candidate_version is None else candidate_version
+    )
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
     if old['version'] == 32 and new['version'] == 33:
         before = {k: (state, targets, _normalize_v32_installed(details)) for k, (state, targets, details) in before.items()}
@@ -248,7 +330,17 @@ def soundness(baseline, candidate, baseline_version=None):
     require(old_trunc == new_trunc, f'{candidate}: changed delegation_truncated entries')
     require(old_counts == new_counts, f'{candidate}: changed machine_returns')
     require(old_returns == new_returns, f'{candidate}: changed machine_return_sites')
-    require(before == after, f'{candidate}: changed indirect_sites')
+    if old['version'] == 33 and new['version'] == 34:
+        require(before.keys() == after.keys(), f'{candidate}: changed indirect_sites')
+        v34 = Counter()
+        for key in before:
+            if before[key] != after[key]:
+                v34[_validate_v33_to_v34_change(key, before[key], after[key], candidate)] += 1
+        result['v34_secondary_rtti_sites'] = v34['secondary_rtti']
+        result['v34_captured_linked_import_sites'] = v34['captured_linked_import']
+        result['v34_changed_sites'] = sum(v34.values())
+    else:
+        require(before == after, f'{candidate}: changed indirect_sites')
     return {'baseline': old, 'candidate': new, **result}
 
 
@@ -302,6 +394,10 @@ def save(out, summary):
     table('B.3 Live trace-audit v2', 'Closed | Corroborated | Newly observed open | Ambiguous | Discrepancies',
           ((name, [r[k] for k in ('matched_closed', 'matched_corroborated', 'newly_witnessed_open', 'ambiguous', 'discrepancies')])
            for name, r in summary['b3'].items()))
+    v34_rows = [(name, [s['v34_secondary_rtti_sites'], s['v34_captured_linked_import_sites'], s['v34_changed_sites']])
+                for name, r in summary['b2'].items() for s in [r['soundness']] if s.get('v34_changed_sites', 0)]
+    if v34_rows:
+        table('V33 → V34 additive corroboration', 'secondary_rtti | captured_target (linked_import) | Changed sites', v34_rows)
     (out / 'cert_b_summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     (out / 'cert_b_summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
 

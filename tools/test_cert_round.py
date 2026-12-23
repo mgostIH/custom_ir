@@ -125,9 +125,128 @@ class SiteSoundness(unittest.TestCase):
             old = write_site('old.index', 32, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'crossings': []})
             same = write_site('same.index', 33, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'evidence': {'mode': 'live_epoch', 'crossings': []}})
             diff = write_site('diff.index', 33, {'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0, 'evidence': {'mode': 'live_epoch', 'crossings': [{'import': {'block': 1, 'target': [0, 400]}}]}})
-            soundness(old, same, baseline_version=32)
+            soundness(old, same, baseline_version=32, candidate_version=33)
             with self.assertRaisesRegex(ValueError, 'changed indirect_sites'):
-                soundness(old, diff, baseline_version=32)
+                soundness(old, diff, baseline_version=32, candidate_version=33)
+
+    def test_v33_to_v34_allows_additive_corroboration_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def write_site(name, version, site):
+                path = Path(folder) / name
+                rows = [
+                    {'kind': 'header', 'version': version, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': [site]},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+
+            base_rtti = {
+                'kind': 'indirect_jump', 'source': [0, 104], 'block': 2,
+                'origin': 'table_run', 'completeness': 'open',
+                'reason': 'residual_indirect_jump', 'targets': [],
+                'evidence': {'slot': {'offset': 1600, 'vptr': -320}},
+            }
+            good_rtti = {
+                'kind': 'indirect_jump', 'source': [0, 104], 'block': 2,
+                'origin': 'table_run', 'completeness': 'corroborated',
+                'reason': 'slot_of_readonly_tables_stored_at_the_vptr_offset', 'targets': [[0, 200]],
+                'evidence': {
+                    'slot': {'offset': 1600, 'vptr': -320}, 'derivation': 'all',
+                    'conditions': {'stack_frame': True},
+                    'writers': [{'target': [0, 200]}],
+                    'secondary_rtti': [{'displacement': 320, 'target': [0, 200]}],
+                },
+            }
+            res = soundness(
+                write_site('old_rtti.index', 33, base_rtti),
+                write_site('good_rtti.index', 34, good_rtti),
+                baseline_version=33, candidate_version=34,
+            )
+            self.assertEqual((res['v34_secondary_rtti_sites'], res['v34_captured_linked_import_sites']), (1, 0))
+
+            bad_rtti_ex = {**good_rtti, 'completeness': 'exhaustive'}
+            with self.assertRaisesRegex(ValueError, 'Open -> Exhaustive'):
+                soundness(write_site('old_rtti2.index', 33, base_rtti), write_site('bad_rtti_ex.index', 34, bad_rtti_ex),
+                          baseline_version=33, candidate_version=34)
+
+            bad_rtti_pos = json.loads(json.dumps(good_rtti))
+            bad_rtti_pos['evidence']['slot']['vptr'] = 320
+            base_pos = json.loads(json.dumps(base_rtti))
+            base_pos['evidence']['slot']['vptr'] = 320
+            with self.assertRaisesRegex(ValueError, 'invalid V34 secondary_rtti'):
+                soundness(write_site('old_pos.index', 33, base_pos), write_site('bad_pos.index', 34, bad_rtti_pos),
+                          baseline_version=33, candidate_version=34)
+
+            base_cap = {
+                'kind': 'computed_call', 'source': [0, 108], 'block': 2,
+                'origin': 'table_run', 'completeness': 'open',
+                'reason': 'no_table_stored_at_the_vptr_offset_reaches_the_slot', 'targets': [],
+                'evidence': {'slot': {'offset': 288, 'vptr': 0}},
+            }
+            good_cap = {
+                'kind': 'computed_call', 'source': [0, 108], 'block': 2,
+                'origin': 'table_run', 'completeness': 'corroborated',
+                'reason': 'installed_target_captured', 'targets': [[0, 500]],
+                'evidence': {
+                    'slot': {'offset': 288, 'vptr': 0}, 'derivation': 'all',
+                    'conditions': {'linked_library': True, 'open_call_preservation': True},
+                    'installed': {
+                        'binding': [0, 300], 'call': 0, 'load': [2, 1], 'displacement': 0,
+                        'evidence': {'mode': 'captured_target', 'slot_load': [2, 2], 'transfer': 2, 'path': [2, 0],
+                                     'crossings': [{'linked_import': {'block': 1, 'target': [0, 400], 'entry': [0, 900]}}]},
+                    },
+                },
+            }
+            res_cap = soundness(
+                write_site('old_cap.index', 33, base_cap),
+                write_site('good_cap.index', 34, good_cap),
+                baseline_version=33, candidate_version=34,
+            )
+            self.assertEqual((res_cap['v34_secondary_rtti_sites'], res_cap['v34_captured_linked_import_sites']), (0, 1))
+
+            bad_cap_stab = json.loads(json.dumps(good_cap))
+            bad_cap_stab['evidence']['conditions']['observed_vptr_stability'] = True
+            with self.assertRaisesRegex(ValueError, 'invalid V34 captured_target'):
+                soundness(write_site('old_cap2.index', 33, base_cap), write_site('bad_cap_stab.index', 34, bad_cap_stab),
+                          baseline_version=33, candidate_version=34)
+
+            bad_cap_direct = json.loads(json.dumps(good_cap))
+            bad_cap_direct['evidence']['installed']['evidence']['crossings'] = [{'direct': {'block': 1, 'target': [0, 400]}}]
+            with self.assertRaisesRegex(ValueError, 'invalid V34 captured_target'):
+                soundness(write_site('old_cap3.index', 33, base_cap), write_site('bad_cap_dir.index', 34, bad_cap_direct),
+                          baseline_version=33, candidate_version=34)
+
+            # Mixed None and tuple block/source keys must not raise TypeError during V33->V34 diffing.
+            def write_sites(name, version, sites):
+                path = Path(folder) / name
+                rows = [
+                    {'kind': 'header', 'version': version, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': sites},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+
+            none_site = {'kind': 'indirect_jump', 'source': None, 'block': None, 'origin': 'unclassified', 'completeness': 'open', 'targets': []}
+            res_none = soundness(
+                write_sites('old_mixed.index', 33, [none_site, base_cap]),
+                write_sites('new_mixed.index', 34, [none_site, good_cap]),
+                baseline_version=33, candidate_version=34,
+            )
+            self.assertEqual(res_none['v34_captured_linked_import_sites'], 1)
 
 
 class FastModeScheduling(unittest.TestCase):

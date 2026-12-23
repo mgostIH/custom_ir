@@ -30,7 +30,7 @@
       <div class="wiki-brand-title">custom_ir</div>
       <div class="wiki-brand-sub">The Technical Encyclopedia</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html" class="active">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html" class="active">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -61,7 +61,7 @@
       
 <p>Every major round runs quiet-host release certification via <code>tools/cert_round.py</code> across <strong>21 targets</strong> (9 ELF binaries, GBA ARM/Thumb ROM+ELF, N64 MIPS III ROM, and 10 standalone/linked PE32+ EXE/DLL configurations including <code>+optin</code>).</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#r64">Round 64 certification (Schema V34)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
 
 <h2 id="r62">Round 62 certification baseline (Schema V32)</h2>
 <p>Copied verbatim from <code>PROFILE.md §64</code> — frozen Rust commit <code>ff7ce2e5</code> (test/scorecard commit <code>ce8376ac</code>; total cert wall <code>15m30s</code>, B.1 wall <code>353.382 s</code>; <code>21/21</code> bit-identical <code>j1/j4 == j12</code>, <code>21/21</code> byte-identical R61 ↔ R62, <code>21/21</code> <code>cold == warm</code> with <code>0</code> warm misses, <code>0</code> lost exhaustive, <code>0</code> lost returns):</p>
@@ -127,7 +127,39 @@
   <li><strong>Evidence archive:</strong> <code>custom_ir-round63-8eda135e-evidence.tar.gz</code> (<code>12,703</code> B, SHA-256 <code>d0c84b95ca1d…</code>).</li>
 </ul>
 
-<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62 &amp; Round 63)</h2>
+<h2 id="r64">Round 64 certification (Schema V34)</h2>
+<div class="mbox ok">
+  <strong>Passed (<code>b7501fca</code>, B.1 wall 360.086 s, B.2+B.3 wall 9m44s vs. R63 <code>8eda135e</code>):</strong>
+  <code>21/21</code> bit-identical <code>j1/j4 == j12</code> V34 archives &middot;
+  <code>21/21</code> <code>cold == warm</code> (<code>0</code> warm misses) &middot;
+  <code>0</code> soundness regressions (<code>0</code> lost exhaustive, <code>0</code> open→exhaustive, <code>0</code> lost return PCs/returns) &middot;
+  <code>0</code> unexpected site diffs (strict V33→V34 additive-corroboration predicate) &middot;
+  <code>4/4</code> live <code>trace-audit v2</code> clean (<code>0</code> ambiguous, <code>0</code> discrepancies).
+</div>
+<div class="table-scroll">
+<table class="wikitable">
+  <caption>Round 64 (V34) corpus-activation targets (full 21-row tables in <code>PROFILE.md §66</code>)</caption>
+  <thead><tr><th>Target</th><th class="num">R63 → R64 B.2 s</th><th class="num">Warm s (reused / misses)</th><th class="num">V34 bytes</th><th>Open / Corrob / Exh</th><th class="num">CapturedTarget</th><th class="num">secondary_rtti (witnesses)</th><th class="num">linked_helpers</th></tr></thead>
+  <tbody>
+    <tr><td><code>libcocos2d.alone</code></td><td class="num">4.262 → 4.311</td><td class="num">3.540 (5,361 / 0)</td><td class="num">14,211,897</td><td>657 / 2,151 / 2,230</td><td class="num">0</td><td class="num">1 (8)</td><td class="num">0</td></tr>
+    <tr><td><code>libcocos2d.linked</code></td><td class="num">4.162 → 4.300</td><td class="num">3.537 (5,361 / 0)</td><td class="num">14,176,422</td><td>657 / 2,151 / 2,230</td><td class="num">0</td><td class="num">1 (8)</td><td class="num">1</td></tr>
+    <tr><td><code>libExtensions.alone</code></td><td class="num">0.421 → 0.434</td><td class="num">0.381 (1,071 / 0)</td><td class="num">939,231</td><td>329 / 542 / 1,646</td><td class="num">0</td><td class="num">14 (54)</td><td class="num">0</td></tr>
+    <tr><td><code>libExtensions.linked</code></td><td class="num">2.035 → 2.064</td><td class="num">2.024 (1,071 / 0)</td><td class="num">647,049</td><td>329 / 542 / 1,646</td><td class="num">0</td><td class="num">14 (54)</td><td class="num">152</td></tr>
+    <tr><td><code>libExtensions.linked+optin</code></td><td class="num">2.080 → 2.045</td><td class="num">2.005 (1,071 / 0)</td><td class="num">647,193</td><td>329 / 542 / 1,646</td><td class="num">0</td><td class="num">14 (54)</td><td class="num">152</td></tr>
+    <tr><td><code>GeometryDash.linked</code></td><td class="num">44.340 → 44.401</td><td class="num">16.998 (16,119 / 0)</td><td class="num">11,887,452</td><td>24,510 / 9,926 / 61,234</td><td class="num"><strong>363</strong></td><td class="num"><strong>4 (7)</strong></td><td class="num">244</td></tr>
+    <tr><td><code>GeometryDash.linked+optin</code></td><td class="num">44.456 → 45.334</td><td class="num">16.937 (16,119 / 0)</td><td class="num">11,988,094</td><td>23,484 / 10,952 / 61,234</td><td class="num">0*</td><td class="num"><strong>4 (7)</strong></td><td class="num">244</td></tr>
+  </tbody>
+</table>
+</div>
+<ul>
+  <li>*All <code>363</code> <code>GeometryDash.linked</code> <code>CapturedTarget</code> sites (every one crossing a bound <code>linked_import</code>, <code>0</code> setting <code>observed_vptr_stability</code>) upgrade cleanly to <code>live_epoch</code> under <code>+optin</code>.</li>
+  <li><strong>Spot audit:</strong> <code>0x140091580→0x1400915c8</code> (<code>GeometryDash.linked</code>) promoted via <code>linked_import</code> with <code>observed_vptr_stability: false</code>; <code>0x14003fd10</code> (<code>GeometryDash.linked</code>) promoted with both <code>0x14003fd70</code> and <code>0x140144a40</code> (3 witnesses); <code>0x18006b2b0</code> (<code>libcocos2d.linked</code>) promoted with 8 witnesses (8 ctors); <code>0x1800528ad</code> remained <code>open</code> because ctor <code>0x180050920</code> recorded <code>rec_stores=1, sec_stores=0</code> after soundness tightening.</li>
+  <li><strong>Stress suites (all PASS):</strong> workspace + doc <strong>3,690 passed / 0 failed / 35 ignored</strong> (259 suites); <code>20×</code> <code>syscall_single_step_and_truncated_header_have_distinct_outcomes</code> stress OK; clippy <strong>0 workspace warnings</strong>; Python <code>tools</code> <strong>70/70</strong>, <code>contracts/runtime</code> <strong>11/11</strong>, <code>tools/trace</code> <strong>17/17</strong>; <code>examples/run_all.sh</code> <strong>6/6</strong> (Demo 03 real compositional elimination: <code>eliminated=2 sites=2</code>); <code>ir-fuzz --test oracles</code> <strong>44/44</strong> (2 ignored); release <code>mcp</code> <strong>120/120</strong>; <code>ir-gdb-adapter</code> <strong>9/9</strong>; <code>attestation</code> <strong>1/1</strong>; <code>mgba_conformance</code> <strong>4/4</strong>; <code>o32_fixture</code> <strong>3/3</strong>; <code>ir-lean -- --ignored</code> <strong>17/17</strong>; <code>emerald_receipt</code> <strong>3/3</strong>; <code>x86_benchmarks</code> <strong>3/3</strong>.</li>
+  <li><strong>Emerald QIDX v15:</strong> <code>99,365,225</code> B, repeated-build SHA-256 <code>ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a</code> (0-byte diff on <code>--stats</code>, <code>--function Random</code>, <code>--open-breakdown</code> JSON parity).</li>
+  <li><strong>Evidence archive:</strong> <code>custom_ir-round64-b7501fca-evidence.tar.gz</code> (<code>17,660</code> B, SHA-256 <code>b1e98b7daac0fd533ecc3e068b419ef7e37092304ac3107464e85eb504f304d8</code>; <code>7/7</code> <code>sha256sum -c</code> OK, <code>0</code> forbidden files).</li>
+</ul>
+
+<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62–64)</h2>
 <ul>
   <li><code>c_sys_easy</code>: 10 closed, 0 ambiguous, 0 discrepancies.</li>
   <li><code>c_sys_medium</code>: 18 corroborated, 0 ambiguous, 0 discrepancies.</li>
@@ -146,11 +178,11 @@
   </ul>
 </div>
 
-      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63</div>
+      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63 | Round 64</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
       IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>

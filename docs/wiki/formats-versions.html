@@ -30,7 +30,7 @@
       <div class="wiki-brand-title">custom_ir</div>
       <div class="wiki-brand-sub">The Technical Encyclopedia</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V33</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html" class="active">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html" class="active">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -63,10 +63,10 @@
 
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 63 tree)</caption>
-  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R63</th><th>Notes</th></tr></thead>
+  <caption>All entries in <code>versions.toml</code> (current Round 64 tree)</caption>
+  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R64</th><th>Notes</th></tr></thead>
   <tbody>
-    <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>33</strong></td><td><strong>Bumped (32 → 33)</strong></td><td>Adds tagged <code>InstalledMode::CapturedTarget</code> and non-excluding <code>secondary_rtti</code></td></tr>
+    <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
     <tr><td>QIDX query cache (<code>[qidx]</code>)</td><td class="num">15 (<code>IRQIDX</code>)</td><td>Frozen</td><td>Typed <code>StatsSummary</code> &amp; lazy decode; index schema checked independently</td></tr>
     <tr><td>Receipts wire (<code>[receipt]</code>)</td><td class="num">5</td><td>Frozen</td><td>Tags: <code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code></td></tr>
     <tr><td>Proof propose tag</td><td><code>custom-ir-proof-propose-v2</code></td><td>Frozen</td><td>Workbench proof-proposal wire tag</td></tr>
@@ -84,14 +84,14 @@
 
 <h2>Cutover &amp; compatibility policy</h2>
 <div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33 because <code>InstalledMode</code> and <code>secondary_rtti</code> genuinely change persisted index semantics, while keeping QIDX v15 and the other 10 formats untouched.
+  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33 for tagged <code>InstalledMode</code> and <code>secondary_rtti</code>, and Round 64 bumped <em>only</em> Schema 33 → 34 for replay-bound <code>CapturedCrossing::LinkedImport</code> / <code>linked_captured_helpers</code> and negative-<code>vptr</code> secondary→primary RTTI corroboration, keeping QIDX v15 and all 10 other formats frozen.
 </div>
 
-      <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V33 | QIDX v15 | IRPB v6</div>
+      <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v6</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V33</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
+      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
       IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>
