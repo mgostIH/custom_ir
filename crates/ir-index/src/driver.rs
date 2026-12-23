@@ -1148,6 +1148,14 @@ impl IndexOptions {
         Ok(())
     }
 
+    pub fn field_search_arg(&self) -> Option<&str> {
+        self.queries.iter().find(|(flag, _)| flag == "--field-search").and_then(|(_, arg)| arg.as_deref())
+    }
+
+    pub fn query_count(&self) -> usize {
+        self.queries.len()
+    }
+
     pub fn primary_query(&self) -> Option<(&str, Option<&str>)> {
         self.queries.first().map(|(flag, arg)| (flag.as_str(), arg.as_deref()))
     }

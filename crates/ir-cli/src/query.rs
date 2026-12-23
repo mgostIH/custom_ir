@@ -178,9 +178,12 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             }
             ParsedLine::Query(options, layout) => {
                 if local_displacements {
+                    if options.query_count() != 1 {
+                        return Err("--include-local-displacements requires exactly one --field-search query".into());
+                    }
                     let img = generation.image().ok_or("--include-local-displacements requires a guest image")?;
                     let json = options.is_json();
-                    let raw_off = options.primary_query().and_then(|(_, a)| a).ok_or("missing --field-search offset")?.to_owned();
+                    let raw_off = options.field_search_arg().ok_or("missing --field-search offset")?.to_owned();
                     let (offset, width, reads_only, writes_only) = options.field_search_filters(&raw_off)?;
                     let mut buf = Vec::new();
                     session_query(*options, &mut session, None, sidecar.as_ref(), trace.as_ref(), generation.project(), &mut buf)?;

@@ -1075,7 +1075,7 @@ fn analyze_impl(
             extracted_locals.push((i, addr, literals, ranges, local));
         }
         let region_footprint_only = footprint_only
-            || (fallbacks && omit_local_fields && guard.is_none() && total_local_nodes > remaining);
+            || (fallbacks && omit_local_fields && guard.is_none() && (base > limit || total_local_nodes > remaining));
         if region_footprint_only && !footprint_only {
             if let Some(t) = times.as_deref_mut() {
                 t.partial_regions.extend(members.iter().map(|&i| addresses[i]));

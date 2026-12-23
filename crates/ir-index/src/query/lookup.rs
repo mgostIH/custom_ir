@@ -348,7 +348,7 @@ fn write_diagnostic_compact_parts(out: &mut impl Write, names: &Names<'_>, f: &P
         let tail = if let Some(post) = proof.find(" postcondition=") {
             proof[post..].trim_start().to_owned()
         } else if let Some(semi) = proof.rfind("; ") {
-            proof[semi..].trim_start().to_owned()
+            proof[semi + 2..].trim_start().to_owned()
         } else {
             writeln!(out, "{prefix}call=<omitted> ... (--verbose for raw detail)")?;
             return Ok(None);

@@ -403,6 +403,9 @@ pub(crate) fn reverse_slot_candidates(
         table_bases.insert(linked.base);
     }
     let all_placements = collect_placements(index, names);
+    for &(table, _, _) in all_placements.keys() {
+        table_bases.insert(table);
+    }
     let mut seen_t2 = BTreeSet::new();
     for (&(table, off, target), hits) in &all_placements {
         if retained_keys.contains(&(table, off, target)) { continue; }
@@ -446,7 +449,8 @@ pub(crate) fn reverse_slot_candidates(
             && (probe.read_word)(slot_addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
         {
             let run_ok = (0..=idx).all(|k| {
-                anchor.base.checked_add(k * s)
+                k.checked_mul(s)
+                    .and_then(|off| anchor.base.checked_add(off))
                     .and_then(|a| (probe.read_word)(a))
                     .is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
             });
@@ -454,7 +458,7 @@ pub(crate) fn reverse_slot_candidates(
                 let mut run_words = (idx + 1) as usize;
                 let mut k = idx + 1;
                 while k < MAX_RTTI_RUN_WORDS {
-                    let Some(addr) = anchor.base.checked_add(k * s) else { break; };
+                    let Some(addr) = k.checked_mul(s).and_then(|off| anchor.base.checked_add(off)) else { break; };
                     if table_bases.contains(&addr)
                         || index.objects.iter().any(|o| o.provenance == Some(crate::ObjectProvenance::Rtti) && o.base == addr)
                     {

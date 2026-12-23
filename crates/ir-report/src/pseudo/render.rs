@@ -424,6 +424,7 @@ pub(super) fn window(
     let mut header_lines: Vec<String> = Vec::new();
     let mut seed_lines: Vec<String> = Vec::new();
     let mut seed_block_omitted = 0usize;
+    let mut default_capped = false;
     let shown: BTreeSet<usize> = match window {
         super::PseudoWindow::Blocks { blocks, limit_blocks } => {
             if blocks.is_empty() {
@@ -544,7 +545,8 @@ pub(super) fn window(
             } else {
                 seed_blocks.into_iter().collect()
             };
-            let cap = (*limit_blocks).or_else(|| (radius_blocks.is_none() && allowed.len() > 24).then_some(24));
+            default_capped = limit_blocks.is_none() && radius_blocks.is_none() && allowed.len() > 24;
+            let cap = (*limit_blocks).or_else(|| default_capped.then_some(24));
             let shown = bfs_window_blocks(&seeds, *radius_blocks, cap, Some(&allowed), listing.body, &listing.cfg);
             seed_block_omitted = seeds.iter().filter(|b| !shown.contains(b)).count();
             slice_omitted_retained = allowed.len().saturating_sub(shown.len());
@@ -584,7 +586,11 @@ pub(super) fn window(
         )?;
     }
     if seed_block_omitted > 0 {
-        writeln!(out, "  // {seed_block_omitted} matching seed block(s) omitted by --limit-blocks.")?;
+        if default_capped {
+            writeln!(out, "  // {seed_block_omitted} matching seed block(s) omitted by default 24-block cap (pass --limit-blocks to adjust).")?;
+        } else {
+            writeln!(out, "  // {seed_block_omitted} matching seed block(s) omitted by --limit-blocks.")?;
+        }
     }
     for line in seed_lines.iter().take(16) {
         writeln!(out, "  // {}", note_text(line))?;
@@ -657,6 +663,18 @@ pub(super) fn window(
             listing.instruction(out, state, n, i, stmt)?;
             writeln!(out)?;
         }
+        if let Some(summary) = listing.retained_summaries.get(n).and_then(Option::as_ref)
+            && let Some(owners) = &slice_retained_owners
+        {
+            if let Some(push) = &summary.push && !owners.contains(&push.site) && !owners.contains(&push.sp_site) {
+                skipped_insts += 1;
+            }
+            for &(site, _, _, _) in &summary.writes {
+                if !owners.contains(&site) {
+                    skipped_insts += 1;
+                }
+            }
+        }
         if skipped_insts > 0 {
             writeln!(out, "    // {skipped_insts} non-slice statement(s) in bb{n} omitted.")?;
         }
@@ -669,7 +687,8 @@ pub(super) fn window(
             record_external(arg);
         }
         listing.body.blocks[n].term.visit_operands(|arg| record_external(arg));
-        listing.term(out, state, n, 2)?;
+        listing.emit_retained_state_filtered(out, state, n, 2, slice_retained_owners.as_ref(), &mut record_external)?;
+        listing.term_in(out, state, n, 2, false)?;
         let mut omitted_succs = Vec::new();
         for edge in listing.body.blocks[n].term.edges() {
             let succ = index(edge.block);
@@ -2259,6 +2278,10 @@ impl<'a> PseudoPlan<'a> {
     }
 
     fn term(&self, out: &mut impl Write, state: &mut RenderState, n: usize, depth: usize) -> io::Result<()> {
+        self.term_in(out, state, n, depth, true)
+    }
+
+    fn term_in(&self, out: &mut impl Write, state: &mut RenderState, n: usize, depth: usize, emit_retained: bool) -> io::Result<()> {
         let site = Site::Term(BlockId(n as u32));
         let term = &self.body.blocks[n].term;
         if let Some(guard @ (_, _, go, _)) = self.guards[n] {
@@ -2289,7 +2312,9 @@ impl<'a> PseudoPlan<'a> {
                 return writeln!(out, "}}");
             }
             Term::Call { continuation, .. } => {
-                self.emit_retained_state_in(out, state, n, depth)?;
+                if emit_retained {
+                    self.emit_retained_state_in(out, state, n, depth)?;
+                }
                 indent(out, depth)?;
                 self.call(out, state, n, term)?;
                 if !self.opts.strict && !self.opts.verbose && !self.return_joins.contains_key(&index(continuation.block)) {
@@ -2359,10 +2384,24 @@ impl<'a> PseudoPlan<'a> {
     }
 
     fn emit_retained_state_in(&self, out: &mut impl Write, state: &mut RenderState, n: usize, depth: usize) -> io::Result<()> {
+        self.emit_retained_state_filtered(out, state, n, depth, None, &mut |_| {})
+    }
+
+    fn emit_retained_state_filtered(
+        &self,
+        out: &mut impl Write,
+        state: &mut RenderState,
+        n: usize,
+        depth: usize,
+        owners: Option<&BTreeSet<Site>>,
+        record_external: &mut impl FnMut(&Operand),
+    ) -> io::Result<()> {
         let Some(summary) = self.retained_summaries.get(n).and_then(Option::as_ref) else {
             return Ok(());
         };
-        if let Some(push) = &summary.push {
+        if let Some(push) = &summary.push
+            && owners.is_none_or(|set| set.contains(&push.site) || set.contains(&push.sp_site))
+        {
             indent(out, depth)?;
             write!(out, "push_return{}.le({:#x});", push.bits, push.return_pc)?;
             state.statement_sites.clear();
@@ -2370,10 +2409,14 @@ impl<'a> PseudoPlan<'a> {
             self.trace_part(out, state, push.sp_site, started)?;
             writeln!(out)?;
         }
-        if !summary.writes.is_empty() {
+        let writes: Vec<_> = summary.writes.iter().copied()
+            .filter(|&(site, _, _, _)| owners.is_none_or(|set| set.contains(&site)))
+            .collect();
+        if !writes.is_empty() {
             indent(out, depth)?;
             write!(out, "commit {{ ")?;
-            for (idx, &(_, reg, width, arg)) in summary.writes.iter().enumerate() {
+            for (idx, &(_, reg, width, arg)) in writes.iter().enumerate() {
+                record_external(arg);
                 if idx != 0 { write!(out, ", ")?; }
                 if state.uniform_reg(reg, width) {
                     write!(out, "{}=", self.reg(reg))?;
@@ -2385,7 +2428,7 @@ impl<'a> PseudoPlan<'a> {
             write!(out, " }};")?;
             state.statement_sites.clear();
             let mut started = false;
-            for &(site, _, _, _) in &summary.writes {
+            for &(site, _, _, _) in &writes {
                 started = self.trace_part(out, state, site, started)?;
             }
             writeln!(out)?;

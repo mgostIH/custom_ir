@@ -344,6 +344,7 @@ fn report_discovery(
             packs: project.and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target::rule_packs(target)) },
     };
     let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
+    let mut slice_memory: Option<MemoryContract> = None;
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
         let function = discovered.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
@@ -366,6 +367,7 @@ fn report_discovery(
             if options.format != Format::Pseudo {
                 return report.write(out, options.format == Format::Json);
             }
+            slice_memory = Some(query.memory());
             slice_window = Some(report.pseudo_window(options.window_radius, options.window_limit));
         } else {
         if options.specialize.closed_image && project.is_some() {
@@ -494,7 +496,7 @@ fn report_discovery(
         functions:&prepared,
         provenance:&prepared,
         analysis: &analysis,
-        memory: MemoryContract::Normal,
+        memory: slice_memory.unwrap_or(MemoryContract::Normal),
         frame,
         limits: options.limits,
         supplements,

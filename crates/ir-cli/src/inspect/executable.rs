@@ -721,15 +721,19 @@ pub(crate) fn scan_local_displacements(
                 }
             }
         }
+        let signed_i64 = |imm: &ir_core::ast::Bits| -> Option<i64> {
+            let bits = imm.width().bits();
+            if bits == 0 || bits > 64 { return None; }
+            let raw = imm.low_u64();
+            Some(if bits == 64 { raw as i64 } else { ((raw << (64 - bits)) as i64) >> (64 - bits) })
+        };
         let small_i64 = |op: &Operand| -> Option<i64> {
             match op {
-                Operand::Imm(imm) => (imm.width().bits() <= 64).then_some(imm.low_u64() as i64),
+                Operand::Imm(imm) => signed_i64(imm),
                 Operand::Value(id) => {
                     let def = defs.get(id)?;
-                    if let Op::Const(_) = def.op
-                        && let Some(Operand::Imm(imm)) = def.args.first()
-                    {
-                        (imm.width().bits() <= 64).then_some(imm.low_u64() as i64)
+                    if let Op::Const(imm) = &def.op {
+                        signed_i64(imm)
                     } else {
                         None
                     }
@@ -755,8 +759,8 @@ pub(crate) fn scan_local_displacements(
                     Operand::Value(id) => match defs.get(id) {
                         Some(def) => match (&def.op, def.args.as_slice()) {
                             (Op::Binary(Binary::Add), [a, b]) => match (a, b) {
-                                (Operand::Value(base), k) => small_i64(k).map_or((*id, 0), |v| (*base, v)),
-                                (k, Operand::Value(base)) => small_i64(k).map_or((*id, 0), |v| (*base, v)),
+                                (Operand::Value(base), k) if small_i64(k).is_some() => (*base, small_i64(k).expect("checked")),
+                                (k, Operand::Value(base)) if small_i64(k).is_some() => (*base, small_i64(k).expect("checked")),
                                 _ => (*id, 0),
                             },
                             (Op::Binary(Binary::Sub), [Operand::Value(base), k]) => {
