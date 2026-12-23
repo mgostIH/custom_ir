@@ -731,8 +731,8 @@ pub(crate) fn with_image_word_probe<R>(
 ) -> R {
     let (word_bits, big_endian) = pointer_word_format(image.abi());
     let step = (word_bits / 8) as usize;
-    let abi_name = image.abi().name;
     let readonly = image.mapped_spans(SpanScope::ConcreteReadonly);
+    let profile = image.target().profile();
     let exec_spans: Vec<(u64, u64)> = image
         .mapped_spans(SpanScope::InitialMapped)
         .into_iter()
@@ -756,8 +756,20 @@ pub(crate) fn with_image_word_probe<R>(
         Some((word, span.immutable))
     };
     let is_code_addr = |encoded_word: u64| -> bool {
-        let pc = decode_word_pc(abi_name, encoded_word);
-        exec_spans.iter().any(|&(start, end)| pc.1 >= start && pc.1 < end)
+        let Ok((ctx, pc)) = profile.decode_code_pointer(encoded_word) else {
+            return false;
+        };
+        let in_exec = || exec_spans.iter().any(|&(start, end)| pc >= start && pc < end);
+        match image.bytes() {
+            ir_image::ImageBytes::Pe(pe) => pe.code_end(pc).is_some() && in_exec(),
+            ir_image::ImageBytes::Elf(elf) => elf.code_end(pc).is_some() && in_exec(),
+            ir_image::ImageBytes::Gba { .. } => image
+                .executable()
+                .ranges()
+                .iter()
+                .any(|r| r.context == ctx.0 && pc >= r.start && pc < r.end),
+            ir_image::ImageBytes::N64(_) => in_exec(),
+        }
     };
     let probe = ir_index::ImageWordProbe {
         word_bytes: step as u64,
@@ -951,12 +963,13 @@ pub(crate) fn search_bound(
                 None => Vec::new(),
             };
             if let Some(session) = index.as_mut() {
-                with_image_word_probe(image, |probe| -> Result<(), String> {
-                    for p in &mut ptrs {
-                        p.slot_candidates = session.reverse_slot_candidates(p.address, Some(probe))?;
-                    }
-                    Ok(())
+                let addrs: Vec<u64> = ptrs.iter().map(|p| p.address).collect();
+                let batches = with_image_word_probe(image, |probe| {
+                    session.reverse_slot_candidates_batch(&addrs, Some(probe))
                 })?;
+                for (p, cands) in ptrs.iter_mut().zip(batches) {
+                    p.slot_candidates = cands;
+                }
             }
             ("pointer", total, total.saturating_sub(shown), next, capped, end < total || capped, Vec::new(), ptrs)
         }

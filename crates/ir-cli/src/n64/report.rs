@@ -87,6 +87,9 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let d = input.discovery;
     let a = input.analysis;
     input.supplements.write_declared_contracts(out, "  Contract: ")?;
+    if let Some(notice) = input.supplements.type_notice {
+        writeln!(out, "Note: {notice}")?;
+    }
     match input.view {
         IrView::FactGuided => {
             writeln!(out, "Fact-guided L1: core rules and definition facts from unconstrained entry; discovery sites are canonical L1")?;

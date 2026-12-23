@@ -416,10 +416,10 @@ fn report_discovery(
             return Err("--around-pc requires exactly one root".into());
         }
         let site = ir_index::GuestSite::resolve(abi, sel)?;
-        let context = sel.context.map(ir_core::ast::ContextId).or(Some(site.code().address().context));
+        let resolved = site.selector();
         Some(ir_report::pseudo::PseudoWindow::AroundPc {
-            pc: site.code().address().pc,
-            context,
+            pc: resolved.pc,
+            context: resolved.context.map(ir_core::ast::ContextId),
             radius_blocks: options.window_radius.unwrap_or(2),
             limit_blocks: options.window_limit,
         })
@@ -533,7 +533,8 @@ fn emit(
         let input = Input { supplements: Supplements { trace: resources.trace.or(trace_fallback), ..input.supplements }, ..input };
         return match options.format {
             Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
-                strict: options.pseudo_strict, verbose: options.verbose, proofs, window, ..Default::default()
+                strict: options.pseudo_strict, verbose: options.verbose, proofs, window,
+                window_root: window.and_then(|_| roots.first().copied()), ..Default::default()
             }, overlay),
             Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
                 strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
@@ -556,7 +557,8 @@ fn emit(
     let overlay = &options.sidecar;
     match options.format {
         Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
-            strict: options.pseudo_strict, verbose: options.verbose, proofs, window, ..Default::default()
+            strict: options.pseudo_strict, verbose: options.verbose, proofs, window,
+            window_root: window.and_then(|_| roots.first().copied()), ..Default::default()
         }, overlay.as_ref())?,
         Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
             strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()

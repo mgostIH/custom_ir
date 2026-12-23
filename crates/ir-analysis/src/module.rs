@@ -957,6 +957,7 @@ fn analyze_impl(
         }
         let base = result.constraints.count;
         let remaining = limit.saturating_sub(base);
+        let stage_locals = fallbacks && omit_local_fields && guard.is_none();
         let mut extracted_locals = Vec::with_capacity(members.len());
         let mut total_local_nodes = 0usize;
         for &i in &members {
@@ -1072,6 +1073,9 @@ fn analyze_impl(
             }));
             let local = extract(addr, f, abi, &known, frame, context, source);
             total_local_nodes = total_local_nodes.saturating_add(local.graph.count);
+            if !stage_locals && !footprint_only && total_local_nodes > remaining {
+                return Err(AnalysisBudget::TypeConstraintNode.into());
+            }
             extracted_locals.push((i, addr, literals, ranges, local));
         }
         let region_footprint_only = footprint_only

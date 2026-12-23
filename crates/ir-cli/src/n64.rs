@@ -139,6 +139,8 @@ pub(crate) fn inspect_bound(
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
         slices: Vec::new(), slice_only: false, summary_only: false,
         direction_slice: options.direction_slice, specialize: options.specialize,
+        around_pc: options.around_pc, window_blocks: options.window_blocks,
+        window_radius: options.window_radius, window_limit: options.window_limit,
     }, Scan {
         image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[],
             readonly_contract: Default::default(),
@@ -196,6 +198,10 @@ struct Output {
     summary_only: bool,
     direction_slice: Option<slice_view::Query>,
     specialize: specialize_view::Query,
+    around_pc: Option<ir_index::overlay::PcSelector>,
+    window_blocks: Option<std::collections::BTreeSet<usize>>,
+    window_radius: Option<usize>,
+    window_limit: Option<usize>,
 }
 
 pub(super) fn address(s: &str) -> Result<ir_index::GuestCodePc, String> {
@@ -319,6 +325,8 @@ fn inspect(
         ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
     } else { scan.discover(roots, limits, &mut decode)? };
     let view = output.view;
+    let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
+    let mut slice_memory: Option<ir_passes::MemoryContract> = None;
     if transform {
         let function = d.function(&entry).ok_or("no lifted root function")?;
         let names = scan.project.map(|p| &p.entries);
@@ -333,12 +341,17 @@ fn inspect(
                 (&selected.0, &selected.1)
             };
             let name = names.and_then(|m| m.get(&entry)).unwrap_or(&function.name);
-            return Ok(slice_view::run(slice_view::Body {
+            let report = slice_view::run(slice_view::Body {
                 entry, name, function, source, discovery: &d, lifter: &arch_mips::Vr4300, abi: &O32,
                 view, frame, memory: query.memory(), image_contract: scan.image.origin, aligned_loads: output.aligned,
                 non_ram,
-            }, query)?.write(out, output.format == Format::Json)?);
-        }
+            }, query)?;
+            if output.format != Format::Pseudo {
+                return Ok(report.write(out, output.format == Format::Json)?);
+            }
+            slice_memory = Some(query.memory());
+            slice_window = Some(report.pseudo_window(output.window_radius, output.window_limit));
+        } else {
         return Ok(specialize_view::write(out, &output.specialize, output.format, specialize_view::Context {
             entry, observation: &observation, module: dossier::MODULE, image: scan.image, initial_data: &[], target: (dossier::ISA, O32.name),
             lifter: &arch_mips::Vr4300, abi: &O32, discovery: &d, names, reg_names: &dossier::reg_name,
@@ -346,7 +359,27 @@ fn inspect(
             assume_default_mxcsr: ir_index::MxcsrAssumption::Checked,
             strict: output.strict, smt_prune: output.smt_prune,
         }, &mut |_, _| None)?);
+        }
     }
+    let pseudo_window = if let Some(window) = slice_window {
+        Some(window)
+    } else if let Some(sel) = output.around_pc {
+        let site = ir_index::GuestSite::resolve(&O32, sel)?;
+        let resolved = site.selector();
+        Some(ir_report::pseudo::PseudoWindow::AroundPc {
+            pc: resolved.pc,
+            context: resolved.context.map(ir_core::ast::ContextId),
+            radius_blocks: output.window_radius.unwrap_or(2),
+            limit_blocks: output.window_limit,
+        })
+    } else if let Some(blocks) = &output.window_blocks {
+        Some(ir_report::pseudo::PseudoWindow::Blocks {
+            blocks: blocks.clone(),
+            limit_blocks: output.window_limit,
+        })
+    } else {
+        None
+    };
     let mut prepared = prepare_module(&d, &O32, frame, view)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
@@ -367,13 +400,20 @@ fn inspect(
         writeln!(out, "// view={view:?}; {}; aligned_loads={}", scan.image.origin, output.aligned)?;
         return Ok(crate::emit::functions(out, &prepared, &d, &supplements)?);
     }
-    let analysis = match prepared.analyze(&O32,100_000,frame,scan.image.readonly) {
+    let (analysis, types) = match prepared.analyze_for_report(&O32,100_000,frame,scan.image.readonly) {
         Err(reason) if output.emit_ir && !output.summary_only && output.slices.is_empty() => return Ok(crate::emit::without_analysis(out,&prepared,&d,&supplements,output.format,&reason)?),
         result => result?,
     };
+    let type_notice = (!types.partial_regions.is_empty() || !types.widened_regions.is_empty()
+        || !types.reduced_summaries.is_empty() || !types.withheld_summaries.is_empty()).then(|| format!(
+        "type-analysis budget: partial types ({} functions in partial regions, {} widened; {} callee summaries reduced, {} withheld). Lifted IR and effects are retained.",
+        types.partial_regions.len(), types.widened_regions.len(), types.reduced_summaries.len(), types.withheld_summaries.len(),
+    ));
+    let supplements = ir_report::dossier::Supplements { type_notice: type_notice.as_deref(), ..supplements };
     let base = dossier::input(&d, &analysis, limits, scan.image);
     let mut input = Input {
         functions:&prepared, provenance:&prepared, view, frame,
+        memory: slice_memory.unwrap_or(base.memory),
         supplements: ir_report::dossier::Supplements { reg_names: base.supplements.reg_names, ..supplements },
         ..base
     };
@@ -384,7 +424,8 @@ fn inspect(
     }
     match output.format {
         Format::Pseudo => crate::inspect::write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
-            strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(), ..Default::default()
+            strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(),
+            window: pseudo_window.as_ref(), window_root: pseudo_window.as_ref().map(|_| entry), ..Default::default()
         }, scan.overlay)?,
         Format::PseudoJson => crate::inspect::write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
             strict: output.strict, verbose: output.verbose, proofs: proofs.as_ref(), ..Default::default()
@@ -577,6 +618,10 @@ pub fn run(
         summary_only,
         direction_slice,
         specialize,
+        around_pc: None,
+        window_blocks: None,
+        window_radius: None,
+        window_limit: None,
     };
     let directional = output.direction_slice.is_some();
     let special = output.specialize.enabled();

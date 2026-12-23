@@ -44,7 +44,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     if omitted != 0 {
         writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
     }
-    indexed::write_contracts(out, input, verbose)?;
+    indexed::write_contracts(out, input, verbose, true)?;
     discovery::write(out, input)?;
     if input.supplements.report_roots.is_none() {
         objects::write(out, input, &layout, &globals)?;

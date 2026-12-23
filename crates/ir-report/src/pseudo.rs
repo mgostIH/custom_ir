@@ -218,6 +218,7 @@ pub struct PseudoOptions<'a> {
     pub max_inline_callees: usize,
     pub proofs: Option<&'a BTreeMap<Address, FunctionProofs>>,
     pub window: Option<&'a PseudoWindow>,
+    pub window_root: Option<Address>,
 }
 
 impl Default for PseudoOptions<'_> {
@@ -229,6 +230,7 @@ impl Default for PseudoOptions<'_> {
             max_inline_callees: 8,
             proofs: None,
             window: None,
+            window_root: None,
         }
     }
 }
@@ -777,7 +779,7 @@ pub fn render_pseudo(
         writeln!(notes, "Live body assumptions: {} declared contract(s); --verbose for details",
             input.supplements.declared_contracts.len())?;
     }
-    indexed::write_contracts(&mut notes, input, opts.verbose)?;
+    indexed::write_contracts(&mut notes, input, opts.verbose, !opts.strict)?;
     let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
     // No effects-dependent facts are computed when the summary failed.
     // The strict listing only uses the map for optional modeled-callee notes.
@@ -866,7 +868,7 @@ pub fn render_pseudo(
                     reads: &flag_reads,
                 },
             ).map_err(io::Error::other)?;
-            if let Some(window) = opts.window {
+            if let Some(window) = opts.window.filter(|_| opts.window_root.is_none_or(|r| r == entry)) {
                 render::window(out, &plan, window)?;
             } else {
                 render::function(out, &plan)?;

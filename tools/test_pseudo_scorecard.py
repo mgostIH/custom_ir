@@ -146,15 +146,17 @@ class ScorecardTests(unittest.TestCase):
             '  *(bv64*)(%274) = 0x140512700:bv64;\n  rip:bv64 = 0x140519fb0:bv64;\n  trap[5]();',
             '  %3 = sse_status(%590, de=%de);',
             '  commit { rcx=r13 };',
+            '  r10 = push_return64(rcx);',
+            '  push_return64.le(rsp, 0x140512800:bv64);',
         ])
         ext = card.extended_metrics(sample)
         self.assertEqual(ext['bytes'], len(sample.encode('utf-8')))
-        self.assertEqual(ext['physical_lines'], 27)
+        self.assertEqual(ext['physical_lines'], 29)
         self.assertEqual(ext['comment_bytes'], len('// comment one') + len('// @0x100') + len('/* inline */'))
         self.assertEqual(ext['repeated_call_lhs'], 3)
         self.assertEqual(ext['fp_policy_brackets'], 1)
         self.assertEqual(ext['sticky_concat6'], 1)
-        self.assertEqual(ext['retained_call_pushes'], 1)
+        self.assertEqual(ext['retained_call_pushes'], 2)
         self.assertEqual(ext['display_summaries'], 2)
         self.assertGreaterEqual(ext['max_line_len'], ext['p95_line_len'])
 

@@ -370,9 +370,27 @@ pub(crate) fn reverse_slot_candidates(
     slot_addr: u64,
     probe: Option<&ImageWordProbe<'_>>,
 ) -> Vec<SlotCandidate> {
+    reverse_slot_candidates_batch(index, names, &[slot_addr], probe)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+pub(crate) fn reverse_slot_candidates_batch(
+    index: &Index,
+    names: &Names<'_>,
+    slot_addrs: &[u64],
+    probe: Option<&ImageWordProbe<'_>>,
+) -> Vec<Vec<SlotCandidate>> {
+    if slot_addrs.is_empty() {
+        return Vec::new();
+    }
     let step = Index::slot_word_bytes(&index.header);
     let functions = names.callee_view();
-    let mut out = Vec::new();
+    type RetainedRow = (u64, u16, Option<i64>, Pc);
+    type UnretainedRow = (u64, i64, Option<u64>, Pc);
+    let wanted: BTreeSet<u64> = slot_addrs.iter().copied().collect();
+    let mut retained_by_addr: BTreeMap<u64, Vec<RetainedRow>> = BTreeMap::new();
     let mut retained_keys = BTreeSet::new();
     let mut table_bases = BTreeSet::new();
     for (table, slot_index, target) in index.slot_inventory() {
@@ -381,141 +399,192 @@ pub(crate) fn reverse_slot_candidates(
         if let Some(off) = byte_offset {
             retained_keys.insert((table, off, target));
         }
-        if word_addr != Some(slot_addr) { continue; }
-        let labels = exact_table_labels(index, names, table);
-        let target_name = functions.get(target).map(|f| f.name.clone());
-        let off_text = byte_offset.map_or_else(String::new, |o| format!(" +{o:#x}"));
-        out.push(SlotCandidate {
-            tier: 1,
-            kind: SlotCandidateTier::RetainedWord,
-            slot_address: slot_addr,
-            table_base: table,
-            byte_offset,
-            slot_index: Some(u64::from(slot_index)),
-            target: Some(target),
-            target_name,
-            labels,
-            run_words: None,
-            label: format!("retained slot word: {table:#x}{off_text}, slot {slot_index}"),
-        });
+        if let Some(addr) = word_addr && wanted.contains(&addr) {
+            retained_by_addr.entry(addr).or_default().push((table, slot_index, byte_offset, target));
+        }
     }
     for linked in &index.linked_dispatch {
         table_bases.insert(linked.base);
     }
     let all_placements = collect_placements(index, names);
-    for &(table, _, _) in all_placements.keys() {
-        table_bases.insert(table);
-    }
+    let mut unretained_by_addr: BTreeMap<u64, Vec<UnretainedRow>> = BTreeMap::new();
     let mut seen_t2 = BTreeSet::new();
     for (&(table, off, target), hits) in &all_placements {
+        table_bases.insert(table);
         if retained_keys.contains(&(table, off, target)) { continue; }
-        if table.checked_add_signed(off) != Some(slot_addr) { continue; }
+        let Some(word_addr) = table.checked_add_signed(off) else { continue; };
+        if !wanted.contains(&word_addr) { continue; }
         if !seen_t2.insert((table, off, target)) { continue; }
         let slot_index = hits.iter().find_map(|h| h.slot_index).map(u64::from)
             .or_else(|| step.filter(|&s| s != 0 && off >= 0 && (off as u64).is_multiple_of(s)).map(|s| off as u64 / s));
-        let labels = exact_table_labels(index, names, table);
-        let target_name = functions.get(target).map(|f| f.name.clone());
-        out.push(SlotCandidate {
-            tier: 2,
-            kind: SlotCandidateTier::CorroboratedUnretained,
-            slot_address: slot_addr,
-            table_base: table,
-            byte_offset: Some(off),
-            slot_index,
-            target: Some(target),
-            target_name,
-            labels,
-            run_words: None,
-            label: format!("corroborated placement (outside retained inventory): {table:#x} ({})", crate::display::Offset(i128::from(off))),
-        });
+        unretained_by_addr.entry(word_addr).or_default().push((table, off, slot_index, target));
     }
-    if let Some(anchor) = index.objects.iter()
-        .filter(|o| o.provenance == Some(crate::ObjectProvenance::Rtti) && o.base <= slot_addr)
-        .max_by_key(|o| o.base)
-    {
-        let word_bytes = probe.map(|p| p.word_bytes).or(step).filter(|&s| s != 0);
-        let delta = slot_addr - anchor.base;
-        let slot_index = word_bytes.filter(|&s| delta.is_multiple_of(s)).map(|s| delta / s);
-        let byte_offset = i64::try_from(delta).ok();
-        let competing = anchor.base.checked_add(1)
-            .filter(|&start| start <= slot_addr)
-            .is_some_and(|start| table_bases.range(start..=slot_addr).next().is_some());
-        let anchor_label = ExactLabel { name: anchor.name.clone(), provenance: "RTTI" };
-        let clean_name = crate::display::text_token(&anchor.name);
-        let mut emitted_t3 = false;
-        if let (Some(probe), Some(s), Some(idx)) = (probe, word_bytes, slot_index)
-            && !competing
-            && idx < MAX_RTTI_RUN_WORDS
-            && (probe.read_word)(slot_addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
+    let mut needed_tables = BTreeSet::new();
+    for rows in retained_by_addr.values() {
+        for &(table, _, _, _) in rows {
+            needed_tables.insert(table);
+        }
+    }
+    for rows in unretained_by_addr.values() {
+        for &(table, _, _, _) in rows {
+            needed_tables.insert(table);
+        }
+    }
+    let mut labels_by_table: BTreeMap<u64, BTreeSet<(&str, &'static str)>> = BTreeMap::new();
+    if !needed_tables.is_empty() {
+        for obj in &index.objects {
+            if needed_tables.contains(&obj.base) {
+                let prov = obj.provenance.map_or("object", crate::ObjectProvenance::label);
+                labels_by_table
+                    .entry(obj.base)
+                    .or_default()
+                    .insert((obj.name.as_str(), prov));
+            }
+        }
+    }
+    let table_labels = |table: u64| -> Vec<ExactLabel> {
+        let mut labels: BTreeSet<(&str, &'static str)> = labels_by_table.get(&table).cloned().unwrap_or_default();
+        if let Some(note) = names.sidecar.and_then(|o| o.global(table))
+            && let Some(name) = &note.name
         {
-            let run_ok = (0..=idx).all(|k| {
-                k.checked_mul(s)
-                    .and_then(|off| anchor.base.checked_add(off))
-                    .and_then(|a| (probe.read_word)(a))
-                    .is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
-            });
-            if run_ok {
-                let mut run_words = (idx + 1) as usize;
-                let mut k = idx + 1;
-                while k < MAX_RTTI_RUN_WORDS {
-                    let Some(addr) = k.checked_mul(s).and_then(|off| anchor.base.checked_add(off)) else { break; };
-                    if table_bases.contains(&addr)
-                        || index.objects.iter().any(|o| o.provenance == Some(crate::ObjectProvenance::Rtti) && o.base == addr)
-                    {
-                        break;
-                    }
-                    if (probe.read_word)(addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w)) {
-                        run_words += 1;
-                        k += 1;
-                    } else {
-                        break;
-                    }
-                }
+            labels.insert((name.value.as_str(), "overlay"));
+        }
+        labels
+            .into_iter()
+            .map(|(name, provenance)| ExactLabel { name: name.to_owned(), provenance })
+            .collect()
+    };
+    let mut rtti_anchors: Vec<&crate::ObjectName> = index.objects.iter()
+        .filter(|o| o.provenance == Some(crate::ObjectProvenance::Rtti))
+        .collect();
+    rtti_anchors.sort_unstable_by_key(|o| o.base);
+    let rtti_bases: BTreeSet<u64> = rtti_anchors.iter().map(|o| o.base).collect();
+
+    slot_addrs.iter().copied().map(|slot_addr| {
+        let mut out = Vec::new();
+        if let Some(rows) = retained_by_addr.get(&slot_addr) {
+            for &(table, slot_index, byte_offset, target) in rows {
+                let labels = table_labels(table);
+                let target_name = functions.get(target).map(|f| f.name.clone());
+                let off_text = byte_offset.map_or_else(String::new, |o| format!(" +{o:#x}"));
                 out.push(SlotCandidate {
-                    tier: 3,
-                    kind: SlotCandidateTier::RttiRunCandidate,
+                    tier: 1,
+                    kind: SlotCandidateTier::RetainedWord,
+                    slot_address: slot_addr,
+                    table_base: table,
+                    byte_offset,
+                    slot_index: Some(u64::from(slot_index)),
+                    target: Some(target),
+                    target_name,
+                    labels,
+                    run_words: None,
+                    label: format!("retained slot word: {table:#x}{off_text}, slot {slot_index}"),
+                });
+            }
+        }
+        if let Some(rows) = unretained_by_addr.get(&slot_addr) {
+            for &(table, off, slot_index, target) in rows {
+                let labels = table_labels(table);
+                let target_name = functions.get(target).map(|f| f.name.clone());
+                out.push(SlotCandidate {
+                    tier: 2,
+                    kind: SlotCandidateTier::CorroboratedUnretained,
+                    slot_address: slot_addr,
+                    table_base: table,
+                    byte_offset: Some(off),
+                    slot_index,
+                    target: Some(target),
+                    target_name,
+                    labels,
+                    run_words: None,
+                    label: format!("corroborated placement (outside retained inventory): {table:#x} ({})", crate::display::Offset(i128::from(off))),
+                });
+            }
+        }
+        let anchor_pos = rtti_anchors.partition_point(|o| o.base <= slot_addr);
+        if let Some(&anchor) = anchor_pos.checked_sub(1).and_then(|i| rtti_anchors.get(i)) {
+            let word_bytes = probe.map(|p| p.word_bytes).or(step).filter(|&s| s != 0);
+            let delta = slot_addr - anchor.base;
+            let slot_index = word_bytes.filter(|&s| delta.is_multiple_of(s)).map(|s| delta / s);
+            let byte_offset = i64::try_from(delta).ok();
+            let competing = anchor.base.checked_add(1)
+                .filter(|&start| start <= slot_addr)
+                .is_some_and(|start| table_bases.range(start..=slot_addr).next().is_some());
+            let anchor_label = ExactLabel { name: anchor.name.clone(), provenance: "RTTI" };
+            let clean_name = crate::display::text_token(&anchor.name);
+            let mut emitted_t3 = false;
+            if let (Some(probe), Some(s), Some(idx)) = (probe, word_bytes, slot_index)
+                && !competing
+                && idx < MAX_RTTI_RUN_WORDS
+                && (probe.read_word)(slot_addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
+            {
+                let run_ok = (0..=idx).all(|k| {
+                    k.checked_mul(s)
+                        .and_then(|off| anchor.base.checked_add(off))
+                        .and_then(|a| (probe.read_word)(a))
+                        .is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w))
+                });
+                if run_ok {
+                    let mut run_words = (idx + 1) as usize;
+                    let mut k = idx + 1;
+                    while k < MAX_RTTI_RUN_WORDS {
+                        let Some(addr) = k.checked_mul(s).and_then(|off| anchor.base.checked_add(off)) else { break; };
+                        if table_bases.contains(&addr) || rtti_bases.contains(&addr) {
+                            break;
+                        }
+                        if (probe.read_word)(addr).is_some_and(|(w, imm)| imm && (probe.is_code_addr)(w)) {
+                            run_words += 1;
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(SlotCandidate {
+                        tier: 3,
+                        kind: SlotCandidateTier::RttiRunCandidate,
+                        slot_address: slot_addr,
+                        table_base: anchor.base,
+                        byte_offset,
+                        slot_index: Some(idx),
+                        target: None,
+                        target_name: None,
+                        labels: vec![anchor_label.clone()],
+                        run_words: Some(run_words),
+                        label: format!(
+                            "candidate: {clean_name} [RTTI] +{delta:#x}, slot {idx}; exact immutable image word; table extent not retained/proved"
+                        ),
+                    });
+                    emitted_t3 = true;
+                }
+            }
+            if !emitted_t3 {
+                let slot_text = slot_index.map_or_else(String::new, |idx| format!(", slot {idx}"));
+                let reason = if probe.is_none() {
+                    "pass matched image to verify immutable words"
+                } else if competing {
+                    "competing table anchor intervenes"
+                } else {
+                    "unverified run"
+                };
+                out.push(SlotCandidate {
+                    tier: 4,
+                    kind: SlotCandidateTier::NearestRttiUnproved,
                     slot_address: slot_addr,
                     table_base: anchor.base,
                     byte_offset,
-                    slot_index: Some(idx),
+                    slot_index,
                     target: None,
                     target_name: None,
-                    labels: vec![anchor_label.clone()],
-                    run_words: Some(run_words),
+                    labels: vec![anchor_label],
+                    run_words: None,
                     label: format!(
-                        "candidate: {clean_name} [RTTI] +{delta:#x}, slot {idx}; exact immutable image word; table extent not retained/proved"
+                        "unproved candidate: {clean_name} [RTTI] +{delta:#x}{slot_text}; nearest preceding RTTI label only ({reason}); table extent not retained/proved"
                     ),
                 });
-                emitted_t3 = true;
             }
         }
-        if !emitted_t3 {
-            let slot_text = slot_index.map_or_else(String::new, |idx| format!(", slot {idx}"));
-            let reason = if probe.is_none() {
-                "pass matched image to verify immutable words"
-            } else if competing {
-                "competing table anchor intervenes"
-            } else {
-                "unverified run"
-            };
-            out.push(SlotCandidate {
-                tier: 4,
-                kind: SlotCandidateTier::NearestRttiUnproved,
-                slot_address: slot_addr,
-                table_base: anchor.base,
-                byte_offset,
-                slot_index,
-                target: None,
-                target_name: None,
-                labels: vec![anchor_label],
-                run_words: None,
-                label: format!(
-                    "unproved candidate: {clean_name} [RTTI] +{delta:#x}{slot_text}; nearest preceding RTTI label only ({reason}); table extent not retained/proved"
-                ),
-            });
-        }
-    }
-    out
+        out
+    }).collect()
 }
 
 pub(super) fn write(

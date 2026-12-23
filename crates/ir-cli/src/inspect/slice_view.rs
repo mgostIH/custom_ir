@@ -369,6 +369,13 @@ impl Report<'_> {
         if let Some(premise) = self.private_stack_mem2reg {
             header_notes.push(premise.to_string());
         }
+        for &(block, bit) in &self.fixed_return_link_bits {
+            header_notes.push(format!(
+                "bb{} is a return only if the incoming link bit is {}",
+                block.0,
+                u8::from(bit)
+            ));
+        }
         header_notes.push(format!(
             "entry_memory={}; other_input_regs={}; entry_host_state={}",
             self.entry_memory, self.other_input_regs, self.entry_host_state

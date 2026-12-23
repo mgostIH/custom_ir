@@ -4791,7 +4791,7 @@ fn pseudo_windows_and_slice_projection_keep_flat_blocks_and_mappings() {
     use std::collections::BTreeSet;
     let mut fixture = Fixture::new("fn @win(%x: bv64, %c: bv1) -> bv64 {
 entry:
-    %a: bv64 = add %x, 1:bv64
+    %a: bv64 = read_mem[bv64, le, align=1] %x
     br_if %c, left, right
 left:
     %b: bv64 = add %a, 2:bv64
@@ -7617,4 +7617,57 @@ fn structured_call_renders_site_receipt_and_capability_conflicts() {
     let (_, default_text) = f.render_with_body_id(&PseudoOptions { proofs: Some(&default_auth), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(default_text.contains("receipt@0x2000/ctx"), "{default_text}");
     assert!(!default_text.contains("should-not-print"), "{default_text}");
+}
+
+#[test]
+fn strict_pseudo_window_and_root_only_window_behave_cleanly() {
+    use ir_report::pseudo::PseudoWindow;
+    let f = Fixture::new(
+        "fn @win(%c: bv1, %x: bv32, %y: bv32) -> bv32 {
+          bb0:
+            br_if %c, bb1(%x), bb2
+          bb1(%p: bv32):
+            %a: bv32 = add %p, 1:bv32
+            br_if %c, bb3, bb4
+          bb2:
+            jump bb1(%y)
+          bb3:
+            ret %p
+          bb4:
+            ret %x
+        }",
+    );
+    let blocks = std::collections::BTreeSet::from([1usize]);
+    let window = PseudoWindow::Blocks { blocks, limit_blocks: None };
+    let (_, strict) = f.render_with_body_id(
+        &PseudoOptions { strict: true, window: Some(&window), ..Default::default() },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(strict.contains("bb1"), "{strict}");
+    assert!(!strict.contains("bb0:"), "{strict}");
+    let (_, non_root) = f.render_with_body_id(
+        &PseudoOptions {
+            window: Some(&window),
+            window_root: Some(Address { context: ENTRY.context, pc: ENTRY.pc + 0x100 }),
+            ..Default::default()
+        },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(non_root.contains("bb0:") && non_root.contains("return (%3);"), "{non_root}");
+    assert!(!non_root.contains("omitted incoming:"), "{non_root}");
+    let bb3_only = PseudoWindow::Blocks {
+        blocks: std::collections::BTreeSet::from([3usize]),
+        limit_blocks: None,
+    };
+    let (_, ext_param) = f.render_with_body_id(
+        &PseudoOptions { window: Some(&bb3_only), ..Default::default() },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(ext_param.contains("external defs:") && ext_param.contains("bb1"), "{ext_param}");
 }

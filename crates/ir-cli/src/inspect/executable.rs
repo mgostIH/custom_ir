@@ -741,7 +741,7 @@ pub(crate) fn scan_local_displacements(
             }
         };
         let mut fn_hits = 0usize;
-        for (b_idx, block) in body.blocks.iter().enumerate() {
+        'blocks: for (b_idx, block) in body.blocks.iter().enumerate() {
             let block_id = ir_core::ast::BlockId(b_idx as u32);
             for (i_idx, inst) in block.insts.iter().enumerate() {
                 let (access, write) = if let Op::ReadMem(a) = inst.op {
@@ -775,7 +775,7 @@ pub(crate) fn scan_local_displacements(
                 if i128::from(off) != offset { continue; }
                 if fn_hits >= MAX_LOCAL_DISP_HITS {
                     truncated = true;
-                    break;
+                    break 'blocks;
                 }
                 let source = prov
                     .and_then(|p| p.get(&ir_core::provenance::Site::Inst(block_id, i_idx)))
@@ -794,7 +794,6 @@ pub(crate) fn scan_local_displacements(
                 });
                 fn_hits += 1;
             }
-            if fn_hits >= MAX_LOCAL_DISP_HITS { break; }
         }
     }
     Ok((hits, truncated))

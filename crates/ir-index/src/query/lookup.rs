@@ -994,7 +994,7 @@ impl Index {
             type SiteKey = (crate::EdgeKind, Pc, String, String, SlotKey, bool, bool, ReadsClass, Option<(usize, usize)>);
             let mut single_groups: BTreeMap<SiteKey, Vec<String>> = BTreeMap::new();
             for ((kind, _target_pc, target, qualifier, full_conditions, slot_key, declared, receipt, reads_class), (pcs, read_range)) in ordered {
-                if pcs.len() == 1 {
+                if pcs.len() == 1 && !matches!(slot_key, SlotKey::Ambiguous(_)) {
                     single_groups
                         .entry((kind, pcs[0], qualifier, full_conditions, slot_key, declared, receipt, reads_class, read_range))
                         .or_default()
@@ -1086,9 +1086,13 @@ impl Index {
             }
             let mut legends = Vec::new();
             let mut legend_ids = BTreeMap::<String, usize>::new();
+            let suffix = " (--verbose for raw detail)";
             for (tail, count) in tail_counts {
-                if count >= 2 && count * tail.len() > tail.len() + 12 + count * 6 {
-                    let id = legends.len();
+                let id = legends.len();
+                let ref_len = format!(" [P{id}]").len();
+                let without = count * (1 + tail.len() + suffix.len());
+                let with = count * ref_len + format!("    [P{id}] {tail}{suffix}\n").len();
+                if count >= 2 && with < without {
                     legend_ids.insert(tail.clone(), id);
                     legends.push(tail);
                 }

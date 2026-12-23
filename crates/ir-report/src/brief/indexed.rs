@@ -188,9 +188,9 @@ pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
+pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: bool, show_mxcsr: bool) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
-    let mxcsr = if index.contract().isa == "x86" {
+    let mxcsr = if show_mxcsr && index.contract().isa == "x86" {
         match index.contract().assumptions.assume_default_mxcsr {
             ir_index::MxcsrAssumption::Checked => "; MXCSR policy: checked",
             ir_index::MxcsrAssumption::DefaultControlsAtOpSites => "; MXCSR policy: default-controls-at-op-sites",

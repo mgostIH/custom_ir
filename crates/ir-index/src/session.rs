@@ -198,6 +198,17 @@ impl WorkspaceSession {
         Ok(crate::query::tables::reverse_slot_candidates(index, &names, slot_addr, probe))
     }
 
+    /// Batched reverse lookup building the slot inventory and placement index once.
+    pub fn reverse_slot_candidates_batch(
+        &mut self,
+        slot_addrs: &[u64],
+        probe: Option<&crate::query::ImageWordProbe<'_>>,
+    ) -> Result<Vec<Vec<crate::query::SlotCandidate>>, String> {
+        let index = self.full_index()?;
+        let names = index.query_names(None, None);
+        Ok(crate::query::tables::reverse_slot_candidates_batch(index, &names, slot_addrs, probe))
+    }
+
     /// All presentation candidates, including names with no indexed body.
     pub fn presentation_symbols(&self) -> Result<impl Iterator<Item = (&str, ir_analysis::Pc)>, String> {
         let selectors = match &self.backing {

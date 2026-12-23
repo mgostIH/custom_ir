@@ -76,7 +76,7 @@ STICKY_CONCAT6 = re.compile(r'\bconcat<bv6>')
 PUSH_STORE = re.compile(
     r'^\s*\*\(bv(?:32|64)\*\)\([^\n;]*(?:\b(?:entry_)?(?:rsp|esp)\b|%\d+)[^\n;]*\)\s*=\s*0x[0-9a-fA-F]+[^\n;]*;\s*$'
 )
-PUSH_SUMMARY = re.compile(r'\bpush_return(?:32|64)\b')
+PUSH_SUMMARY = re.compile(r'\bpush_return(?:32|64)\.le\(')
 RIP_WRITE = re.compile(r'^\s*rip(?::bv64)?\s*=\s*[^\n;]+;\s*$')
 CALL_LINE = re.compile(
     r'^\s*(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+|(?:\([^)]+\)|[A-Za-z0-9_$,]+)\s*=\s*)?' + CALL_TARGET

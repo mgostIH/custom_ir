@@ -1,10 +1,10 @@
 //! Stateless formatting of a completed plan. Only emission-local annotation
 //! deduplication lives here; layout, effects and folds are already decided.
 use super::{calls, cfg::index, facts::{Def, entry_read, resolve_alias, value}, mechanics::ReturnValue,
-    plan::{Dispatch, GuardEdges, MemoryAddress, PlanDisposition, PseudoPlan, Statement, Step, emitted_operands, expr}, predicate::{Guard, Predicate}};
+    plan::{Dispatch, GuardEdges, MemoryAddress, PlanDisposition, PseudoPlan, Statement, Step, SummaryKind, emitted_operands, expr}, predicate::{Guard, Predicate}};
 use ir_core::{ast::*, provenance::{Address, Site}, text::display_inst};
 use ir_index::display::Offset;
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashSet}, io::{self, Write}};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, HashSet}, io::{self, Write}};
 
 #[derive(Default)]
 pub(super) struct RenderState {
@@ -322,6 +322,13 @@ fn owning_site(listing: &PseudoPlan<'_>, mut site: Site) -> Option<(Site, &'stat
                     PlanDisposition::Printed
                     | PlanDisposition::Summarized(_)
                     | PlanDisposition::PreservedFallback => {
+                        let visible_summary = stmt.visible()
+                            || (matches!(stmt.disposition, PlanDisposition::Summarized(SummaryKind::RetainedState))
+                                && listing.retained_summaries.get(index(b)).and_then(Option::as_ref).is_some_and(|s| {
+                                    s.push.as_ref().is_some_and(|p| p.site == site || p.sp_site == site)
+                                        || s.writes.iter().any(|&(w, _, _, _)| w == site)
+                                }));
+                        if !visible_summary { return None; }
                         return Some((site, if step == 0 { "direct" } else { "folded" }));
                     }
                 }
@@ -340,15 +347,30 @@ fn bfs_window_blocks(
     cfg: &super::cfg::Cfg,
 ) -> std::collections::BTreeSet<usize> {
     let mut selected = std::collections::BTreeSet::new();
+    if let (None, Some(set)) = (radius, allowed) {
+        // Without a radius cap, include all retained blocks directly (seeds first)
+        // so unrelated intermediate blocks cannot disconnect retained predecessors.
+        for &seed in seeds {
+            if !set.contains(&seed) { continue; }
+            if limit.is_some_and(|cap| selected.len() >= cap) { break; }
+            selected.insert(seed);
+        }
+        for &blk in set {
+            if limit.is_some_and(|cap| selected.len() >= cap) { break; }
+            selected.insert(blk);
+        }
+        return selected;
+    }
+    let mut visited = std::collections::BTreeSet::new();
     let mut queue = std::collections::VecDeque::new();
     for &seed in seeds {
-        if allowed.is_some_and(|set| !set.contains(&seed)) {
-            continue;
-        }
         if limit.is_some_and(|cap| selected.len() >= cap) {
             break;
         }
-        if selected.insert(seed) {
+        if visited.insert(seed) {
+            if allowed.is_none_or(|set| set.contains(&seed)) {
+                selected.insert(seed);
+            }
             queue.push_back((seed, 0usize));
         }
     }
@@ -359,15 +381,17 @@ fn bfs_window_blocks(
         if limit.is_some_and(|cap| selected.len() >= cap) {
             break;
         }
+        // Traverse the full CFG even when filtering displayed blocks by `allowed`,
+        // so non-retained intermediates do not disconnect retained blocks within radius.
         let succs = body.blocks[n].term.edges().map(|e| index(e.block));
         for next in succs.chain(cfg.pred[n].iter().copied()) {
-            if allowed.is_some_and(|set| !set.contains(&next)) {
-                continue;
-            }
             if limit.is_some_and(|cap| selected.len() >= cap) {
                 break;
             }
-            if selected.insert(next) {
+            if visited.insert(next) {
+                if allowed.is_none_or(|set| set.contains(&next)) {
+                    selected.insert(next);
+                }
                 queue.push_back((next, dist + 1));
             }
         }
@@ -566,6 +590,12 @@ pub(super) fn window(
             }
         }
     }
+    if let Some(proofs) = listing.sat_proofs() {
+        let suffix = proofs.authority.suffix();
+        for note in &proofs.branches {
+            writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
+        }
+    }
     for line in header_lines {
         writeln!(out, "  // {}", note_text(&line))?;
     }
@@ -599,6 +629,26 @@ pub(super) fn window(
         writeln!(out, "  // ... ({} more seed mapping(s) omitted)", seed_lines.len() - 16)?;
     }
 
+    let mut block_param_owner: HashMap<ValueId, usize> = HashMap::new();
+    let mut emitted_defs: HashSet<ValueId> = listing.body.params.iter().map(|p| p.id).collect();
+    for (blk_idx, blk) in listing.body.blocks.iter().enumerate() {
+        for p in &blk.params {
+            block_param_owner.insert(p.id, blk_idx);
+            if shown.contains(&blk_idx) {
+                emitted_defs.insert(p.id);
+            }
+        }
+        if shown.contains(&blk_idx) {
+            for (i, stmt) in listing.statements[blk_idx].iter().enumerate() {
+                if !stmt.visible() { continue; }
+                let site = Site::Inst(BlockId(blk_idx as u32), i);
+                if slice_retained_owners.as_ref().is_some_and(|o| !o.contains(&site)) { continue; }
+                for res in &stmt.inst.results {
+                    emitted_defs.insert(res.id);
+                }
+            }
+        }
+    }
     let mut external_defs: BTreeMap<u32, usize> = BTreeMap::new();
     let mut record_external = |arg: &Operand| {
         let mut stack = vec![resolve_alias(&listing.aliases, arg)];
@@ -609,12 +659,16 @@ pub(super) fn window(
             if let Some(def) = listing.values.def(cur) {
                 let def_blk = site_block_idx(def.site);
                 if listing.folded.contains_key(&id) {
-                    for inner in &def.inst.args {
+                    for inner in emitted_operands(&listing.addresses, &listing.rewrites, def.site, def.inst) {
                         stack.push(resolve_alias(&listing.aliases, inner));
                     }
-                } else if !shown.contains(&def_blk) {
+                } else if !emitted_defs.contains(&id) {
                     external_defs.entry(id.0).or_insert(def_blk);
                 }
+            } else if let Some(&def_blk) = block_param_owner.get(&id)
+                && !emitted_defs.contains(&id)
+            {
+                external_defs.entry(id.0).or_insert(def_blk);
             }
         }
     };
@@ -683,10 +737,24 @@ pub(super) fn window(
                 writeln!(out, "    // seed {} raw L1 fallback: {}", site_label(*site), note_text(text))?;
             }
         }
-        for arg in &listing.rendered[n] {
-            record_external(arg);
+        if let Some(rendered) = listing.rendered.get(n) {
+            for arg in rendered {
+                record_external(arg);
+            }
+            if let Some((_, _, go, _)) = listing.guards[n] {
+                for arg in listing.edge_args(go) {
+                    record_external(arg);
+                }
+            } else {
+                for edge in listing.body.blocks[n].term.edges() {
+                    for arg in listing.edge_args(edge) {
+                        record_external(arg);
+                    }
+                }
+            }
+        } else {
+            listing.body.blocks[n].term.visit_operands(|arg| record_external(arg));
         }
-        listing.body.blocks[n].term.visit_operands(|arg| record_external(arg));
         listing.emit_retained_state_filtered(out, state, n, 2, slice_retained_owners.as_ref(), &mut record_external)?;
         listing.term_in(out, state, n, 2, false)?;
         let mut omitted_succs = Vec::new();
