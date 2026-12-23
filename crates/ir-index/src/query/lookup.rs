@@ -350,10 +350,12 @@ fn write_diagnostic_compact_parts(out: &mut impl Write, names: &Names<'_>, f: &P
         } else if let Some(semi) = proof.rfind("; ") {
             proof[semi + 2..].trim_start().to_owned()
         } else {
-            writeln!(out, "{prefix}call=<omitted> ... (--verbose for raw detail)")?;
+            let label = if proof == "None" || proof.starts_with("None ") { "call=none" } else { "call=<omitted>" };
+            writeln!(out, "{prefix}{label} ... (--verbose for raw detail)")?;
             return Ok(None);
         };
-        write!(out, "{prefix}call=<omitted>")?;
+        let label = if proof == "None" || proof.starts_with("None ") { "call=none" } else { "call=<omitted>" };
+        write!(out, "{prefix}{label}")?;
         return Ok(Some(tail));
     }
     writeln!(out, "{prefix}call={proof}")?;
@@ -1018,7 +1020,8 @@ impl Index {
                         ReadsClass::Present => {
                             let (lo, hi) = read_range.expect("present range");
                             if lo == hi {
-                                write!(out, " continuation-reads=[{lo} regs]")?;
+                                let unit = if lo == 1 { "reg" } else { "regs" };
+                                write!(out, " continuation-reads=[{lo} {unit}]")?;
                             } else {
                                 write!(out, " continuation-reads=[{lo}..={hi} regs]")?;
                             }
@@ -1046,7 +1049,8 @@ impl Index {
                     ReadsClass::Present => {
                         let (lo, hi) = read_range.expect("present range");
                         if lo == hi {
-                            write!(out, " continuation-reads=[{lo} regs]")?;
+                            let unit = if lo == 1 { "reg" } else { "regs" };
+                            write!(out, " continuation-reads=[{lo} {unit}]")?;
                         } else {
                             write!(out, " continuation-reads=[{lo}..={hi} regs]")?;
                         }

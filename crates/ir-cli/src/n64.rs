@@ -49,7 +49,8 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|pseudo-json|d
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
                      --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
                      --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
-                     --slice-to SPEC | --slice-from SPEC: one root, text or json; see inspect --help for selectors.\n\
+                     --slice-to SPEC | --slice-from SPEC: one root, text, json or pseudo; see inspect --help for selectors.\n\
+                     --around-pc HEX[/ctx0] | --blocks bbN,bbM,... [--radius-blocks N] [--limit-blocks N]: focus --format pseudo.\n\
                      --specialize [REG=VAL] [--closed-image] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
                      Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
 
@@ -515,6 +516,7 @@ pub fn run(
     let mut mem2reg = false;
     let mut entry = None;
     let mut max_functions = None;
+    let (mut around_pc, mut window_blocks, mut window_radius, mut window_limit) = (None, None, None, None);
     while let Some(a) = args.next() {
         if let Some(flag) = a.to_str() { unique.check(flag, false)?; }
         let mut value = || args.next_if(|v| !v.is_empty() && v != "-h" && !v.as_encoded_bytes().starts_with(b"--"));
@@ -535,6 +537,23 @@ pub fn run(
             Some("--export-ir") => export_ir = Some(PathBuf::from(value().ok_or("--export-ir requires a path")?)),
             Some("--index") => index_file = Some(PathBuf::from(value().ok_or("--index requires a path")?)),
             Some("--verbose") => verbose = true,
+            Some("--around-pc") => {
+                let raw = value().and_then(|v| v.into_string().ok()).ok_or("--around-pc needs a hex PC")?;
+                around_pc = Some(ir_index::overlay::PcSelector::parse(&raw)
+                    .ok_or_else(|| format!("invalid hexadecimal --around-pc {raw:?}"))?);
+            }
+            Some("--blocks") => {
+                let raw = value().and_then(|v| v.into_string().ok()).ok_or("--blocks needs bbN,bbM,...")?;
+                window_blocks = Some(crate::inspect::options::parse_blocks(&raw)?);
+            }
+            Some("--radius-blocks") => {
+                let raw = value().and_then(|v| v.into_string().ok()).ok_or("--radius-blocks needs a non-negative integer")?;
+                window_radius = Some(crate::inspect::options::parse_window_radius(&raw)?);
+            }
+            Some("--limit-blocks") => {
+                let raw = value().and_then(|v| v.into_string().ok()).ok_or("--limit-blocks needs a positive integer")?;
+                window_limit = Some(crate::inspect::options::parse_window_limit(&raw)?);
+            }
             Some("--pseudo-strict") => strict = true,
             Some("--smt-prune") => smt_prune = true,
             Some("--root-only") => root_only = true,
@@ -618,15 +637,33 @@ pub fn run(
         summary_only,
         direction_slice,
         specialize,
-        around_pc: None,
-        window_blocks: None,
-        window_radius: None,
-        window_limit: None,
+        around_pc,
+        window_blocks,
+        window_radius,
+        window_limit,
     };
     let directional = output.direction_slice.is_some();
     let special = output.specialize.enabled();
     let transform = directional || special;
     crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
+    let has_window = output.around_pc.is_some() || output.window_blocks.is_some();
+    if output.around_pc.is_some() && output.window_blocks.is_some() {
+        return Err("--around-pc and --blocks are mutually exclusive".into());
+    }
+    if (has_window || output.window_radius.is_some() || output.window_limit.is_some())
+        && output.format != Format::Pseudo
+    {
+        return Err("--around-pc, --blocks, --radius-blocks, and --limit-blocks require --format pseudo".into());
+    }
+    if has_window && (directional || special || index.index_out.is_some()) {
+        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from, --specialize, or indexing".into());
+    }
+    if output.window_radius.is_some() && output.around_pc.is_none() && !directional {
+        return Err("--radius-blocks requires --around-pc, --slice-to, or --slice-from".into());
+    }
+    if output.window_limit.is_some() && !has_window && !directional {
+        return Err("--limit-blocks requires --around-pc, --blocks, --slice-to, or --slice-from".into());
+    }
     if transform && (output.export_ir.is_some() || !output.slices.is_empty() || directional && smt_prune
         || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)
         || special && (index_file.is_some() || output.view != IrView::Canonical))

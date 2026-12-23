@@ -2204,7 +2204,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
         "R global 0x902 (sRelayState+0x2) bv16",
         "delegated accesses (via_call; callee sites, not local operations) (5):",
         "via Relay@0x200/ctx0 leaf Leaf@0x300/ctx1 @0x304/ctx1 (call @0x110/ctx0)",
-        "direct (proved) -> Relay@0x200/ctx0 at 0x110/ctx0 continuation-reads=[1 regs]",
+        "direct (proved) -> Relay@0x200/ctx0 at 0x110/ctx0 continuation-reads=[1 reg]",
     ] {
         assert!(caller.contains(line), "missing {line:?}:\n{caller}");
     }

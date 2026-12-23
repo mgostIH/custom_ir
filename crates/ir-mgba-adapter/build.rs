@@ -17,6 +17,71 @@ fn parse_flag_line(flags_make: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
+fn unescape_ninja_token(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len());
+    let mut chars = tok.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+        } else if ch == '$' {
+            match chars.next() {
+                Some('$') => out.push('$'),
+                Some(' ') => out.push(' '),
+                Some(':') => out.push(':'),
+                Some(other) => {
+                    out.push('$');
+                    out.push(other);
+                }
+                None => out.push('$'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_ninja_flags(build_ninja: &str) -> (Vec<String>, Vec<String>) {
+    let mut in_mgba = false;
+    let mut defines = Vec::new();
+    let mut includes = Vec::new();
+    for line in build_ninja.lines() {
+        if let Some(rest) = line.strip_prefix("build ") {
+            if in_mgba {
+                break;
+            }
+            in_mgba = rest.starts_with("CMakeFiles/mgba.dir/src/");
+            continue;
+        }
+        if !in_mgba {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            if !defines.is_empty() && !includes.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("DEFINES =") {
+            defines = val
+                .split_whitespace()
+                .filter(|tok| !tok.is_empty())
+                .map(unescape_ninja_token)
+                .collect();
+        } else if let Some(val) = trimmed.strip_prefix("INCLUDES =") {
+            includes = val
+                .split_whitespace()
+                .filter(|tok| !tok.is_empty())
+                .map(unescape_ninja_token)
+                .collect();
+        }
+    }
+    (defines, includes)
+}
+
 fn default_mgba_build_dir() -> Option<PathBuf> {
     let manifest = env::var_os("CARGO_MANIFEST_DIR")?;
     let candidate = PathBuf::from(manifest).join("../../../Github/mgba/build");
@@ -29,7 +94,8 @@ fn find_mgba_build_dir() -> Option<PathBuf> {
         .or_else(default_mgba_build_dir)?;
     let lib = dir.join("libmgba.so");
     let flags = dir.join("CMakeFiles/mgba.dir/flags.make");
-    (lib.is_file() && flags.is_file()).then_some(dir)
+    let ninja = dir.join("build.ninja");
+    (lib.is_file() && (flags.is_file() || ninja.is_file())).then_some(dir)
 }
 
 fn main() {
@@ -47,18 +113,31 @@ fn main() {
     };
 
     let flags_path = build_dir.join("CMakeFiles/mgba.dir/flags.make");
-    println!("cargo::rerun-if-changed={}", flags_path.display());
-    let Ok(flags_make) = fs::read_to_string(&flags_path) else {
-        println!("cargo::warning=failed to read {}", flags_path.display());
-        return;
+    let ninja_path = build_dir.join("build.ninja");
+    let (defines, includes, source_label) = if flags_path.is_file() {
+        println!("cargo::rerun-if-changed={}", flags_path.display());
+        let Ok(flags_make) = fs::read_to_string(&flags_path) else {
+            println!("cargo::warning=failed to read {}", flags_path.display());
+            return;
+        };
+        (
+            parse_flag_line(&flags_make, "C_DEFINES"),
+            parse_flag_line(&flags_make, "C_INCLUDES"),
+            flags_path,
+        )
+    } else {
+        println!("cargo::rerun-if-changed={}", ninja_path.display());
+        let Ok(build_ninja) = fs::read_to_string(&ninja_path) else {
+            println!("cargo::warning=failed to read {}", ninja_path.display());
+            return;
+        };
+        let (defines, includes) = parse_ninja_flags(&build_ninja);
+        (defines, includes, ninja_path)
     };
-
-    let defines = parse_flag_line(&flags_make, "C_DEFINES");
-    let includes = parse_flag_line(&flags_make, "C_INCLUDES");
     if defines.is_empty() || includes.is_empty() {
         println!(
             "cargo::warning=missing C_DEFINES/C_INCLUDES in {}",
-            flags_path.display()
+            source_label.display()
         );
         return;
     }

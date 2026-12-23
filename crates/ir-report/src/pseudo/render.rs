@@ -963,7 +963,7 @@ impl<'a> PseudoPlan<'a> {
         write!(
             out,
             "fn {}(",
-            calls::name(self.input, self.overlay, self.entry)
+            calls::display_name(self.input, self.overlay, self.entry, !self.opts.strict)
         )?;
         let open = self.signature.open;
         for (i, param) in self.body.params.iter().enumerate() {
@@ -1101,7 +1101,7 @@ impl<'a> PseudoPlan<'a> {
                     out,
                     "{}{}",
                     if i == 0 { ": " } else { ", " },
-                    calls::name(self.input, self.overlay, target)
+                    calls::display_name(self.input, self.overlay, target, !self.opts.strict)
                 )?;
             }
             if targets.len() > limit {
@@ -1500,6 +1500,11 @@ impl<'a> PseudoPlan<'a> {
     }
 
     fn readonly_string(&self, addr: u64) -> Option<&str> {
+        if self.input.discovery.admitted_windows(self.entry).iter().any(|&(base, len)| {
+            addr >= base.pc && addr < base.pc.saturating_add(len)
+        }) || self.input.functions.contains_key(&Address { context: self.entry.context, pc: addr }) {
+            return None;
+        }
         let ranges = self.image.ranges();
         let (base, bytes) = ranges[ranges
             .partition_point(|&(base, _)| base <= addr)

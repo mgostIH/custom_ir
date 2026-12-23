@@ -247,6 +247,34 @@ impl Options {
     }
 }
 
+pub(crate) fn parse_blocks(raw: &str) -> Result<std::collections::BTreeSet<usize>, String> {
+    let mut blocks = std::collections::BTreeSet::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let digits = trimmed.strip_prefix("bb").unwrap_or(trimmed);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid block ID {trimmed:?} in --blocks; expected bbN,bbM,..."));
+        }
+        let id = digits.parse::<usize>()
+            .map_err(|_| format!("block ID {trimmed:?} out of range"))?;
+        blocks.insert(id);
+    }
+    if blocks.is_empty() {
+        return Err("--blocks requires at least one block ID".into());
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn parse_window_limit(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>().ok().filter(|&n| n != 0)
+        .ok_or_else(|| format!("invalid --limit-blocks {raw:?}; expected a positive integer"))
+}
+
+pub(crate) fn parse_window_radius(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid --radius-blocks {raw:?}; expected a non-negative integer"))
+}
+
 pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) -> Result<(Source, Options), String> {
     let mut entries = Vec::new();
     let mut source = None;
@@ -290,34 +318,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     .ok_or_else(|| format!("invalid hexadecimal --around-pc {raw:?}"))?);
             }
             "--blocks" => {
-                let raw = value()?;
-                let mut blocks = std::collections::BTreeSet::new();
-                for part in raw.split(',') {
-                    let trimmed = part.trim();
-                    let digits = trimmed.strip_prefix("bb").unwrap_or(trimmed);
-                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(format!("invalid block ID {trimmed:?} in --blocks; expected bbN,bbM,..."));
-                    }
-                    let id = digits.parse::<usize>()
-                        .map_err(|_| format!("block ID {trimmed:?} out of range"))?;
-                    blocks.insert(id);
-                }
-                if blocks.is_empty() {
-                    return Err("--blocks requires at least one block ID".into());
-                }
-                options.window_blocks = Some(blocks);
+                options.window_blocks = Some(parse_blocks(&value()?)?);
             }
             "--radius-blocks" => {
-                let raw = value()?;
-                let n = raw.parse::<usize>()
-                    .map_err(|_| format!("invalid --radius-blocks {raw:?}; expected a non-negative integer"))?;
-                options.window_radius = Some(n);
+                options.window_radius = Some(parse_window_radius(&value()?)?);
             }
             "--limit-blocks" => {
-                let raw = value()?;
-                let n = raw.parse::<usize>().ok().filter(|&n| n != 0)
-                    .ok_or_else(|| format!("invalid --limit-blocks {raw:?}; expected a positive integer"))?;
-                options.window_limit = Some(n);
+                options.window_limit = Some(parse_window_limit(&value()?)?);
             }
             "--pseudo-strict" => options.pseudo_strict = true,
             "--smt-prune" => options.smt_prune = true,

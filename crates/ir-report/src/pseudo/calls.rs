@@ -27,6 +27,15 @@ pub(super) fn name<'a>(
     overlay: Option<&'a dyn PresentationOverlay>,
     entry: Address,
 ) -> Cow<'a, str> {
+    display_name(input, overlay, entry, false)
+}
+
+pub(super) fn display_name<'a>(
+    input: &'a Input<'_>,
+    overlay: Option<&'a dyn PresentationOverlay>,
+    entry: Address,
+    collapse_mips_placeholder: bool,
+) -> Cow<'a, str> {
     if let Some(name) = overlay.and_then(|o| o.function_name(entry)).or_else(|| {
         input
             .supplements
@@ -45,7 +54,13 @@ pub(super) fn name<'a>(
                 .index
                 .and_then(|index| index.function_name(entry))
         })
-        .or_else(|| input.functions.get(&entry).map(|body| body.name.as_str()));
+        .or_else(|| {
+            input
+                .functions
+                .get(&entry)
+                .map(|body| body.name.as_str())
+                .filter(|&n| !(collapse_mips_placeholder && input.isa == "mips" && n == "vr4300"))
+        });
     match symbol {
         Some(name) => symbol::qualified(name).map_or_else(
             || super::render::identifier(name.split_once('!').map_or(name, |(_, symbol)| symbol)),
@@ -1126,7 +1141,7 @@ impl PseudoPlan<'_> {
         if linked && let Some(link) = self.linked_target(display) {
             return write!(out, "{link}");
         }
-        let label = name(self.input, self.overlay, target);
+        let label = display_name(self.input, self.overlay, target, !self.opts.strict);
         let pc = display.pc;
         let numeric = label.trim_matches('"');
         let generated = numeric.strip_prefix("sub_").and_then(|s| match s.split_once('_') {
@@ -1197,7 +1212,7 @@ impl PseudoPlan<'_> {
             }
         }
         if let Some(direct) = direct {
-            write!(out, "{}", name(self.input, self.overlay, direct))?;
+            write!(out, "{}", display_name(self.input, self.overlay, direct, !self.opts.strict))?;
         } else if let Some(dispatch) = dispatch {
             if dispatch.inline {
                 self.dispatch_name(out, dispatch, true)?;
@@ -1430,7 +1445,7 @@ impl PseudoPlan<'_> {
             notes.field(out)?;
             write!(out, "{}callee:", if direct.is_some() { "" } else { "proved " })?;
             if detailed { write!(out, " {:#x} (ctx {})", callee.pc, callee.context.0)?; }
-            if direct.is_none() { write!(out, " {}", name(self.input, self.overlay, callee))?; }
+            if direct.is_none() { write!(out, " {}", display_name(self.input, self.overlay, callee, !self.opts.strict))?; }
             notes.end_field(out)?;
         }
         if !self.opts.strict && !state.calls.compact_tags && let Some(premises) = &self.call_args[n].snapshot_args {
@@ -1595,7 +1610,7 @@ impl PseudoPlan<'_> {
             write!(
                 out,
                 "{} ({:#x}:c{})",
-                name(self.input, self.overlay, target),
+                display_name(self.input, self.overlay, target, !self.opts.strict),
                 target.pc,
                 target.context.0
             )?;
