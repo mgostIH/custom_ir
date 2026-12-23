@@ -2,10 +2,18 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use crate::format::TextFormat as Format;
 use crate::{eval, format::{Format as InspectFormat, IrFormat}};
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
-use super::{FunctionTarget, InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_string, selector};
+use super::{FunctionTarget, InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_number, present_string, selector};
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SliceFormat {
+    #[default]
+    Text,
+    Json,
+    Pseudo,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +26,14 @@ struct Decompile {
     verbose: bool,
     #[serde(default)]
     smt_prune: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    around_pc: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    blocks: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    radius_blocks: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    limit_blocks: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -28,11 +44,15 @@ struct Slice {
     direction: slice_view::Direction,
     seed: String,
     #[serde(default)]
-    format: Format,
+    format: SliceFormat,
     #[serde(default)]
     strict_flat_memory: bool,
     #[serde(default)]
     full_memory: bool,
+    #[serde(default, deserialize_with = "present_number")]
+    radius_blocks: Option<usize>,
+    #[serde(default, deserialize_with = "present_number")]
+    limit_blocks: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -81,12 +101,44 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     };
     let (target, mut options) = match kind {
         Kind::Decompile => {
-            let Decompile { target, strict, verbose, smt_prune } = parse(arguments)?;
+            let Decompile { target, strict, verbose, smt_prune, around_pc, blocks, radius_blocks, limit_blocks } = parse(arguments)?;
             if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
+            if around_pc.is_some() && blocks.is_some() {
+                return Err(invalid("around_pc and blocks are mutually exclusive"));
+            }
+            if radius_blocks.is_some() && around_pc.is_none() {
+                return Err(invalid("radius_blocks requires around_pc"));
+            }
+            if limit_blocks == Some(0) {
+                return Err(invalid("limit_blocks must be positive"));
+            }
+            if limit_blocks.is_some() && around_pc.is_none() && blocks.is_none() {
+                return Err(invalid("limit_blocks requires around_pc or blocks"));
+            }
             let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, assume_aligned_loads);
             options.pseudo_strict = strict;
             options.verbose = verbose;
             options.smt_prune = smt_prune;
+            if let Some(raw) = around_pc {
+                options.around_pc = Some(ir_index::overlay::PcSelector::parse(&raw)
+                    .ok_or_else(|| invalid(format!("invalid hexadecimal around_pc {raw:?}")))?);
+            }
+            if let Some(raw) = blocks {
+                let mut set = std::collections::BTreeSet::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    let digits = trimmed.strip_prefix("bb").unwrap_or(trimmed);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(invalid(format!("invalid block ID {trimmed:?} in blocks; expected bbN,bbM,...")));
+                    }
+                    let id = digits.parse::<usize>().map_err(|_| invalid(format!("block ID {trimmed:?} out of range")))?;
+                    set.insert(id);
+                }
+                if set.is_empty() { return Err(invalid("blocks requires at least one block ID")); }
+                options.window_blocks = Some(set);
+            }
+            options.window_radius = radius_blocks;
+            options.window_limit = limit_blocks;
             (target, options)
         }
         Kind::Export => {
@@ -94,17 +146,29 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads))
         }
         Kind::Slice => {
-            let Slice { target, direction, seed, format, strict_flat_memory, full_memory } = parse(arguments)?;
+            let Slice { target, direction, seed, format, strict_flat_memory, full_memory, radius_blocks, limit_blocks } = parse(arguments)?;
             selector(&seed)?;
             if mem2reg && (strict_flat_memory || full_memory) {
                 return Err(invalid("mem2reg requires ABI-private locals and normal memory"));
             }
+            if limit_blocks == Some(0) {
+                return Err(invalid("limit_blocks must be positive"));
+            }
+            if (radius_blocks.is_some() || limit_blocks.is_some()) && !matches!(format, SliceFormat::Pseudo) {
+                return Err(invalid("radius_blocks and limit_blocks require format='pseudo'"));
+            }
             let mut query = slice_view::Query::new(direction, seed).map_err(invalid)?;
             query.strict_flat_memory = strict_flat_memory;
             query.full_memory = full_memory;
-            let format = if format == Format::Json { InspectFormat::Json } else { InspectFormat::Text };
+            let format = match format {
+                SliceFormat::Text => InspectFormat::Text,
+                SliceFormat::Json => InspectFormat::Json,
+                SliceFormat::Pseudo => InspectFormat::Pseudo,
+            };
             let mut options = InspectOptions::bound(format, assume_default_mxcsr, assume_aligned_loads);
             options.direction_slice = Some(query);
+            options.window_radius = radius_blocks;
+            options.window_limit = limit_blocks;
             (target, options)
         }
         Kind::Specialize => {

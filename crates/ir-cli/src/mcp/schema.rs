@@ -300,7 +300,11 @@ pub(super) fn eval_call_sites(name: &str) -> Value {
 
 pub(super) fn decompile_pseudo(name: &str) -> Value {
     inspection_tool(name, "Render a function from the startup-bound guest image and active index/overlay. Startup --assume-default-mxcsr only binds Receipt v5 session policy; pass assume_default_mxcsr: true explicitly per call if desired.",
-        json!({"strict": boolean(), "verbose": boolean(), "smt_prune": boolean()}), &[], true)
+        json!({"strict": boolean(), "verbose": boolean(), "smt_prune": boolean(),
+            "around_pc": {"type": "string", "description": "Focus on a flat block window around 0xPC[/ctxN]."},
+            "blocks": {"type": "string", "description": "Comma-separated flat block IDs (e.g. bb0,bb3)."},
+            "radius_blocks": {"type": "integer", "minimum": 0, "description": "BFS radius around around_pc (default 2)."},
+            "limit_blocks": {"type": "integer", "minimum": 1, "description": "Maximum blocks in the rendered window."}}), &[], true)
 }
 
 pub(super) fn export_ir(name: &str) -> Value {
@@ -313,7 +317,10 @@ pub(super) fn slice_function(name: &str) -> Value {
         json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
             "seed": {"type": "string", "pattern": NON_BLANK,
                 "description": format!("Printable slice selector, at most {SELECTOR_BYTES} UTF-8 bytes: {}", slice_view::SELECTORS)},
-            "format": text_format(), "strict_flat_memory": boolean(), "full_memory": boolean()}), &["direction", "seed"], true)
+            "format": {"type": "string", "enum": ["text", "json", "pseudo"]},
+            "strict_flat_memory": boolean(), "full_memory": boolean(),
+            "radius_blocks": {"type": "integer", "minimum": 0, "description": "BFS radius inside retained blocks for format='pseudo'."},
+            "limit_blocks": {"type": "integer", "minimum": 1, "description": "Maximum retained blocks shown for format='pseudo'."}}), &["direction", "seed"], true)
 }
 
 pub(super) fn specialize_function(name: &str) -> Value {

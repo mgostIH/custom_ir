@@ -145,6 +145,8 @@ struct Location {
     instruction: Option<usize>,
     machine_pcs: Vec<MachinePc>,
     text: String,
+    #[serde(skip)]
+    raw_site: Site,
 }
 
 #[derive(Serialize)]
@@ -350,10 +352,39 @@ fn location(site: Site, function: &Function, source: &Provenance, reg_name: &Reg
         Site::Term(b) => (b, None, function.blocks[b.0 as usize].term.to_string()),
     };
     Location { site: super::report::slice_site(block, instruction), block: block.0, instruction, text,
-        machine_pcs: source.get(&site).into_iter().flat_map(|bundle| bundle.iter().map(|inst| inst.address.into())).collect() }
+        machine_pcs: source.get(&site).into_iter().flat_map(|bundle| bundle.iter().map(|inst| inst.address.into())).collect(),
+        raw_site: site }
 }
 
 impl Report<'_> {
+    pub(crate) fn pseudo_window(
+        &self,
+        radius_blocks: Option<usize>,
+        limit_blocks: Option<usize>,
+    ) -> ir_report::pseudo::PseudoWindow {
+        let mut header_notes = vec![format!(
+            "view={}; memory_policy={}; memory_contract={}; frame_contract={}; aligned_loads={}",
+            self.view, self.memory_policy, self.memory_contract, self.frame_contract, self.assume_aligned_loads
+        )];
+        if let Some(premise) = self.private_stack_mem2reg {
+            header_notes.push(premise.to_string());
+        }
+        header_notes.push(format!(
+            "entry_memory={}; other_input_regs={}; entry_host_state={}",
+            self.entry_memory, self.other_input_regs, self.entry_host_state
+        ));
+        ir_report::pseudo::PseudoWindow::Slice {
+            direction: self.direction.name(),
+            seed: self.seed.to_string(),
+            seed_sites: self.seed_sites.iter().map(|p| p.raw_site).collect(),
+            retained_sites: self.retained_sites.iter().map(|p| p.raw_site).collect(),
+            retained_blocks: self.retained_blocks.iter().map(|&b| b as usize).collect(),
+            radius_blocks,
+            limit_blocks,
+            header_notes,
+        }
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, json: bool) -> Result<(), String> {
         if json {
             serde_json::to_writer(&mut *out, self).map_err(|error| error.to_string())?;

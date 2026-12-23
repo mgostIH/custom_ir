@@ -64,7 +64,7 @@ pub(super) enum MemoryAddress<'a> {
     Stack(i64),
 }
 
-fn emitted_operands<'a>(
+pub(super) fn emitted_operands<'a>(
     addresses: &HashMap<Site, MemoryAddress<'a>>, rewrites: &HashMap<Site, expr::Rewrite<'a>>,
     site: Site, inst: &'a Inst,
 ) -> impl Iterator<Item = &'a Operand> + use<'a> {
@@ -188,7 +188,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) status_model: Option<StatusRegisterModel>,
     pub(super) dominated_controls: usize,
     pub(super) statements: Vec<Vec<Statement<'a>>>,
-    terms: Vec<PlanDisposition>,
+    pub(super) terms: Vec<PlanDisposition>,
     pub(super) folded_assignments: HashSet<Site>,
 }
 

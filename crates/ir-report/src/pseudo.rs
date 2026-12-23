@@ -23,7 +23,7 @@ use crate::{brief::indexed, dossier::{Input, ReadonlyContract}};
 use ir_analysis::effects::{self, Effects};
 use ir_core::{ast::{Bits, BlockId, Function, Op, Term, TrapReason, ValueId}, provenance::Address};
 use ir_passes::ReadOnlyImage;
-use std::{collections::BTreeMap, io::{self, Write}};
+use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 /// Source of an external annotation bundle supplied to the pseudocode renderer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -182,6 +182,32 @@ pub struct FunctionProofs {
     pub site_receipts: Vec<SiteReceiptAnnotation>,
 }
 
+/// Optional flat basic-block window or slice projection applied after building
+/// and accounting the full [`PseudoPlan`]. Window omissions are never semantic elisions.
+#[derive(Clone, Debug)]
+pub enum PseudoWindow {
+    Blocks {
+        blocks: BTreeSet<usize>,
+        limit_blocks: Option<usize>,
+    },
+    AroundPc {
+        pc: u64,
+        context: Option<ir_core::ast::ContextId>,
+        radius_blocks: usize,
+        limit_blocks: Option<usize>,
+    },
+    Slice {
+        direction: &'static str,
+        seed: String,
+        seed_sites: BTreeSet<ir_core::provenance::Site>,
+        retained_sites: BTreeSet<ir_core::provenance::Site>,
+        retained_blocks: BTreeSet<usize>,
+        radius_blocks: Option<usize>,
+        limit_blocks: Option<usize>,
+        header_notes: Vec<String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PseudoOptions<'a> {
     /// Keep statements, flag writes, branch conditions, and trap blocks verbatim.
@@ -191,6 +217,7 @@ pub struct PseudoOptions<'a> {
     pub verbose: bool,
     pub max_inline_callees: usize,
     pub proofs: Option<&'a BTreeMap<Address, FunctionProofs>>,
+    pub window: Option<&'a PseudoWindow>,
 }
 
 impl Default for PseudoOptions<'_> {
@@ -201,6 +228,7 @@ impl Default for PseudoOptions<'_> {
             verbose: false,
             max_inline_callees: 8,
             proofs: None,
+            window: None,
         }
     }
 }
@@ -835,7 +863,11 @@ pub fn render_pseudo(
                     reads: &flag_reads,
                 },
             ).map_err(io::Error::other)?;
-            render::function(out, &plan)?;
+            if let Some(window) = opts.window {
+                render::window(out, &plan, window)?;
+            } else {
+                render::function(out, &plan)?;
+            }
         }
     }
     Ok(())

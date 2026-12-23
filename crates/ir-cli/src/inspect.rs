@@ -343,6 +343,7 @@ fn report_discovery(
         View::Clean { private_stack } => IrView::Clean { private_stack,
             packs: project.and_then(|p| p.manifest.selected_rule_packs()).unwrap_or_else(|| target::rule_packs(target)) },
     };
+    let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
         let function = discovered.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
@@ -356,13 +357,17 @@ fn report_discovery(
             if discovered.is_declared(entry) {
                 return Err("directional slicing requires a lifted L1 body, not a declared replacement".into());
             }
-            return slice_view::run(slice_view::Body {
+            let report = slice_view::run(slice_view::Body {
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
                 lifter: target::lifter(target), abi, view, frame, memory: query.memory(), image_contract: image.origin,
                 aligned_loads: aligned && (target.profile().isa() == arch_common::Isa::Gba),
                 non_ram: slice_view::non_ram(project, target.profile().isa() == arch_common::Isa::Gba),
-            }, query)?.write(out, options.format == Format::Json);
-        }
+            }, query)?;
+            if options.format != Format::Pseudo {
+                return report.write(out, options.format == Format::Json);
+            }
+            slice_window = Some(report.pseudo_window(options.window_radius, options.window_limit));
+        } else {
         if options.specialize.closed_image && project.is_some() {
             return Err("--closed-image does not admit project memory or body replacements".into());
         }
@@ -400,7 +405,33 @@ fn report_discovery(
             assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
             strict: options.pseudo_strict, smt_prune: options.smt_prune,
         }, &mut resolve);
+        }
     }
+    let pseudo_window = if let Some(window) = slice_window {
+        Some(window)
+    } else if let Some(sel) = options.around_pc {
+        if roots.len() != 1 {
+            return Err("--around-pc requires exactly one root".into());
+        }
+        let site = ir_index::GuestSite::resolve(abi, sel)?;
+        let context = sel.context.map(ir_core::ast::ContextId).or(Some(site.code().address().context));
+        Some(ir_report::pseudo::PseudoWindow::AroundPc {
+            pc: site.code().address().pc,
+            context,
+            radius_blocks: options.window_radius.unwrap_or(2),
+            limit_blocks: options.window_limit,
+        })
+    } else if let Some(blocks) = &options.window_blocks {
+        if roots.len() != 1 {
+            return Err("--blocks requires exactly one root".into());
+        }
+        Some(ir_report::pseudo::PseudoWindow::Blocks {
+            blocks: blocks.clone(),
+            limit_blocks: options.window_limit,
+        })
+    } else {
+        None
+    };
     let mut prepared = prepare_module(discovered, abi, frame, view)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
@@ -467,14 +498,21 @@ fn report_discovery(
         frame,
         limits: options.limits,
         supplements,
-    }, proofs.as_ref(), module.resources)
+    }, PseudoExtras { proofs: proofs.as_ref(), window: pseudo_window.as_ref() }, module.resources)
+}
+
+#[derive(Clone, Copy)]
+struct PseudoExtras<'a> {
+    proofs: Option<&'a BTreeMap<Address, ir_report::pseudo::FunctionProofs>>,
+    window: Option<&'a ir_report::pseudo::PseudoWindow>,
 }
 
 fn emit(
     out: &mut impl Write, options: &Options, target: MachineTarget, roots: &[Address], input: Input<'_>,
-    proofs: Option<&BTreeMap<Address, ir_report::pseudo::FunctionProofs>>,
+    pseudo: PseudoExtras<'_>,
     resources: Option<bound::Resources<'_>>,
 ) -> Result<(), String> {
+    let PseudoExtras { proofs, window } = pseudo;
     let supplements = Supplements {
         hardware: dossier::hardware_map(target),
         reg_names: Some(&|r| target.bank().name(r)),
@@ -493,7 +531,7 @@ fn emit(
         let input = Input { supplements: Supplements { trace: resources.trace.or(trace_fallback), ..input.supplements }, ..input };
         return match options.format {
             Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
-                strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+                strict: options.pseudo_strict, verbose: options.verbose, proofs, window, ..Default::default()
             }, overlay),
             Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
                 strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
@@ -516,7 +554,7 @@ fn emit(
     let overlay = &options.sidecar;
     match options.format {
         Format::Pseudo => write_pseudo(out, &input, ir_report::pseudo::PseudoOptions {
-            strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()
+            strict: options.pseudo_strict, verbose: options.verbose, proofs, window, ..Default::default()
         }, overlay.as_ref())?,
         Format::PseudoJson => write_pseudo_json(out, &input, ir_report::pseudo::PseudoOptions {
             strict: options.pseudo_strict, verbose: options.verbose, proofs, ..Default::default()

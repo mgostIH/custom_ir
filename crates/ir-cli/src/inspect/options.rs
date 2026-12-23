@@ -35,6 +35,10 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
   --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
   --verbose                     Full brief details or full pseudo modeled-callee lists
+  --around-pc HEX[/ctxN]        Focus --format pseudo on a flat window around PC
+  --blocks bbN,bbM,...          Focus --format pseudo on explicit flat block IDs
+  --radius-blocks N             Radius around --around-pc or slice seeds (default: 2 for --around-pc)
+  --limit-blocks N              Cap displayed blocks in a pseudo window or pseudo slice
   --overlay PATH                Presentation-only names and notes (default: project overlay.json)
   --allow-sha1-mismatch         Explicitly accept an overlay for a different image
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
@@ -121,6 +125,10 @@ pub(crate) struct Options {
     pub trace_path: Option<String>,
     pub trace_classes: std::collections::BTreeMap<u64, String>,
     pub verbose: bool,
+    pub around_pc: Option<ir_index::overlay::PcSelector>,
+    pub window_blocks: Option<std::collections::BTreeSet<usize>>,
+    pub window_radius: Option<usize>,
+    pub window_limit: Option<usize>,
     pub view: View,
     pub symbols: Vec<String>,
     pub entries: Vec<ir_index::GuestSite>,
@@ -273,6 +281,41 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 options.format = selected;
             }
             "--verbose" => options.verbose = true,
+            "--around-pc" => {
+                let raw = value()?;
+                options.around_pc = Some(ir_index::overlay::PcSelector::parse(&raw)
+                    .ok_or_else(|| format!("invalid hexadecimal --around-pc {raw:?}"))?);
+            }
+            "--blocks" => {
+                let raw = value()?;
+                let mut blocks = std::collections::BTreeSet::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    let digits = trimmed.strip_prefix("bb").unwrap_or(trimmed);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("invalid block ID {trimmed:?} in --blocks; expected bbN,bbM,..."));
+                    }
+                    let id = digits.parse::<usize>()
+                        .map_err(|_| format!("block ID {trimmed:?} out of range"))?;
+                    blocks.insert(id);
+                }
+                if blocks.is_empty() {
+                    return Err("--blocks requires at least one block ID".into());
+                }
+                options.window_blocks = Some(blocks);
+            }
+            "--radius-blocks" => {
+                let raw = value()?;
+                let n = raw.parse::<usize>()
+                    .map_err(|_| format!("invalid --radius-blocks {raw:?}; expected a non-negative integer"))?;
+                options.window_radius = Some(n);
+            }
+            "--limit-blocks" => {
+                let raw = value()?;
+                let n = raw.parse::<usize>().ok().filter(|&n| n != 0)
+                    .ok_or_else(|| format!("invalid --limit-blocks {raw:?}; expected a positive integer"))?;
+                options.window_limit = Some(n);
+            }
             "--pseudo-strict" => options.pseudo_strict = true,
             "--smt-prune" => options.smt_prune = true,
             "--receipts" => options.receipts = Some(PathBuf::from(value()?)),
@@ -354,10 +397,30 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let directional = options.direction_slice.is_some();
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
+    let has_window = options.around_pc.is_some() || options.window_blocks.is_some();
+    if options.around_pc.is_some() && options.window_blocks.is_some() {
+        return Err("--around-pc and --blocks are mutually exclusive".into());
+    }
+    if (has_window || options.window_radius.is_some() || options.window_limit.is_some())
+        && options.format != Format::Pseudo
+        && source.as_deref() != Some("--help")
+    {
+        return Err("--around-pc, --blocks, --radius-blocks, and --limit-blocks require --format pseudo".into());
+    }
+    if has_window && (directional || special || options.index.index_out.is_some()) {
+        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from, --specialize, or indexing".into());
+    }
+    if options.window_radius.is_some() && options.around_pc.is_none() && !directional {
+        return Err("--radius-blocks requires --around-pc, --slice-to, or --slice-from".into());
+    }
+    if options.window_limit.is_some() && !has_window && !directional {
+        return Err("--limit-blocks requires --around-pc, --blocks, --slice-to, or --slice-from".into());
+    }
     if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
         || directional && options.smt_prune || options.trace_path.is_some()
         || options.overlay.path.is_some() || options.overlay.allow_mismatch
-        || directional && (options.emit_ir || options.verbose) || special && options.index_file.is_some())
+        || directional && (options.emit_ir || (options.verbose && options.format != Format::Pseudo))
+        || special && options.index_file.is_some())
     {
         return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
     }
@@ -547,8 +610,8 @@ pub(crate) fn validate_analysis_formats(format: Format, directional: bool, speci
     if (directional || specialize.enabled()) && indexing || directional && strict {
         return Err("directional slicing and specialization cannot be combined with index building; slicing excludes --pseudo-strict".into());
     }
-    if directional && !matches!(format, Format::Text | Format::Json) || !directional && format == Format::Json {
-        return Err("directional slicing takes --format text or json; json requires --slice-to or --slice-from".into());
+    if directional && !matches!(format, Format::Text | Format::Json | Format::Pseudo) || !directional && format == Format::Json {
+        return Err("directional slicing takes --format text, json or pseudo; json requires --slice-to or --slice-from".into());
     }
     if specialize.enabled() && !matches!(format, Format::Text | Format::Ir | Format::Pseudo | Format::IrJson)
         || !specialize.enabled() && format == Format::Ir

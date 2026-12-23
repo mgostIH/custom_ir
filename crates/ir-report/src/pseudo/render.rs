@@ -1,7 +1,7 @@
 //! Stateless formatting of a completed plan. Only emission-local annotation
 //! deduplication lives here; layout, effects and folds are already decided.
 use super::{calls, cfg::index, facts::{Def, entry_read, resolve_alias, value}, mechanics::ReturnValue,
-    plan::{Dispatch, GuardEdges, MemoryAddress, PseudoPlan, Step, expr}, predicate::{Guard, Predicate}};
+    plan::{Dispatch, GuardEdges, MemoryAddress, PlanDisposition, PseudoPlan, Statement, Step, emitted_operands, expr}, predicate::{Guard, Predicate}};
 use ir_core::{ast::*, provenance::{Address, Site}, text::display_inst};
 use ir_index::display::Offset;
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashSet}, io::{self, Write}};
@@ -279,6 +279,427 @@ pub(super) fn function(out: &mut impl Write, listing: &PseudoPlan<'_>) -> io::Re
     emit_guards(out, listing, state)?;
     listing.emit_layout(out, state)?;
     listing.elided_site_notes(out, state)?;
+    writeln!(out, "}}")
+}
+
+fn owning_site(listing: &PseudoPlan<'_>, mut site: Site) -> Option<(Site, &'static str)> {
+    for step in 0..64 {
+        match site {
+            Site::Term(b) => {
+                let n = index(b);
+                if n >= listing.terms.len() {
+                    return None;
+                }
+                return match listing.terms[n] {
+                    PlanDisposition::FoldedInto(target) => {
+                        site = target;
+                        continue;
+                    }
+                    PlanDisposition::Elided(_) => None,
+                    PlanDisposition::InlineGuard { .. } => {
+                        Some((site, if step == 0 { "guard" } else { "folded-into-guard" }))
+                    }
+                    PlanDisposition::Printed
+                    | PlanDisposition::Summarized(_)
+                    | PlanDisposition::PreservedFallback => {
+                        Some((site, if step == 0 { "direct" } else { "folded" }))
+                    }
+                };
+            }
+            Site::Inst(b, i) => {
+                let stmt = listing.statements.get(index(b))?.get(i)?;
+                match stmt.disposition {
+                    PlanDisposition::FoldedInto(target) => site = target,
+                    PlanDisposition::InlineGuard { trap_block } => {
+                        if let Some(owner) = listing.guards.iter().position(|g| {
+                            matches!(g, Some((_, trap, _, _)) if trap.block == trap_block)
+                        }) {
+                            return Some((Site::Term(BlockId(owner as u32)), "guard"));
+                        }
+                        return None;
+                    }
+                    PlanDisposition::Elided(_) => return None,
+                    PlanDisposition::Printed
+                    | PlanDisposition::Summarized(_)
+                    | PlanDisposition::PreservedFallback => {
+                        return Some((site, if step == 0 { "direct" } else { "folded" }));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bfs_window_blocks(
+    seeds: &[usize],
+    radius: Option<usize>,
+    limit: Option<usize>,
+    allowed: Option<&std::collections::BTreeSet<usize>>,
+    body: &Function,
+    cfg: &super::cfg::Cfg,
+) -> std::collections::BTreeSet<usize> {
+    let mut selected = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for &seed in seeds {
+        if allowed.is_some_and(|set| !set.contains(&seed)) {
+            continue;
+        }
+        if limit.is_some_and(|cap| selected.len() >= cap) {
+            break;
+        }
+        if selected.insert(seed) {
+            queue.push_back((seed, 0usize));
+        }
+    }
+    while let Some((n, dist)) = queue.pop_front() {
+        if radius.is_some_and(|r| dist >= r) {
+            continue;
+        }
+        if limit.is_some_and(|cap| selected.len() >= cap) {
+            break;
+        }
+        let succs = body.blocks[n].term.edges().map(|e| index(e.block));
+        for next in succs.chain(cfg.pred[n].iter().copied()) {
+            if allowed.is_some_and(|set| !set.contains(&next)) {
+                continue;
+            }
+            if limit.is_some_and(|cap| selected.len() >= cap) {
+                break;
+            }
+            if selected.insert(next) {
+                queue.push_back((next, dist + 1));
+            }
+        }
+    }
+    selected
+}
+
+fn site_block_idx(site: Site) -> usize {
+    match site {
+        Site::Inst(b, _) | Site::Term(b) => index(b),
+    }
+}
+
+fn raw_site_text(listing: &PseudoPlan<'_>, site: Site) -> String {
+    match site {
+        Site::Inst(b, i) => listing
+            .body
+            .blocks
+            .get(index(b))
+            .and_then(|blk| blk.insts.get(i))
+            .map_or_else(
+                || format!("bb{}:{i}", b.0),
+                |inst| display_inst(inst, listing.input.supplements.reg_names).to_string(),
+            ),
+        Site::Term(b) => listing
+            .body
+            .blocks
+            .get(index(b))
+            .map_or_else(|| format!("bb{}:term", b.0), |blk| blk.term.to_string()),
+    }
+}
+
+fn site_label(site: Site) -> String {
+    match site {
+        Site::Inst(b, i) => format!("bb{}:{i}", b.0),
+        Site::Term(b) => format!("bb{}:term", b.0),
+    }
+}
+
+pub(super) fn window(
+    out: &mut impl Write,
+    listing: &PseudoPlan<'_>,
+    window: &super::PseudoWindow,
+) -> io::Result<()> {
+    use std::collections::BTreeSet;
+    let total = listing.body.blocks.len();
+    let state = &mut RenderState::for_plan(listing);
+    // Keep absolute coordinates inside focused windows so excerpts stay self-contained.
+    state.pc_base = None;
+    let mut slice_retained_owners: Option<BTreeSet<Site>> = None;
+    let mut slice_fallbacks: BTreeMap<usize, Vec<(Site, String)>> = BTreeMap::new();
+    let mut slice_omitted_retained = 0usize;
+    let mut slice_total_retained = 0usize;
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut seed_lines: Vec<String> = Vec::new();
+    let mut seed_block_omitted = 0usize;
+    let shown: BTreeSet<usize> = match window {
+        super::PseudoWindow::Blocks { blocks, limit_blocks } => {
+            if blocks.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--blocks requires at least one block"));
+            }
+            for &b in blocks {
+                if b >= total {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("block bb{b} is out of range (function has {total} blocks)"),
+                    ));
+                }
+            }
+            if let Some(cap) = limit_blocks {
+                blocks.iter().copied().take(*cap).collect()
+            } else {
+                blocks.clone()
+            }
+        }
+        super::PseudoWindow::AroundPc { pc, context, radius_blocks, limit_blocks } => {
+            let Some(provenance) = listing.annotations.provenance else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no PC provenance available for --around-pc",
+                ));
+            };
+            let mut seed_blocks = BTreeSet::new();
+            for (&site, bundle) in provenance {
+                let block = site_block_idx(site);
+                if block < total
+                    && bundle.iter().any(|src| {
+                        src.address.pc == *pc && context.is_none_or(|ctx| src.address.context == ctx)
+                    })
+                {
+                    seed_blocks.insert(block);
+                }
+            }
+            if seed_blocks.is_empty() {
+                let suffix = context.map_or_else(String::new, |ctx| format!("/ctx{}", ctx.0));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no L1 site has PC provenance for {pc:#x}{suffix} in this function"),
+                ));
+            }
+            let seeds: Vec<_> = seed_blocks.iter().copied().collect();
+            let shown = bfs_window_blocks(&seeds, Some(*radius_blocks), *limit_blocks, None, listing.body, &listing.cfg);
+            seed_block_omitted = seeds.iter().filter(|b| !shown.contains(b)).count();
+            header_lines.push(format!(
+                "around {pc:#x}{} (radius={} blocks)",
+                context.map_or_else(String::new, |ctx| format!("/ctx{}", ctx.0)),
+                radius_blocks
+            ));
+            shown
+        }
+        super::PseudoWindow::Slice {
+            direction,
+            seed,
+            seed_sites,
+            retained_sites,
+            retained_blocks,
+            radius_blocks,
+            limit_blocks,
+            header_notes,
+        } => {
+            header_lines.push(format!("Slice ({direction}): seed={seed}"));
+            header_lines.push(
+                "May-dependence on normal success at the seed, not executable IR or a reachability proof."
+                    .to_string(),
+            );
+            header_lines.extend(header_notes.iter().cloned());
+            let mut owners = BTreeSet::new();
+            for &site in retained_sites {
+                owners.insert(site);
+                if let Some((owner, _)) = owning_site(listing, site) {
+                    owners.insert(owner);
+                }
+            }
+            let mut seed_blocks = BTreeSet::new();
+            for &site in seed_sites {
+                let blk = site_block_idx(site);
+                if blk < total {
+                    seed_blocks.insert(blk);
+                }
+                match owning_site(listing, site) {
+                    Some((owner, how)) => {
+                        owners.insert(owner);
+                        let owner_blk = site_block_idx(owner);
+                        if owner_blk < total {
+                            seed_blocks.insert(owner_blk);
+                        }
+                        if how == "direct" {
+                            seed_lines.push(format!("seed {} -> {} ({how})", site_label(site), site_label(owner)));
+                        } else {
+                            seed_lines.push(format!(
+                                "seed {} -> {} ({how}; raw L1: {})",
+                                site_label(site),
+                                site_label(owner),
+                                raw_site_text(listing, site)
+                            ));
+                        }
+                    }
+                    None => {
+                        let text = raw_site_text(listing, site);
+                        seed_lines.push(format!("seed {} -> raw L1 fallback: {text}", site_label(site)));
+                        if blk < total {
+                            slice_fallbacks.entry(blk).or_default().push((site, text));
+                        }
+                    }
+                }
+            }
+            let mut allowed: BTreeSet<usize> = retained_blocks.iter().copied().filter(|&b| b < total).collect();
+            for &b in &seed_blocks {
+                allowed.insert(b);
+            }
+            slice_total_retained = allowed.len();
+            let seeds: Vec<_> = if seed_blocks.is_empty() {
+                allowed.iter().copied().collect()
+            } else {
+                seed_blocks.into_iter().collect()
+            };
+            let cap = (*limit_blocks).or_else(|| (radius_blocks.is_none() && allowed.len() > 24).then_some(24));
+            let shown = bfs_window_blocks(&seeds, *radius_blocks, cap, Some(&allowed), listing.body, &listing.cfg);
+            seed_block_omitted = seeds.iter().filter(|b| !shown.contains(b)).count();
+            slice_omitted_retained = allowed.len().saturating_sub(shown.len());
+            slice_retained_owners = Some(owners);
+            shown
+        }
+    };
+    let omitted = total.saturating_sub(shown.len());
+    listing.header(out, state, listing.elided_flags)?;
+    if !listing.opts.strict {
+        listing.call_legend_in(out, state)?;
+        for &(policy, tag) in &state.fp_policies {
+            if tag == "FP0" {
+                writeln!(out, "  // {tag} (default on unlabeled fp ops): {}", fp_policy_text(policy))?;
+            } else {
+                writeln!(out, "  // {tag}: {}", fp_policy_text(policy))?;
+            }
+        }
+    }
+    for line in header_lines {
+        writeln!(out, "  // {}", note_text(&line))?;
+    }
+    if slice_retained_owners.is_some() {
+        writeln!(
+            out,
+            "  // Window: shown {}/{} blocks ({omitted} omitted; {}/{slice_total_retained} retained slice blocks shown, {slice_omitted_retained} retained omitted; window omission, not semantic elision).",
+            shown.len(),
+            total,
+            shown.len()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "  // Window: shown {}/{} blocks; omitted {omitted} blocks (window omission, not semantic elision).",
+            shown.len(),
+            total
+        )?;
+    }
+    if seed_block_omitted > 0 {
+        writeln!(out, "  // {seed_block_omitted} matching seed block(s) omitted by --limit-blocks.")?;
+    }
+    for line in seed_lines.iter().take(16) {
+        writeln!(out, "  // {}", note_text(line))?;
+    }
+    if seed_lines.len() > 16 {
+        writeln!(out, "  // ... ({} more seed mapping(s) omitted)", seed_lines.len() - 16)?;
+    }
+
+    let mut external_defs: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut record_external = |arg: &Operand| {
+        let mut stack = vec![resolve_alias(&listing.aliases, arg)];
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            let Some(id) = value(cur) else { continue; };
+            if !seen.insert(id) { continue; }
+            if let Some(def) = listing.values.def(cur) {
+                let def_blk = site_block_idx(def.site);
+                if listing.folded.contains_key(&id) {
+                    for inner in &def.inst.args {
+                        stack.push(resolve_alias(&listing.aliases, inner));
+                    }
+                } else if !shown.contains(&def_blk) {
+                    external_defs.entry(id.0).or_insert(def_blk);
+                }
+            }
+        }
+    };
+
+    for &n in &shown {
+        let omitted_preds: Vec<_> = listing.cfg.pred[n]
+            .iter()
+            .copied()
+            .filter(|p| !shown.contains(p))
+            .collect();
+        if !omitted_preds.is_empty() {
+            write!(out, "  // omitted incoming: ")?;
+            for (i, pred) in omitted_preds.iter().take(8).enumerate() {
+                if i != 0 { write!(out, ", ")?; }
+                write!(out, "bb{pred}")?;
+            }
+            if omitted_preds.len() > 8 {
+                write!(out, ", ... ({} total)", omitted_preds.len())?;
+            }
+            writeln!(out)?;
+        }
+        listing.label(out, n, 1)?;
+        if let Some((Guard::Alignment { bytes, proved: true, .. }, trap, _, resumes)) = listing.guards[n] {
+            if listing.repeated.contains(&n) {
+                write!(out, "    // proved: {bytes}B alignment by earlier guard")?;
+            } else {
+                write!(out, "    // proved: {bytes}B stack alignment under {} frame", listing.input.abi_name)?;
+            }
+            listing.guard_trace(out, state, n, trap, resumes, true)?;
+            writeln!(out)?;
+        }
+        let mut skipped_insts = 0usize;
+        for (i, stmt) in listing.statements[n].iter().enumerate() {
+            if !stmt.visible() { continue; }
+            let site = Site::Inst(BlockId(n as u32), i);
+            if let Some(owners) = &slice_retained_owners
+                && !owners.contains(&site)
+            {
+                skipped_insts += 1;
+                continue;
+            }
+            for arg in emitted_operands(&listing.addresses, &listing.rewrites, site, stmt.inst) {
+                record_external(arg);
+            }
+            indent(out, 2)?;
+            listing.instruction(out, state, n, i, stmt)?;
+            writeln!(out)?;
+        }
+        if skipped_insts > 0 {
+            writeln!(out, "    // {skipped_insts} non-slice statement(s) in bb{n} omitted.")?;
+        }
+        if let Some(fallbacks) = slice_fallbacks.get(&n) {
+            for (site, text) in fallbacks {
+                writeln!(out, "    // seed {} raw L1 fallback: {}", site_label(*site), note_text(text))?;
+            }
+        }
+        for arg in &listing.rendered[n] {
+            record_external(arg);
+        }
+        listing.body.blocks[n].term.visit_operands(|arg| record_external(arg));
+        listing.term(out, state, n, 2)?;
+        let mut omitted_succs = Vec::new();
+        for edge in listing.body.blocks[n].term.edges() {
+            let succ = index(edge.block);
+            if !shown.contains(&succ) && !omitted_succs.contains(&succ) {
+                omitted_succs.push(succ);
+            }
+        }
+        if !omitted_succs.is_empty() {
+            write!(out, "    // omitted outgoing: ")?;
+            for (i, succ) in omitted_succs.iter().take(8).enumerate() {
+                if i != 0 { write!(out, ", ")?; }
+                write!(out, "bb{succ}")?;
+            }
+            if omitted_succs.len() > 8 {
+                write!(out, ", ... ({} total)", omitted_succs.len())?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if !external_defs.is_empty() {
+        write!(out, "  // external defs: ")?;
+        for (i, (&val, &def_blk)) in external_defs.iter().take(24).enumerate() {
+            if i != 0 { write!(out, ", ")?; }
+            write!(out, "%{val} (bb{def_blk})")?;
+        }
+        if external_defs.len() > 24 {
+            write!(out, ", ... (+{} more)", external_defs.len() - 24)?;
+        }
+        writeln!(out)?;
+    }
     writeln!(out, "}}")
 }
 
@@ -842,31 +1263,36 @@ impl<'a> PseudoPlan<'a> {
     fn instructions(&self, out: &mut impl Write, state: &mut RenderState, n: usize, depth: usize) -> io::Result<()> {
         for (i, stmt) in self.statements[n].iter().enumerate() {
             if !stmt.visible() { continue; }
-            let inst = stmt.inst;
-            let site = Site::Inst(BlockId(n as u32), i);
             indent(out, depth)?;
-            if stmt.verbatim {
-                write!(
-                    out,
-                    "{};",
-                    display_inst(inst, self.input.supplements.reg_names)
-                )?;
-            } else {
-                for (i, result) in inst.results[..stmt.result_count].iter().enumerate() {
-                    if i != 0 {
-                        write!(out, ", ")?;
-                    }
-                    write!(out, "{result}")?;
-                }
-                if !inst.results.is_empty() {
-                    write!(out, " = ")?;
-                }
-                self.expression_in(out, state, inst, Some(site))?;
-                write!(out, ";")?;
-            }
-            self.trace(out, state, site, false)?;
+            self.instruction(out, state, n, i, stmt)?;
             writeln!(out)?;
         }
+        Ok(())
+    }
+
+    fn instruction(&self, out: &mut impl Write, state: &mut RenderState, n: usize, i: usize, stmt: &Statement<'_>) -> io::Result<()> {
+        let inst = stmt.inst;
+        let site = Site::Inst(BlockId(n as u32), i);
+        if stmt.verbatim {
+            write!(
+                out,
+                "{};",
+                display_inst(inst, self.input.supplements.reg_names)
+            )?;
+        } else {
+            for (r_idx, result) in inst.results[..stmt.result_count].iter().enumerate() {
+                if r_idx != 0 {
+                    write!(out, ", ")?;
+                }
+                write!(out, "{result}")?;
+            }
+            if !inst.results.is_empty() {
+                write!(out, " = ")?;
+            }
+            self.expression_in(out, state, inst, Some(site))?;
+            write!(out, ";")?;
+        }
+        self.trace(out, state, site, false)?;
         Ok(())
     }
 

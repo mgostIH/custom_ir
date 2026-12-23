@@ -4780,6 +4780,74 @@ entry:
 }
 
 #[test]
+fn pseudo_windows_and_slice_projection_keep_flat_blocks_and_mappings() {
+    use ir_report::pseudo::PseudoWindow;
+    use std::collections::BTreeSet;
+    let mut fixture = Fixture::new("fn @win(%x: bv64, %c: bv1) -> bv64 {
+entry:
+    %a: bv64 = add %x, 1:bv64
+    br_if %c, left, right
+left:
+    %b: bv64 = add %a, 2:bv64
+    jump join(%b)
+right:
+    %d: bv64 = add %x, 3:bv64
+    jump join(%d)
+join(%r: bv64):
+    %dead: bv64 = add %r, 99:bv64
+    %t: bv64 = add %r, 4:bv64
+    ret %t
+}");
+    fixture.provenance.entry(ENTRY).or_default().insert(
+        Site::Inst(BlockId(1), 0),
+        Arc::from([SourceInst { address: address(0x1010), bytes: Box::from([0x90]) }]),
+    );
+    let blocks_win = PseudoWindow::Blocks {
+        blocks: BTreeSet::from([3]),
+        limit_blocks: None,
+    };
+    let blocks_text = fixture.render(
+        &PseudoOptions { window: Some(&blocks_win), ..PseudoOptions::default() },
+        MemoryContract::Normal, None, None,
+    );
+    assert!(blocks_text.contains("Window: shown 1/4 blocks; omitted 3 blocks (window omission, not semantic elision)."), "{blocks_text}");
+    assert!(blocks_text.contains("omitted incoming: bb1, bb2"), "{blocks_text}");
+    assert!(!blocks_text.contains("if ("), "{blocks_text}");
+
+    let around_win = PseudoWindow::AroundPc {
+        pc: 0x1010,
+        context: Some(ContextId(0)),
+        radius_blocks: 0,
+        limit_blocks: None,
+    };
+    let around_text = fixture.render(
+        &PseudoOptions { window: Some(&around_win), ..PseudoOptions::default() },
+        MemoryContract::Normal, None, None,
+    );
+    assert!(around_text.contains("around 0x1010/ctx0 (radius=0 blocks)"), "{around_text}");
+    assert!(around_text.contains("bb1:") && around_text.contains("omitted incoming: bb0") && around_text.contains("omitted outgoing: bb3"), "{around_text}");
+    assert!(around_text.contains("external defs:"), "{around_text}");
+
+    let slice_win = PseudoWindow::Slice {
+        direction: "backward",
+        seed: "site:bb3:0".into(),
+        seed_sites: BTreeSet::from([Site::Inst(BlockId(3), 0), Site::Inst(BlockId(3), 1)]),
+        retained_sites: BTreeSet::from([Site::Inst(BlockId(3), 1), Site::Term(BlockId(3))]),
+        retained_blocks: BTreeSet::from([0, 3]),
+        radius_blocks: Some(0),
+        limit_blocks: None,
+        header_notes: vec!["view=Canonical".into()],
+    };
+    let slice_text = fixture.render(
+        &PseudoOptions { window: Some(&slice_win), ..PseudoOptions::default() },
+        MemoryContract::Normal, None, None,
+    );
+    assert!(slice_text.contains("May-dependence on normal success at the seed, not executable IR or a reachability proof."), "{slice_text}");
+    assert!(slice_text.contains("seed bb3:0 -> raw L1 fallback:"), "{slice_text}");
+    assert!(slice_text.contains("seed bb3:1 -> bb3:term (folded"), "{slice_text}");
+}
+
+#[test]
 fn known_callee_keeps_stack_pointer_when_returned_as_data() {
     let mut fixture = Fixture::new("fn @caller() -> () {
 entry:
