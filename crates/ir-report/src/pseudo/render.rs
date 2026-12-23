@@ -727,9 +727,52 @@ impl<'a> PseudoPlan<'a> {
             !call.known && !call.observation.retains_state()
                 && (matches!(self.body.blocks[n].term, Term::Call { .. }) || self.mechanics.tails[n])
         });
-        let rounding = self.rewrites.iter().any(|(&site, rewrite)| {
-            let Site::Inst(b, i) = site else { return false; };
-            !self.dead[index(b)][i] && matches!(rewrite, expr::Rewrite::Rounding(_))
+        let live_rewrite = |pred: &dyn Fn(&expr::Rewrite<'_>) -> bool| {
+            self.rewrites.iter().any(|(&site, rewrite)| {
+                let Site::Inst(b, i) = site else { return false; };
+                if self.dead[index(b)][i] { return false; }
+                let inst = &self.body.blocks[index(b)].insts[i];
+                if let Some(r) = inst.results.first()
+                    && self.folded.contains_key(&r.id)
+                    && self.sat_proofs().is_some_and(|p| p.constants.contains_key(&r.id))
+                {
+                    return false;
+                }
+                pred(rewrite)
+            })
+        };
+        let rounding = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::Rounding(_)));
+        let sse_status = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::SseStatus(_) | expr::Rewrite::SseComplete(_)));
+        let sse_de = live_rewrite(&|rewrite| matches!(
+            rewrite,
+            expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(super::status::SseComplete { status: s, .. })
+                if !matches!(s.denormal, super::status::SseDenormal::None)
+        ));
+        let sse_complete = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::SseComplete(_)));
+        let denormal_f32 = live_rewrite(&|rewrite| matches!(
+            rewrite,
+            expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(super::status::SseComplete { status: s, .. })
+                if matches!(s.denormal, super::status::SseDenormal::One(FpFormat::F32, _) | super::status::SseDenormal::Two(FpFormat::F32, _, _))
+        ));
+        let denormal_f64 = live_rewrite(&|rewrite| matches!(
+            rewrite,
+            expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(super::status::SseComplete { status: s, .. })
+                if matches!(s.denormal, super::status::SseDenormal::One(FpFormat::F64, _) | super::status::SseDenormal::Two(FpFormat::F64, _, _))
+        ));
+        let insert_low8 = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::InsertLow { bits: 8, .. }));
+        let insert_low32 = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::InsertLow { bits: 32, .. }));
+        let status_note = (self.elided_status.elided > 0 || self.opts.verbose && self.elided_status.retained > 0).then(|| {
+            if self.input.isa == "mips" {
+                format!(
+                    "$fcsr sticky writes: {} elided, {} retained; enables, traps and rounding kept.",
+                    self.elided_status.elided, self.elided_status.retained
+                )
+            } else {
+                format!(
+                    "MXCSR sticky writes: {} elided, {} retained; control checks and rounding kept (opaque ABI calls do not observe incoming status).",
+                    self.elided_status.elided, self.elided_status.retained
+                )
+            }
         });
         let fields = !self.opts.verbose && self.addresses.iter().any(|(&site, address)| {
             let (Site::Inst(b, i), &MemoryAddress::Field(..)) = (site, address) else { return false; };
@@ -748,11 +791,19 @@ impl<'a> PseudoPlan<'a> {
             fields.then_some("field_N: inferred hex byte offset N (mN = -N)."),
             elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
             open_abi_call.then_some("The standard ABI does not pass arithmetic flags as arguments to suspected open calls."),
-            self.elided_status.then_some(if self.input.isa == "mips" {
-                "Unobserved $fcsr sticky-status updates elided; enables, traps and rounding kept."
-            } else { "Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status)." }),
+            status_note.as_deref(),
             self.rewrites.values().any(|r| matches!(r, expr::Rewrite::FpStatus(_))).then_some(
                 "fp_complete($fcsr): replace Cause[17:12] with zext6(flags); only if !trap, OR flags into [6:2] and set C[23] if supplied. Other bits unchanged."),
+            sse_status.then_some(if sse_de {
+                "sse_status(f[, de=d]):bv6 = concat(f[0..3], d & (f[4:3]==0), f[4]); default de=0."
+            } else {
+                "sse_status(f):bv6 = concat(f[0..3], 0:bv1, f[4])."
+            }),
+            sse_complete.then_some("sse_complete(m, f[, de=d]):bv32 = m | zext32(sse_status(f[, de=d]))."),
+            denormal_f32.then_some("denormal_f32(a[, b]): subnormal source(s) without NaN operand."),
+            denormal_f64.then_some("denormal_f64(a[, b]): subnormal source(s) without NaN operand."),
+            insert_low8.then_some("insert_low8(x:bv64, v:bv8):bv64 = concat(x[63:8], v)."),
+            insert_low32.then_some("insert_low32(x:bv128, v:bv32):bv128 = concat(x[127:32], v)."),
             self.folded_call_reads.then_some("Redundant call-result captures use the unchanged register in their continuation."),
             rounding.then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
         ];
@@ -999,6 +1050,21 @@ impl<'a> PseudoPlan<'a> {
                 expr::Rewrite::Rounding(capture) => {
                     write!(out, "rm(")?;
                     self.operand_in(out, state, capture, false)?;
+                    write!(out, ")")
+                }
+                expr::Rewrite::SseStatus(status) => self.sse_status_in(out, state, status),
+                expr::Rewrite::SseComplete(complete) => {
+                    write!(out, "sse_complete(")?;
+                    self.operand_in(out, state, complete.base, false)?;
+                    write!(out, ", ")?;
+                    self.sse_status_args_in(out, state, &complete.status)?;
+                    write!(out, ")")
+                }
+                expr::Rewrite::InsertLow { base, value, bits } => {
+                    write!(out, "insert_low{bits}(")?;
+                    self.operand_in(out, state, base, false)?;
+                    write!(out, ", ")?;
+                    self.operand_in(out, state, value, false)?;
                     write!(out, ")")
                 }
             };
@@ -1489,6 +1555,35 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
+    fn sse_status_in(&self, out: &mut impl Write, state: &RenderState, status: &super::status::SseStatus<'_>) -> io::Result<()> {
+        write!(out, "sse_status(")?;
+        self.sse_status_args_in(out, state, status)?;
+        write!(out, ")")
+    }
+
+    fn sse_status_args_in(&self, out: &mut impl Write, state: &RenderState, status: &super::status::SseStatus<'_>) -> io::Result<()> {
+        self.operand_in(out, state, status.flags, false)?;
+        match status.denormal {
+            super::status::SseDenormal::None => Ok(()),
+            super::status::SseDenormal::Other(raw) => {
+                write!(out, ", de=")?;
+                self.operand_in(out, state, raw, false)
+            }
+            super::status::SseDenormal::One(format, a) => {
+                write!(out, ", de=denormal_{}(", fp_format_text(format))?;
+                self.operand_in(out, state, a, false)?;
+                write!(out, ")")
+            }
+            super::status::SseDenormal::Two(format, a, b) => {
+                write!(out, ", de=denormal_{}(", fp_format_text(format))?;
+                self.operand_in(out, state, a, false)?;
+                write!(out, ", ")?;
+                self.operand_in(out, state, b, false)?;
+                write!(out, ")")
+            }
+        }
+    }
+
     fn operands_in(&self, out: &mut impl Write, state: &RenderState, args: &[Operand]) -> io::Result<()> {
         write!(out, "(")?;
         for (i, arg) in args.iter().enumerate() {
@@ -1519,8 +1614,9 @@ impl<'a> PseudoPlan<'a> {
             Site::Inst(b, i) => {
                 let args = &self.body.blocks[index(b)].insts[i].args;
                 if let Some(rewrite) = self.rewrites.get(&site) {
-                    let mut fuel = 8;
-                    for arg in args { started = self.trace_condition(out, state, arg, started, &mut fuel)?; }
+                    let mut fuel = if matches!(rewrite, expr::Rewrite::SseStatus(_) | expr::Rewrite::SseComplete(_)) { 64 } else { 8 };
+                    let mut seen = HashSet::new();
+                    for arg in args { started = self.trace_condition(out, state, arg, started, &mut fuel, &mut seen)?; }
                     for arg in rewrite.operands() {
                         started = visit(out, state, resolve_alias(&self.aliases, arg), started)?;
                     }
@@ -1545,7 +1641,8 @@ impl<'a> PseudoPlan<'a> {
                 } else {
                     for arg in &self.rendered[index(b)] { started = visit(out, state, arg, started)?; }
                     if let Term::BranchIf { cond, .. } = &self.body.blocks[index(b)].term {
-                        started = self.trace_condition(out, state, cond, started, &mut 32)?;
+                        let mut seen = HashSet::new();
+                        started = self.trace_condition(out, state, cond, started, &mut 32, &mut seen)?;
                     }
                 }
             }
@@ -1553,12 +1650,13 @@ impl<'a> PseudoPlan<'a> {
         self.trace_provenance(out, state, site, started)
     }
 
-    fn trace_condition(&self, out: &mut impl Write, state: &mut RenderState, cond: &Operand, mut started: bool, fuel: &mut u8) -> io::Result<bool> {
+    fn trace_condition(&self, out: &mut impl Write, state: &mut RenderState, cond: &Operand, mut started: bool, fuel: &mut u8, seen: &mut HashSet<Site>) -> io::Result<bool> {
         if *fuel != 0 && let Some(Def { inst, site: site @ Site::Inst(b, i), .. }) = self.values.def(cond)
             && self.dead[index(b)][i]
+            && seen.insert(site)
         {
             *fuel -= 1;
-            for arg in &inst.args { started = self.trace_condition(out, state, arg, started, fuel)?; }
+            for arg in &inst.args { started = self.trace_condition(out, state, arg, started, fuel, seen)?; }
             started = self.trace_provenance(out, state, site, started)?;
         }
         Ok(started)

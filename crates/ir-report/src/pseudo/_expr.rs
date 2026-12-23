@@ -1,4 +1,4 @@
-use super::super::status::FpUpdate;
+use super::super::status::{FpUpdate, SseComplete, SseDenormal, SseStatus};
 use super::super::facts::{Def, Values};
 use ir_core::ast::*;
 
@@ -11,6 +11,9 @@ pub(in crate::pseudo) enum Rewrite<'a> {
     Literal(Bits),
     Rounding(&'a Operand),
     FpStatus(FpUpdate<'a>),
+    SseStatus(SseStatus<'a>),
+    SseComplete(SseComplete<'a>),
+    InsertLow { base: &'a Operand, value: &'a Operand, bits: u16 },
     EntryStack(i64),
 }
 
@@ -21,10 +24,43 @@ impl<'a> Rewrite<'a> {
             | Self::Extend { base, .. } | Self::Offset { base, .. }
             | Self::BorrowMask { condition: base, .. } => [Some(*base), None, None, None],
             Self::EntryStack(_) | Self::Literal(_) => [None; 4],
+            Self::InsertLow { base, value, .. } => [Some(*base), Some(*value), None, None],
             Self::FpStatus(u) => [Some(u.base), Some(u.flags), Some(u.trap), u.condition],
+            Self::SseStatus(s) => match s.denormal {
+                SseDenormal::None => [Some(s.flags), None, None, None],
+                SseDenormal::One(_, a) | SseDenormal::Other(a) => [Some(s.flags), Some(a), None, None],
+                SseDenormal::Two(_, a, b) => [Some(s.flags), Some(a), Some(b), None],
+            },
+            Self::SseComplete(c) => match c.status.denormal {
+                SseDenormal::None => [Some(c.base), Some(c.status.flags), None, None],
+                SseDenormal::One(_, a) | SseDenormal::Other(a) => [Some(c.base), Some(c.status.flags), Some(a), None],
+                SseDenormal::Two(_, a, b) => [Some(c.base), Some(c.status.flags), Some(a), Some(b)],
+            },
         };
         operands.into_iter().flatten()
     }
+}
+
+/// Exact low-part preserving insertion into `bv64` (low 8 bits) or `bv128` (low 32 bits).
+/// Never matches zero-extending `Op::ZExt` or upper-clearing vector moves.
+pub(super) fn insert_low<'a>(values: &Values<'a>, root: &'a Inst) -> Option<Rewrite<'a>> {
+    let (Op::Concat, [high, low], [out]) = (&root.op, root.args.as_slice(), root.results.as_slice()) else {
+        return None;
+    };
+    let (low_bits, hi_bits) = match (out.width.bits(), values.width(low).bits()) {
+        (64, 8) => (8u16, 56u16),
+        (128, 32) => (32u16, 96u16),
+        _ => return None,
+    };
+    let def = values.def(high)?;
+    let [base] = def.inst.args.as_slice() else { return None; };
+    if def.lane != 0
+        || values.width(base) != out.width
+        || !matches!(def.inst.op, Op::Extract { lo, width } if lo == low_bits && width.bits() == hi_bits)
+    {
+        return None;
+    }
+    Some(Rewrite::InsertLow { base, value: low, bits: low_bits })
 }
 
 fn zero(values: &Values<'_>, arg: &Operand) -> bool {

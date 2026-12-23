@@ -65,7 +65,7 @@ NON_CALL_OPS = (
     r'|(?:rm|sse_status|sse_complete|insert_low8|insert_low32|fp_complete)\()'
 )
 STACK_PREP = r'(?:(?:entry_)?(?:rsp|esp)(?::bv(?:32|64))?\s*=\s*[^;\n]+;\s*)'
-CALL_TARGET = r'(?!' + NON_CALL_OPS + r')(?:STRING|0x[0-9a-fA-F]+|[^\s(;]+)\('
+CALL_TARGET = r'(?!' + NON_CALL_OPS + r')(?:STRING|0x[0-9a-fA-F]+|[A-Za-z_%][^\s(;]*)\('
 CALL_LHS = re.compile(
     r'^\s*(?!//)(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+)?'
     r'(?:\(([^)]+)\)|([A-Za-z0-9_$,]+))\s*=\s*' + CALL_TARGET,
@@ -73,13 +73,35 @@ CALL_LHS = re.compile(
 )
 FP_POLICY = re.compile(r'\[[^\]]*\bdaz=[^\]]*\]')
 STICKY_CONCAT6 = re.compile(r'\bconcat<bv6>')
-RETAINED_PUSH = re.compile(
-    r'^\s*(?:\*\(bv(?:32|64)\*\)\([^\n;]*(?:\b(?:entry_)?(?:rsp|esp)\b|%\d+)[^\n;]*\)\s*=\s*0x[0-9a-fA-F]+[^\n;]*;\s*\n'
-    r'(?:\s*[^\n;]+;\s*\n){0,8}\s*rip(?::bv64)?\s*=\s*[^\n;]+;\s*\n'
-    r'(?:\s*[^\n;]+;\s*\n){0,2}\s*(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+|(?:\([^)]+\)|[A-Za-z0-9_$,]+)\s*=\s*)?' + CALL_TARGET
-    + r'|push_return(?:32|64)\b)',
-    re.M,
+PUSH_STORE = re.compile(
+    r'^\s*\*\(bv(?:32|64)\*\)\([^\n;]*(?:\b(?:entry_)?(?:rsp|esp)\b|%\d+)[^\n;]*\)\s*=\s*0x[0-9a-fA-F]+[^\n;]*;\s*$'
 )
+PUSH_SUMMARY = re.compile(r'\bpush_return(?:32|64)\b')
+RIP_WRITE = re.compile(r'^\s*rip(?::bv64)?\s*=\s*[^\n;]+;\s*$')
+CALL_LINE = re.compile(
+    r'^\s*(?:' + STACK_PREP + r')*(?:return\s+tail_call\s+|(?:\([^)]+\)|[A-Za-z0-9_$,]+)\s*=\s*)?' + CALL_TARGET
+)
+SIMPLE_STMT = re.compile(r'^\s*[^\n;]+;\s*$')
+
+
+def _count_retained_pushes(code):
+    count = len(PUSH_SUMMARY.findall(code))
+    lines = code.splitlines()
+    for i, line in enumerate(lines):
+        if not PUSH_STORE.match(line):
+            continue
+        for j in range(i + 1, min(len(lines), i + 10)):
+            if RIP_WRITE.match(lines[j]):
+                for k in range(j + 1, min(len(lines), j + 4)):
+                    if CALL_LINE.match(lines[k]):
+                        count += 1
+                        break
+                    if not SIMPLE_STMT.match(lines[k]) or lines[k].lstrip().startswith('trap_exit') or PUSH_STORE.match(lines[k]):
+                        break
+                break
+            if not SIMPLE_STMT.match(lines[j]) or lines[j].lstrip().startswith('trap_exit') or PUSH_STORE.match(lines[j]):
+                break
+    return count
 DISPLAY_SUMMARY = re.compile(
     r'\b(?:sse_status|sse_complete|insert_low8|insert_low32|fp_complete)\s*\(|\bcommit\s*\{'
 )
@@ -125,7 +147,7 @@ def extended_metrics(text):
         'repeated_call_lhs': repeated_lhs,
         'fp_policy_brackets': len(FP_POLICY.findall(code)),
         'sticky_concat6': len(STICKY_CONCAT6.findall(code)),
-        'retained_call_pushes': len(RETAINED_PUSH.findall(code)),
+        'retained_call_pushes': _count_retained_pushes(code),
         'display_summaries': len(DISPLAY_SUMMARY.findall(code)),
     }
 

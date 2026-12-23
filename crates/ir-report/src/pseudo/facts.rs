@@ -1725,6 +1725,12 @@ fn current_status_base(input: &Input<'_>, body: &Function, cfg: &Cfg, values: &V
     current_control(input, body, cfg, values, model, root, (n, i), u64::from(u32::MAX) & !model.sticky)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ElidedStatus {
+    pub elided: usize,
+    pub retained: usize,
+}
+
 /// Elide only sticky updates that leave the current control word intact.
 /// A full-word save, status projection, or observed host call keeps the chain.
 #[allow(clippy::too_many_arguments, reason = "borrowed CFG, ABI and rendering facts")]
@@ -1733,21 +1739,26 @@ pub(super) fn elide_status<'a>(
     dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], guard_controls: &[Option<&'a Operand>],
     observes: impl Fn(usize, RegId) -> bool,
     tails: &[bool], omitted: &[bool], observes_return: bool,
-) -> (HashMap<ValueId, &'a Operand>, bool) {
+) -> (HashMap<ValueId, &'a Operand>, ElidedStatus) {
     let mut aliases = HashMap::new();
     if !abi_elisions(input) || input.discovery.is_declared(entry) {
-        return (aliases, false);
+        return (aliases, ElidedStatus::default());
     }
-    let Some(model) = StatusRegisterModel::fp(input) else { return (aliases, false); };
+    let Some(model) = StatusRegisterModel::fp(input) else { return (aliases, ElidedStatus::default()); };
     let reg = model.reg;
     let mut updates = HashMap::new();
+    let mut unelidable_retained = 0usize;
     let observes_status = |inst: &Inst| observes_snapshot(input, values, inst);
     let mut candidates = HashMap::new();
     for (n, b) in body.blocks.iter().enumerate() {
         for (i, inst) in b.insts.iter().enumerate() {
             if dead[n][i] || inst.op != Op::WriteReg(reg, Width::B32) { continue; }
             let mut arg = &inst.args[0];
-            if model.sticky_parts(values, arg).is_none() || !current_status_base(input, body, cfg, values, model, (n, i)) { continue; }
+            if model.sticky_parts(values, arg).is_none() { continue; }
+            if !current_status_base(input, body, cfg, values, model, (n, i)) {
+                unelidable_retained += 1;
+                continue;
+            }
             updates.insert((n, i), arg);
             while let Some((base, _)) = model.sticky_parts(values, arg) {
                 let def = values.def(arg).expect("sticky update has a definition");
@@ -1756,7 +1767,7 @@ pub(super) fn elide_status<'a>(
             }
         }
     }
-    if updates.is_empty() { return (aliases, false); }
+    if updates.is_empty() { return (aliases, ElidedStatus { elided: 0, retained: unelidable_retained }); }
 
     let mut work = Vec::new();
     for (n, b) in body.blocks.iter().enumerate() {
@@ -1816,11 +1827,13 @@ pub(super) fn elide_status<'a>(
         }
         if work.is_empty() { break; }
     }
-    let mut elided = false;
+    let mut stats = ElidedStatus { elided: 0, retained: unelidable_retained };
     for (n, i) in updates.into_keys() {
         if !kept.contains(&(n, i)) {
             dead[n][i] = true;
-            elided = true;
+            stats.elided += 1;
+        } else {
+            stats.retained += 1;
         }
     }
     for (id, (base, site)) in candidates {
@@ -1831,7 +1844,7 @@ pub(super) fn elide_status<'a>(
             dead[index(block)][i] = true;
         }
     }
-    (aliases, elided)
+    (aliases, stats)
 }
 
 /// A read's exact reaching register value through a single-predecessor chain.

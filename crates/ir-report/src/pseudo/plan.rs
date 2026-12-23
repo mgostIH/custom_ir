@@ -177,7 +177,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) rewrites: HashMap<Site, expr::Rewrite<'a>>,
     pub(super) entry_params: BTreeMap<RegId, Option<Width>>,
     pub(super) entry_aliases: HashMap<RegId, String>,
-    pub(super) elided_status: bool,
+    pub(super) elided_status: super::facts::ElidedStatus,
     pub(super) folded_call_reads: bool,
     pub(super) signature: Signature<'a>,
     pub(super) accesses: HashMap<Site, AccessView<'a>>,
@@ -344,7 +344,7 @@ impl<'a> PseudoPlan<'a> {
             rewrites: HashMap::new(),
             entry_params: BTreeMap::new(),
             entry_aliases: HashMap::new(),
-            elided_status: false,
+            elided_status: super::facts::ElidedStatus::default(),
             folded_call_reads: false,
             signature: Signature::default(),
             accesses: HashMap::new(),
@@ -440,7 +440,7 @@ impl<'a> PseudoPlan<'a> {
                     },
                     &listing.mechanics.tails, &omitted, observations.reads.observes_fp_return(entry));
                 listing.pop_live_edges(edge_starts);
-                if listing.elided_status || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
+                if listing.elided_status.elided > 0 || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
             }
             if abi_elisions(input) {
                 listing.elide_register_writes(&omitted, observations.registers);
@@ -797,7 +797,18 @@ impl<'a> PseudoPlan<'a> {
                 } else if matches!(inst.op, Op::Binary(Binary::LShr | Binary::AShr)) {
                     expr::shift_mask(&self.values, inst)
                 } else if matches!(inst.op, Op::Extract { width: Width::B1, .. } | Op::Binary(Binary::Or) | Op::Unary(Unary::Not)) {
-                    expr::signed_zero(&self.values, inst)
+                    expr::signed_zero(&self.values, inst).or_else(|| {
+                        (!self.opts.verbose && inst.op == Op::Binary(Binary::Or))
+                            .then(|| StatusRegisterModel::fp(self.input)?.sse_completion(&self.values, inst).map(expr::Rewrite::SseComplete))
+                            .flatten()
+                    })
+                } else if inst.op == Op::Concat {
+                    StatusRegisterModel::fp(self.input)
+                        .and_then(|model| {
+                            (!self.opts.verbose).then(|| model.sse_status(&self.values, inst).map(expr::Rewrite::SseStatus)).flatten()
+                                .or_else(|| model.rounding(&self.values, inst).map(expr::Rewrite::Rounding))
+                        })
+                        .or_else(|| (!self.opts.verbose).then(|| expr::insert_low(&self.values, inst)).flatten())
                 } else if let Some(model) = StatusRegisterModel::fp(self.input) {
                     model.rounding(&self.values, inst).map(expr::Rewrite::Rounding)
                         .or_else(|| model.completion(&self.values, inst).map(expr::Rewrite::FpStatus))
@@ -1018,7 +1029,7 @@ impl<'a> PseudoPlan<'a> {
                     self.folded.insert(result.id, expr::Size::ATOM);
                     continue;
                 }
-                if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_))) { continue; }
+                if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_) | expr::Rewrite::SseComplete(_))) { continue; }
                 let carry = self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. }));
                 if !carry && (inst.results.len() != 1 || !(param.is_some() || inst.op.is_total_pure())) {
                     continue;
@@ -1595,7 +1606,7 @@ impl<'a> PseudoPlan<'a> {
                     }
                 } else if let Some(binding) = inst.results.first().filter(|r| self.folded.contains_key(&r.id)) {
                     FoldedInto(self.uses[&binding.id].0)
-                } else if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_))) {
+                } else if matches!(self.rewrites.get(&site), Some(expr::Rewrite::FpStatus(_) | expr::Rewrite::SseComplete(_))) {
                     Summarized(SummaryKind::FpStatusUpdate)
                 } else { Printed };
                 let verbatim = self.opts.strict && !(self.opts.infix && matches!(inst.op, Op::Binary(_)))

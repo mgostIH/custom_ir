@@ -4252,7 +4252,7 @@ done:
 }}", if before { commit } else { "" }, if before { "" } else { commit }));
         let text = fixture.show(false);
         assert!(text.contains("require_default_mxcsr("), "{text}");
-        assert_eq!(text.contains("Unobserved MXCSR sticky-status updates elided"), !observed, "{text}");
+        assert_eq!(text.contains("MXCSR sticky writes: 1 elided, 0 retained"), !observed, "{text}");
         assert_eq!(text.contains("mxcsr = "), observed, "{text}");
         assert!(fixture.show(true).contains("write_reg[mxcsr, bv32]"));
     }
@@ -4351,7 +4351,7 @@ entry:
 }}")).unwrap());
         let text = fixture.show(false);
         assert_eq!(text.contains("reader(mxcsr = (%1 | zext32(%0)))"), observed, "{text}");
-        assert_eq!(text.contains("Unobserved MXCSR sticky-status updates elided"), !observed, "{text}");
+        assert_eq!(text.contains("MXCSR sticky writes: 1 elided, 0 retained"), !observed, "{text}");
     }
 }
 
@@ -4389,7 +4389,7 @@ entry:
     trap_exit[fp_control_state]
 }").show(false);
     assert!(text.contains("mxcsr = ") && text.contains("trap_exit[fp_control_state]"), "{text}");
-    assert!(!text.contains("sticky-status updates elided"), "{text}");
+    assert!(!text.contains("MXCSR sticky writes:"), "{text}");
 }
 
 #[test]
@@ -4411,7 +4411,7 @@ entry:
 }").unwrap());
     let text = fixture.show(false);
     assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr = "), "{text}");
-    assert!(!text.contains("sticky-status updates elided"), "{text}");
+    assert!(!text.contains("MXCSR sticky writes:"), "{text}");
 }
 
 #[test]
@@ -4669,8 +4669,114 @@ entry:
     write_reg[23, bv32] %merged
     ret %merged
 }").show(false);
-    assert!(text.contains("sticky-status updates elided") && text.contains("| 0x1:bv32")
+    assert!(text.contains("MXCSR sticky writes: 1 elided, 0 retained") && text.contains("| 0x1:bv32")
         && !text.contains("mxcsr = "), "{text}");
+}
+
+#[test]
+fn sse_status_and_sse_complete_match_exact_x86_pack_and_reject_bad_shapes() {
+    let pack = |bit0: u16, bit1: u16, de_expr: &str, de_setup: &str, second_flags: &str| {
+        format!("fn @sse(%m: bv32, %f: bv5, %g: bv5, %a: bv32, %b: bv32, %raw: bv1) -> bv32 {{
+entry:
+    {de_setup}
+    %f0: bv1 = extract[{bit0}, bv1] %f
+    %f1: bv1 = extract[{bit1}, bv1] %f
+    %f2: bv1 = extract[2, bv1] %f
+    %f3: bv1 = extract[3, bv1] %f
+    %f4: bv1 = extract[4, bv1] {second_flags}
+    %s2: bv2 = concat %f0, %f1
+    %s3: bv3 = concat %s2, %f2
+    %s4: bv4 = concat %s3, %f3
+    %s5: bv5 = concat %s4, {de_expr}
+    %s6: bv6 = concat %s5, %f4
+    %w: bv32 = zext[bv32] %s6
+    %out: bv32 = or %m, %w
+    ret %out
+}}")
+    };
+    let plain = Fixture::new(&pack(0, 1, "0:bv1", "", "%f"));
+    let text = plain.show(false);
+    assert!(text.contains("sse_complete(%0, %1)"), "{text}");
+    assert!(text.contains("sse_status(f):bv6 = concat(f[0..3], 0:bv1, f[4])."), "{text}");
+    assert!(!text.contains("concat<bv6>"), "{text}");
+    let strict_text = plain.show(true);
+    assert!(strict_text.contains("concat ") && !strict_text.contains("sse_complete(") && !strict_text.contains("sse_status("), "{strict_text}");
+
+    let gated_setup = "%hi: bv2 = extract[3, bv2] %f\n    %neither: bv1 = eq %hi, 0:bv2\n    %de: bv1 = and %raw, %neither";
+    let other_text = Fixture::new(&pack(0, 1, "%de", gated_setup, "%f")).show(false);
+    assert!(other_text.contains("sse_complete(%0, %1, de=%5)"), "{other_text}");
+    assert!(other_text.contains("default de=0."), "{other_text}");
+
+    let one_setup = "%mag: bv32 = and %a, 0x7fffffff:bv32\n    %off: bv32 = sub %mag, 1:bv32\n    %sub: bv1 = ule %off, 0x7ffffe:bv32\n    %hi: bv2 = extract[3, bv2] %f\n    %neither: bv1 = eq %hi, 0:bv2\n    %de: bv1 = and %sub, %neither";
+    let one_text = Fixture::new(&pack(0, 1, "%de", one_setup, "%f")).show(false);
+    assert!(one_text.contains("sse_complete(%0, %1, de=denormal_f32(%3))"), "{one_text}");
+    assert!(one_text.contains("denormal_f32(a[, b]): subnormal source(s) without NaN operand."), "{one_text}");
+
+    let two_setup = "%rmag: bv32 = and %a, 0x7fffffff:bv32\n    %lmag: bv32 = and %b, 0x7fffffff:bv32\n    %roff: bv32 = sub %rmag, 1:bv32\n    %loff: bv32 = sub %lmag, 1:bv32\n    %rsub: bv1 = ule %roff, 0x7ffffe:bv32\n    %lsub: bv1 = ule %loff, 0x7ffffe:bv32\n    %rnot: bv1 = ule %rmag, 0x7f800000:bv32\n    %lnot: bv1 = ule %lmag, 0x7f800000:bv32\n    %rde: bv1 = and %rsub, %lnot\n    %lde: bv1 = and %lsub, %rnot\n    %den: bv1 = or %rde, %lde\n    %hi: bv2 = extract[3, bv2] %f\n    %neither: bv1 = eq %hi, 0:bv2\n    %de: bv1 = and %den, %neither";
+    let two_text = Fixture::new(&pack(0, 1, "%de", two_setup, "%f")).show(false);
+    assert!(two_text.contains("sse_complete(%0, %1, de=denormal_f32(%3, %4))"), "{two_text}");
+
+    let bad_f64_pack = "fn @sse64(%m: bv32, %f: bv5, %a: bv64) -> bv32 {
+entry:
+    %mag: bv64 = and %a, 0x7fffffffffffffff:bv64
+    %off: bv64 = sub %mag, 1:bv64
+    %sub: bv1 = ule %off, 0xffffffffffffe:bv64
+    %hi: bv2 = extract[3, bv2] %f
+    %neither: bv1 = eq %hi, 0:bv2
+    %de: bv1 = and %sub, %neither
+    %f0: bv1 = extract[0, bv1] %f
+    %f1: bv1 = extract[1, bv1] %f
+    %f2: bv1 = extract[2, bv1] %f
+    %f3: bv1 = extract[3, bv1] %f
+    %f4: bv1 = extract[4, bv1] %f
+    %s2: bv2 = concat %f0, %f1
+    %s3: bv3 = concat %s2, %f2
+    %s4: bv4 = concat %s3, %f3
+    %s5: bv5 = concat %s4, %de
+    %s6: bv6 = concat %s5, %f4
+    %w: bv32 = zext[bv32] %s6
+    %out: bv32 = or %m, %w
+    ret %out
+}";
+    let f64_text = Fixture::new(bad_f64_pack).show(false);
+    assert!(f64_text.contains("sse_complete(%0, %1, de=denormal_f64(%2))"), "{f64_text}");
+
+    for bad in [
+        pack(1, 0, "0:bv1", "", "%f"),
+        pack(0, 1, "%raw", "", "%f"),
+        pack(0, 1, "0:bv1", "", "%g"),
+    ] {
+        let text = Fixture::new(&bad).show(false);
+        assert!(!text.contains("sse_status(") && !text.contains("sse_complete("), "{text}");
+    }
+}
+
+#[test]
+fn insert_low_rewrites_only_exact_preserving_concats() {
+    let text = Fixture::new("fn @ins(%old64: bv64, %low8: bv8, %old128: bv128, %low32: bv32) -> (bv64, bv128, bv64) {
+entry:
+    %hi56: bv56 = extract[8, bv56] %old64
+    %out64: bv64 = concat %hi56, %low8
+    %hi96: bv96 = extract[32, bv96] %old128
+    %out128: bv128 = concat %hi96, %low32
+    %zero64: bv64 = zext[bv64] %low32
+    ret %out64, %out128, %zero64
+}").show(false);
+    assert!(text.contains("insert_low8(%0, %1)"), "{text}");
+    assert!(text.contains("insert_low32(%2, %3)"), "{text}");
+    assert!(text.contains("zext64(%3)"), "{text}");
+    assert!(text.contains("insert_low8(x:bv64, v:bv8):bv64 = concat(x[63:8], v)."), "{text}");
+    assert!(text.contains("insert_low32(x:bv128, v:bv32):bv128 = concat(x[127:32], v)."), "{text}");
+
+    let wrong = Fixture::new("fn @bad(%old64: bv64, %low16: bv16, %low8: bv8) -> (bv64, bv64) {
+entry:
+    %hi48: bv48 = extract[16, bv48] %old64
+    %out16: bv64 = concat %hi48, %low16
+    %lo56: bv56 = extract[0, bv56] %old64
+    %out_lo: bv64 = concat %lo56, %low8
+    ret %out16, %out_lo
+}").show(false);
+    assert!(!wrong.contains("insert_low"), "{wrong}");
 }
 
 #[test]
