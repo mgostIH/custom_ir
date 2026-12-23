@@ -1500,8 +1500,8 @@ impl<'a> PseudoPlan<'a> {
     }
 
     fn readonly_string(&self, addr: u64) -> Option<&str> {
-        if self.input.discovery.admitted_windows(self.entry).iter().any(|&(base, len)| {
-            addr >= base.pc && addr < base.pc.saturating_add(len)
+        if self.input.discovery.admitted_windows(self.entry).iter().any(|&(start, last)| {
+            addr >= start.pc && addr <= last
         }) || self.input.functions.contains_key(&Address { context: self.entry.context, pc: addr }) {
             return None;
         }
