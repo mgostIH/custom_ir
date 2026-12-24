@@ -135,16 +135,20 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
         &["eof", "json", "parse"],
     );
 
-    let non_utf8_patch = dir.join("nonutf8.json");
     let target_tag = ir_workbench::workspace::patches::format_target_tag(arch_common::MachineTarget::X86_SYSV);
     let zero_rev = "0".repeat(64);
-    let mut non_utf8_bytes = format!(
-        r#"{{"format_version":1,"base_sha1":"{}","target":"{target_tag}","static_base":"0x0","revision_id":"{zero_rev}","edits":[{{"addr":"0x401000","original_hex":"90","replacement_hex":"91","label":""#,
-        "0".repeat(40)
-    )
-    .into_bytes();
-    non_utf8_bytes.push(0xff);
-    non_utf8_bytes.extend_from_slice(br#""}]}"#);
+    let non_utf8_patch = dir.join("nonutf8.json");
+    assert!(
+        bin().args(["patch", "init", "--file"]).arg(&non_utf8_patch).args(["--elf"]).arg(&valid_elf).args(["--name", "UTF8_MARK"]).status().expect("patch init").success(),
+        "valid base patch init must succeed"
+    );
+    assert!(
+        bin().args(["patch", "show", "--file"]).arg(&non_utf8_patch).status().expect("patch show valid").success(),
+        "valid patch show must succeed before byte flip"
+    );
+    let mut non_utf8_bytes = std::fs::read(&non_utf8_patch).expect("read valid patch");
+    let mark_pos = non_utf8_bytes.windows(b"UTF8_MARK".len()).position(|w| w == b"UTF8_MARK").expect("marker in valid patch");
+    non_utf8_bytes[mark_pos] = 0xff;
     std::fs::write(&non_utf8_patch, non_utf8_bytes).expect("write");
     assert_clean_failure_after_path(
         { let mut c = bin(); c.args(["patch", "show", "--file"]).arg(&non_utf8_patch); c },
@@ -208,14 +212,27 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
         );
     }
 
-    // 4. Corrupt, truncated, and non-UTF8 Overlay v2 files (overlay search reads and parses).
-    let bad_ov = dir.join("bad_overlay.json");
-    let mut bad_ov_bytes = format!(
-        r#"{{"overlay_version":2,"revision":0,"image_sha1":"{elf_sha}","functions":{{"0x1000":{{"name":""#
-    )
-    .into_bytes();
-    bad_ov_bytes.push(0xff);
-    bad_ov_bytes.extend_from_slice(br#""}}}}}"#);
+    // 4. Corrupt, truncated, and non-UTF8 Overlay v2 files (isolated dirs so overlay ownership stays distinct).
+    let bad_ov_dir = dir.join("ov_utf8");
+    std::fs::create_dir_all(&bad_ov_dir).expect("mkdir ov_utf8");
+    let bad_ov = bad_ov_dir.join("bad_overlay.json");
+    let ov_batch = bad_ov_dir.join("bad_ov_batch.json");
+    std::fs::write(&bad_ov, format!(r#"{{"overlay_version":2,"revision":0,"image_sha1":"{elf_sha}"}}"#)).expect("write ov");
+    std::fs::write(
+        &ov_batch,
+        r#"{"format_version":1,"ops":[{"op":"set-enum","name":"Mode","def":{"width":32,"members":{"0":{"value":"UTF8_OV_MARK","provenance":"analyst"}}}}]}"#,
+    ).expect("write batch");
+    assert!(
+        bin().args(["overlay", "apply-batch", "--batch"]).arg(&ov_batch).arg("--overlay").arg(&bad_ov).args(["--image-sha1", &elf_sha]).status().expect("apply").success(),
+        "valid overlay apply-batch must succeed"
+    );
+    assert!(
+        bin().args(["overlay", "search", "--overlay"]).arg(&bad_ov).status().expect("search valid").success(),
+        "valid overlay search must succeed before byte flip"
+    );
+    let mut bad_ov_bytes = std::fs::read(&bad_ov).expect("read valid overlay");
+    let ov_mark = bad_ov_bytes.windows(b"UTF8_OV_MARK".len()).position(|w| w == b"UTF8_OV_MARK").expect("marker in valid overlay");
+    bad_ov_bytes[ov_mark] = 0xff;
     std::fs::write(&bad_ov, bad_ov_bytes).expect("write");
     assert_clean_failure_after_path(
         { let mut c = bin(); c.args(["overlay", "search", "--overlay"]).arg(&bad_ov); c },

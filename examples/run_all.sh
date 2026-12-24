@@ -389,30 +389,28 @@ def owns_port(pid, port):
 
 qemu = None
 port = None
-for _ in range(5):
-    cand = free_port()
-    p = subprocess.Popen(["qemu-x86_64", "-g", str(cand), elf_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    ready = False
-    try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if p.poll() is not None:
-                break
-            if owns_port(p.pid, cand):
-                ready = True
-                break
-            time.sleep(0.01)
-    finally:
-        if not ready:
-            p.kill()
-            p.wait()
-    if ready:
-        qemu, port = p, cand
-        break
-assert qemu is not None, "failed starting qemu-x86_64 with owned GDB port"
-
 env = {**os.environ, "CUSTOM_IR_GDB_ADAPTER": gdb_adapter}
 try:
+    for _ in range(5):
+        cand = free_port()
+        qemu = subprocess.Popen(["qemu-x86_64", "-g", str(cand), elf_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ready = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if qemu.poll() is not None:
+                break
+            if owns_port(qemu.pid, cand):
+                ready = True
+                port = cand
+                break
+            time.sleep(0.01)
+        if ready:
+            break
+        qemu.kill()
+        qemu.wait()
+        qemu = None
+    assert qemu is not None and port is not None, "failed starting qemu-x86_64 with owned GDB port"
+
     mcp = None
     try:
         mcp = subprocess.Popen(
@@ -479,8 +477,9 @@ try:
                     mcp.kill()
                     mcp.wait()
 finally:
-    qemu.kill()
-    qemu.wait()
+    if qemu is not None:
+        qemu.kill()
+        qemu.wait()
 
 assert hashlib.sha1(open(elf_path, "rb").read()).hexdigest() == orig_sha1, "input ELF modified!"
 print("  demo07 OK: patch CLI + compare + MCP + live QEMU apply_revision/revert rev=", cli_rev_id[:12])
