@@ -3,7 +3,7 @@ use crate::{
     build::{Builder, Val, lit},
     scalar::integer,
     vector::{
-        VectorDesc, XMM_WIDTH, YMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
+        VectorDesc, XMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
         read_narrow_or_xmm, read_src, upper, write_dst,
     },
 };
@@ -663,13 +663,6 @@ pub(super) fn lift_packed_conversion_desc(
     let src_bits = lane_width.bits() * count;
     let source = if src_bits == desc.width().bits() {
         read_src(b, i, desc.unary_src_index(), desc)?
-    } else if src_bits == YMM_WIDTH.bits() {
-        let src_desc = if desc.is_vex() {
-            VectorDesc::vex256(desc.aligned_mem)
-        } else {
-            return Err("legacy 128-bit conversion cannot read 256-bit source".into());
-        };
-        read_src(b, i, desc.unary_src_index(), src_desc)?
     } else {
         read_narrow_or_xmm(
             b,

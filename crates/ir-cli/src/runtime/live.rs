@@ -450,8 +450,8 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         return Ok(DiffRun { arch: machine.contract().target, report });
     }
     machine.remove(id).map_err(runtime_error)?;
-    // Capability-gate ymm0h..15h so non-AVX kernels or older v8 peers are never
-    // sent unsolicited high-register queries.
+    // Probe RegId(48) once before extending the query with the full ymm0h..15h bank
+    // so non-AVX kernels or older v8 peers fail the probe cleanly.
     let has_ymmh = machine
         .snapshot(&StateQuery { regs: vec![RegId(48)], mem_spans: Vec::new() })
         .is_ok_and(|ps| ps.regs.contains_key(&RegId(48)));

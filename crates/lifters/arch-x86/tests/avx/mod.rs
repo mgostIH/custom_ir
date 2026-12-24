@@ -844,6 +844,7 @@ pub(super) fn run_avx_differential(dir: &Path) -> Result<(), String> {
         ("vmovntdq", "ymmword ptr [r15+16], ymm3"),
         ("vmovntps", "ymmword ptr [r15+16], ymm4"),
         ("vmovntpd", "ymmword ptr [r15+16], ymm5"),
+        ("vmovntdqa", "ymm6, ymmword ptr [r15+16]"),
     ] {
         let mut input = [0u8; 8 + STATE];
         put(&mut input, 8 + 15 * 8, SANDBOX);

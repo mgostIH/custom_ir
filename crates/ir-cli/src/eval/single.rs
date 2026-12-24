@@ -238,8 +238,13 @@ fn apply_registers(
     opts: &SingleOptions,
     used: &mut BTreeSet<RegId>,
 ) -> Result<(), String> {
+    let mut rflags_seen = false;
     for (name, value) in &opts.regs {
         if guest.x86() && name.eq_ignore_ascii_case("rflags") {
+            if rflags_seen {
+                return Err("duplicate --reg rflags".into());
+            }
+            rflags_seen = true;
             let flags = match value {
                 Literal::Text(text) => Bits::parse(ir_core::ast::Width::B64, text)?.low_u64(),
                 Literal::Number(word) => *word,

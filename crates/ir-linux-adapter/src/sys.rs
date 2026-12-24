@@ -329,30 +329,46 @@ impl Tracee {
     pub fn xstate(&self) -> io::Result<Option<Vec<u8>>> {
         // Linux <linux/elf.h>: NT_X86_XSTATE = 0x202.
         const NT_X86_XSTATE: usize = 0x202;
-        // Standard non-compacted x86-64 XSAVE buffer covers FXSAVE (512B),
-        // header (64B), YMM_Hi128 (256B), and room for larger enabled states.
-        let mut buf = vec![0u8; 4096];
-        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        // SAFETY: GETREGSET writes at most iov.iov_len bytes into buf and updates
-        // iov.iov_len to the exact kernel-written length.
-        let res = unsafe {
-            ptrace(
-                libc::PTRACE_GETREGSET,
-                self.pid,
-                NT_X86_XSTATE as VoidPtr,
-                (&raw mut iov).cast(),
-            )
-        };
-        match res {
-            Ok(_) => {
-                if iov.iov_len < 576 || iov.iov_len > buf.len() {
+        const MAX_XSTATE_BYTES: usize = 1 << 20;
+        // Grow dynamically if a CPU's XSAVE area fills the buffer (e.g. AVX-512/AMX),
+        // so we never truncate extended components before a read-modify-write SETREGSET.
+        let mut cap = 4096usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            // SAFETY: GETREGSET writes at most iov.iov_len bytes into buf and updates
+            // iov.iov_len to the exact kernel-written length.
+            let res = unsafe {
+                ptrace(
+                    libc::PTRACE_GETREGSET,
+                    self.pid,
+                    NT_X86_XSTATE as VoidPtr,
+                    (&raw mut iov).cast(),
+                )
+            };
+            match res {
+                Ok(_) => {
+                    if iov.iov_len < 576 || iov.iov_len > buf.len() {
+                        return Ok(None);
+                    }
+                    if iov.iov_len == buf.len() {
+                        if cap >= MAX_XSTATE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "NT_X86_XSTATE exceeds 1 MiB buffer cap",
+                            ));
+                        }
+                        cap *= 2;
+                        continue;
+                    }
+                    buf.truncate(iov.iov_len);
+                    return Ok(Some(buf));
+                }
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EIO | libc::ENOSYS)) => {
                     return Ok(None);
                 }
-                buf.truncate(iov.iov_len);
-                Ok(Some(buf))
+                Err(err) => return Err(err),
             }
-            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EIO | libc::ENOSYS)) => Ok(None),
-            Err(err) => Err(err),
         }
     }
 
@@ -368,6 +384,12 @@ impl Tracee {
                 NT_X86_XSTATE as VoidPtr,
                 (&raw mut iov).cast(),
             )?;
+        }
+        if iov.iov_len != buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("NT_X86_XSTATE short write: {} of {} bytes", iov.iov_len, buf.len()),
+            ));
         }
         Ok(())
     }

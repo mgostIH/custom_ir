@@ -166,11 +166,17 @@ impl RegLayout {
         let mut offset = 0usize;
         for r in ordered {
             let byte_len = usize::from(r.bitsize).div_ceil(8);
-            let ir_reg = match target.profile().isa() {
+            let mut ir_reg = match target.profile().isa() {
                 Isa::X86_64 => map_x86_name(&r.name),
                 Isa::MipsO32 => map_mips_name(&r.name, r.regnum),
                 Isa::Gba => map_gba_name(&r.name),
             };
+            if target.profile().isa() == Isa::X86_64
+                && let Some(reg @ RegId(32..=63)) = ir_reg
+                && target.bank().width(reg).is_none_or(|w| r.bitsize != w.bits())
+            {
+                ir_reg = None;
+            }
             slots.push(RegSlot {
                 gdb_regnum: r.regnum,
                 offset,
@@ -186,6 +192,15 @@ impl RegLayout {
             slots,
             packet_bytes: offset,
         })
+    }
+
+    fn vector_slot_width_ok(&self, reg: RegId, slot: &RegSlot) -> bool {
+        let Some(width) = self.target.bank().width(reg) else {
+            return false;
+        };
+        self.target.profile().isa() != Isa::X86_64
+            || !matches!(reg.0, 32..=63)
+            || slot.byte_len * 8 == usize::from(width.bits())
     }
 
     pub fn slot_for_ir(&self, reg: RegId) -> Option<&RegSlot> {
@@ -235,7 +250,7 @@ impl RegLayout {
                         }
                     } else if let Some(reg) = slot.ir_reg
                         && let Some(width) = self.target.bank().width(reg)
-                        && (!matches!(reg.0, 32..=63) || slot.byte_len * 8 == usize::from(width.bits()))
+                        && self.vector_slot_width_ok(reg, slot)
                     {
                         regs.insert(reg, decode_bits(slice, width, self.endian, false));
                     }
@@ -262,7 +277,6 @@ impl RegLayout {
                         regs.insert(registers::gba::T, Bits::from_u64(Width::B1, (v >> 5) & 1)); // T
                     } else if let Some(reg) = slot.ir_reg
                         && let Some(width) = self.target.bank().width(reg)
-                        && (!matches!(reg.0, 32..=63) || slot.byte_len * 8 == usize::from(width.bits()))
                     {
                         regs.insert(reg, decode_bits(slice, width, self.endian, false));
                     }
@@ -352,7 +366,7 @@ impl RegLayout {
             }
             return Ok(Some(EncodedSlotWrite { gdb_regnum: slot.gdb_regnum, offset: slot.offset, end, bytes: enc }));
         }
-        let Some(slot) = self.slot_for_ir(reg) else {
+        let Some(slot) = self.slot_for_ir(reg).filter(|slot| self.vector_slot_width_ok(reg, slot)) else {
             return Ok(None);
         };
         let _ = read_cur(raw, slot.offset, slot.byte_len)?;
@@ -416,7 +430,7 @@ impl RegLayout {
             raw[slot.offset..slot.offset + slot.byte_len].copy_from_slice(&enc);
             return Ok(Some((slot.gdb_regnum, enc)));
         }
-        let Some(slot) = self.slot_for_ir(reg) else {
+        let Some(slot) = self.slot_for_ir(reg).filter(|slot| self.vector_slot_width_ok(reg, slot)) else {
             return Ok(None);
         };
         let enc = encode_bits(isa, slot, value, self.endian)?;
@@ -643,6 +657,7 @@ mod tests {
             crate::xml::XmlReg { name: "ymm1h".into(), bitsize: 256, regnum: 3 }, // wrong width: ignored
             crate::xml::XmlReg { name: "ymm2h".into(), bitsize: 128, regnum: 4 },
             crate::xml::XmlReg { name: "ymm3h".into(), bitsize: 128, regnum: 5 },
+            crate::xml::XmlReg { name: "ymm4h".into(), bitsize: 127, regnum: 6 }, // non-exact bitsize: ignored
         ];
         let layout = RegLayout::from_xml(MachineTarget::X86_SYSV, &xml_regs).expect("layout");
         let mut raw = vec![Some(0u8); layout.packet_bytes];
@@ -654,15 +669,21 @@ mod tests {
         // ymm2h has one unavailable 'xx' byte -> omitted, never fabricated as 0
         raw[16 + 16 + 32 + 5] = None;
         // ymm3h truncated off the end -> omitted
+        let mut enc_buf = vec![0u8; layout.packet_bytes];
+        let val128 = Bits::from_le_bytes(Width::new(128).expect("128"), &y0);
+        assert!(layout.encode_single(&mut enc_buf, RegId(49), &val128).expect("encode ymm1h").is_none());
+        assert!(layout.encode_single(&mut enc_buf, RegId(52), &val128).expect("encode ymm4h").is_none());
+        assert!(layout.encode_single_slots_range(&mut raw, RegId(49), &val128).expect("slot ymm1h").is_none());
         raw.truncate(16 + 16 + 32 + 16 + 4);
         let (decoded, _) = layout.decode_slots(&raw).expect("decode partial");
         assert_eq!(
             decoded.get(&RegId(48)).expect("ymm0h present"),
-            &Bits::from_le_bytes(Width::new(128).expect("128"), &y0)
+            &val128
         );
         assert!(!decoded.contains_key(&RegId(49)), "wrong-width ymm1h must not decode");
         assert!(!decoded.contains_key(&RegId(50)), "ymm2h with xx byte must be omitted");
         assert!(!decoded.contains_key(&RegId(51)), "truncated ymm3h must be omitted");
-        assert!(!decoded.contains_key(&RegId(52)), "absent ymm4h must never be fabricated as 0");
+        assert!(!decoded.contains_key(&RegId(52)), "non-exact-bitsize ymm4h must never decode");
+        assert!(!decoded.contains_key(&RegId(53)), "absent ymm5h must never be fabricated as 0");
     }
 }
