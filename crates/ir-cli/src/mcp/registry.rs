@@ -105,12 +105,17 @@ impl ToolSpec {
         self.require(RequiresLiveLinux, live).ok_or_else(|| invalid(TargetBindError::LiveRuntimeRequired.to_string()))
     }
 
-    pub fn live_session(&self, live: Option<LiveImage<'_>>, gba_rom: Option<crate::runtime::GbaLiveImage<'_>>) -> Result<(), InvalidParams> {
+    pub fn live_session(
+        &self,
+        live: Option<LiveImage<'_>>,
+        gba_rom: Option<crate::runtime::GbaLiveImage<'_>>,
+        gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
+    ) -> Result<(), InvalidParams> {
         assert!(self.capabilities.contains(&RequiresLiveRuntime), "{} uses an undeclared startup requirement", self.name);
-        if live.is_some() || gba_rom.is_some() {
+        if live.is_some() || gba_rom.is_some() || gdb_extra.is_some() {
             Ok(())
         } else {
-            Err(invalid("live runtime session requires --elf, --rom, or --real with --allow-live-runtime at startup"))
+            Err(invalid("live runtime session requires --elf, --pe, --n64, --rom, or --real with --allow-live-runtime at startup"))
         }
     }
 }
@@ -240,7 +245,7 @@ mod tests {
         let mut sessions = crate::runtime::session::SessionManager::new();
         let mut call = |name, arguments| {
             let request = json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}});
-            respond(request.to_string().as_bytes(), 1, &mut None, None, None, &mut overlay, None, None, None, &mut sessions, 4096)
+            respond(request.to_string().as_bytes(), 1, &mut None, None, None, &mut overlay, None, None, None, None, &mut sessions, 4096)
                 .expect("JSON-RPC response")
         };
         let no_index = "no active index; use --index at startup";

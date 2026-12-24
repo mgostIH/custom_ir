@@ -1307,3 +1307,76 @@ fn apply_redirect_clears_mixed_native_and_ir_stack_and_checkpoint_restores_both(
     assert_eq!(restored_mem.mem.read_exact(DATA + 8, 8), Ok(0x22u64.to_le_bytes().to_vec()));
     assert_eq!(restored_mem.mem.read_exact(DATA, 8), Ok(0xfaceu64.to_le_bytes().to_vec()));
 }
+
+#[test]
+fn apply_rejects_stale_entry_and_redirect_units_and_checkpoints_modified_spans() {
+    let entry = ENTRY;
+    let target = Coord { context: 0, addr: ENTRY.addr + 0x20 };
+    let prov_for = |coord: Coord, bytes: &[u8]| -> Provenance {
+        let mut map = Provenance::new();
+        map.insert(Site::Term(BlockId(0)), vec![ir_core::provenance::SourceInst { address: coord.into(), bytes: bytes.to_vec().into() }].into());
+        map
+    };
+    let entry_fn = Function {
+        name: "entry".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }],
+    };
+    let target_fn = Function {
+        name: "target".into(),
+        params: vec![],
+        returns: vec![],
+        blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }],
+    };
+    let entry_prov = prov_for(entry, &[0x90, 0xc3]);
+    let target_prov = prov_for(target, &[0xc3]);
+    let loader = |at: Coord| -> Option<IrUnit<'_>> {
+        if at == entry {
+            return Some(IrUnit { provenance: Some(&entry_prov), ..IrUnit::standalone(&entry_fn, &FLAT) });
+        }
+        if at == target {
+            return Some(IrUnit { provenance: Some(&target_prov), ..IrUnit::standalone(&target_fn, &FLAT) });
+        }
+        None
+    };
+
+    let mut seed = initial(entry);
+    seed.mem.insert(entry.addr, vec![0; 0x40], true).expect("writable captured code");
+    let mut m = IrEvalMachine::new(contract(), loader, seed).expect("machine");
+    let clean_cp = m.checkpoint().expect("clean checkpoint");
+
+    // 1. Mutating entry bytes before first execution must prevent loading stale entry IR.
+    m.apply(&StateDelta {
+        mem: vec![(entry.addr, vec![0xeb, 0xfe])],
+        ..StateDelta::default()
+    }).expect("write before load");
+    assert!(matches!(m.run(RunUntil::Exit), Err(RuntimeError::ReadOnlyMemory(_))));
+
+    // 2. Restoring the clean checkpoint clears modified_spans and allows execution again.
+    m.restore(clean_cp).expect("restore clean");
+
+    // 3. Combined redirect + write overlapping the destination unit must fail atomically.
+    let err = m.apply(&StateDelta {
+        regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, target.addr))].into(),
+        mem: vec![(target.addr, vec![0xcc])],
+        ..StateDelta::default()
+    }).expect_err("redirect+write rejected");
+    assert!(matches!(err, RuntimeError::ReadOnlyMemory(_)), "{err:?}");
+    let snap = m.snapshot(&StateQuery { regs: vec![arch_common::registers::x86::RIP], ..Default::default() }).expect("snap");
+    assert_eq!(snap.regs[&arch_common::registers::x86::RIP].low_u64(), entry.addr);
+
+    // 4. Writing destination first, checkpointing, then redirecting must remain rejected after restore.
+    m.apply(&StateDelta {
+        mem: vec![(target.addr, vec![0xcc])],
+        ..StateDelta::default()
+    }).expect("write target");
+    let tainted_cp = m.checkpoint().expect("tainted cp");
+    m.restore(clean_cp).expect("restore clean again");
+    m.restore(tainted_cp).expect("restore tainted");
+    let redir_err = m.apply(&StateDelta {
+        regs: [(arch_common::registers::x86::RIP, Bits::from_u64(Width::B64, target.addr))].into(),
+        ..StateDelta::default()
+    }).expect_err("redirect to tainted unit rejected");
+    assert!(matches!(redir_err, RuntimeError::ReadOnlyMemory(_)), "{redir_err:?}");
+}

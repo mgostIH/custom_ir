@@ -308,7 +308,7 @@ impl LinuxPtraceMachine {
             }
             Stop::Exited(code) => {
                 if !self.exit_verified
-                    && self.attestation.evidence_level == ir_protocol::EvidenceLevel::VerifiedInterval
+                    && self.attestation.evidence_level.allows_attribution()
                 {
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Unverified;
                     self.attestation.detail = Some("tracee exited without PTRACE_EVENT_EXIT verification".into());
@@ -317,7 +317,7 @@ impl LinuxPtraceMachine {
             }
             Stop::Killed(signal) => {
                 if !self.exit_verified
-                    && self.attestation.evidence_level == ir_protocol::EvidenceLevel::VerifiedInterval
+                    && self.attestation.evidence_level.allows_attribution()
                 {
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Unverified;
                     self.attestation.detail = Some("tracee terminated by signal without PTRACE_EVENT_EXIT verification".into());

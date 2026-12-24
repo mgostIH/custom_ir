@@ -16,7 +16,10 @@ use ir_gdb_adapter::{
 };
 use ir_protocol::{
     AbiId, AddrSpan, BinaryFormat, ImageContract, ImageDigest, Isa, MachineTarget, TargetProfile,
-    transport::{CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable},
+    transport::{
+        CAP_ASYNC_INTERRUPT, CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_THREADS, Capabilities,
+        serve_mutable,
+    },
 };
 
 const USAGE: &str = "\
@@ -236,8 +239,10 @@ fn run() -> Result<(), String> {
             close_mode,
         },
     );
-    let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE)
-        .map_err(|e| ir_protocol::RuntimeError::from(e).to_string())?;
+    let caps = Capabilities::from_bits(
+        CAP_OBSERVE | CAP_MUTATE | CAP_HW_WATCHPOINT | CAP_ASYNC_INTERRUPT | CAP_THREADS,
+    )
+    .map_err(|e| ir_protocol::RuntimeError::from(e).to_string())?;
     let reader = BufReader::new(stdin().lock());
     let writer = BufWriter::new(stdout().lock());
     serve_mutable(reader, writer, &mut machine, caps).map_err(|e| e.to_string())

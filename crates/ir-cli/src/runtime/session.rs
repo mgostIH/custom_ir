@@ -15,13 +15,14 @@ use std::{
 use ir_core::ast::RegId;
 use arch_common::MachineTarget;
 use ir_image::{AdmissionPolicy, AdmittedImage, ImageSource, PlacementRequest};
-use ir_runtime::journal::{BranchId, EventJournal, Gap, Sequence, SessionId, SnapshotId, inventory_bytes};
+use ir_runtime::journal::{BranchId, EventJournal, Gap, MutationScope, Sequence, SessionId, SnapshotId, inventory_bytes};
 use ir_workbench::evidence::{SelectionRequest, propose_attributed, select};
 use ir_protocol::{
-    AccessKind, AddrSpan, CheckpointId, Coord, ImageContract, MemSpanQuery,
+    AccessKind, AddrSpan, Bits, CheckpointId, Completeness, Coord, ImageContract, MemSpanQuery,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, Placement, ProbeId, ProbeMode,
     ProbeSpec, Projection, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
-    StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, Completeness, TruncationReason,
+    StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, TruncationReason,
+    validate_thread_id,
 };
 use object::{Object, ObjectSegment};
 use serde::Deserialize;
@@ -61,6 +62,34 @@ fn hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    let raw = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if raw.is_empty() {
+        return Err("hex payload must be non-empty".into());
+    }
+    if !raw.len().is_multiple_of(2) {
+        return Err("hex payload must have an even number of digits".into());
+    }
+    if raw.len() / 2 > MAX_MEM_READ_BYTES as usize {
+        return Err(format!("write length exceeds maximum ({MAX_MEM_READ_BYTES} bytes)"));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit {:?}", pair[0] as char))? as u8;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit {:?}", pair[1] as char))? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
 /// Distinguish fatal transport/protocol errors (must reap process) from
 /// recoverable remote errors (leave the framed session usable).
 fn is_fatal_transport_error(err: &RuntimeError) -> bool {
@@ -96,6 +125,9 @@ struct LiveSession {
     journal: EventJournal,
     retained: usize,
     probes: BTreeSet<u64>,
+    active_thread: Option<String>,
+    thread_epoch: u64,
+    snapshot_threads: BTreeMap<u64, (Option<String>, u64)>,
 }
 
 fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
@@ -176,13 +208,16 @@ impl LiveSession {
         })?;
         let completeness = match run {
             Some((until, report)) if report.reason == StopReason::StepLimit => {
-                // IRPB reports a rolled-back projection batch as StepLimit,
-                // even if the last requested step executed and no rows survived.
-                let reason = if self.backend == Backend::Linux
+                // IRPB reports a rolled-back projection batch or GDB event-queue
+                // exhaustion as StepLimit, even when the requested steps ran.
+                let reason = if matches!(self.backend, Backend::Linux | Backend::Gdb)
                     && (!self.probes.is_empty() || !matches!(until, RunUntil::Steps(n) if n == report.steps)) {
                     TruncationReason::EventLimit
                 } else { TruncationReason::StepLimit };
                 Completeness::Truncated(reason)
+            }
+            Some((_, report)) if report.reason == StopReason::Interrupted => {
+                Completeness::Truncated(TruncationReason::EventLimit)
             }
             _ => Completeness::Complete,
         };
@@ -203,6 +238,34 @@ impl LiveSession {
             e.to_string()
         })?;
         Ok(first)
+    }
+
+    fn sync_thread(&mut self, id: u64, force_bump_if_multithread: bool) -> Result<(), String> {
+        if self.backend != Backend::Gdb || self.process.is_none() {
+            return Ok(());
+        }
+        let res = self.machine(id)?.machine().list_threads();
+        match res {
+            Ok(list) => {
+                let observed = list.iter().find(|t| t.current).map(|t| t.id.clone());
+                if observed != self.active_thread
+                    || (force_bump_if_multithread && (list.len() != 1 || observed.is_none()))
+                {
+                    self.thread_epoch = self.thread_epoch.saturating_add(1);
+                }
+                self.active_thread = observed;
+                Ok(())
+            }
+            Err(e) if is_fatal_transport_error(&e) => {
+                self.poison(format!("transport error querying threads: {e}"));
+                Err(format!("session {id} thread sync failed (terminated): {e}"))
+            }
+            Err(_) => {
+                self.thread_epoch = self.thread_epoch.saturating_add(1);
+                self.active_thread = None;
+                Ok(())
+            }
+        }
     }
 
     fn events_json(&self, first: usize) -> Vec<Value> {
@@ -233,6 +296,7 @@ impl SessionManager {
         &mut self,
         linux: Option<LiveImage<'_>>,
         gba_rom: Option<crate::runtime::GbaLiveImage<'_>>,
+        gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
         request: StartRequest,
     ) -> Result<Value, String> {
         if self.sessions.len() >= MAX_SESSIONS {
@@ -245,7 +309,8 @@ impl SessionManager {
             None if request.gdb_endpoint.is_some() || request.runtime_base.is_some() => Backend::Gdb,
             None if linux.is_some() => Backend::Linux,
             None if gba_rom.is_some() => Backend::Gba,
-            None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
+            None if gdb_extra.is_some() => Backend::Gdb,
+            None => return Err("runtime_session_start requires --elf, --pe, --n64, or --rom/--real with --allow-live-runtime at startup".into()),
             Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux, gba, or gdb")),
         };
         let mut gba_scope = None;
@@ -383,7 +448,7 @@ impl SessionManager {
                     .transpose()?;
                 let max_events = bounded(request.max_events.map(|n| n as u64), 1024, MAX_EVENTS as u64, "max_events")? as usize;
                 let timeout_ms = super::gdb::bounded_gdb_timeout(request.timeout_ms)?;
-                let op_timeout = Duration::from_millis(timeout_ms);
+                let op_timeout = Duration::from_millis(timeout_ms + super::gdb::GDB_INTERRUPT_CUSHION_MS);
                 let deadline = Instant::now() + op_timeout;
                 let (gdb_target, admitted) = if let Some(image) = linux {
                     let bytes = image.target.as_analysis().bytes();
@@ -406,8 +471,27 @@ impl SessionManager {
                     .map_err(|e| e.to_string())?;
                     let target = super::gdb::GdbTarget::from_rom_bytes(gba.path, rom_bytes)?;
                     (target, admitted)
+                } else if let Some(extra) = gdb_extra {
+                    let raw = super::gdb::read_regular_bounded(extra.path)?;
+                    if raw.len() as u64 != extra.len || arch_common::image_sha1(&raw) != extra.sha1 {
+                        return Err(format!("{}: image changed since MCP startup; refusing to attach mismatched image", extra.path.display()));
+                    }
+                    match extra.kind {
+                        super::GdbExtraKind::Pe => {
+                            let admitted = ir_image::admit(ImageSource::Pe(&raw), PlacementRequest::default(), AdmissionPolicy::default())
+                                .map_err(|e| e.to_string())?;
+                            let target = super::gdb::GdbTarget::from_pe_bytes(extra.path, raw)?;
+                            (target, admitted)
+                        }
+                        super::GdbExtraKind::N64 => {
+                            let admitted = ir_image::admit(ImageSource::N64(raw.clone()), PlacementRequest::default(), AdmissionPolicy::default())
+                                .map_err(|e| e.to_string())?;
+                            let target = super::gdb::GdbTarget::from_n64_bytes(extra.path, raw)?;
+                            (target, admitted)
+                        }
+                    }
                 } else {
-                    return Err("GDB session requires --elf or --rom/--real with --allow-live-runtime at startup".into());
+                    return Err("GDB session requires --elf, --pe, --n64, or --rom/--real with --allow-live-runtime at startup".into());
                 };
                 let expected = gdb_target.expected_contract()?;
                 let adapter = locate_named("ir-gdb-adapter", "CUSTOM_IR_GDB_ADAPTER", None)?;
@@ -445,6 +529,17 @@ impl SessionManager {
         )
         .map_err(|e| e.to_string())?;
         self.next_id = id;
+        let initial_thread = if backend == Backend::Gdb {
+            match process.machine().list_threads() {
+                Ok(list) => list.into_iter().find(|t| t.current).map(|t| t.id),
+                Err(e) if is_fatal_transport_error(&e) => {
+                    return Err(format!("session startup thread query failed: {e}"));
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         self.sessions.insert(
             id,
             LiveSession {
@@ -456,6 +551,9 @@ impl SessionManager {
                 journal,
                 retained,
                 probes: BTreeSet::new(),
+                active_thread: initial_thread,
+                thread_epoch: 0,
+                snapshot_threads: BTreeMap::new(),
             },
         );
         let mut resp = json!({
@@ -538,12 +636,21 @@ impl SessionManager {
         session.retain(256 + snap.regs.len() * 256 + snap.mem.segments().map(|(_, m)| m.bytes.len() + 128).sum::<usize>()
             + query.mem_spans.len() * size_of::<MemSpanQuery>(), None)?;
         let epoch = snap.epoch.0;
+        session.sync_thread(id, false)?;
         let snapshot_id = session.publish(|j| j.capture(query, snap))?;
+        if session.backend == Backend::Gdb {
+            session
+                .snapshot_threads
+                .insert(snapshot_id.get(), (session.active_thread.clone(), session.thread_epoch));
+        }
+        let attestation = session.journal.attestation();
         let mut out = json!({
             "session_id": id,
             "backend": session.backend.as_str(),
             "location": loc_json,
             "epoch": epoch,
+            "evidence_level": attestation.evidence_level.as_str(),
+            "code_generation": attestation.code_generation.0,
             "registers": regs_json,
             "memory": mem_json,
             "snapshot_id": snapshot_id.get(),
@@ -668,16 +775,22 @@ impl SessionManager {
                     return Err(format!("watch len must be in 1..={MAX_MEM_READ_BYTES}"));
                 }
                 let kind = match access.as_deref().unwrap_or("w") {
+                    "r" | "read" => AccessKind::Read,
                     "w" | "write" => AccessKind::Write,
                     "rw" | "read_write" => AccessKind::ReadWrite,
-                    other => return Err(format!("unknown watch access {other:?}; expected w or rw")),
+                    other => return Err(format!("unknown watch access {other:?}; expected r, w, or rw")),
+                };
+                let projections = if kind.writes() {
+                    vec![Projection::WriteDelta]
+                } else {
+                    Vec::new()
                 };
                 let spec = ProbeSpec {
                     trigger: Trigger::MemAccess {
                         span: AddrSpan::new(start, u64::from(len)).map_err(|e| e.to_string())?,
                         access: kind,
                     },
-                    projections: vec![Projection::WriteDelta],
+                    projections,
                     mode: ProbeMode::Break,
                 };
                 let pid = match session.machine(id)?.machine().install(spec) {
@@ -810,7 +923,196 @@ impl SessionManager {
                 session.retain(512, None)?;
                 let cursor = session.publish(|j| j.apply(delta))?;
                 Ok(json!({"session_id": id, "action": "set_keys", "mask": format!("{val:#x}"),
-                    "branch": cursor.branch.get(), "sequence": cursor.sequence.get()}))
+                    "branch": cursor.branch.get(), "sequence": cursor.sequence.get(),
+                    "evidence_level": session.journal.attestation().evidence_level.as_str(),
+                    "code_generation": session.journal.attestation().code_generation.0}))
+            }
+            ControlAction::WriteMemory { addr, hex } => {
+                let start = parse_u64(&addr, "write addr")?;
+                let bytes = decode_hex(&hex)?;
+                let len = bytes.len();
+                let _ = AddrSpan::new(start, len as u64).map_err(|e| e.to_string())?;
+                let mut delta = StateDelta::default();
+                delta.mem.push((start, bytes));
+                session.drain(id, None)?;
+                let prev_gen = session.machine(id)?.machine().attestation().code_generation;
+                if let Err(e) = session.machine(id)?.machine().apply(&delta) {
+                    if let Some(proc) = session.process.as_mut() {
+                        let att = proc.machine().attestation();
+                        let _ = session.journal.record_attestation(&att);
+                    }
+                    if is_fatal_transport_error(&e) {
+                        session.poison(format!("transport error writing memory: {e}"));
+                    }
+                    let att = session.journal.attestation();
+                    return Err(format!(
+                        "write_memory failed: {e} (evidence_level={}, code_generation={})",
+                        att.evidence_level.as_str(),
+                        att.code_generation.0
+                    ));
+                }
+                let att = session.machine(id)?.machine().attestation();
+                let scope = if att.code_generation != prev_gen {
+                    MutationScope::Code { new_generation: att.code_generation }
+                } else {
+                    MutationScope::DataOnly
+                };
+                session.retain(512 + len, None)?;
+                let cursor = session.publish(|j| j.apply_scoped(delta, scope, &att))?;
+                let scope_label = match scope {
+                    MutationScope::DataOnly => "data_only",
+                    MutationScope::Code { .. } => "code",
+                };
+                Ok(json!({
+                    "session_id": id,
+                    "action": "write_memory",
+                    "addr": format!("{start:#x}"),
+                    "len": len,
+                    "branch": cursor.branch.get(),
+                    "sequence": cursor.sequence.get(),
+                    "mutation_scope": scope_label,
+                    "evidence_level": session.journal.attestation().evidence_level.as_str(),
+                    "code_generation": session.journal.attestation().code_generation.0,
+                }))
+            }
+            ControlAction::WriteRegs { registers } => {
+                if registers.is_empty() {
+                    return Err("write_regs requires at least one register".into());
+                }
+                if registers.len() > MAX_REGS_PER_OP {
+                    return Err(format!("at most {MAX_REGS_PER_OP} registers per write_regs"));
+                }
+                let mut delta = StateDelta::default();
+                for (name, val_s) in &registers {
+                    let reg = parse_reg(arch, name)?;
+                    let width = arch.bank().width(reg).ok_or_else(|| format!("unknown register width for {name:?}"))?;
+                    if width.bits() > 64 {
+                        return Err(format!("register {name:?} ({}-bit) exceeds 64-bit write_regs limit", width.bits()));
+                    }
+                    let val = parse_u64(val_s, "register value")?;
+                    if width.bits() < 64 && (val >> width.bits()) != 0 {
+                        return Err(format!("value {val_s:?} exceeds {}-bit width of register {name:?}", width.bits()));
+                    }
+                    delta.regs.insert(reg, Bits::from_u64(width, val));
+                }
+                let count = delta.regs.len();
+                session.drain(id, None)?;
+                let prev_gen = session.machine(id)?.machine().attestation().code_generation;
+                if let Err(e) = session.machine(id)?.machine().apply(&delta) {
+                    if let Some(proc) = session.process.as_mut() {
+                        let att = proc.machine().attestation();
+                        let _ = session.journal.record_attestation(&att);
+                    }
+                    if is_fatal_transport_error(&e) {
+                        session.poison(format!("transport error writing registers: {e}"));
+                    }
+                    let att = session.journal.attestation();
+                    return Err(format!(
+                        "write_regs failed: {e} (evidence_level={}, code_generation={})",
+                        att.evidence_level.as_str(),
+                        att.code_generation.0
+                    ));
+                }
+                let att = session.machine(id)?.machine().attestation();
+                let scope = if att.code_generation != prev_gen {
+                    MutationScope::Code { new_generation: att.code_generation }
+                } else {
+                    MutationScope::DataOnly
+                };
+                session.retain(256 + count * 128, None)?;
+                let cursor = session.publish(|j| j.apply_scoped(delta, scope, &att))?;
+                Ok(json!({
+                    "session_id": id,
+                    "action": "write_regs",
+                    "count": count,
+                    "branch": cursor.branch.get(),
+                    "sequence": cursor.sequence.get(),
+                    "evidence_level": session.journal.attestation().evidence_level.as_str(),
+                    "code_generation": session.journal.attestation().code_generation.0,
+                }))
+            }
+            ControlAction::ListThreads => {
+                let threads = match session.machine(id)?.machine().list_threads() {
+                    Ok(list) => list,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.poison(format!("transport error listing threads: {e}"));
+                        }
+                        return Err(format!("list_threads failed: {e}"));
+                    }
+                };
+                let items: Vec<Value> = threads
+                    .into_iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.id,
+                            "current": t.current,
+                            "location": t.location.map(target_addr_json),
+                        })
+                    })
+                    .collect();
+                let att = session.journal.attestation();
+                Ok(json!({
+                    "session_id": id,
+                    "action": "list_threads",
+                    "threads": items,
+                    "evidence_level": att.evidence_level.as_str(),
+                    "code_generation": att.code_generation.0,
+                }))
+            }
+            ControlAction::SelectThread { thread_id } => {
+                validate_thread_id(&thread_id).map_err(|e| e.to_string())?;
+                session.drain(id, None)?;
+                if let Err(e) = session.machine(id)?.machine().select_thread(&thread_id) {
+                    if is_fatal_transport_error(&e) {
+                        session.poison(format!("transport error selecting thread: {e}"));
+                    }
+                    return Err(format!("select_thread failed: {e}"));
+                }
+                let att = session.machine(id)?.machine().attestation();
+                if session.backend == Backend::Gdb && session.active_thread.as_deref() != Some(thread_id.as_str()) {
+                    session.thread_epoch = session.thread_epoch.saturating_add(1);
+                    session.active_thread = Some(thread_id.clone());
+                }
+                session.publish(|j| j.record_attestation(&att))?;
+                Ok(json!({
+                    "session_id": id,
+                    "action": "select_thread",
+                    "thread_id": thread_id,
+                    "branch": session.journal.cursor().branch.get(),
+                    "sequence": session.journal.cursor().sequence.get(),
+                    "evidence_level": session.journal.attestation().evidence_level.as_str(),
+                    "code_generation": session.journal.attestation().code_generation.0,
+                }))
+            }
+            ControlAction::Interrupt => {
+                session.drain(id, None)?;
+                let report = match session.machine(id)?.machine().interrupt() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.poison(format!("transport error interrupting session: {e}"));
+                        }
+                        return Err(format!("interrupt failed: {e}"));
+                    }
+                };
+                let att = session.machine(id)?.machine().attestation();
+                session.sync_thread(id, false)?;
+                session.publish(|j| j.record_attestation(&att))?;
+                let loc = target_addr_json(report.location);
+                let reason_label = super::render::stop_reason_label(report.reason);
+                Ok(json!({
+                    "session_id": id,
+                    "action": "interrupt",
+                    "stop_reason": reason_label,
+                    "stop_detail": super::render::stop(arch, report.reason),
+                    "location": loc,
+                    "epoch": report.epoch.0,
+                    "evidence_level": att.evidence_level.as_str(),
+                    "code_generation": att.code_generation.0,
+                    "branch": session.journal.cursor().branch.get(),
+                    "sequence": session.journal.cursor().sequence.get(),
+                }))
             }
         }
     }
@@ -838,6 +1140,20 @@ impl SessionManager {
             seed,
         };
         if session.process.is_some() { session.drain(id, None)?; }
+        if session.backend == Backend::Gdb
+            && let Some((snap_id, _)) = &seed
+        {
+            match session.snapshot_threads.get(&snap_id.get()) {
+                Some((Some(_), snap_epoch))
+                    if session.active_thread.is_some() && *snap_epoch == session.thread_epoch => {}
+                _ => {
+                    return Err(
+                        "cannot seed GDB observations with a snapshot across a thread switch or unknown thread continuity"
+                            .into(),
+                    );
+                }
+            }
+        }
         let selection = select(&session.journal, request).map_err(|e| e.to_string())?;
         let proposal = propose_attributed(selection, &session.image).map_err(|e| e.to_string())?;
         // Emit the pure frozen custom-ir-proof-propose-v2 envelope without extra top-level keys.
@@ -860,11 +1176,15 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
     let events = session.events_json(first);
     let loc = target_addr_json(report.location);
     let terminal = matches!(report.reason, StopReason::Exited(_) | StopReason::Fault(_));
+    if !terminal {
+        session.sync_thread(id, true)?;
+    }
     let arch = session.journal.contract().target;
     let reason_label = super::render::stop_reason_label(report.reason);
     if terminal {
         session.terminate(reason_label.clone());
     }
+    let att = session.journal.attestation();
     Ok(json!({
         "session_id": id,
         "stop_reason": reason_label,
@@ -873,6 +1193,8 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
         "epoch": report.epoch.0,
         "steps": report.steps,
         "terminated": terminal,
+        "evidence_level": att.evidence_level.as_str(),
+        "code_generation": att.code_generation.0,
         "events_drained": events.len(),
         "events": events,
         "branch": session.journal.cursor().branch.get(),
@@ -978,6 +1300,11 @@ pub(crate) enum ControlAction {
     Restore { checkpoint_id: u64 },
     ReleaseCheckpoint { checkpoint_id: u64 },
     SetKeys { mask: String },
+    WriteMemory { addr: String, hex: String },
+    WriteRegs { registers: BTreeMap<String, String> },
+    ListThreads,
+    SelectThread { thread_id: String },
+    Interrupt,
 }
 
 #[derive(Deserialize)]
@@ -1016,11 +1343,26 @@ mod tests {
             .expect_err("unknown session");
         assert!(err_tp.contains("unknown runtime session 42"), "{err_tp}");
 
+        for payload in [
+            json!({"session_id": 42, "action": "write_memory", "addr": "0x2000", "hex": "deadbeef"}),
+            json!({"session_id": 42, "action": "write_regs", "registers": {"rax": "0x1"}}),
+            json!({"session_id": 42, "action": "list_threads"}),
+            json!({"session_id": 42, "action": "select_thread", "thread_id": "1"}),
+            json!({"session_id": 42, "action": "interrupt"}),
+        ] {
+            let err_act = mgr.control_json(payload).expect_err("unknown session");
+            assert!(err_act.contains("unknown runtime session 42"), "{err_act}");
+        }
+
         // Unknown field must still be rejected by deny_unknown_fields.
         let bad = mgr
             .control_json(json!({"session_id": 42, "action": "step", "bogus": true}))
             .expect_err("unknown field");
         assert!(bad.contains("unknown field"), "{bad}");
+        let bad_wm = mgr
+            .control_json(json!({"session_id": 42, "action": "write_memory", "addr": "0x1", "hex": "00", "extra": 1}))
+            .expect_err("unknown field");
+        assert!(bad_wm.contains("unknown field"), "{bad_wm}");
     }
 
     #[test]
@@ -1040,7 +1382,7 @@ mod tests {
     #[test]
     fn start_without_live_capability_is_refused() {
         let mut mgr = SessionManager::new();
-        let err = mgr.start(None, None, StartRequest::default()).expect_err("missing capability");
+        let err = mgr.start(None, None, None, StartRequest::default()).expect_err("missing capability");
         assert!(err.contains("--allow-live-runtime"), "{err}");
     }
 

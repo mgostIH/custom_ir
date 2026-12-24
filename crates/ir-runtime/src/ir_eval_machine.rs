@@ -246,6 +246,8 @@ struct Execution<'a> {
     pending_return: Option<(ReturnGoal, TargetAddr)>,
     goal: Option<Goal>,
     returns: Vec<Bits>,
+    /// Coalesced runtime byte spans written via `apply`, checked before loading or entering lifted units.
+    modified_spans: Vec<AddrSpan>,
 }
 
 // Estimates for cloned state, excluding immutable IR and observer configuration.
@@ -269,8 +271,48 @@ impl Execution<'_> {
         for value in &self.returns {
             bytes = bytes.saturating_add(size_of::<Bits>() + wide_retained_bytes(value.width()));
         }
+        bytes = bytes.saturating_add(self.modified_spans.len().saturating_mul(size_of::<AddrSpan>()));
         bytes
     }
+}
+
+fn record_modified_span(spans: &mut Vec<AddrSpan>, added: AddrSpan) {
+    if added.len == 0 {
+        return;
+    }
+    let mut start = u128::from(added.start);
+    let mut end = start + u128::from(added.len);
+    spans.retain(|existing| {
+        let es = u128::from(existing.start);
+        let ee = es + u128::from(existing.len);
+        if ee < start || end < es {
+            true
+        } else {
+            start = start.min(es);
+            end = end.max(ee);
+            false
+        }
+    });
+    let merged = AddrSpan { start: start as u64, len: (end - start) as u64 };
+    let pos = spans.partition_point(|s| s.start < merged.start);
+    spans.insert(pos, merged);
+}
+
+fn unit_overlaps_spans(unit: IrUnit<'_>, spans: &[AddrSpan]) -> Result<Option<AddrSpan>, RuntimeError> {
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    if let Some(prov) = unit.provenance {
+        for bundle in prov.values() {
+            for inst in bundle.iter() {
+                let code_span = AddrSpan::new(inst.address.pc, inst.bytes.len().max(1) as u64)?;
+                if spans.iter().any(|s| code_span.overlaps(*s)) {
+                    return Ok(Some(code_span));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn ssa_table_bytes(bindings: usize) -> usize {
@@ -366,7 +408,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if arch.profile().isa() == arch_common::Isa::Gba {
             initial.regs.entry(arch_common::registers::gba::T).or_insert_with(|| Bits::from_u64(Width::B1, entry.context.into()));
         }
-        Ok(Self { contract, program, state: Execution { state: initial, status: Status::default(), frame: None, pending: None, callers: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
+        Ok(Self { contract, program, state: Execution { state: initial, status: Status::default(), frame: None, pending: None, callers: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![], modified_spans: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
     }
 
     /// Set admission limits for new checkpoints without invalidating existing IDs.
@@ -407,6 +449,9 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     }
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
+        if let Some(code_span) = unit_overlaps_spans(unit, &self.state.modified_spans)? {
+            return Err(RuntimeError::ReadOnlyMemory(code_span));
+        }
         let invalid = |e| RuntimeError::InvalidProgram(entry, e);
         let bank = self.contract.target.bank();
         let physical = |reg, width| bank.register(reg).is_some_and(|desc| desc.width == width);
@@ -854,13 +899,16 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         let arch = self.contract.target;
         ir_protocol::contract::validate_regs(arch, &delta.regs)?;
         let state = &self.state.state;
-        // Reject live memory writes that overlap any currently active lifted instruction's
-        // provenance range so `IrEvalMachine` can never silently execute stale IR.
+        // Reject live memory writes that overlap any active lifted instruction or
+        // redirected destination's provenance range so `IrEvalMachine` never executes stale IR.
+        let mut new_spans = Vec::new();
         for (addr, bytes) in &delta.mem {
             if bytes.is_empty() {
                 continue;
             }
-            let write_span = AddrSpan::new(*addr, bytes.len() as u64)?;
+            new_spans.push(AddrSpan::new(*addr, bytes.len() as u64)?);
+        }
+        if !new_spans.is_empty() {
             let caller_units = self.state.callers.iter().filter_map(|caller| match caller {
                 Caller::Ir(frame) => Some(frame.unit),
                 Caller::Native { .. } => None,
@@ -869,15 +917,8 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
                 .chain(caller_units)
                 .chain(self.state.pending.iter().map(|(u, _)| *u));
             for unit in active_units {
-                if let Some(prov) = unit.provenance {
-                    for bundle in prov.values() {
-                        for inst in bundle.iter() {
-                            let code_span = AddrSpan::new(inst.address.pc, inst.bytes.len().max(1) as u64)?;
-                            if code_span.overlaps(write_span) {
-                                return Err(RuntimeError::ReadOnlyMemory(code_span));
-                            }
-                        }
-                    }
+                if let Some(code_span) = unit_overlaps_spans(unit, &new_spans)? {
+                    return Err(RuntimeError::ReadOnlyMemory(code_span));
                 }
             }
         }
@@ -892,11 +933,23 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
             let address = Address { context: ir_core::ast::ContextId(context), pc: proposed(pc) };
             Some((address, self.destination(address)?))
         } else { None };
+        if let Some((_, (_, Some(unit)))) = redirect {
+            let overlap = match unit_overlaps_spans(unit, &self.state.modified_spans)? {
+                Some(span) => Some(span),
+                None => unit_overlaps_spans(unit, &new_spans)?,
+            };
+            if let Some(code_span) = overlap {
+                return Err(RuntimeError::ReadOnlyMemory(code_span));
+            }
+        }
         let state = &mut self.state.state;
         let mut epoch = state.epoch;
         epoch.advance()?;
         state.mem.write_batch(&delta.mem)?;
         state.epoch = epoch;
+        for span in new_spans {
+            record_modified_span(&mut self.state.modified_spans, span);
+        }
         for (&reg, value) in &delta.regs { write_reg(state, arch, reg, value.clone()); }
         if let Some((address, (target, unit))) = redirect {
             self.set_destination(address, target);

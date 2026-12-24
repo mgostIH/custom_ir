@@ -684,7 +684,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v7 using the startup-bound executable (--elf for linux/gdb, --rom/--real for gba/gdb) and default colocated adapter. The gdb backend accepts loopback endpoints (127.0.0.1:<port> / [::1]:<port>) only.",
+    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v7 using the startup-bound executable (--elf for linux/gdb, --rom/--real for gba/gdb, --pe/--n64 for gdb) and default colocated adapter. The gdb backend accepts loopback endpoints (127.0.0.1:<port> / [::1]:<port>) only.",
         json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"}}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
@@ -702,8 +702,8 @@ pub(super) fn runtime_session_inspect(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_control(name: &str) -> Value {
-    tool(name, "Control a live runtime session: install/remove exec, transfer, or watch probes; step; continue to PC/return/exit; checkpoint/restore/release; or set GBA keys.",
-        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_transfer_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys"]},"addr":string(),"context":{"type":"integer"},"kind":{"type":"string","enum":["indirect_call","indirect_jump","direct_call"]},"regs":strings(64),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string"},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string()}),
+    tool(name, "Control a live runtime session: install/remove exec, transfer, or watch probes; step; continue to PC/return/exit; checkpoint/restore/release; write memory or registers; list/select threads; interrupt; or set GBA keys.",
+        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_transfer_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys","write_memory","write_regs","list_threads","select_thread","interrupt"]},"addr":string(),"context":{"type":"integer"},"kind":{"type":"string","enum":["indirect_call","indirect_jump","direct_call"]},"regs":strings(64),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string","enum":["r","read","w","write","rw","read_write"]},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string(),"hex":string(),"registers":{"type":"object","additionalProperties":string()},"thread_id":string()}),
         &["session_id", "action"])
 }
 

@@ -143,6 +143,16 @@ pub fn truncate_attestation_detail(mut text: String) -> String {
 }
 
 impl AttestationReport {
+    pub fn verified_at_stop(total_exec_bytes: u64) -> Self {
+        Self {
+            evidence_level: EvidenceLevel::VerifiedAtStop,
+            code_generation: CodeGeneration::INITIAL,
+            verified_bytes: total_exec_bytes,
+            total_exec_bytes,
+            detail: None,
+        }
+    }
+
     pub fn verified_interval(total_exec_bytes: u64) -> Self {
         Self {
             evidence_level: EvidenceLevel::VerifiedInterval,

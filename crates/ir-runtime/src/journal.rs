@@ -467,8 +467,8 @@ impl EventJournal {
 }
 
 fn check_stop(reason: StopReason, completeness: Completeness) -> Result<(), RuntimeError> {
-    if reason == StopReason::StepLimit && completeness == Completeness::Complete {
-        return Err(RuntimeError::Trace("step-limited recording cannot be complete".into()));
+    if matches!(reason, StopReason::StepLimit | StopReason::Interrupted) && completeness == Completeness::Complete {
+        return Err(RuntimeError::Trace("truncated or interrupted recording cannot be complete".into()));
     }
     Ok(())
 }

@@ -572,3 +572,63 @@ fn interrupt_boundary_round_trips_in_v7() {
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::RunResponse(got) if got == report));
 }
+
+#[test]
+fn failed_run_refreshes_attestation_and_interrupted_recording_is_truncated() {
+    struct DowngradingRun {
+        contract: ImageContract,
+        att: crate::AttestationReport,
+        events: Vec<RuntimeEvent>,
+    }
+    impl ObservableMachine for DowngradingRun {
+        fn contract(&self) -> &ImageContract { &self.contract }
+        fn attestation(&self) -> crate::AttestationReport { self.att.clone() }
+        fn snapshot(&mut self, _: &StateQuery) -> Result<PartialState, RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn install(&mut self, _: ProbeSpec) -> Result<ProbeId, RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn remove(&mut self, _: ProbeId) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn run(&mut self, _: RunUntil) -> Result<StopReport, RuntimeError> {
+            self.att.evidence_level = crate::EvidenceLevel::Unverified;
+            self.att.verified_bytes = 0;
+            self.att.detail = Some("downgraded on run failure".into());
+            self.events.push(hit(1));
+            Err(RuntimeError::RemoteIo)
+        }
+        fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+            Ok(std::mem::take(&mut self.events))
+        }
+    }
+    let image = contract();
+    let mut machine = DowngradingRun {
+        contract: image.clone(),
+        att: crate::AttestationReport::verified_at_stop(16),
+        events: vec![],
+    };
+    let (client_in, server_out) = std::io::pipe().expect("pipe1");
+    let (server_in, client_out) = std::io::pipe().expect("pipe2");
+    let h = std::thread::spawn(move || {
+        serve_observable(server_in, server_out, &mut machine, ServerLimits::default())
+    });
+    let mut client = TransportMachine::connect(client_in, client_out, &image).expect("connect");
+    assert_eq!(client.attestation().evidence_level, crate::EvidenceLevel::VerifiedAtStop);
+    assert!(matches!(client.run(RunUntil::Exit), Err(RuntimeError::RemoteIo)));
+    assert_eq!(client.attestation().evidence_level, crate::EvidenceLevel::Unverified);
+    assert_eq!(client.drain_events().expect("drain").len(), 1);
+    drop(client);
+    let _ = h.join();
+
+    let stop = StopReport {
+        location: TargetAddr::Module(ENTRY),
+        epoch: Epoch(1),
+        reason: StopReason::Interrupted,
+        steps: 3,
+    };
+    let rec = crate::Recording::with_attestation(
+        image,
+        crate::AttestationReport::verified_at_stop(16),
+        vec![],
+        vec![],
+        stop,
+        crate::TruncationReason::EventLimit,
+    );
+    assert_eq!(rec.completeness, crate::Completeness::Truncated(crate::TruncationReason::EventLimit));
+}

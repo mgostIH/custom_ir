@@ -13,9 +13,9 @@ use arch_common::{Isa, MachineTarget};
 use ir_image::{elf, n64, pe};
 use ir_index::{ImagePlacement, WorkspaceSession};
 use ir_protocol::{
-    AddrSpan, Coord, ImageContract, ImageDigest, ObservableMachine, Placement, ProbeMode,
-    ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason, TransferKind, Trigger,
-    TruncationReason,
+    AccessKind, AddrSpan, Coord, ImageContract, ImageDigest, ObservableMachine, Placement,
+    ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason, TransferKind,
+    Trigger, TruncationReason,
 };
 use object::{Endianness, Object, ObjectSegment, ObjectSymbol};
 
@@ -30,6 +30,9 @@ use super::{
 pub(super) const MIN_GDB_TIMEOUT_MS: u64 = 100;
 pub(super) const DEFAULT_GDB_TIMEOUT_MS: u64 = 10_000;
 pub(super) const MAX_GDB_TIMEOUT_MS: u64 = 60_000;
+/// Outer IRPB deadline cushion so adapter Ctrl-C recovery (`2s` wait + IPC)
+/// completes and returns `StopReason::Interrupted` before `DeadlineIo` fires.
+pub(super) const GDB_INTERRUPT_CUSHION_MS: u64 = 3_000;
 
 #[derive(Clone, Debug)]
 pub(super) struct ExecSpanArg {
@@ -71,7 +74,7 @@ pub(super) fn bounded_gdb_timeout(value: Option<u64>) -> Result<u64, String> {
 
 const MAX_IMAGE_BYTES: usize = 512 << 20;
 
-fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
     ir_core::io::read_file(path, MAX_IMAGE_BYTES).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -463,12 +466,61 @@ impl GdbTarget {
         Err(format!("cannot resolve GDB probe selector {selector:?}"))
     }
 
-    fn parse_probe(&self, s: &str, index: Option<&mut WorkspaceSession>) -> Result<ProbeSpec, String> {
+    fn parse_watch(
+        &self,
+        s: &str,
+        runtime_base: Option<u64>,
+        index: Option<&mut WorkspaceSession>,
+    ) -> Result<(ProbeSpec, bool), String> {
+        let (s, access) = if let Some(rest) = s.strip_suffix(":rw") {
+            (rest, AccessKind::ReadWrite)
+        } else if let Some(rest) = s.strip_suffix(":r") {
+            (rest, AccessKind::Read)
+        } else {
+            (s.strip_suffix(":w").unwrap_or(s), AccessKind::Write)
+        };
+        let (sel, len_s) = s
+            .rsplit_once(':')
+            .ok_or_else(|| format!("watch requires ADDR_OR_SYMBOL:LEN[:r|w|rw]: {s:?}"))?;
+        let len: u32 = len_s
+            .parse()
+            .ok()
+            .filter(|&n| n > 0 && n <= 65_536)
+            .ok_or_else(|| format!("watch length must be in 1..=65536, got {len_s:?}"))?;
+        let mut coord = self.resolve_coord(sel, index)?;
+        let is_raw_hex = sel.starts_with("0x") || sel.starts_with("0X");
+        let relocatable = !is_raw_hex && runtime_base.is_none();
+        if !is_raw_hex && let Some(rb) = runtime_base {
+            let slide = rb.wrapping_sub(self.static_base);
+            coord.addr = coord.addr.wrapping_add(slide);
+        }
+        let span = AddrSpan::new(coord.addr, u64::from(len)).map_err(|e| e.to_string())?;
+        let projections = if access.writes() {
+            vec![Projection::WriteDelta]
+        } else {
+            Vec::new()
+        };
+        Ok((
+            ProbeSpec {
+                trigger: Trigger::MemAccess { span, access },
+                projections,
+                mode: ProbeMode::Stream,
+            },
+            relocatable,
+        ))
+    }
+
+    fn parse_probe(
+        &self,
+        s: &str,
+        runtime_base: Option<u64>,
+        index: Option<&mut WorkspaceSession>,
+    ) -> Result<(ProbeSpec, bool), String> {
         let (kind, rest) = s
             .split_once(':')
             .ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
         if kind == "watch" {
-            return Err("GDB adapter does not advertise hardware watchpoint support".into());
+            return self.parse_watch(rest, runtime_base, index);
         }
         let mut parts = rest.split(':');
         let selector = parts.next().filter(|p| !p.is_empty()).ok_or("probe missing selector")?;
@@ -509,12 +561,25 @@ impl GdbTarget {
             }
             other => return Err(format!("unknown probe kind {other:?}")),
         };
-        Ok(ProbeSpec {
-            trigger,
-            projections,
-            mode: ProbeMode::Stream,
-        })
+        Ok((
+            ProbeSpec {
+                trigger,
+                projections,
+                mode: ProbeMode::Stream,
+            },
+            false,
+        ))
     }
+}
+
+fn relocate_watch_spec(mut spec: ProbeSpec, relocatable: bool, static_base: u64, runtime_base: u64) -> Result<ProbeSpec, String> {
+    if relocatable
+        && let Trigger::MemAccess { ref mut span, .. } = spec.trigger
+    {
+        let slide = runtime_base.wrapping_sub(static_base);
+        *span = AddrSpan::new(span.start.wrapping_add(slide), span.len).map_err(|e| e.to_string())?;
+    }
+    Ok(spec)
 }
 
 pub(super) struct GdbRunArgs {
@@ -535,16 +600,16 @@ pub(super) fn run_probe(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    if !observe.watches.is_empty() {
-        return Err("GDB adapter does not advertise hardware watchpoint support".into());
-    }
     if let Some(session) = index.as_deref() {
         target.verify_index(session)?;
     }
-    // Parse and validate every probe BEFORE launching the adapter (especially for --on-close kill).
+    // Parse and validate every probe and watch BEFORE launching the adapter (especially for --on-close kill).
     let mut specs = Vec::new();
     for raw in &observe.probes {
-        specs.push(target.parse_probe(raw, index.as_deref_mut())?);
+        specs.push(target.parse_probe(raw, gdb.runtime_base, index.as_deref_mut())?);
+    }
+    for raw in &observe.watches {
+        specs.push(target.parse_watch(raw, gdb.runtime_base, index.as_deref_mut())?);
     }
     if specs.len() > MAX_PROBES {
         return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
@@ -562,11 +627,14 @@ pub(super) fn run_probe(
         &gdb.on_close,
         gdb.allow_unverified,
     );
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
     let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
-    for spec in specs {
+    let negotiated_base = proc.machine().contract().placement.runtime_base;
+    for (spec, reloc) in specs {
+        let spec = relocate_watch_spec(spec, reloc, target.static_base, negotiated_base)?;
         proc.machine().install(spec).map_err(|e| e.to_string())?;
     }
+    proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
     let stop = proc.machine().run(RunUntil::Exit).map_err(|e| e.to_string())?;
     let events = proc.machine().drain_events().map_err(|e| e.to_string())?;
     let contract = proc.machine().contract().clone();
@@ -599,9 +667,6 @@ pub(super) fn run_diverge(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    if !observe.watches.is_empty() {
-        return Err("GDB adapter does not advertise hardware watchpoint support".into());
-    }
     if let Some(session) = index.as_deref() {
         target.verify_index(session)?;
     }
@@ -611,18 +676,24 @@ pub(super) fn run_diverge(
     let expected = target.expected_contract()?;
     let mut specs = Vec::new();
     for raw in &observe.probes {
-        specs.push(target.parse_probe(raw, index.as_deref_mut())?);
+        specs.push(target.parse_probe(raw, gdb.runtime_base, index.as_deref_mut())?);
+    }
+    for raw in &observe.watches {
+        specs.push(target.parse_watch(raw, gdb.runtime_base, index.as_deref_mut())?);
     }
     if specs.len() > MAX_PROBES {
         return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
     }
     let collect = |ep: &str| -> Result<Recording, String> {
         let cmd = target.command(&adapter, ep, gdb.runtime_base, timeout_ms, max_events, &gdb.on_close, gdb.allow_unverified);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
-        for spec in &specs {
-            proc.machine().install(spec.clone()).map_err(|e| e.to_string())?;
+        let negotiated_base = proc.machine().contract().placement.runtime_base;
+        for (spec, reloc) in &specs {
+            let spec = relocate_watch_spec(spec.clone(), *reloc, target.static_base, negotiated_base)?;
+            proc.machine().install(spec).map_err(|e| e.to_string())?;
         }
+        proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
         let stop = proc.machine().run(RunUntil::Exit).map_err(|e| e.to_string())?;
         let events = proc.machine().drain_events().map_err(|e| e.to_string())?;
         let contract = proc.machine().contract().clone();
@@ -697,7 +768,7 @@ pub(super) fn run_return_check(
         &gdb.on_close,
         gdb.allow_unverified,
     );
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
     let mut proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
     let id = proc
         .machine()
@@ -707,12 +778,14 @@ pub(super) fn run_return_check(
             mode: ProbeMode::Break,
         })
         .map_err(|e| e.to_string())?;
+    proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
     let hit = proc.machine().run(RunUntil::Trigger(id)).map_err(|e| e.to_string())?;
     let _ = proc.machine().remove(id);
     if hit.reason != StopReason::ProbeHit(id) {
         let _ = proc.close_and_reap();
         return Err(format!("did not reach entry {:#x}: {:?}", entry.addr, hit.reason));
     }
+    proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
     let ret_stop = proc.machine().run(RunUntil::Return(ReturnGoal::Abi)).map_err(|e| e.to_string())?;
     let _ = proc.close_and_reap();
     let status = match ret_stop.reason {

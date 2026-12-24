@@ -152,6 +152,36 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         self.send(|writer, arch| write_message(writer, arch, &request), tag, response)
     }
 
+    fn sync_attestation_after_dispatch(&mut self, ok: bool, op: &str) -> Result<(), RuntimeError> {
+        if self.closed {
+            if !ok {
+                self.attestation.evidence_level = crate::EvidenceLevel::Diverged;
+                self.attestation.verified_bytes = 0;
+                self.attestation.detail = Some(crate::truncate_attestation_detail(format!(
+                    "{op} failed and transport closed; execution state is diverged"
+                )));
+            }
+            return Ok(());
+        }
+        match self.refresh_attestation() {
+            Ok(_) => Ok(()),
+            Err(err) if ok => Err(err),
+            Err(err) => {
+                // Keep the original dispatch error while never exposing stale verified status.
+                self.attestation.evidence_level = if self.closed {
+                    crate::EvidenceLevel::Diverged
+                } else {
+                    self.attestation.evidence_level.meet(crate::EvidenceLevel::Unverified)
+                };
+                self.attestation.verified_bytes = 0;
+                self.attestation.detail = Some(crate::truncate_attestation_detail(format!(
+                    "attestation refresh after failed {op} failed: {err}"
+                )));
+                Ok(())
+            }
+        }
+    }
+
     fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         let mut sent = false;
         self.send_tracked(request, tag, &mut sent, response)
@@ -230,11 +260,9 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
-        let stop = self.exchange(Message::Run(until), 0x85, |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None })?;
-        if !self.closed {
-            self.refresh_attestation()?;
-        }
-        Ok(stop)
+        let res = self.exchange(Message::Run(until), 0x85, |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None });
+        self.sync_attestation_after_dispatch(res.is_ok(), "run")?;
+        res
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
@@ -264,13 +292,11 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 
     fn interrupt(&mut self) -> Result<StopReport, RuntimeError> {
         require(self.capabilities, Capability::AsyncInterrupt)?;
-        let stop = self.exchange(Message::Interrupt, 0x8d, |message| {
+        let res = self.exchange(Message::Interrupt, 0x8d, |message| {
             if let Message::InterruptResponse(stop) = message { Some(stop) } else { None }
-        })?;
-        if !self.closed {
-            self.refresh_attestation()?;
-        }
-        Ok(stop)
+        });
+        self.sync_attestation_after_dispatch(res.is_ok(), "interrupt")?;
+        res
     }
 }
 

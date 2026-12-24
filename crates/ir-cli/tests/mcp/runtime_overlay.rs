@@ -666,3 +666,328 @@ fn workspace_refresh_and_premise_lifecycle_stay_honest_across_mcp_and_cli() {
     let plan: Value = serde_json::from_slice(&cli_out.stdout).expect("plan json");
     assert_eq!(plan["action"], "up_to_date", "{plan}");
 }
+
+#[cfg(unix)]
+#[test]
+fn gdb_mcp_coop_pe_n64_gpio_stderr_and_mutation_gates() {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let sum = payload.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let mut out = Vec::with_capacity(payload.len() + 4);
+        out.push(b'$');
+        out.extend_from_slice(payload);
+        out.extend_from_slice(format!("#{sum:02x}").as_bytes());
+        out
+    }
+
+    fn hex_enc(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+
+    fn hex_dec(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap_or("00"), 16).unwrap_or(0))
+            .collect()
+    }
+
+    struct Stub {
+        mem: BTreeMap<u64, u8>,
+        regs: Vec<u8>,
+        no_ack: bool,
+        threads: Vec<String>,
+        thread_pos: usize,
+        qoffsets: Option<String>,
+        selected: Option<String>,
+    }
+
+    fn start_stub(stub: Arc<Mutex<Stub>>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+        let h = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            loop {
+                let mut b = [0u8; 1];
+                loop {
+                    match stream.read_exact(&mut b) {
+                        Ok(()) if b[0] == b'$' => break,
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    }
+                }
+                let mut pkt = Vec::new();
+                loop {
+                    if stream.read_exact(&mut b).is_err() {
+                        return;
+                    }
+                    if b[0] == b'#' {
+                        break;
+                    }
+                    pkt.push(b[0]);
+                }
+                let mut csum = [0u8; 2];
+                if stream.read_exact(&mut csum).is_err() {
+                    return;
+                }
+                let no_ack = stub.lock().expect("lock").no_ack;
+                if !no_ack && (stream.write_all(b"+").is_err() || stream.flush().is_err()) {
+                    return;
+                }
+                let cmd = String::from_utf8_lossy(&pkt).into_owned();
+                if cmd == "D" || cmd == "k" {
+                    if cmd == "D" {
+                        let _ = stream.write_all(&frame(b"OK"));
+                        let _ = stream.flush();
+                    }
+                    break;
+                }
+                let mut st = stub.lock().expect("lock");
+                let reply = if cmd.starts_with("qSupported") {
+                    "PacketSize=400;swbreak+;hwbreak+;QStartNoAckMode+".into()
+                } else if cmd == "QStartNoAckMode" {
+                    st.no_ack = true;
+                    "OK".into()
+                } else if cmd == "qC" {
+                    format!("QC{}", st.threads.first().map_or("1", String::as_str))
+                } else if cmd == "qOffsets" {
+                    st.qoffsets.clone().unwrap_or_default()
+                } else if cmd == "qfThreadInfo" {
+                    st.thread_pos = 0;
+                    if st.threads.is_empty() {
+                        String::new()
+                    } else {
+                        st.thread_pos = st.threads.len();
+                        format!("m{}", st.threads.join(","))
+                    }
+                } else if cmd == "qsThreadInfo" {
+                    "l".into()
+                } else if let Some(tid) = cmd.strip_prefix("Hg") {
+                    st.selected = Some(tid.to_string());
+                    "OK".into()
+                } else if cmd == "g" {
+                    hex_enc(&st.regs)
+                } else if let Some(hex) = cmd.strip_prefix('G') {
+                    st.regs = hex_dec(hex);
+                    "OK".into()
+                } else if let Some(rest) = cmd.strip_prefix('P') {
+                    let _ = rest;
+                    "E01".into()
+                } else if let Some(rest) = cmd.strip_prefix('m') {
+                    let (a_s, l_s) = rest.split_once(',').unwrap_or(("0", "0"));
+                    let a = u64::from_str_radix(a_s, 16).unwrap_or(0);
+                    let l = usize::from_str_radix(l_s, 16).unwrap_or(0);
+                    let mut out = Vec::with_capacity(l);
+                    let mut ok = true;
+                    for i in 0..l {
+                        if let Some(&byte) = st.mem.get(&(a + i as u64)) {
+                            out.push(byte);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok { hex_enc(&out) } else { "E0e".into() }
+                } else if let Some(rest) = cmd.strip_prefix('M') {
+                    let (hdr, data_hex) = rest.split_once(':').unwrap_or(("", ""));
+                    let (a_s, _) = hdr.split_once(',').unwrap_or(("0", "0"));
+                    let a = u64::from_str_radix(a_s, 16).unwrap_or(0);
+                    for (i, byte) in hex_dec(data_hex).into_iter().enumerate() {
+                        st.mem.insert(a + i as u64, byte);
+                    }
+                    "OK".into()
+                } else if cmd.starts_with('Z') || cmd.starts_with('z') {
+                    "OK".into()
+                } else {
+                    String::new()
+                };
+                drop(st);
+                if stream.write_all(&frame(reply.as_bytes())).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+        });
+        (addr, h)
+    }
+
+    // Locate sibling ir-gdb-adapter (built alongside custom-ir).
+    let bin = Path::new(env!("CARGO_BIN_EXE_custom-ir"));
+    let gdb_adapter = bin.parent().expect("bin dir").join("ir-gdb-adapter");
+    if !gdb_adapter.exists() {
+        eprintln!("skipping gdb_mcp_coop_pe_n64_gpio_stderr_and_mutation_gates: missing {}", gdb_adapter.display());
+        return;
+    }
+
+    let dir = TempDir::new();
+
+    // 1. GBA ROM GPIO hole + stderr surfacing + allow_unverified + extraction refusal.
+    let rom_path = dir.join("gpio.gba");
+    let mut rom = vec![0u8; 0x200];
+    rom[0x0..0x4].copy_from_slice(&0xea00_002eu32.to_le_bytes());
+    rom[0xb2] = 0x96;
+    rom[0xc0..0xc4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes());
+    let sum = rom[0xa0..0xbd].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    rom[0xbd] = 0u8.wrapping_sub(sum.wrapping_add(0x19));
+    fs::write(&rom_path, &rom).expect("write rom");
+    let mut gba_mem = BTreeMap::new();
+    for (i, &b) in rom.iter().enumerate() {
+        gba_mem.insert(0x0800_0000 + i as u64, b);
+    }
+    // Live GPIO/RTC registers differing from ROM bytes must still pass.
+    gba_mem.insert(0x0800_00c4, 0x03);
+    gba_mem.insert(0x0800_00c6, 0x05);
+    gba_mem.insert(0x0800_00c8, 0x01);
+    let gba_stub = Arc::new(Mutex::new(Stub {
+        mem: gba_mem,
+        regs: vec![0u8; 25 * 4],
+        no_ack: false,
+        threads: vec!["1".into()],
+        thread_pos: 0,
+        qoffsets: None,
+        selected: None,
+    }));
+    let (gba_addr, gba_h) = start_stub(Arc::clone(&gba_stub));
+    let mut gba_mcp = Client::start(&["--rom", path_text(&rom_path), "--allow-live-runtime"]);
+    let ok_start = gba_mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": gba_addr}), false);
+    let ok_json: Value = serde_json::from_str(output(&ok_start)).expect("gba gdb start json");
+    assert_eq!(ok_json["evidence_level"], "verified_at_stop", "{ok_json}");
+    let gba_sid = ok_json["session_id"].as_u64().expect("gba sid");
+    gba_mcp.tool("runtime_session_close", json!({"session_id": gba_sid}), false);
+    let _ = gba_h.join();
+
+    // Flip byte at 0x08000104 -> stderr mismatch diagnostic surfaced, then allow_unverified attaches Unverified.
+    gba_stub.lock().expect("lock").mem.insert(0x0800_0104, 0xfe);
+    gba_stub.lock().expect("lock").no_ack = false;
+    let (gba_addr2, gba_h2) = start_stub(Arc::clone(&gba_stub));
+    let fail_start = gba_mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": gba_addr2}), true);
+    let fail_msg = output(&fail_start);
+    assert!(fail_msg.contains("do not match") && fail_msg.contains("adapter stderr:"), "expected adapter stderr mismatch diagnostic: {fail_msg}");
+    let _ = gba_h2.join();
+
+    gba_stub.lock().expect("lock").no_ack = false;
+    let (gba_addr3, gba_h3) = start_stub(Arc::clone(&gba_stub));
+    let unv_start = gba_mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": gba_addr3, "allow_unverified": true}), false);
+    let unv_json: Value = serde_json::from_str(output(&unv_start)).expect("unverified start json");
+    assert_eq!(unv_json["evidence_level"], "unverified", "{unv_json}");
+    let unv_sid = unv_json["session_id"].as_u64().expect("unv sid");
+    let refused_extract = gba_mcp.tool("runtime_session_extract_observations", json!({"session_id": unv_sid}), true);
+    assert!(output(&refused_extract).contains("Unverified") || output(&refused_extract).contains("unverified"), "{}", output(&refused_extract));
+    gba_mcp.tool("runtime_session_close", json!({"session_id": unv_sid}), false);
+    gba_mcp.finish();
+    let _ = gba_h3.join();
+
+    // 2. MCP --pe GDB startup + write_memory, write_regs, list_threads, select_thread, interrupt, install_watch.
+    let pe_path = dir.join("coop.exe");
+    let mut pe = super::pe_fixture::PeBuilder::new(true);
+    pe.entry = super::pe_fixture::ENTRY_RVA;
+    let code = vec![0x90u8; 0x20];
+    pe.section(".text", super::pe_fixture::ENTRY_RVA, 0x200, super::pe_fixture::CODE, code);
+    let pe_bytes = pe.build();
+    fs::write(&pe_path, &pe_bytes).expect("write pe");
+    let parsed_pe = ir_image::pe::Executable::load(&pe_bytes, None).expect("parse pe");
+    let mut pe_mem = BTreeMap::new();
+    let mut text_va = 0u64;
+    for m in parsed_pe.mappings() {
+        if m.len > 0 {
+            if text_va == 0 {
+                text_va = m.guest.pc;
+            }
+            let start = m.file_offset as usize;
+            for i in 0..m.len as usize {
+                pe_mem.insert(m.guest.pc + i as u64, pe_bytes[start + i]);
+            }
+        }
+    }
+    let pe_stub = Arc::new(Mutex::new(Stub {
+        mem: pe_mem,
+        regs: vec![0u8; 560],
+        no_ack: false,
+        threads: vec!["1".into(), "2".into()],
+        thread_pos: 0,
+        qoffsets: None,
+        selected: None,
+    }));
+    let (pe_addr, pe_h) = start_stub(Arc::clone(&pe_stub));
+    let mut pe_mcp = Client::start(&["--pe", path_text(&pe_path), "--allow-live-runtime"]);
+    let pe_start = pe_mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": pe_addr}), false);
+    let pe_json: Value = serde_json::from_str(output(&pe_start)).expect("pe start json");
+    let pe_sid = pe_json["session_id"].as_u64().expect("pe sid");
+    assert_eq!(pe_json["evidence_level"], "verified_at_stop", "{pe_json}");
+    assert_eq!(pe_json["code_generation"], 0, "{pe_json}");
+
+    let th: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "list_threads"}), false))).expect("threads");
+    assert_eq!(th["threads"].as_array().expect("arr").len(), 2, "{th}");
+    let sel: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "select_thread", "thread_id": "2"}), false))).expect("sel");
+    assert_eq!(sel["thread_id"], "2");
+    assert_eq!(pe_stub.lock().expect("lock").selected.as_deref(), Some("2"));
+
+    let intr: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "interrupt"}), false))).expect("intr");
+    assert_eq!(intr["stop_reason"], "interrupted", "{intr}");
+
+    let wr: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "write_regs", "registers": {"rax": "0x1234"}}), false))).expect("wr");
+    assert_eq!(wr["code_generation"], 0, "{wr}");
+
+    let wp: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "install_watch", "addr": "0x70000000", "len": 4, "access": "w"}), false))).expect("wp");
+    assert!(wp["probe_id"].as_u64().is_some(), "{wp}");
+    let rwp: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "install_watch", "addr": "0x70000004", "len": 4, "access": "r"}), false))).expect("rwp");
+    assert!(rwp["probe_id"].as_u64().is_some(), "{rwp}");
+
+    // Writable data mutation keeps code_generation == 0 and blocks unpatched proposal extraction.
+    let dm: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "write_memory", "addr": "0x70000010", "hex": "deadbeef"}), false))).expect("dm");
+    assert_eq!(dm["mutation_scope"], "data_only", "{dm}");
+    assert_eq!(dm["code_generation"], 0, "{dm}");
+    let mut_extract = pe_mcp.tool("runtime_session_extract_observations", json!({"session_id": pe_sid}), true);
+    assert!(output(&mut_extract).contains("Mutated") || output(&mut_extract).contains("mutat") || output(&mut_extract).contains("Mutation"), "{}", output(&mut_extract));
+
+    // Exec-span mutation bumps code_generation and sets diverged.
+    let cm: Value = serde_json::from_str(output(&pe_mcp.tool("runtime_session_control", json!({"session_id": pe_sid, "action": "write_memory", "addr": format!("{text_va:#x}"), "hex": "c3"}), false))).expect("cm");
+    assert_eq!(cm["mutation_scope"], "code", "{cm}");
+    assert_eq!(cm["evidence_level"], "diverged", "{cm}");
+    assert_eq!(cm["code_generation"], 1, "{cm}");
+    pe_mcp.tool("runtime_session_close", json!({"session_id": pe_sid}), false);
+    pe_mcp.finish();
+    let _ = pe_h.join();
+
+    // 3. MCP --n64 GDB startup.
+    let n64_path = dir.join("coop.z64");
+    let n64_bytes = super::boot_payload(&[0x03e0_0008, 0, 0, 0]);
+    fs::write(&n64_path, &n64_bytes).expect("write n64");
+    let n64_parsed = ir_image::n64::Image::parse(n64_bytes.clone()).expect("parse n64");
+    let boot_len = n64_parsed.normalized.len().min(ir_image::n64::BOOT_START + 0x10_0000) - ir_image::n64::BOOT_START;
+    let mut n64_mem = BTreeMap::new();
+    for i in 0..boot_len {
+        n64_mem.insert(n64_parsed.entry.pc + i as u64, n64_parsed.normalized[ir_image::n64::BOOT_START + i]);
+    }
+    let n64_stub = Arc::new(Mutex::new(Stub {
+        mem: n64_mem,
+        regs: vec![0u8; 38 * 4],
+        no_ack: false,
+        threads: vec!["1".into()],
+        thread_pos: 0,
+        qoffsets: None,
+        selected: None,
+    }));
+    let (n64_addr, n64_h) = start_stub(Arc::clone(&n64_stub));
+    let mut n64_mcp = Client::start(&["--n64", path_text(&n64_path), "--allow-live-runtime"]);
+    let n64_start = n64_mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": n64_addr}), false);
+    let n64_json: Value = serde_json::from_str(output(&n64_start)).expect("n64 start json");
+    let n64_sid = n64_json["session_id"].as_u64().expect("n64 sid");
+    assert_eq!(n64_json["arch"]["isa"], "mips", "{n64_json}");
+    assert_eq!(n64_json["arch"]["endian"], "be", "{n64_json}");
+    n64_mcp.tool("runtime_session_close", json!({"session_id": n64_sid}), false);
+    n64_mcp.finish();
+    let _ = n64_h.join();
+}

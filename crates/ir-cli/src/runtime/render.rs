@@ -207,8 +207,9 @@ pub(crate) fn write_probe_with(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let Recording { contract, stop: stopped, events, completeness, .. } = report;
+    let Recording { contract, attestation, stop: stopped, events, completeness, .. } = report;
     let complete = *completeness == Completeness::Complete;
+    let attributed = attestation.evidence_level.allows_attribution() && attestation.code_generation.is_initial();
     if format == Format::Json {
         let event_json: Vec<_> = events.iter().map(|e| {
             let mut data = payload(contract.target, &e.payload);
@@ -220,7 +221,11 @@ pub(crate) fn write_probe_with(
             }
             json!({"epoch":e.epoch.0,"probe_id":e.probe_id.0,"payload":data})
         }).collect();
-        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.target.profile().isa().as_str(),
+        return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"image_identity_role":if attributed { "verified" } else { "bound_base_image" },
+            "evidence_level":attestation.evidence_level.as_str(),"code_generation":attestation.code_generation.0,
+            "attestation":{"evidence_level":attestation.evidence_level.as_str(),"code_generation":attestation.code_generation.0,
+                "verified_bytes":attestation.verified_bytes,"total_exec_bytes":attestation.total_exec_bytes,"detail":attestation.detail},
+            "arch":contract.target.profile().isa().as_str(),
             "placement":{"static_base":contract.placement.static_base,"runtime_base":contract.placement.runtime_base,
                 "mapping_spans":contract.placement.mapping_spans.iter().copied().map(span).collect::<Vec<_>>()},
             "stop":{"location":target(stopped.location),"reason":stop(contract.target, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},

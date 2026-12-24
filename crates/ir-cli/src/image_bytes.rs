@@ -236,6 +236,7 @@ impl Options {
             }
             Kind::N64 => {
                 let rom = ir_core::io::read_file(path, ir_image::n64::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+                source = retain_file.then(|| rom.clone());
                 ir_image::admit(ImageSource::N64(rom), placement, AdmissionPolicy::default())
             }
         }.map_err(|e| e.to_string())?;

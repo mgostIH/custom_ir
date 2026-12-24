@@ -81,7 +81,8 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
     active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project_data: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
-    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, cap: usize,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>,
+    gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>, cap: usize,
 ) -> Result<(), String> {
     let mut sessions = crate::runtime::session::SessionManager::new();
     let mut line = Vec::new();
@@ -98,7 +99,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, generation.get(), active, bound, project_data, overlay, trace, live, gba_rom, &mut sessions, cap)
+            respond(content, generation.get(), active, bound, project_data, overlay, trace, live, gba_rom, gdb_extra, &mut sessions, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -272,7 +273,8 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
 fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
-    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
+    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
@@ -311,9 +313,9 @@ fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound:
         "ping" => Ok(json!({})),
         "tools/list" => Ok(schema::tools(&StartupCapabilities {
             indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(),
-            live: live.is_some() || gba_rom.is_some(), live_linux: live.is_some(),
+            live: live.is_some() || gba_rom.is_some() || gdb_extra.is_some(), live_linux: live.is_some(),
         })),
-        "tools/call" => call(params, active, bound, project, overlay, trace, live, gba_rom, sessions, cap),
+        "tools/call" => call(params, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -422,6 +424,7 @@ struct ToolContext<'a, 'index, 'elf> {
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
     live: Option<crate::runtime::LiveImage<'a>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'a>>,
+    gdb_extra: Option<crate::runtime::GdbExtraImage<'a>>,
     sessions: &'a mut crate::runtime::session::SessionManager,
     cap: usize,
     out: Bounded,
@@ -433,7 +436,8 @@ struct ToolContext<'a, 'index, 'elf> {
 fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
-    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
+    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
     let spec = registry::specs().iter().find(|spec| spec.name == name);
@@ -444,7 +448,7 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
-    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, sessions, cap, out: Bounded::new(cap),
+    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, cap, out: Bounded::new(cap),
         query_error: false, index_metadata };
     let result = spec.invoke(arguments, &mut context)?;
     let ToolContext { active, mut out, query_error, index_metadata, .. } = context;

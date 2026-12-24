@@ -23,6 +23,7 @@ pub struct StubFeatures {
     pub has_target_xml: bool,
     pub has_libraries: bool,
     pub swbreak: bool,
+    pub hwbreak: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,9 +32,31 @@ pub enum StopReply {
         signal: u8,
         thread: Option<String>,
         reason: Option<String>,
+        watch_addr: Option<u64>,
     },
     Exited(i32),
     Terminated(u8),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BpError {
+    /// Stub answered empty (`""`) or `E..` refusing this breakpoint/watchpoint.
+    Refused(String),
+    /// Transport/framing failure; stream may be desynchronized.
+    Transport(String),
+}
+
+impl std::fmt::Display for BpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(s) | Self::Transport(s) => f.write_str(s),
+        }
+    }
+}
+
+enum RecvError {
+    Timeout,
+    Fatal(String),
 }
 
 pub struct RspClient {
@@ -49,6 +72,29 @@ pub struct RspClient {
 pub enum Offsets {
     Reloc { text: Option<u64>, data: Option<u64> },
     TextSeg { text_seg: u64, data: Option<u64> },
+}
+
+/// Validate a GDB RSP thread identifier against the hex or `p<pid>.<tid>` grammar,
+/// rejecting framing delimiters (`$`, `#`, `;`, `:`, `,`, `*`, `}`, whitespace, etc.).
+pub fn is_valid_rsp_thread_id(tid: &str) -> bool {
+    if ir_protocol::validate_thread_id(tid).is_err() {
+        return false;
+    }
+    if let Some(rest) = tid.strip_prefix('p') {
+        let mut parts = rest.split('.');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(pid), Some(sub), None) => {
+                !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !sub.is_empty()
+                    && sub.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            (Some(pid), None, None) => !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_hexdigit()),
+            _ => false,
+        }
+    } else {
+        !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_hexdigit())
+    }
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -287,8 +333,7 @@ impl RspClient {
 
     fn negotiate(&mut self) -> Result<(), String> {
         // Advertise stop-reply formats we can parse (including hwbreak+ so mGBA
-        // emits structured T05 replies instead of S05k); watchpoint installation
-        // remains refused by GdbMachine::install.
+        // emits structured T05 replies instead of S05k).
         let reply = self.query("qSupported:swbreak+;hwbreak+;xmlRegisters=i386,mips,arm")?;
         let mut feats = StubFeatures {
             packet_size: DEFAULT_PACKET_SIZE,
@@ -307,6 +352,8 @@ impl RspClient {
                 feats.has_libraries = true;
             } else if item == "swbreak+" {
                 feats.swbreak = true;
+            } else if item == "hwbreak+" {
+                feats.hwbreak = true;
             }
         }
         if feats.no_ack {
@@ -338,7 +385,7 @@ impl RspClient {
         match self.query("qC") {
             Ok(qc) => {
                 if let Some(tid) = qc.strip_prefix("QC")
-                    && !tid.is_empty()
+                    && is_valid_rsp_thread_id(tid)
                 {
                     self.current_thread = Some(tid.to_string());
                 }
@@ -427,20 +474,45 @@ impl RspClient {
         if self.desynced {
             return Err("RSP stream is desynchronized or closed".into());
         }
-        let res = self.recv_raw_inner();
-        if res.is_err() {
+        let res = self.recv_raw_inner(false);
+        match res {
+            Ok(data) => Ok(data),
+            Err(RecvError::Fatal(e)) => {
+                self.desynced = true;
+                Err(e)
+            }
+            Err(RecvError::Timeout) => {
+                self.desynced = true;
+                Err("RSP read timed out".into())
+            }
+        }
+    }
+
+    fn recv_raw_allow_timeout(&mut self) -> Result<Vec<u8>, RecvError> {
+        if self.desynced {
+            return Err(RecvError::Fatal("RSP stream is desynchronized or closed".into()));
+        }
+        let res = self.recv_raw_inner(true);
+        if matches!(res, Err(RecvError::Fatal(_))) {
             self.desynced = true;
         }
         res
     }
 
-    fn recv_raw_inner(&mut self) -> Result<Vec<u8>, String> {
+    fn recv_raw_inner(&mut self, allow_start_timeout: bool) -> Result<Vec<u8>, RecvError> {
         for _ in 0..MAX_RETRIES {
             // Skip stray acks/newlines/notifications before packet start '$'.
             loop {
-                let b = self
-                    .read_byte()
-                    .map_err(|e| format!("RSP read failed: {e}"))?;
+                let b = match self.read_byte() {
+                    Ok(byte) => byte,
+                    Err(e)
+                        if allow_start_timeout
+                            && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                    {
+                        return Err(RecvError::Timeout);
+                    }
+                    Err(e) => return Err(RecvError::Fatal(format!("RSP read failed: {e}"))),
+                };
                 if b == b'$' {
                     break;
                 }
@@ -448,16 +520,16 @@ impl RspClient {
                     continue;
                 }
                 if b == b'%' {
-                    self.drain_notification()?;
+                    self.drain_notification().map_err(RecvError::Fatal)?;
                     continue;
                 }
-                return Err(format!("unexpected byte {b:#04x} before RSP packet start"));
+                return Err(RecvError::Fatal(format!("unexpected byte {b:#04x} before RSP packet start")));
             }
-            let payload = self.read_until_checksum()?;
+            let payload = self.read_until_checksum().map_err(RecvError::Fatal)?;
             let mut sum_hex = [0u8; 2];
             self.reader
                 .read_exact(&mut sum_hex)
-                .map_err(|e| format!("RSP checksum read failed: {e}"))?;
+                .map_err(|e| RecvError::Fatal(format!("RSP checksum read failed: {e}")))?;
             let expected = hex_nibble(sum_hex[0])
                 .and_then(|hi| Ok((hi << 4) | hex_nibble(sum_hex[1])?))
                 .ok();
@@ -467,7 +539,7 @@ impl RspClient {
                     self.writer
                         .write_all(b"+")
                         .and_then(|()| self.writer.flush())
-                        .map_err(|e| format!("RSP ack write failed: {e}"))?;
+                        .map_err(|e| RecvError::Fatal(format!("RSP ack write failed: {e}")))?;
                 }
                 return Ok(payload);
             }
@@ -475,10 +547,10 @@ impl RspClient {
                 self.writer
                     .write_all(b"-")
                     .and_then(|()| self.writer.flush())
-                    .map_err(|e| format!("RSP nak write failed: {e}"))?;
+                    .map_err(|e| RecvError::Fatal(format!("RSP nak write failed: {e}")))?;
             }
         }
-        Err("RSP checksum mismatch retry limit exceeded".into())
+        Err(RecvError::Fatal("RSP checksum mismatch retry limit exceeded".into()))
     }
 
     fn read_until_checksum(&mut self) -> Result<Vec<u8>, String> {
@@ -610,56 +682,159 @@ impl RspClient {
     }
 
     pub fn write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.write_memory_progress(addr, data).map_err(|(_, e)| e)
+    }
+
+    /// Write memory in RSP `M` chunks, returning `(bytes_written, error)` on failure
+    /// so callers can honestly mark partial mutation progress.
+    pub fn write_memory_progress(&mut self, addr: u64, data: &[u8]) -> Result<(), (usize, String)> {
         if data.is_empty() {
             return Ok(());
         }
         let max_from_pkt = self.features.packet_size.saturating_sub(64) / 2;
         let chunk_size = max_from_pkt.clamp(1, MAX_MEMORY_CHUNK);
         let mut cur = addr;
+        let mut written = 0usize;
         for chunk in data.chunks(chunk_size) {
             let cmd = format!("M{cur:x},{:x}:{}", chunk.len(), hex_encode(chunk));
-            let reply = self.query_checked(&cmd)?;
+            let reply = self.query_checked(&cmd).map_err(|e| (written, e))?;
             if reply != "OK" {
-                return Err(format!("memory write at {cur:#x} failed: {reply:?}"));
+                return Err((written, format!("memory write at {cur:#x} failed: {reply:?}")));
             }
+            written += chunk.len();
             cur = cur
                 .checked_add(chunk.len() as u64)
-                .ok_or("memory address overflow")?;
+                .ok_or_else(|| (written, "memory address overflow".to_string()))?;
         }
         Ok(())
     }
 
-    pub fn set_sw_breakpoint(&mut self, addr: u64, kind: u32) -> Result<(), String> {
-        let cmd = format!("Z0,{addr:x},{kind:x}");
-        let reply = self.query_checked(&cmd)?;
+    pub fn set_breakpoint(&mut self, bp_type: u8, addr: u64, kind: u32) -> Result<(), BpError> {
+        let cmd = format!("Z{bp_type},{addr:x},{kind:x}");
+        let reply = self.query(&cmd).map_err(BpError::Transport)?;
+        if let Some(err) = parse_error_reply(&reply) {
+            return Err(BpError::Refused(format!("{cmd}: {err}")));
+        }
         if reply == "OK" {
             Ok(())
         } else if reply.is_empty() {
-            Err("stub does not support Z0 software breakpoints".into())
+            Err(BpError::Refused(format!("stub does not support Z{bp_type} breakpoints")))
         } else {
-            Err(format!("Z0 at {addr:#x} failed: {reply:?}"))
+            Err(BpError::Refused(format!("Z{bp_type} at {addr:#x} failed: {reply:?}")))
         }
+    }
+
+    /// Install a software breakpoint (`Z0`), falling back to a hardware breakpoint
+    /// (`Z1`) when the stub refuses `Z0` (e.g., read-only ROM space such as GUI mGBA).
+    /// Returns the installed breakpoint type (`0` or `1`).
+    pub fn set_breakpoint_with_fallback(&mut self, addr: u64, kind: u32) -> Result<u8, BpError> {
+        match self.set_breakpoint(0, addr, kind) {
+            Ok(()) => Ok(0),
+            Err(BpError::Transport(e)) => Err(BpError::Transport(e)),
+            Err(BpError::Refused(_)) => self.set_breakpoint(1, addr, kind).map(|()| 1),
+        }
+    }
+
+    pub fn remove_breakpoint(&mut self, bp_type: u8, addr: u64, kind: u32) -> Result<(), String> {
+        let cmd = format!("z{bp_type},{addr:x},{kind:x}");
+        let reply = self.query_checked(&cmd)?;
+        if reply == "OK" {
+            Ok(())
+        } else {
+            Err(format!("z{bp_type} at {addr:#x} not confirmed removed: {reply:?}"))
+        }
+    }
+
+    pub fn set_sw_breakpoint(&mut self, addr: u64, kind: u32) -> Result<(), String> {
+        self.set_breakpoint(0, addr, kind).map_err(|e| e.to_string())
     }
 
     pub fn remove_sw_breakpoint(&mut self, addr: u64, kind: u32) -> Result<(), String> {
-        let cmd = format!("z0,{addr:x},{kind:x}");
-        let reply = self.query_checked(&cmd)?;
-        if reply == "OK" || reply.is_empty() {
-            Ok(())
+        self.remove_breakpoint(0, addr, kind)
+    }
+
+    /// Install a hardware watchpoint (`wp_type`: `2` write, `3` read, `4` access).
+    /// Returns `Ok(false)` when the stub answers empty (`""`) indicating unsupported.
+    pub fn set_watchpoint(&mut self, wp_type: u8, addr: u64, len: u32) -> Result<bool, BpError> {
+        let cmd = format!("Z{wp_type},{addr:x},{len:x}");
+        let reply = self.query(&cmd).map_err(BpError::Transport)?;
+        if let Some(err) = parse_error_reply(&reply) {
+            return Err(BpError::Refused(format!("{cmd}: {err}")));
+        }
+        if reply == "OK" {
+            Ok(true)
+        } else if reply.is_empty() {
+            Ok(false)
         } else {
-            Err(format!("z0 at {addr:#x} failed: {reply:?}"))
+            Err(BpError::Refused(format!("Z{wp_type} at {addr:#x} failed: {reply:?}")))
         }
     }
 
+    pub fn remove_watchpoint(&mut self, wp_type: u8, addr: u64, len: u32) -> Result<(), String> {
+        self.remove_breakpoint(wp_type, addr, len)
+    }
+
+    /// Enumerate threads via bounded `qfThreadInfo`/`qsThreadInfo`.
+    /// Returns `Ok(None)` when the stub does not support thread enumeration.
+    pub fn list_threads(&mut self) -> Result<Option<Vec<String>>, String> {
+        let mut threads = Vec::new();
+        let mut first = true;
+        for _ in 0..ir_protocol::MAX_THREADS {
+            let cmd = if first { "qfThreadInfo" } else { "qsThreadInfo" };
+            let reply = self.query(cmd)?;
+            if reply.is_empty() || parse_error_reply(&reply).is_some() {
+                return if first {
+                    Ok(None)
+                } else {
+                    Err(format!("{cmd} failed mid-enumeration: {reply:?}"))
+                };
+            }
+            if reply == "l" {
+                return Ok(Some(threads));
+            }
+            let Some(rest) = reply.strip_prefix('m') else {
+                return if first {
+                    Ok(None)
+                } else {
+                    Err(format!("unexpected {cmd} reply: {reply:?}"))
+                };
+            };
+            for tok in rest.split(',').filter(|t| !t.is_empty()) {
+                if is_valid_rsp_thread_id(tok)
+                    && !threads.iter().any(|existing: &String| existing == tok)
+                    && threads.len() < ir_protocol::MAX_THREADS
+                {
+                    threads.push(tok.to_string());
+                }
+            }
+            first = false;
+        }
+        Ok(Some(threads))
+    }
+
     pub fn select_thread(&mut self, tid: &str) -> Result<(), String> {
+        if !is_valid_rsp_thread_id(tid) {
+            return Err(format!("invalid RSP thread id {tid:?}"));
+        }
         let cmd = format!("Hg{tid}");
         let reply = self.query_checked(&cmd)?;
-        if reply == "OK" || reply.is_empty() {
+        if reply == "OK" {
             self.current_thread = Some(tid.to_string());
             Ok(())
         } else {
             Err(format!("Hg{tid} failed: {reply:?}"))
         }
+    }
+
+    pub fn send_interrupt(&mut self) -> Result<(), String> {
+        if self.desynced {
+            return Err("RSP stream is desynchronized or closed".into());
+        }
+        if let Err(e) = self.writer.write_all(b"\x03").and_then(|()| self.writer.flush()) {
+            self.desynced = true;
+            return Err(format!("RSP interrupt write failed: {e}"));
+        }
+        Ok(())
     }
 
     fn recv_stop_reply(&mut self) -> Result<StopReply, String> {
@@ -677,9 +852,6 @@ impl RspClient {
             let reply = String::from_utf8(expanded)
                 .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
             let parsed = parse_stop_reply(&reply)?;
-            if let StopReply::Signal { thread: Some(ref tid), .. } = parsed {
-                self.current_thread = Some(tid.clone());
-            }
             return Ok(parsed);
         }
         self.desynced = true;
@@ -687,16 +859,19 @@ impl RspClient {
     }
 
     pub fn single_step(&mut self) -> Result<StopReply, String> {
-        if let Some(tid) = self.current_thread.clone() {
-            if self.features.vcont_step_tid {
+        // In GDB RSP `vCont?`, lowercase `s` covers thread-qualified `vCont;s:<tid>`
+        // (uppercase `S` means step with signal, not thread selection).
+        if let Some(tid) = self.current_thread.clone().filter(|t| is_valid_rsp_thread_id(t)) {
+            if self.features.vcont_step {
                 self.send_raw(format!("vCont;s:{tid}").as_bytes())?;
                 return self.recv_stop_reply();
             }
-            if !self.features.vcont_step {
-                let _ = self.query(&format!("Hc{tid}"));
-                self.send_raw(b"s")?;
-                return self.recv_stop_reply();
+            let hc_reply = self.query_checked(&format!("Hc{tid}"))?;
+            if hc_reply != "OK" {
+                return Err(format!("Hc{tid} not confirmed: {hc_reply:?}"));
             }
+            self.send_raw(b"s")?;
+            return self.recv_stop_reply();
         }
         let cmd = if self.features.vcont_step {
             "vCont;s"
@@ -715,6 +890,57 @@ impl RspClient {
         };
         self.send_raw(cmd.as_bytes())?;
         self.recv_stop_reply()
+    }
+
+    /// Continue execution, sending raw `\x03` Ctrl-C if waiting for the stop reply
+    /// hits the configured read timeout. Returns `(reply, true)` when interrupted.
+    /// Note: if a real target stop races with timeout-triggered `\x03`, the caller
+    /// observes `Interrupted` for this wait.
+    pub fn continue_run_interruptible(&mut self) -> Result<(StopReply, bool), String> {
+        let cmd = if self.features.vcont_cont {
+            "vCont;c"
+        } else {
+            "c"
+        };
+        self.send_raw(cmd.as_bytes())?;
+        let prev_read = self.reader.get_ref().read_timeout().ok().flatten();
+        let prev_write = self.writer.write_timeout().ok().flatten();
+        let mut interrupted = false;
+        let result = (|| -> Result<(StopReply, bool), String> {
+            for _ in 0..MAX_XFER_CHUNKS {
+                let raw = match self.recv_raw_allow_timeout() {
+                    Ok(bytes) => bytes,
+                    Err(RecvError::Timeout) if !interrupted => {
+                        interrupted = true;
+                        self.send_interrupt()?;
+                        let _ = self.set_timeout(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(RecvError::Timeout) => {
+                        self.desynced = true;
+                        return Err("timed out waiting for stop reply after Ctrl-C interrupt".into());
+                    }
+                    Err(RecvError::Fatal(e)) => return Err(e),
+                };
+                if raw.first() == Some(&b'O')
+                    && raw.len() >= 3
+                    && !raw.len().is_multiple_of(2)
+                    && raw[1..].iter().all(u8::is_ascii_hexdigit)
+                {
+                    continue;
+                }
+                let expanded = expand_rle(&raw)?;
+                let reply = String::from_utf8(expanded)
+                    .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
+                let parsed = parse_stop_reply(&reply)?;
+                return Ok((parsed, interrupted));
+            }
+            self.desynced = true;
+            Err("exceeded maximum console output packets waiting for RSP stop reply".into())
+        })();
+        let _ = self.reader.get_ref().set_read_timeout(prev_read);
+        let _ = self.writer.set_write_timeout(prev_write);
+        result
     }
 
     pub fn qoffsets(&mut self) -> Result<Option<Offsets>, String> {
@@ -820,6 +1046,7 @@ pub fn parse_stop_reply(reply: &str) -> Result<StopReply, String> {
             signal: sig,
             thread: None,
             reason: None,
+            watch_addr: None,
         });
     }
     if let Some(rest) = reply.strip_prefix('T') {
@@ -830,12 +1057,23 @@ pub fn parse_stop_reply(reply: &str) -> Result<StopReply, String> {
             .map_err(|_| format!("invalid T stop signal {reply:?}"))?;
         let mut thread = None;
         let mut reason = None;
+        let mut watch_addr = None;
         for field in rest[2..].split(';').filter(|f| !f.is_empty()) {
             if let Some((k, v)) = field.split_once(':') {
                 match k {
                     "thread" => thread = Some(v.to_string()),
-                    "swbreak" | "hwbreak" | "watch" | "rwatch" | "awatch" => {
+                    "swbreak" | "hwbreak" => {
                         reason = Some(k.to_string());
+                    }
+                    "watch" | "rwatch" | "awatch" => {
+                        reason = Some(k.to_string());
+                        let trimmed = v.trim_start_matches("0x").trim_start_matches("0X");
+                        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(format!("invalid {k} address {v:?} in stop reply {reply:?}"));
+                        }
+                        let addr = u64::from_str_radix(trimmed, 16)
+                            .map_err(|_| format!("invalid {k} address {v:?} in stop reply {reply:?}"))?;
+                        watch_addr = Some(addr);
                     }
                     _ => {}
                 }
@@ -847,6 +1085,7 @@ pub fn parse_stop_reply(reply: &str) -> Result<StopReply, String> {
             signal: sig,
             thread,
             reason,
+            watch_addr,
         });
     }
     if let Some(rest) = reply.strip_prefix('W') {
@@ -887,6 +1126,16 @@ mod tests {
                 signal: 5,
                 thread: Some("p12.34".into()),
                 reason: Some("swbreak".into()),
+                watch_addr: None,
+            }
+        );
+        assert_eq!(
+            parse_stop_reply("T05thread:1;awatch:00402000;").expect("awatch"),
+            StopReply::Signal {
+                signal: 5,
+                thread: Some("1".into()),
+                reason: Some("awatch".into()),
+                watch_addr: Some(0x0040_2000),
             }
         );
         assert_eq!(parse_stop_reply("W00").expect("exit"), StopReply::Exited(0));
@@ -895,6 +1144,14 @@ mod tests {
         assert_eq!(parse_stop_reply("X0b;process:42").expect("mp term"), StopReply::Terminated(11));
         assert!(parse_stop_reply("T0").is_err());
         assert!(parse_stop_reply("E01").is_err());
+        assert!(parse_stop_reply("T05watch:nothex;").is_err());
+        assert!(parse_stop_reply("T05rwatch:;").is_err());
+        assert!(is_valid_rsp_thread_id("1"));
+        assert!(is_valid_rsp_thread_id("p12.34"));
+        assert!(!is_valid_rsp_thread_id(""));
+        assert!(!is_valid_rsp_thread_id("1;foo"));
+        assert!(!is_valid_rsp_thread_id("1#aa"));
+        assert!(!is_valid_rsp_thread_id("$1"));
     }
 
     #[test]

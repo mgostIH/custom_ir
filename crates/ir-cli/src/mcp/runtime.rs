@@ -61,7 +61,7 @@ fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_
 
 fn live_session(arguments: &Value, context: &ToolContext<'_, '_, '_>) -> Result<(), InvalidParams> {
     reject_null(arguments)?;
-    context.spec.live_session(context.live, context.gba_rom)
+    context.spec.live_session(context.live, context.gba_rom, context.gdb_extra)
 }
 
 pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
@@ -70,17 +70,48 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         return Err(invalid("runtime_session_start requires --max-output-bytes >= 256 so session_id cannot be truncated"));
     }
     let req: runtime::session::StartRequest = parse(arguments)?;
-    let res = context.sessions.start(context.live, context.gba_rom, req).map(|mut value| {
-        for key in ["gba_scope", "attestation", "evidence_level", "code_generation"] {
+    let res = context.sessions.start(context.live, context.gba_rom, context.gdb_extra, req).and_then(|mut value| {
+        let sid = value.get("session_id").and_then(Value::as_u64);
+        let backend = value.get("backend").cloned();
+        let mut trimmed = false;
+        for key in ["gba_scope", "attestation", "evidence_level", "code_generation", "objects"] {
             let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
             if fits {
                 break;
             }
-            if let Some(obj) = value.as_object_mut() {
-                obj.remove(key);
+            if let Some(obj) = value.as_object_mut()
+                && obj.remove(key).is_some()
+            {
+                trimmed = true;
             }
         }
-        value
+        let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
+        if !fits {
+            if let Some(id) = sid {
+                let minimal = serde_json::json!({
+                    "session_id": id,
+                    "backend": backend,
+                    "state": "live",
+                    "truncated": true,
+                });
+                if serde_json::to_vec(&minimal).is_ok_and(|bytes| bytes.len() < context.cap) {
+                    return Ok(minimal);
+                }
+                let _ = context.sessions.close(id);
+            }
+            return Err("runtime_session_start response exceeds --max-output-bytes; session closed".into());
+        }
+        if trimmed {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("truncated".into(), Value::Bool(true));
+            }
+            if !serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap)
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.remove("truncated");
+            }
+        }
+        Ok(value)
     });
     emit_json(res, context)
 }

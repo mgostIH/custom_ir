@@ -49,9 +49,9 @@ impl LinuxPtraceMachine {
     pub fn new(child: Tracee) -> Result<Self> {
         let image = Image::attest(&child)?;
         // Verified at attach, probe/observation stops, non-terminal run stops,
-        // and PTRACE_EVENT_EXIT (not kernel-enforced seccomp against transient
-        // revert-before-stop writes between stops).
-        let attestation = AttestationReport::verified_interval(image.exec_bytes);
+        // and PTRACE_EVENT_EXIT. Boundary checks do not prove immutability
+        // between stops, so advertise VerifiedAtStop rather than VerifiedInterval.
+        let attestation = AttestationReport::verified_at_stop(image.exec_bytes);
         let regs = Registers::load(&child)?;
         Ok(Self {
             child, image, attestation, regs, memory: Memory::default(), watches: Watches::default(),

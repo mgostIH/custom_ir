@@ -160,7 +160,11 @@ impl Recording {
         stop: StopReport,
         on_limit: TruncationReason,
     ) -> Self {
-        let completeness = if stop.reason == StopReason::StepLimit { Completeness::Truncated(on_limit) } else { Completeness::Complete };
+        let completeness = if matches!(stop.reason, StopReason::StepLimit | StopReason::Interrupted) {
+            Completeness::Truncated(on_limit)
+        } else {
+            Completeness::Complete
+        };
         Self { contract, attestation, objects, events, stop, completeness }
     }
 }

@@ -309,9 +309,20 @@ pub(super) fn probe_with(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let ctx = Context { arch: report.contract.target, lookup };
-    let limit = if report.completeness == Completeness::Complete { "" } else { " (event limit)" };
-    writeln!(out, "{} at {:#x}: {} events{limit}; {}", report.contract.sha1,
-        report.contract.placement.runtime_base, report.events.len(), ctx.stop(report.stop.reason))?;
+    let limit = match report.completeness {
+        Completeness::Complete => "",
+        Completeness::Truncated(ir_protocol::TruncationReason::EventLimit) => " (event limit)",
+        Completeness::Truncated(ir_protocol::TruncationReason::StepLimit) => " (step limit)",
+    };
+    let att = &report.attestation;
+    let role = if att.evidence_level.allows_attribution() && att.code_generation.is_initial() {
+        ""
+    } else {
+        " (bound base image)"
+    };
+    writeln!(out, "{}{role} at {:#x} [evidence={} gen={}]: {} events{limit}; {}", report.contract.sha1,
+        report.contract.placement.runtime_base, att.evidence_level.as_str(), att.code_generation.0,
+        report.events.len(), ctx.stop(report.stop.reason))?;
     for event in &report.events {
         write!(out, "#{} probe {}: ", event.epoch.0, event.probe_id.0)?;
         ctx.event(out, &event.payload)?;

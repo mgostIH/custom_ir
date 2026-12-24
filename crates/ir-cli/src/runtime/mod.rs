@@ -37,7 +37,13 @@ pub(crate) mod session {
     pub(crate) struct ExtractRequest;
     impl SessionManager {
         pub(crate) fn new() -> Self { Self }
-        pub(crate) fn start(&mut self, _l: Option<crate::runtime::LiveImage<'_>>, _g: Option<crate::runtime::GbaLiveImage<'_>>, _r: StartRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn start(
+            &mut self,
+            _l: Option<crate::runtime::LiveImage<'_>>,
+            _g: Option<crate::runtime::GbaLiveImage<'_>>,
+            _e: Option<crate::runtime::GdbExtraImage<'_>>,
+            _r: StartRequest,
+        ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn control_json(&mut self, _v: Value) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn close(&mut self, _id: u64) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
@@ -119,6 +125,20 @@ pub(crate) struct GbaLiveImage<'a> {
     pub len: u64,
     /// Optional paired ELF symbol image from `--real`, retaining checked GBA function extents.
     pub symbols: Option<&'a [u8]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GdbExtraKind {
+    Pe,
+    N64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GdbExtraImage<'a> {
+    pub path: &'a Path,
+    pub kind: GdbExtraKind,
+    pub sha1: [u8; 20],
+    pub len: u64,
 }
 
 #[derive(Default, Deserialize)]
