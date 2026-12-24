@@ -481,6 +481,27 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
                     for _ in range(n):
                         added_exhaustive.append({'key': list(sem_key), 'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list)})
 
+    # Catch missing-source transitions at identical non-None blocks (even if the
+    # old unsourced record is matched elsewhere via block renumbering).
+    def by_block(sites):
+        mapped = {}
+        for (owner, block, kind, source), (state, targets, _details) in sites.items():
+            if block is not None:
+                mapped.setdefault((owner, block, kind), []).append((source, state, targets))
+        return mapped
+
+    old_blocks = by_block(before)
+    new_blocks = by_block(after)
+    for bkey in sorted(set(old_blocks) & set(new_blocks)):
+        old_srcs = {src for src, _s, _t in old_blocks[bkey]}
+        new_srcs = {src for src, _s, _t in new_blocks[bkey]}
+        if old_srcs != new_srcs and (None in old_srcs or None in new_srcs):
+            ambiguous_siblings.append({
+                'key': [list(bkey[0]), bkey[2], None],
+                'block': bkey[1],
+                'reason': 'shared_block_source_transition',
+            })
+
     # Catch missing-source transitions (same block or renumbered block) ONLY across
     # residual unmatched sites so legitimate pure block renumbering passes cleanly.
     for (owner, kind), (old_none_flags, new_none_flags) in sorted(residual_by_ok.items()):

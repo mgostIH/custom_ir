@@ -514,6 +514,34 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertEqual(res_pair['ambiguous_siblings'], 0)
             self.assertEqual(res_pair['block_id_shifted_exhaustive'], 1)
 
+            # Same-block promotion masked by another renumbered unsourced Open record must fail closed.
+            def write_sites_list(path, sites):
+                rows = [
+                    {'kind': 'header', 'version': INDEX_VERSION,
+                     'header': {'semantic_contract': {'sha1': 'ab' * 20, 'isa': 'x86'}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': sites},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+
+            masked_old = write_sites_list(root / 'm_old.index', [
+                {'kind': 'computed_call', 'source': None, 'block': 7, 'completeness': 'open', 'targets': []},
+            ])
+            masked_new = write_sites_list(root / 'm_new.index', [
+                {'kind': 'computed_call', 'source': None, 'block': 9, 'completeness': 'open', 'targets': []},
+                {'kind': 'computed_call', 'source': [0, 104], 'block': 7, 'completeness': 'exhaustive', 'targets': [[0, 200]]},
+            ])
+            res_masked = expansion_diff(masked_old, masked_new)
+            self.assertFalse(res_masked['hard_soundness_ok'])
+            self.assertGreaterEqual(res_masked['ambiguous_siblings'], 1)
+
             # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
             rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)
             digest = sha256(rich)
