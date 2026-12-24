@@ -56,8 +56,9 @@ Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 runtime_plan_probes uses only a startup --index and does not run an executable.
 --assume-default-mxcsr binds the startup Receipt v5 session policy only; per-call tools
 (check_*, proof_compare, decompile_pseudo, eval_*) still require explicit assume_default_mxcsr: true.
---allow-live-runtime executes the startup --elf as a real Linux x86-64 OS process
-(with supplied arguments) or boots the startup --rom / --real cartridge under ir-mgba-adapter.
+--allow-live-runtime enables live execution: --elf as a real Linux x86-64 process
+(with supplied arguments), --rom / --real under ir-mgba-adapter, or backend \"gdb\"
+attached via ir-gdb-adapter for --elf, --pe, --n64, --rom, or --real.
 This is not a filesystem sandbox. Trust the executable and arguments.
 Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode

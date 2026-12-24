@@ -284,7 +284,11 @@ impl RegLayout {
             let cur = read_cur(raw, slot.offset, slot.byte_len)?;
             let mut flags = decode_u64(&cur, self.endian);
             if reg == registers::x86::RFLAGS {
-                flags = value.low_u64();
+                let raw_val = value.low_u64();
+                if slot.byte_len < 8 && raw_val >= (1u64 << (slot.byte_len * 8)) {
+                    return Err(format!("value {raw_val:#x} exceeds {}-bit GDB {} slot", slot.byte_len * 8, slot.name));
+                }
+                flags = raw_val;
             } else if let Some(&(_, bit)) = registers::x86::FLAGS.iter().find(|&&(f, _)| f == reg) {
                 if value.low_u64() != 0 {
                     flags |= 1u64 << bit;
@@ -327,7 +331,7 @@ impl RegLayout {
             return Ok(None);
         };
         let _ = read_cur(raw, slot.offset, slot.byte_len)?;
-        let enc = encode_bits(value, slot.byte_len, self.endian);
+        let enc = encode_bits(isa, slot, value, self.endian)?;
         for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
             *dst = Some(b);
         }
@@ -345,7 +349,11 @@ impl RegLayout {
             };
             let mut flags = decode_u64(cur_slice, self.endian);
             if reg == registers::x86::RFLAGS {
-                flags = value.low_u64();
+                let raw_val = value.low_u64();
+                if slot.byte_len < 8 && raw_val >= (1u64 << (slot.byte_len * 8)) {
+                    return Err(format!("value {raw_val:#x} exceeds {}-bit GDB {} slot", slot.byte_len * 8, slot.name));
+                }
+                flags = raw_val;
             } else if let Some(&(_, bit)) = registers::x86::FLAGS.iter().find(|&&(f, _)| f == reg) {
                 if value.low_u64() != 0 {
                     flags |= 1u64 << bit;
@@ -385,7 +393,7 @@ impl RegLayout {
         let Some(slot) = self.slot_for_ir(reg) else {
             return Ok(None);
         };
-        let enc = encode_bits(value, slot.byte_len, self.endian);
+        let enc = encode_bits(isa, slot, value, self.endian)?;
         let Some(dst) = raw.get_mut(slot.offset..slot.offset + slot.byte_len) else {
             return Err(format!("GDB register packet truncated at {}", slot.name));
         };
@@ -521,8 +529,18 @@ fn encode_u64(value: u64, byte_len: usize, endian: Endian) -> Vec<u8> {
     }
 }
 
-fn encode_bits(value: &Bits, byte_len: usize, endian: Endian) -> Vec<u8> {
+fn encode_bits(isa: Isa, slot: &RegSlot, value: &Bits, endian: Endian) -> Result<Vec<u8>, String> {
+    let byte_len = slot.byte_len;
     let le = value.to_le_bytes();
+    if le.len() > byte_len {
+        let sign_ok = isa == Isa::MipsO32
+            && byte_len == 4
+            && (le[3] & 0x80 != 0)
+            && le[byte_len..].iter().all(|&b| b == 0xff);
+        if !sign_ok && le[byte_len..].iter().any(|&b| b != 0) {
+            return Err(format!("value exceeds {}-bit GDB {} slot", byte_len * 8, slot.name));
+        }
+    }
     let mut out = vec![0u8; byte_len];
     let n = byte_len.min(le.len());
     match endian {
@@ -533,7 +551,7 @@ fn encode_bits(value: &Bits, byte_len: usize, endian: Endian) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -548,6 +566,10 @@ mod tests {
         x86.encode_single(&mut buf, registers::x86::RIP, &rip).expect("enc rip");
         let zf = Bits::from_u64(Width::B1, 1);
         x86.encode_single(&mut buf, RegId(20), &zf).expect("enc zf");
+        let mut opt_flags: Vec<Option<u8>> = buf.iter().copied().map(Some).collect();
+        let ovf = Bits::from_u64(Width::B64, 0x1_0000_0000);
+        assert!(x86.encode_single_slots(&mut opt_flags, registers::x86::RFLAGS, &ovf).is_err(), "rflags > 32-bit must fail closed");
+        assert!(x86.encode_single(&mut buf, registers::x86::RFLAGS, &ovf).is_err(), "encode_single rflags > 32-bit must fail closed");
         let (decoded, _) = x86.decode_bytes(&buf).expect("dec x86");
         assert_eq!(decoded[&registers::x86::RIP].low_u64(), 0x401000);
         assert_eq!(decoded[&RegId(20)].low_u64(), 1);

@@ -84,19 +84,23 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
              [--boot-frames N] [--keys SPEC] [--state FILE] [--save FILE] [--force-entry]
              [--reg REG=VAL ...] [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--max-steps N] [--adapter PATH] [--format text|json]
        custom-ir runtime probe --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--trace-out FILE]
-             [--max-events N] [--timeout-ms N] [--on-close detach|kill] [--adapter PATH] [--format text|json]
+             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
+             [--trace-out FILE] [--max-events N] [--timeout-ms N] [--on-close detach|kill]
+             [--allow-unverified] [--adapter PATH] [--format text|json]
        custom-ir runtime diverge --gdb HOST:PORT --gdb-b HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--max-events N] [--timeout-ms N]
-             [--on-close detach|kill] [--adapter PATH] [--format text|json]
+             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
+             [--max-events N] [--timeout-ms N] [--on-close detach|kill] [--allow-unverified]
+             [--adapter PATH] [--format text|json]
        custom-ir runtime diff-exec --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
              (--symbol NAME | --entry HEX) [--runtime-base HEX] [--timeout-ms N]
-             [--on-close detach|kill] [--adapter PATH] [--format text|json]
+             [--on-close detach|kill] [--allow-unverified] [--adapter PATH] [--format text|json]
 
 Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
-call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:w|rw].
+call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:r|w|rw].
 Plan uses only the index and reports semantic sites in index coordinates, without running a process.
 Live probes infer the machine transfer kind, including indirect tail jumps, and skip planned returns.
+GDB run-to-exit downgrades to unverified on W/X because RSP cannot re-read target memory after exit;
+use --max-events or a break probe when exporting Trace v2.
 Use call: at a call instruction and exec: at a function entry.
 Numeric ELF coordinates are link-time virtual addresses; static@HEX explicitly includes
 an analysis load base. Watch addresses within the image are relocated. Hardware watch hits

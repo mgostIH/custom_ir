@@ -1567,7 +1567,7 @@ impl MutableMachine for GdbMachine {
             let Some((gdb_num, enc)) = self
                 .layout
                 .encode_single_slots(&mut raw_slots, reg, value)
-                .map_err(|_| RuntimeError::MissingRegister(reg))?
+                .map_err(RuntimeError::Trace)?
             else {
                 return Err(RuntimeError::MissingRegister(reg));
             };

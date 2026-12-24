@@ -7,7 +7,7 @@
 //! The session journal survives termination until explicit close. Extraction
 //! selects a clipped execution lineage and yields only untrusted v2 evidence.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     process::Command,
     time::{Duration, Instant},
 };
@@ -124,7 +124,7 @@ struct LiveSession {
     image: AdmittedImage,
     journal: EventJournal,
     retained: usize,
-    probes: BTreeSet<u64>,
+    probes: BTreeMap<u64, Option<Coord>>,
     active_thread: Option<String>,
     thread_epoch: u64,
     snapshot_threads: BTreeMap<u64, (Option<String>, u64)>,
@@ -550,7 +550,7 @@ impl SessionManager {
                 image,
                 journal,
                 retained,
-                probes: BTreeSet::new(),
+                probes: BTreeMap::new(),
                 active_thread: initial_thread,
                 thread_epoch: 0,
                 snapshot_threads: BTreeMap::new(),
@@ -733,7 +733,7 @@ impl SessionManager {
                         return Err(format!("session {id} install probe failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0);
+                session.probes.insert(pid.0, Some(Coord { context: ctx, addr: pc }));
                 Ok(json!({"session_id": id, "action": "install_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx}))
             }
             ControlAction::InstallTransferProbe { addr, context, kind } => {
@@ -758,7 +758,7 @@ impl SessionManager {
                         return Err(format!("session {id} install transfer probe failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0);
+                session.probes.insert(pid.0, Some(Coord { context: ctx, addr: pc }));
                 let transfer_label = match transfer_kind {
                     TransferKind::DirectCall => "direct_call",
                     TransferKind::IndirectCall => "indirect_call",
@@ -802,7 +802,7 @@ impl SessionManager {
                         return Err(format!("session {id} install watch failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0);
+                session.probes.insert(pid.0, None);
                 Ok(json!({"session_id": id, "action": "install_watch", "probe_id": pid.0, "addr": format!("{start:#x}"), "len": len}))
             }
             ControlAction::RemoveProbe { probe_id } => {
@@ -825,8 +825,12 @@ impl SessionManager {
             ControlAction::ContinueToPc { addr, context } => {
                 let pc = parse_u64(&addr, "target pc")?;
                 let ctx = context.unwrap_or_else(|| default_context(arch));
+                let target = Coord { context: ctx, addr: pc };
+                if let Some((&existing_id, _)) = session.probes.iter().find(|(_, coord)| **coord == Some(target)) {
+                    return run_and_report(id, session, RunUntil::Trigger(ProbeId(existing_id)));
+                }
                 let spec = ProbeSpec {
-                    trigger: Trigger::Exec(Coord { context: ctx, addr: pc }),
+                    trigger: Trigger::Exec(target),
                     projections: Vec::new(),
                     mode: ProbeMode::Break,
                 };
