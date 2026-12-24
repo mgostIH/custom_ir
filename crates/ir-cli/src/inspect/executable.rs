@@ -1,6 +1,6 @@
 //! Inspection and indexing of ELF64 and PE32+ executables under their loader models.
 use ir_image::ImageBytes;
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter};
 use arch_common::registers::x86::LONG;
@@ -300,7 +300,8 @@ pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract 
 
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let bytes = ir_core::io::read_file(path, ir_core::io::MAX_EXECUTABLE_BYTES)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     let indexing = options.index.index_out.is_some();
     let assume_mxcsr = if indexing
         && let Some(out_path) = options.index.index_out.as_deref()
@@ -405,7 +406,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: loaded.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges, scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
                 entry_coverage:image.entry_coverage,
-                entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
+                entry: (image.entry.pc != image.base || image.code_end(image.entry.pc).is_some()).then_some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
@@ -575,7 +576,11 @@ fn run_loaded(
         }, true, decode);
     }
     if selected.is_empty() {
-        selected.push(entry.ok_or("PE image has no entry point; select a function with --symbol or --entry")?);
+        let missing_entry = match kind {
+            Kind::Pe => "PE image has no entry point; select a function with --symbol or --entry",
+            Kind::Elf => "ELF image has no entry point; select a function with --symbol or --entry",
+        };
+        selected.push(entry.ok_or(missing_entry)?);
     }
     if !options.links.is_empty() || options.project.as_ref().is_some_and(|p| !p.linked_libraries.is_empty()) {
         return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());

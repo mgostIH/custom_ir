@@ -2,11 +2,11 @@ use iced_x86::Code;
 use ir_protocol::{Bits, Endian};
 use ir_protocol::registers::x86::{FLAGS, RFLAGS};
 use ir_protocol::{
-    AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnGoal, RunUntil, RuntimeError,
+    AddrSpan, EvidenceLevel, FaultKind, Probe, ProbeId, ProbeMode, ReturnGoal, RunUntil, RuntimeError,
     StateDelta, StopReason, StopReport, TargetAddr, Trigger,
 };
 
-use super::{LinuxPtraceMachine, Result, observe::TransferSample, registers::{Registers, TF}};
+use super::{LinuxPtraceMachine, Result, image::DsoResolution, observe::TransferSample, registers::{Registers, TF}};
 use crate::sys::{Resume, Stop};
 
 #[derive(Clone, Copy)]
@@ -147,7 +147,12 @@ impl LinuxPtraceMachine {
             return self.run_loop(run);
         };
         let goal = self.goal(boundary)?;
-        self.memory.arm(&self.child, &self.image, goal.pc, None).map_err(|error| {
+        // Explicit `ReturnGoal::Address` in the main image must land on an
+        // established instruction boundary; ABI/stack/register return targets
+        // still require valid full-instruction decode and non-overlap.
+        let require_boundary = matches!(boundary, ReturnGoal::Address(_))
+            && self.image.contract.placement.contains_runtime_addr(goal.pc);
+        self.memory.arm(&self.child, &self.image, &self.observed_pcs, goal.pc, None, require_boundary).map_err(|error| {
             if matches!(error, RuntimeError::InvalidProbe) { RuntimeError::InvalidAddress(goal.pc) } else { error }
         })?;
         self.return_goal = Some(goal);
@@ -162,19 +167,58 @@ impl LinuxPtraceMachine {
     }
 
     fn run_loop(&mut self, run: &mut Run) -> Result<StopReason> {
+        // When resuming after a `SignalStop(sig)`, deliver that already-pending
+        // signal on the first resume transition rather than immediately looping
+        // back with `SignalStop(sig)` forever.
+        let mut allow_initial_signal_delivery = self.pending_signal != 0;
         loop {
             if let Some(reason) = self.terminal { return Ok(reason); }
             if let Some(id) = run.hit { return Ok(StopReason::ProbeHit(id)); }
-            if matches!(run.until, RunUntil::Return(_)) && self.pending_signal != 0 {
-                // Never deliver a signal into a guest handler during synchronous `RunUntil::Return`.
-                return Ok(StopReason::ExternalBoundary(Boundary::Interrupt(self.location())));
+            if matches!(run.until, RunUntil::Return(_))
+                && self.pending_signal != 0
+                && !allow_initial_signal_delivery
+            {
+                // Preserve pending signal for exactly one delivery transition on
+                // resume instead of silently swallowing it or marking terminal death.
+                // Wire `StopReason::SignalStop` uses GDB target signal numbering
+                // while `self.pending_signal` keeps native Linux numbering for ptrace.
+                return Ok(StopReason::SignalStop(linux_signal_to_gdb(self.pending_signal)));
             }
             if self.returned()? {
                 let loc = self.location();
-                if let ir_protocol::TargetAddr::External { addr, .. } = loc
-                    && let Some(refresh) = self.image.discover_for(&self.child, addr)
-                {
-                    self.image.commit_refresh(refresh);
+                if let ir_protocol::TargetAddr::External { addr, .. } = loc {
+                    let maps = self.memory.mappings(&self.child)?;
+                    match self.image.verify_or_discover_for(&self.child, maps, addr) {
+                        DsoResolution::MainOrUnchanged => {}
+                        DsoResolution::Refresh(refresh) => {
+                            let epoch = self.epoch.advance()?;
+                            self.events.begin();
+                            let mut ok = true;
+                            for object in &refresh.added {
+                                if let Err(RuntimeError::EventQueueFull) = self.events.push(ir_protocol::RuntimeEvent {
+                                    epoch,
+                                    probe_id: ir_protocol::ProbeId(0),
+                                    payload: ir_protocol::EventPayload::ObjectMapped { object: object.clone() },
+                                }) {
+                                    run.hit_event_limit = true;
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                self.image.commit_refresh(refresh);
+                            }
+                        }
+                        DsoResolution::StaleReplacement { addr } => {
+                            self.image.evict_stale_at(addr);
+                            if self.attestation.evidence_level.allows_attribution() {
+                                self.attestation.evidence_level = EvidenceLevel::Unverified;
+                                self.attestation.detail = Some(format!(
+                                    "loaded shared object mapping changed at runtime VA {addr:#x}; external attribution invalidated"
+                                ));
+                            }
+                        }
+                    }
                 }
                 return Ok(StopReason::Returned(loc));
             }
@@ -192,6 +236,7 @@ impl LinuxPtraceMachine {
                 self.epoch.advance()?;
                 let verified = if !self.consumed_exec { self.observe_exec(run)? } else { false };
                 if run.hit.is_some() {
+                    self.events.commit_refreshes(&mut self.image);
                     self.consumed_exec = true;
                     continue;
                 }
@@ -199,10 +244,12 @@ impl LinuxPtraceMachine {
                 let mark = self.events.mark();
                 self.prepare_transfers(&mut transfers, verified)?;
                 self.memory.patch(&self.child, pc, false)?;
+                allow_initial_signal_delivery = false;
                 let fired = self.resume(Resume::Step)?;
                 if self.terminal.is_none() { self.memory.patch(&self.child, pc, true)?; }
                 let Some(fired) = fired else {
                     self.events.rollback(mark);
+                    self.events.commit_refreshes(&mut self.image);
                     continue;
                 };
                 run.steps += 1;
@@ -211,6 +258,7 @@ impl LinuxPtraceMachine {
                 self.consumed_exec = false;
                 let stepping = matches!(run.until, RunUntil::Steps(_));
                 let mode = if stepping { Resume::Step } else { Resume::Continue };
+                allow_initial_signal_delivery = false;
                 let Some(fired) = self.resume(mode)? else { continue; };
                 run.steps += u64::from(stepping);
                 self.epoch.advance()?;
@@ -219,6 +267,7 @@ impl LinuxPtraceMachine {
             if self.terminal.is_none() && (!transfers.is_empty() || fired != 0) {
                 self.publish(run, transfers, fired)?;
             }
+            self.events.commit_refreshes(&mut self.image);
         }
     }
 
@@ -299,7 +348,7 @@ impl LinuxPtraceMachine {
                     Stop::Killed(signal) => {
                         self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
                     }
-                    Stop::ExitEvent | Stop::Unsupported => {
+                    Stop::ExitEvent | Stop::Unsupported(_) => {
                         eprintln!("runtime adapter: unsupported process stop; observation incomplete");
                         return Err(RuntimeError::RemoteIo);
                     }
@@ -307,6 +356,7 @@ impl LinuxPtraceMachine {
                         self.exit_verified = false;
                         self.regs = Registers::load(&self.child)?;
                         if signal == libc::SIGTRAP { return self.trap(context, code); }
+                        self.observed_pcs.insert(self.regs.gp.rip);
                         self.pending_signal = signal;
                         return Ok(None);
                     }
@@ -330,13 +380,14 @@ impl LinuxPtraceMachine {
                 }
                 self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
             }
-            Stop::Unsupported => {
-                eprintln!("runtime adapter: unsupported process stop; observation incomplete");
+            Stop::Unsupported(event) => {
+                eprintln!("runtime adapter: unsupported process stop ({event:?}); observation incomplete");
                 return Err(RuntimeError::RemoteIo);
             }
             Stop::Signal { signal, code } => {
                 self.regs = Registers::load(&self.child)?;
                 if signal == libc::SIGTRAP { return self.trap(context, code); }
+                self.observed_pcs.insert(self.regs.gp.rip);
                 self.pending_signal = signal;
                 return Ok(None);
             }
@@ -357,6 +408,7 @@ impl LinuxPtraceMachine {
         // need not still exist, so classification uses the pre-step decode.
         if code == libc::TRAP_TRACE || context.syscall && code == libc::TRAP_BRKPT {
             if !context.stepping || context.guest_tf { self.pending_signal = libc::SIGTRAP; }
+            self.observed_pcs.insert(self.regs.gp.rip);
             return Ok(Some(fired));
         }
         if code == libc::TRAP_HWBKPT && fired != 0 {
@@ -364,16 +416,60 @@ impl LinuxPtraceMachine {
             if context.guest_tf || !context.stepping && status & DR6_SINGLE_STEP != 0 {
                 self.pending_signal = libc::SIGTRAP;
             }
+            self.observed_pcs.insert(self.regs.gp.rip);
             return Ok(Some(fired));
         }
         if matches!(code, libc::TRAP_BRKPT | libc::SI_KERNEL)
             && let Some(pc) = self.regs.gp.rip.checked_sub(1)
             && self.memory.armed(pc) && !(context.stepping && pc == context.pc) {
             self.regs.gp.rip = pc;
+            self.observed_pcs.insert(pc);
             self.child.set_gp(&self.regs.gp)?;
             return Ok(Some(fired));
         }
+        self.observed_pcs.insert(self.regs.gp.rip);
         self.pending_signal = libc::SIGTRAP;
         Ok((fired != 0).then_some(fired))
+    }
+}
+
+/// Map a native Linux x86-64 signal number to standard GDB target signal
+/// numbering (`include/gdb/signals.def`) for wire `StopReason::SignalStop`.
+fn linux_signal_to_gdb(sig: i32) -> u32 {
+    match sig {
+        libc::SIGHUP => 1,
+        libc::SIGINT => 2,
+        libc::SIGQUIT => 3,
+        libc::SIGILL => 4,
+        libc::SIGTRAP => 5,
+        libc::SIGABRT => 6,
+        libc::SIGFPE => 8,
+        libc::SIGKILL => 9,
+        libc::SIGBUS => 10,
+        libc::SIGSEGV => 11,
+        libc::SIGSYS => 12,
+        libc::SIGPIPE => 13,
+        libc::SIGALRM => 14,
+        libc::SIGTERM => 15,
+        libc::SIGURG => 16,
+        libc::SIGSTOP => 17,
+        libc::SIGTSTP => 18,
+        libc::SIGCONT => 19,
+        libc::SIGCHLD => 20,
+        libc::SIGTTIN => 21,
+        libc::SIGTTOU => 22,
+        libc::SIGIO => 23,
+        libc::SIGXCPU => 24,
+        libc::SIGXFSZ => 25,
+        libc::SIGVTALRM => 26,
+        libc::SIGPROF => 27,
+        libc::SIGWINCH => 28,
+        libc::SIGUSR1 => 30,
+        libc::SIGUSR2 => 31,
+        libc::SIGPWR => 32,
+        32 => 77,          // GDB_SIGNAL_REALTIME_32
+        33..=63 => (sig - 33 + 45) as u32, // GDB_SIGNAL_REALTIME_33..=63
+        64 => 78,          // GDB_SIGNAL_REALTIME_64
+        _ => 143,          // GDB_SIGNAL_UNKNOWN
     }
 }

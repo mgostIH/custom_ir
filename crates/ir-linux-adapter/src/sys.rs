@@ -41,12 +41,22 @@ fn prctl(option: libc::c_int, value: libc::c_ulong) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsupportedEvent {
+    Clone(Option<libc::pid_t>),
+    Fork(Option<libc::pid_t>),
+    Vfork(Option<libc::pid_t>),
+    Exec,
+    GroupStop(i32),
+    Other,
+}
+
 pub enum Stop {
     Signal { signal: i32, code: i32 },
     ExitEvent,
     Exited(i32),
     Killed(i32),
-    Unsupported,
+    Unsupported(UnsupportedEvent),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +65,7 @@ pub enum Resume { Continue, Step }
 pub struct Tracee {
     pid: libc::pid_t,
     reaped: bool,
+    spawned_tids: Vec<libc::pid_t>,
     signals: File,
     cancelled: Arc<AtomicBool>,
 }
@@ -193,7 +204,7 @@ impl Tracee {
             });
         }
         let pid = cmd.spawn()?.id() as libc::pid_t;
-        let mut child = Self { pid, reaped: false, signals, cancelled };
+        let mut child = Self { pid, reaped: false, spawned_tids: Vec::new(), signals, cancelled };
         let status = child.wait(false)?;
         if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
             return Err(io::Error::other("missing initial exec stop"));
@@ -236,15 +247,44 @@ impl Tracee {
         let status = self.wait(true)?;
         if libc::WIFEXITED(status) { return Ok(Stop::Exited(libc::WEXITSTATUS(status))); }
         if libc::WIFSIGNALED(status) { return Ok(Stop::Killed(libc::WTERMSIG(status))); }
-        if libc::WIFSTOPPED(status) && (status >> 16) == libc::PTRACE_EVENT_EXIT {
+        if !libc::WIFSTOPPED(status) {
+            return Ok(Stop::Unsupported(UnsupportedEvent::Other));
+        }
+        let event = status >> 16;
+        if event == libc::PTRACE_EVENT_EXIT {
             return Ok(Stop::ExitEvent);
         }
-        if !libc::WIFSTOPPED(status) || status >> 16 != 0 { return Ok(Stop::Unsupported); }
+        if matches!(event, libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK) {
+            let mut msg: libc::c_ulong = 0;
+            // SAFETY: PTRACE_GETEVENTMSG writes one unsigned long into `msg`.
+            let new_tid = unsafe {
+                ptrace(libc::PTRACE_GETEVENTMSG, self.pid, ptr::null_mut(), (&raw mut msg).cast())
+                    .ok()
+                    .and_then(|_| libc::pid_t::try_from(msg).ok())
+                    .filter(|&tid| tid > 0)
+            };
+            if let Some(tid) = new_tid && !self.spawned_tids.contains(&tid) {
+                self.spawned_tids.push(tid);
+            }
+            let kind = match event {
+                libc::PTRACE_EVENT_CLONE => UnsupportedEvent::Clone(new_tid),
+                libc::PTRACE_EVENT_FORK => UnsupportedEvent::Fork(new_tid),
+                libc::PTRACE_EVENT_VFORK => UnsupportedEvent::Vfork(new_tid),
+                _ => UnsupportedEvent::Other,
+            };
+            return Ok(Stop::Unsupported(kind));
+        }
+        if event == libc::PTRACE_EVENT_EXEC {
+            return Ok(Stop::Unsupported(UnsupportedEvent::Exec));
+        }
+        if event != 0 {
+            return Ok(Stop::Unsupported(UnsupportedEvent::Other));
+        }
         // SAFETY: GETSIGINFO writes exactly one siginfo_t; only inspect it on success.
         unsafe {
             let mut info: libc::siginfo_t = zeroed();
             if ptrace(libc::PTRACE_GETSIGINFO, self.pid, ptr::null_mut(), (&raw mut info).cast()).is_err() {
-                return Ok(Stop::Unsupported);
+                return Ok(Stop::Unsupported(UnsupportedEvent::GroupStop(libc::WSTOPSIG(status))));
             }
             Ok(Stop::Signal { signal: libc::WSTOPSIG(status), code: info.si_code })
         }
@@ -346,23 +386,60 @@ impl Tracee {
 
     pub fn terminate(&mut self) {
         if self.pid == 0 { return; }
-        if !self.reaped { self.kill_group(); }
+        // Kill spawned children/threads first so a vfork parent is unblocked
+        // immediately before we kill and reap the main tracee and its group.
+        for &tid in &self.spawned_tids {
+            // SAFETY: tid is an owned traced child/thread reported by PTRACE_GETEVENTMSG;
+            // SIGKILL and CONT pass scalar values, never local pointers.
+            unsafe {
+                libc::kill(tid, libc::SIGKILL);
+                let _ = ptrace(libc::PTRACE_CONT, tid, ptr::null_mut(), libc::SIGKILL as VoidPtr);
+            }
+        }
+        if !self.reaped {
+            self.kill_group();
+            // SAFETY: wake a stopped tracee so SIGKILL takes effect promptly.
+            unsafe {
+                let _ = ptrace(libc::PTRACE_CONT, self.pid, ptr::null_mut(), libc::SIGKILL as VoidPtr);
+            }
+        }
         // A subreaper can inherit untraced children, even ones that have left
-        // the group. Never perform an unbounded wait for all descendants.
-        let deadline = Instant::now() + Duration::from_millis(75);
+        // the group. Deterministically reap owned tasks until ECHILD within a
+        // bounded deadline.
+        let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
-            let Ok((pid, status)) = wait(-1, libc::WNOHANG) else { break; };
-            if pid == 0 {
-                std::thread::sleep(Duration::from_millis(1));
-            } else if libc::WIFSTOPPED(status) {
-                // SAFETY: wait returned a stopped descendant. CONT injects
-                // SIGKILL as a scalar in the data slot, not a local pointer.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    let _ = ptrace(libc::PTRACE_CONT, pid, ptr::null_mut(), libc::SIGKILL as VoidPtr);
+            match wait(-1, libc::WNOHANG) {
+                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => break,
+                Err(_) => break,
+                Ok((0, _)) => {
+                    for &tid in &self.spawned_tids {
+                        // SAFETY: re-poke any newly stopped traced task.
+                        unsafe {
+                            libc::kill(tid, libc::SIGKILL);
+                            let _ = ptrace(libc::PTRACE_CONT, tid, ptr::null_mut(), libc::SIGKILL as VoidPtr);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok((pid, status)) => {
+                    if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                        self.spawned_tids.retain(|&t| t != pid);
+                        if pid == self.pid {
+                            self.reaped = true;
+                        }
+                    }
+                    if libc::WIFSTOPPED(status) {
+                        // SAFETY: wait returned a stopped descendant. CONT injects
+                        // SIGKILL as a scalar in the data slot, not a local pointer.
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            let _ = ptrace(libc::PTRACE_CONT, pid, ptr::null_mut(), libc::SIGKILL as VoidPtr);
+                        }
+                    }
                 }
             }
         }
+        self.spawned_tids.clear();
         self.pid = 0;
     }
 }

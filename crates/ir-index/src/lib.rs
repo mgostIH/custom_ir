@@ -1697,6 +1697,14 @@ fn decode_record(bytes: &[u8]) -> serde_json::Result<OwnedRecord> {
     }
 }
 
+/// Explicit 8 MiB stack for worker threads so deep recursive analysis behaves
+/// identically under `--jobs > 1` and the main thread's `--jobs 1` stack.
+pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+pub(crate) fn worker_thread() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(WORKER_STACK_SIZE)
+}
+
 /// Independent work, assembled in input order (including the first error).
 /// Small tables stay serial; no global pool or nested scheduling is needed.
 fn ordered_map<T: Send>(len: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -1711,7 +1719,7 @@ fn ordered_map<T: Send>(len: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) 
         let mut start = 0;
         while start + size < len {
             let chunk = start..start + size;
-            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || chunk.map(f).collect::<Vec<_>>()) else { break };
+            let Ok(worker) = worker_thread().spawn_scoped(scope, move || chunk.map(f).collect::<Vec<_>>()) else { break };
             workers.push(worker);
             start += size;
         }

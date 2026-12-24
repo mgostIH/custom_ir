@@ -65,7 +65,7 @@ impl<'w, W: Write> GzipMembers<'w, W> {
         };
         std::thread::scope(|scope| {
             for _ in 1..self.jobs.min(chunks.len()) {
-                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                if crate::worker_thread().spawn_scoped(scope, work).is_err() {
                     break;
                 }
             }
@@ -260,6 +260,8 @@ pub struct IndexOptions {
     pub project: Option<PathBuf>,
     pub index_out: Option<PathBuf>,
     pub profile_out: Option<PathBuf>,
+    pub pinned_index_out: std::sync::Arc<Mutex<Option<ir_core::io::PinnedOutput>>>,
+    pub pinned_profile_out: std::sync::Arc<Mutex<Option<ir_core::io::PinnedOutput>>>,
     pub query_index: Option<PathBuf>,
     pub max_functions_explicit: bool,
     private_stack_values: bool,
@@ -1197,7 +1199,7 @@ impl IndexOptions {
             .as_deref()
             .ok_or("missing index destination")?;
         if let Some(other) = self.profile_out.as_deref()
-            && output_path(other)? == output_path(path)?
+            && ir_core::io::paths_alias(other, path)
         {
             return Err("profile and index must have different output paths".into());
         }
@@ -1214,15 +1216,31 @@ impl IndexOptions {
             Ok::<_,String>((counts,start.elapsed().as_micros()))
         }).transpose()?;
         let start = Instant::now();
-        atomic_write(path, |out| {
-            if path.extension().is_some_and(|ext| ext == "jsonl") {
-                return index.write_with_jobs(out, jobs);
-            }
-            // Reproducible gzip members; no CLI compressor or C library.
-            let mut members = GzipMembers::new(out, jobs);
-            index.write_with_jobs(&mut members, jobs)?;
-            members.finish()
-        })?;
+        let pinned_index = self
+            .pinned_index_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let written_bytes = match pinned_index {
+            Some(pinned) => pinned.write_atomic_with_len(|out| {
+                if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    return index.write_with_jobs(out, jobs);
+                }
+                // Reproducible gzip members; no CLI compressor or C library.
+                let mut members = GzipMembers::new(out, jobs);
+                index.write_with_jobs(&mut members, jobs)?;
+                members.finish()
+            })?,
+            None => ir_core::io::PinnedOutput::prepare(path, ir_core::io::WritePolicy::Replace)?
+                .write_atomic_with_len(|out| {
+                    if path.extension().is_some_and(|ext| ext == "jsonl") {
+                        return index.write_with_jobs(out, jobs);
+                    }
+                    let mut members = GzipMembers::new(out, jobs);
+                    index.write_with_jobs(&mut members, jobs)?;
+                    members.finish()
+                })?,
+        };
         let serialization_us = start.elapsed().as_micros();
         #[derive(Serialize)]
         struct Profile<'a> {
@@ -1234,7 +1252,12 @@ impl IndexOptions {
         }
         if let Some(file) = &self.profile_out {
             let (global_counts,global_synthesis_us)=census.expect("requested census");
-            atomic_write(file, |out| {
+            let pinned_profile = self
+                .pinned_profile_out
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let write_profile = |out: &mut BufWriter<File>| {
                 serde_json::to_writer(
                     out,
                     &Profile {
@@ -1246,14 +1269,18 @@ impl IndexOptions {
                     },
                 )
                 .map_err(|e| e.to_string())
-            })?;
+            };
+            match pinned_profile {
+                Some(pinned) => pinned.write_atomic_with(write_profile)?,
+                None => atomic_write(file, write_profile)?,
+            }
         }
         writeln!(
             out,
             "{}: {} function records; {} bytes; index write {} us",
             path.display(),
             index.functions.len(),
-            fs::metadata(path).map_err(|e| e.to_string())?.len(),
+            written_bytes,
             serialization_us
         )
         .map_err(|e| e.to_string())
@@ -1273,39 +1300,12 @@ pub(crate) fn parse_offset(text: &str) -> Option<i128> {
     Some(sign * i128::from(u64::from_str_radix(digits, 16).ok()?))
 }
 
-fn output_path(path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().ok_or("expected output filename")?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(parent
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", parent.display()))?
-        .join(name))
-}
-
 // A failed serialization must leave an existing, usable snapshot untouched.
 fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let path = output_path(path)?;
-    let mut name = path.file_name().expect("validated filename").to_owned();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
-    let file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let result = (|| {
-        let mut writer = BufWriter::new(file);
-        write(&mut writer)?;
-        writer.flush().map_err(|e| e.to_string())?;
-        drop(writer);
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result.map_err(|e| format!("{}: {e}", path.display()))
+    ir_core::io::write_atomic_with(path, ir_core::io::WritePolicy::Replace, write)
 }
 
 #[cfg(test)]

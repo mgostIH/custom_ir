@@ -213,7 +213,8 @@ impl Options {
         if !meta.is_file() && !(matches!(kind, Kind::Real | Kind::Checkout) && meta.is_dir()) {
             return Err(format!("{}: expected a guest image file", path.display()));
         }
-        let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+        let read = || ir_core::io::read_file(path, ir_core::io::MAX_EXECUTABLE_BYTES)
+            .map_err(|error| format!("{}: {error}", path.display()));
         let placement = PlacementRequest::bound(self.base, auto, bind);
         let mut source = None;
         let admitted = match kind {

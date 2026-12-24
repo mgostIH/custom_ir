@@ -250,7 +250,7 @@ fn run_with_window<T: Send>(
         for _ in 0..limit {
             let reloader = Reloader(requests.clone());
             let (state, wake, merged, users) = (&state, &wake, &merged, &users);
-            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let spawned = crate::worker_thread().spawn_scoped(scope, move || {
                 let _unwinding = Unwinding(state, wake);
                 let permits = Permits { state, wake };
                 loop {

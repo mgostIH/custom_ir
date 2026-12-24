@@ -133,6 +133,7 @@ impl fmt::Display for RuntimeError {
             Self::MissingRegister(reg) => write!(f, "missing or unavailable register r{}", reg.0),
             Self::MissingMemorySpan(span) => write!(f, "missing memory span {:#x}..{:#x}", span.start, span.start.saturating_add(span.len)),
             Self::UnsupportedCapability(cap) => write!(f, "unsupported adapter capability: {cap:?}"),
+            Self::Trace(msg) => f.write_str(msg),
             Self::InvalidDigest
             | Self::ArchitectureMismatch { .. }
             | Self::DigestMismatch { .. }
@@ -150,7 +151,6 @@ impl fmt::Display for RuntimeError {
             | Self::EpochExhausted
             | Self::IdExhausted
             | Self::InvalidProgram(..)
-            | Self::Trace(_)
             | Self::UnexportableEvent { .. }
             | Self::FrameTooLarge(_)
             | Self::StepBudgetExceeded { .. }

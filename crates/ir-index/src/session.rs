@@ -115,6 +115,12 @@ impl WorkspaceSession {
         Ok(Self { backing: Backing::Seekable(Box::new(snapshot)), atlas: None, dependencies: None })
     }
 
+    /// Validate a QIDX cache directly against an already-read immutable archive
+    /// byte buffer (eliminating buffer-then-reopen TOCTOU during workspace staging).
+    pub fn validate_cache_bytes(archive_bytes: &[u8], cache_bytes: &[u8]) -> Result<(), String> {
+        Snapshot::validate_bytes(archive_bytes, cache_bytes)
+    }
+
     /// Build a deterministic cache at a new path. Never replaces an existing
     /// file, hard link or symlink, including aliases for the input archive.
     pub fn write_query_cache(source: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), String> {

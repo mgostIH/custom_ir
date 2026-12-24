@@ -740,6 +740,19 @@ pub fn render_pseudo(
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
+    // Buffer output until rendering succeeds so errors (such as an `--around-pc`
+    // address folded out of L1) never leak partial header comments to stdout.
+    let mut buf = Vec::new();
+    render_pseudo_inner(&mut buf, input, opts, overlay)?;
+    out.write_all(&buf)
+}
+
+fn render_pseudo_inner(
+    out: &mut impl Write,
+    input: &Input<'_>,
+    opts: &PseudoOptions,
+    overlay: Option<&dyn PresentationOverlay>,
+) -> io::Result<()> {
     indexed::validate(input)?;
     indexed::validate_pseudo_placement(input)?;
     let effect_run = EffectRun::compute(input, opts.strict);

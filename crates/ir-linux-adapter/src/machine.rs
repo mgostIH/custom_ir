@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ir_protocol::{
     AddrSpan, AttestationReport, Epoch, EvidenceLevel, ImageContract, MutableMachine,
@@ -33,6 +33,7 @@ pub struct LinuxPtraceMachine {
     memory: Memory,
     watches: Watches,
     probes: BTreeMap<ProbeId, Installed>,
+    observed_pcs: BTreeSet<u64>,
     next_id: u64,
     events: EventQueue,
     epoch: Epoch,
@@ -53,9 +54,11 @@ impl LinuxPtraceMachine {
         // between stops, so advertise VerifiedAtStop rather than VerifiedInterval.
         let attestation = AttestationReport::verified_at_stop(image.exec_bytes);
         let regs = Registers::load(&child)?;
+        let mut observed_pcs = BTreeSet::new();
+        observed_pcs.insert(regs.gp.rip);
         Ok(Self {
             child, image, attestation, regs, memory: Memory::default(), watches: Watches::default(),
-            probes: BTreeMap::new(), next_id: 1, events: EventQueue::new(), epoch: Epoch::default(),
+            probes: BTreeMap::new(), observed_pcs, next_id: 1, events: EventQueue::new(), epoch: Epoch::default(),
             return_goal: None, saved_slot: None, consumed_exec: false, pending_signal: 0, terminal: None,
             exit_verified: false, poisoned: false,
         })
@@ -88,14 +91,16 @@ impl LinuxPtraceMachine {
 
     fn poison(&mut self, error: RuntimeError) -> RuntimeError {
         self.poisoned = true;
+        self.attestation.evidence_level = EvidenceLevel::Diverged;
+        self.attestation.verified_bytes = 0;
         self.child.terminate();
         error
     }
 
     fn observation(&mut self) -> (&BTreeMap<ProbeId, Installed>, Observation<'_>) {
         (&self.probes, Observation {
-            child: &self.child, image: &mut self.image, regs: &mut self.regs,
-            memory: &mut self.memory, queue: &mut self.events, epoch: self.epoch,
+            child: &self.child, image: &mut self.image, attestation: &mut self.attestation,
+            regs: &mut self.regs, memory: &mut self.memory, queue: &mut self.events, epoch: self.epoch,
         })
     }
 
@@ -117,7 +122,9 @@ impl LinuxPtraceMachine {
         }
         if !delta.regs.is_empty() {
             let next = staged.commit(&self.child, delta)?;
-            if next.gp.rip != self.regs.gp.rip { self.consumed_exec = false; }
+            if next.gp.rip != self.regs.gp.rip {
+                self.consumed_exec = false;
+            }
             if next.gp.rip != self.regs.gp.rip || next.gp.rsp != self.regs.gp.rsp {
                 self.return_goal = None;
                 self.saved_slot = None;
@@ -166,7 +173,7 @@ impl ObservableMachine for LinuxPtraceMachine {
                     transfer = Some(actual);
                     transfer_len = Some(len);
                 }
-                self.memory.arm(&self.child, &self.image, pc, transfer_len)?;
+                self.memory.arm(&self.child, &self.image, &self.observed_pcs, pc, transfer_len, true)?;
             }
         }
         self.probes.insert(id, Installed { probe: Probe::new(id, spec), transfer });

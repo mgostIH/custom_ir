@@ -7,7 +7,7 @@ use ir_sat::{
         synthesize,
     },
 };
-use std::{error::Error, fs, io::Write, path::Path, sync::Arc};
+use std::{error::Error, io::Write, path::Path, sync::Arc};
 
 mod cli;
 mod contract;
@@ -56,13 +56,17 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         writeln!(out, "{}\n\n{}", cli::USAGE, contract::HELP)?;
         return Ok(Outcome::Success);
     };
+    let pinned_cex = match preflight_verify_outputs(&options) {
+        Ok(pinned) => pinned,
+        Err(error) => return argument_error(args, out, error.into()),
+    };
     let mut record = options.json.then(|| evidence::header(&options));
     let mut decision = evidence::VerificationResult::default();
     let required = options.require_total;
     let result = if record.is_some() {
-        execute(options, &mut std::io::sink(), &mut record, &mut decision)
+        execute(options, pinned_cex, &mut std::io::sink(), &mut record, &mut decision)
     } else {
-        execute(options, out, &mut record, &mut decision)
+        execute(options, pinned_cex, out, &mut record, &mut decision)
     };
     if let Some(mut record) = record {
         if let Err(error) = &result {
@@ -97,8 +101,9 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
 }
 
 fn argument_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, error: Box<dyn Error>) -> Result<Outcome> {
-    if crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
-        write_error(args, out, &error.to_string())?;
+    let text = error.to_string();
+    if !crate::is_help_option_error(&text) && crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
+        write_error(args, out, &text)?;
     }
     Err(error)
 }
@@ -120,6 +125,7 @@ fn format_bits_hex(bits: &ir_core::ast::Bits) -> String {
 
 fn execute(
     options: cli::Options<'_>,
+    pinned_cex: Option<ir_core::io::PinnedOutput>,
     out: &mut impl Write,
     record: &mut Option<serde_json::Value>,
     decision: &mut evidence::VerificationResult,
@@ -481,8 +487,8 @@ fn execute(
                 *decision = evidence::VerificationResult::Counterexample;
                 writeln!(out, "COUNTEREXAMPLE (ReplayedCounterexample): reproduced on original binary")?;
                 let witness = contract::encode_witness(&mismatch, &contract, aligned, None)?;
-                if let Some(file) = options.counterexample {
-                    fs::write(file, &witness)?;
+                if let Some(pinned) = pinned_cex {
+                    write_pinned_file(pinned, &witness)?;
                 }
                 if let Some(record) = record {
                     record["witness_provenance"] = "ReplayedOriginalBodies".into();
@@ -764,8 +770,8 @@ fn execute(
         }
         Verdict::Counterexample(item) => {
             let witness = contract::encode_witness(&item, &contract, aligned, seed)?;
-            if let Some(path) = options.counterexample {
-                write_file(path, &witness)?;
+            if let Some(pinned) = pinned_cex {
+                write_pinned_file(pinned, &witness)?;
             }
             if let Some(record) = record {
                 record["witness"] = serde_json::from_slice(&witness)?;
@@ -932,14 +938,60 @@ fn print_trace(trace: &[ObligationTrace], out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn write_file(path: &Path, data: &[u8]) -> Result<()> {
-    fs::write(path, data).map_err(|error| format!("{}: {error}", path.display()).into())
+fn preflight_verify_outputs(
+    options: &cli::Options<'_>,
+) -> std::result::Result<Option<ir_core::io::PinnedOutput>, String> {
+    let Some(cex) = options.counterexample else { return Ok(None); };
+    let mut inputs: Vec<(&str, &Path)> = Vec::new();
+    let real_rom;
+    let real_elf;
+    match &options.input {
+        Input::Demo { real: Some(dir), .. } => {
+            if let Ok(resolved) = gba_image::checkout(dir.map(Path::to_path_buf)) {
+                real_rom = resolved.join("pokeemerald.gba");
+                real_elf = resolved.join("pokeemerald.elf");
+                inputs.push(("input cartridge ROM", &real_rom));
+                inputs.push(("input cartridge ELF", &real_elf));
+            }
+        }
+        Input::Demo { real: None, .. } => {}
+        Input::Files { guest, spec, contract } => {
+            inputs.push(("--spec", spec));
+            inputs.push(("--contract", contract));
+            match guest {
+                Guest::Ir(p) => inputs.push(("--guest-ir", p)),
+                Guest::Elf { elf, rom, .. } => {
+                    inputs.push(("--elf", elf));
+                    inputs.push(("--rom", rom));
+                }
+                Guest::StackElf { elf, .. } => inputs.push(("--elf", elf)),
+                Guest::Pe { pe, .. } => inputs.push(("--pe", pe)),
+                Guest::N64 { n64, .. } => inputs.push(("--n64", n64)),
+                Guest::Raw { rom, .. } => inputs.push(("--rom", rom)),
+                Guest::Fixture => {}
+            }
+        }
+    }
+    if let Some(p) = options.callee_summary { inputs.push(("--callee-summary", p)); }
+    if let Some(p) = options.axioms { inputs.push(("--axioms", p)); }
+    if let Check::Replay { file, .. } = &options.check { inputs.push(("--replay", file)); }
+    let mut pinned = ir_core::io::prepare_outputs(
+        &[("--counterexample", cex, ir_core::io::WritePolicy::Replace)],
+        &inputs,
+    )?;
+    Ok(pinned.pop())
+}
+
+fn write_pinned_file(pinned: ir_core::io::PinnedOutput, data: &[u8]) -> Result<()> {
+    pinned.write_atomic_bytes(data)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
+        fs,
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };

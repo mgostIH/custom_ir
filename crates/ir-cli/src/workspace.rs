@@ -134,7 +134,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
                 let mut f = ir_index::overlay::stores::open_regular_nofollow(p)
                     .map_err(|e| format!("{}: {e}", p.display()))?;
-                let mut buf = Vec::new();
+                let meta = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+                if !meta.is_file() {
+                    return Err(format!("{}: {label} must be a regular file", p.display()));
+                }
+                if meta.len() > MAX_ARCHIVE_BYTES {
+                    return Err(format!("{}: {label} exceeds 512 MiB limit", p.display()));
+                }
+                let mut buf = Vec::with_capacity(meta.len() as usize);
                 std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_ARCHIVE_BYTES + 1), &mut buf)
                     .map_err(|e| format!("{}: {e}", p.display()))?;
                 if buf.len() as u64 > MAX_ARCHIVE_BYTES {
@@ -144,7 +151,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             };
             let accepted_premises = refresh::read_accepted_premises(&dir)?;
             let archive_bytes = read_bounded(&index, "archive")?;
-            let parsed_index = ir_index::Index::read_with_jobs(std::io::Cursor::new(&archive_bytes), 1)
+            let read_jobs = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+            let parsed_index = ir_index::Index::read_with_jobs(std::io::Cursor::new(&archive_bytes), read_jobs)
                 .map_err(|e| format!("{}: invalid index archive: {e}", index.display()))?;
             let actual_sha1 = &parsed_index.header.semantic_contract.sha1;
             if !actual_sha1.eq_ignore_ascii_case(&image_sha1) {
@@ -187,7 +195,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let qidx_bytes = match qidx.as_deref() {
                 Some(p) => {
                     let bytes = read_bounded(p, "qidx")?;
-                    let _ = ir_index::WorkspaceSession::open_with_cache(&index, p)
+                    // Validate directly against the immutable in-memory archive & qidx
+                    // snapshots (never reopen either path from disk -> zero TOCTOU).
+                    ir_index::WorkspaceSession::validate_cache_bytes(&archive_bytes, &bytes)
                         .map_err(|e| format!("{}: invalid qidx cache: {e}", p.display()))?;
                     Some((p.to_path_buf(), bytes))
                 }

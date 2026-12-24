@@ -1045,8 +1045,9 @@ fn compare_with_axioms_cli(
     if o.check_callee_saved {
         return Err("--check-callee-saved is not supported with --axioms".into());
     }
+    let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
     let stack_base = 0x7000_0000_u64;
-    let raw_stack_size = if let Some(spec) = o.private_stack.as_deref() {
+    let (raw_stack_size, align_check) = if let Some(spec) = o.private_stack.as_deref() {
         let mut parts = spec.split(':');
         let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
         let sp = check::register(sp_name, Some(lifter))?;
@@ -1069,17 +1070,35 @@ fn compare_with_axioms_cli(
         if (align < 16 && (8 % align) != residue) || (align >= 16 && (residue & 15) != 8) {
             return Err("--axioms in compare uses SysV entry_rsp % 16 == 8; incompatible --private-stack congruence".into());
         }
-        bytes
+        (bytes, Some((align, residue)))
     } else {
-        256
+        (256, None)
     };
     if raw_stack_size < 16 {
         return Err("--axioms stack size must be at least 16 bytes".into());
     }
     // Round up to a multiple of 16 so `sp_entry = stack_base + stack_size - 8`
     // always satisfies SysV x86-64 `entry_rsp % 16 == 8`.
-    let stack_size = raw_stack_size.next_multiple_of(16);
-    let sp_entry = stack_base + stack_size as u64 - 8;
+    let stack_size = raw_stack_size
+        .checked_next_multiple_of(16)
+        .ok_or("--axioms --private-stack size overflows")?;
+    if stack_size > limits.max_bytes {
+        return Err(format!(
+            "--axioms stack size {stack_size} exceeds mapped byte limit {}",
+            limits.max_bytes
+        ));
+    }
+    let stack_end = stack_base
+        .checked_add(stack_size as u64)
+        .ok_or("--axioms stack address overflows")?;
+    let sp_entry = stack_end
+        .checked_sub(8)
+        .ok_or("--axioms stack entry pointer underflows")?;
+    if let Some((align, residue)) = align_check
+        && (sp_entry % align) != residue
+    {
+        return Err("--axioms in compare uses fixed stack_base + stack_size - 8; incompatible --private-stack congruence".into());
+    }
     // Must be a valid 48-bit canonical address (bit 47 == 0).
     let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
@@ -1106,35 +1125,46 @@ fn compare_with_axioms_cli(
         const HIGH_MIN: u64 = 0xffff_8000_0000_0000;
         lo <= hi && (hi <= LOW_MAX || lo >= HIGH_MIN)
     };
-    let mut stack_bytes = vec![Byte::ANY; stack_size];
-    stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
-    let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
+    let mut total_mapped_bytes = stack_size;
+    let mut parsed_ram = Vec::with_capacity(o.ram.len());
     for spec in &o.ram {
         let (addr_str, len_str) = spec.split_once(':').ok_or("expected ADDR:BYTES for --ram")?;
         let hex = addr_str.strip_prefix("0x").or_else(|| addr_str.strip_prefix("0X")).unwrap_or(addr_str);
         let base = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex address in --ram {spec}"))?;
         let len = len_str.parse::<usize>().map_err(|_| format!("invalid byte length in --ram {spec}"))?;
-        if len == 0 || len > 1024 * 1024 {
-            return Err(format!("--ram length {len} must be in 1..=1048576"));
+        if len == 0 || len > limits.max_bytes {
+            return Err(format!("--ram length {len} must be in 1..={}", limits.max_bytes));
         }
+        let next_total = total_mapped_bytes
+            .checked_add(len)
+            .filter(|&sum| sum <= limits.max_bytes)
+            .ok_or_else(|| format!("--axioms mapped bytes exceed limit {}", limits.max_bytes))?;
         let end = base.checked_add(len as u64 - 1).ok_or_else(|| format!("--ram region {spec} wraps"))?;
         if !canonical_half(base, end) {
             return Err(format!("--ram region {spec} crosses or lies in the noncanonical 48-bit hole"));
         }
+        total_mapped_bytes = next_total;
+        parsed_ram.push((base, len));
+    }
+    let mut stack_bytes = vec![Byte::ANY; stack_size];
+    stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
+    for (base, len) in parsed_ram {
         regions.push(Region::absolute(base, vec![Byte::ANY; len], RegionKind::ObservedRam)?);
     }
-    // Map matching immutable read-only spans individually (within an aggregate
-    // byte budget so stack + `.rodata` stay inside default `max_bytes`), using
+    // Map matching immutable read-only spans individually within both the
+    // dedicated auto-RO ceiling and remaining `limits.max_bytes`, using
     // inclusive endpoints to avoid overflow at `u64::MAX`.
     const MAX_AUTO_RO_BYTES: usize = 32_768;
+    let auto_ro_budget = MAX_AUTO_RO_BYTES.min(limits.max_bytes.saturating_sub(total_mapped_bytes));
     let mut auto_ro_used = 0usize;
     let r_ro_map: std::collections::BTreeMap<u64, &[u8]> = r_ro.iter().map(|(b, v)| (*b, v.as_slice())).collect();
     for (base, bytes) in l_ro {
-        if r_ro_map.get(&base).copied() != Some(bytes.as_slice()) {
+        if bytes.is_empty() || r_ro_map.get(&base).copied() != Some(bytes.as_slice()) {
             continue;
         }
         let Some(end) = base.checked_add(bytes.len() as u64 - 1) else { continue };
-        if !canonical_half(base, end) || auto_ro_used.saturating_add(bytes.len()) > MAX_AUTO_RO_BYTES {
+        if !canonical_half(base, end) || auto_ro_used.saturating_add(bytes.len()) > auto_ro_budget {
             continue;
         }
         let overlaps = regions.iter().any(|r| {
@@ -1166,7 +1196,6 @@ fn compare_with_axioms_cli(
         symbolic_undefined_flags: true,
         ..SpecContract::default()
     };
-    let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
     claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits)
 }
 

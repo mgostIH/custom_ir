@@ -136,8 +136,13 @@ pub(crate) fn inspect_bound(
     let code = restricted.as_deref().unwrap_or(&code);
     let max_functions = options.index.max_functions_explicit.then_some(options.limits.max_functions);
     let export_ir = options.export_ir;
+    let pinned_export_ir = options
+        .pinned_export_ir
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     inspect(out, &[entry], discovery_limits(max_functions, false), Output {
-        format: options.format, view, emit_ir: options.emit_ir, export_ir, export_exclusive: options.export_exclusive, verbose: options.verbose,
+        format: options.format, view, emit_ir: options.emit_ir, export_ir, pinned_export_ir, export_exclusive: options.export_exclusive, verbose: options.verbose,
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
         slices: Vec::new(), slice_only: false, summary_only: false,
         direction_slice: options.direction_slice, specialize: options.specialize,
@@ -190,6 +195,7 @@ struct Output {
     view: IrView,
     emit_ir: bool,
     export_ir: Option<PathBuf>,
+    pinned_export_ir: Option<ir_core::io::PinnedOutput>,
     export_exclusive: bool,
     verbose: bool,
     strict: bool,
@@ -387,7 +393,9 @@ fn inspect(
     };
     let mut prepared = prepare_module(&d, &O32, frame, view)?;
     if let Some(path) = &output.export_ir {
-        return if output.export_exclusive {
+        return if let Some(pinned) = output.pinned_export_ir {
+            Ok(crate::emit::export_pinned(pinned, entry, &prepared)?)
+        } else if output.export_exclusive {
             Ok(crate::emit::export_exclusive(path, entry, &prepared)?)
         } else {
             Ok(crate::emit::export(path, entry, &prepared)?)
@@ -661,7 +669,7 @@ pub fn run(
         format: format.unwrap_or(Format::Text),
         view: mips_view(View::resolve(view, mem2reg, strict)?),
         emit_ir,
-        export_ir, export_exclusive: false, verbose, aligned,
+        export_ir, pinned_export_ir: None, export_exclusive: false, verbose, aligned,
         strict, root_only, smt_prune,
         slices,
         slice_only,
@@ -738,10 +746,54 @@ pub fn run(
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
         return Err("--export-ir requires a separate text inspection".into());
     }
-    if let (Some(out_path), Some(rom_path)) = (&output.export_ir, &rom)
-        && crate::emit::same_file(out_path, rom_path)
     {
-        return Err("refusing to overwrite the input N64 ROM with --export-ir".into());
+        use ir_core::io::WritePolicy;
+        enum Slot { ExportIr, IndexOut, ProfileOut }
+        let mut slots = Vec::new();
+        let mut outputs: Vec<(&str, &std::path::Path, WritePolicy)> = Vec::new();
+        if let Some(p) = output.export_ir.as_deref() {
+            let policy = if output.export_exclusive || patched_file.is_some() {
+                WritePolicy::CreateNew
+            } else {
+                WritePolicy::Replace
+            };
+            slots.push(Slot::ExportIr);
+            outputs.push(("--export-ir", p, policy));
+        }
+        if let Some(p) = index.index_out.as_deref() {
+            slots.push(Slot::IndexOut);
+            outputs.push(("--index-out", p, WritePolicy::Replace));
+        }
+        if let Some(p) = index.profile_out.as_deref() {
+            slots.push(Slot::ProfileOut);
+            outputs.push(("--profile-out", p, WritePolicy::Replace));
+        }
+        if !outputs.is_empty() {
+            let mut inputs: Vec<(&str, &std::path::Path)> = Vec::new();
+            if let Some(rom_path) = rom.as_deref() {
+                inputs.push(("input N64 ROM", rom_path));
+            }
+            if let Some(p) = index_file.as_deref() {
+                inputs.push(("--index", p));
+            }
+            if let Some(p) = patched_file.as_deref() {
+                inputs.push(("--patch", p));
+            }
+            if let Some(p) = overlay.path.as_deref() {
+                inputs.push(("--overlay", p));
+            }
+            if let Some(p) = trace_path.as_deref() {
+                inputs.push(("--trace", p));
+            }
+            let pinned = ir_core::io::prepare_outputs(&outputs, &inputs)?;
+            for (slot, pin) in slots.into_iter().zip(pinned) {
+                match slot {
+                    Slot::ExportIr => output.pinned_export_ir = Some(pin),
+                    Slot::IndexOut => *index.pinned_index_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin),
+                    Slot::ProfileOut => *index.pinned_profile_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin),
+                }
+            }
+        }
     }
     if index.index_out.is_some() && (format.is_some() || emit_ir || aligned || output.view != IrView::Canonical
         || !output.slices.is_empty() || output.slice_only || output.summary_only) {
@@ -775,6 +827,7 @@ pub fn run(
         opts.assume_aligned_loads = output.aligned;
         opts.emit_ir = output.emit_ir;
         opts.export_ir = output.export_ir;
+        *opts.pinned_export_ir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = output.pinned_export_ir;
         opts.verbose = output.verbose;
         opts.root_only = output.root_only;
         opts.entries = vec![site];
@@ -1086,11 +1139,19 @@ pub fn run(
                 "Title: {:?}; media: {:#04x}; cart ID: {:?}; region: {:#04x}; CRC1={:08x} CRC2={:08x}",
                 rom.title, rom.media, rom.code, rom.region, rom.crc1, rom.crc2
             )?;
-            writeln!(
-                out,
-                "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
-                rom.entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
-            )?;
+            if rom.entry.pc != rom.header_entry.pc {
+                writeln!(
+                    out,
+                    "Header entry: {:#018x}; effective entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
+                    rom.header_entry.pc, rom.entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Header entry: {:#018x}; boot payload [0x1000..{:#x}) mapped at [{:#018x}..{:#018x})",
+                    rom.header_entry.pc, mapping.file_offset + mapping.len, rom.entry.pc, rom.entry.pc + mapping.len
+                )?;
+            }
             if full_payload {
                 writeln!(out, "Contract: immutable mapped boot payload (explicit); no DMA overlays or TLB aliases.")?;
             } else if let Some(key) = &range_key {

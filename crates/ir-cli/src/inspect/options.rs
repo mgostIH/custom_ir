@@ -142,6 +142,7 @@ pub(crate) struct Options {
     pub use_index_assumptions: bool,
     pub emit_ir: bool,
     pub export_ir: Option<PathBuf>,
+    pub pinned_export_ir: std::sync::Mutex<Option<ir_core::io::PinnedOutput>>,
     pub slices: Vec<String>,
     pub direction_slice: Option<slice_view::Query>,
     pub specialize: specialize_view::Query,
@@ -193,6 +194,25 @@ impl Options {
                 }
             })
             .transpose()?;
+        if let Some(project) = self.project.as_ref() {
+            let check_pin = |role: &str, pin: &std::sync::Mutex<Option<ir_core::io::PinnedOutput>>| -> Result<(), String> {
+                let guard = pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(pinned) = guard.as_ref() {
+                    for (_, link_path) in &project.linked_libraries {
+                        if pinned.aliases_path(link_path) {
+                            return Err(format!(
+                                "{role} and project linked library must not alias the same file ({})",
+                                link_path.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check_pin("--export-ir", &self.pinned_export_ir)?;
+            check_pin("--index-out", &self.index.pinned_index_out)?;
+            check_pin("--profile-out", &self.index.pinned_profile_out)?;
+        }
         self.declared.take();
         self.trace = self.trace_path.as_deref().map(|path| identity.trace(path.as_ref(), trace_base)).transpose()?;
         if self.index.index_out.is_none() || self.overlay.path.is_some() || self.overlay.allow_mismatch {
@@ -287,7 +307,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let mut mem2reg = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
-        let arg = if arg == "-h" { "--help".to_owned() } else { arg };
+        if arg == "--help" || arg == "-h" {
+            return Ok((Source::Help, Options::default()));
+        }
         unique.check(&arg, true)?;
         let mut value = || {
             if args.peek().is_none_or(|next| !image_bytes::is_value(next)) {
@@ -296,7 +318,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Ok(args.next().expect("peeked argument"))
         };
         match arg.as_str() {
-            "--fixture" | "--real" | "--rom" | "--elf" | "--pe" | "--hardware" | "--help" => {
+            "--fixture" | "--real" | "--rom" | "--elf" | "--pe" | "--hardware" => {
                 if source.replace(arg).is_some() {
                     return Err("specify only one of --fixture, --real, --rom, --elf, --pe, --hardware or --help".into());
                 }

@@ -1,9 +1,10 @@
-use std::{collections::BTreeMap, ffi::OsString, fs::{self, File}, io::{Read, Seek, SeekFrom}, os::unix::{ffi::OsStringExt, fs::MetadataExt}, path::PathBuf};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, ffi::OsString, fs::{self, File}, io::{Read, Seek, SeekFrom}, os::unix::{ffi::OsStringExt, fs::MetadataExt}, path::PathBuf};
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use ir_protocol::{AddrSpan, Address, MachineTarget, Coord, ImageContract, ImageDigest, LoadedObject, ObjectId, Placement, RuntimeError, TargetAddr};
-use object::{LittleEndian as Le, elf, read::elf::{FileHeader, ProgramHeader}};
+use object::{LittleEndian as Le, Object, ObjectSection, ObjectSymbol, elf, read::elf::{ElfFile64, FileHeader, ProgramHeader, SectionHeader}};
 
-use super::{Result, Tracee};
+use super::{Result, Tracee, memory::Memory};
 
 const MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ELF_HEADER_BYTES: usize = 64 * 1024;
@@ -58,7 +59,7 @@ pub(super) struct Mapping {
     pub readable: bool,
     pub writable: bool,
     executable: bool,
-    private: bool,
+    pub private: bool,
     backing: Backing,
     pathname: Option<PathBuf>,
     deleted: bool,
@@ -122,11 +123,23 @@ impl Mapping {
     }
 }
 
+#[derive(Clone)]
+struct ActiveObject {
+    object: LoadedObject,
+    mappings: Vec<(u64, u64, Backing)>,
+}
+
 pub(super) struct ObjectRefresh {
     pub added: Vec<LoadedObject>,
-    next_active: BTreeMap<ObjectKey, LoadedObject>,
+    next_active: BTreeMap<ObjectKey, ActiveObject>,
     next_id: u32,
     changed: bool,
+}
+
+pub(super) enum DsoResolution {
+    MainOrUnchanged,
+    Refresh(ObjectRefresh),
+    StaleReplacement { addr: u64 },
 }
 
 pub(super) struct Image {
@@ -137,7 +150,9 @@ pub(super) struct Image {
     exe_file: File,
     pub exec_bytes: u64,
     main_file: FileId,
-    active: BTreeMap<ObjectKey, LoadedObject>,
+    active: BTreeMap<ObjectKey, ActiveObject>,
+    published_spans: Vec<(ObjectId, AddrSpan)>,
+    decode_origins: BTreeSet<u64>,
     next_object_id: u32,
     non_code: Vec<AddrSpan>,
 }
@@ -224,8 +239,16 @@ impl Image {
             }
         }
         let sha1 = ImageDigest(ir_protocol::image_sha1(&bytes));
-        let refresh = scan_loaded_objects(child, main_file.1, &placement.mapping_spans, &BTreeMap::new(), 1)?;
-        let objects: Vec<_> = refresh.next_active.values().cloned().collect();
+        let maps = Mapping::all(child)?;
+        let refresh = scan_loaded_objects_from_maps(child, &maps, main_file.1, &placement.mapping_spans, &BTreeMap::new(), 1)?;
+        let objects: Vec<_> = refresh.next_active.values().map(|a| a.object.clone()).collect();
+        let mut published_spans = Vec::new();
+        for obj in &objects {
+            for &span in &obj.spans {
+                published_spans.push((obj.id, span));
+            }
+        }
+        let decode_origins = collect_decode_origins(&bytes, &placement, &exec_file_spans, header.e_entry(Le));
         Ok(Self {
             contract: ImageContract { target: MachineTarget::X86_SYSV, sha1, placement },
             objects,
@@ -235,37 +258,195 @@ impl Image {
             exec_bytes,
             main_file,
             active: refresh.next_active,
+            published_spans,
+            decode_origins,
             next_object_id: refresh.next_id,
             non_code,
         })
     }
 
-    /// Discover current file-backed executable shared objects if `addr` is not yet covered,
-    /// without mutating `self`. Call `commit_refresh` only after all emitted `ObjectMapped`
-    /// events commit.
-    pub fn discover_for(&self, child: &Tracee, addr: u64) -> Option<ObjectRefresh> {
-        if self.contract.placement.contains_runtime_addr(addr)
-            || ir_protocol::resolve_loaded_object(&self.objects, addr).is_some()
-        {
-            return None;
+    /// Verify cached external address attribution against live `/proc/<pid>/maps`
+    /// before trusting it, or discover newly loaded objects if uncovered.
+    /// If a previously attributed VA was unmapped, deleted, or replaced by a
+    /// different backing object (e.g., `dlclose` + `dlopen` at the same VA),
+    /// conservatively report `StaleReplacement` instead of reusing stale DSO
+    /// identity or emitting an overlapping `ObjectMapped`.
+    pub fn verify_or_discover_for(&self, child: &Tracee, maps: &[Mapping], addr: u64) -> DsoResolution {
+        if self.contract.placement.contains_runtime_addr(addr) {
+            return DsoResolution::MainOrUnchanged;
         }
-        let refresh = scan_loaded_objects(
+        if let Some((_key, active)) = self.active.iter().find(|(_, a)| a.object.offset_of(addr).is_some()) {
+            let still_matches = maps
+                .iter()
+                .find(|m| m.start <= addr && addr < m.end)
+                .is_some_and(|m| {
+                    !m.deleted
+                        && (m.readable || m.executable)
+                        && m.at(addr).is_some_and(|cur| {
+                            active.mappings.iter().any(|&(s, e, b)| {
+                                (s..e).contains(&addr)
+                                    && cur.device == b.device
+                                    && cur.inode == b.inode
+                                    && cur.offset == b.offset.wrapping_add(addr - s)
+                            })
+                        })
+                });
+            if still_matches {
+                return DsoResolution::MainOrUnchanged;
+            }
+            return DsoResolution::StaleReplacement { addr };
+        }
+        if self.published_spans.iter().any(|(_, span)| span.contains(addr)) {
+            return DsoResolution::StaleReplacement { addr };
+        }
+        let Ok(mut refresh) = scan_loaded_objects_from_maps(
             child,
+            maps,
             self.main_file.1,
             &self.contract.placement.mapping_spans,
             &self.active,
             self.next_object_id,
-        ).ok()?;
-        if refresh.added.is_empty() && !refresh.changed && refresh.next_active.len() == self.active.len() {
-            return None;
+        ) else {
+            return DsoResolution::MainOrUnchanged;
+        };
+        // Never emit or cache an object whose spans overlap a previously
+        // published span of a different object (`insert_loaded_object` rejects overlaps).
+        let mut collided_ids = BTreeSet::new();
+        let mut collided_target = false;
+        let overlaps_published = |obj: &LoadedObject| {
+            obj.spans.iter().any(|&span| {
+                self.published_spans
+                    .iter()
+                    .any(|&(prev_id, prev_span)| prev_id != obj.id && prev_span.overlaps(span))
+            })
+        };
+        refresh.added.retain(|obj| {
+            if overlaps_published(obj) {
+                collided_ids.insert(obj.id);
+                if obj.offset_of(addr).is_some() {
+                    collided_target = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        refresh.next_active.retain(|_, active| {
+            if collided_ids.contains(&active.object.id) || overlaps_published(&active.object) {
+                if active.object.offset_of(addr).is_some() {
+                    collided_target = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if collided_target {
+            return DsoResolution::StaleReplacement { addr };
         }
-        Some(refresh)
+        if refresh.added.is_empty() && !refresh.changed && refresh.next_active.len() == self.active.len() {
+            return DsoResolution::MainOrUnchanged;
+        }
+        DsoResolution::Refresh(refresh)
+    }
+
+    pub fn evict_stale_at(&mut self, addr: u64) {
+        self.active.retain(|_, a| a.object.offset_of(addr).is_none());
+        self.objects = self.active.values().map(|a| a.object.clone()).collect();
     }
 
     pub fn commit_refresh(&mut self, refresh: ObjectRefresh) {
+        for obj in &refresh.added {
+            for &span in &obj.spans {
+                self.published_spans.push((obj.id, span));
+            }
+        }
         self.active = refresh.next_active;
-        self.objects = self.active.values().cloned().collect();
+        self.objects = self.active.values().map(|a| a.object.clone()).collect();
         self.next_object_id = refresh.next_id;
+    }
+
+    /// Return true iff `pc` is an established x86-64 instruction boundary:
+    /// either observed as an actual execution `rip`, listed as a trusted ELF
+    /// decode origin (`e_entry`, defined exec symbols, `.eh_frame_hdr` FDEs,
+    /// `.init_array`/`.fini_array`), or reached as an instruction start by
+    /// bounded CFG decoding from the nearest preceding trusted origin.
+    pub fn is_established_boundary(&self, child: &Tracee, memory: &Memory, observed: &BTreeSet<u64>, pc: u64) -> bool {
+        if observed.contains(&pc) || self.decode_origins.contains(&pc) {
+            return true;
+        }
+        let Some(&(seg_span, _)) = self.exec_file_spans.iter().find(|(span, _)| span.contains(pc)) else {
+            return false;
+        };
+        let Some(seg_end) = seg_span.end() else { return false; };
+        let Some(&origin) = self.decode_origins.range(seg_span.start..=pc).next_back() else {
+            return false;
+        };
+        const MAX_SCAN_SPAN: u64 = 256 * 1024;
+        const MAX_DECODED_INSTS: usize = 8192;
+        if pc.saturating_sub(origin) > MAX_SCAN_SPAN {
+            return false;
+        }
+        let next_origin = self
+            .decode_origins
+            .range((std::ops::Bound::Excluded(origin), std::ops::Bound::Unbounded))
+            .next()
+            .copied()
+            .unwrap_or(seg_end);
+        let bound = next_origin.min(seg_end).min(origin.saturating_add(MAX_SCAN_SPAN));
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(origin);
+        queue.push_back(origin);
+        let mut decoded = 0usize;
+        while let Some(cur) = queue.pop_front() {
+            if cur == pc {
+                return true;
+            }
+            if decoded >= MAX_DECODED_INSTS || cur < origin || cur >= bound {
+                continue;
+            }
+            decoded += 1;
+            let mut buf = [0u8; 15];
+            let n = memory.read_overlay(child, cur, &mut buf);
+            if n == 0 {
+                continue;
+            }
+            let inst = Decoder::with_ip(64, &buf[..n], cur, DecoderOptions::NONE).decode();
+            if inst.is_invalid() || inst.len() == 0 || inst.len() > n {
+                continue;
+            }
+            let Some(next_ip) = cur.checked_add(inst.len() as u64) else { continue; };
+            if cur < pc && pc < next_ip {
+                // `pc` falls strictly inside a decoded instruction from a trusted origin.
+                continue;
+            }
+            match inst.flow_control() {
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                    if next_ip < bound && visited.insert(next_ip) {
+                        queue.push_back(next_ip);
+                    }
+                }
+                FlowControl::ConditionalBranch => {
+                    if next_ip < bound && visited.insert(next_ip) {
+                        queue.push_back(next_ip);
+                    }
+                    let target = inst.near_branch_target();
+                    if (origin..bound).contains(&target) && visited.insert(target) {
+                        queue.push_back(target);
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    let target = inst.near_branch_target();
+                    if (origin..bound).contains(&target) && visited.insert(target) {
+                        queue.push_back(target);
+                    }
+                }
+                FlowControl::IndirectBranch | FlowControl::Return | FlowControl::Interrupt
+                | FlowControl::XbeginXabortXend | FlowControl::Exception => {}
+            }
+        }
+        false
     }
 
     pub fn location(&self, pc: u64) -> TargetAddr {
@@ -496,8 +677,8 @@ fn coalesce_spans(spans: &mut Vec<AddrSpan>) {
 }
 
 struct ReconcileState<'a> {
-    existing: &'a BTreeMap<ObjectKey, LoadedObject>,
-    next_active: BTreeMap<ObjectKey, LoadedObject>,
+    existing: &'a BTreeMap<ObjectKey, ActiveObject>,
+    next_active: BTreeMap<ObjectKey, ActiveObject>,
     added: Vec<LoadedObject>,
     next_id: u32,
     changed: bool,
@@ -513,11 +694,13 @@ fn reconcile_file_objects(
     for (runtime_base, instance_maps) in by_bias {
         let key = (file_id, runtime_base);
         let mut spans = Vec::new();
+        let mut mappings = Vec::new();
         for m in &instance_maps {
             if m.start >= runtime_base
                 && let Ok(span) = AddrSpan::new(m.start, m.end.saturating_sub(m.start))
             {
                 spans.push(span);
+                mappings.push((m.start, m.end, m.backing));
             }
         }
         if spans.is_empty() {
@@ -525,17 +708,17 @@ fn reconcile_file_objects(
         }
         coalesce_spans(&mut spans);
         if let Some(prev) = state.existing.get(&key) {
-            if prev.spans == spans {
-                state.next_active.insert(key, prev.clone());
+            if prev.object.spans == spans {
+                state.next_active.insert(key, ActiveObject { object: prev.object.clone(), mappings });
             } else {
-                let mut updated = prev.clone();
-                let expanded = prev.spans.iter().all(|&old| {
+                let mut updated = prev.object.clone();
+                let expanded = prev.object.spans.iter().all(|&old| {
                     let old_end = old.start.saturating_add(old.len);
                     spans.iter().any(|&new| new.start <= old.start && old_end <= new.start.saturating_add(new.len))
                 });
                 updated.spans = spans;
                 if updated.validate().is_ok() {
-                    state.next_active.insert(key, updated.clone());
+                    state.next_active.insert(key, ActiveObject { object: updated.clone(), mappings });
                     state.changed = true;
                     // Publish monotonic span expansion so clients stay synchronized
                     // via the existing `ObjectMapped` event (checked by insert_loaded_object).
@@ -553,7 +736,7 @@ fn reconcile_file_objects(
         state.next_id = state.next_id.saturating_add(1);
         let obj = LoadedObject { id, digest, runtime_base, spans, name };
         if obj.validate().is_ok() {
-            state.next_active.insert(key, obj.clone());
+            state.next_active.insert(key, ActiveObject { object: obj.clone(), mappings });
             state.added.push(obj);
         }
     }
@@ -562,35 +745,35 @@ fn reconcile_file_objects(
 fn file_maps_match_existing(
     file_id: FileId,
     file_maps: &[&Mapping],
-    existing: &BTreeMap<ObjectKey, LoadedObject>,
+    existing: &BTreeMap<ObjectKey, ActiveObject>,
 ) -> bool {
     let entries: Vec<_> = existing.iter().filter(|((fid, _), _)| *fid == file_id).collect();
     if entries.is_empty() {
         return false;
     }
-    let mut current_spans: Vec<AddrSpan> = file_maps
+    let mut current: Vec<(u64, u64, Backing)> = file_maps
         .iter()
-        .filter_map(|m| AddrSpan::new(m.start, m.end.saturating_sub(m.start)).ok())
+        .map(|m| (m.start, m.end, m.backing))
         .collect();
-    coalesce_spans(&mut current_spans);
-    let mut existing_spans: Vec<AddrSpan> = entries
+    current.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    let mut recorded: Vec<(u64, u64, Backing)> = entries
         .iter()
-        .flat_map(|(_, obj)| obj.spans.iter().copied())
+        .flat_map(|(_, a)| a.mappings.iter().copied())
         .collect();
-    coalesce_spans(&mut existing_spans);
-    current_spans == existing_spans
+    recorded.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    current == recorded
 }
 
-fn scan_loaded_objects(
+fn scan_loaded_objects_from_maps(
     child: &Tracee,
+    maps: &[Mapping],
     main_inode: u64,
     main_spans: &[AddrSpan],
-    existing: &BTreeMap<ObjectKey, LoadedObject>,
+    existing: &BTreeMap<ObjectKey, ActiveObject>,
     next_id: u32,
 ) -> Result<ObjectRefresh> {
-    let maps = Mapping::all(child)?;
     let mut groups: BTreeMap<FileId, Vec<&Mapping>> = BTreeMap::new();
-    for map in &maps {
+    for map in maps {
         let file_id = (map.backing.device, map.backing.inode);
         let in_main = map.backing.inode == main_inode && main_spans.iter().any(|s| s.contains(map.start));
         if map.backing.inode == 0 || in_main || map.deleted {
@@ -643,6 +826,113 @@ fn scan_loaded_objects(
         next_id: state.next_id,
         changed: state.changed,
     })
+}
+
+fn collect_decode_origins(
+    bytes: &[u8],
+    placement: &Placement,
+    exec_file_spans: &[(AddrSpan, u64)],
+    entry: u64,
+) -> BTreeSet<u64> {
+    let mut origins = BTreeSet::new();
+    let mut record_static = |va: u64| {
+        if let Some(rt) = placement.static_to_runtime(va)
+            && exec_file_spans.iter().any(|(span, _)| span.contains(rt))
+        {
+            origins.insert(rt);
+        }
+    };
+    if entry != 0 {
+        record_static(entry);
+    }
+    if let Ok(elf_file) = ElfFile64::<Le>::parse(bytes) {
+        for sym in elf_file.symbols().chain(elf_file.dynamic_symbols()) {
+            if !sym.is_definition() || sym.address() == 0 {
+                continue;
+            }
+            if matches!(
+                sym.kind(),
+                object::SymbolKind::Data
+                    | object::SymbolKind::Tls
+                    | object::SymbolKind::File
+                    | object::SymbolKind::Section
+            ) {
+                continue;
+            }
+            if let Some(sec_idx) = sym.section_index()
+                && let Ok(sec) = elf_file.section_by_index(sec_idx)
+                && sec.elf_section_header().sh_flags(Le) & elf::SHF_EXECINSTR != elf::SHF_EXECINSTR
+            {
+                continue;
+            }
+            record_static(sym.address());
+        }
+        for section in elf_file.sections() {
+            if let Ok(name) = section.name()
+                && matches!(name, ".init_array" | ".fini_array")
+                && let Ok(data) = section.data()
+            {
+                for &chunk in data.as_chunks::<8>().0 {
+                    let va = u64::from_le_bytes(chunk);
+                    if va != 0 {
+                        record_static(va);
+                    }
+                }
+            }
+        }
+        // Parse `.eh_frame_hdr` (PT_GNU_EH_FRAME) binary search table for
+        // function starts even in stripped binaries.
+        if let Some(hdr) = elf_file.elf_program_headers().iter().find(|p| p.p_type(Le) == elf::PT_GNU_EH_FRAME)
+            && let Ok(data) = hdr.data(Le, bytes)
+        {
+            parse_eh_frame_hdr_starts(data, hdr.p_vaddr(Le), &mut record_static);
+        }
+    }
+    origins
+}
+
+fn parse_eh_frame_hdr_starts(data: &[u8], hdr_va: u64, emit: &mut impl FnMut(u64)) {
+    if data.len() < 4 || data[0] != 1 {
+        return;
+    }
+    let eh_frame_ptr_enc = data[1];
+    let fde_count_enc = data[2];
+    let table_enc = data[3];
+    // Standard x86-64 GCC/LLVM `.eh_frame_hdr` uses datarel sdata4 (0x3b) table entries.
+    if table_enc != 0x3b {
+        return;
+    }
+    let mut pos = 4usize;
+    let enc_size = |enc: u8| -> Option<usize> {
+        if enc == 0xff { return Some(0); }
+        match enc & 0x0f {
+            0x02 | 0x0a => Some(2),
+            0x03 | 0x0b => Some(4),
+            0x04 | 0x0c => Some(8),
+            _ => None,
+        }
+    };
+    let Some(eh_sz) = enc_size(eh_frame_ptr_enc) else { return; };
+    let Some(cnt_sz) = enc_size(fde_count_enc) else { return; };
+    pos = pos.saturating_add(eh_sz);
+    if cnt_sz == 0 || pos.saturating_add(cnt_sz) > data.len() {
+        return;
+    }
+    let fde_count = match cnt_sz {
+        2 => u16::from_le_bytes(data[pos..pos + 2].try_into().expect("2B")) as usize,
+        4 => u32::from_le_bytes(data[pos..pos + 4].try_into().expect("4B")) as usize,
+        8 => u64::from_le_bytes(data[pos..pos + 8].try_into().expect("8B")) as usize,
+        _ => return,
+    };
+    pos += cnt_sz;
+    let max_entries = ((data.len().saturating_sub(pos)) / 8).min(fde_count).min(1_000_000);
+    for i in 0..max_entries {
+        let off = pos + i * 8;
+        let rel = i32::from_le_bytes(data[off..off + 4].try_into().expect("4B"));
+        if let Some(va) = hdr_va.checked_add_signed(i64::from(rel)) {
+            emit(va);
+        }
+    }
 }
 
 fn local_procfs(status: &str, pid: u32) -> bool {
@@ -761,7 +1051,7 @@ mod tests {
         reconcile_file_objects(file_id, path, digest, by_bias2, &mut state2);
         assert!(state2.added.is_empty());
         assert!(!state2.changed);
-        assert_eq!(state2.next_active.values().next().unwrap().id, added[0].id);
+        assert_eq!(state2.next_active.values().next().unwrap().object.id, added[0].id);
 
         // Additional mapped span -> updates active spans and publishes monotonic expansion without duplicating ObjectId.
         let mut state3 = ReconcileState { existing: &active, next_active: BTreeMap::new(), added: Vec::new(), next_id, changed: false };
@@ -772,9 +1062,9 @@ mod tests {
         assert_eq!(state3.added[0].id, added[0].id);
         assert!(state3.changed);
         let updated = state3.next_active.values().next().unwrap();
-        assert_eq!(updated.id, added[0].id);
+        assert_eq!(updated.object.id, added[0].id);
         assert_eq!(
-            updated.spans,
+            updated.object.spans,
             vec![
                 AddrSpan::new(0x7f00_0000, 0x2000).unwrap(),
                 AddrSpan::new(0x7f00_3000, 0x1000).unwrap(),

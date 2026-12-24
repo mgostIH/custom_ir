@@ -532,7 +532,7 @@ pub(super) fn collect_catalog(
         }
         let closing = Closing(&pool);
         let spawn = |n: usize| (0..n)
-            .take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
+            .take_while(|_| crate::worker_thread().spawn_scoped(scope, || pool.worker()).is_ok()).count();
         // Lend a share of the discovery workers to the reader. Its calling
         // thread counts as one job, and joins discovery after validation.
         let mut available = jobs.min(DISCOVERY_AHEAD);
@@ -548,7 +548,7 @@ pub(super) fn collect_catalog(
                     pool.close();
                 }
             };
-            if std::thread::Builder::new().spawn_scoped(scope, read).is_ok() {
+            if crate::worker_thread().spawn_scoped(scope, read).is_ok() {
                 available -= readers;
             } else if input.load(available).is_err() {
                 return Ok(Default::default());

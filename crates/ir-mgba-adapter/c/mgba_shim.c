@@ -27,10 +27,16 @@ struct MgbaShim {
 	struct GBA* gba;
 	struct ARMCore* cpu;
 	uint8_t* rom_buf;
+	size_t rom_len;
+	int rom_mut_flags;
 	struct ARMMemory orig_mem;
 	bool hooks_installed;
 	struct ARMInterruptHandler orig_irqh;
 	bool irqh_installed;
+	int32_t last_event_cycles;
+	bool inst_retired;
+	MgbaCpuState post_inst_cpu;
+	bool has_post_inst;
 	uint32_t step_flags;
 	bool suppress_swi;
 
@@ -105,6 +111,7 @@ static void record_watch_event(
 		ev->addr = addr;
 		ev->width = width;
 		ev->is_write = is_write ? 1 : 0;
+		ev->is_dma = (shim->cpu->memory.accessSource == mACCESS_DMA || shim->gba->performingDMA != 0) ? 1 : 0;
 		memcpy(ev->old_bytes, old_bytes, width);
 		memcpy(ev->new_bytes, new_bytes, width);
 	}
@@ -210,6 +217,9 @@ static uint32_t hooked_store_multiple(
 
 static uint32_t hooked_load8(struct ARMCore* cpu, uint32_t addr, int* cycles) {
 	MgbaShim* shim = g_active_shim;
+	if (!shim) {
+		return 0;
+	}
 	uint32_t val = shim->orig_mem.load8(cpu, addr, cycles);
 	if (shim->watch_count > 0) {
 		uint8_t b[4] = { (uint8_t) val, 0, 0, 0 };
@@ -220,6 +230,9 @@ static uint32_t hooked_load8(struct ARMCore* cpu, uint32_t addr, int* cycles) {
 
 static uint32_t hooked_load16(struct ARMCore* cpu, uint32_t addr, int* cycles) {
 	MgbaShim* shim = g_active_shim;
+	if (!shim) {
+		return 0;
+	}
 	uint32_t val = shim->orig_mem.load16(cpu, addr, cycles);
 	if (shim->watch_count > 0) {
 		uint32_t aligned = addr & ~1u;
@@ -232,6 +245,9 @@ static uint32_t hooked_load16(struct ARMCore* cpu, uint32_t addr, int* cycles) {
 
 static uint32_t hooked_load32(struct ARMCore* cpu, uint32_t addr, int* cycles) {
 	MgbaShim* shim = g_active_shim;
+	if (!shim) {
+		return 0;
+	}
 	uint32_t val = shim->orig_mem.load32(cpu, addr, cycles);
 	if (shim->watch_count > 0) {
 		uint32_t aligned = addr & ~3u;
@@ -308,22 +324,47 @@ static void remove_hooks(MgbaShim* shim) {
 	shim->hooks_installed = false;
 }
 
+static void snapshot_cpu_state(const struct ARMCore* cpu, MgbaCpuState* out) {
+	for (int i = 0; i < 16; ++i) {
+		out->gprs[i] = (uint32_t) cpu->gprs[i];
+	}
+	uint32_t thumb = cpu->executionMode == MODE_THUMB ? 1u : 0u;
+	out->thumb = thumb;
+	out->cpsr = (uint32_t) cpu->cpsr.packed;
+	out->spsr = (uint32_t) cpu->spsr.packed;
+	uint32_t pipe = thumb ? WORD_SIZE_THUMB : WORD_SIZE_ARM;
+	out->gprs[ARM_PC] = (uint32_t) cpu->gprs[ARM_PC] - pipe;
+}
+
 static void hooked_process_events(struct ARMCore* cpu) {
 	MgbaShim* shim = g_active_shim;
 	if (!shim || !shim->orig_irqh.processEvents) {
 		return;
 	}
+	if (cpu->cycles != shim->last_event_cycles) {
+		shim->inst_retired = true;
+	}
 	enum PrivilegeMode before_mode = (enum PrivilegeMode) cpu->cpsr.priv;
 	uint32_t before_pc = (uint32_t) cpu->gprs[ARM_PC];
+	MgbaCpuState before_cpu;
+	snapshot_cpu_state(cpu, &before_cpu);
 	shim->orig_irqh.processEvents(cpu);
+	shim->last_event_cycles = cpu->cycles;
 	enum PrivilegeMode after_mode = (enum PrivilegeMode) cpu->cpsr.priv;
 	uint32_t after_pc = (uint32_t) cpu->gprs[ARM_PC];
-	if (after_mode == MODE_IRQ && after_pc == BASE_IRQ + WORD_SIZE_ARM
-		&& (before_mode != MODE_IRQ || before_pc != BASE_IRQ + WORD_SIZE_ARM)) {
-		shim->step_flags |= MGBA_STEP_IRQ;
-	} else if (after_mode == MODE_FIQ && after_pc == BASE_FIQ + WORD_SIZE_ARM
-		&& (before_mode != MODE_FIQ || before_pc != BASE_FIQ + WORD_SIZE_ARM)) {
-		shim->step_flags |= MGBA_STEP_IRQ;
+	if ((after_mode == MODE_IRQ && after_pc == BASE_IRQ + WORD_SIZE_ARM
+			&& (before_mode != MODE_IRQ || before_pc != BASE_IRQ + WORD_SIZE_ARM))
+		|| (after_mode == MODE_FIQ && after_pc == BASE_FIQ + WORD_SIZE_ARM
+			&& (before_mode != MODE_FIQ || before_pc != BASE_FIQ + WORD_SIZE_ARM))) {
+		if (!shim->inst_retired) {
+			shim->step_flags |= MGBA_STEP_IRQ;
+		} else {
+			shim->step_flags |= MGBA_STEP_POST_IRQ;
+			if (!shim->has_post_inst) {
+				shim->post_inst_cpu = before_cpu;
+				shim->has_post_inst = true;
+			}
+		}
 	}
 }
 
@@ -386,11 +427,61 @@ static void remove_irq_hooks(MgbaShim* shim) {
 	shim->irqh_installed = false;
 }
 
+static int check_rom_mutated_fast(const MgbaShim* shim) {
+	if (!shim || !shim->gba) {
+		return 0;
+	}
+	int flags = 0;
+	const struct GBAMemory* mem = &shim->gba->memory;
+	if (mem->agbPrintBuffer != NULL || mem->agbPrintProtect != 0) {
+		flags |= MGBA_ROM_MUT_BYTES;
+	}
+	if (mem->hw.readWrite != 0) {
+		flags |= MGBA_ROM_MUT_GPIO;
+	}
+	return flags;
+}
+
+static int check_rom_mutated_now(const MgbaShim* shim) {
+	int flags = check_rom_mutated_fast(shim);
+	if (!shim || !shim->gba) {
+		return flags;
+	}
+	const struct GBAMemory* mem = &shim->gba->memory;
+	if (shim->rom_buf && shim->rom_len > 0 && mem->rom) {
+		if (mem->romSize < shim->rom_len) {
+			flags |= MGBA_ROM_MUT_BYTES;
+			return flags;
+		}
+		const uint8_t* rom = (const uint8_t*) mem->rom;
+		/* mGBA maps cartridge GPIO registers (RTC/solar/rumble) directly into
+		 * the 6-byte ROM MMIO window [0xC4, 0xCA) when mem->hw.gpioBase is set.
+		 * Treat changes strictly inside [0xC4, 0xCA) on a GPIO-enabled cart as
+		 * MGBA_ROM_MUT_GPIO (VerifiedAtStop), and any mutation outside that
+		 * window (or anywhere when GPIO is absent) as MGBA_ROM_MUT_BYTES (Diverged). */
+		if (mem->hw.gpioBase != NULL && shim->rom_len >= 0xCA) {
+			if (memcmp(rom, shim->rom_buf, 0xC4) != 0 ||
+			    memcmp(rom + 0xCA, shim->rom_buf + 0xCA, shim->rom_len - 0xCA) != 0) {
+				flags |= MGBA_ROM_MUT_BYTES;
+			}
+			if (memcmp(rom + 0xC4, shim->rom_buf + 0xC4, 6) != 0) {
+				flags |= MGBA_ROM_MUT_GPIO;
+			}
+		} else if (memcmp(rom, shim->rom_buf, shim->rom_len) != 0) {
+			flags |= MGBA_ROM_MUT_BYTES;
+		}
+	}
+	return flags;
+}
+
 static int mgba_shim_open_vfs(
 	struct VFile* rom_vf,
 	uint8_t* rom_buf,
+	size_t rom_len,
 	const char* rom_label,
-	const char* save_path,
+	const uint8_t* save_data,
+	size_t save_len,
+	int has_save,
 	const char* state_path,
 	int skip_bios,
 	MgbaShim** out,
@@ -416,6 +507,7 @@ static int mgba_shim_open_vfs(
 		return -1;
 	}
 	shim->rom_buf = rom_buf;
+	shim->rom_len = rom_len;
 
 	struct mCore* core = mCoreCreate(mPLATFORM_GBA);
 	if (!core) {
@@ -448,12 +540,23 @@ static int mgba_shim_open_vfs(
 		return -1;
 	}
 
-	if (save_path && save_path[0] != '\0') {
-		if (!mCoreLoadSaveFile(core, save_path, false)) {
+	if (has_save) {
+		/* Load save data exclusively into a private, emulator-owned writable
+		 * memory VFile so the caller's `--save` path is never opened R/W or mutated. */
+		struct VFile* save_vf = VFileMemChunk(save_data, save_len);
+		if (!save_vf) {
 			core->deinit(core);
 			free(shim->rom_buf);
 			free(shim);
-			set_err(err, err_cap, "failed to load save file: %s", save_path);
+			set_err(err, err_cap, "VFileMemChunk failed for save data");
+			return -1;
+		}
+		if (!core->loadSave(core, save_vf)) {
+			save_vf->close(save_vf);
+			core->deinit(core);
+			free(shim->rom_buf);
+			free(shim);
+			set_err(err, err_cap, "mCore loadSave rejected in-memory save data");
 			return -1;
 		}
 	}
@@ -485,6 +588,8 @@ static int mgba_shim_open_vfs(
 		}
 	}
 
+	shim->rom_mut_flags |= check_rom_mutated_now(shim);
+
 	*out = shim;
 	return 0;
 }
@@ -498,6 +603,7 @@ int mgba_shim_open(
 	char* err,
 	size_t err_cap
 ) {
+	(void) save_path;
 	if (!rom_path || !out) {
 		set_err(err, err_cap, "missing rom path or out pointer");
 		return -1;
@@ -508,13 +614,15 @@ int mgba_shim_open(
 		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
 		return -1;
 	}
-	return mgba_shim_open_vfs(rom_vf, NULL, rom_path, save_path, state_path, skip_bios, out, err, err_cap);
+	return mgba_shim_open_vfs(rom_vf, NULL, 0, rom_path, NULL, 0, 0, state_path, skip_bios, out, err, err_cap);
 }
 
 int mgba_shim_open_buffer(
 	const uint8_t* rom_data,
 	size_t rom_len,
-	const char* save_path,
+	const uint8_t* save_data,
+	size_t save_len,
+	int has_save,
 	const char* state_path,
 	int skip_bios,
 	MgbaShim** out,
@@ -539,7 +647,27 @@ int mgba_shim_open_buffer(
 		set_err(err, err_cap, "VFileFromConstMemory failed");
 		return -1;
 	}
-	return mgba_shim_open_vfs(rom_vf, rom_buf, "<memory>", save_path, state_path, skip_bios, out, err, err_cap);
+	return mgba_shim_open_vfs(
+		rom_vf,
+		rom_buf,
+		rom_len,
+		"<memory>",
+		save_data,
+		save_len,
+		has_save,
+		state_path,
+		skip_bios,
+		out,
+		err,
+		err_cap
+	);
+}
+
+int mgba_shim_rom_mutated(const MgbaShim* shim) {
+	if (!shim) {
+		return 0;
+	}
+	return shim->rom_mut_flags | check_rom_mutated_now(shim);
 }
 
 void mgba_shim_close(MgbaShim* shim) {
@@ -596,6 +724,13 @@ int mgba_shim_write_cpu(MgbaShim* shim, const MgbaCpuState* in) {
 
 size_t mgba_shim_rom_size(const MgbaShim* shim) {
 	return shim->core->romSize(shim->core);
+}
+
+int mgba_shim_has_gpio(const MgbaShim* shim) {
+	if (!shim || !shim->gba) {
+		return 0;
+	}
+	return (shim->gba->memory.hw.gpioBase != NULL && shim->rom_len >= 0xCA) ? 1 : 0;
 }
 
 int mgba_shim_read_mem(const MgbaShim* shim, uint32_t addr, uint8_t* out, size_t len) {
@@ -664,12 +799,25 @@ uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi) {
 		install_hooks(shim);
 	}
 	shim->step_flags = 0;
+	shim->inst_retired = false;
+	shim->has_post_inst = false;
+	memset(&shim->post_inst_cpu, 0, sizeof(shim->post_inst_cpu));
+	shim->last_event_cycles = shim->cpu->cycles;
 	shim->suppress_swi = suppress_swi != 0;
 	g_active_shim = shim;
 	shim->core->step(shim->core);
 	g_active_shim = NULL;
 	shim->suppress_swi = false;
+	shim->rom_mut_flags |= check_rom_mutated_fast(shim);
 	return shim->step_flags;
+}
+
+int mgba_shim_post_inst_cpu(const MgbaShim* shim, MgbaCpuState* out) {
+	if (!shim || !shim->has_post_inst || !out) {
+		return 0;
+	}
+	*out = shim->post_inst_cpu;
+	return 1;
 }
 
 void mgba_shim_run_frame(MgbaShim* shim) {
@@ -678,6 +826,7 @@ void mgba_shim_run_frame(MgbaShim* shim) {
 	}
 	remove_irq_hooks(shim);
 	shim->core->runFrame(shim->core);
+	shim->rom_mut_flags |= check_rom_mutated_now(shim);
 }
 
 int mgba_shim_is_halted(const MgbaShim* shim) {
@@ -709,23 +858,32 @@ int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len) {
 	return ok ? 0 : -1;
 }
 
-size_t mgba_shim_savedata_clone(MgbaShim* shim, uint8_t** out) {
-	if (!out) {
-		return 0;
+int mgba_shim_savedata_clone(MgbaShim* shim, uint8_t** out, size_t* out_len) {
+	if (!shim || !out || !out_len) {
+		return -1;
 	}
 	*out = NULL;
-	if (!shim->core->savedataClone) {
+	*out_len = 0;
+	if (!shim->core || !shim->gba) {
+		return -1;
+	}
+	size_t expected = GBASavedataSize(&shim->gba->memory.savedata);
+	if (expected == 0) {
 		return 0;
+	}
+	if (!shim->core->savedataClone) {
+		return -1;
 	}
 	void* buf = NULL;
 	size_t n = shim->core->savedataClone(shim->core, &buf);
-	if (n > 0 && buf) {
-		*out = (uint8_t*) buf;
-		return n;
+	if (n == 0 || !buf) {
+		if (buf) {
+			free(buf);
+		}
+		return -1;
 	}
-	if (buf) {
-		free(buf);
-	}
+	*out = (uint8_t*) buf;
+	*out_len = n;
 	return 0;
 }
 

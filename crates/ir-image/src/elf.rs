@@ -30,8 +30,10 @@ use object::{
 pub const DEFAULT_PIE_BASE: u64 = 0x5555_5555_4000;
 /// Bytes between the addresses two imports are bound to.
 const IMPORT_STRIDE: u64 = 16;
-/// Largest loadable segment admitted, in bytes.
+/// Largest loadable segment (and aggregate mapped total) admitted, in bytes.
 const MAX_SEGMENT: u64 = 1 << 30;
+/// Maximum number of loadable `PT_LOAD` segments admitted in one ELF.
+const MAX_LOAD_SEGMENTS: usize = 4096;
 
 fn abi_typeinfo_vtable(name: &str) -> bool {
     matches!(name.strip_prefix("_ZTVN10__cxxabiv1"), Some(
@@ -139,6 +141,58 @@ struct Relocation {
     addend: i64,
 }
 
+fn describe_non_elf64_magic(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 2 && &bytes[..2] == b"MZ" {
+        return Some("input looks like a Windows PE (MZ) executable, not an ELF64 executable; use --pe or `custom-ir pe`".into());
+    }
+    if bytes.len() >= 4 {
+        if &bytes[..4] == b"\x00asm" {
+            return Some("unsupported WebAssembly (WASM) module; only x86-64 ELF64, x86-64 PE32+, GBA ROM, and N64 ROM are supported".into());
+        }
+        if matches!(
+            &bytes[..4],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        ) {
+            return Some("unsupported Mach-O executable; only x86-64 ELF64, x86-64 PE32+, GBA ROM, and N64 ROM are supported".into());
+        }
+        if matches!(
+            &bytes[..4],
+            [0x80, 0x37, 0x12, 0x40] | [0x37, 0x80, 0x40, 0x12] | [0x40, 0x12, 0x37, 0x80]
+        ) {
+            return Some("input looks like an N64 ROM, not an ELF64 executable; use `custom-ir n64`".into());
+        }
+    }
+    if bytes.len() >= 6 && &bytes[..4] == b"\x7fELF" {
+        let class = bytes[4];
+        let data = bytes[5];
+        if class == elf::ELFCLASS32.0 {
+            return Some("unsupported 32-bit ELF32 executable; only 64-bit little-endian x86-64 ELF64 is supported (for GBA ELF+ROM use --real DIR)".into());
+        }
+        if data == elf::ELFDATA2MSB.0 {
+            return Some("unsupported big-endian ELF executable; only little-endian x86-64 ELF64 is supported".into());
+        }
+    }
+    None
+}
+
+fn elf_machine_name(machine: elf::Machine) -> &'static str {
+    match machine {
+        elf::EM_386 => "EM_386 (x86 32-bit)",
+        elf::EM_ARM => "EM_ARM (ARM 32-bit)",
+        elf::EM_AARCH64 => "EM_AARCH64 (ARM64)",
+        elf::EM_MIPS => "EM_MIPS",
+        elf::EM_RISCV => "EM_RISCV",
+        elf::EM_PPC => "EM_PPC",
+        elf::EM_PPC64 => "EM_PPC64",
+        _ => "unknown",
+    }
+}
+
 /// The dynamic symbol a relocation names.
 struct DynamicSymbol {
     name: String,
@@ -160,11 +214,19 @@ impl Executable {
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
         bind: Option<crate::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
+        if let Some(hint) = describe_non_elf64_magic(bytes) {
+            return Err(hint);
+        }
         let file = ElfFile64::<LittleEndian>::parse(bytes).map_err(|e| format!("not a little-endian ELF64 executable: {e}"))?;
         let endian = file.endian();
         let header = file.elf_header();
-        if header.e_machine(endian) != elf::EM_X86_64 {
-            return Err("not an x86-64 ELF executable".into());
+        let machine = header.e_machine(endian);
+        if machine != elf::EM_X86_64 {
+            return Err(format!(
+                "unsupported ELF machine {} (e_machine={:#x}); only x86-64 (EM_X86_64) ELF64 is supported",
+                elf_machine_name(machine),
+                machine.0
+            ));
         }
         let pie = match header.e_type(endian) {
             elf::ET_EXEC => false,
@@ -226,7 +288,35 @@ impl Executable {
         } else {
             None
         };
-        let mut memory = Vec::new();
+        // Pass 1: validate every PT_LOAD segment, aggregate memory size, file
+        // slices, and non-overlap BEFORE allocating any segment buffers.
+        let mut planned_loads: Vec<(u64, u64)> = Vec::new();
+        let mut total_memsz: u64 = 0;
+        for seg in ph {
+            if seg.p_type(endian) != elf::PT_LOAD { continue; }
+            let (vaddr, memsz, filesz) = (seg.p_vaddr(endian), seg.p_memsz(endian), seg.p_filesz(endian));
+            if memsz == 0 { continue; }
+            if planned_loads.len() >= MAX_LOAD_SEGMENTS {
+                return Err(format!("ELF has more than {MAX_LOAD_SEGMENTS} loadable segments"));
+            }
+            if memsz > MAX_SEGMENT || filesz > memsz {
+                return Err(format!("loadable segment at {vaddr:#x} is malformed or too large"));
+            }
+            total_memsz = total_memsz
+                .checked_add(memsz)
+                .filter(|&sum| sum <= MAX_SEGMENT)
+                .ok_or_else(|| format!("aggregate loadable segment memory exceeds {MAX_SEGMENT} bytes"))?;
+            let VAddr(start) = place(vaddr, memsz)?;
+            let _ = seg.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?;
+            planned_loads.push((start, start + memsz));
+        }
+        planned_loads.sort_unstable_by_key(|&(start, _)| start);
+        if planned_loads.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err("loadable segments overlap".into());
+        }
+
+        // Pass 2: materialize validated segments.
+        let mut memory = Vec::with_capacity(planned_loads.len());
         let mut file_backed = Vec::new();
         let mut code = Vec::new();
         let mut executable_segments = Vec::new();
@@ -243,9 +333,6 @@ impl Executable {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
             match ph.p_type(endian) {
                 elf::PT_LOAD if memsz != 0 => {
-                    if memsz > MAX_SEGMENT || filesz > memsz {
-                        return Err(format!("loadable segment at {vaddr:#x} is malformed or too large"));
-                    }
                     let VAddr(start) = place(vaddr, memsz)?;
                     let offset = FileOffset(ph.p_offset(endian));
                     let mut data = ph.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?.to_vec();
@@ -445,6 +532,68 @@ impl Executable {
             }
         }
         let (mut holes, slots, bind_now, mut bindings) = image.relocate(dynamic, end)?;
+        // Static ELFs without PT_DYNAMIC can still carry allocated SHT_RELA
+        // tables with R_X86_64_IRELATIVE entries resolved at CRT startup.
+        if dynamic.is_none() {
+            const MAX_STATIC_RELA_ENTRIES: usize = 1 << 20;
+            let mut rela_sections: Vec<(u64, u64, u64, &[u8])> = Vec::new();
+            let mut total_rela_entries: usize = 0;
+            for s in file.sections() {
+                let hdr = s.elf_section_header();
+                if hdr.sh_type(endian) != elf::SHT_RELA
+                    || hdr.sh_flags(endian) & elf::SHF_ALLOC != elf::SHF_ALLOC
+                {
+                    continue;
+                }
+                let entsize = hdr.sh_entsize(endian);
+                if entsize != 24 {
+                    return Err(format!("invalid static SHT_RELA entry size {entsize} (expected 24)"));
+                }
+                let data = s.data().map_err(|_| "static SHT_RELA section is outside the file")?;
+                if !data.len().is_multiple_of(24) {
+                    return Err("static SHT_RELA section size is not a multiple of 24 bytes".into());
+                }
+                let file_off = hdr.sh_offset(endian);
+                let file_end = file_off
+                    .checked_add(data.len() as u64)
+                    .ok_or("static SHT_RELA section file range overflow")?;
+                total_rela_entries = total_rela_entries
+                    .checked_add(data.len() / 24)
+                    .filter(|&n| n <= MAX_STATIC_RELA_ENTRIES)
+                    .ok_or("static SHT_RELA relocation count exceeds admission limit")?;
+                rela_sections.push((file_off, file_end, hdr.sh_addr(endian), data));
+            }
+            let mut nonempty_ranges: Vec<(u64, u64)> = rela_sections
+                .iter()
+                .filter(|(_, _, _, data)| !data.is_empty())
+                .map(|&(lo, hi, _, _)| (lo, hi))
+                .collect();
+            nonempty_ranges.sort_unstable();
+            if nonempty_ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+                return Err("overlapping static SHT_RELA section file ranges".into());
+            }
+            for (_, _, sh_addr, data) in rela_sections {
+                let sec_va = place(sh_addr, data.len() as u64)?;
+                let sec_end = sec_va.0.checked_add(data.len() as u64)
+                    .ok_or("static SHT_RELA section address overflow")?;
+                image.structural_spans.push((sec_va.0, sec_end, "static ELF SHT_RELA table"));
+                for entry in data.as_chunks::<24>().0 {
+                    let r_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+                    let r_info = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == elf::R_X86_64_IRELATIVE.0 {
+                        let VAddr(start) = place(r_offset, 8)?;
+                        if image.word(start).is_none() {
+                            return Err(format!("static R_X86_64_IRELATIVE target {start:#x} is outside mapped segments"));
+                        }
+                        let span = (start, start + 8);
+                        holes.push(span);
+                        image.relocation_spans.push(span);
+                        image.unresolved = image.unresolved.saturating_add(1);
+                    }
+                }
+            }
+        }
         // A named PLT GOT can include loader-owned words without a relocation.
         bindings.extend(image.sections.iter().filter(|s| s.2 == ".got.plt").map(|s| (s.0, s.1)));
         let declared_relro = relro.map(|(start, len)| (start, start + len));
@@ -870,9 +1019,31 @@ impl Executable {
         let names: BTreeSet<&str> = relocations.iter().filter_map(|r| r.symbol.as_ref())
             .filter(|s| s.undefined && !s.weak && !s.indirect && !s.name.is_empty()).map(|s| s.name.as_str()).collect();
         let first = end.checked_add(1 << 20).map(|a| a & !((1 << 20) - 1)).ok_or("no room above the image for imports")?;
-        let bound: BTreeMap<String, u64> = names.into_iter().zip(0..).map(|(name, n)| (name.to_owned(), first + n * IMPORT_STRIDE)).collect();
-        if bound.values().next_back().is_some_and(|&last| !arch_common::registers::x86::canonical(last + IMPORT_STRIDE)) {
-            return Err("imports do not fit the canonical address space".into());
+        let mut bound: BTreeMap<String, u64> = BTreeMap::new();
+        if !names.is_empty() {
+            let first_low_half = first < 0x0000_8000_0000_0000;
+            if !arch_common::registers::x86::canonical(first) {
+                return Err("imports do not fit the canonical address space".into());
+            }
+            for (n, name) in names.into_iter().enumerate() {
+                let offset = (n as u64)
+                    .checked_mul(IMPORT_STRIDE)
+                    .ok_or("imports do not fit the canonical address space")?;
+                let addr = first
+                    .checked_add(offset)
+                    .ok_or("imports do not fit the canonical address space")?;
+                let slot_end = addr
+                    .checked_add(IMPORT_STRIDE)
+                    .ok_or("imports do not fit the canonical address space")?;
+                let last_byte = slot_end - 1;
+                if !arch_common::registers::x86::canonical(addr)
+                    || !arch_common::registers::x86::canonical(last_byte)
+                    || (last_byte < 0x0000_8000_0000_0000) != first_low_half
+                {
+                    return Err("imports do not fit the canonical address space".into());
+                }
+                bound.insert(name.to_owned(), addr);
+            }
         }
         // A weak import may be null; an indirect function's slot holds what its resolver returns.
         let address = |s: &DynamicSymbol| match (s.undefined, s.weak, s.indirect) {
@@ -2030,5 +2201,87 @@ mod tests {
         assert_eq!(pcrel.read(0x1b), Some(0x1000 - 4));
         assert_eq!(pcrel.read(0x3b), Some(0x2010));
         assert_eq!(pcrel.sleb(), Some(-1));
+    }
+
+    /// Static ELF without `PT_DYNAMIC` but with allocated `SHT_RELA` containing
+    /// `R_X86_64_IRELATIVE` must carve an 8-byte unverified relocation hole out of
+    /// readonly and initial-data views.
+    #[test]
+    fn static_elf_sht_rela_irelative_carves_unverified_hole() -> Result<(), String> {
+        let mut buf = vec![0u8; 0x3000];
+        // ELF64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&elf::ET_EXEC.0.to_le_bytes());
+        buf[18..20].copy_from_slice(&elf::EM_X86_64.0.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[40..48].copy_from_slice(&0x2800u64.to_le_bytes()); // e_shoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum (2 PT_LOAD, NO PT_DYNAMIC)
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum (NULL + .rela.iplt + .shstrtab)
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+
+        // PT_LOAD[0]: R+X at 0x401000..0x402000 (file 0x1000..0x2000)
+        let ph0 = 64;
+        buf[ph0..ph0 + 4].copy_from_slice(&elf::PT_LOAD.0.to_le_bytes());
+        buf[ph0 + 4..ph0 + 8].copy_from_slice(&(elf::PF_R | elf::PF_X).0.to_le_bytes());
+        buf[ph0 + 8..ph0 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x401000u64.to_le_bytes());
+        buf[ph0 + 24..ph0 + 32].copy_from_slice(&0x401000u64.to_le_bytes());
+        buf[ph0 + 32..ph0 + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 40..ph0 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[ph0 + 48..ph0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[0x1000] = 0xc3; // ret
+
+        // PT_LOAD[1]: R at 0x402000..0x402800 (file 0x2000..0x2800), holds IRELATIVE slot + .rela.iplt
+        let ph1 = 64 + 56;
+        buf[ph1..ph1 + 4].copy_from_slice(&elf::PT_LOAD.0.to_le_bytes());
+        buf[ph1 + 4..ph1 + 8].copy_from_slice(&elf::PF_R.0.to_le_bytes());
+        buf[ph1 + 8..ph1 + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x402000u64.to_le_bytes());
+        buf[ph1 + 24..ph1 + 32].copy_from_slice(&0x402000u64.to_le_bytes());
+        buf[ph1 + 32..ph1 + 40].copy_from_slice(&0x800u64.to_le_bytes());
+        buf[ph1 + 40..ph1 + 48].copy_from_slice(&0x800u64.to_le_bytes());
+        buf[ph1 + 48..ph1 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        // SHT_RELA entry at file 0x2100 (VA 0x402100): R_X86_64_IRELATIVE targeting VA 0x402040
+        buf[0x2100..0x2108].copy_from_slice(&0x402040u64.to_le_bytes()); // r_offset
+        buf[0x2108..0x2110].copy_from_slice(&u64::from(elf::R_X86_64_IRELATIVE.0).to_le_bytes()); // r_info
+        buf[0x2110..0x2118].copy_from_slice(&0x401000u64.to_le_bytes()); // r_addend
+
+        // .shstrtab at file 0x2200
+        let shstr = b"\0.rela.iplt\0.shstrtab\0";
+        buf[0x2200..0x2200 + shstr.len()].copy_from_slice(shstr);
+
+        // Section 1: .rela.iplt (SHF_ALLOC, SHT_RELA, entsize=24, size=24)
+        let sh1 = 0x2800 + 64;
+        buf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name
+        buf[sh1 + 4..sh1 + 8].copy_from_slice(&elf::SHT_RELA.0.to_le_bytes());
+        buf[sh1 + 8..sh1 + 16].copy_from_slice(&elf::SHF_ALLOC.0.to_le_bytes());
+        buf[sh1 + 16..sh1 + 24].copy_from_slice(&0x402100u64.to_le_bytes()); // sh_addr
+        buf[sh1 + 24..sh1 + 32].copy_from_slice(&0x2100u64.to_le_bytes()); // sh_offset
+        buf[sh1 + 32..sh1 + 40].copy_from_slice(&24u64.to_le_bytes()); // sh_size
+        buf[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+
+        // Section 2: .shstrtab
+        let sh2 = 0x2800 + 128;
+        buf[sh2..sh2 + 4].copy_from_slice(&12u32.to_le_bytes());
+        buf[sh2 + 4..sh2 + 8].copy_from_slice(&elf::SHT_STRTAB.0.to_le_bytes());
+        buf[sh2 + 24..sh2 + 32].copy_from_slice(&0x2200u64.to_le_bytes());
+        buf[sh2 + 32..sh2 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+
+        let loaded = Executable::load(&buf, None)?;
+        assert!(loaded.overlaps_unverified_bytes(0x402040, 8), "IRELATIVE slot must be unverified");
+        assert!(!loaded.immutable_bytes(0x402040, 8), "IRELATIVE slot must not be immutable");
+        assert!(loaded.immutable_bytes(0x402038, 8), "adjacent word before slot stays immutable");
+        assert!(loaded.immutable_bytes(0x402048, 8), "adjacent word after slot stays immutable");
+        assert!(loaded.relocation_spans().contains(&(0x402040, 0x402048)));
+        Ok(())
     }
 }

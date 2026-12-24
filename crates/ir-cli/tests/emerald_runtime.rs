@@ -501,9 +501,10 @@ fn emerald_headless_irpb_scheduled_keys_and_rom_immutability() {
         wire.apply(&iwram_delta)
             .expect("iwram mutate");
         // Verify Trace v2 journal exporters refuse unpatched export after a data-only WRAM mutation
-        // on a genuinely attested (verified_interval) journal.
+        // on an attested journal. Emerald's RTC GPIO mutates ROM-mapped header registers during boot,
+        // so mGBA truthfully downgrades whole-ROM interval attestation to VerifiedAtStop (R71 C5).
         let att = wire.attestation();
-        assert_eq!(att.evidence_level, ir_protocol::EvidenceLevel::VerifiedInterval, "{att:?}");
+        assert_eq!(att.evidence_level, ir_protocol::EvidenceLevel::VerifiedAtStop, "{att:?}");
         let mut journal = ir_runtime::EventJournal::new_with_attestation(
             ir_runtime::journal::SessionId::new(1).expect("sid"),
             contract.clone(),

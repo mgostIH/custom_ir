@@ -91,22 +91,7 @@ pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &P
 }
 
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
-        && ca == cb
-    {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
-            && ma.dev() == mb.dev()
-            && ma.ino() == mb.ino()
-        {
-            return true;
-        }
-    }
-    false
+    ir_core::io::paths_alias(a, b)
 }
 
 #[cfg(unix)]
@@ -134,6 +119,18 @@ pub(crate) fn export_exclusive(path: &Path, root: Address, prepared: &PreparedMo
     replay_sites(&mut buf, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
     write!(&mut buf, "{}", body.function()).map_err(|e| format!("{}: {e}", path.display()))?;
     ir_workbench::workspace::patches::write_new_file_safe(path, &buf)
+}
+
+pub(crate) fn export_pinned(
+    pinned: ir_core::io::PinnedOutput,
+    root: Address,
+    prepared: &PreparedModule<'_>,
+) -> Result<(), String> {
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    pinned.write_atomic_with(|out| {
+        replay_sites(out, body.function(), body.provenance())?;
+        write!(out, "{}", body.function())
+    })
 }
 
 pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {

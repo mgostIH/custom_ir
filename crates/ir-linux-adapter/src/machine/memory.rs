@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction};
 use ir_protocol::{AddrSpan, MAX_MEM_SEGMENTS, MemoryMap, RuntimeError, StateDelta, TransferKind};
@@ -14,6 +14,7 @@ struct Breakpoint {
     backing: Backing,
     refs: usize,
     transfers: usize,
+    inst_len: u64,
     protected_len: u64,
 }
 
@@ -26,9 +27,13 @@ pub(super) struct Memory {
 impl Memory {
     pub fn invalidate_maps(&mut self) { self.maps = None; }
 
-    fn mappings(&mut self, child: &Tracee) -> Result<&[Mapping]> {
+    pub fn mappings(&mut self, child: &Tracee) -> Result<&[Mapping]> {
         if self.maps.is_none() { self.maps = Some(Mapping::all(child)?); }
         Ok(self.maps.as_deref().expect("loaded mappings"))
+    }
+
+    pub fn read_overlay(&self, child: &Tracee, start: u64, data: &mut [u8]) -> usize {
+        self.read(child, start, data)
     }
 
     pub fn armed(&self, pc: u64) -> bool { self.points.contains_key(&pc) }
@@ -37,7 +42,15 @@ impl Memory {
         self.points.keys().copied()
     }
 
-    pub fn arm(&mut self, child: &Tracee, image: &Image, pc: u64, transfer_len: Option<u64>) -> Result<()> {
+    pub fn arm(
+        &mut self,
+        child: &Tracee,
+        image: &Image,
+        observed: &BTreeSet<u64>,
+        pc: u64,
+        transfer_len: Option<u64>,
+        require_boundary: bool,
+    ) -> Result<()> {
         if !image.executable(pc) { return Err(RuntimeError::InvalidProbe); }
         let backing = Mapping::patch_site(self.mappings(child)?, pc).ok_or(RuntimeError::InvalidProbe)?;
         let mut byte = [0];
@@ -45,17 +58,50 @@ impl Memory {
         if let Some(point) = self.points.get_mut(&pc) {
             if point.backing != backing || byte[0] != INT3 { return Err(RuntimeError::RemoteIo); }
             if let Some(len) = transfer_len {
-                if point.transfers != 0 && point.protected_len != len { return Err(RuntimeError::InvalidProbe); }
-                point.protected_len = len;
+                if point.inst_len != len { return Err(RuntimeError::InvalidProbe); }
                 point.transfers += 1;
             }
             point.refs += 1;
         } else {
             if byte[0] == INT3 { return Err(RuntimeError::InvalidProbe); }
+            if require_boundary && !image.is_established_boundary(child, self, observed, pc) {
+                return Err(RuntimeError::InvalidProbe);
+            }
+            // Decode the full instruction through the original-byte overlay so
+            // invalid/truncated encodings and intersecting spans are rejected.
+            let mut inst_bytes = [0u8; MAX_INSTRUCTION];
+            let n = self.read(child, pc, &mut inst_bytes);
+            if n == 0 { return Err(RuntimeError::InvalidProbe); }
+            let inst = Decoder::with_ip(64, &inst_bytes[..n], pc, DecoderOptions::NONE).decode();
+            if inst.is_invalid() || inst.len() == 0 || inst.len() > n {
+                return Err(RuntimeError::InvalidProbe);
+            }
+            let inst_len = inst.len() as u64;
+            if let Some(len) = transfer_len && len != inst_len {
+                return Err(RuntimeError::InvalidProbe);
+            }
+            let cand_end = pc.checked_add(inst_len).ok_or(RuntimeError::InvalidProbe)?;
+            // Reject any instruction whose bytes cross out of private executable mappings.
+            let maps = self.mappings(child)?;
+            if Mapping::patch_site(maps, cand_end - 1).is_none() {
+                return Err(RuntimeError::InvalidProbe);
+            }
+            // Reject overlapping instruction spans in either installation order.
+            let scan_lo = pc.saturating_sub(MAX_INSTRUCTION as u64 - 1);
+            for (&other_pc, other) in self.points.range(scan_lo..cand_end) {
+                let other_end = other_pc.saturating_add(other.inst_len);
+                if other_pc < cand_end && pc < other_end {
+                    return Err(RuntimeError::InvalidProbe);
+                }
+            }
             child.patch(pc, byte[0], INT3)?;
             self.points.insert(pc, Breakpoint {
-                byte: byte[0], backing, refs: 1,
-                transfers: usize::from(transfer_len.is_some()), protected_len: transfer_len.unwrap_or(1),
+                byte: byte[0],
+                backing,
+                refs: 1,
+                transfers: usize::from(transfer_len.is_some()),
+                inst_len,
+                protected_len: inst_len,
             });
         }
         Ok(())
@@ -78,7 +124,7 @@ impl Memory {
         if point.refs > 1 {
             point.refs -= 1;
             point.transfers -= usize::from(transfer);
-            if point.transfers == 0 { point.protected_len = 1; }
+            // Keep full instruction span protected until the last probe at `pc` is removed.
         } else {
             if live { self.patch(child, pc, false)?; }
             self.points.remove(&pc);
@@ -131,7 +177,7 @@ impl Memory {
         // inserting even its first page into a readable-prefix snapshot.
         let maps = self.mappings(child)?;
         let mut pieces = Vec::new();
-        visit(maps, span, |part, writable| {
+        visit(maps, span, |part, writable, _private| {
             pieces.push((part, writable));
             Ok(())
         })?;
@@ -155,8 +201,10 @@ impl Memory {
                 let protected = AddrSpan { start: pc, len: point.protected_len };
                 if protected.overlaps(span) { return Err(RuntimeError::ReadOnlyMemory(protected)); }
             }
-            visit(self.mappings(child)?, span, |part, writable| {
-                if !writable { return Err(RuntimeError::ReadOnlyMemory(part)); }
+            visit(self.mappings(child)?, span, |part, writable, private| {
+                // Refuse non-writable and MAP_SHARED mappings: live mutation
+                // must never persist edits into shared host files.
+                if !writable || !private { return Err(RuntimeError::ReadOnlyMemory(part)); }
                 let mut pos = part.start;
                 let end = pos + part.len;
                 while pos < end {
@@ -173,7 +221,7 @@ impl Memory {
     }
 }
 
-fn visit(maps: &[Mapping], span: AddrSpan, mut f: impl FnMut(AddrSpan, bool) -> Result<()>) -> Result<()> {
+fn visit(maps: &[Mapping], span: AddrSpan, mut f: impl FnMut(AddrSpan, bool, bool) -> Result<()>) -> Result<()> {
     let end = span.start + span.len;
     let mut pos = span.start;
     for map in &maps[maps.partition_point(|m| m.end <= pos)..] {
@@ -182,7 +230,7 @@ fn visit(maps: &[Mapping], span: AddrSpan, mut f: impl FnMut(AddrSpan, bool) -> 
             let stop = if pos < map.start { map.start.min(end) } else { next };
             return Err(RuntimeError::MissingMemorySpan(AddrSpan { start: pos, len: stop - pos }));
         }
-        f(AddrSpan { start: pos, len: next - pos }, map.writable)?;
+        f(AddrSpan { start: pos, len: next - pos }, map.writable, map.private)?;
         pos = next;
         if pos == end { return Ok(()); }
     }

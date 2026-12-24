@@ -424,3 +424,525 @@ fn multi_frame_boot_key_schedule_wram_mutate_checkpoint_and_watchpoint() {
     assert_eq!(first, second, "multi-frame scheduled boot must be deterministic");
     let _ = fs::remove_dir_all(rom_path.parent().unwrap());
 }
+
+#[test]
+fn save_file_is_strictly_read_only_missing_refused_and_checkpoints_restore_savedata() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let mut rom = vec![0u8; 0x400];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put32(&mut rom, 0x00, 0xea00_002e); // b 0x0800_00c0
+    // ARM @ 0x0800_00c0: r0 = 0x0e00_0000 (SRAM), ldrb r2, [r0]; mov r1, #0x42; strb r1, [r0]; b .
+    put32(&mut rom, 0xc0, 0xe59f_0018); // ldr r0, [pc, #0x18] -> 0xe0 (0x0e00_0000)
+    put32(&mut rom, 0xc4, 0xe5d0_2000); // ldrb r2, [r0]
+    put32(&mut rom, 0xc8, 0xe3a0_1042); // mov r1, #0x42
+    put32(&mut rom, 0xcc, 0xe5c0_1000); // strb r1, [r0]
+    put32(&mut rom, 0xd0, 0xe5d0_3000); // ldrb r3, [r0]
+    put32(&mut rom, 0xd4, 0xeaff_fffe); // b .
+    put32(&mut rom, 0xe0, 0x0e00_0000);
+    // GBA SRAM save-type marker so mGBA initializes 32 KiB SRAM.
+    rom[0x180..0x189].copy_from_slice(b"SRAM_V113");
+
+    let rom_path = write_custom_rom("save_ro", &finish_rom(rom));
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let dir = rom_path.parent().unwrap();
+
+    // Missing --save MUST fail without creating a file on disk.
+    let missing_save = dir.join("missing.sav");
+    let mut missing_cfg = MgbaConfig::new(rom_path.clone());
+    missing_cfg.save_path = Some(missing_save.clone());
+    assert!(MgbaMachine::open(&missing_cfg).is_err(), "missing --save must be refused");
+    assert!(!missing_save.exists(), "missing --save must not be created on disk");
+
+    // Existing .sav file: guest writes to SRAM, checkpoints & restores, and disk bytes NEVER change.
+    let save_path = dir.join("game.sav");
+    let orig_save = vec![0x11u8; 32 * 1024];
+    fs::write(&save_path, &orig_save).expect("write initial sav");
+    let orig_sha1 = ir_protocol::image_sha1(&orig_save);
+
+    {
+        let mut cfg = MgbaConfig::new(rom_path.clone());
+        cfg.save_path = Some(save_path.clone());
+        let mut machine = MgbaMachine::open(&cfg).expect("open with read-only save");
+        let q = StateQuery { regs: vec![RegId(2), RegId(3)], mem_spans: vec![] };
+        let cp0 = machine.checkpoint().expect("checkpoint before sram write");
+        machine.run(RunUntil::Steps(10)).expect("execute sram write");
+        let after = machine.snapshot(&q).expect("snapshot after write");
+        assert_eq!(after.regs[&RegId(2)].low_u64(), 0x11, "guest must read initial .sav byte");
+        assert_eq!(after.regs[&RegId(3)].low_u64(), 0x42, "guest must observe mutated private SRAM");
+
+        // Restore checkpoint: SRAM must revert to 0x11, so re-running reads 0x11 again!
+        machine.restore(cp0).expect("restore before sram write");
+        machine.run(RunUntil::Steps(3)).expect("re-read sram after restore");
+        let after_restore = machine.snapshot(&q).expect("snapshot after restore");
+        assert_eq!(after_restore.regs[&RegId(2)].low_u64(), 0x11, "checkpoint restore must revert savedata");
+        machine.release_checkpoint(cp0).expect("release cp");
+    }
+
+    let disk_after = fs::read(&save_path).expect("re-read sav");
+    assert_eq!(ir_protocol::image_sha1(&disk_after), orig_sha1, ".sav on disk must stay bit-identical");
+}
+
+#[test]
+fn thumb_bl_two_step_and_conditional_arm_call_boundary_causality() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let mut rom = vec![0u8; 0x300];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let put16 = |buf: &mut [u8], off: usize, val: u16| {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    };
+    // Header @ 0x00: b 0x0800_00c0
+    put32(&mut rom, 0x00, 0xea00_002e);
+    // ARM @ 0x0800_00c0:
+    //   cmp r0, r0 (Z=1)
+    //   blne 0x0800_00e0 (NOT taken)
+    //   bleq 0x0800_00e0 (TAKEN; pc+8=0xd0, off=0x10 -> imm24=4)
+    //   b .
+    put32(&mut rom, 0xc0, 0xe150_0000);
+    put32(&mut rom, 0xc4, 0x1b00_0005); // blne 0xe0 (skipped!)
+    put32(&mut rom, 0xc8, 0x0b00_0004); // bleq 0xe0 (taken!)
+    put32(&mut rom, 0xcc, 0xeaff_fffe);
+    // ARM callee @ 0x0800_00e0: bx lr
+    put32(&mut rom, 0xe0, 0xe12f_ff1e);
+
+    // Thumb @ 0x0800_0100: BL 0x0800_0120 (pc_bl1+4=0x104, off=0x1c -> BL1=0xf000, BL2=0xf80e); b .
+    put16(&mut rom, 0x100, 0xf000);
+    put16(&mut rom, 0x102, 0xf80e);
+    put16(&mut rom, 0x104, 0xe7fe);
+    // Thumb callee @ 0x0800_0120: mov r0, #7; bx lr
+    put16(&mut rom, 0x120, 0x2007);
+    put16(&mut rom, 0x122, 0x4770);
+
+    let rom_path = write_custom_rom("call_causality", &finish_rom(rom));
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let mut machine = MgbaMachine::open(&MgbaConfig::new(rom_path.clone())).expect("open");
+
+    // 1. Conditional skipped ARM blne MUST NOT fire CallBoundary; taken bleq MUST fire.
+    let skipped_probe = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::CallBoundary(Coord { context: 0, addr: u64::from(GBA_ROM_BASE + 0xc4) }),
+            projections: vec![ir_protocol::Projection::Count],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install skipped blne probe");
+    let taken_probe = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::CallBoundary(Coord { context: 0, addr: u64::from(GBA_ROM_BASE + 0xc8) }),
+            projections: vec![ir_protocol::Projection::Count],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install taken bleq probe");
+    machine.run(RunUntil::Steps(6)).expect("run arm calls");
+    let arm_events = machine.drain_events().expect("drain arm events");
+    assert!(
+        !arm_events.iter().any(|e| e.probe_id == skipped_probe),
+        "conditionally skipped ARM BL must not fire CallBoundary: {arm_events:?}"
+    );
+    assert_eq!(
+        arm_events.iter().filter(|e| e.probe_id == taken_probe).count(),
+        1,
+        "taken ARM BL must fire CallBoundary exactly once: {arm_events:?}"
+    );
+
+    // 2. Thumb BL two-step across Steps(1) + checkpoint/restore between BL1 and BL2.
+    let bl_call = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::CallBoundary(Coord { context: 1, addr: u64::from(GBA_ROM_BASE + 0x100) }),
+            projections: vec![ir_protocol::Projection::Count],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install thumb bl call probe");
+    let bl_xfer = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::Transfer {
+                at: Coord { context: 1, addr: u64::from(GBA_ROM_BASE + 0x100) },
+                kind: TransferKind::DirectCall,
+            },
+            projections: vec![ir_protocol::Projection::TransferTarget],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install thumb bl transfer probe");
+    machine
+        .apply(&StateDelta {
+            regs: BTreeMap::from([
+                (ir_protocol::registers::gba::T, Bits::from_u64(Width::B1, 1)),
+                (ir_protocol::registers::gba::PC, Bits::from_u64(Width::B32, u64::from(GBA_ROM_BASE + 0x100))),
+            ]),
+            ..StateDelta::default()
+        })
+        .expect("enter thumb bl1");
+
+    // Step 1 executes BL1 prefix ONLY: must NOT emit call or transfer yet!
+    machine.run(RunUntil::Steps(1)).expect("step BL1");
+    let after_bl1 = machine.drain_events().expect("drain after BL1");
+    assert!(
+        after_bl1.is_empty(),
+        "Thumb BL1 prefix must not emit call/transfer before BL2 commits: {after_bl1:?}"
+    );
+
+    // Checkpoint right between BL1 and BL2, step BL2, verify single emission, restore & re-verify!
+    let cp_mid = machine.checkpoint().expect("checkpoint between BL1 and BL2");
+    for pass in 0..2 {
+        if pass == 1 {
+            machine.restore(cp_mid).expect("restore between BL1 and BL2");
+        }
+        machine.run(RunUntil::Steps(1)).expect("step BL2");
+        let after_bl2 = machine.drain_events().expect("drain after BL2");
+        assert_eq!(
+            after_bl2.iter().filter(|e| e.probe_id == bl_call).count(),
+            1,
+            "pass {pass}: Thumb BL2 commit must emit CallBoundary once: {after_bl2:?}"
+        );
+        let xfer = after_bl2
+            .iter()
+            .find(|e| e.probe_id == bl_xfer)
+            .expect("Thumb BL2 commit must emit Transfer");
+        let EventPayload::Transfer { src, dst, kind, .. } = &xfer.payload else {
+            panic!("expected Transfer, got {xfer:?}");
+        };
+        assert_eq!(*src, Coord { context: 1, addr: u64::from(GBA_ROM_BASE + 0x100) });
+        assert_eq!(*dst, TargetAddr::Module(Coord { context: 1, addr: u64::from(GBA_ROM_BASE + 0x120) }));
+        assert_eq!(*kind, TransferKind::DirectCall);
+    }
+    machine.release_checkpoint(cp_mid).expect("release cp_mid");
+}
+
+#[test]
+fn chunk_equivalence_oracle_across_bulk_singlestep_breakpoint_and_checkpoint() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let mut rom = vec![0u8; 0x200];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put32(&mut rom, 0x00, 0xea00_002e); // b 0x0800_00c0
+    // Tight loop accumulating counter + KEYINPUT into IWRAM+0 / IWRAM+4.
+    put32(&mut rom, 0xc0, 0xe59f_0024); // ldr r0, [pc, #0x24] -> 0xec (KEYINPUT)
+    put32(&mut rom, 0xc4, 0xe59f_1024); // ldr r1, [pc, #0x24] -> 0xf0 (IWRAM)
+    put32(&mut rom, 0xc8, 0xe591_2000); // ldr r2, [r1]
+    put32(&mut rom, 0xcc, 0xe282_2001); // add r2, r2, #1
+    put32(&mut rom, 0xd0, 0xe581_2000); // str r2, [r1]
+    put32(&mut rom, 0xd4, 0xe1d0_30b0); // ldrh r3, [r0]
+    put32(&mut rom, 0xd8, 0xe591_4004); // ldr r4, [r1, #4]
+    put32(&mut rom, 0xdc, 0xe024_4003); // eor r4, r4, r3
+    put32(&mut rom, 0xe0, 0xe581_4004); // str r4, [r1, #4]
+    put32(&mut rom, 0xe4, 0xeaff_fff7); // b 0xc8
+    put32(&mut rom, 0xec, 0x0400_0130);
+    put32(&mut rom, 0xf0, GBA_IWRAM_BASE);
+
+    let rom_path = write_custom_rom("chunk_equiv", &finish_rom(rom));
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let schedule = ir_mgba_adapter::parse_key_schedule("0:None,1:A,2:B").expect("schedule");
+    let query = StateQuery {
+        regs: vec![RegId(0), RegId(1), RegId(2), RegId(3), RegId(4), RegId(15)],
+        mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 16).unwrap())],
+    };
+    let total_steps = 80u64;
+
+    let open = || {
+        let mut cfg = MgbaConfig::new(rom_path.clone());
+        cfg.key_schedule = schedule.clone();
+        MgbaMachine::open(&cfg).expect("open")
+    };
+
+    // 1. Bulk run
+    let mut bulk = open();
+    bulk.run(RunUntil::Steps(total_steps)).expect("bulk run");
+    let bulk_snap = bulk.snapshot(&query).expect("bulk snap");
+
+    // 2. Single-step run
+    let mut single = open();
+    for _ in 0..total_steps {
+        single.run(RunUntil::Steps(1)).expect("single step");
+    }
+    let single_snap = single.snapshot(&query).expect("single snap");
+    assert_eq!(single_snap.regs, bulk_snap.regs, "single-step regs diverged from bulk");
+    assert_eq!(single_snap.mem, bulk_snap.mem, "single-step mem diverged from bulk");
+
+    // 3. Breakpoint/resume run (breaking at loop head 0x0800_00c8 and consuming steps precisely)
+    let mut bp = open();
+    let bp_id = bp
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::Exec(Coord { context: 0, addr: u64::from(GBA_ROM_BASE + 0xc8) }),
+            projections: vec![],
+            mode: ProbeMode::Break,
+        })
+        .expect("install bp");
+    let mut executed = 0u64;
+    while executed < total_steps {
+        let stop = bp.run(RunUntil::Steps(total_steps - executed)).expect("bp run");
+        executed += stop.steps;
+        if executed < total_steps {
+            assert_eq!(stop.reason, StopReason::ProbeHit(bp_id));
+        }
+    }
+    let bp_snap = bp.snapshot(&query).expect("bp snap");
+    assert_eq!(bp_snap.regs, bulk_snap.regs, "breakpoint/resume regs diverged from bulk");
+    assert_eq!(bp_snap.mem, bulk_snap.mem, "breakpoint/resume mem diverged from bulk");
+
+    // 4. Checkpoint mid-run, diverge, restore, finish
+    let mut cp_m = open();
+    cp_m.run(RunUntil::Steps(35)).expect("first half");
+    let cp = cp_m.checkpoint().expect("mid checkpoint");
+    cp_m.run(RunUntil::Steps(25)).expect("diverged branch");
+    cp_m.restore(cp).expect("restore mid checkpoint");
+    cp_m.run(RunUntil::Steps(total_steps - 35)).expect("second half");
+    let cp_snap = cp_m.snapshot(&query).expect("cp snap");
+    assert_eq!(cp_snap.regs, bulk_snap.regs, "checkpoint replay regs diverged from bulk");
+    assert_eq!(cp_snap.mem, bulk_snap.mem, "checkpoint replay mem diverged from bulk");
+}
+
+#[test]
+fn unsupported_projections_unknown_trigger_apply_ram_before_pipeline_dma_and_ring_overflow() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let mut rom = vec![0u8; 0x300];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put32(&mut rom, 0x00, 0xea00_002e); // b 0x0800_00c0
+    // ARM @ 0x0800_00c0: DMA3 copy 4 words from 0x0300_0100 to 0x0300_0200, then b .
+    put32(&mut rom, 0xc0, 0xe59f_0028); // ldr r0, [pc, #0x28] -> 0xf0 (DMA3 base 0x0400_00d4)
+    put32(&mut rom, 0xc4, 0xe59f_1028); // ldr r1, [pc, #0x28] -> 0xf4 (src 0x0300_0100)
+    put32(&mut rom, 0xc8, 0xe59f_2028); // ldr r2, [pc, #0x28] -> 0xf8 (dst 0x0300_0200)
+    put32(&mut rom, 0xcc, 0xe59f_3028); // ldr r3, [pc, #0x28] -> 0xfc (cnt = 0x8400_0004: enable+32bit+4words)
+    put32(&mut rom, 0xd0, 0xe580_1000); // str r1, [r0, #0] (DMA3SAD)
+    put32(&mut rom, 0xd4, 0xe580_2004); // str r2, [r0, #4] (DMA3DAD)
+    put32(&mut rom, 0xd8, 0xe580_3008); // str r3, [r0, #8] (DMA3CNT_L + DMA3CNT_H)
+    put32(&mut rom, 0xdc, 0xeaff_fffe); // b .
+    put32(&mut rom, 0xf0, 0x0400_00d4);
+    put32(&mut rom, 0xf4, GBA_IWRAM_BASE + 0x100);
+    put32(&mut rom, 0xf8, GBA_IWRAM_BASE + 0x200);
+    put32(&mut rom, 0xfc, 0x8400_0004);
+
+    // Second routine @ 0x0800_0110: DMA3 copy 300 words to 0x0300_0400 (overflows 256-entry watch ring in 1 step!)
+    put32(&mut rom, 0x110, 0xe59f_0018); // ldr r0, [pc, #0x18] -> 0x130 (DMA3)
+    put32(&mut rom, 0x114, 0xe59f_1018); // ldr r1, [pc, #0x18] -> 0x134 (src)
+    put32(&mut rom, 0x118, 0xe59f_2018); // ldr r2, [pc, #0x18] -> 0x138 (dst)
+    put32(&mut rom, 0x11c, 0xe59f_3018); // ldr r3, [pc, #0x18] -> 0x13c (cnt = 0x8400_012c: 300 words)
+    put32(&mut rom, 0x120, 0xe580_1000);
+    put32(&mut rom, 0x124, 0xe580_2004);
+    put32(&mut rom, 0x128, 0xe580_3008);
+    put32(&mut rom, 0x12c, 0xeaff_fffe);
+    put32(&mut rom, 0x130, 0x0400_00d4);
+    put32(&mut rom, 0x134, GBA_IWRAM_BASE + 0x100);
+    put32(&mut rom, 0x138, GBA_IWRAM_BASE + 0x400);
+    put32(&mut rom, 0x13c, 0x8400_012c);
+
+    let rom_path = write_custom_rom("c4_dma_ring", &finish_rom(rom));
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let mut machine = MgbaMachine::open(&MgbaConfig::new(rom_path.clone())).expect("open");
+
+    // C5: Clean non-GPIO ROM must report VerifiedInterval.
+    assert_eq!(machine.attestation().evidence_level, ir_protocol::EvidenceLevel::VerifiedInterval);
+
+    // C4: Unsupported projections rejected at install().
+    assert!(machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::Exec(Coord { context: 0, addr: u64::from(GBA_ROM_BASE + 0xc0) }),
+            projections: vec![ir_protocol::Projection::MemSlice {
+                base: RegId(0),
+                offset: 0,
+                len: 4,
+            }],
+            mode: ProbeMode::Stream,
+        })
+        .is_err());
+    assert!(machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::Exec(Coord { context: 0, addr: u64::from(GBA_ROM_BASE + 0xc0) }),
+            projections: vec![ir_protocol::Projection::ReceiverVptr { reg: RegId(0), offset: 0, vptr_offset: None }],
+            mode: ProbeMode::Stream,
+        })
+        .is_err());
+
+    // C3: Unknown RunUntil::Trigger rejected before stepping.
+    let pc_before = machine
+        .snapshot(&StateQuery { regs: vec![RegId(15)], mem_spans: vec![] })
+        .unwrap()
+        .location;
+    assert!(matches!(
+        machine.run(RunUntil::Trigger(ir_protocol::ProbeId(9999))),
+        Err(RuntimeError::UnknownProbe(_))
+    ));
+    let pc_after = machine
+        .snapshot(&StateQuery { regs: vec![RegId(15)], mem_spans: vec![] })
+        .unwrap()
+        .location;
+    assert_eq!(pc_before, pc_after, "unknown Trigger must fail before executing any steps");
+
+    // C3: RAM writes applied BEFORE CPU PC/T pipeline refill in apply().
+    let cp_init = machine.checkpoint().expect("cp_init");
+    // Put `mov r7, #0x5a; b .` in IWRAM @ 0x0300_0080 and jump PC there in the SAME apply().
+    let mut iwram_code = Vec::new();
+    iwram_code.extend_from_slice(&0xe3a0_705au32.to_le_bytes()); // mov r7, #0x5a
+    iwram_code.extend_from_slice(&0xeaff_fffeu32.to_le_bytes()); // b .
+    machine
+        .apply(&StateDelta {
+            regs: BTreeMap::from([
+                (ir_protocol::registers::gba::T, Bits::from_u64(Width::B1, 0)),
+                (ir_protocol::registers::gba::PC, Bits::from_u64(Width::B32, u64::from(GBA_IWRAM_BASE + 0x80))),
+            ]),
+            mem: vec![(u64::from(GBA_IWRAM_BASE + 0x80), iwram_code)],
+            inputs: BTreeMap::new(),
+        })
+        .expect("apply RAM code + PC atomically");
+    machine.run(RunUntil::Steps(2)).expect("execute freshly written IWRAM code");
+    let r7 = machine
+        .snapshot(&StateQuery { regs: vec![RegId(7)], mem_spans: vec![] })
+        .unwrap()
+        .regs[&RegId(7)]
+        .low_u64();
+    assert_eq!(r7, 0x5a, "CPU pipeline refill must see RAM bytes written in the same apply()");
+    machine.restore(cp_init).expect("restore cp_init");
+
+    // C4: DMA write on a multi-word watched span MUST emit WatchHit (never MemAccess with fabricated CPU PC).
+    machine
+        .apply(&StateDelta {
+            mem: vec![(u64::from(GBA_IWRAM_BASE + 0x100), 0x1234_5678u32.to_le_bytes().to_vec())],
+            ..StateDelta::default()
+        })
+        .expect("seed dma src");
+    let dma_wp = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::MemAccess {
+                span: AddrSpan::new(u64::from(GBA_IWRAM_BASE + 0x200), 16).unwrap(),
+                access: ir_protocol::AccessKind::Write,
+            },
+            projections: vec![ir_protocol::Projection::WriteDelta],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install dma watch");
+    machine.run(RunUntil::Steps(12)).expect("run dma3");
+    let dma_events = machine.drain_events().expect("drain dma events");
+    assert!(!dma_events.is_empty(), "expected DMA watch events");
+    assert!(
+        dma_events.iter().all(|e| matches!(e.payload, EventPayload::WatchHit { delta: None, .. })),
+        "sub-span DMA events must be WatchHit with delta: None for IRPB wire validity: {dma_events:?}"
+    );
+    // Also verify the exact sub-span DMA WatchHit drains cleanly over IRPB v8 TransportMachine!
+    let mut rpc_child = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+        .args(["--rom", rom_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ir-mgba-adapter for dma rpc");
+    let rom_bytes = fs::read(&rom_path).expect("read dma rom");
+    let rpc_contract = ImageContract {
+        target: ir_protocol::MachineTarget::GBA,
+        sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+        placement: Placement {
+            static_base: u64::from(GBA_ROM_BASE),
+            runtime_base: u64::from(GBA_ROM_BASE),
+            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+        },
+    };
+    let mut rpc_client = TransportMachine::connect(
+        rpc_child.stdout.take().unwrap(),
+        rpc_child.stdin.take().unwrap(),
+        &rpc_contract,
+    )
+    .expect("connect dma rpc");
+    rpc_client
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::MemAccess {
+                span: AddrSpan::new(u64::from(GBA_IWRAM_BASE + 0x200), 16).unwrap(),
+                access: ir_protocol::AccessKind::Write,
+            },
+            projections: vec![ir_protocol::Projection::WriteDelta],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install rpc dma watch");
+    rpc_client.run(RunUntil::Steps(12)).expect("run rpc dma");
+    let rpc_events = rpc_client.drain_events().expect("sub-span DMA WatchHit must decode cleanly over IRPB v8");
+    assert!(
+        !rpc_events.is_empty()
+            && rpc_events.iter().all(|e| matches!(e.payload, EventPayload::WatchHit { delta: None, .. })),
+        "unexpected rpc dma events: {rpc_events:?}"
+    );
+    drop(rpc_client);
+    let _ = rpc_child.wait();
+    machine.remove(dma_wp).expect("remove dma_wp");
+
+    // C4: 256-ring overflow (>256 DMA writes in one step) sets events_truncated = true and leaks no partial batch.
+    machine.restore(cp_init).expect("restore for ring overflow");
+    machine.release_checkpoint(cp_init).expect("release cp_init");
+    let ring_wp = machine
+        .install(ir_protocol::ProbeSpec {
+            trigger: ir_protocol::Trigger::MemAccess {
+                span: AddrSpan::new(u64::from(GBA_IWRAM_BASE + 0x400), 1200).unwrap(),
+                access: ir_protocol::AccessKind::Write,
+            },
+            projections: vec![ir_protocol::Projection::WriteDelta],
+            mode: ProbeMode::Stream,
+        })
+        .expect("install ring overflow watch");
+    machine
+        .apply(&StateDelta {
+            regs: BTreeMap::from([(ir_protocol::registers::gba::PC, Bits::from_u64(Width::B32, u64::from(GBA_ROM_BASE + 0x110)))]),
+            ..StateDelta::default()
+        })
+        .expect("jump to 300-word DMA");
+    let stop = machine.run(RunUntil::Steps(12)).expect("run ring overflow DMA");
+    assert!(stop.events_truncated, "300-word DMA must trigger events_truncated=true: {stop:?}");
+    let leaked = machine.drain_events().expect("drain after overflow");
+    assert!(leaked.is_empty(), "overflowed watch ring must not leak partial events: {leaked:?}");
+    machine.remove(ring_wp).expect("remove ring_wp");
+}
+
+#[cfg(unix)]
+#[test]
+fn mgba_adapter_cli_accepts_non_utf8_rom_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let (src_rom, rom_bytes) = write_temp_rom("non_utf8");
+    let dir = src_rom.parent().unwrap().to_path_buf();
+    let _guard = TempDirGuard(dir.clone());
+    let non_utf8_path = dir.join(OsStr::from_bytes(b"rom_\xff_test.gba"));
+    fs::write(&non_utf8_path, &rom_bytes).expect("write non-utf8 rom");
+
+    let adapter_bin = env!("CARGO_BIN_EXE_ir-mgba-adapter");
+    let mut child = Command::new(adapter_bin)
+        .arg("--rom")
+        .arg(&non_utf8_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ir-mgba-adapter");
+    let contract = ImageContract {
+        target: ir_protocol::MachineTarget::GBA,
+        sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+        placement: Placement {
+            static_base: u64::from(GBA_ROM_BASE),
+            runtime_base: u64::from(GBA_ROM_BASE),
+            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+        },
+    };
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = TransportMachine::connect(stdout, stdin, &contract).expect("connect non-utf8 rom");
+    assert_eq!(client.attestation().evidence_level, ir_protocol::EvidenceLevel::VerifiedInterval);
+    drop(client);
+    let status = child.wait().expect("wait adapter");
+    assert!(status.success(), "ir-mgba-adapter exited with {status}");
+}

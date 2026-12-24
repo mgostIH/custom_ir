@@ -1,4 +1,4 @@
-use std::{ffi::OsString, fs::{File, OpenOptions}, io::{BufReader, BufWriter, Write}, path::Path};
+use std::{ffi::OsString, fs::File, io::{BufReader, Write}, path::Path};
 
 use ir_index::{Index, scorecard::Scorecard};
 
@@ -25,29 +25,23 @@ pub(super) fn run(args: &[OsString], out: impl Write) -> Result<(), String> {
         }
     }
     let path = Path::new(path);
+    let pinned_output = output
+        .map(|output| {
+            let output = Path::new(output);
+            ir_core::io::prepare_outputs(
+                &[("--output", output, ir_core::io::WritePolicy::Replace)],
+                &[("input index", path)],
+            )
+            .map(|mut v| v.pop().expect("one output"))
+        })
+        .transpose()?;
     let input = File::open(path).map_err(|error| format!("open index {}: {error}", path.display()))?;
     let index = Index::read(BufReader::new(&input)).map_err(|error| format!("read index {}: {error}", path.display()))?;
     let report = Scorecard::from_index(&index, per_function);
-    if let Some(output) = output {
-        let output = Path::new(output);
-        let error = |err| format!("write scorecard {}: {err}", output.display());
-        #[cfg(unix)]
-        let file = OpenOptions::new().write(true).create(true).truncate(false).open(output).map_err(error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let input = input.metadata().map_err(error)?;
-            let output = file.metadata().map_err(error)?;
-            if (input.dev(), input.ino()) == (output.dev(), output.ino()) {
-                return Err("scorecard --output aliases input index".into());
-            }
-        }
-        // Without stable file identity support, never open an existing output:
-        // canonical paths alone cannot distinguish hardlinks.
-        #[cfg(not(unix))]
-        let file = OpenOptions::new().write(true).create_new(true).open(output).map_err(error)?;
-        file.set_len(0).map_err(error)?;
-        emit(&report, BufWriter::new(file)).map_err(|err| format!("write scorecard {}: {err}", output.display()))
+    if let Some(pinned) = pinned_output {
+        pinned
+            .write_atomic_with(|writer| emit(&report, writer))
+            .map_err(|err| format!("write scorecard {err}"))
     } else {
         emit(&report, out).map_err(|error| error.to_string())
     }

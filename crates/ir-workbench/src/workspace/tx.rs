@@ -757,6 +757,22 @@ pub fn undo_returning_state(
     Ok((next, ov, hyps))
 }
 
+/// Read `overlay.json` and its sibling `hypotheses.jsonl` together under one
+/// shared-read lock (releasing the lock immediately before returning so callers
+/// never hold workspace locks across analysis or solver work).
+pub fn read_overlay_and_hypotheses(
+    overlay_path: &Path,
+) -> Result<(Overlay, Vec<HypothesisRecord>), String> {
+    let store = StoreState::new(overlay_path)?;
+    store.with_consistent_read_lock(|| {
+        store.check_owned_paths()?;
+        store.ensure_no_pending_commit()?;
+        let overlay = Overlay::read(&store.overlay_path)?;
+        let hypotheses = read_hypotheses_optional(&store.hyp_path)?;
+        Ok((overlay, hypotheses))
+    })
+}
+
 /// Recover any incomplete transaction from a prior crash under exclusive lock.
 pub fn recover(overlay_path: &Path) -> Result<bool, String> {
     let store = StoreState::new(overlay_path)?;

@@ -147,8 +147,15 @@ pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 pub(super) fn locate_named(binary_name: &str, env_var: &str, explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit.map(Path::to_owned).or_else(|| env::var_os(env_var).map(Into::into)) {
-        return fs::canonicalize(&path).map_err(|e| format!("adapter {}: {e}", path.display()));
+    if let Some(path) = explicit {
+        return fs::canonicalize(path).map_err(|e| {
+            format!("adapter {} (from --adapter; or set {env_var}=PATH): {e}", path.display())
+        });
+    }
+    if let Some(path) = env::var_os(env_var).map(PathBuf::from) {
+        return fs::canonicalize(&path).map_err(|e| {
+            format!("adapter {} (from {env_var}): {e}", path.display())
+        });
     }
     let exe = env::current_exe().map_err(|e| format!("locating current executable: {e}"))?;
     if let Some(dir) = exe.parent() {
@@ -159,7 +166,10 @@ pub(super) fn locate_named(binary_name: &str, env_var: &str, explicit: Option<&P
             if binary.is_file() { return Ok(binary); }
         }
     }
-    Err(format!("{binary_name} not found next to {}; build it with `cargo build --locked -p {binary_name}` or pass --adapter PATH", exe.display()))
+    Err(format!(
+        "{binary_name} not found next to {}; build it with `cargo build --locked -p {binary_name}`, set {env_var}=PATH, or pass --adapter PATH",
+        exe.display()
+    ))
 }
 
 // A socket pair implements the same stdio byte stream as pipes but lets safe

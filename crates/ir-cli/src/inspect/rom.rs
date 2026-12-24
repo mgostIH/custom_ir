@@ -1,5 +1,5 @@
 use arch_common::MachineTarget;
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_common::abi::AAPCS;
@@ -70,7 +70,8 @@ impl Decoder<'_> {
 pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started=std::time::Instant::now();
     let mode=options.mode;
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let bytes = ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     let admitted = ir_image::admit_cartridge(bytes, None, Default::default(), ir_image::AdmissionPolicy::AllowRawCartridge)
         .map_err(|error| error.to_string())?;
     options.bind(ir_workbench::workspace::Identity::image(&admitted))?;

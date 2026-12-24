@@ -442,7 +442,14 @@ fn report_discovery(
     let mut prepared = prepare_module(discovered, abi, frame, view)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
-        return if options.export_exclusive {
+        return if let Some(pinned) = options
+            .pinned_export_ir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            crate::emit::export_pinned(pinned, *root, &prepared)
+        } else if options.export_exclusive {
             crate::emit::export_exclusive(path, *root, &prepared)
         } else {
             crate::emit::export(path, *root, &prepared)
@@ -842,12 +849,9 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }
         Source::Real(RealPath::Checkout(ref dir)) => {
             let resolved = gba_image::checkout(dir.clone())?;
-            if let Some(out_path) = options.export_ir.as_deref()
-                && (crate::emit::same_file(out_path, &resolved.join("pokeemerald.gba"))
-                    || crate::emit::same_file(out_path, &resolved.join("pokeemerald.elf")))
-            {
-                return Err("refusing to overwrite an input cartridge file with --export-ir".into());
-            }
+            let rom = resolved.join("pokeemerald.gba");
+            let elf = resolved.join("pokeemerald.elf");
+            preflight_inspect_outputs(&mut options, &[("input cartridge ROM", &rom), ("input cartridge ELF", &elf)])?;
             if let Some(patch_path) = options.patch_file.take() {
                 let raw = crate::patch::load_raw_image(None, None, None, None, Some(Some(&resolved)), None, None)?;
                 return render_patched(out, raw.image, &mut options, receipts_dir.as_deref(), &patch_path);
@@ -855,12 +859,9 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
             real::run(&resolved, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Real(RealPath::Direct(ref path)) if path.is_dir() => {
-            if let Some(out_path) = options.export_ir.as_deref()
-                && (crate::emit::same_file(out_path, &path.join("pokeemerald.gba"))
-                    || crate::emit::same_file(out_path, &path.join("pokeemerald.elf")))
-            {
-                return Err("refusing to overwrite an input cartridge file with --export-ir".into());
-            }
+            let rom = path.join("pokeemerald.gba");
+            let elf = path.join("pokeemerald.elf");
+            preflight_inspect_outputs(&mut options, &[("input cartridge ROM", &rom), ("input cartridge ELF", &elf)])?;
             if let Some(patch_path) = options.patch_file.take() {
                 let raw = crate::patch::load_raw_image(None, None, None, None, Some(Some(path)), None, None)?;
                 return render_patched(out, raw.image, &mut options, receipts_dir.as_deref(), &patch_path);
@@ -869,11 +870,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }
         Source::Real(RealPath::Direct(path)) | Source::Rom(path) => {
             if receipts_dir.is_some() { return Err("--receipts requires a paired ELF/ROM directory, ELF, or PE".into()); }
-            if let Some(out_path) = options.export_ir.as_deref()
-                && crate::emit::same_file(out_path, &path)
-            {
-                return Err("refusing to overwrite the input binary with --export-ir".into());
-            }
+            preflight_inspect_outputs(&mut options, &[("input binary", &path)])?;
             if let Some(patch_path) = options.patch_file.take() {
                 let raw = crate::patch::load_raw_image(None, None, None, Some(&path), None, None, None)?;
                 return render_patched(out, raw.image, &mut options, None, &patch_path);
@@ -881,11 +878,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
             rom::run(&path, &mut options, out)
         }
         Source::Executable(kind, ref path) => {
-            if let Some(out_path) = options.export_ir.as_deref()
-                && crate::emit::same_file(out_path, path)
-            {
-                return Err("refusing to overwrite the input binary with --export-ir".into());
-            }
+            preflight_inspect_outputs(&mut options, &[("input binary", path)])?;
             if let Some(patch_path) = options.patch_file.take() {
                 let (elf, pe) = match kind {
                     executable::Kind::Elf => (Some(path.as_path()), None),
@@ -899,9 +892,70 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         Source::Hardware { traces } => {
             if options.patch_file.is_some() { return Err("--patch does not apply to --hardware".into()); }
             if receipts_dir.is_some() { return Err("--receipts does not apply to --hardware".into()); }
-            hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
+            let resolved = gba_image::checkout(options.checkout.clone())?;
+            let rom = resolved.join("pokeemerald.gba");
+            let elf = resolved.join("pokeemerald.elf");
+            preflight_inspect_outputs(&mut options, &[("input cartridge ROM", &rom), ("input cartridge ELF", &elf)])?;
+            hybrid::run(&resolved, traces, &mut options, out)
         }
     }
+}
+
+fn preflight_inspect_outputs(options: &mut Options, primary_inputs: &[(&str, &std::path::Path)]) -> Result<(), String> {
+    use ir_core::io::WritePolicy;
+    enum Slot { ExportIr, IndexOut, ProfileOut }
+    let mut slots = Vec::new();
+    let mut outputs: Vec<(&str, &std::path::Path, WritePolicy)> = Vec::new();
+    if let Some(p) = options.export_ir.as_deref() {
+        let policy = if options.export_exclusive || options.patch_file.is_some() {
+            WritePolicy::CreateNew
+        } else {
+            WritePolicy::Replace
+        };
+        slots.push(Slot::ExportIr);
+        outputs.push(("--export-ir", p, policy));
+    }
+    if let Some(p) = options.index.index_out.as_deref() {
+        slots.push(Slot::IndexOut);
+        outputs.push(("--index-out", p, WritePolicy::Replace));
+    }
+    if let Some(p) = options.index.profile_out.as_deref() {
+        slots.push(Slot::ProfileOut);
+        outputs.push(("--profile-out", p, WritePolicy::Replace));
+    }
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let mut inputs: Vec<(&str, &std::path::Path)> = primary_inputs.to_vec();
+    if let Some(p) = options.index_file.as_deref() {
+        inputs.push(("--index", p));
+    }
+    if let Some(p) = options.patch_file.as_deref() {
+        inputs.push(("--patch", p));
+    }
+    if let Some(p) = options.overlay.path.as_deref() {
+        inputs.push(("--overlay", p));
+    }
+    if let Some(p) = options.trace_path.as_deref() {
+        inputs.push(("--trace", std::path::Path::new(p)));
+    }
+    for (_, link_path) in &options.links {
+        inputs.push(("--link", link_path.as_path()));
+    }
+    if let Some(project) = options.project.as_ref() {
+        for (_, link_path) in &project.linked_libraries {
+            inputs.push(("project linked library", link_path.as_path()));
+        }
+    }
+    let pinned = ir_core::io::prepare_outputs(&outputs, &inputs)?;
+    for (slot, pin) in slots.into_iter().zip(pinned) {
+        match slot {
+            Slot::ExportIr => *options.pinned_export_ir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin),
+            Slot::IndexOut => *options.index.pinned_index_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin),
+            Slot::ProfileOut => *options.index.pinned_profile_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn render_patched(
@@ -973,7 +1027,12 @@ pub(crate) fn render_patched(
         trace: None,
         receipts: None,
     };
-    let text_comments = !matches!(moved_opts.format, Format::Json | Format::PseudoJson | Format::IrJson | Format::Dossier);
+    let format_for_comments = moved_opts.format;
+    // Render body into a buffer first so a failing `--around-pc` or render error
+    // never leaks revision/overlay comment headers onto stdout.
+    let mut rendered = Vec::new();
+    bound::render(&mut rendered, &patched, None, &target, moved_opts, resources)?;
+    let text_comments = !matches!(format_for_comments, Format::Json | Format::PseudoJson | Format::IrJson | Format::Dossier);
     if meta.is_patched() {
         if text_comments {
             writeln!(out, "# image_revision: {} (base={} effective={} edits={})", meta.revision_id.short(), meta.base_sha1, meta.effective_sha1, meta.patches.edits().len())
@@ -1011,5 +1070,5 @@ pub(crate) fn render_patched(
             eprintln!("{msg}");
         }
     }
-    bound::render(out, &patched, None, &target, moved_opts, resources)
+    out.write_all(&rendered).map_err(|e| e.to_string())
 }

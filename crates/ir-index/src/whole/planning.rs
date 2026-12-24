@@ -46,7 +46,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
         // Bodies no worker took stay unscanned: planning reads them itself.
         std::thread::scope(|scope| {
             for _ in 0..jobs.min(wanted.len()) {
-                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                if crate::worker_thread().spawn_scoped(scope, work).is_err() {
                     break;
                 }
             }

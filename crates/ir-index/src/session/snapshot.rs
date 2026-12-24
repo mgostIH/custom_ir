@@ -41,6 +41,20 @@ struct Row {
     digest: [u8; 32],
 }
 
+struct ValidatedParts {
+    index: Index,
+    stats: crate::query::StatsSummary,
+    selectors: Selectors,
+    dependencies: Graph,
+    authority: crate::SourceAuthority,
+    rows: Vec<Row>,
+    slots: Vec<(u64, u16, crate::Pc)>,
+    windows: crate::LinkedWindows,
+    imports: std::collections::BTreeSet<crate::Pc>,
+    archive_digest: [u8; 32],
+    certified: bool,
+}
+
 pub(super) struct Snapshot {
     pub(super) index: Index,
     pub(super) stats: crate::query::StatsSummary,
@@ -61,6 +75,155 @@ pub(super) struct Snapshot {
     full: Option<Index>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_row_with<C: Read + Seek>(
+    index: &Index,
+    selectors: &Selectors,
+    dependencies: &Graph,
+    authority: &crate::SourceAuthority,
+    rows: &[Row],
+    slots: &[(u64, u16, crate::Pc)],
+    windows: &crate::LinkedWindows,
+    cache: &mut C,
+    decoded: &mut BTreeMap<usize, PublishedSummary>,
+    buffer: &mut Vec<u8>,
+    slot: usize,
+) -> io::Result<()> {
+    if let std::collections::btree_map::Entry::Vacant(row) = decoded.entry(slot) {
+        let start = slot.checked_sub(1).map_or(PREFIX_LEN, |prev| rows[prev].end);
+        let Row { end, digest: expected } = rows[slot];
+        cache.seek(SeekFrom::Start(start))?;
+        buffer.resize((end - start) as usize, 0);
+        cache.read_exact(buffer)?;
+        if digest(buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
+        let body: PublishedSummary = serde_json::from_slice(buffer)?;
+        if (body.name.as_str(), body.entry) != selectors.body(slot) {
+            return Err(invalid("query body identity does not match directory"));
+        }
+        let by_entry = &authority.by_entry;
+        if by_entry.get(&body.entry) != Some(&body.authority()) {
+            return Err(invalid("query body disagrees with source read authority"));
+        }
+        body.validate_row(&index.header).map_err(invalid)?;
+        body.validate_static_closure(|pc| by_entry.get(&pc).is_some_and(|a| a.is_restricted())).map_err(invalid)?;
+        dependencies.check(slot, &body).map_err(invalid)?;
+        dependencies.numeric.check(&body, &index.header, |pc| selectors.body_slot(pc).is_some()).map_err(invalid)?;
+        body.validate_linked_row(&index.linked_dispatch, windows).map_err(invalid)?;
+        if body.slot_claims(&index.header).any(|claim| slots.binary_search(&claim).is_err()) {
+            return Err(invalid("query body disagrees with immutable slot directory"));
+        }
+        row.insert(body);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_closure_with<C: Read + Seek>(
+    index: &Index,
+    selectors: &Selectors,
+    dependencies: &Graph,
+    authority: &crate::SourceAuthority,
+    rows: &[Row],
+    slots: &[(u64, u16, crate::Pc)],
+    windows: &crate::LinkedWindows,
+    imports: &std::collections::BTreeSet<crate::Pc>,
+    cache: &mut C,
+    decoded: &mut BTreeMap<usize, PublishedSummary>,
+    proved: &mut std::collections::BTreeSet<usize>,
+    buffer: &mut Vec<u8>,
+    slot: usize,
+) -> io::Result<()> {
+    if proved.contains(&slot) { return Ok(()); }
+    let mut pending = vec![slot];
+    let mut closure = std::collections::BTreeSet::new();
+    let mut registry = false;
+    while let Some(i) = pending.pop() {
+        if proved.contains(&i) || !closure.insert(i) { continue; }
+        decode_row_with(index, selectors, dependencies, authority, rows, slots, windows, cache, decoded, buffer, i)?;
+        let row = &decoded[&i];
+        if !registry && !row.joined().registry_checks.is_empty() {
+            registry = true;
+            pending.extend(0..rows.len());
+        }
+        let mut add = |pc| {
+            if let Some(j) = selectors.body_slot(pc) && !closure.contains(&j) && !proved.contains(&j) {
+                pending.push(j);
+            }
+        };
+        row.proof_dependencies(&mut add);
+        for loss in &row.joined().flow_losses { add(loss.owner); }
+        for site in row.joined().indirect_sites.iter().flatten() {
+            if let Some((writer, _)) = site.fresh_writer() { add(writer); }
+            site.ownership_dependencies(&mut add);
+        }
+        for d in &row.local().delegated_accesses {
+            add(d.callee);
+            for hop in &d.tail { add(hop.0); }
+        }
+        if !row.globals_opaque() { row.global_callees().for_each(add); }
+    }
+    if registry { crate::ownership::validate_catalog(decoded.values()).map_err(invalid)?; }
+    let lookup = |pc| decoded.get(&selectors.body_slot(pc)?);
+    for i in &closure {
+        let row = &decoded[i];
+        row.validate_global_closure(&index.header.semantic_contract.memory_regions,
+            row.global_callees().map(|pc| Some(&lookup(pc)?.joined().transitive_globals))).map_err(invalid)?;
+        row.validate_witnesses(&index.header, imports, lookup).map_err(invalid)?;
+        row.validate_delegations(lookup).map_err(invalid)?;
+    }
+    proved.append(&mut closure);
+    Ok(())
+}
+
+// Export records live in the source archive, not the QIDX directory.
+// Decode the same witnesses as full admission, including publication
+// steps that are not consumed by a local indirect transfer.
+#[allow(clippy::too_many_arguments)]
+fn validate_exports_with<C: Read + Seek>(
+    index: &Index,
+    selectors: &Selectors,
+    dependencies: &Graph,
+    authority: &crate::SourceAuthority,
+    rows: &[Row],
+    slots: &[(u64, u16, crate::Pc)],
+    windows: &crate::LinkedWindows,
+    imports: &std::collections::BTreeSet<crate::Pc>,
+    cache: &mut C,
+    decoded: &mut BTreeMap<usize, PublishedSummary>,
+    proved: &mut std::collections::BTreeSet<usize>,
+    buffer: &mut Vec<u8>,
+) -> Result<(), String> {
+    let Some(table) = index.exports.as_ref() else { return Ok(()) };
+    let mut required = std::collections::BTreeSet::new();
+    let images = index.header.semantic_contract.linked_exports.iter()
+        .map(|lib| lib.sha1.parse::<ir_analysis::model::SourceImage>()).collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    for t in &table.tables { required.extend(t.targets.iter().copied()); }
+    if index.header.semantic_contract.admission.split_views_sha256.is_some() {
+        required.extend(table.symbols.iter().filter(|s| s.summary.is_some()).filter_map(|s| s.entry));
+    }
+    for summary in table.symbols.iter().filter_map(|s| s.summary.as_ref()) {
+        summary.validate_witness_sources(|image| images.contains(&image))?;
+        let Some(flow) = &summary.flow else { continue };
+        required.insert(flow.entry);
+        required.extend(flow.stamps.iter().map(|s| s.writer));
+        if let Some(e) = flow.fresh.as_ref().and_then(|f| f.fresh_except_escaped_to.as_ref()) {
+            required.extend(e.publications.iter().map(|p| p.writer));
+            for step in &e.calls { required.insert(step.caller); required.insert(step.callee); }
+        }
+    }
+    for entry in required {
+        if let Some(i) = selectors.body_slot(entry) {
+            decode_closure_with(
+                index, selectors, dependencies, authority, rows, slots, windows, imports,
+                cache, decoded, proved, buffer, i,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let entries = decoded.values().map(|r| (r.entry, r)).collect();
+    index.exports.as_ref().expect("exports").validate(&entries, &index.linked_dispatch, &index.header)
+}
+
 impl Snapshot {
     pub(super) fn open(source: &Path, cache: &Path) -> Result<Self, String> {
         let archive = regular_archive(source)?;
@@ -68,24 +231,94 @@ impl Snapshot {
         Self::read(archive, cache_file).map_err(|e| format!("{}: {e}", cache.display()))
     }
 
+    pub(super) fn validate_bytes(archive: &[u8], cache: &[u8]) -> Result<(), String> {
+        let mut a = io::Cursor::new(archive);
+        let mut c = io::Cursor::new(cache);
+        let parts = Self::read_parts(&mut a, &mut c, cache.len() as u64)
+            .map_err(|e| e.to_string())?;
+        let mut decoded = BTreeMap::new();
+        let mut proved = std::collections::BTreeSet::new();
+        let mut buffer = Vec::new();
+        validate_exports_with(
+            &parts.index,
+            &parts.selectors,
+            &parts.dependencies,
+            &parts.authority,
+            &parts.rows,
+            &parts.slots,
+            &parts.windows,
+            &parts.imports,
+            &mut c,
+            &mut decoded,
+            &mut proved,
+            &mut buffer,
+        )
+    }
+
     fn read(mut archive: File, mut cache: File) -> io::Result<Self> {
-        let magic = read_array::<8>(&mut cache)?;
+        let cache_len = cache.metadata()?.len();
+        let parts = Self::read_parts(&mut archive, &mut cache, cache_len)?;
+        let mut decoded = BTreeMap::new();
+        let mut proved = std::collections::BTreeSet::new();
+        let mut buffer = Vec::new();
+        validate_exports_with(
+            &parts.index,
+            &parts.selectors,
+            &parts.dependencies,
+            &parts.authority,
+            &parts.rows,
+            &parts.slots,
+            &parts.windows,
+            &parts.imports,
+            &mut cache,
+            &mut decoded,
+            &mut proved,
+            &mut buffer,
+        )
+        .map_err(invalid)?;
+        Ok(Self {
+            index: parts.index,
+            stats: parts.stats,
+            selectors: parts.selectors,
+            dependencies: parts.dependencies,
+            authority: parts.authority,
+            rows: parts.rows,
+            slots: parts.slots,
+            windows: parts.windows,
+            imports: parts.imports,
+            cache,
+            archive,
+            archive_digest: parts.archive_digest,
+            certified: parts.certified,
+            decoded,
+            proved,
+            buffer,
+            full: None,
+        })
+    }
+
+    fn read_parts<A: Read, C: Read + Seek>(
+        archive: &mut A,
+        cache: &mut C,
+        cache_len: u64,
+    ) -> io::Result<ValidatedParts> {
+        let magic = read_array::<8>(cache)?;
         if magic != MAGIC {
             if magic[..6] == MAGIC[..6] && magic[7] == 0 {
                 return Err(invalid(format!("not a supported query cache: format {} (expected {})", magic[6], MAGIC[6])));
             }
             return Err(invalid("not a supported query cache: magic mismatch"));
         }
-        let version = u32::from_le_bytes(read_array(&mut cache)?);
+        let version = u32::from_le_bytes(read_array(cache)?);
         crate::check_schema_version(version).map_err(invalid)?;
-        let offset = u64::from_le_bytes(read_array(&mut cache)?);
-        let archive_digest = read_array(&mut cache)?;
-        let dir_digest = read_array(&mut cache)?;
-        let length = cache.metadata()?.len().checked_sub(offset).and_then(|n| usize::try_from(n).ok())
+        let offset = u64::from_le_bytes(read_array(cache)?);
+        let archive_digest = read_array(cache)?;
+        let dir_digest = read_array(cache)?;
+        let length = cache_len.checked_sub(offset).and_then(|n| usize::try_from(n).ok())
             .filter(|n| (8..=MAX_DIRECTORY_BYTES).contains(n))
             .filter(|_| (PREFIX_LEN..=PREFIX_LEN + MAX_INDEX_BYTES as u64).contains(&offset))
             .ok_or_else(|| invalid("invalid query directory offset or size"))?;
-        let mut reader = DigestReader::new(&mut archive);
+        let mut reader = DigestReader::new(archive);
         let source_metadata = {
             let mut input = BufReader::new(&mut reader);
             let header = Index::read_metadata(&mut input);
@@ -163,39 +396,19 @@ impl Snapshot {
             return Err(invalid("linked captured helper binding collides with a local function"));
         }
         let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
-        let mut snapshot = Self { index, stats, selectors, dependencies, authority, rows, slots, windows, imports, cache, archive, archive_digest, certified,
-            decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };
-        snapshot.validate_exports().map_err(invalid)?;
-        Ok(snapshot)
-    }
-
-    // Export records live in the source archive, not the QIDX directory.
-    // Decode the same witnesses as full admission, including publication
-    // steps that are not consumed by a local indirect transfer.
-    fn validate_exports(&mut self) -> Result<(), String> {
-        let Some(table) = self.index.exports.as_ref() else { return Ok(()) };
-        let mut required = std::collections::BTreeSet::new();
-        let images = self.index.header.semantic_contract.linked_exports.iter()
-            .map(|lib| lib.sha1.parse::<ir_analysis::model::SourceImage>()).collect::<Result<std::collections::BTreeSet<_>,_>>()?;
-        for t in &table.tables { required.extend(t.targets.iter().copied()); }
-        if self.index.header.semantic_contract.admission.split_views_sha256.is_some() {
-            required.extend(table.symbols.iter().filter(|s| s.summary.is_some()).filter_map(|s| s.entry));
-        }
-        for summary in table.symbols.iter().filter_map(|s| s.summary.as_ref()) {
-            summary.validate_witness_sources(|image| images.contains(&image))?;
-            let Some(flow) = &summary.flow else { continue };
-            required.insert(flow.entry);
-            required.extend(flow.stamps.iter().map(|s| s.writer));
-            if let Some(e) = flow.fresh.as_ref().and_then(|f| f.fresh_except_escaped_to.as_ref()) {
-                required.extend(e.publications.iter().map(|p| p.writer));
-                for step in &e.calls { required.insert(step.caller); required.insert(step.callee); }
-            }
-        }
-        for entry in required {
-            if let Some(i) = self.selectors.body_slot(entry) { self.decode(i).map_err(|e| e.to_string())?; }
-        }
-        let entries = self.decoded.values().map(|r| (r.entry, r)).collect();
-        self.index.exports.as_ref().expect("exports").validate(&entries, &self.index.linked_dispatch, &self.index.header)
+        Ok(ValidatedParts {
+            index,
+            stats,
+            selectors,
+            dependencies,
+            authority,
+            rows,
+            slots,
+            windows,
+            imports,
+            archive_digest,
+            certified,
+        })
     }
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
@@ -228,75 +441,21 @@ impl Snapshot {
     // Decoding and proving are separate states: a cycle can use a decoded
     // row for lookup, but cannot mark it valid before its whole closure passes.
     fn decode(&mut self, slot: usize) -> io::Result<()> {
-        if self.proved.contains(&slot) { return Ok(()); }
-        let mut pending = vec![slot];
-        let mut closure = std::collections::BTreeSet::new();
-        let mut registry = false;
-        while let Some(i) = pending.pop() {
-            if self.proved.contains(&i) || !closure.insert(i) { continue; }
-            self.decode_row(i)?;
-            let row = &self.decoded[&i];
-            if !registry && !row.joined().registry_checks.is_empty() {
-                registry = true;
-                pending.extend(0..self.rows.len());
-            }
-            let mut add = |pc| {
-                if let Some(j) = self.selectors.body_slot(pc) && !closure.contains(&j) && !self.proved.contains(&j) {
-                    pending.push(j);
-                }
-            };
-            row.proof_dependencies(&mut add);
-            for loss in &row.joined().flow_losses { add(loss.owner); }
-            for site in row.joined().indirect_sites.iter().flatten() {
-                if let Some((writer,_)) = site.fresh_writer() { add(writer); }
-                site.ownership_dependencies(&mut add);
-            }
-            for d in &row.local().delegated_accesses {
-                add(d.callee);
-                for hop in &d.tail { add(hop.0); }
-            }
-            if !row.globals_opaque() { row.global_callees().for_each(add); }
-        }
-        if registry { crate::ownership::validate_catalog(self.decoded.values()).map_err(invalid)?; }
-        let lookup = |pc| self.decoded.get(&self.selectors.body_slot(pc)?);
-        for i in &closure {
-            let row = &self.decoded[i];
-            row.validate_global_closure(&self.index.header.semantic_contract.memory_regions,
-                row.global_callees().map(|pc| Some(&lookup(pc)?.joined().transitive_globals))).map_err(invalid)?;
-            row.validate_witnesses(&self.index.header, &self.imports, lookup).map_err(invalid)?;
-            row.validate_delegations(lookup).map_err(invalid)?;
-        }
-        self.proved.append(&mut closure);
-        Ok(())
-    }
-
-    fn decode_row(&mut self, slot: usize) -> io::Result<()> {
-        if let std::collections::btree_map::Entry::Vacant(row) = self.decoded.entry(slot) {
-            let start = slot.checked_sub(1).map_or(PREFIX_LEN, |prev| self.rows[prev].end);
-            let Row { end, digest: expected } = self.rows[slot];
-            self.cache.seek(SeekFrom::Start(start))?;
-            self.buffer.resize((end - start) as usize, 0);
-            self.cache.read_exact(&mut self.buffer)?;
-            if digest(&self.buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
-            let body: PublishedSummary = serde_json::from_slice(&self.buffer)?;
-            if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
-                return Err(invalid("query body identity does not match directory"));
-            }
-            let by_entry = &self.authority.by_entry;
-            if by_entry.get(&body.entry) != Some(&body.authority()) {
-                return Err(invalid("query body disagrees with source read authority"));
-            }
-            body.validate_row(&self.index.header).map_err(invalid)?;
-            body.validate_static_closure(|pc| by_entry.get(&pc).is_some_and(|a| a.is_restricted())).map_err(invalid)?;
-            self.dependencies.check(slot, &body).map_err(invalid)?;
-            self.dependencies.numeric.check(&body,&self.index.header,|pc| self.selectors.body_slot(pc).is_some()).map_err(invalid)?;
-            body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
-            if body.slot_claims(&self.index.header).any(|claim| self.slots.binary_search(&claim).is_err()) {
-                return Err(invalid("query body disagrees with immutable slot directory"));
-            }
-            row.insert(body);
-        }
-        Ok(())
+        decode_closure_with(
+            &self.index,
+            &self.selectors,
+            &self.dependencies,
+            &self.authority,
+            &self.rows,
+            &self.slots,
+            &self.windows,
+            &self.imports,
+            &mut self.cache,
+            &mut self.decoded,
+            &mut self.proved,
+            &mut self.buffer,
+            slot,
+        )
     }
 
     pub(super) fn require_certificate(&self) -> Result<(),String> {
@@ -477,7 +636,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-fn read_array<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
+fn read_array<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
     let mut array = [0; N];
     file.read_exact(&mut array)?;
     Ok(array)

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 
 use arch_common::{Abi, Lifter};
 use ir_core::{ast::{BlockId, Function, Op}, provenance::{Address, Provenance, Site}};
-use ir_index::{GuestSite, overlay::{HypothesisRecord, Overlay, OverlayProvenance, PcSelector, stores}, trace::{self, Trace}};
+use ir_index::{GuestSite, overlay::{HypothesisRecord, Overlay, OverlayProvenance, PcSelector}, trace::{self, Trace}};
 use ir_sat::check::{BigInt, Cmp, RegisterAtom};
 use ir_workbench::claim;
 use serde::Deserialize;
@@ -484,10 +484,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
         let target = target.ok_or("provide a function with --symbol NAME or --entry HEX")?;
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
-        let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;
-        let hypotheses = match overlay_path.as_deref() {
-            Some(path) => stores::read_hypotheses_optional(&stores::hypotheses_path(Path::new(path)))?,
-            None => Vec::new(),
+        let (overlay, hypotheses) = match overlay_path.as_deref() {
+            Some(path) => {
+                let (ov, hyps) = ir_workbench::workspace::tx::read_overlay_and_hypotheses(Path::new(path))?;
+                (Some(ov), hyps)
+            }
+            None => (None, Vec::new()),
         };
         let report = bound(bound_image, target.root, request, Evidence { trace: trace.as_ref(), overlay: overlay.as_ref(), hypotheses: &hypotheses }, settings)?;
         report.write(out, format == TextFormat::Json)?;

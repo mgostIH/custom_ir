@@ -945,6 +945,16 @@ pub(super) fn run_probe(
     if let Some(session) = index.as_deref() {
         target.verify_index(session)?;
     }
+    let pinned_trace = trace_out
+        .map(|path| {
+            let inputs: Vec<(&str, &Path)> = vec![("input image", target.image_path.as_path())];
+            ir_core::io::prepare_outputs(
+                &[("--trace-out", Path::new(path), ir_core::io::WritePolicy::CreateNew)],
+                &inputs,
+            )
+            .map(|mut v| v.pop().expect("one output"))
+        })
+        .transpose()?;
     // Parse and validate every probe and watch BEFORE launching the adapter (especially for --on-close kill).
     let mut specs = Vec::new();
     for raw in &observe.probes {
@@ -990,14 +1000,9 @@ pub(super) fn run_probe(
         ));
     }
     let recording = Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit);
-    if let Some(path) = trace_out {
+    if let Some(pinned) = pinned_trace {
         let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{path}: {e}"))?;
-        writeln!(file, "{text}").map_err(|e| e.to_string())?;
+        pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
     }
     if let Some(elf) = target.elf.as_ref() {
         render::write_probe(&recording, elf, format, out)

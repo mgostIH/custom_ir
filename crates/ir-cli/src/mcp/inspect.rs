@@ -106,6 +106,9 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
         args.remove(key).map(serde_json::from_value).transpose().map_err(|e| invalid(format!("{key}: {e}")))
     }
     let args = arguments.as_object_mut().ok_or_else(|| invalid("expected an object"))?;
+    if args.contains_key("target") && args.contains_key("selector") {
+        return Err(invalid("pass either 'target' or 'selector', not both"));
+    }
     if let Some(raw) = args.get("revision_id")
         && raw.as_str().is_none_or(str::is_empty)
     {

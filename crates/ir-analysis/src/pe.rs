@@ -57,20 +57,75 @@ pub fn validate_base(address: u64, align: u64, image_size: u32) -> Result<(), St
     Ok(())
 }
 
+fn describe_non_pe_magic(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 4 {
+        if &bytes[..4] == b"\x7fELF" {
+            return Some("input looks like an ELF executable, not a PE32+ executable; use --elf or `custom-ir elf`".into());
+        }
+        if &bytes[..4] == b"\x00asm" {
+            return Some("unsupported WebAssembly (WASM) module; only x86-64 PE32+, x86-64 ELF64, GBA ROM, and N64 ROM are supported".into());
+        }
+        if matches!(
+            &bytes[..4],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        ) {
+            return Some("unsupported Mach-O executable; only x86-64 PE32+, x86-64 ELF64, GBA ROM, and N64 ROM are supported".into());
+        }
+        if matches!(
+            &bytes[..4],
+            [0x80, 0x37, 0x12, 0x40] | [0x37, 0x80, 0x40, 0x12] | [0x40, 0x12, 0x37, 0x80]
+        ) {
+            return Some("input looks like an N64 ROM, not a PE32+ executable; use `custom-ir n64`".into());
+        }
+    }
+    None
+}
+
+fn pe_machine_name(machine: u16) -> &'static str {
+    match machine {
+        0x014c => "IMAGE_FILE_MACHINE_I386 (x86 32-bit)",
+        0x01c0 | 0x01c4 => "IMAGE_FILE_MACHINE_ARM (ARM 32-bit)",
+        0xaa64 => "IMAGE_FILE_MACHINE_ARM64",
+        0x0200 => "IMAGE_FILE_MACHINE_IA64",
+        0x5064 => "IMAGE_FILE_MACHINE_RISCV64",
+        _ => "unknown",
+    }
+}
+
 pub fn layout(bytes: &[u8], base: Option<u64>) -> Result<Layout<'_>, String> {
+    if let Some(hint) = describe_non_pe_magic(bytes) {
+        return Err(hint);
+    }
     if bytes.len() < 64 || &bytes[..2] != b"MZ" {
         return Err("not a PE executable (missing DOS header)".into());
     }
     let nt = u32_at(bytes, 60) as usize;
     let coff = bytes.get(nt..nt + 24).filter(|coff| nt >= 64 && &coff[..4] == b"PE\0\0")
         .ok_or("not a PE executable (missing PE signature or COFF header)")?;
-    if u16_at(coff, 4) != 0x8664 { return Err("not an x86-64 PE executable (Machine != 0x8664)".into()); }
+    let machine = u16_at(coff, 4);
+    if machine != 0x8664 {
+        return Err(format!(
+            "unsupported PE machine {} (Machine={machine:#06x}); only x86-64 PE32+ (0x8664) is supported",
+            pe_machine_name(machine)
+        ));
+    }
     let flags = u16_at(coff, 22);
     if flags & 2 == 0 { return Err("PE image is not an executable or DLL".into()); }
     let optional_end = nt + 24 + usize::from(u16_at(coff, 20));
     let opt = bytes.get(nt + 24..optional_end).filter(|opt| opt.len() >= 112)
         .ok_or("truncated PE32+ optional header")?;
-    if u16_at(opt, 0) != 0x20b { return Err("not a PE32+ executable (optional-header magic != 0x20b)".into()); }
+    let opt_magic = u16_at(opt, 0);
+    if opt_magic != 0x20b {
+        if opt_magic == 0x10b {
+            return Err("unsupported 32-bit PE32 executable (optional-header magic 0x010b); only 64-bit PE32+ (0x020b) is supported".into());
+        }
+        return Err(format!("not a PE32+ executable (optional-header magic {opt_magic:#06x} != 0x020b)"));
+    }
     let preferred = u64_at(opt, 24);
     let image_size = u32_at(opt, 56);
     let headers = u32_at(opt, 60);

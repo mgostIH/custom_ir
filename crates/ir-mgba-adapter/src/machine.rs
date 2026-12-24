@@ -6,17 +6,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ir_protocol::{
-    Address, Bits, ContextId, Endian, MachineTarget, RegId, Width, image_sha1,
-    AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
-    EventPayload, ImageContract, ImageDigest, MAX_QUEUED_EVENT_BYTES, MemoryOp,
-    MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, PartialState, Placement,
-    ProbeId, ProbeMode, ProbeSpec, ProtocolError, ReturnGoal, ReversibleMachine, RunUntil,
-    RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr,
-    TransferKind, Trigger, WriteDelta,
+    Address, AttestationReport, Bits, ContextId, Endian, EvidenceLevel, MachineTarget, RegId,
+    Width, image_sha1, AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId,
+    CheckpointStore, Coord, Epoch, EventPayload, ImageContract, ImageDigest,
+    MAX_QUEUED_EVENT_BYTES, MemoryOp, MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT,
+    PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, ProjectionFailure, ProtocolError,
+    ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery,
+    StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta,
 };
 
 use crate::decode::classify_instruction;
-use crate::ffi::{MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, RawCpuState, RawWatchEvent, RawWatchSpec, STEP_IRQ, STEP_SWI};
+use crate::ffi::{
+    MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, ROM_MUT_BYTES, ROM_MUT_GPIO, RawCpuState,
+    RawWatchEvent, RawWatchSpec, STEP_IRQ, STEP_POST_IRQ, STEP_SWI,
+};
 
 pub const GBA_ROM_BASE: u32 = 0x0800_0000;
 pub const GBA_EWRAM_BASE: u32 = 0x0200_0000;
@@ -158,12 +161,24 @@ struct InstalledProbe {
     spec: ProbeSpec,
 }
 
+#[derive(Clone, Debug)]
+struct PendingThumbBl {
+    prefix_coord: Coord,
+    expected_bl2_pc: u32,
+    expected_bl2_opcode: u16,
+    pre_call_cpu: RawCpuState,
+}
+
 struct GbaCheckpoint {
     snapshot: Vec<u64>,
     snapshot_size: usize,
     savedata: Vec<u8>,
     keys: u32,
     keys_overridden: bool,
+    last_frame: u32,
+    pending_bl: BTreeMap<u8, PendingThumbBl>,
+    consumed_exec_bp: Option<(Coord, Vec<ProbeId>)>,
+    active_return_goal: Option<(ReturnGoal, Coord, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +192,7 @@ pub struct MgbaMachine {
     core: MgbaCore,
     contract: ImageContract,
     rom_size: u32,
+    attested_exec_bytes: u64,
     epoch: Epoch,
     next_probe_id: u64,
     probes: Vec<InstalledProbe>,
@@ -185,6 +201,11 @@ pub struct MgbaMachine {
     checkpoints: CheckpointStore<GbaCheckpoint>,
     key_schedule: Vec<KeyEvent>,
     keys_overridden: bool,
+    last_frame: u32,
+    pending_bl: BTreeMap<u8, PendingThumbBl>,
+    consumed_exec_bp: Option<(Coord, Vec<ProbeId>)>,
+    active_return_goal: Option<(ReturnGoal, Coord, bool)>,
+    poisoned: bool,
     max_steps: u64,
 }
 
@@ -272,23 +293,72 @@ fn apply_reg_to_cpu(cpu: &mut RawCpuState, reg: RegId, value: &Bits) -> Result<(
     Ok(())
 }
 
+const MAX_GBA_ROM_BYTES: usize = 0x0200_0000;
+const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_regular_file(path: &std::path::Path, limit: usize, label: &str) -> Result<Vec<u8>, RuntimeError> {
+    use std::io::Read as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000 | 0o2000000); // O_NONBLOCK | O_CLOEXEC
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(RuntimeError::Trace(format!("{}: expected a regular file", path.display())));
+    }
+    if meta.len() > limit as u64 {
+        return Err(RuntimeError::Trace(format!(
+            "{}: file exceeds {limit}-byte {label} limit",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
+    if bytes.len() == limit {
+        match file.read_exact(&mut [0]) {
+            Ok(()) => {
+                return Err(RuntimeError::Trace(format!(
+                    "{}: file exceeds {limit}-byte {label} limit",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bytes)
+}
+
 impl MgbaMachine {
     pub fn open(config: &MgbaConfig) -> Result<Self, RuntimeError> {
-        let rom_bytes = fs::read(&config.rom_path)?;
+        let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
         }
+        let save_bytes = config
+            .save_path
+            .as_deref()
+            .map(|p| read_bounded_regular_file(p, MAX_GBA_SAVE_BYTES, "GBA save"))
+            .transpose()?;
         let digest = ImageDigest(image_sha1(&rom_bytes));
         let mut core = MgbaCore::open_buffer(
             &rom_bytes,
-            config.save_path.as_deref(),
+            save_bytes.as_deref(),
             config.state_path.as_deref(),
             config.skip_bios,
         )?;
         let raw_size = core.rom_size();
+        if raw_size > MAX_GBA_ROM_BYTES {
+            return Err(RuntimeError::Trace(format!(
+                "emulator mapped ROM size {raw_size} exceeds {MAX_GBA_ROM_BYTES}-byte limit"
+            )));
+        }
         let rom_size = u32::try_from(raw_size.max(rom_bytes.len()))
-            .map_err(|_| RuntimeError::Trace("ROM exceeds 4 GiB".into()))?
-            .min(0x0200_0000);
+            .map_err(|_| RuntimeError::Trace("ROM exceeds 4 GiB".into()))?;
         let placement = Placement {
             static_base: u64::from(GBA_ROM_BASE),
             runtime_base: u64::from(GBA_ROM_BASE),
@@ -306,16 +376,23 @@ impl MgbaMachine {
             core.set_keys(keys);
             core.run_frame();
         }
+        let last_frame = core.frame_counter();
         // Leave the keys configured for the current frame active after fast-forward.
         if !config.key_schedule.is_empty() {
-            let keys = keys_at_frame(&config.key_schedule, core.frame_counter());
+            let keys = keys_at_frame(&config.key_schedule, last_frame);
             core.set_keys(keys);
         }
 
+        let attested_exec_bytes = if core.has_gpio() {
+            u64::from(rom_size).saturating_sub(6)
+        } else {
+            u64::from(rom_size)
+        };
         Ok(Self {
             core,
             contract,
             rom_size,
+            attested_exec_bytes,
             epoch: Epoch(0),
             next_probe_id: 1,
             probes: Vec::new(),
@@ -324,12 +401,17 @@ impl MgbaMachine {
             checkpoints: CheckpointStore::new(config.checkpoint_budget),
             key_schedule: config.key_schedule.clone(),
             keys_overridden: false,
+            last_frame,
+            pending_bl: BTreeMap::new(),
+            consumed_exec_bp: None,
+            active_return_goal: None,
+            poisoned: false,
             max_steps: config.max_steps,
         })
     }
 
     pub fn rom_path_digest(rom_path: &Path) -> Result<ImageDigest, RuntimeError> {
-        let bytes = fs::read(rom_path)?;
+        let bytes = read_bounded_regular_file(rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
         Ok(ImageDigest(image_sha1(&bytes)))
     }
 
@@ -437,6 +519,23 @@ impl MgbaMachine {
         Ok(())
     }
 
+    fn check_poisoned(&self) -> Result<(), RuntimeError> {
+        if self.poisoned {
+            return Err(RuntimeError::RemoteIo);
+        }
+        Ok(())
+    }
+
+    fn sync_scheduled_keys(&mut self) {
+        let frame = self.core.frame_counter();
+        if frame != self.last_frame {
+            self.last_frame = frame;
+            if !self.keys_overridden && !self.key_schedule.is_empty() {
+                self.core.set_keys(keys_at_frame(&self.key_schedule, frame));
+            }
+        }
+    }
+
     fn emit_probe_projections(
         &mut self,
         probe: &ProbeSpec,
@@ -444,7 +543,7 @@ impl MgbaMachine {
         epoch: Epoch,
         location: TargetAddr,
         cpu: &RawCpuState,
-        target: Option<TargetAddr>,
+        transfer_target: Option<(Coord, TargetAddr, TransferKind)>,
     ) -> Result<(), RuntimeError> {
         use ir_protocol::Projection;
         for proj in &probe.projections {
@@ -462,19 +561,48 @@ impl MgbaMachine {
                 }
                 Projection::Regs(regs) => {
                     let mut captured = BTreeMap::new();
+                    let mut missing = Vec::new();
                     for &reg in regs {
-                        if let Ok(val) = read_reg_from_cpu(cpu, reg) {
-                            captured.insert(reg, val);
+                        match read_reg_from_cpu(cpu, reg) {
+                            Ok(val) => {
+                                captured.insert(reg, val);
+                            }
+                            Err(_) => missing.push(reg),
                         }
                     }
-                    self.push_event(RuntimeEvent {
-                        epoch,
-                        probe_id,
-                        payload: EventPayload::RegCapture { location, regs: captured },
-                    })?;
+                    if !captured.is_empty() || missing.is_empty() {
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id,
+                            payload: EventPayload::RegCapture { location, regs: captured },
+                        })?;
+                    }
+                    for reg in missing {
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id,
+                            payload: EventPayload::ProjectionOmitted {
+                                location,
+                                failure: ProjectionFailure::MissingRegister(reg),
+                            },
+                        })?;
+                    }
                 }
                 Projection::TransferTarget => {
-                    let _ = target;
+                    if let Some((src, dst, kind)) = transfer_target {
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id,
+                            payload: EventPayload::Transfer {
+                                src,
+                                dst,
+                                kind,
+                                vptr: None,
+                                vptr_offset: None,
+                                owner: None,
+                            },
+                        })?;
+                    }
                 }
                 Projection::ReceiverVptr { .. } | Projection::MemSlice { .. } | Projection::WriteDelta => {}
             }
@@ -505,18 +633,53 @@ impl ObservableMachine for MgbaMachine {
         &self.contract
     }
 
-    fn attestation(&self) -> ir_protocol::AttestationReport {
-        ir_protocol::AttestationReport::verified_interval(u64::from(self.rom_size))
+    fn attestation(&self) -> AttestationReport {
+        let flags = self.core.rom_mutated_flags();
+        if (flags & ROM_MUT_BYTES) != 0 {
+            return AttestationReport {
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: ir_protocol::CodeGeneration::INITIAL
+                    .next()
+                    .unwrap_or(ir_protocol::CodeGeneration::INITIAL),
+                verified_bytes: 0,
+                total_exec_bytes: self.attested_exec_bytes,
+                detail: Some(
+                    "GBA ROM backing bytes diverged (or AGBPrint mutated ROM backing); original-image attribution refused".into(),
+                ),
+            };
+        }
+        if (flags & ROM_MUT_GPIO) != 0 {
+            return AttestationReport {
+                evidence_level: EvidenceLevel::VerifiedAtStop,
+                code_generation: ir_protocol::CodeGeneration::INITIAL,
+                verified_bytes: self.attested_exec_bytes,
+                total_exec_bytes: self.attested_exec_bytes,
+                detail: Some(
+                    "GBA cartridge GPIO MMIO window (0x080000C4..0x080000CA) active; all remaining ROM backing bytes match original image (VerifiedAtStop)".into(),
+                ),
+            };
+        }
+        AttestationReport::verified_interval(self.attested_exec_bytes)
     }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
+        self.check_poisoned()?;
         query.validate()?;
         let cpu = self.core.read_cpu();
         self.snapshot_with_cpu(query, &cpu)
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
+        self.check_poisoned()?;
         spec.validate_for_arch(MachineTarget::GBA)?;
+        for proj in &spec.projections {
+            if matches!(
+                proj,
+                ir_protocol::Projection::MemSlice { .. } | ir_protocol::Projection::ReceiverVptr { .. }
+            ) {
+                return Err(RuntimeError::InvalidProbe);
+            }
+        }
         if let Trigger::MemAccess { span, .. } = spec.trigger {
             let existing_watches = self.probes.iter().filter(|p| matches!(p.spec.trigger, Trigger::MemAccess { .. })).count();
             if existing_watches >= MAX_WATCHES {
@@ -538,6 +701,7 @@ impl ObservableMachine for MgbaMachine {
     }
 
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
+        self.check_poisoned()?;
         let pos = self.probes.iter().position(|p| p.id == id).ok_or(RuntimeError::UnknownProbe(id))?;
         let was_watch = matches!(self.probes[pos].spec.trigger, Trigger::MemAccess { .. });
         self.probes.remove(pos);
@@ -548,6 +712,7 @@ impl ObservableMachine for MgbaMachine {
     }
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
+        self.check_poisoned()?;
         let limit = match until {
             RunUntil::Steps(n) => {
                 if n > self.max_steps {
@@ -555,42 +720,56 @@ impl ObservableMachine for MgbaMachine {
                 }
                 n
             }
-            RunUntil::Trigger(_) | RunUntil::Return(_) | RunUntil::Exit => self.max_steps,
+            RunUntil::Trigger(id) => {
+                if !self.probes.iter().any(|p| p.id == id) {
+                    return Err(RuntimeError::UnknownProbe(id));
+                }
+                self.max_steps
+            }
+            RunUntil::Return(_) | RunUntil::Exit => self.max_steps,
         };
 
         let (return_target, is_lr_return) = if let RunUntil::Return(goal) = until {
-            let target = self.contract.target;
-            let cpu = self.core.read_cpu();
-            let entry = Address {
-                context: ContextId(u32::from(cpu.thumb != 0)),
-                pc: read_reg_from_cpu(&cpu, ir_protocol::registers::gba::PC)?.low_u64(),
-            };
-            let source = goal.source(target)?;
-            let coord = match source {
-                ReturnGoal::Abi => unreachable!("ABI goal expanded to entry storage"),
-                ReturnGoal::Address(at) => at,
-                ReturnGoal::Register { reg, encoding } => {
-                    let raw = read_reg_from_cpu(&cpu, reg)?.low_u64();
-                    encoding.decode(target, entry, raw)?.into()
-                }
-                ReturnGoal::StackSlot { sp, offset, width, endian, encoding } => {
-                    let base = read_reg_from_cpu(&cpu, sp)?.low_u64();
-                    let slot = base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))?;
-                    let bytes = self.read_checked(slot, u64::from(width.bits() / 8))
-                        .map_err(RuntimeError::MissingMemorySpan)?;
-                    let raw = match endian {
-                        Endian::Little => Bits::from_le_bytes(width, &bytes),
-                        Endian::Big => Bits::from_be_bytes(width, &bytes),
-                    };
-                    encoding.decode(target, entry, raw.low_u64())?.into()
-                }
-            };
-            (Some(coord), matches!(source, ReturnGoal::Register { .. }))
+            if let Some((saved_goal, saved_coord, saved_lr)) = self.active_return_goal
+                && saved_goal == goal
+            {
+                (Some(saved_coord), saved_lr)
+            } else {
+                let target = self.contract.target;
+                let cpu = self.core.read_cpu();
+                let entry = Address {
+                    context: ContextId(u32::from(cpu.thumb != 0)),
+                    pc: read_reg_from_cpu(&cpu, ir_protocol::registers::gba::PC)?.low_u64(),
+                };
+                let source = goal.source(target)?;
+                let coord = match source {
+                    ReturnGoal::Abi => unreachable!("ABI goal expanded to entry storage"),
+                    ReturnGoal::Address(at) => at,
+                    ReturnGoal::Register { reg, encoding } => {
+                        let raw = read_reg_from_cpu(&cpu, reg)?.low_u64();
+                        encoding.decode(target, entry, raw)?.into()
+                    }
+                    ReturnGoal::StackSlot { sp, offset, width, endian, encoding } => {
+                        let base = read_reg_from_cpu(&cpu, sp)?.low_u64();
+                        let slot = base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))?;
+                        let bytes = self.read_checked(slot, u64::from(width.bits() / 8))
+                            .map_err(RuntimeError::MissingMemorySpan)?;
+                        let raw = match endian {
+                            Endian::Little => Bits::from_le_bytes(width, &bytes),
+                            Endian::Big => Bits::from_be_bytes(width, &bytes),
+                        };
+                        encoding.decode(target, entry, raw.low_u64())?.into()
+                    }
+                };
+                let is_lr = matches!(source, ReturnGoal::Register { .. });
+                self.active_return_goal = Some((goal, coord, is_lr));
+                (Some(coord), is_lr)
+            }
         } else {
+            self.active_return_goal = None;
             (None, false)
         };
         let watch_ids = self.watch_probe_ids();
-        let mut last_frame = self.core.frame_counter();
         let mut steps = 0u64;
         loop {
             if steps >= limit {
@@ -601,13 +780,7 @@ impl ObservableMachine for MgbaMachine {
                 return Ok(StopReport { location, epoch, reason, steps, events_truncated: false });
             }
 
-            if !self.keys_overridden && !self.key_schedule.is_empty() {
-                let frame = self.core.frame_counter();
-                if frame != last_frame {
-                    last_frame = frame;
-                    self.core.set_keys(keys_at_frame(&self.key_schedule, frame));
-                }
-            }
+            self.sync_scheduled_keys();
 
             let before_halted = self.core.is_halted();
             let before = self.core.read_cpu();
@@ -622,29 +795,67 @@ impl ObservableMachine for MgbaMachine {
                 classify_instruction(before_thumb, opcode, next_half, before.cpsr)
             };
 
-            // Exec / CallBoundary probes trigger before executing `before_pc` (never on halted ticks).
+            let is_thumb_bl_prefix = !before_halted
+                && before_thumb
+                && (opcode & 0xf800) == 0xf000
+                && next_half.is_some_and(|s| (s & 0xf800) == 0xf800);
+            let is_taken_arm_call = !before_halted
+                && !before_thumb
+                && decoded_transfer.is_some_and(|t| {
+                    matches!(t.kind, TransferKind::DirectCall | TransferKind::IndirectCall)
+                });
+
+            // Exec probes fire on any execution at `before_coord` (skipping only
+            // probe IDs already consumed at this stop point so newly installed
+            // probes at the same coord still fire); CallBoundary probes fire ONLY on
+            // actually-taken calls (ARM calls here; Thumb BL calls wait until BL2 commits).
+            let consumed_here: &[ProbeId] = match self.consumed_exec_bp.as_ref() {
+                Some((coord, ids)) if *coord == before_coord => ids.as_slice(),
+                _ => &[],
+            };
             let exec_matches: Vec<(ProbeId, ProbeSpec)> = if before_halted {
                 Vec::new()
             } else {
                 self.probes
                     .iter()
-                    .filter(|p| matches!(p.spec.trigger, Trigger::Exec(at) | Trigger::CallBoundary(at) if at == before_coord))
+                    .filter(|p| {
+                        !consumed_here.contains(&p.id)
+                            && match p.spec.trigger {
+                                Trigger::Exec(at) => at == before_coord,
+                                Trigger::CallBoundary(at) => at == before_coord && is_taken_arm_call,
+                                Trigger::Transfer { .. } | Trigger::MemAccess { .. } => false,
+                            }
+                    })
                     .map(|p| (p.id, p.spec.clone()))
                     .collect()
             };
             if !exec_matches.is_empty() {
                 let epoch = self.epoch.advance()?;
+                let mark_len = self.events.len();
+                let mark_bytes = self.event_bytes;
                 let mut stop_id = None;
+                let mut truncated = false;
+                let mut fired_ids = Vec::with_capacity(exec_matches.len());
                 for (id, spec) in exec_matches {
-                    if spec.projections.is_empty() {
+                    let emit_res = if spec.projections.is_empty() {
                         self.push_event(RuntimeEvent {
                             epoch,
                             probe_id: id,
                             payload: EventPayload::Hit { coord: before_coord, regs: BTreeMap::new() },
-                        })?;
+                        })
                     } else {
-                        self.emit_probe_projections(&spec, id, epoch, before_loc, &before, None)?;
+                        self.emit_probe_projections(&spec, id, epoch, before_loc, &before, None)
+                    };
+                    if matches!(emit_res, Err(RuntimeError::EventQueueFull)) {
+                        self.events.truncate(mark_len);
+                        self.event_bytes = mark_bytes;
+                        fired_ids.clear();
+                        stop_id = None;
+                        truncated = true;
+                        break;
                     }
+                    emit_res?;
+                    fired_ids.push(id);
                     if (spec.mode == ProbeMode::Break && stop_id.is_none())
                         || matches!(until, RunUntil::Trigger(tid) if tid == id)
                     {
@@ -652,33 +863,107 @@ impl ObservableMachine for MgbaMachine {
                     }
                 }
                 if let Some(hit_id) = stop_id {
-                    self.push_event(RuntimeEvent {
+                    if !truncated {
+                        match self.consumed_exec_bp.as_mut() {
+                            Some((coord, ids)) if *coord == before_coord => ids.extend(fired_ids),
+                            _ => self.consumed_exec_bp = Some((before_coord, fired_ids)),
+                        }
+                        if matches!(
+                            self.push_event(RuntimeEvent {
+                                epoch,
+                                probe_id: hit_id,
+                                payload: EventPayload::Stop {
+                                    location: before_loc,
+                                    reason: StopReason::ProbeHit(hit_id),
+                                },
+                            }),
+                            Err(RuntimeError::EventQueueFull)
+                        ) {
+                            truncated = true;
+                        }
+                    }
+                    return Ok(StopReport {
+                        location: before_loc,
                         epoch,
-                        probe_id: hit_id,
-                        payload: EventPayload::Stop { location: before_loc, reason: StopReason::ProbeHit(hit_id) },
-                    })?;
-                    return Ok(StopReport { location: before_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps, events_truncated: false });
+                        reason: StopReason::ProbeHit(hit_id),
+                        steps,
+                        events_truncated: truncated,
+                    });
+                }
+                if truncated {
+                    return Ok(StopReport {
+                        location: before_loc,
+                        epoch,
+                        reason: StopReason::StepLimit,
+                        steps,
+                        events_truncated: true,
+                    });
                 }
             }
+
+            // Track two-step Thumb BL causal state keyed by ARM privilege mode
+            // ONLY after exec_matches did not early-return, so pausing on an Exec
+            // breakpoint at BL2 preserves pending_bl and an IRQ handler's own BL
+            // never clobbers an interrupted user/system-mode BL prefix.
+            let before_priv = (before.cpsr & 0x1f) as u8;
+            let mut committing_bl = None;
+            if !before_halted && let Some(pending) = self.pending_bl.get(&before_priv) {
+                if before_thumb
+                    && before_pc == pending.expected_bl2_pc
+                    && (opcode as u16) == pending.expected_bl2_opcode
+                {
+                    committing_bl = self.pending_bl.remove(&before_priv);
+                } else {
+                    self.pending_bl.remove(&before_priv);
+                }
+            }
+
+            // Stage Thumb BL prefix state without cloning probes (live probes are
+            // queried at BL2 commit time so removed probes are never resurrected).
+            let staged_bl = if is_thumb_bl_prefix {
+                Some(PendingThumbBl {
+                    prefix_coord: before_coord,
+                    expected_bl2_pc: before_pc.wrapping_add(2),
+                    expected_bl2_opcode: next_half.expect("verified BL2 suffix"),
+                    pre_call_cpu: before,
+                })
+            } else {
+                None
+            };
 
             // Execute exactly one ARM7TDMI instruction (or advance halted timing).
             // During `RunUntil::Return`, suppress SWI/illegal handlers so inline
             // HLE SWIs (e.g. RegisterRamReset) cannot mutate RAM before we stop.
             let step_flags = self.core.step(return_target.is_some());
             steps += 1;
+            self.consumed_exec_bp = None;
+            // Apply scheduled frame keys immediately on frame advance so bulk and
+            // single-step runs observe identical key transitions at every step.
+            self.sync_scheduled_keys();
 
             let after = self.core.read_cpu();
             let after_thumb = after.thumb != 0;
             let after_pc = after.gprs[15] & if after_thumb { !1u32 } else { !3u32 };
             let after_loc = cpu_to_target(&self.contract.placement, &after);
 
-            // Detect real IRQ/FIQ and SWI/exception entry directly from mGBA hooks
-            // (never inferred from post-step PC, which misses pre-step IRQs that
-            // already executed the BIOS branch and misses same-mode/inline HLE SWIs).
+            // Distinguish pre-instruction IRQ preemption (instruction did NOT retire)
+            // from post-instruction IRQ delivery (instruction retired before IRQ).
             let irq_preempted = (step_flags & STEP_IRQ) != 0;
+            let irq_any = (step_flags & (STEP_IRQ | STEP_POST_IRQ)) != 0;
             let exc_entered = (step_flags & STEP_SWI) != 0;
+            // When a post-instruction IRQ fires immediately after retirement, `after`
+            // is already at the IRQ vector (0x18) with IRQ-banked SP/LR/CPSR. Use the
+            // full pre-IRQ retired CPU state captured by the C shim so Transfer and
+            // CallBoundary destinations and register captures report true callee state.
+            let retired_cpu = if (step_flags & STEP_POST_IRQ) != 0 {
+                self.core.post_inst_cpu().unwrap_or(after)
+            } else {
+                after
+            };
+            let retired_loc = cpu_to_target(&self.contract.placement, &retired_cpu);
 
             let mut break_id: Option<ProbeId> = None;
+            let mut events_truncated = false;
 
             // Always drain the C watch ring BEFORE returning any stop (including
             // interrupt/exception stops) so retiring stores stay causally ordered.
@@ -686,44 +971,54 @@ impl ObservableMachine for MgbaMachine {
                 let mut probe_buf = [RawWatchEvent::default(); MAX_WATCH_EVENTS];
                 let (n, dropped) = self.core.drain_watch_events(&mut probe_buf);
                 if dropped > 0 {
-                    return Err(RuntimeError::EventQueueFull);
-                }
-                if n > 0 {
+                    // Do not publish a partial/overflowed watch ring as complete;
+                    // mark truncation and stop at this safe boundary with the real StopReason.
+                    events_truncated = true;
+                } else if n > 0 {
                     let epoch = self.epoch.advance()?;
+                    let mark_len = self.events.len();
+                    let mark_bytes = self.event_bytes;
                     for ev in &probe_buf[..n] {
                         let Some(&probe_id) = watch_ids.get(ev.watch_index as usize) else { continue };
                         let Some(probe) = self.probes.iter().find(|p| p.id == probe_id) else { continue };
                         let Trigger::MemAccess { span: watched, access: filter_access } = probe.spec.trigger else { continue };
                         let mode = probe.spec.mode;
                         let width = (ev.width as usize).min(4);
+                        let is_dma = ev.is_dma != 0;
                         let exact_span = u64::from(ev.addr) == watched.start && watched.len == width as u64;
                         let store_delta = (ev.is_write != 0).then(|| WriteDelta {
                             old_bytes: ev.old_bytes[..width].to_vec(),
                             new_bytes: ev.new_bytes[..width].to_vec(),
                         });
-                        if exact_span {
-                            self.push_event(RuntimeEvent {
-                                epoch,
-                                probe_id,
-                                payload: EventPayload::WatchHit {
-                                    stop_location: after_loc,
-                                    watched,
-                                    trigger: filter_access,
-                                    delta: store_delta.filter(|_| filter_access.writes()),
-                                },
-                            })?;
+                        // DMA accesses never fabricate an issuing CPU PC: always report
+                        // conservatively via `WatchHit` at the current stop location.
+                        // IRPB wire codec requires `WatchHit.delta` byte length to match
+                        // `watched.len`, so only attach `delta` when the access covers the
+                        // exact watched span.
+                        let payload = if is_dma || exact_span {
+                            EventPayload::WatchHit {
+                                stop_location: after_loc,
+                                watched,
+                                trigger: filter_access,
+                                delta: store_delta.filter(|_| exact_span && filter_access.writes()),
+                            }
                         } else {
-                            self.push_event(RuntimeEvent {
-                                epoch,
-                                probe_id,
-                                payload: EventPayload::MemAccess {
-                                    coord: before_coord,
-                                    addr: u64::from(ev.addr),
-                                    width: width as u32,
-                                    kind: if ev.is_write != 0 { MemoryOp::Write } else { MemoryOp::Read },
-                                    delta: store_delta,
-                                },
-                            })?;
+                            EventPayload::MemAccess {
+                                coord: before_coord,
+                                addr: u64::from(ev.addr),
+                                width: width as u32,
+                                kind: if ev.is_write != 0 { MemoryOp::Write } else { MemoryOp::Read },
+                                delta: store_delta,
+                            }
+                        };
+                        if matches!(
+                            self.push_event(RuntimeEvent { epoch, probe_id, payload }),
+                            Err(RuntimeError::EventQueueFull)
+                        ) {
+                            self.events.truncate(mark_len);
+                            self.event_bytes = mark_bytes;
+                            events_truncated = true;
+                            break;
                         }
                         if (mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == probe_id))
                             && break_id.is_none()
@@ -734,25 +1029,113 @@ impl ObservableMachine for MgbaMachine {
                 }
             }
 
-            if return_target.is_some() && (irq_preempted || exc_entered) {
-                let epoch = self.epoch.advance()?;
-                let boundary = if irq_preempted {
-                    Boundary::Interrupt(before_loc)
+            // Advance two-step Thumb BL state machine.
+            if let Some(staged) = staged_bl
+                && !irq_preempted
+                && !exc_entered
+            {
+                self.pending_bl.insert(before_priv, staged);
+            }
+            if let Some(bl) = committing_bl {
+                if irq_preempted || exc_entered {
+                    // BL2 was preempted before committing; keep pending until IRQ returns.
+                    self.pending_bl.insert(before_priv, bl);
                 } else {
-                    Boundary::HostOp(before_coord)
-                };
-                let reason = StopReason::ExternalBoundary(boundary);
-                // Report the current CPU location (`after_loc`) on the stop while
-                // keeping the interrupted/SWI site inside the boundary payload.
-                self.push_event(RuntimeEvent {
-                    epoch,
-                    probe_id: ProbeId(0),
-                    payload: EventPayload::Stop { location: after_loc, reason },
-                })?;
-                return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated: false });
+                    let call_probes: Vec<(ProbeId, ProbeSpec)> = self
+                        .probes
+                        .iter()
+                        .filter(|p| matches!(p.spec.trigger, Trigger::CallBoundary(at) if at == bl.prefix_coord))
+                        .map(|p| (p.id, p.spec.clone()))
+                        .collect();
+                    let transfer_probes: Vec<(ProbeId, ProbeSpec)> = self
+                        .probes
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.spec.trigger,
+                                Trigger::Transfer { at, kind: TransferKind::DirectCall } if at == bl.prefix_coord
+                            )
+                        })
+                        .map(|p| (p.id, p.spec.clone()))
+                        .collect();
+                    if !call_probes.is_empty() || !transfer_probes.is_empty() {
+                    let epoch = self.epoch.advance()?;
+                    let mark_len = self.events.len();
+                    let mark_bytes = self.event_bytes;
+                    let pre_loc = cpu_to_target(&self.contract.placement, &bl.pre_call_cpu);
+                    let mut bl_truncated = false;
+                    for (id, spec) in call_probes {
+                        let res = if spec.projections.is_empty() {
+                            self.push_event(RuntimeEvent {
+                                epoch,
+                                probe_id: id,
+                                payload: EventPayload::Hit {
+                                    coord: bl.prefix_coord,
+                                    regs: BTreeMap::new(),
+                                },
+                            })
+                        } else {
+                            self.emit_probe_projections(
+                                &spec,
+                                id,
+                                epoch,
+                                pre_loc,
+                                &bl.pre_call_cpu,
+                                Some((bl.prefix_coord, retired_loc, TransferKind::DirectCall)),
+                            )
+                        };
+                        if matches!(res, Err(RuntimeError::EventQueueFull)) {
+                            bl_truncated = true;
+                            break;
+                        }
+                        res?;
+                        if (spec.mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == id))
+                            && break_id.is_none()
+                        {
+                            break_id = Some(id);
+                        }
+                    }
+                    if !bl_truncated {
+                        for (id, spec) in transfer_probes {
+                            let res = self
+                                .push_event(RuntimeEvent {
+                                    epoch,
+                                    probe_id: id,
+                                    payload: EventPayload::Transfer {
+                                        src: bl.prefix_coord,
+                                        dst: retired_loc,
+                                        kind: TransferKind::DirectCall,
+                                        vptr: None,
+                                        vptr_offset: None,
+                                        owner: None,
+                                    },
+                                })
+                                .and_then(|()| {
+                                    self.emit_probe_projections(&spec, id, epoch, retired_loc, &retired_cpu, None)
+                                });
+                            if matches!(res, Err(RuntimeError::EventQueueFull)) {
+                                bl_truncated = true;
+                                break;
+                            }
+                            res?;
+                            if (spec.mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == id))
+                                && break_id.is_none()
+                            {
+                                break_id = Some(id);
+                            }
+                        }
+                    }
+                    if bl_truncated {
+                        self.events.truncate(mark_len);
+                        self.event_bytes = mark_bytes;
+                        events_truncated = true;
+                    }
+                    }
+                }
             }
 
-            if let Some(xfer) = decoded_transfer
+            if !is_thumb_bl_prefix
+                && let Some(xfer) = decoded_transfer
                 && !irq_preempted
                 && !xfer.is_return
             {
@@ -767,37 +1150,89 @@ impl ObservableMachine for MgbaMachine {
                     .collect();
                 if !matching.is_empty() {
                     let epoch = self.epoch.advance()?;
+                    let mark_len = self.events.len();
+                    let mark_bytes = self.event_bytes;
+                    let mut xfer_truncated = false;
                     for (id, spec) in matching {
-                        self.push_event(RuntimeEvent {
-                            epoch,
-                            probe_id: id,
-                            payload: EventPayload::Transfer {
-                                src: before_coord,
-                                dst: after_loc,
-                                kind: xfer.kind,
-                                vptr: None,
-                                vptr_offset: None,
-                                owner: None,
-                            },
-                        })?;
-                        self.emit_probe_projections(&spec, id, epoch, after_loc, &after, Some(after_loc))?;
+                        let res = self
+                            .push_event(RuntimeEvent {
+                                epoch,
+                                probe_id: id,
+                                payload: EventPayload::Transfer {
+                                    src: before_coord,
+                                    dst: retired_loc,
+                                    kind: xfer.kind,
+                                    vptr: None,
+                                    vptr_offset: None,
+                                    owner: None,
+                                },
+                            })
+                            .and_then(|()| {
+                                self.emit_probe_projections(&spec, id, epoch, retired_loc, &retired_cpu, None)
+                            });
+                        if matches!(res, Err(RuntimeError::EventQueueFull)) {
+                            xfer_truncated = true;
+                            break;
+                        }
+                        res?;
                         if (spec.mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == id))
                             && break_id.is_none()
                         {
                             break_id = Some(id);
                         }
                     }
+                    if xfer_truncated {
+                        self.events.truncate(mark_len);
+                        self.event_bytes = mark_bytes;
+                        events_truncated = true;
+                    }
                 }
+            }
+
+            if return_target.is_some() && (irq_any || exc_entered) {
+                let epoch = self.epoch.advance()?;
+                let boundary = if irq_any {
+                    Boundary::Interrupt(before_loc)
+                } else {
+                    Boundary::HostOp(before_coord)
+                };
+                let reason = StopReason::ExternalBoundary(boundary);
+                if !events_truncated
+                    && matches!(
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id: ProbeId(0),
+                            payload: EventPayload::Stop { location: after_loc, reason },
+                        }),
+                        Err(RuntimeError::EventQueueFull)
+                    )
+                {
+                    events_truncated = true;
+                }
+                return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated });
             }
 
             if let Some(hit_id) = break_id {
                 let epoch = self.epoch;
-                self.push_event(RuntimeEvent {
+                if !events_truncated
+                    && matches!(
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id: hit_id,
+                            payload: EventPayload::Stop { location: after_loc, reason: StopReason::ProbeHit(hit_id) },
+                        }),
+                        Err(RuntimeError::EventQueueFull)
+                    )
+                {
+                    events_truncated = true;
+                }
+                return Ok(StopReport {
+                    location: after_loc,
                     epoch,
-                    probe_id: hit_id,
-                    payload: EventPayload::Stop { location: after_loc, reason: StopReason::ProbeHit(hit_id) },
-                })?;
-                return Ok(StopReport { location: after_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps, events_truncated: false });
+                    reason: StopReason::ProbeHit(hit_id),
+                    steps,
+                    events_truncated,
+                });
             }
 
             if let Some(target_coord) = return_target {
@@ -808,15 +1243,34 @@ impl ObservableMachine for MgbaMachine {
                 let valid_return = !is_lr_return
                     || decoded_transfer.is_some_and(|t| t.kind == TransferKind::IndirectJump);
                 if valid_return && !irq_preempted && cur_coord == target_coord {
+                    self.active_return_goal = None;
                     let epoch = self.epoch.advance()?;
                     let reason = StopReason::Returned(after_loc);
-                    self.push_event(RuntimeEvent {
-                        epoch,
-                        probe_id: ProbeId(0),
-                        payload: EventPayload::Stop { location: after_loc, reason },
-                    })?;
-                    return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated: false });
+                    if !events_truncated
+                        && matches!(
+                            self.push_event(RuntimeEvent {
+                                epoch,
+                                probe_id: ProbeId(0),
+                                payload: EventPayload::Stop { location: after_loc, reason },
+                            }),
+                            Err(RuntimeError::EventQueueFull)
+                        )
+                    {
+                        events_truncated = true;
+                    }
+                    return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated });
                 }
+            }
+
+            if events_truncated {
+                let epoch = self.epoch;
+                return Ok(StopReport {
+                    location: after_loc,
+                    epoch,
+                    reason: StopReason::StepLimit,
+                    steps,
+                    events_truncated: true,
+                });
             }
         }
     }
@@ -829,6 +1283,7 @@ impl ObservableMachine for MgbaMachine {
 
 impl MutableMachine for MgbaMachine {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
+        self.check_poisoned()?;
         // Validate input ports before mutating anything.
         let mut next_keys = None;
         for (&port, &val) in &delta.inputs {
@@ -860,15 +1315,23 @@ impl MutableMachine for MgbaMachine {
         }
 
         self.epoch.advance()?;
-        if !delta.regs.is_empty() {
-            self.core.write_cpu(&cpu)?;
-        }
+        // Write validated RAM BEFORE refilling CPU PC/T pipeline so self-modifying
+        // or IWRAM/EWRAM code edits are immediately visible to the fetched pipeline.
         for (addr, bytes) in &delta.mem {
             self.core.write_mem(*addr as u32, bytes)?;
+        }
+        if !delta.regs.is_empty() {
+            self.core.write_cpu(&cpu)?;
         }
         if let Some(keys) = next_keys {
             self.keys_overridden = true;
             self.core.set_keys(keys);
+        }
+        // Invalidate transient step state after explicit state mutation.
+        if !delta.regs.is_empty() || !delta.mem.is_empty() {
+            self.pending_bl.clear();
+            self.consumed_exec_bp = None;
+            self.active_return_goal = None;
         }
         Ok(())
     }
@@ -876,8 +1339,9 @@ impl MutableMachine for MgbaMachine {
 
 impl ReversibleMachine for MgbaMachine {
     fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
+        self.check_poisoned()?;
         let (snapshot, snapshot_size) = self.core.save_state_aligned()?;
-        let savedata = self.core.savedata_clone();
+        let savedata = self.core.savedata_clone()?;
         let bytes = snapshot_size.saturating_add(savedata.len());
         let cp = GbaCheckpoint {
             snapshot,
@@ -885,18 +1349,41 @@ impl ReversibleMachine for MgbaMachine {
             savedata,
             keys: self.core.get_keys(),
             keys_overridden: self.keys_overridden,
+            last_frame: self.last_frame,
+            pending_bl: self.pending_bl.clone(),
+            consumed_exec_bp: self.consumed_exec_bp.clone(),
+            active_return_goal: self.active_return_goal,
         };
         self.checkpoints.insert(cp, bytes)
     }
 
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.check_poisoned()?;
         let cp = self.checkpoints.get(id)?;
+        let snapshot = cp.snapshot.clone();
+        let snapshot_size = cp.snapshot_size;
+        let savedata = cp.savedata.clone();
+        let keys = cp.keys;
+        let keys_overridden = cp.keys_overridden;
+        let last_frame = cp.last_frame;
+        let pending_bl = cp.pending_bl.clone();
+        let consumed_exec_bp = cp.consumed_exec_bp.clone();
+        let active_return_goal = cp.active_return_goal;
         // Restore full hardware/CPU/RAM/VRAM/OAM/IO/savedata state WITHOUT rewinding
         // the observer's monotonic causal `Epoch` or installed probe table.
-        self.core.load_state_aligned(&cp.snapshot, cp.snapshot_size)?;
-        self.core.savedata_restore(&cp.savedata)?;
-        self.core.set_keys(cp.keys);
-        self.keys_overridden = cp.keys_overridden;
+        self.core.load_state_aligned(&snapshot, snapshot_size)?;
+        if let Err(err) = self.core.savedata_restore(&savedata) {
+            // Core state was already loaded; poison session to prevent split-brain
+            // execution with mismatched RAM and cartridge savedata.
+            self.poisoned = true;
+            return Err(err);
+        }
+        self.core.set_keys(keys);
+        self.keys_overridden = keys_overridden;
+        self.last_frame = last_frame;
+        self.pending_bl = pending_bl;
+        self.consumed_exec_bp = consumed_exec_bp;
+        self.active_return_goal = active_return_goal;
         // Re-sync watchpoints and clear any stale watch events from abandoned branch.
         self.sync_watches();
         let mut discard = [RawWatchEvent::default(); MAX_WATCH_EVENTS];

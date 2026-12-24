@@ -215,6 +215,9 @@ impl Executable {
             let size = u32_at(opt, 116 + i * 8);
             if (start, size) == (0, 0) { continue; }
             let end = start.checked_add(size).ok_or("PE data-directory bounds overflow")?;
+            if i == 14 && start != 0 && size != 0 {
+                return Err("unsupported .NET/CLR managed PE executable (data directory 14 present); only native x86-64 PE32+ is supported".into());
+            }
             if start == 0 || size == 0 || matches!(i, 7 | 8 | 14 | 15) {
                 return Err(format!("malformed or unsupported PE data directory {i}"));
             }

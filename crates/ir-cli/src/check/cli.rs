@@ -144,7 +144,9 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     let mut cli = match parse(args) {
         Ok(cli) => cli,
         Err(reason) => {
-            if crate::wants_json(args.iter().map(|arg| Some(arg.as_ref()))) {
+            if !crate::is_help_option_error(&reason)
+                && crate::wants_json(args.iter().map(|arg| Some(arg.as_ref())))
+            {
                 write_error(args, out, &reason)?;
             }
             return Err(reason);

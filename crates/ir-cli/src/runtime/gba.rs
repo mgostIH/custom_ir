@@ -45,6 +45,7 @@ const MAX_GBA_LIFT_UNITS: usize = 512;
 
 pub(super) struct GbaTarget {
     pub rom_path: PathBuf,
+    pub elf_path: Option<PathBuf>,
     pub elf_bytes: Option<Vec<u8>>,
     pub rom_bytes: Vec<u8>,
     pub contract: ImageContract,
@@ -62,15 +63,54 @@ impl GbaTarget {
             (Some(_), Some(_)) => return Err("pass either --rom or --real, not both".into()),
             (None, None) => return Err("GBA runtime requires --rom FILE or --real DIR".into()),
         };
-        let rom_bytes = std::fs::read(&rom_path)
+        let rom_bytes = ir_core::io::read_file(&rom_path, gba_image::MAX_ROM_BYTES)
             .map_err(|e| format!("{}: {e}", rom_path.display()))?;
         if rom_bytes.is_empty() {
             return Err("ROM file is empty".into());
         }
+        if rom_bytes.len() >= 4 {
+            let head = [rom_bytes[0], rom_bytes[1], rom_bytes[2], rom_bytes[3]];
+            let is_pe = head[0] == b'M'
+                && head[1] == b'Z'
+                && rom_bytes.len() >= 0x40
+                && u32::from_le_bytes(rom_bytes[0x3c..0x40].try_into().expect("4 bytes"))
+                    .checked_add(4)
+                    .is_some_and(|end| {
+                        (end as usize) <= rom_bytes.len()
+                            && &rom_bytes[(end as usize) - 4..(end as usize)] == b"PE\0\0"
+                    });
+            let mismatch = if is_pe {
+                Some("file looks like a PE executable; use --pe instead of --rom")
+            } else {
+                match head {
+                    [0x7f, b'E', b'L', b'F'] => Some("file looks like an ELF executable; use --elf instead of --rom"),
+                    [0x00, b'a', b's', b'm'] => Some("unsupported WebAssembly module; expected a GBA cartridge ROM (--rom)"),
+                    [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+                    | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                    | [0xca, 0xfe, 0xba, 0xbe]
+                    | [0xbe, 0xba, 0xfe, 0xca] => Some("unsupported Mach-O executable; expected a GBA cartridge ROM (--rom)"),
+                    [0x80, 0x37, 0x12, 0x40]
+                    | [0x37, 0x80, 0x40, 0x12]
+                    | [0x40, 0x12, 0x37, 0x80] => Some("file looks like an N64 ROM; expected a GBA cartridge ROM (--rom)"),
+                    _ => None,
+                }
+            };
+            if let Some(msg) = mismatch {
+                return Err(format!("{}: {msg}", rom_path.display()));
+            }
+        }
         let elf_bytes = elf_path
-            .map(|p| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display())))
+            .as_deref()
+            .map(|p| {
+                ir_core::io::read_file(p, gba_image::MAX_ELF_BYTES)
+                    .map_err(|e| format!("{}: {e}", p.display()))
+            })
             .transpose()?;
-        let rom_len = (rom_bytes.len() as u64).min(GBA_MAX_ROM_BYTES);
+        if let Some(ref bytes) = elf_bytes {
+            let elf = gba_image::parse_elf(bytes)?;
+            let _ = gba_image::ExecutableRom::new(&elf, &rom_bytes)?;
+        }
+        let rom_len = rom_bytes.len() as u64;
         let contract = ImageContract {
             target: MachineTarget::GBA,
             sha1: ImageDigest(image_sha1(&rom_bytes)),
@@ -80,13 +120,39 @@ impl GbaTarget {
                 mapping_spans: vec![AddrSpan::new(GBA_ROM_BASE, rom_len).map_err(|e| e.to_string())?],
             },
         };
-        Ok(Self { rom_path, elf_bytes, rom_bytes, contract })
+        Ok(Self { rom_path, elf_path, elf_bytes, rom_bytes, contract })
+    }
+
+    fn verify_index(&self, session: &WorkspaceSession) -> Result<(), String> {
+        let contract = &session.header().semantic_contract;
+        if contract.isa != "gba" {
+            return Err(format!(
+                "index targets ISA {}, expected gba for GBA runtime",
+                contract.isa
+            ));
+        }
+        let expected_sha1 = self.contract.sha1.to_string();
+        if !contract.sha1.eq_ignore_ascii_case(&expected_sha1) {
+            return Err(format!(
+                "index image SHA-1 {} does not match GBA ROM SHA-1 {expected_sha1}",
+                contract.sha1
+            ));
+        }
+        let expected_placement = ir_index::ImagePlacement::Cartridge { load_base: GBA_ROM_BASE };
+        if contract.placement != expected_placement {
+            return Err(format!(
+                "index placement {:?} does not match GBA ROM placement {:?}",
+                contract.placement, expected_placement
+            ));
+        }
+        Ok(())
     }
 
     fn symbol_addr(&self, name: &str) -> Result<Coord, String> {
         let elf_bytes = self.elf_bytes.as_deref()
             .ok_or_else(|| format!("--symbol {name:?} requires --real DIR with pokeemerald.elf"))?;
         let elf = gba_image::parse_elf(elf_bytes)?;
+        let mut matches = Vec::new();
         for sym in elf.symbols() {
             if sym.name().ok() == Some(name) && sym.is_definition() {
                 let raw = sym.address();
@@ -96,22 +162,37 @@ impl GbaTarget {
                     infer_sym_mode(&elf, raw)
                 };
                 let pc = raw & if mode == arch_common::registers::gba::THUMB { !1 } else { !3 };
-                return Ok(Coord { context: mode.0, addr: pc });
+                let coord = Coord { context: mode.0, addr: pc };
+                if !matches.contains(&coord) {
+                    matches.push(coord);
+                }
             }
         }
-        Err(format!("symbol {name:?} not found in ELF"))
+        match matches.as_slice() {
+            [] => Err(format!("symbol {name:?} not found in ELF")),
+            [only] => Ok(*only),
+            _ => Err(format!("ambiguous symbol {name:?} in ELF ({} distinct addresses)", matches.len())),
+        }
     }
 
     fn data_symbol_addr(&self, name: &str) -> Result<u64, String> {
         let elf_bytes = self.elf_bytes.as_deref()
             .ok_or_else(|| format!("watch symbol {name:?} requires --real DIR with pokeemerald.elf"))?;
         let elf = gba_image::parse_elf(elf_bytes)?;
+        let mut matches = Vec::new();
         for sym in elf.symbols() {
             if sym.name().ok() == Some(name) && sym.is_definition() {
-                return Ok(sym.address());
+                let addr = sym.address();
+                if !matches.contains(&addr) {
+                    matches.push(addr);
+                }
             }
         }
-        Err(format!("data symbol {name:?} not found in ELF"))
+        match matches.as_slice() {
+            [] => Err(format!("data symbol {name:?} not found in ELF")),
+            [only] => Ok(*only),
+            _ => Err(format!("ambiguous data symbol {name:?} in ELF ({} distinct addresses)", matches.len())),
+        }
     }
 
     fn symbol_offset(&self, at: Coord) -> Option<(String, u64)> {
@@ -239,6 +320,9 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
     let mut cmd = Command::new(&adapter_path);
     cmd.arg("--rom").arg(&target.rom_path);
     if let Some(save) = &args.save {
+        const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
+        let _ = ir_core::io::read_file(save, MAX_GBA_SAVE_BYTES)
+            .map_err(|e| format!("--save {}: {e}", save.display()))?;
         cmd.arg("--save").arg(save);
     }
     if let Some(state) = &args.state {
@@ -406,6 +490,9 @@ fn build_gba_specs(
     index: Option<&mut WorkspaceSession>,
     observe: &ObserveArgs,
 ) -> Result<Vec<ProbeSpec>, String> {
+    if let Some(session) = index.as_deref() {
+        target.verify_index(session)?;
+    }
     let mut specs = Vec::new();
     for p in &observe.probes {
         specs.push(parse_probe(target, p)?);
@@ -454,6 +541,25 @@ pub(super) fn run_probe(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let pinned_trace = trace_out
+        .map(|path| {
+            let mut inputs: Vec<(&str, &Path)> = vec![("--rom", target.rom_path.as_path())];
+            if let Some(elf_path) = target.elf_path.as_deref() {
+                inputs.push(("input cartridge ELF", elf_path));
+            }
+            if let Some(save) = session_args.save.as_deref() {
+                inputs.push(("--save", Path::new(save)));
+            }
+            if let Some(state) = session_args.state.as_deref() {
+                inputs.push(("--state", Path::new(state)));
+            }
+            ir_core::io::prepare_outputs(
+                &[("--trace-out", Path::new(path), ir_core::io::WritePolicy::CreateNew)],
+                &inputs,
+            )
+            .map(|mut v| v.pop().expect("one output"))
+        })
+        .transpose()?;
     let specs = build_gba_specs(target, index, &observe)?;
     let (mut proc, max_steps) = open_adapter(target, session_args)?;
     let machine = proc.machine();
@@ -470,26 +576,17 @@ pub(super) fn run_probe(
     let stop = machine.run(RunUntil::Steps(max_steps)).map_err(|e| e.to_string())?;
     let events = machine.drain_events().map_err(|e| e.to_string())?;
     let attestation = machine.attestation();
-    let recording = Recording {
+    let recording = Recording::with_attestation(
         contract,
         attestation,
-        objects: Vec::new(),
+        Vec::new(),
         events,
         stop,
-        completeness: if stop.reason == StopReason::StepLimit {
-            Completeness::Truncated(TruncationReason::StepLimit)
-        } else {
-            Completeness::Complete
-        },
-    };
-    if let Some(path) = trace_out {
+        TruncationReason::StepLimit,
+    );
+    if let Some(pinned) = pinned_trace {
         let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{path}: {e}"))?;
-        writeln!(file, "{text}").map_err(|e| e.to_string())?;
+        pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
     }
     write_gba_probe(&recording, target, format, out)
 }
@@ -588,15 +685,22 @@ fn write_gba_probe(rec: &Recording, target: &GbaTarget, format: Format, out: &mu
             "steps": rec.stop.steps,
             "stop_reason": super::render::stop_reason_label(rec.stop.reason),
             "stop_detail": super::render::stop(MachineTarget::GBA, rec.stop.reason),
+            "events_truncated": rec.stop.events_truncated,
+            "completeness": match rec.completeness {
+                Completeness::Complete => "complete",
+                Completeness::Truncated(TruncationReason::EventLimit) => "truncated_event_limit",
+                Completeness::Truncated(TruncationReason::StepLimit) => "truncated_step_limit",
+            },
             "event_count": rec.events.len(),
             "events": events,
         });
         serde_json::to_writer(&mut *out, &obj).map_err(|e| e.to_string())?;
         return writeln!(out).map_err(|e| e.to_string());
     }
+    let trunc_suffix = if rec.stop.events_truncated { ", events_truncated=true" } else { "" };
     writeln!(
         out,
-        "GBA probe: {} events, {} steps, stop={}",
+        "GBA probe: {} events, {} steps, stop={}{trunc_suffix}",
         rec.events.len(),
         rec.stop.steps,
         super::render::stop_reason_label(rec.stop.reason),

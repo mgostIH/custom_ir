@@ -434,6 +434,7 @@ struct ToolContext<'a, 'index, 'elf> {
     revisions: &'a mut patch::RevisionStore,
     cap: usize,
     out: Bounded,
+    content_truncated: bool,
     query_error: bool,
     index_metadata: bool,
     patch_meta: Option<Value>,
@@ -457,9 +458,9 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         .transpose()?.unwrap_or(false);
     let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
     let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, revisions, cap, out: Bounded::new(cap),
-        query_error: false, index_metadata, patch_meta: None };
+        content_truncated: false, query_error: false, index_metadata, patch_meta: None };
     let result = spec.invoke(arguments, &mut context)?;
-    let ToolContext { active, mut out, query_error, index_metadata, patch_meta, .. } = context;
+    let ToolContext { active, mut out, content_truncated, query_error, index_metadata, patch_meta, .. } = context;
     let is_error = query_error || result.is_err();
     if let Err(message) = result {
         out = Bounded::new(cap);
@@ -469,7 +470,7 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         active.metadata(include_contracts || spec.metadata == Metadata::Full));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
-        metadata, patch: patch_meta, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
+        metadata, patch: patch_meta, output, truncated: (!is_error && content_truncated) || output.len() < out.original_bytes, original_bytes: out.original_bytes,
     }).map_err(|_| (-32603, "Could not encode tool result".into()))?;
     Ok(json!({"isError": is_error, "content": [{"type": "text", "text": text}]}))
 }

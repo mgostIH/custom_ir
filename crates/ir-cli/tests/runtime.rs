@@ -778,8 +778,10 @@ int main(int argc, char **argv) {
                 assert!(matches!(wire.apply(&rewrite), Err(RuntimeError::ReadOnlyMemory(_))));
                 wire.remove(id).expect("drop transfer reference");
             }
-            wire.apply(&rewrite).expect("exec-only probe no longer protects ModR/M");
+            // Full instruction remains protected while the exec probe is still installed.
+            assert!(matches!(wire.apply(&rewrite), Err(RuntimeError::ReadOnlyMemory(_))));
             wire.remove(original).expect("restore byte");
+            wire.apply(&rewrite).expect("writable once last breakpoint is removed");
         } else {
             if arg == "shared" {
                 assert!(matches!(wire.install(probe(Trigger::Exec(coord(site.addr + 1)))), Err(RuntimeError::InvalidProbe)));

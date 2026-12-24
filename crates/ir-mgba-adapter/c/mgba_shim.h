@@ -25,7 +25,8 @@ typedef struct MgbaWatchEvent {
 	uint32_t addr;
 	uint32_t width;
 	uint8_t is_write;
-	uint8_t pad[3];
+	uint8_t is_dma;
+	uint8_t pad[2];
 	uint8_t old_bytes[4];
 	uint8_t new_bytes[4];
 } MgbaWatchEvent;
@@ -49,7 +50,9 @@ int mgba_shim_open(
 int mgba_shim_open_buffer(
 	const uint8_t* rom_data,
 	size_t rom_len,
-	const char* save_path,
+	const uint8_t* save_data,
+	size_t save_len,
+	int has_save,
 	const char* state_path,
 	int skip_bios,
 	MgbaShim** out,
@@ -58,20 +61,34 @@ int mgba_shim_open_buffer(
 );
 void mgba_shim_close(MgbaShim* shim);
 
+/* Bitmask returned by mgba_shim_rom_mutated:
+ *   MGBA_ROM_MUT_GPIO  (1): volatile ROM-mapped GPIO readWrite active (bytes unchanged).
+ *   MGBA_ROM_MUT_BYTES (2): confirmed ROM backing byte divergence or AGBPrint mutation.
+ */
+#define MGBA_ROM_MUT_GPIO  1
+#define MGBA_ROM_MUT_BYTES 2
+int mgba_shim_rom_mutated(const MgbaShim* shim);
+
 void mgba_shim_read_cpu(const MgbaShim* shim, MgbaCpuState* out);
 int mgba_shim_write_cpu(MgbaShim* shim, const MgbaCpuState* in);
 
 size_t mgba_shim_rom_size(const MgbaShim* shim);
+/* Returns 1 if the loaded cartridge maps a 6-byte GPIO window at [0xC4, 0xCA), else 0. */
+int mgba_shim_has_gpio(const MgbaShim* shim);
 int mgba_shim_read_mem(const MgbaShim* shim, uint32_t addr, uint8_t* out, size_t len);
 int mgba_shim_write_mem(MgbaShim* shim, uint32_t addr, const uint8_t* data, size_t len);
 
 void mgba_shim_set_keys(MgbaShim* shim, uint32_t keys);
 uint32_t mgba_shim_get_keys(const MgbaShim* shim);
 
-#define MGBA_STEP_IRQ 1u
-#define MGBA_STEP_SWI 2u
+#define MGBA_STEP_IRQ      1u /* Pre-instruction IRQ/FIQ preemption */
+#define MGBA_STEP_SWI      2u
+#define MGBA_STEP_POST_IRQ 4u /* Post-instruction IRQ/FIQ after current instruction retired */
 
 uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi);
+/* Returns 1 and writes the full retired post-instruction CPU state when a
+ * post-instruction IRQ fired during the last `mgba_shim_step`, else 0. */
+int mgba_shim_post_inst_cpu(const MgbaShim* shim, MgbaCpuState* out);
 void mgba_shim_run_frame(MgbaShim* shim);
 int mgba_shim_is_halted(const MgbaShim* shim);
 uint32_t mgba_shim_frame_counter(const MgbaShim* shim);
@@ -80,8 +97,8 @@ size_t mgba_shim_state_size(const MgbaShim* shim);
 int mgba_shim_save_state(MgbaShim* shim, void* out, size_t len);
 int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len);
 
-/* Returns malloc'd copy of cartridge savedata (SRAM/Flash/EEPROM); caller frees via mgba_shim_free_savedata. */
-size_t mgba_shim_savedata_clone(MgbaShim* shim, uint8_t** out);
+/* Returns 0 on success (with *out_len == 0 when no savedata is active), -1 on clone failure. */
+int mgba_shim_savedata_clone(MgbaShim* shim, uint8_t** out, size_t* out_len);
 void mgba_shim_free_savedata(uint8_t* ptr);
 int mgba_shim_savedata_restore(MgbaShim* shim, const uint8_t* data, size_t len);
 

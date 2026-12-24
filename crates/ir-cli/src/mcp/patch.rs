@@ -29,6 +29,7 @@ const MAX_GDB_ARGV_EDIT_BYTES: usize = 16 * 1024;
 pub(super) struct StoredRevision {
     pub image: Image,
     pub meta: PatchMeta,
+    pub name: Option<String>,
 }
 
 #[derive(Default)]
@@ -72,7 +73,7 @@ impl RevisionStore {
             }
             match file.bind_and_apply(base) {
                 Ok(rev) if !rev.revision_id().is_base() => {
-                    let _ = self.insert(base.path.clone(), rev);
+                    let _ = self.insert_named(base.path.clone(), rev, Some(name));
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -101,18 +102,54 @@ impl RevisionStore {
     }
 
     pub(super) fn resolve(&self, raw_id: &str) -> Result<Option<&StoredRevision>, String> {
-        let id = RevisionId::from_str_id(raw_id).map_err(|e| e.to_string())?;
-        if id.is_base() {
+        if raw_id == "base" {
             return Ok(None);
         }
-        let key = id.to_id_string();
-        self.revisions
-            .get(&key)
-            .map(Some)
-            .ok_or_else(|| format!("unknown in-memory revision_id {key}"))
+        if let Ok(id) = RevisionId::from_str_id(raw_id) {
+            if id.is_base() {
+                return Ok(None);
+            }
+            let key = id.to_id_string();
+            return self
+                .revisions
+                .get(&key)
+                .map(Some)
+                .ok_or_else(|| format!("unknown in-memory revision_id {key}"));
+        }
+        // Also accept an unambiguous hex short_id prefix (at least 8 hex chars).
+        let lowered = raw_id.to_ascii_lowercase();
+        if lowered.len() >= 8 && lowered.len() < 64 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let matches: Vec<&StoredRevision> = self
+                .revisions
+                .iter()
+                .filter(|(k, _)| k.starts_with(&lowered))
+                .map(|(_, v)| v)
+                .collect();
+            return match matches.as_slice() {
+                [only] => Ok(Some(*only)),
+                [] => Err(format!("unknown in-memory revision_id {raw_id}")),
+                _ => Err(format!("ambiguous short revision_id {raw_id} ({} matches)", matches.len())),
+            };
+        }
+        Err(format!("invalid revision_id {raw_id:?}: expected 'base', 64 hex chars, or an unambiguous 8+ hex char short_id"))
     }
 
-    pub(super) fn insert(&mut self, base_path: PathBuf, rev: ImageRevision) -> Result<&StoredRevision, String> {
+    pub(super) fn assign_name(&mut self, key: &str, name: String) {
+        for (k, entry) in &mut self.revisions {
+            if k == key {
+                entry.name = Some(name.clone());
+            } else if entry.name.as_deref() == Some(name.as_str()) {
+                entry.name = None;
+            }
+        }
+    }
+
+    pub(super) fn insert_named(
+        &mut self,
+        base_path: PathBuf,
+        rev: ImageRevision,
+        name: Option<String>,
+    ) -> Result<&StoredRevision, String> {
         let id = rev.revision_id();
         if id.is_base() {
             return Err("empty patch set produces base revision (not stored as a patch revision)".into());
@@ -126,7 +163,10 @@ impl RevisionStore {
             }
             let meta = PatchMeta::from_revision(&rev);
             let image = Image::from_admitted(base_path, rev.into_admitted());
-            self.revisions.insert(key.clone(), StoredRevision { image, meta });
+            self.revisions.insert(key.clone(), StoredRevision { image, meta, name: None });
+        }
+        if let Some(new_name) = name {
+            self.assign_name(&key, new_name);
         }
         Ok(self.revisions.get(&key).expect("inserted revision"))
     }
@@ -373,7 +413,7 @@ pub(super) fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '
         let sym = affected_symbols_summary(bound.image, rev.patches());
         let persisted = persist_revision(persist_target, bound.image, rev.patches(), overwrite)?;
         let base_path = bound.image.path.clone();
-        let stored = context.revisions.insert(base_path, rev)?;
+        let stored = context.revisions.insert_named(base_path, rev, name.clone())?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
         obj["affected_symbols"] = json!(sym.shown);
@@ -409,7 +449,7 @@ pub(super) fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_,
         let sym = affected_symbols_summary(bound.image, rev.patches());
         let persisted = persist_revision(persist_target, bound.image, rev.patches(), overwrite)?;
         let base_path = bound.image.path.clone();
-        let stored = context.revisions.insert(base_path, rev)?;
+        let stored = context.revisions.insert_named(base_path, rev, name.clone())?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
         obj["parent_revision_id"] = json!(base_revision_id.unwrap_or_else(|| "base".into()));
@@ -438,7 +478,7 @@ pub(super) fn patch_load(arguments: Value, context: &mut ToolContext<'_, '_, '_>
         context.revisions.ensure_can_insert(&rev)?;
         let sym = affected_symbols_summary(bound.image, rev.patches());
         let base_path = bound.image.path.clone();
-        let stored = context.revisions.insert(base_path, rev)?;
+        let stored = context.revisions.insert_named(base_path, rev, Some(name.clone()))?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
         obj["name"] = json!(name);
@@ -462,11 +502,13 @@ pub(super) fn patch_export(arguments: Value, context: &mut ToolContext<'_, '_, '
         let Some(stored) = context.revisions.resolve(&revision_id)? else {
             return Err("cannot export base revision as a patch file".into());
         };
+        let rev_key = stored.meta.revision_id.to_id_string();
         let patches = stored.meta.patches.clone();
         let persisted = persist_revision(persist_target, bound.image, &patches, overwrite)?;
+        context.revisions.assign_name(&rev_key, name.clone());
         emit(context, json!({
             "format_version": PATCH_SET_VERSION,
-            "revision_id": stored.meta.revision_id.to_id_string(),
+            "revision_id": rev_key,
             "name": name,
             "persisted": persisted,
         }))
@@ -484,7 +526,11 @@ pub(super) fn patch_list(arguments: Value, context: &mut ToolContext<'_, '_, '_>
         .revisions
         .revisions
         .values()
-        .map(|stored| stored.meta.json(None))
+        .map(|stored| {
+            let mut obj = stored.meta.json(None);
+            obj["name"] = json!(stored.name);
+            obj
+        })
         .collect();
     let skipped: Vec<Value> = context
         .revisions

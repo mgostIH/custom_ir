@@ -313,7 +313,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 std::thread::scope(|scope| {
                     for permit in helpers {
                         // A thread the system refuses drops its permit and leaves its share to the others.
-                        if std::thread::Builder::new().spawn_scoped(scope, move || {
+                        if crate::worker_thread().spawn_scoped(scope, move || {
                             let _permit = permit;
                             work();
                         }).is_err() {

@@ -11,6 +11,27 @@ fn main() -> Result<(), ir_protocol::RuntimeError> {
     use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}};
     use ir_protocol::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, Capabilities, serve_mutable};
 
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--help" | "-h") => {
+            println!(
+                "Usage: ir-linux-adapter <program> [args...]\n\
+                 Headless Linux x86-64 ptrace IRPB v{} adapter (speaks IRPB on stdio).",
+                ir_protocol::transport::protocol::VERSION
+            );
+            return Ok(());
+        }
+        Some("--version" | "-V") => {
+            println!(
+                "ir-linux-adapter {} (IRPB v{})",
+                env!("CARGO_PKG_VERSION"),
+                ir_protocol::transport::protocol::VERSION
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let cancelled = Arc::new(AtomicBool::new(false));
     let serve = || {
         let (child, input, output) = sys::Tracee::launch(cancelled.clone())?;

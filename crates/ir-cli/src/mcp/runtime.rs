@@ -104,6 +104,9 @@ fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_
     let cap = context.cap;
     Ok(result.and_then(|value| {
         let fitted = trim_value_to_cap(value, cap)?;
+        if fitted.get("truncated").and_then(Value::as_bool) == Some(true) {
+            context.content_truncated = true;
+        }
         serde_json::to_writer(&mut context.out, &fitted)
             .and_then(|()| std::io::Write::write_all(&mut context.out, b"\n").map_err(serde_json::Error::io))
             .map_err(|e| e.to_string())
@@ -146,9 +149,14 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         }
         let backend = value.get("backend").cloned();
         let mut trimmed = false;
+        let fits_with = |v: &Value, reserve: usize| {
+            serde_json::to_vec(v).is_ok_and(|bytes| bytes.len() + reserve < context.cap)
+        };
         for key in ["gba_scope", "attestation", "address_space", "evidence_level", "code_generation", "objects", "base_sha1", "effective_sha1"] {
-            let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
-            if fits {
+            // Reserve space for `,"truncated":true` (18 bytes) once any key is dropped
+            // so the inner `truncated` flag never gets stripped back out.
+            let reserve = if trimmed { 18 } else { 0 };
+            if fits_with(&value, reserve) {
                 break;
             }
             if let Some(obj) = value.as_object_mut()
@@ -157,8 +165,10 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
                 trimmed = true;
             }
         }
-        let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
-        if !fits {
+        if trimmed && let Some(obj) = value.as_object_mut() {
+            obj.insert("truncated".into(), Value::Bool(true));
+        }
+        if !fits_with(&value, 0) {
             if let Some(id) = sid {
                 let minimal = serde_json::json!({
                     "session_id": id,
@@ -166,22 +176,12 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
                     "state": "live",
                     "truncated": true,
                 });
-                if serde_json::to_vec(&minimal).is_ok_and(|bytes| bytes.len() < context.cap) {
+                if fits_with(&minimal, 0) {
                     return Ok(minimal);
                 }
                 let _ = context.sessions.close(id);
             }
             return Err("runtime_session_start response exceeds --max-output-bytes; session closed".into());
-        }
-        if trimmed {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("truncated".into(), Value::Bool(true));
-            }
-            if !serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap)
-                && let Some(obj) = value.as_object_mut()
-            {
-                obj.remove("truncated");
-            }
         }
         Ok(value)
     })();

@@ -158,7 +158,7 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
              [--on-close detach|kill] [--allow-unverified] [--adapter PATH] [--format text|json]
 
 Probe forms: exec:SELECTOR[:arm|thumb][:break][:regs=REG,REG],
-transfer:SELECTOR[:arm|thumb][:call|jump|direct][:break][:regs=REG,REG],
+transfer:SELECTOR[:arm|thumb][:call|jump|direct][:break],
 call:SELECTOR[:arm|thumb][:break][:regs=REG,REG], and watch:ADDR_OR_SYMBOL:LEN[:r|w|rw][:break].
 (On Linux/mGBA, transfer also accepts :vptr=REG+OFF; GDB rejects :vptr= and reports watchpoints
 without WriteDelta. `diff-exec --gdb` runs a return-boundary check only, not lifted replay.)
@@ -686,7 +686,22 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     if command == "diverge" && second_args.is_none() { return Err("diverge requires --run-a and --run-b".into()); }
     if !LIVE_SUPPORTED { return Err("live runtime requires Linux x86-64".into()); }
     if !std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() { return Err("--elf requires a regular file".into()); }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let pinned_trace = trace_out
+        .as_deref()
+        .map(|out_path| {
+            let mut inputs: Vec<(&str, &Path)> = vec![("--elf", path)];
+            if let Some(idx) = index.as_deref() {
+                inputs.push(("--index", Path::new(idx)));
+            }
+            ir_core::io::prepare_outputs(
+                &[("--trace-out", Path::new(out_path), ir_core::io::WritePolicy::CreateNew)],
+                &inputs,
+            )
+            .map(|mut v| v.pop().expect("one output"))
+        })
+        .transpose()?;
+    let bytes = ir_core::io::read_file(path, ir_core::io::MAX_EXECUTABLE_BYTES)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let elf = elf::Executable::load(&bytes, None)?;
     // Selecting a live runtime subcommand is the explicit CLI opt-in.
     let target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), &bytes, None)
@@ -697,10 +712,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     match command.as_str() {
         "probe" => {
             let report = probe(image, index.as_mut(), observe, &target_args, adapter.as_deref())?;
-            if let Some(path) = trace_out {
+            if let Some(pinned) = pinned_trace {
                 let text = ir_workbench::to_ir_trace_v2_json(&report).map_err(|e| e.to_string())?;
-                let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
-                writeln!(file, "{text}").map_err(|e| e.to_string())?;
+                pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
             }
             write_probe(&report, &elf, format, out).map(|()| ExitCode::SUCCESS)
         }

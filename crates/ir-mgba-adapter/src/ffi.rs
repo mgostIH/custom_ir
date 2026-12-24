@@ -16,6 +16,10 @@ pub const MAX_WATCHES: usize = 32;
 pub const MAX_WATCH_EVENTS: usize = 256;
 pub const STEP_IRQ: u32 = 1;
 pub const STEP_SWI: u32 = 2;
+pub const STEP_POST_IRQ: u32 = 4;
+
+pub const ROM_MUT_GPIO: i32 = 1;
+pub const ROM_MUT_BYTES: i32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,7 +46,8 @@ pub struct RawWatchEvent {
     pub addr: u32,
     pub width: u32,
     pub is_write: u8,
-    pub pad: [u8; 3],
+    pub is_dma: u8,
+    pub pad: [u8; 2],
     pub old_bytes: [u8; 4],
     pub new_bytes: [u8; 4],
 }
@@ -68,7 +73,9 @@ unsafe extern "C" {
     fn mgba_shim_open_buffer(
         rom_data: *const u8,
         rom_len: usize,
-        save_path: *const c_char,
+        save_data: *const u8,
+        save_len: usize,
+        has_save: c_int,
         state_path: *const c_char,
         skip_bios: c_int,
         out: *mut *mut MgbaShim,
@@ -76,21 +83,24 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
     fn mgba_shim_close(shim: *mut MgbaShim);
+    fn mgba_shim_rom_mutated(shim: *const MgbaShim) -> c_int;
     fn mgba_shim_read_cpu(shim: *const MgbaShim, out: *mut RawCpuState);
     fn mgba_shim_write_cpu(shim: *mut MgbaShim, input: *const RawCpuState) -> c_int;
     fn mgba_shim_rom_size(shim: *const MgbaShim) -> usize;
+    fn mgba_shim_has_gpio(shim: *const MgbaShim) -> c_int;
     fn mgba_shim_read_mem(shim: *const MgbaShim, addr: u32, out: *mut u8, len: usize) -> c_int;
     fn mgba_shim_write_mem(shim: *mut MgbaShim, addr: u32, data: *const u8, len: usize) -> c_int;
     fn mgba_shim_set_keys(shim: *mut MgbaShim, keys: u32);
     fn mgba_shim_get_keys(shim: *const MgbaShim) -> u32;
     fn mgba_shim_step(shim: *mut MgbaShim, suppress_swi: c_int) -> u32;
+    fn mgba_shim_post_inst_cpu(shim: *const MgbaShim, out: *mut RawCpuState) -> c_int;
     fn mgba_shim_run_frame(shim: *mut MgbaShim);
     fn mgba_shim_is_halted(shim: *const MgbaShim) -> c_int;
     fn mgba_shim_frame_counter(shim: *const MgbaShim) -> u32;
     fn mgba_shim_state_size(shim: *const MgbaShim) -> usize;
     fn mgba_shim_save_state(shim: *mut MgbaShim, out: *mut std::ffi::c_void, len: usize) -> c_int;
     fn mgba_shim_load_state(shim: *mut MgbaShim, data: *const std::ffi::c_void, len: usize) -> c_int;
-    fn mgba_shim_savedata_clone(shim: *mut MgbaShim, out: *mut *mut u8) -> usize;
+    fn mgba_shim_savedata_clone(shim: *mut MgbaShim, out: *mut *mut u8, out_len: *mut usize) -> c_int;
     fn mgba_shim_free_savedata(ptr: *mut u8);
     fn mgba_shim_savedata_restore(shim: *mut MgbaShim, data: *const u8, len: usize) -> c_int;
     fn mgba_shim_set_watches(shim: *mut MgbaShim, specs: *const RawWatchSpec, count: usize);
@@ -126,27 +136,33 @@ impl Drop for MgbaCore {
 #[cfg(has_mgba)]
 impl MgbaCore {
     /// Open an mGBA core directly from an already-read, immutable ROM buffer
-    /// so the exact SHA-1-verified bytes are loaded without any path reopen (zero TOCTOU).
+    /// (and optional read-only save buffer copied into an emulator-owned memory VFile)
+    /// so neither ROM nor save path is reopened or mutated on disk.
     pub fn open_buffer(
         rom_data: &[u8],
-        save_path: Option<&Path>,
+        save_data: Option<&[u8]>,
         state_path: Option<&Path>,
         skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         if rom_data.is_empty() {
             return Err(RuntimeError::Trace("ROM buffer is empty".into()));
         }
-        let save_c = save_path.map(path_to_cstring).transpose()?;
         let state_c = state_path.map(path_to_cstring).transpose()?;
+        let (has_save, save_ptr, save_len) = match save_data {
+            Some(bytes) => (1, if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }, bytes.len()),
+            None => (0, std::ptr::null(), 0),
+        };
         let mut raw: *mut MgbaShim = std::ptr::null_mut();
         let mut err_buf = [0 as c_char; 512];
-        // SAFETY: `rom_data` is a live immutable slice for the call, all CString
+        // SAFETY: `rom_data` and `save_data` stay live for the call, all CString
         // pointers stay alive, and `raw`/`err_buf` match their declared sizes.
         let rc = unsafe {
             mgba_shim_open_buffer(
                 rom_data.as_ptr(),
                 rom_data.len(),
-                save_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                save_ptr,
+                save_len,
+                has_save,
                 state_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 c_int::from(skip_bios),
                 &mut raw,
@@ -227,6 +243,11 @@ impl MgbaCore {
         unsafe { mgba_shim_rom_size(self.ptr.as_ptr()) }
     }
 
+    pub fn has_gpio(&self) -> bool {
+        // SAFETY: `self.ptr` is live.
+        unsafe { mgba_shim_has_gpio(self.ptr.as_ptr()) != 0 }
+    }
+
     pub fn read_mem(&self, addr: u32, out: &mut [u8]) -> Result<(), RuntimeError> {
         if out.is_empty() {
             return Ok(());
@@ -258,6 +279,13 @@ impl MgbaCore {
     pub fn step(&mut self, suppress_swi: bool) -> u32 {
         // SAFETY: `self.ptr` is uniquely borrowed.
         unsafe { mgba_shim_step(self.ptr.as_ptr(), c_int::from(suppress_swi)) }
+    }
+
+    pub fn post_inst_cpu(&self) -> Option<RawCpuState> {
+        let mut out = RawCpuState::default();
+        // SAFETY: `self.ptr` is live and `out` is valid for writes.
+        let ok = unsafe { mgba_shim_post_inst_cpu(self.ptr.as_ptr(), &mut out) };
+        (ok != 0).then_some(out)
     }
 
     pub fn run_frame(&mut self) {
@@ -303,18 +331,27 @@ impl MgbaCore {
         if rc == 0 { Ok(()) } else { Err(RuntimeError::RemoteIo) }
     }
 
-    pub fn savedata_clone(&mut self) -> Vec<u8> {
+    pub fn rom_mutated_flags(&self) -> i32 {
+        // SAFETY: `self.ptr` is live.
+        unsafe { mgba_shim_rom_mutated(self.ptr.as_ptr()) }
+    }
+
+    pub fn savedata_clone(&mut self) -> Result<Vec<u8>, RuntimeError> {
         let mut ptr: *mut u8 = std::ptr::null_mut();
-        // SAFETY: `ptr` is valid for writes; returned pointer is freed with `mgba_shim_free_savedata`.
-        let n = unsafe { mgba_shim_savedata_clone(self.ptr.as_ptr(), &mut ptr) };
-        if n == 0 || ptr.is_null() {
-            return Vec::new();
+        let mut len: usize = 0;
+        // SAFETY: `ptr` and `len` are valid for writes; returned pointer is freed with `mgba_shim_free_savedata`.
+        let rc = unsafe { mgba_shim_savedata_clone(self.ptr.as_ptr(), &mut ptr, &mut len) };
+        if rc != 0 {
+            return Err(RuntimeError::RemoteIo);
         }
-        // SAFETY: `mgba_shim_savedata_clone` returned `n` initialized bytes owned by us.
-        let copy = unsafe { std::slice::from_raw_parts(ptr, n) }.to_vec();
+        if len == 0 || ptr.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `mgba_shim_savedata_clone` returned `len` initialized bytes owned by us.
+        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
         // SAFETY: `ptr` was allocated by mGBA's `savedataClone` and not used afterwards.
         unsafe { mgba_shim_free_savedata(ptr) };
-        copy
+        Ok(copy)
     }
 
     pub fn savedata_restore(&mut self, data: &[u8]) -> Result<(), RuntimeError> {
@@ -349,7 +386,7 @@ pub struct MgbaCore;
 impl MgbaCore {
     pub fn open_buffer(
         _rom_data: &[u8],
-        _save_path: Option<&Path>,
+        _save_data: Option<&[u8]>,
         _state_path: Option<&Path>,
         _skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
@@ -373,11 +410,13 @@ impl MgbaCore {
     pub fn read_cpu(&self) -> RawCpuState { RawCpuState::default() }
     pub fn write_cpu(&mut self, _state: &RawCpuState) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn rom_size(&self) -> usize { 0 }
+    pub fn has_gpio(&self) -> bool { false }
     pub fn read_mem(&self, _addr: u32, _out: &mut [u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn write_mem(&mut self, _addr: u32, _data: &[u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn set_keys(&mut self, _keys: u32) {}
     pub fn get_keys(&self) -> u32 { 0 }
     pub fn step(&mut self, _suppress_swi: bool) -> u32 { 0 }
+    pub fn post_inst_cpu(&self) -> Option<RawCpuState> { None }
     pub fn run_frame(&mut self) {}
     pub fn is_halted(&self) -> bool { false }
     pub fn frame_counter(&self) -> u32 { 0 }
@@ -385,7 +424,10 @@ impl MgbaCore {
     pub fn state_size(&self) -> usize { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn load_state_aligned(&mut self, _data: &[u64], _size: usize) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
-    pub fn savedata_clone(&mut self) -> Vec<u8> { Vec::new() }
+    pub fn rom_mutated_flags(&self) -> i32 { 0 }
+    #[allow(dead_code)]
+    pub fn rom_mutated(&self) -> bool { false }
+    pub fn savedata_clone(&mut self) -> Result<Vec<u8>, RuntimeError> { Ok(Vec::new()) }
     pub fn savedata_restore(&mut self, _data: &[u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn set_watches(&mut self, _specs: &[RawWatchSpec]) {}
     pub fn drain_watch_events(&mut self, _out: &mut [RawWatchEvent]) -> (usize, u32) { (0, 0) }

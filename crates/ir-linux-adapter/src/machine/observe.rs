@@ -2,11 +2,12 @@ use std::{collections::BTreeMap, env};
 
 use ir_protocol::{Bits, RegId};
 use ir_protocol::{
-    AddrSpan, Coord, Epoch, EventPayload, LoadedObject, MemoryMap, ObservedVptr, PartialState, Probe, ProbeId,
-    Projection, ProjectionFailure, RuntimeError, RuntimeEvent, TargetAddr, TransferKind, Trigger,
+    AddrSpan, AttestationReport, Coord, Epoch, EventPayload, EvidenceLevel,
+    MemoryMap, ObservedVptr, PartialState, Probe, ProbeId, Projection, ProjectionFailure,
+    RuntimeError, RuntimeEvent, TargetAddr, TransferKind, Trigger,
 };
 
-use super::{Result, Tracee, image::Image, memory::Memory, registers::Registers, watch::Hit};
+use super::{Result, Tracee, image::{DsoResolution, Image, ObjectRefresh}, memory::Memory, registers::Registers, watch::Hit};
 
 const MAX_EVENTS: usize = 8192;
 const MAX_BYTES: usize = 4 << 20;
@@ -15,6 +16,7 @@ const MAX_BYTES: usize = 4 << 20;
 pub(super) struct Mark {
     rows: usize,
     bytes: usize,
+    refreshes: usize,
 }
 
 pub(super) struct EventQueue {
@@ -22,6 +24,7 @@ pub(super) struct EventQueue {
     bytes: usize,
     limit: usize,
     occurrence: Mark,
+    pending_refreshes: Vec<ObjectRefresh>,
     pub capped: bool,
 }
 
@@ -29,21 +32,53 @@ impl EventQueue {
     pub fn new() -> Self {
         let limit = env::var("IRPB_EVENT_LIMIT").ok().and_then(|s| s.parse().ok())
             .filter(|&n| n > 0 && n < MAX_EVENTS).unwrap_or(MAX_EVENTS);
-        Self { events: Vec::new(), bytes: 0, limit, occurrence: Mark::default(), capped: false }
+        Self {
+            events: Vec::new(),
+            bytes: 0,
+            limit,
+            occurrence: Mark::default(),
+            pending_refreshes: Vec::new(),
+            capped: false,
+        }
     }
 
-    pub fn mark(&self) -> Mark { Mark { rows: self.events.len(), bytes: self.bytes } }
+    pub fn mark(&self) -> Mark {
+        Mark { rows: self.events.len(), bytes: self.bytes, refreshes: self.pending_refreshes.len() }
+    }
 
     pub fn begin(&mut self) { self.occurrence = self.mark(); }
 
     pub fn rollback(&mut self, mark: Mark) {
         self.events.truncate(mark.rows);
         self.bytes = mark.bytes;
+        self.pending_refreshes.truncate(mark.refreshes);
+    }
+
+    pub fn defer_refresh(&mut self, refresh: ObjectRefresh) {
+        self.pending_refreshes.push(refresh);
+    }
+
+    pub fn has_pending_object(&self, id: ir_protocol::ObjectId) -> bool {
+        self.pending_refreshes
+            .iter()
+            .any(|r| r.added.iter().any(|o| o.id == id))
+    }
+
+    pub fn pending_covers(&self, addr: u64) -> bool {
+        self.pending_refreshes.iter().any(|r| {
+            r.added.iter().any(|o| o.spans.iter().any(|sp| sp.contains(addr)))
+        })
+    }
+
+    pub fn commit_refreshes(&mut self, image: &mut Image) {
+        for refresh in self.pending_refreshes.drain(..) {
+            image.commit_refresh(refresh);
+        }
     }
 
     pub fn at_limit(&self) -> bool { self.limit < MAX_EVENTS && self.events.len() == self.limit }
 
-    fn push(&mut self, event: RuntimeEvent) -> Result<()> {
+    pub(super) fn push(&mut self, event: RuntimeEvent) -> Result<()> {
         let used = self.bytes + event.retained_bytes();
         if self.events.len() == self.limit || used > MAX_BYTES {
             self.capped = self.at_limit();
@@ -81,6 +116,7 @@ pub(super) struct TransferSample {
 pub(super) struct Observation<'a> {
     pub child: &'a Tracee,
     pub image: &'a mut Image,
+    pub attestation: &'a mut AttestationReport,
     pub regs: &'a mut Registers,
     pub memory: &'a mut Memory,
     pub queue: &'a mut EventQueue,
@@ -88,6 +124,16 @@ pub(super) struct Observation<'a> {
 }
 
 impl Observation<'_> {
+    fn invalidate_stale_dso(&mut self, addr: u64) {
+        self.image.evict_stale_at(addr);
+        if self.attestation.evidence_level.allows_attribution() {
+            self.attestation.evidence_level = EvidenceLevel::Unverified;
+            self.attestation.detail = Some(format!(
+                "loaded shared object mapping changed at runtime VA {addr:#x}; external attribution invalidated"
+            ));
+        }
+    }
+
     fn emit(&mut self, probe_id: ProbeId, payload: EventPayload) -> Result<()> {
         self.queue.push(RuntimeEvent { epoch: self.epoch, probe_id, payload })
     }
@@ -123,28 +169,43 @@ impl Observation<'_> {
         Ok(None)
     }
 
-    fn emit_receiver(&mut self, id: ProbeId, site: Coord, sample: ReceiverSample, staged: &[LoadedObject]) -> Result<()> {
+    fn emit_receiver(&mut self, id: ProbeId, site: Coord, sample: ReceiverSample) -> Result<()> {
         match sample {
             Ok(None) => Ok(()),
             Ok(Some(s)) => {
-                let mut refresh = None;
-                if let ObservedVptr::External(addr) = s.vptr
-                    && ir_protocol::resolve_loaded_object(staged, addr).is_none()
-                {
-                    refresh = self.image.discover_for(self.child, addr);
-                    if let Some(pending) = &refresh {
-                        for object in &pending.added {
-                            self.emit(id, EventPayload::ObjectMapped { object: object.clone() })?;
+                let mut check_addrs = [None, None];
+                if let ObservedVptr::External(addr) = s.vptr {
+                    check_addrs[0] = Some(addr);
+                }
+                if !self.image.contract.placement.contains_runtime_addr(s.addr) {
+                    check_addrs[1] = Some(s.addr);
+                }
+                for addr in check_addrs.into_iter().flatten() {
+                    if !self.queue.pending_covers(addr) {
+                        let maps = self.memory.mappings(self.child)?;
+                        match self.image.verify_or_discover_for(self.child, maps, addr) {
+                            DsoResolution::MainOrUnchanged => {}
+                            DsoResolution::StaleReplacement { addr } => {
+                                self.invalidate_stale_dso(addr);
+                            }
+                            DsoResolution::Refresh(pending) => {
+                                let new_objects: Vec<_> = pending
+                                    .added
+                                    .iter()
+                                    .filter(|o| !self.queue.has_pending_object(o.id))
+                                    .cloned()
+                                    .collect();
+                                for object in new_objects {
+                                    self.emit(id, EventPayload::ObjectMapped { object })?;
+                                }
+                                self.queue.defer_refresh(pending);
+                            }
                         }
                     }
                 }
                 self.emit(id, EventPayload::VptrSample {
                     site, receiver_addr: s.addr, vptr: s.vptr, vptr_offset: s.offset, vptr_at_load: false, owner: None,
-                })?;
-                if let Some(pending) = refresh {
-                    self.image.commit_refresh(pending);
-                }
-                Ok(())
+                })
             }
             Err(failure) => self.emit(id, EventPayload::ProjectionOmitted { location: site.into(), failure }),
         }
@@ -183,7 +244,7 @@ impl Observation<'_> {
         let regs = self.regs(probe)?;
         self.emit(probe.id, EventPayload::Hit { coord, regs })?;
         let receiver = self.receiver(probe);
-        self.emit_receiver(probe.id, coord, receiver, &[])?;
+        self.emit_receiver(probe.id, coord, receiver)?;
         self.slices(probe, coord.into())
     }
 
@@ -194,13 +255,27 @@ impl Observation<'_> {
 
     pub fn transfer(&mut self, probe: &Probe, sample: TransferSample, dst: TargetAddr) -> Result<()> {
         let TransferSample { id, site, kind, regs, receiver } = sample;
-        let refresh = match dst {
-            TargetAddr::External { addr, .. } => self.image.discover_for(self.child, addr),
-            TargetAddr::Module(_) => None,
-        };
-        if let Some(pending) = &refresh {
-            for object in &pending.added {
-                self.emit(id, EventPayload::ObjectMapped { object: object.clone() })?;
+        if let TargetAddr::External { addr, .. } = dst
+            && !self.queue.pending_covers(addr)
+        {
+            let maps = self.memory.mappings(self.child)?;
+            match self.image.verify_or_discover_for(self.child, maps, addr) {
+                DsoResolution::MainOrUnchanged => {}
+                DsoResolution::StaleReplacement { addr } => {
+                    self.invalidate_stale_dso(addr);
+                }
+                DsoResolution::Refresh(pending) => {
+                    let new_objects: Vec<_> = pending
+                        .added
+                        .iter()
+                        .filter(|o| !self.queue.has_pending_object(o.id))
+                        .cloned()
+                        .collect();
+                    for object in new_objects {
+                        self.emit(id, EventPayload::ObjectMapped { object })?;
+                    }
+                    self.queue.defer_refresh(pending);
+                }
             }
         }
         let call = matches!(probe.trigger, Trigger::CallBoundary(_));
@@ -215,20 +290,10 @@ impl Observation<'_> {
             let regs = regs.into_iter().map(|(id, bits)| (id, bits.low_u64())).collect();
             self.emit(id, EventPayload::CallSample { site, callee: dst, regs, return_reg: None, owner: None })?;
         } else if !regs.is_empty() {
-            let staged = refresh.as_ref().map_or(&[][..], |r| r.added.as_slice());
-            self.emit_receiver(id, site, receiver, staged)?;
-            self.emit(id, EventPayload::RegCapture { location: site.into(), regs })?;
-            if let Some(pending) = refresh {
-                self.image.commit_refresh(pending);
-            }
-            return Ok(());
+            self.emit_receiver(id, site, receiver)?;
+            return self.emit(id, EventPayload::RegCapture { location: site.into(), regs });
         }
-        let staged = refresh.as_ref().map_or(&[][..], |r| r.added.as_slice());
-        self.emit_receiver(id, site, receiver, staged)?;
-        if let Some(pending) = refresh {
-            self.image.commit_refresh(pending);
-        }
-        Ok(())
+        self.emit_receiver(id, site, receiver)
     }
 
     pub fn watch(&mut self, probe: &Probe, hit: Hit, location: TargetAddr) -> Result<()> {

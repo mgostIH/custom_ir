@@ -191,6 +191,53 @@ pub fn find_divergence(a: &Recording, b: &Recording) -> Comparison {
     if a.contract.verify_identity(&b.contract).is_err() || a.contract.placement.static_base != b.contract.placement.static_base {
         return terminal(DivergenceKind::ImageIdentity);
     }
+    // Never certify object-normalized external equality when either recording's
+    // attribution was invalidated (for example after a `dlclose`/`dlopen`
+    // replacement at the same VA).
+    let has_objects_or_external = |rec: &Recording| {
+        let mut live_objs: Vec<&LoadedObject> = rec.objects.iter().collect();
+        let mut has_ext = matches!(rec.stop.reason, StopReason::Returned(TargetAddr::External { .. }));
+        for e in &rec.events {
+            match &e.payload {
+                EventPayload::ObjectMapped { object } => {
+                    live_objs.push(object);
+                }
+                EventPayload::Transfer { dst: TargetAddr::External { .. }, .. }
+                | EventPayload::Transfer { vptr: Some(ObservedVptr::External(_)), .. }
+                | EventPayload::CallSample { callee: TargetAddr::External { .. }, .. }
+                | EventPayload::VptrSample { vptr: ObservedVptr::External(_), .. }
+                | EventPayload::Stop { reason: StopReason::Returned(TargetAddr::External { .. }), .. } => {
+                    has_ext = true;
+                }
+                EventPayload::VptrSample { receiver_addr, .. } => {
+                    if !rec.contract.placement.contains_runtime_addr(*receiver_addr)
+                        && live_objs.iter().any(|o| o.spans.iter().any(|sp| sp.contains(*receiver_addr)))
+                    {
+                        has_ext = true;
+                    }
+                }
+                EventPayload::Hit { .. }
+                | EventPayload::RegCapture { .. }
+                | EventPayload::Transfer { .. }
+                | EventPayload::MemAccess { .. }
+                | EventPayload::WatchHit { .. }
+                | EventPayload::CallSample { .. }
+                | EventPayload::Snapshot { .. }
+                | EventPayload::Stop { .. }
+                | EventPayload::ProjectionOmitted { .. } => {}
+            }
+        }
+        (!live_objs.is_empty(), has_ext)
+    };
+    let (objs_a, ext_a) = has_objects_or_external(a);
+    let (objs_b, ext_b) = has_objects_or_external(b);
+    if (objs_a || objs_b)
+        && (ext_a || ext_b)
+        && (!a.attestation.evidence_level.allows_attribution()
+            || !b.attestation.evidence_level.allows_attribution())
+    {
+        return terminal(DivergenceKind::ImageIdentity);
+    }
     let (pa, pb) = (&a.contract.placement, &b.contract.placement);
     if let Some(d) = compare_events_with_objects(pa, &a.objects, &a.events, pb, &b.objects, &b.events) {
         if d.kind == DivergenceKind::MissingInA && let Completeness::Truncated(reason) = a.completeness { return Comparison::Inconclusive(reason); }

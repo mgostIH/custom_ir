@@ -135,6 +135,47 @@ match unless --allow-sha1-mismatch is set.
 
 Queries and filters:";
 
+/// Return true iff a subcommand parser rejected `--help` or `-h` itself as an
+/// unrecognized option (meaning every preceding flag was valid and `--help` was
+/// neither a flag value nor positioned after `--`).
+pub(crate) fn is_help_option_error(error: &str) -> bool {
+    let first = error.lines().next().unwrap_or("");
+    // Strip trailing "; try ..." advice so `"unknown option \"--bogus\"; try --help"`
+    // is NEVER mistaken for a help request.
+    let head = first.split(';').next().unwrap_or(first).trim();
+    matches!(
+        head,
+        "unknown option --help"
+            | "unknown option -h"
+            | "unknown option \"--help\""
+            | "unknown option \"-h\""
+            | "unknown audit option --help"
+            | "unknown audit option -h"
+            | "unknown why option --help"
+            | "unknown why option -h"
+            | "unknown or repeated trace-audit option --help"
+            | "unknown or repeated trace-audit option -h"
+            | "unknown or repeated trace-diff option --help"
+            | "unknown or repeated trace-diff option -h"
+            | "unexpected challenge argument \"--help\""
+            | "unexpected challenge argument \"-h\""
+    ) || (head.starts_with("unknown overlay command or option ")
+        && (head.ends_with(" --help") || head.ends_with(" -h")))
+        || (head.starts_with("unknown workspace ")
+            && (head.ends_with(" argument \"--help\"") || head.ends_with(" argument \"-h\"")))
+}
+
+fn version() -> ExitCode {
+    let text = format!(
+        "custom-ir {} (IRPB v{}, schema V{}, qidx v{})\n",
+        env!("CARGO_PKG_VERSION"),
+        ir_protocol::transport::protocol::VERSION,
+        ir_index::CURRENT_SCHEMA_VERSION,
+        ir_index::QIDX_VERSION,
+    );
+    finish("version", stdout(|out| out.write_all(text.as_bytes()).map_err(|e| e.to_string())))
+}
+
 /// Run the CLI on `args` (without the program name). Exit status: 0 on success;
 /// 1 on an error or (for `opt`/`verify`/`check`) a counterexample; 2 on a `verify`/`check`
 /// error, and for `check` an unknown query.
@@ -142,63 +183,66 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let command = args.next();
     let rest: Vec<OsString> = args.collect();
+    let first_is_help = rest.first().is_some_and(|arg| arg == "--help" || arg == "-h");
     match command.as_ref().map(|c| (c.to_str(), c)) {
         None | Some((Some("help" | "--help" | "-h"), _)) => help(rest.first()),
+        Some((Some("--version" | "-V"), _)) => version(),
         Some((Some("inspect"), _)) => finish("inspect", strings(rest).and_then(|args| stdout(|out| inspect::run_to(args.into_iter(), out)))),
-        Some((Some("elf" | "pe"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("elf" | "pe"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some(command @ ("elf" | "pe")), _)) => finish_code(command, 2, strings(rest).and_then(|args| {
             stdout(|out| inspect::run_to(std::iter::once(format!("--{command}")).chain(args), out))
         })),
-        Some((Some("query"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
+        Some((Some("query"), _)) if first_is_help => {
             help(Some(&OsString::from("query")))
         }
         Some((Some("query"), _)) => {
             finish("query", strings(rest).and_then(|args| stdout(|out| query::run(args, io::stdin().lock(), out))))
         }
-        Some((Some("audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("audit"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("audit"), _)) => finish("audit", strings(rest).and_then(|args| stdout(|out| audit::run(args, out)))),
-        Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("read-bytes"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
-        Some((Some("disasm"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("disasm"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("disasm"), _)) => finish("disasm", strings(rest).and_then(|args| stdout(|out| disasm::run(args, out)))),
-        Some((Some("search-image"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("search-image"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("search-image"), _)) => finish("search-image", strings(rest).and_then(|args| stdout(|out| search_image::run(args, out)))),
-        Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("eval"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("eval"), _)) => finish("eval", strings(rest).and_then(|args| stdout(|out| eval::run(args, out)))),
-        Some((Some("opt"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("opt"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("opt"), _)) => {
             let result = strings(rest).and_then(|args|
                 CliOutput::run_to_verdict(io::stdout().lock(), |out| opt::run(args, out)));
             finish("opt", result.and_then(opt::Outcome::into_result))
         }
-        Some((Some("trace-diff"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("trace-diff"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("trace-diff"), _)) => finish("trace-diff", strings(rest).and_then(|args| stdout(|out| trace_diff::run(args, out)))),
-        Some((Some("trace"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("trace"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("trace"), _)) => finish("trace", strings(rest).and_then(|args| stdout(|out| trace_import::run(args, out)))),
-        Some((Some("runtime"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("runtime"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("runtime"), _)) => match strings(rest).and_then(|args| {
             CliOutput::run_to_verdict(io::stdout().lock(), |out| runtime::run(args, out))
         }) {
             Ok(code) => code,
+            Err(error) if is_help_option_error(&error) => help(command.as_ref()),
             Err(error) => {
                 eprintln!("custom-ir runtime: {error}");
                 ExitCode::from(2)
             }
         },
-        Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("trace-audit"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(error) => finish("trace-audit", Err(error)),
         },
-        Some((Some("diff"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => {
+        Some((Some("diff"), _)) if first_is_help => {
             help(Some(&OsString::from("diff")))
         }
         Some((Some("diff"), _)) => finish("diff", stdout(|out| diff::run(&rest, out))),
-        Some((Some("scorecard"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("scorecard"), _)) if first_is_help => help(command.as_ref()),
         Some((Some("scorecard"), _)) => finish("scorecard", stdout(|out| scorecard::run(&rest, out))),
-        Some((Some("mcp"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("mcp"), _)) if first_is_help => help(command.as_ref()),
         Some((Some("mcp"), _)) => {
             finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
         }
@@ -216,16 +260,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             // The exit status is the verdict: a reader that closes stdout early
             // must not turn a counterexample or an error into success.
             match CliOutput::run_to_verdict(io::stdout().lock(), |out| verify::run_to(&args, out)) {
+                Err(error) if is_help_option_error(&error) => help(command.as_ref()),
                 Err(error) => verify_failed(&error),
                 Ok(verify::Outcome::Success) => ExitCode::SUCCESS,
                 Ok(verify::Outcome::Counterexample) => ExitCode::from(1),
                 Ok(verify::Outcome::NotProved) => ExitCode::from(2),
             }
         }
-        Some((Some("compare"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("compare"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("compare"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| compare::cli(args, out))) {
             Ok(code) => ExitCode::from(code),
+            Err(error) if is_help_option_error(&error) => help(command.as_ref()),
             Err(error) => {
                 eprintln!("custom-ir compare: {error}");
                 ExitCode::from(2)
@@ -234,6 +280,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("proof"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| proof::run_to(&args, out))) {
             Ok(code) => ExitCode::from(code),
+            Err(error) if is_help_option_error(&error) => help(command.as_ref()),
             Err(error) => {
                 eprintln!("custom-ir proof: {error}");
                 ExitCode::from(2)
@@ -245,25 +292,27 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 Err(error) => return check_failed(&error),
             };
             match CliOutput::run_to_verdict(io::stdout().lock(), |out| check::run_to(&args, out)) {
+                Err(error) if is_help_option_error(&error) => help(command.as_ref()),
                 Err(error) => check_failed(&error),
                 Ok(check::Outcome::Holds) => ExitCode::SUCCESS,
                 Ok(check::Outcome::Refuted) => ExitCode::from(1),
                 Ok(check::Outcome::Unknown) => ExitCode::from(2),
             }
         }
-        Some((Some("challenge" | "why"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("challenge" | "why"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("challenge"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| challenge::run(args, out))) {
             Ok(check::Outcome::Holds) => ExitCode::SUCCESS,
             Ok(check::Outcome::Refuted) => ExitCode::from(1),
             Ok(check::Outcome::Unknown) => ExitCode::from(2),
+            Err(error) if is_help_option_error(&error) => help(command.as_ref()),
             Err(error) => {
                 eprintln!("custom-ir challenge: {error}");
                 ExitCode::from(2)
             }
         },
         Some((Some("why"), _)) => finish("why", strings(rest).and_then(|args| stdout(|out| why::run(args, out)))),
-        Some((Some("learn"), _)) if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("learn"), _)) if first_is_help => help(command.as_ref()),
         Some((Some("learn"), _)) => finish("learn", stdout(|out| learn::run(&rest, out))),
         Some((_, other)) => finish("", Err(format!("unknown command {other:?}\n\n{USAGE}"))),
     }
@@ -356,6 +405,9 @@ fn finish(command: &str, result: Result<(), String>) -> ExitCode {
 fn finish_code(command: &str, err_code: u8, result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if !command.is_empty() && command != "help" && is_help_option_error(&error) => {
+            help(Some(&OsString::from(command)))
+        }
         Err(error) => {
             let prefix = if command.is_empty() { String::new() } else { format!(" {command}") };
             eprintln!("custom-ir{prefix}: {error}");
