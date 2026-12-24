@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use arch_common::{image_sha1, registers::gba::THUMB};
+use arch_common::image_sha1;
 use ir_image::{AdmissionPolicy, ImageSource, PatchEdit, PatchSet, PlacementRequest, admit, hex_digest};
 use ir_workbench::workspace::patches::{PatchSetFile, write_patch_file};
 use serde_json::Value;
@@ -176,7 +176,6 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
     assert!(gba_cmp_doc["contract"]["registers"].as_array().expect("regs").iter().any(|r| r == 4), "AAPCS callee-saved r4 expected: {gba_cmp_doc}");
     assert_eq!(file_sha1(&gba_rom_p), gba_rom_sha);
     assert_eq!(file_sha1(&gba_elf_p), gba_elf_sha);
-    let _ = THUMB;
 
     // --- 4. N64 (MIPS O32 big-endian; compare cleanly refuses) ---
     let mut n64_bytes = vec![0u8; 0x2000];
@@ -209,6 +208,18 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
 
     let n64_cmp = cli(&["compare", "--base-vs-patch", "--n64", pstr(&n64_p), "--patch", pstr(&n64_patch), "--entry", "0xffffffff80000400"]);
     assert!(!n64_cmp.status.success(), "compare --base-vs-patch must cleanly refuse N64");
+    let n64_cmp_err = String::from_utf8_lossy(&n64_cmp.stderr);
+    assert!(
+        !n64_cmp_err.contains("panicked at") && !n64_cmp_err.is_empty(),
+        "unexpected N64 compare refusal stderr: {n64_cmp_err:?}"
+    );
+    assert!(
+        n64_cmp_err.to_ascii_lowercase().contains("n64")
+            || n64_cmp_err.to_ascii_lowercase().contains("o32")
+            || n64_cmp_err.to_ascii_lowercase().contains("unsupported")
+            || n64_cmp_err.to_ascii_lowercase().contains("requires"),
+        "expected clean N64 refusal message, got: {n64_cmp_err:?}"
+    );
     assert_eq!(file_sha1(&n64_p), n64_orig_sha);
 }
 
@@ -293,7 +304,7 @@ fn real_binary_patch_matrix_env_gated() {
             let elf_before = file_sha1(&elf_p);
             let rom = fs::read(&rom_p).expect("read rom");
             let elf = fs::read(&elf_p).expect("read elf");
-            let base = admit(ImageSource::Gba { rom: &rom, symbols: Some(&elf) }, PlacementRequest::default(), AdmissionPolicy::AllowRawCartridge).expect("admit emerald");
+            let base = admit(ImageSource::Gba { rom: &rom, symbols: Some(&elf) }, PlacementRequest::default(), AdmissionPolicy::RequireMatchedCartridge).expect("admit emerald");
             let (&addr, _) = base
                 .symbols()
                 .functions()

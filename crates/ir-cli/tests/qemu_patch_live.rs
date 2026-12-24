@@ -155,17 +155,19 @@ fn spawn_qemu_listening(bin: &Path) -> (ChildGuard, u16) {
     let mut last_err = String::new();
     for _ in 0..5 {
         let port = free_port();
-        let mut child = Command::new("/usr/bin/qemu-x86_64")
-            .args(["-g", &port.to_string()])
-            .arg(bin)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn qemu-x86_64");
-        let pid = child.id();
+        let mut guard = ChildGuard(
+            Command::new("/usr/bin/qemu-x86_64")
+                .args(["-g", &port.to_string()])
+                .arg(bin)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn qemu-x86_64"),
+        );
+        let pid = guard.0.id();
         let deadline = Instant::now() + Duration::from_secs(5);
         let ready = loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = guard.0.try_wait() {
                 last_err = format!("qemu-x86_64 exited early ({status}) on port {port}");
                 break false;
             }
@@ -183,10 +185,9 @@ fn spawn_qemu_listening(bin: &Path) -> (ChildGuard, u16) {
             thread::sleep(Duration::from_millis(10));
         };
         if ready {
-            return (ChildGuard(child), port);
+            return (guard, port);
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(guard);
     }
     panic!("failed starting qemu-x86_64 with owned GDB listener: {last_err}");
 }

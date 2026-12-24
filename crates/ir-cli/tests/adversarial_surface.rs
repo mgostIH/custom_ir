@@ -6,7 +6,20 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_custom-ir"))
 }
 
-fn assert_clean_failure(mut cmd: Command, label: &str) {
+fn assert_clean_failure(cmd: Command, label: &str) {
+    let _ = assert_clean_failure_output(cmd, label);
+}
+
+fn assert_clean_failure_containing(cmd: Command, label: &str, needles: &[&str]) {
+    let stderr = assert_clean_failure_output(cmd, label);
+    let lower = stderr.to_ascii_lowercase();
+    assert!(
+        needles.iter().any(|n| lower.contains(&n.to_ascii_lowercase())),
+        "{label}: expected stderr to contain one of {needles:?}, got: {stderr:?}"
+    );
+}
+
+fn assert_clean_failure_output(mut cmd: Command, label: &str) -> String {
     let out = cmd.output().expect("spawn custom-ir");
     let code = out.status.code().expect("terminated normally (no signal/abort)");
     assert!(
@@ -15,8 +28,9 @@ fn assert_clean_failure(mut cmd: Command, label: &str) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(!stderr.contains("panicked at"), "{label}: panic leaked: {stderr}");
+    stderr
 }
 
 #[test]
@@ -107,38 +121,43 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
     // 1. Truncated, non-UTF8, oversized, and wrong-base PatchSet JSON files.
     let trunc_patch = dir.join("trunc.json");
     std::fs::write(&trunc_patch, br#"{"format_version":1,"base_sha1":"#).expect("write");
-    assert_clean_failure(
+    assert_clean_failure_containing(
         { let mut c = bin(); c.args(["patch", "verify", "--file"]).arg(&trunc_patch).arg("--elf").arg(&valid_elf); c },
         "truncated patch json",
+        &["eof", "json", "parse"],
     );
 
     let non_utf8_patch = dir.join("nonutf8.json");
     std::fs::write(&non_utf8_patch, b"\xff\xfe\xfd\x00{").expect("write");
-    assert_clean_failure(
+    assert_clean_failure_containing(
         { let mut c = bin(); c.args(["patch", "show", "--file"]).arg(&non_utf8_patch); c },
         "non-utf8 patch json",
+        &["utf-8", "utf8", "json", "expected"],
     );
 
     let big_patch = dir.join("oversized.json");
     std::fs::write(&big_patch, vec![b' '; (2 << 20) + 16]).expect("write");
-    assert_clean_failure(
+    assert_clean_failure_containing(
         { let mut c = bin(); c.args(["patch", "show", "--file"]).arg(&big_patch); c },
         "oversized patch json",
+        &["exceeds", "too large", "limit", "bytes"],
     );
 
     let wrong_base_patch = dir.join("wrong_base.json");
     let fake_sha = "f".repeat(40);
     let zero_rev = "0".repeat(64);
+    let target_tag = ir_workbench::workspace::patches::format_target_tag(arch_common::MachineTarget::X86_SYSV);
     std::fs::write(
         &wrong_base_patch,
         format!(
-            r#"{{"format_version":1,"base_sha1":"{fake_sha}","target":"x86_64:sysv","static_base":"0x0","revision_id":"{zero_rev}","edits":[]}}"#
+            r#"{{"format_version":1,"base_sha1":"{fake_sha}","target":"{target_tag}","static_base":"0x0","revision_id":"{zero_rev}","edits":[]}}"#
         ),
     )
     .expect("write");
-    assert_clean_failure(
+    assert_clean_failure_containing(
         { let mut c = bin(); c.args(["patch", "verify", "--file"]).arg(&wrong_base_patch).arg("--elf").arg(&valid_elf); c },
         "wrong-base patch json",
+        &["base_sha1", "sha1", "mismatch", "does not match"],
     );
 
     // 2. Duplicate overlapping edit inside PatchSet JSON.
@@ -147,13 +166,14 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
     std::fs::write(
         &dup_patch,
         format!(
-            r#"{{"format_version":1,"base_sha1":"{elf_sha}","target":"x86_64:sysv","static_base":"0x0","revision_id":"{zero_rev}","edits":[{{"addr":"0x401000","original_hex":"90","replacement_hex":"90"}},{{"addr":"0x401000","original_hex":"90","replacement_hex":"cc"}}]}}"#
+            r#"{{"format_version":1,"base_sha1":"{elf_sha}","target":"{target_tag}","static_base":"0x0","revision_id":"{zero_rev}","edits":[{{"addr":"0x401000","original_hex":"90","replacement_hex":"91"}},{{"addr":"0x401000","original_hex":"90","replacement_hex":"cc"}}]}}"#
         ),
     )
     .expect("write");
-    assert_clean_failure(
+    assert_clean_failure_containing(
         { let mut c = bin(); c.args(["patch", "verify", "--file"]).arg(&dup_patch).arg("--elf").arg(&valid_elf); c },
         "duplicate overlapping patch edit",
+        &["overlap"],
     );
 
     // 3. Symlink PatchSet JSON refused.
@@ -161,18 +181,20 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
     {
         let link_patch = dir.join("link.json");
         std::os::unix::fs::symlink(&wrong_base_patch, &link_patch).expect("symlink");
-        assert_clean_failure(
+        assert_clean_failure_containing(
             { let mut c = bin(); c.args(["patch", "show", "--file"]).arg(&link_patch); c },
             "symlink patch json",
+            &["symlink", "link", "regular file"],
         );
     }
 
-    // 4. Corrupt, truncated, and non-UTF8 Overlay v2 files.
+    // 4. Corrupt, truncated, and non-UTF8 Overlay v2 files (overlay search reads and parses).
     let bad_ov = dir.join("bad_overlay.json");
     std::fs::write(&bad_ov, b"\x80\x81{corrupt overlay").expect("write");
-    assert_clean_failure(
-        { let mut c = bin(); c.args(["overlay", "show", "--overlay"]).arg(&bad_ov); c },
+    assert_clean_failure_containing(
+        { let mut c = bin(); c.args(["overlay", "search", "--overlay"]).arg(&bad_ov); c },
         "corrupt non-utf8 overlay",
+        &["utf-8", "utf8", "json", "parse", "expected"],
     );
     let wrong_ver_ov = dir.join("wrong_ver_overlay.json");
     std::fs::write(
@@ -180,9 +202,10 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
         format!(r#"{{"overlay_version":999,"revision":0,"image_sha1":"{elf_sha}"}}"#),
     )
     .expect("write");
-    assert_clean_failure(
-        { let mut c = bin(); c.args(["overlay", "show", "--overlay"]).arg(&wrong_ver_ov); c },
+    assert_clean_failure_containing(
+        { let mut c = bin(); c.args(["overlay", "search", "--overlay"]).arg(&wrong_ver_ov); c },
         "wrong overlay version",
+        &["version", "999", "unsupported"],
     );
 
     let _ = std::fs::remove_dir_all(&dir);

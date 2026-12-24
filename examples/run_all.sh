@@ -409,11 +409,12 @@ for _ in range(5):
 assert qemu is not None, "failed starting qemu-x86_64 with owned GDB port"
 
 env = {**os.environ, "CUSTOM_IR_GDB_ADAPTER": gdb_adapter}
-mcp = subprocess.Popen(
-    [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
-)
+mcp = None
 try:
+    mcp = subprocess.Popen(
+        [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+    )
     def call(cid, name, args, expect_err=False):
         mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
         mcp.stdin.flush()
@@ -457,12 +458,14 @@ try:
     closed = call(12, "runtime_session_close", {"session_id": sid})
     assert closed["metadata"] is None, closed
 finally:
-    mcp.stdin.close()
-    try:
-        mcp.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        mcp.kill()
-        mcp.wait()
+    if mcp is not None:
+        if mcp.stdin is not None:
+            mcp.stdin.close()
+        try:
+            mcp.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            mcp.kill()
+            mcp.wait()
     qemu.kill()
     qemu.wait()
 

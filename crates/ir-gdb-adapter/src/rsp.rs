@@ -1166,6 +1166,7 @@ mod tests {
 
     #[test]
     fn rle_and_stop_reply_adversarial_edge_cases() {
+        assert!(expand_rle(b"*").is_err(), "leading RLE '*'");
         assert!(expand_rle(b"0*").is_err(), "truncated RLE");
         assert!(expand_rle(&[b'0', b'*', 31]).is_err(), "count byte below 32");
         assert!(expand_rle(&[b'0', b'*', 127]).is_err(), "count byte above 126");

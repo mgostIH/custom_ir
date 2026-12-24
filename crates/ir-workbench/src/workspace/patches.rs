@@ -300,7 +300,7 @@ impl PatchSetFile {
     }
 }
 
-fn open_regular_nofollow(path: &Path) -> Result<File, String> {
+fn open_regular_nofollow(path: &Path, label: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
@@ -308,13 +308,13 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0o400000 | 0o4000);
     }
-    let file = opts.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = opts.open(path).map_err(|e| format!("{}: {e}", label.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", label.display()))?;
     if !meta.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
+        return Err(format!("{}: not a regular file", label.display()));
     }
     if meta.len() > MAX_PATCH_FILE_BYTES {
-        return Err(format!("{}: exceeds {MAX_PATCH_FILE_BYTES} bytes", path.display()));
+        return Err(format!("{}: exceeds {MAX_PATCH_FILE_BYTES} bytes", label.display()));
     }
     Ok(file)
 }
@@ -614,7 +614,7 @@ pub fn with_patch_file_lock<T>(path: &Path, f: impl FnOnce(&PatchFileLock) -> Re
 }
 
 fn read_patch_from_path(path: &Path, label: &Path) -> Result<PatchSetFile, String> {
-    let mut file = open_regular_nofollow(path).map_err(|_| format!("{}: refusing non-regular/symlink or unreadable patch file", label.display()))?;
+    let mut file = open_regular_nofollow(path, label)?;
     let mut buf = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_PATCH_FILE_BYTES + 1)

@@ -422,15 +422,16 @@ fn emerald_headless_irpb_scheduled_keys_and_rom_immutability() {
         if let Some(k) = keys {
             cmd.args(["--keys", k]);
         }
-        let mut child = cmd
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn ir-mgba-adapter");
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        let stdin = BufWriter::new(child.stdin.take().expect("stdin"));
         let mut child_guard = ChildGuard::new(child);
+        let child_ref = child_guard.0.as_mut().expect("child");
+        let stdout = BufReader::new(child_ref.stdout.take().expect("stdout"));
+        let stdin = BufWriter::new(child_ref.stdin.take().expect("stdin"));
         let contract = ImageContract {
             target: MachineTarget::GBA,
             sha1: ImageDigest(rom_sha1),
