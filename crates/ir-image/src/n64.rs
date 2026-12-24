@@ -32,6 +32,7 @@ impl fmt::Display for ByteOrder {
     }
 }
 
+#[derive(Clone)]
 pub struct Image {
     pub order: ByteOrder,
     pub sha1: [u8; 20],
@@ -155,6 +156,19 @@ impl Image {
     pub fn file_offset_of(&self, addr: StaticVa) -> Option<FileOffset> {
         let span = ByteSpan::new(StaticVa(self.kernel.start), self.kernel.end - self.kernel.start).ok()?;
         static_to_file(span, FileOffset(BOOT_START as u64), addr)
+    }
+
+    pub(crate) fn clone_with_patches(&self, edits: &[(u64, &[u8])]) -> Self {
+        let mut cloned = self.clone();
+        for &(addr, bytes) in edits {
+            let off = cloned
+                .file_offset_of(StaticVa(addr))
+                .expect("validated N64 patch edit offset")
+                .get() as usize;
+            cloned.normalized[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        cloned.sha1 = arch_common::image_sha1(&cloned.normalized);
+        cloned
     }
 
     pub fn decode(&self, address: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {

@@ -75,7 +75,7 @@ pub enum ImportName {
 }
 
 /// One eager import, including its guest IAT slot and synthetic binding.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Import {
     pub dll: String,
     pub name: ImportName,
@@ -83,20 +83,21 @@ pub struct Import {
     pub address: u64,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportTarget {
     Address(u64),
     Forwarder(String),
 }
 
 /// One export name (or an ordinal-only export), including data and forwarders.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Export {
     pub name: Option<String>,
     pub ordinal: u32,
     pub target: ExportTarget,
 }
 
+#[derive(Clone)]
 struct Section {
     name: [u8; 8],
     start: Rva,
@@ -160,6 +161,8 @@ pub struct Executable {
     dir64_rvas: Vec<Rva>,
     config_slots: usize,
     pub guard_dispatch: Option<u64>,
+    /// Structural header/directory/relocation spans (guest VAs) refused by `ImageRevision` patching.
+    structural_spans: Vec<(u64, u64, &'static str)>,
 }
 
 
@@ -203,6 +206,7 @@ impl Executable {
             guard_dispatch: None,
             decoded_code: Default::default(),
             initial_data: Vec::new(),
+            structural_spans: Vec::new(),
         };
         let mut dirs = [None; 16];
         let mut directory_spans = BTreeMap::new();
@@ -251,6 +255,37 @@ impl Executable {
             image.base = base.unwrap_or(preferred);
         }
         image.apply_fixups(preferred, &fixups);
+        let headers_size = u32_at(opt, 60);
+        if headers_size > 0 {
+            image.structural_spans.push((
+                image.base,
+                image.base.saturating_add(u64::from(headers_size)),
+                "PE header/section table",
+            ));
+        }
+        for (i, dir) in dirs.iter().enumerate() {
+            if let Some((start, end)) = dir {
+                let region = match i {
+                    EXPORT => "PE export directory",
+                    IMPORT => "PE import directory",
+                    EXCEPTION => "PE exception (.pdata) directory",
+                    RELOC => "PE base-relocation directory",
+                    TLS => "PE TLS directory",
+                    CONFIG => "PE load-config directory",
+                    IAT => "PE IAT directory",
+                    _ => "PE data directory",
+                };
+                image.structural_spans.push((
+                    image.base.saturating_add(u64::from(start.0)),
+                    image.base.saturating_add(u64::from(end.0)),
+                    region,
+                ));
+            }
+        }
+        for &rva in fixups.keys() {
+            let va = image.base.saturating_add(u64::from(rva.0));
+            image.structural_spans.push((va, va.saturating_add(8), "PE DIR64 relocation slot"));
+        }
         image.finish(&dirs, rva_at(opt, 16), fixups, image_size, image.base != preferred)?;
         if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
@@ -500,6 +535,71 @@ impl Executable {
         out
     }
 
+    pub(crate) fn file_backed_mappings(&self) -> Vec<crate::ImageMapping> {
+        self.sections
+            .iter()
+            .filter(|s| s.backed > 0)
+            .map(|s| crate::ImageMapping {
+                guest: at(self.base, s.start),
+                file_offset: u64::from(s.offset),
+                len: u64::from(s.backed),
+            })
+            .collect()
+    }
+
+    pub(crate) fn structural_region(&self, addr: u64, len: u64) -> Option<&'static str> {
+        let Some(end) = addr.checked_add(len) else {
+            return Some("address overflow");
+        };
+        self.structural_spans
+            .iter()
+            .find(|&&(lo, hi, _)| addr < hi && lo < end)
+            .map(|&(_, _, region)| region)
+    }
+
+    pub(crate) fn overlaps_synthetic_import(&self, addr: u64, len: u64) -> bool {
+        let Ok(len) = usize::try_from(len) else {
+            return true;
+        };
+        self.overlaps_import_slot(addr, len)
+    }
+
+    pub(crate) fn clone_with_patches(&self, edits: &[(u64, &[u8])], effective_digest: String) -> Self {
+        let mut sections = self.sections.clone();
+        for &(addr, bytes) in edits {
+            let rva = va_to_rva(self.base, VAddr(addr)).expect("validated PE patch edit RVA");
+            let idx = sections.partition_point(|s| s.start <= rva) - 1;
+            let section = &mut sections[idx];
+            let off = (rva - section.start) as usize;
+            section.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        Self {
+            digest: effective_digest,
+            base: self.base,
+            preferred: self.preferred,
+            entry: self.entry,
+            functions: self.functions.clone(),
+            roots: self.roots.clone(),
+            imports: self.imports.clone(),
+            import_table: self.import_table.clone(),
+            import_slots: self.import_slots.clone(),
+            import_counts: self.import_counts.clone(),
+            exports: self.exports.clone(),
+            delay_imports: self.delay_imports,
+            sections,
+            readonly: self.readonly.clone(),
+            initial_data: self.initial_data.clone(),
+            ranges: self.ranges.clone(),
+            decoded_code: Default::default(),
+            relocations: self.relocations,
+            table_fixups: self.table_fixups.clone(),
+            dir64_rvas: self.dir64_rvas.clone(),
+            config_slots: self.config_slots,
+            guard_dispatch: self.guard_dispatch,
+            structural_spans: self.structural_spans.clone(),
+        }
+    }
+
     pub fn byte_span(&self, address: u64) -> Option<crate::Span<'_>> {
         let rva = va_to_rva(self.base, VAddr(address))?;
         let s = self.section(rva)?;
@@ -697,6 +797,9 @@ impl Executable {
 struct Metadata<'a> {
     image: &'a Executable,
     spans: Vec<Span>,
+    /// Conservative patch-only exclusions kept separate from `spans` so
+    /// unpatched base-image IAT/hole validation never changes.
+    patch_only_spans: Vec<Span>,
     fixups: &'a BTreeMap<Rva, Rva>,
 }
 
@@ -797,6 +900,7 @@ impl Executable {
             image: self, fixups: &fixups,
             spans: dirs.iter().enumerate().filter(|(i, _)| *i != IAT).filter_map(|(_, &span)| span)
                 .chain([(Rva(0), self.sections[0].end())]).collect(),
+            patch_only_spans: Vec::new(),
         };
         let mut additional = BTreeSet::new();
         if entry != Rva(0) { additional.insert(entry); }
@@ -805,6 +909,7 @@ impl Executable {
         let Imports { slots, eager, mut holes, delayed } = metadata.imports(dirs)?;
         let (config_slots, guard_dispatch) = if let Some(dir) = dirs[CONFIG] { metadata.config(dir, &mut holes)? } else { (0, None) };
         if let Some(dir) = dirs[TLS] { metadata.tls(dir, &mut additional, &mut holes)?; }
+        let patch_only_spans = metadata.patch_only_spans;
         let protected = merge(metadata.spans);
         for (&start, &end) in &slots {
             if touches(&protected, (start, end)) {
@@ -845,6 +950,43 @@ impl Executable {
                 && self.backed_code(stub).is_some() && self.backed(stub,2) == Some(&[0xff,0xe0])
                 && !iat((stub,stub+2)) && !touches(&holes,(stub,stub+2))
         });
+        for (&lo, &hi) in &slots {
+            self.structural_spans.push((
+                self.base.saturating_add(u64::from(lo.0)),
+                self.base.saturating_add(u64::from(hi.0)),
+                "PE eager IAT slot/terminator",
+            ));
+        }
+        for &(lo, hi) in &protected {
+            self.structural_spans.push((
+                self.base.saturating_add(u64::from(lo.0)),
+                self.base.saturating_add(u64::from(hi.0)),
+                "PE loader metadata",
+            ));
+        }
+        for &(lo, hi) in &patch_only_spans {
+            self.structural_spans.push((
+                self.base.saturating_add(u64::from(lo.0)),
+                self.base.saturating_add(u64::from(hi.0)),
+                "PE GuardCF/unwind metadata",
+            ));
+        }
+        for &(lo, hi) in &holes {
+            self.structural_spans.push((
+                self.base.saturating_add(u64::from(lo.0)),
+                self.base.saturating_add(u64::from(hi.0)),
+                "PE mutable loader slot",
+            ));
+        }
+        if let Some(va) = self.guard_dispatch {
+            self.structural_spans.push((va, va.saturating_add(8), "PE Control Flow Guard dispatch slot"));
+            if let Some(slot) = va_to_rva(self.base, VAddr(va))
+                && let Some(pointer) = self.backed(slot, 8)
+            {
+                let stub_va = u64_at(pointer, 0);
+                self.structural_spans.push((stub_va, stub_va.saturating_add(2), "PE Control Flow Guard dispatch stub"));
+            }
+        }
         self.ranges = ranges;
         self.table_fixups = fixups.into_keys().filter(|&rva| {
             rva.is_multiple_of(8) && !touches(&protected, (rva, rva + 8))
@@ -1000,6 +1142,8 @@ impl Metadata<'_> {
         let records: Vec<_> = data.as_chunks::<12>().0.iter().map(|record| RuntimeFunction::read(record)).collect();
         let mut last_end = Rva(0);
         let mut chain = Vec::with_capacity(records.len());
+        let mut unwind_starts = Vec::with_capacity(records.len());
+        let mut handler_data_starts = Vec::new();
         for record in &records {
             let RuntimeFunction { begin, end, unwind } = *record;
             if begin < last_end || begin >= end || self.image.code_rva_end(begin).is_none_or(|limit| end > limit) {
@@ -1009,6 +1153,7 @@ impl Metadata<'_> {
             if unwind == Rva(0) || !unwind.is_multiple_of(4) {
                 return Err(format!("invalid PE UNWIND_INFO RVA {unwind:#x}"));
             }
+            unwind_starts.push(unwind);
             let header = self.read(unwind, 4, "PE UNWIND_INFO")?;
             let version = header[0] & 7;
             let flags = header[0] >> 3;
@@ -1033,6 +1178,22 @@ impl Metadata<'_> {
                     else if handler == Rva(0) || !self.image.mapped(handler, 1) {
                         return Err(format!("unmapped PE unwind handler at RVA {handler:#x}"));
                     }
+                    handler_data_starts.push(unwind + trailer + 4);
+                }
+            }
+        }
+        unwind_starts.sort_unstable();
+        unwind_starts.dedup();
+        for hd_start in handler_data_starts {
+            if let Some(sec) = self.image.section(hd_start) {
+                let next_idx = unwind_starts.partition_point(|&u| u <= hd_start);
+                let next_unwind = unwind_starts
+                    .get(next_idx)
+                    .copied()
+                    .filter(|&u| u <= sec.end());
+                let hd_end = next_unwind.unwrap_or_else(|| sec.end());
+                if hd_start < hd_end {
+                    self.patch_only_spans.push((hd_start, hd_end));
                 }
             }
         }
@@ -1220,7 +1381,7 @@ impl Metadata<'_> {
         Ok(())
     }
 
-    fn config(&self, dir: Span, holes: &mut Vec<Span>) -> Result<(usize, Option<u64>), String> {
+    fn config(&mut self, dir: Span, holes: &mut Vec<Span>) -> Result<(usize, Option<u64>), String> {
         self.va_fixups(dir, &[40, 80, 88, 96, 112, 120, 128, 160, 176, 192, 200, 208, 216, 232,
             248, 256, 264, 280, 288, 296, 304, 312], "PE load-config")?;
         let all = self.image.backed(dir.0, dir.1 - dir.0).expect("validated load-config directory");
@@ -1232,6 +1393,24 @@ impl Metadata<'_> {
         for (offset, width) in unsupported {
             if data.get(offset..offset + width).is_some_and(|bytes| bytes.iter().any(|&b| b != 0)) {
                 return Err("unsupported PE dynamic relocations, hybrid image, hot patch or enclave load-config".into());
+            }
+        }
+        let guard_flags = data.get(144..148).map_or(0, |b| u32_at(b, 0));
+        let stride = 4u64.saturating_add(u64::from((guard_flags >> 28) & 0x0f));
+        for (tbl_off, cnt_off) in [(128, 136), (160, 168), (176, 184), (264, 272)] {
+            if let (Some(tbl_b), Some(cnt_b)) = (data.get(tbl_off..tbl_off + 8), data.get(cnt_off..cnt_off + 8)) {
+                let tbl_va = u64_at(tbl_b, 0);
+                let count = u64_at(cnt_b, 0);
+                if tbl_va != 0 && count != 0
+                    && let Ok(tbl_rva) = self.va(VAddr(tbl_va), "PE GuardCF table")
+                {
+                    let len = count.checked_mul(stride).and_then(|v| u32::try_from(v).ok());
+                    if let Some(len) = len && self.image.mapped(tbl_rva, len) {
+                        self.patch_only_spans.push((tbl_rva, tbl_rva + len));
+                    } else if let Some(sec) = self.image.section(tbl_rva) {
+                        self.patch_only_spans.push((tbl_rva, sec.end()));
+                    }
+                }
             }
         }
         let mut count = 0;
@@ -1248,7 +1427,7 @@ impl Metadata<'_> {
         }
         // Both pointer words are VAs in the relocated image. Neither the
         // initial stub nor the instrumentation flag makes the slot immutable.
-        let dispatch = (data.len() >= 148 && u32_at(data, 144) & 0x100 != 0).then(|| u64_at(data, 120))
+        let dispatch = (data.len() >= 148 && guard_flags & 0x100 != 0).then(|| u64_at(data, 120))
             .filter(|&slot| slot != 0);
         Ok((count, dispatch))
     }

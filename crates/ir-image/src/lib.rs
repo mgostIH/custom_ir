@@ -37,8 +37,10 @@ pub use arch_common::target::ExecutionPc;
 pub mod dwarf;
 pub mod elf;
 pub mod n64;
+mod patch;
 pub mod pe;
 mod view;
+pub use patch::{ImageRevision, MAX_PATCH_EDITS, MAX_PATCH_LABEL_BYTES, MAX_PATCH_TOTAL_BYTES, PatchEdit, PatchError, PatchSet, RevisionId};
 pub use view::{ImageSpan, LoadedExecutable, NumericView, ReadonlyPurpose, Span, SpanScope, StaticDispatchView, foldable_rom, guard_instruction};
 use view::{ReadView, reject_unverified};
 
@@ -162,11 +164,15 @@ impl SymbolCatalog {
 pub struct ImageIdentity {
     digest: String,
     matched_symbols: bool,
+    revision_id: RevisionId,
 }
 impl ImageIdentity {
-    /// Lowercase SHA-1 of the original file, or of normalized bytes for N64.
+    /// Lowercase SHA-1 of the original file, or of normalized bytes for N64,
+    /// or a domain-separated effective digest for a patched `ImageRevision`.
     pub fn digest(&self) -> &str { &self.digest }
     pub fn matched_symbols(&self) -> bool { self.matched_symbols }
+    pub fn revision_id(&self) -> RevisionId { self.revision_id }
+    pub fn is_patched(&self) -> bool { !self.revision_id.is_base() }
 }
 
 pub struct AdmittedImage {
@@ -225,7 +231,7 @@ pub fn admit(source: ImageSource<'_>, mut placement: PlacementRequest<'_>, polic
     } else {
         (ReadView::Executable(ReadonlyPurpose::StaticDispatch), ReadView::Executable(ReadonlyPurpose::EvalNumeric))
     };
-    Ok(AdmittedImage { bytes, target, identity: ImageIdentity { digest, matched_symbols: false }, mapping,
+    Ok(AdmittedImage { bytes, target, identity: ImageIdentity { digest, matched_symbols: false, revision_id: RevisionId::BASE }, mapping,
         executable, static_dispatch, numeric, symbols })
 }
 
@@ -272,7 +278,7 @@ fn load_cartridge(rom: Vec<u8>, symbols: Option<Vec<u8>>, mut placement: Placeme
         coordinates: ImagePlacement::new(StaticVa(ROM), RuntimeVa(ROM), vec![span]) };
     let digest = hex_digest(image_sha1(&rom));
     placement.cartridge(&digest)?;
-    let identity = ImageIdentity { digest, matched_symbols: symbols.is_some() };
+    let identity = ImageIdentity { digest, matched_symbols: symbols.is_some(), revision_id: RevisionId::BASE };
     Ok(AdmittedImage { bytes: ImageBytes::Gba { rom, symbols }, target: MachineTarget::GBA, identity, mapping,
         executable: ExecutableExtents { ranges, scopes }, static_dispatch, numeric: ReadView::FoldableRom, symbols: catalog })
 }
@@ -314,6 +320,29 @@ impl AdmittedImage {
     pub fn symbols(&self) -> &SymbolCatalog { &self.symbols }
     pub fn abi(&self) -> &'static arch_common::Abi<'static> { self.target.abi() }
     pub fn digest(&self) -> &str { self.identity.digest() }
+    pub fn revision_id(&self) -> RevisionId { self.identity.revision_id() }
+    pub fn is_patched(&self) -> bool { self.identity.is_patched() }
+
+    /// All file-backed mappings (code and data) for raw-file patch export.
+    pub fn file_backed_mappings(&self) -> Vec<ImageMapping> {
+        match &self.bytes {
+            ImageBytes::Elf(elf) => elf.file_backed_mappings(),
+            ImageBytes::Pe(pe) => pe.file_backed_mappings(),
+            ImageBytes::N64(image) => {
+                let range = image.kernel_range();
+                vec![ImageMapping {
+                    guest: image.entry,
+                    file_offset: n64::BOOT_START as u64,
+                    len: range.end - range.start,
+                }]
+            }
+            ImageBytes::Gba { rom, .. } => vec![ImageMapping {
+                guest: Address { context: ARM, pc: ROM },
+                file_offset: 0,
+                len: rom.len() as u64,
+            }],
+        }
+    }
     pub fn load_base(&self) -> u64 {
         match self.mapping.placement {
             Placement::Pe { load_base, .. } | Placement::Elf { load_base, .. } => load_base,

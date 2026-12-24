@@ -111,11 +111,21 @@ pub struct Executable {
     /// Relocations applied, and those whose bytes stay mutable.
     pub relocated: usize,
     pub unresolved: usize,
+    /// Structural loader/header/table ranges refused by `ImageRevision` patching.
+    structural_spans: Vec<(u64, u64, &'static str)>,
+    /// Whole-image patch refusal reason when loader metadata could not be bounded.
+    unbounded_patch_metadata: Option<&'static str>,
 }
 
 /// Bytes of one `Elf64_Rela` and one `Elf64_Sym`.
 const RELA_SIZE: u64 = 24;
 const SYM_SIZE: u64 = 24;
+
+struct FdeInfo {
+    len: Option<u64>,
+    fde_span: Option<(u64, u64)>,
+    cie_span: Option<(u64, u64)>,
+}
 /// Dynamic tags that locate relocations or the symbols they name.
 const RELOCATION_TAGS: [elf::DynamicTag; 14] = [
     elf::DT_RELA, elf::DT_RELASZ, elf::DT_RELAENT, elf::DT_JMPREL, elf::DT_PLTRELSZ, elf::DT_PLTREL, elf::DT_REL,
@@ -215,6 +225,7 @@ impl Executable {
         let mut relro = None;
         let mut dynamic = None;
         let mut interpreter = false;
+        let mut interp_span = None;
         let mut executable_at_zero = false;
         let mut unwind_header = None;
         for ph in ph {
@@ -264,6 +275,9 @@ impl Executable {
                 elf::PT_INTERP => {
                     let name = ph.data(endian, bytes).map_err(|_| "ELF interpreter is outside the file")?;
                     interpreter = name.strip_suffix(&[0]).is_some_and(|s| !s.is_empty() && !s.contains(&0));
+                    if filesz != 0 {
+                        interp_span = Some((FileOffset(ph.p_offset(endian)), filesz));
+                    }
                 }
                 elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?.0, memsz)),
                 _ => {}
@@ -329,7 +343,67 @@ impl Executable {
             static_relro: false,
             import_words: BTreeMap::new(),
             rtti_import_vptrs: BTreeMap::new(),
+            structural_spans: Vec::new(),
+            unbounded_patch_metadata: None,
         };
+        for &(span, file_off) in &image.file_backed {
+            let seg_start = span.start().get();
+            let seg_len = span.len();
+            let off = file_off.get();
+            for &(lo, hi) in &headers {
+                let lo = lo.get().saturating_sub(off).min(seg_len);
+                let hi = hi.get().saturating_sub(off).min(seg_len);
+                if lo < hi {
+                    image.structural_spans.push((seg_start + lo, seg_start + hi, "ELF header/program header table"));
+                }
+            }
+        }
+        if let Some((at, len)) = dynamic {
+            image.structural_spans.push((at, at.saturating_add(len), "ELF PT_DYNAMIC table"));
+        }
+        if let Some((interp_off, interp_len)) = interp_span {
+            let interp_end = interp_off.get().saturating_add(interp_len);
+            for &(span, file_off) in &image.file_backed {
+                let seg_start = span.start().get();
+                let seg_len = span.len();
+                let off = file_off.get();
+                let lo = interp_off.get().saturating_sub(off).min(seg_len);
+                let hi = interp_end.saturating_sub(off).min(seg_len);
+                if lo < hi {
+                    image.structural_spans.push((seg_start + lo, seg_start + hi, "ELF PT_INTERP"));
+                }
+            }
+        }
+        if let Some((at, len)) = unwind_header {
+            image.structural_spans.push((at, at.saturating_add(len), "ELF PT_GNU_EH_FRAME"));
+        }
+        for s in file.sections() {
+            let hdr = s.elf_section_header();
+            if hdr.sh_flags(endian) & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { continue; }
+            let label = match hdr.sh_type(endian) {
+                elf::SHT_DYNAMIC => Some("ELF dynamic table"),
+                elf::SHT_DYNSYM => Some("ELF dynamic symbol table"),
+                elf::SHT_HASH | elf::SHT_GNU_HASH => Some("ELF dynamic hash table"),
+                elf::SHT_GNU_VERSYM | elf::SHT_GNU_VERNEED | elf::SHT_GNU_VERDEF => {
+                    Some("ELF dynamic symbol version table")
+                }
+                elf::SHT_RELA | elf::SHT_REL | elf::SHT_RELR => Some("ELF relocation table"),
+                elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY => {
+                    Some("ELF init/fini array")
+                }
+                _ => match s.name().unwrap_or_default() {
+                    ".got" | ".got.plt" => Some("ELF GOT/PLT metadata"),
+                    ".plt" | ".plt.sec" | ".plt.got" => Some("ELF PLT metadata"),
+                    ".eh_frame" => Some("ELF unwind frame table"),
+                    _ => None,
+                },
+            };
+            if let Some(region) = label
+                && let Ok(VAddr(start)) = place(s.address(), s.size())
+            {
+                image.structural_spans.push((start, start.saturating_add(s.size()), region));
+            }
+        }
         let (mut holes, slots, bind_now, mut bindings) = image.relocate(dynamic, end)?;
         // A named PLT GOT can include loader-owned words without a relocation.
         bindings.extend(image.sections.iter().filter(|s| s.2 == ".got.plt").map(|s| (s.0, s.1)));
@@ -452,6 +526,9 @@ impl Executable {
             (elf::DT_INIT_ARRAY,elf::DT_INIT_ARRAYSZ),(elf::DT_FINI_ARRAY,elf::DT_FINI_ARRAYSZ)] {
             let (Some(&base),Some(&len)) = (tags.get(&addr),tags.get(&size)) else { continue };
             let Some(start) = self.base.checked_add(base) else { continue };
+            if len > 0 {
+                self.structural_spans.push((start, start.saturating_add(len), "ELF dynamic init/fini array"));
+            }
             let count = len.min(self.bytes(start).map_or(0, |s| s.len() as u64)) / 8;
             for i in 0..count {
                 if let Some(pc) = self.word(start+8*i).filter(|pc| self.code_end(*pc).is_some()) { self.constructors.insert(pc); }
@@ -505,6 +582,16 @@ impl Executable {
         let rela = [table(elf::DT_RELA, elf::DT_RELASZ, RELA_SIZE)?, table(elf::DT_JMPREL, elf::DT_PLTRELSZ, RELA_SIZE)?];
         let relr = table(elf::DT_RELR, elf::DT_RELRSZ, 8)?;
         let (symtab, strtab, strsz) = (tag(elf::DT_SYMTAB).map(|at| base.wrapping_add(at)), tag(elf::DT_STRTAB).map(|at| base.wrapping_add(at)), tag(elf::DT_STRSZ));
+        for (at, count) in rela.into_iter().flatten() {
+            self.structural_spans.push((at, at.saturating_add(count.saturating_mul(RELA_SIZE)), "ELF dynamic relocation table"));
+        }
+        if let Some((at, count)) = relr {
+            self.structural_spans.push((at, at.saturating_add(count.saturating_mul(8)), "ELF packed relocation table"));
+        }
+        if let (Some(at), Some(sz)) = (strtab, strsz) && sz > 0 {
+            self.structural_spans.push((at, at.saturating_add(sz), "ELF dynamic string table"));
+        }
+        let mut max_sym_index = 0u64;
         let symbol = |index: u64| -> Result<Option<DynamicSymbol>, String> {
             if index == 0 { return Ok(None); }
             let entry = symtab.and_then(|at| at.checked_add(index.checked_mul(SYM_SIZE)?)).and_then(|at| self.bytes(at)?.get(..SYM_SIZE as usize))
@@ -536,10 +623,204 @@ impl Executable {
                 let entry = at.checked_add(n * RELA_SIZE).and_then(|at| Some((self.word(at)?, self.word(at.wrapping_add(8))?, self.word(at.wrapping_add(16))?)))
                     .ok_or("a dynamic relocation table is outside the loaded image")?;
                 let (offset, info, addend) = entry;
+                max_sym_index = max_sym_index.max(info >> 32);
                 relocations.push(Relocation {
                     slot: VAddr(base.wrapping_add(offset)), kind: elf::RelocationType(info as u32), symbol: symbol(info >> 32)?, addend: addend as i64,
                 });
             }
+        }
+        if let Some(at) = symtab {
+            let has_dynsym_section = self.structural_spans.iter().any(|&(_, _, r)| r == "ELF dynamic symbol table");
+            let mut extra_spans = Vec::new();
+            let mut sym_count: Option<u64> = None;
+            let read_u32 = |memory: &[(VAddr, Vec<u8>)], addr: u64| -> Option<u32> {
+                let idx = memory.partition_point(|(start, _)| start.0 <= addr).checked_sub(1)?;
+                let (VAddr(start), data) = &memory[idx];
+                let rest = data.get(usize::try_from(addr - start).ok()?..)?;
+                Some(u32::from_le_bytes(rest.get(..4)?.try_into().ok()?))
+            };
+            let seg_end_at = |memory: &[(VAddr, Vec<u8>)], addr: u64| -> Option<u64> {
+                let idx = memory.partition_point(|(start, _)| start.0 <= addr).checked_sub(1)?;
+                let (VAddr(start), data) = &memory[idx];
+                (addr < start.saturating_add(data.len() as u64))
+                    .then(|| start.saturating_add(data.len() as u64))
+            };
+            if let Some(hash_at) = tag(elf::DT_HASH).map(|a| base.wrapping_add(a)) {
+                if let (Some(nbucket), Some(nchain)) = (
+                    read_u32(&self.memory, hash_at),
+                    read_u32(&self.memory, hash_at.wrapping_add(4)),
+                ) {
+                    let bytes = (2u64)
+                        .saturating_add(u64::from(nbucket))
+                        .saturating_add(u64::from(nchain))
+                        .saturating_mul(4);
+                    extra_spans.push((hash_at, hash_at.saturating_add(bytes), "ELF DT_HASH table"));
+                    sym_count = Some(sym_count.unwrap_or(0).max(u64::from(nchain)));
+                } else {
+                    sym_count = None;
+                }
+            }
+            if let Some(gnu_at) = tag(elf::DT_GNU_HASH).map(|a| base.wrapping_add(a))
+                && let (Some(nbuckets), Some(symoffset), Some(bloom_size)) = (
+                    read_u32(&self.memory, gnu_at),
+                    read_u32(&self.memory, gnu_at.wrapping_add(4)),
+                    read_u32(&self.memory, gnu_at.wrapping_add(8)),
+                )
+            {
+                const MAX_HASH_WORK: u64 = 1 << 20;
+                let mut bounded = u64::from(nbuckets) <= MAX_HASH_WORK && u64::from(bloom_size) <= MAX_HASH_WORK;
+                let buckets_at = gnu_at.saturating_add(16).saturating_add(u64::from(bloom_size).saturating_mul(8));
+                let chains_at = buckets_at.saturating_add(u64::from(nbuckets).saturating_mul(4));
+                let mut max_sym = u64::from(symoffset);
+                let mut max_bucket = 0u32;
+                if bounded {
+                    // Single O(nbuckets) pass to find highest referenced bucket; chains are contiguous.
+                    for b in 0..u64::from(nbuckets) {
+                        let Some(idx) = read_u32(&self.memory, buckets_at.saturating_add(b.saturating_mul(4))) else {
+                            bounded = false;
+                            break;
+                        };
+                        max_bucket = max_bucket.max(idx);
+                    }
+                }
+                if bounded && max_bucket >= symoffset {
+                    let mut cur = u64::from(max_bucket);
+                    let mut steps = 0u64;
+                    loop {
+                        if steps >= MAX_HASH_WORK {
+                            bounded = false;
+                            break;
+                        }
+                        steps += 1;
+                        let chain_off = cur.saturating_sub(u64::from(symoffset));
+                        let Some(val) = read_u32(&self.memory, chains_at.saturating_add(chain_off.saturating_mul(4))) else {
+                            bounded = false;
+                            break;
+                        };
+                        max_sym = max_sym.max(cur.saturating_add(1));
+                        if val & 1 != 0 {
+                            break;
+                        }
+                        cur = cur.saturating_add(1);
+                    }
+                }
+                if bounded {
+                    let chain_len = max_sym.saturating_sub(u64::from(symoffset)).saturating_mul(4);
+                    extra_spans.push((gnu_at, chains_at.saturating_add(chain_len), "ELF DT_GNU_HASH table"));
+                    sym_count = Some(sym_count.unwrap_or(0).max(max_sym));
+                } else {
+                    if let Some(seg_end) = seg_end_at(&self.memory, gnu_at) {
+                        extra_spans.push((gnu_at, seg_end, "ELF DT_GNU_HASH table"));
+                    }
+                    // Unbounded GNU hash cannot establish DT_SYMTAB's upper bound.
+                    sym_count = None;
+                }
+            }
+            if let Some(count) = sym_count {
+                let count = count.max(max_sym_index.saturating_add(1));
+                extra_spans.push((at, at.saturating_add(count.saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
+                if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a)) {
+                    extra_spans.push((versym, versym.saturating_add(count.saturating_mul(2)), "ELF DT_VERSYM table"));
+                }
+            } else if !has_dynsym_section {
+                if let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= at) {
+                    extra_spans.push((at, seg_start.saturating_add(seg.len() as u64), "ELF unbounded dynamic symbol table"));
+                } else {
+                    extra_spans.push((at, at.saturating_add(max_sym_index.saturating_add(1).saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
+                }
+                if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a))
+                    && let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= versym)
+                {
+                    extra_spans.push((versym, seg_start.saturating_add(seg.len() as u64), "ELF DT_VERSYM table"));
+                }
+            }
+            let le_u32 = |slice: &[u8], off: usize| -> Option<u32> {
+                let bytes: [u8; 4] = slice.get(off..off + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            };
+            let mut visited_ver = BTreeSet::new();
+            let mut total_ver_work = 0usize;
+            const MAX_VER_WORK: usize = 4096;
+            for (table_tag, count_tag, label) in [
+                (elf::DT_VERNEED, elf::DT_VERNEEDNUM, "ELF DT_VERNEED table"),
+                (elf::DT_VERDEF, elf::DT_VERDEFNUM, "ELF DT_VERDEF table"),
+            ] {
+                if let (Some(tbl), Some(cnt)) = (tag(table_tag).map(|a| base.wrapping_add(a)), tag(count_tag)) {
+                    let mut cur = tbl;
+                    let mut outer_ok = cnt <= MAX_VER_WORK as u64;
+                    for i in 0..cnt.min(MAX_VER_WORK as u64) {
+                        if !visited_ver.insert(cur) {
+                            break;
+                        }
+                        if total_ver_work >= MAX_VER_WORK {
+                            outer_ok = false;
+                            break;
+                        }
+                        total_ver_work += 1;
+                        let span_len = if table_tag == elf::DT_VERNEED { 16 } else { 20 };
+                        let Some(bytes) = self.bytes(cur).and_then(|b| b.get(..span_len as usize)) else {
+                            outer_ok = false;
+                            break;
+                        };
+                        let (Some(aux_off), Some(next_off)) = (if table_tag == elf::DT_VERNEED {
+                            (le_u32(bytes, 8), le_u32(bytes, 12))
+                        } else {
+                            (le_u32(bytes, 12), le_u32(bytes, 16))
+                        }) else {
+                            outer_ok = false;
+                            break;
+                        };
+                        extra_spans.push((cur, cur.saturating_add(span_len), label));
+                        if aux_off != 0 {
+                            let mut aux = cur.saturating_add(u64::from(aux_off));
+                            let mut aux_done = false;
+                            loop {
+                                if !visited_ver.insert(aux) {
+                                    aux_done = true;
+                                    break;
+                                }
+                                if total_ver_work >= MAX_VER_WORK {
+                                    break;
+                                }
+                                total_ver_work += 1;
+                                let aux_len = if table_tag == elf::DT_VERNEED { 16 } else { 8 };
+                                let Some(ab) = self.bytes(aux).and_then(|b| b.get(..aux_len as usize)) else {
+                                    break;
+                                };
+                                let Some(next_aux) = (if table_tag == elf::DT_VERNEED {
+                                    le_u32(ab, 12)
+                                } else {
+                                    le_u32(ab, 4)
+                                }) else {
+                                    break;
+                                };
+                                extra_spans.push((aux, aux.saturating_add(aux_len), label));
+                                if next_aux == 0 {
+                                    aux_done = true;
+                                    break;
+                                }
+                                aux = aux.saturating_add(u64::from(next_aux));
+                            }
+                            if !aux_done {
+                                self.unbounded_patch_metadata = Some(label);
+                                if let Some(seg_end) = seg_end_at(&self.memory, aux) {
+                                    extra_spans.push((aux, seg_end, label));
+                                }
+                            }
+                        }
+                        if next_off == 0 { break; }
+                        if i + 1 == MAX_VER_WORK as u64 { outer_ok = false; }
+                        cur = cur.saturating_add(u64::from(next_off));
+                    }
+                    if !outer_ok {
+                        self.unbounded_patch_metadata = Some(label);
+                        if let Some(seg_end) = seg_end_at(&self.memory, cur) {
+                            extra_spans.push((cur, seg_end, label));
+                        }
+                    }
+                }
+            }
+            self.structural_spans.extend(extra_spans);
         }
         // Strong imports, each at an address of its own above the image, by name.
         let names: BTreeSet<&str> = relocations.iter().filter_map(|r| r.symbol.as_ref())
@@ -563,6 +844,7 @@ impl Executable {
         if let Some(pltgot) = tag(elf::DT_PLTGOT) {
             let pltgot = base.checked_add(pltgot).ok_or("DT_PLTGOT address overflows")?;
             let end = pltgot.checked_add(24).ok_or("DT_PLTGOT resolver metadata overflows")?;
+            self.structural_spans.push((pltgot, end, "ELF DT_PLTGOT resolver metadata"));
             external.push((pltgot, end));
             if !bind_now && rela[1].is_some() { holes.push((pltgot + 8, end)); }
         }
@@ -693,6 +975,87 @@ impl Executable {
         let Some(bytes) = usize::try_from(slot.0 - start.0).ok().and_then(|at| data.get_mut(at..at.checked_add(8)?)) else { return false };
         bytes.copy_from_slice(&value.to_le_bytes());
         true
+    }
+
+    pub(crate) fn file_backed_mappings(&self) -> Vec<crate::ImageMapping> {
+        self.file_backed
+            .iter()
+            .map(|&(span, file_off)| crate::ImageMapping {
+                guest: Address { context: LONG, pc: span.start().get() },
+                file_offset: file_off.get(),
+                len: span.len(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn structural_region(&self, addr: u64, len: u64) -> Option<&'static str> {
+        if let Some(reason) = self.unbounded_patch_metadata {
+            return Some(reason);
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return Some("address overflow");
+        };
+        for &(lo, hi, region) in &self.structural_spans {
+            if addr < hi && lo < end {
+                return Some(region);
+            }
+        }
+        if self.relocation_spans.iter().any(|&(lo, hi)| addr < hi && lo < end) {
+            return Some("ELF dynamic relocation slot");
+        }
+        if self.unverified_ranges.iter().any(|&(lo, hi)| addr < hi && lo < end) {
+            return Some("ELF unverified loader range");
+        }
+        None
+    }
+
+    pub(crate) fn overlaps_synthetic_import(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else { return true };
+        self.import_words.keys().any(|&slot| addr < slot.saturating_add(8) && slot < end)
+    }
+
+    pub(crate) fn clone_with_patches(&self, edits: &[(u64, &[u8])], effective_digest: String) -> Self {
+        let mut memory = self.memory.clone();
+        for &(addr, bytes) in edits {
+            let i = memory.partition_point(|(at, _)| at.0 <= addr) - 1;
+            let (VAddr(seg_start), seg_bytes) = &mut memory[i];
+            let off = (addr - *seg_start) as usize;
+            seg_bytes[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        Self {
+            digest: effective_digest,
+            base: self.base,
+            pie: self.pie,
+            entry: self.entry,
+            memory,
+            file_backed: self.file_backed.clone(),
+            data_ranges: self.data_ranges.clone(),
+            sections: self.sections.clone(),
+            code: self.code.clone(),
+            executable_segments: self.executable_segments.clone(),
+            readonly: self.readonly.clone(),
+            eval_readonly: self.eval_readonly.clone(),
+            eval_relro: self.eval_relro,
+            static_relro: self.static_relro,
+            initial_data: self.initial_data.clone(),
+            writable_segments: self.writable_segments.clone(),
+            relocation_spans: self.relocation_spans.clone(),
+            unverified_ranges: self.unverified_ranges.clone(),
+            functions: self.functions.clone(),
+            function_aliases: self.function_aliases.clone(),
+            unwind: self.unwind.clone(),
+            constructors: self.constructors.clone(),
+            entry_coverage: self.entry_coverage,
+            imports: self.imports.clone(),
+            import_words: self.import_words.clone(),
+            rtti_import_vptrs: self.rtti_import_vptrs.clone(),
+            exports: self.exports.clone(),
+            objects: self.objects.clone(),
+            relocated: self.relocated,
+            unresolved: self.unresolved,
+            structural_spans: self.structural_spans.clone(),
+            unbounded_patch_metadata: self.unbounded_patch_metadata,
+        }
     }
 
     /// The bytes loaded at `at` to the end of their segment.
@@ -1087,63 +1450,128 @@ impl Executable {
     /// Function starts and lengths from the binary search table of the
     /// unwind header of `len` bytes at `at`. An entry whose description cannot be read
     /// still gives its start, with no length.
-    fn unwind_table(&self, at: u64, len: u64) -> BTreeMap<u64, u64> {
+    fn unwind_table(&mut self, at: u64, len: u64) -> BTreeMap<u64, u64> {
         let mut table = BTreeMap::new();
-        let Some(header) = self.bytes(at).and_then(|bytes| bytes.get(..usize::try_from(len).ok()?)) else { return table };
-        let (Some(&1), Some(&pointer), Some(&count), Some(&entries)) = (header.first(), header.get(1), header.get(2), header.get(3)) else {
+        let has_eh_section = self.structural_spans.iter().any(|&(_, _, r)| r == "ELF unwind frame table");
+        let guard_fallback = |this: &mut Self, ptr: u64| {
+            if !has_eh_section
+                && let Some((VAddr(seg_start), seg)) = this.memory.iter().rev().find(|(start, _)| start.0 <= ptr)
+            {
+                let seg_end = seg_start.saturating_add(seg.len() as u64);
+                this.structural_spans.push((ptr, seg_end, "ELF unwind frame table"));
+            }
+        };
+        let Some(header) = self.bytes(at).and_then(|bytes| bytes.get(..usize::try_from(len).ok()?)) else {
+            guard_fallback(self, at);
+            return table;
+        };
+        let (Some(&1), Some(&pointer), Some(&count_enc), Some(&entries)) = (header.first(), header.get(1), header.get(2), header.get(3)) else {
+            guard_fallback(self, at);
             return table;
         };
         let mut reader = Encoded { data: header, origin: at, data_base: at, pos: 4 };
-        let (Some(_), Some(count)) = (reader.read(pointer), reader.read(count)) else { return table };
+        let eh_frame_ptr = reader.read(pointer);
+        if count_enc == 0xff || entries == 0xff {
+            guard_fallback(self, eh_frame_ptr.unwrap_or(at));
+            return table;
+        }
+        let Some(count) = reader.read(count_enc) else {
+            guard_fallback(self, eh_frame_ptr.unwrap_or(at));
+            return table;
+        };
+        let mut parsed = Vec::new();
+        let mut complete = count <= (1 << 20);
         for _ in 0..count.min(1 << 20) {
-            let (Some(start), Some(entry)) = (reader.read(entries), reader.read(entries)) else { break };
+            let (Some(start), Some(entry)) = (reader.read(entries), reader.read(entries)) else {
+                complete = false;
+                break;
+            };
             if self.code_end(start).is_none() { continue; }
-            table.insert(start, self.fde_length(entry).unwrap_or(0));
+            parsed.push((start, entry));
+        }
+        let mut spans = Vec::new();
+        for (start, entry) in parsed {
+            let fde = self.fde_length_and_spans(entry);
+            if let Some(s) = fde.fde_span { spans.push(s); }
+            if let Some(s) = fde.cie_span { spans.push(s); }
+            table.insert(start, fde.len.unwrap_or(0));
+        }
+        for (lo, hi) in spans {
+            self.structural_spans.push((lo, hi, "ELF unwind FDE/CIE record"));
+        }
+        if !complete {
+            guard_fallback(self, eh_frame_ptr.unwrap_or(at));
         }
         table
     }
 
-    /// The address range length of the unwind entry at `at`.
-    fn fde_length(&self, at: u64) -> Option<u64> {
-        let fde = self.bytes(at)?;
-        let length = u32::from_le_bytes(fde.get(..4)?.try_into().ok()?);
-        if length == 0 || length == u32::MAX { return None; }
-        let fde = fde.get(..4 + length as usize)?;
-        let cie_offset = u32::from_le_bytes(fde.get(4..8)?.try_into().ok()?);
-        let cie = (at + 4).checked_sub(u64::from(cie_offset)).filter(|_| cie_offset != 0)?;
-        let encoding = self.cie_encoding(cie)?;
+    /// The address range length and consumed byte spans of the unwind entry at `at`.
+    fn fde_length_and_spans(&self, at: u64) -> FdeInfo {
+        let none = FdeInfo { len: None, fde_span: None, cie_span: None };
+        let Some(fde) = self.bytes(at) else { return none };
+        let Some(Ok(len_bytes)) = fde.get(..4).map(<[u8; 4]>::try_from) else { return none };
+        let length = u32::from_le_bytes(len_bytes);
+        if length == 0 || length == u32::MAX {
+            return FdeInfo { len: None, fde_span: Some((at, at.saturating_add(4))), cie_span: None };
+        }
+        let fde_total = 4u64.saturating_add(u64::from(length));
+        let fde_span = Some((at, at.saturating_add(fde_total)));
+        let Some(fde) = fde.get(..4 + length as usize) else {
+            return FdeInfo { len: None, fde_span, cie_span: None };
+        };
+        let Some(Ok(cie_bytes)) = fde.get(4..8).map(<[u8; 4]>::try_from) else {
+            return FdeInfo { len: None, fde_span, cie_span: None };
+        };
+        let cie_offset = u32::from_le_bytes(cie_bytes);
+        let Some(cie) = (at + 4).checked_sub(u64::from(cie_offset)).filter(|_| cie_offset != 0) else {
+            return FdeInfo { len: None, fde_span, cie_span: None };
+        };
+        let (encoding, cie_span) = self.cie_encoding_and_span(cie);
+        let Some(encoding) = encoding else {
+            return FdeInfo { len: None, fde_span, cie_span };
+        };
         let mut reader = Encoded { data: fde, origin: at, data_base: 0, pos: 8 };
-        reader.read(encoding)?;
-        reader.read(encoding & 0x0f)
+        let len = reader.read(encoding).and_then(|_| reader.read(encoding & 0x0f));
+        FdeInfo { len, fde_span, cie_span }
     }
 
-    /// The pointer encoding a CIE gives its entries' address range.
-    fn cie_encoding(&self, at: u64) -> Option<u8> {
-        let cie = self.bytes(at)?;
-        let length = u32::from_le_bytes(cie.get(..4)?.try_into().ok()?);
-        if length == 0 || length == u32::MAX || u32::from_le_bytes(cie.get(4..8)?.try_into().ok()?) != 0 { return None; }
-        let cie = cie.get(..4 + length as usize)?;
-        let version = *cie.get(8)?;
-        let augmentation_end = 9 + cie.get(9..)?.iter().position(|&b| b == 0)?;
-        let augmentation = cie.get(9..augmentation_end)?;
+    /// The pointer encoding and byte span a CIE gives its entries' address range.
+    fn cie_encoding_and_span(&self, at: u64) -> (Option<u8>, Option<(u64, u64)>) {
+        let Some(cie) = self.bytes(at) else { return (None, None) };
+        let Some(Ok(len_bytes)) = cie.get(..4).map(<[u8; 4]>::try_from) else { return (None, None) };
+        let length = u32::from_le_bytes(len_bytes);
+        if length == 0 || length == u32::MAX {
+            return (None, Some((at, at.saturating_add(4))));
+        }
+        let cie_span = Some((at, at.saturating_add(4).saturating_add(u64::from(length))));
+        if cie.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_none_or(|b| u32::from_le_bytes(b) != 0) {
+            return (None, cie_span);
+        }
+        let Some(cie) = cie.get(..4 + length as usize) else { return (None, cie_span) };
+        let Some(&version) = cie.get(8) else { return (None, cie_span) };
+        let Some(aug_pos) = cie.get(9..).and_then(|s| s.iter().position(|&b| b == 0)) else { return (None, cie_span) };
+        let augmentation_end = 9 + aug_pos;
+        let Some(augmentation) = cie.get(9..augmentation_end) else { return (None, cie_span) };
         let mut reader = Encoded { data: cie, origin: at, data_base: 0, pos: augmentation_end + 1 };
-        reader.uleb()?;
-        reader.sleb()?;
-        if version == 1 { reader.pos += 1; } else { reader.uleb()?; }
+        if reader.uleb().is_none() || reader.sleb().is_none() { return (None, cie_span); }
+        if version == 1 { reader.pos += 1; } else if reader.uleb().is_none() { return (None, cie_span); }
         let Some((b'z', rest)) = augmentation.split_first() else {
-            return augmentation.is_empty().then_some(0);
+            return (augmentation.is_empty().then_some(0), cie_span);
         };
-        reader.uleb()?;
+        if reader.uleb().is_none() { return (None, cie_span); }
         for &c in rest {
             match c {
-                b'R' => return reader.byte(),
-                b'P' => { let encoding = reader.byte()?; reader.read(encoding)?; }
-                b'L' => { reader.byte()?; }
+                b'R' => return (reader.byte(), cie_span),
+                b'P' => {
+                    let Some(encoding) = reader.byte() else { return (None, cie_span) };
+                    if reader.read(encoding).is_none() { return (None, cie_span); }
+                }
+                b'L' => { if reader.byte().is_none() { return (None, cie_span); } }
                 b'S' | b'B' => {}
-                _ => return None,
+                _ => return (None, cie_span),
             }
         }
-        Some(0)
+        (Some(0), cie_span)
     }
 }
 
@@ -1282,6 +1710,8 @@ mod tests {
             relocated: 0, unresolved: 0,
             import_words: BTreeMap::new(),
             rtti_import_vptrs: BTreeMap::new(),
+            structural_spans: Vec::new(),
+            unbounded_patch_metadata: None,
         }
     }
 

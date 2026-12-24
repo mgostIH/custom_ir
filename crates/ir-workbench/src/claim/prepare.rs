@@ -131,14 +131,20 @@ impl<'i> MachineMemory<'i> {
         let mut cartridge = None;
         match image.bytes() {
             ImageBytes::Gba { rom, symbols } => {
-                let elf = gba_image::parse_elf(
-                    symbols
-                        .as_deref()
-                        .ok_or("guest analysis requires a matched cartridge ELF and ROM")?,
-                )?;
-                let cart = ExecutableRom::new(&elf, rom)?;
-                // Restrict the numeric ROM view to ELF-verified immutable sections.
-                spans = binding.readonly(cart.readonly()).into_owned();
+                if symbols.is_none() {
+                    return Err("guest analysis requires a matched cartridge ELF and ROM".into());
+                }
+                if image.is_patched() {
+                    // Base (ROM, ELF) agreement was authenticated before deriving this revision.
+                    // Use static_dispatch() (MatchedCartridge ELF-verified sections), NOT numeric()
+                    // (which exposes the full foldable ROM).
+                    spans = binding.readonly(&image.static_dispatch().into_spans()).into_owned();
+                } else {
+                    let elf = gba_image::parse_elf(symbols.as_deref().expect("checked matched ELF"))?;
+                    let cart = ExecutableRom::new(&elf, rom)?;
+                    // Restrict the numeric ROM view to ELF-verified immutable sections.
+                    spans = binding.readonly(cart.readonly()).into_owned();
+                }
                 let ranges = binding.code(image.executable().ranges());
                 let windows = ranges.iter().map(|range| {
                     let address = Address { context: ContextId(range.context), pc: range.start };

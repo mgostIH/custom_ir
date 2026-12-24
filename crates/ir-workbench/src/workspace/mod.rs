@@ -1,6 +1,7 @@
 //! Image-bound, generation-scoped workspace resources. Only the opening
 //! callback can borrow the query engine and the checked receipt session.
 mod binding;
+pub mod patches;
 pub mod refresh;
 pub mod tx;
 #[cfg(test)]

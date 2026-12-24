@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path};
 
 use arch_common::MachineTarget;
 use ir_analysis::{frame::FrameContract, project::{CodeRange, Manifest, Project, ReceiptAccess}};
-use ir_image::AdmittedImage;
+use ir_image::{AdmittedImage, RevisionId};
 use ir_index::{Header, ImagePlacement, SemanticContract, overlay::Overlay, trace::Trace};
 
 /// Coordinates of an already admitted image, a static loader view or an archive.
@@ -13,30 +13,48 @@ pub struct Identity<'a> {
     isa: &'a str,
     abi: &'a str,
     placement: ImagePlacement,
+    revision_id: RevisionId,
 }
 
 impl<'a> Identity<'a> {
     pub fn image(image: &'a AdmittedImage) -> Self {
-        Self::target(image.digest(), image.target(), crate::claim::index_placement(image.mapping().placement()))
+        let (isa, abi) = image.target().identity();
+        Self {
+            sha1: image.digest(),
+            isa,
+            abi,
+            placement: crate::claim::index_placement(image.mapping().placement()),
+            revision_id: image.revision_id(),
+        }
     }
 
     pub fn target(sha1: &'a str, target: MachineTarget, placement: ImagePlacement) -> Self {
         let (isa, abi) = target.identity();
-        Self { sha1, isa, abi, placement }
+        Self { sha1, isa, abi, placement, revision_id: RevisionId::BASE }
     }
 
     pub fn index(header: &'a Header) -> Self {
         let contract = &header.semantic_contract;
-        Self { sha1: &contract.sha1, isa: &contract.isa, abi: &contract.abi, placement: contract.placement }
+        Self { sha1: &contract.sha1, isa: &contract.isa, abi: &contract.abi, placement: contract.placement, revision_id: RevisionId::BASE }
     }
 
     /// For independently normalized runtime coordinates only. Not sufficient
     /// for address-bearing declarations or arbitrary byte reads.
     pub fn same_target(self, contract: &SemanticContract) -> bool {
-        self.sha1.eq_ignore_ascii_case(&contract.sha1) && self.isa == contract.isa && self.abi == contract.abi
+        self.revision_id.is_base()
+            && self.sha1.eq_ignore_ascii_case(&contract.sha1)
+            && self.isa == contract.isa
+            && self.abi == contract.abi
     }
 
     pub fn check_index(self, contract: &SemanticContract) -> Result<(), String> {
+        if !self.revision_id.is_base() {
+            return Err(format!(
+                "Index identity mismatch:\n  patched revision {} cannot bind to unpatched base index {}",
+                self.revision_id.short(),
+                contract.sha1
+            ));
+        }
         let mut diffs = Vec::new();
         match ir_index::AdmissionCapabilities(contract).identity(self.sha1, self.isa, self.abi) {
             Ok(()) => (),
@@ -67,6 +85,13 @@ impl<'a> Identity<'a> {
     }
 
     pub fn check_executable(self, contract: &SemanticContract, mxcsr: ir_index::MxcsrAssumption) -> Result<(), String> {
+        if !self.revision_id.is_base() {
+            return Err(format!(
+                "Index contract mismatch:\n  patched revision {} cannot bind to unpatched base index {}",
+                self.revision_id.short(),
+                contract.sha1
+            ));
+        }
         let mut diffs = Vec::new();
         let mut hints = Vec::new();
         match ir_index::AdmissionCapabilities(contract).identity(self.sha1, self.isa, self.abi) {
