@@ -218,8 +218,8 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             | Code::Prefetchw_m8
             | Code::Prefetchwt1_m8
     ) {
-        // Architectural prefetch hints never fault (even on non-canonical or unmapped addresses).
-        let _ = b.address(i)?;
+        // Architectural prefetch hints have no visible state change and never fault
+        // (even on unseeded, non-canonical, or unmapped addresses).
     } else if i.code() == Code::Lahf {
         let cf = b.read(CF, Width::B1);
         let pf = b.read(PF, Width::B1);

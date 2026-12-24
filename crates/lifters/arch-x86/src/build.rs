@@ -270,10 +270,11 @@ impl Builder {
         };
         Ok(())
     }
-    pub(crate) fn repeat_while(
+    pub(crate) fn repeat_while<T>(
         &mut self,
         count: Val,
-        body: impl FnOnce(&mut Self, Val) -> Result<(Val, Val), String>,
+        body: impl FnOnce(&mut Self, Val) -> Result<(Val, Val, T), String>,
+        on_complete: impl FnOnce(&mut Self, T) -> Result<(), String>,
     ) -> Result<(), String> {
         let saved = (self.ea, self.checked);
         let entry = self.blocks.len();
@@ -285,12 +286,21 @@ impl Builder {
         let nonzero = self.bin(Binary::Ne, count, lit(count.width(), 0));
         self.end(Term::Jump(loop_edge(count)));
         let param = self.bind(count.width());
-        let (next, keep_going) = body(self, Val::Ssa(param))?;
+        let (next, keep_going, final_state) = body(self, Val::Ssa(param))?;
         let nonzero_next = self.bin(Binary::Ne, next, lit(next.width(), 0));
         let again = self.bin(Binary::And, nonzero_next, keep_going);
-        let done = Edge { block: BlockId(self.blocks.len() as u32 + 1), args: vec![] };
-        self.end(Term::BranchIf { cond: again.operand(), yes: loop_edge(next), no: done.clone() });
+        let commit_block = BlockId(self.blocks.len() as u32 + 1);
+        self.end(Term::BranchIf {
+            cond: again.operand(),
+            yes: loop_edge(next),
+            no: Edge { block: commit_block, args: vec![] },
+        });
         self.blocks[body_start].params.push(param);
+        // Commit final-iteration state (e.g. SCAS flags) only after the loop exits
+        // without faulting; a count==0 entry skips straight to `done`.
+        on_complete(self, final_state)?;
+        let done = Edge { block: BlockId(self.blocks.len() as u32 + 1), args: vec![] };
+        self.end(Term::Jump(done.clone()));
         self.blocks[entry].term = Term::BranchIf {
             cond: nonzero.operand(),
             yes: loop_edge(count),

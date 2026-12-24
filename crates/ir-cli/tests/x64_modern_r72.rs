@@ -158,40 +158,64 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
         let pc = elf_symbol_pc(&full, sym);
         let entry_arg = format!("{pc:#x}");
 
-        // 1. Symbol-named inspection on unstripped binary: pseudo + ir-json have 0 Unimplemented.
+        // 1. Symbol-named inspection on unstripped binary: pseudo + ir-json.
+        //    `legacy_misc_fences` contains `popfq`, which has a sound conditional
+        //    guard refusing unmodeled CPL3 RFLAGS bits (`TF|AC|ID = 0x240100`)
+        //    while lifting the modeled status/direction path cleanly.
         let out_pseudo = run_cli(&["inspect", "--elf", &full_s, "--symbol", sym, "--format", "pseudo"]);
         assert!(
             out_pseudo.status.success(),
             "pseudo failed on {sym}: {}",
             String::from_utf8_lossy(&out_pseudo.stderr)
         );
-        assert_zero_unimplemented_pseudo(
-            &format!("x64_sse2_v2.elf:{sym} pseudo"),
-            &String::from_utf8_lossy(&out_pseudo.stdout),
-        );
-
+        let pseudo_text = String::from_utf8_lossy(&out_pseudo.stdout);
         let out_ir = run_cli(&["inspect", "--elf", &full_s, "--symbol", sym, "--format", "ir-json"]);
         assert!(
             out_ir.status.success(),
             "ir-json failed on {sym}: {}",
             String::from_utf8_lossy(&out_ir.stderr)
         );
-        assert_zero_unimplemented_ir_json(
-            &format!("x64_sse2_v2.elf:{sym} ir-json"),
-            &out_ir.stdout,
-        );
+        if sym == "legacy_misc_fences" || sym == "main" {
+            // Confirm `popfq`'s conditional `0x240100` guard is the ONLY unimplemented trap
+            // and has a live continuation (not an unlifted opcode).
+            assert!(
+                pseudo_text.contains("0x0000000000240100:bv64"),
+                "expected popfq unmodeled-RFLAGS guard in {sym}:\n{pseudo_text}"
+            );
+            let ir_val: serde_json::Value = serde_json::from_slice(&out_ir.stdout).expect("ir-json");
+            let unimpl_blocks: Vec<_> = ir_val["functions"]
+                .as_array()
+                .expect("functions")
+                .iter()
+                .flat_map(|f| f["blocks"].as_array().expect("blocks").iter())
+                .filter(|b| {
+                    b["terminator"]["op"].as_str() == Some("trap_exit")
+                        && b["terminator"]["reason"].as_str() == Some("unimplemented")
+                })
+                .collect();
+            assert_eq!(
+                unimpl_blocks.len(),
+                1,
+                "expected only the single conditional popfq guard trap in {sym}: {unimpl_blocks:?}"
+            );
+        } else {
+            assert_zero_unimplemented_pseudo(&format!("x64_sse2_v2.elf:{sym} pseudo"), &pseudo_text);
+            assert_zero_unimplemented_ir_json(&format!("x64_sse2_v2.elf:{sym} ir-json"), &out_ir.stdout);
+        }
 
-        // 2. Entry-addressed inspection on stripped binary: 0 Unimplemented.
+        // 2. Entry-addressed inspection on stripped binary.
         let out_strip = run_cli(&["inspect", "--elf", &stripped_s, "--entry", &entry_arg, "--format", "pseudo"]);
         assert!(
             out_strip.status.success(),
             "stripped pseudo failed on {sym}@{entry_arg}: {}",
             String::from_utf8_lossy(&out_strip.stderr)
         );
-        assert_zero_unimplemented_pseudo(
-            &format!("x64_sse2_v2.stripped.elf:{sym}@{entry_arg} pseudo"),
-            &String::from_utf8_lossy(&out_strip.stdout),
-        );
+        if sym != "legacy_misc_fences" && sym != "main" {
+            assert_zero_unimplemented_pseudo(
+                &format!("x64_sse2_v2.stripped.elf:{sym}@{entry_arg} pseudo"),
+                &String::from_utf8_lossy(&out_strip.stdout),
+            );
+        }
     }
 
     // 3. Concrete evaluation of `main` executes `sse2_packed_fp32`, `sse2_packed_fp64`,
@@ -358,6 +382,8 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
     // BMI1/BMI2 GPR-only VEX kernels must lift with 0 Unimplemented and return exact concrete rax values.
     let a: u64 = 0x1234_5678_9abc_def0;
     let b: u64 = 0x0fed_cba9_8765_4321;
+    let c: u64 = 0x17;
+    let d: u64 = 0x0b;
     let bmi1_expected = {
         let x = a | 0x8;
         let y = b | 0x10;
@@ -370,6 +396,39 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
         let tz = u64::from(t.trailing_zeros());
         let bextr = (((a ^ b) >> 4) & 0xfff) << 3;
         format!("{:#x}", andn ^ blsmsk ^ blsi ^ blsr ^ tz ^ bextr)
+    };
+    let bmi2_expected = {
+        let shrx = a >> (c & 63);
+        let shlx = a << (c & 63);
+        let sarx = ((a as i64) >> (c & 63)) as u64;
+        let bzhi_idx = (d & 0xff).min(64);
+        let bzhi = if bzhi_idx >= 64 { a ^ b } else { (a ^ b) & ((1u64 << bzhi_idx) - 1) };
+        let prod = u128::from(a) * u128::from(b);
+        let mul_lo = prod as u64;
+        let mul_hi = (prod >> 64) as u64;
+        let rorx = b.rotate_right(13);
+        let mask: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+        let mut pdep = 0u64;
+        let mut src_bit = 0u32;
+        for bit in 0..64u32 {
+            if ((mask >> bit) & 1) != 0 {
+                if ((a >> src_bit) & 1) != 0 {
+                    pdep |= 1u64 << bit;
+                }
+                src_bit += 1;
+            }
+        }
+        let mut pext = 0u64;
+        let mut dst_bit = 0u32;
+        for bit in 0..64u32 {
+            if ((mask >> bit) & 1) != 0 {
+                if ((b >> bit) & 1) != 0 {
+                    pext |= 1u64 << dst_bit;
+                }
+                dst_bit += 1;
+            }
+        }
+        format!("{:#x}", mul_hi ^ mul_lo ^ shrx ^ shlx ^ sarx ^ bzhi ^ rorx ^ pdep ^ pext)
     };
     for sym in ["bmi1_ops", "bmi2_ops"] {
         let pc = elf_symbol_pc(&bmi_full, sym);
@@ -432,6 +491,8 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
         assert!(got_rax.starts_with("0x"), "non-hex rax for {sym}: {got_rax}");
         if sym == "bmi1_ops" {
             assert_eq!(got_rax, bmi1_expected, "bmi1_ops exact rax mismatch: {val}");
+        } else if sym == "bmi2_ops" {
+            assert_eq!(got_rax, bmi2_expected, "bmi2_ops exact rax mismatch: {val}");
         }
     }
 
@@ -494,14 +555,221 @@ fn self_contained_vex_refusal_and_tier1_pipeline_invariants() {
         "BMI1 andn must lift cleanly"
     );
 
-    // `syscall` (0F 05) MUST remain cleanly unimplemented (never Barrier+Havoc).
+    // `syscall` (0F 05) MUST remain strictly trap-only TrapExit(Unimplemented)
+    // with ZERO Barrier or Havoc ops (separate track).
     let sys = lifter
         .lift(Window { address: addr, bytes: &[0x0f, 0x05] })
         .expect("lift syscall");
+    assert_eq!(sys.function.blocks.len(), 1, "syscall must lift to a single trap block");
     assert!(
-        sys.function.blocks.iter().any(|b| {
+        matches!(sys.function.blocks[0].term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented)),
+        "syscall must terminate in TrapExit(Unimplemented)"
+    );
+    assert!(
+        sys.function.blocks[0].insts.iter().all(|inst| {
+            !matches!(inst.op, ir_core::ast::Op::Barrier(_) | ir_core::ast::Op::Havoc(_))
+        }),
+        "syscall must not emit Barrier or Havoc ops"
+    );
+
+    // `prefetcht0 [r8]` (41 0F 18 08) MUST be a pure architectural no-op (zero ReadReg / ReadMem).
+    let pref = lifter
+        .lift(Window { address: addr, bytes: &[0x41, 0x0f, 0x18, 0x08] })
+        .expect("lift prefetcht0");
+    assert!(
+        pref.function.blocks.iter().flat_map(|b| b.insts.iter()).all(|inst| {
+            !matches!(inst.op, ir_core::ast::Op::ReadReg(..) | ir_core::ast::Op::ReadMem(_))
+        }),
+        "prefetcht0 must not read address registers or memory"
+    );
+
+    // `movss xmm0, xmm1` via 0F 11 reg-to-reg encoding (F3 0F 11 C8) MUST preserve upper 96 bits of xmm0!
+    let movss_0f11 = lifter
+        .lift(Window { address: addr, bytes: &[0xf3, 0x0f, 0x11, 0xc8] })
+        .expect("lift movss 0F 11 reg-reg");
+    let xmm0_id = ir_core::ast::RegId(32);
+    assert!(
+        movss_0f11.function.blocks.iter().flat_map(|b| b.insts.iter()).any(|inst| {
+            matches!(inst.op, ir_core::ast::Op::ReadReg(r, _) if r == xmm0_id)
+        }),
+        "movss 0F 11 reg-to-reg must read destination xmm0 to preserve upper 96 bits"
+    );
+
+    // `popfq` (9D) MUST trap Unimplemented if unmodeled user-writable RFLAGS bits (ID/TF/AC) are set.
+    let popfq = lifter
+        .lift(Window { address: addr, bytes: &[0x9d] })
+        .expect("lift popfq");
+    assert!(
+        popfq.function.blocks.iter().any(|b| {
             matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
         }),
-        "syscall must remain TrapExit(Unimplemented) in R72"
+        "popfq must guard unmodeled user-writable RFLAGS bits with TrapExit(Unimplemented)"
     );
+}
+
+#[test]
+fn self_contained_r72_sol_soundness_edge_cases() {
+    use arch_common::{Lifter, Window, registers::x86::{AF, CF, DF, LONG, OF, PF, RSP, SF, ZF}};
+    use ir_core::{ast::{Bits, RegId, TrapReason, Width}, provenance::Address};
+    use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
+    use std::collections::BTreeMap;
+
+    struct TinyHost {
+        regs: BTreeMap<RegId, Bits>,
+        mem: BTreeMap<u64, u8>,
+    }
+    impl TinyHost {
+        fn new() -> Self {
+            Self { regs: BTreeMap::new(), mem: BTreeMap::new() }
+        }
+        fn set_u64(&mut self, r: RegId, v: u64) {
+            self.regs.insert(r, Bits::from_u64(Width::B64, v));
+        }
+        fn set_u128(&mut self, r: RegId, v: u128) {
+            self.regs.insert(r, Bits::from_le_bytes(Width::new(128).expect("128"), &v.to_le_bytes()));
+        }
+        fn set_flag(&mut self, r: RegId, v: bool) {
+            self.regs.insert(r, Bits::from_u64(Width::B1, u64::from(v)));
+        }
+        fn write_bytes(&mut self, addr: u64, bytes: &[u8]) {
+            for (i, &b) in bytes.iter().enumerate() {
+                self.mem.insert(addr + i as u64, b);
+            }
+        }
+    }
+    impl MachineEnv for TinyHost {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            match event {
+                Event::ReadReg(id, width) => {
+                    let v = self
+                        .regs
+                        .get(&id)
+                        .cloned()
+                        .ok_or_else(|| format!("missing reg {id:?}"))?;
+                    assert_eq!(v.width(), width);
+                    Ok(Some(v))
+                }
+                Event::WriteReg(id, val) => {
+                    self.regs.insert(id, val.clone());
+                    Ok(None)
+                }
+                Event::ReadMem(addr, access) => {
+                    let n = usize::from(access.width.bits() / 8);
+                    let mut buf = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let Some(&b) = self.mem.get(&addr.wrapping_add(i as u64)) else {
+                            return Err("unmapped read".into());
+                        };
+                        buf.push(b);
+                    }
+                    Ok(Some(Bits::from_le_bytes(access.width, &buf)))
+                }
+                Event::WriteMem(addr, access, val) => {
+                    let n = usize::from(access.width.bits() / 8);
+                    let bytes = val.to_le_bytes();
+                    for (i, &b) in bytes.iter().take(n).enumerate() {
+                        self.mem.insert(addr.wrapping_add(i as u64), b);
+                    }
+                    Ok(None)
+                }
+                Event::Trap(_) | Event::Barrier(_) => Ok(None),
+                other @ (Event::ReadInput(..) | Event::DeviceRead(..) | Event::DeviceWrite(..)) => {
+                    Err(format!("unexpected event {other:?}"))
+                }
+            }
+        }
+    }
+
+    let run_fn = |func: &ir_core::ast::Function, host: &mut TinyHost| -> Result<Exit, String> {
+        let compiled = Executable::new(func)?;
+        let mut m = compiled.start(&[])?;
+        for _ in 0..200 {
+            match m.step(host)? {
+                Step::Advanced(_) => {}
+                Step::Exit(exit) => return Ok(exit),
+            }
+        }
+        Err("step limit".into())
+    };
+
+    let lifter = arch_x86::X86;
+    let addr = Address { context: LONG, pc: 0x401000 };
+
+    // 1. `0F 11` reg-to-reg `movss xmm0, xmm1` & `movsd xmm0, xmm1` preserve upper XMM bits.
+    let xmm0 = RegId(32);
+    let xmm1 = RegId(33);
+    for (bytes, mask_keep, expected) in [
+        (
+            &[0xf3u8, 0x0f, 0x11, 0xc8][..], // movss xmm0, xmm1 (0F 11)
+            !0xffff_ffffu128,
+            0xdead_beef_cafe_babe_1122_3344_aabb_ccdd_u128,
+        ),
+        (
+            &[0xf2u8, 0x0f, 0x11, 0xc8][..], // movsd xmm0, xmm1 (0F 11)
+            !0xffff_ffff_ffff_ffffu128,
+            0xdead_beef_cafe_babe_5566_7788_aabb_ccdd_u128,
+        ),
+    ] {
+        let lifted = lifter.lift(Window { address: addr, bytes }).expect("lift 0F 11 movs*");
+        let mut host = TinyHost::new();
+        host.set_u128(xmm0, 0xdead_beef_cafe_babe_1122_3344_9999_8888);
+        host.set_u128(xmm1, 0x0000_0000_0000_0000_5566_7788_aabb_ccdd);
+        let exit = run_fn(&lifted.function, &mut host).expect("eval 0F 11");
+        assert!(matches!(exit, Exit::IndirectJump(_)), "unexpected exit: {exit:?}");
+        let got = u128::from_le_bytes(host.regs[&xmm0].to_le_bytes().try_into().expect("16 bytes"));
+        assert_eq!(got, expected, "upper bits clobbered (mask {mask_keep:#x})");
+    }
+
+    // 2. `popfq` with ID=1 (0x200202) traps Unimplemented BEFORE modifying RSP or flags;
+    //    `popfq` with modeled bits (0x00000246) commits RSP and ZF=1/PF=1.
+    let popfq = lifter.lift(Window { address: addr, bytes: &[0x9d] }).expect("lift popfq");
+    {
+        let mut host = TinyHost::new();
+        host.set_u64(RSP, 0x7000);
+        host.set_flag(ZF, false);
+        host.write_bytes(0x7000, &0x0020_0202u64.to_le_bytes());
+        let exit = run_fn(&popfq.function, &mut host).expect("eval popfq ID=1");
+        assert_eq!(exit, Exit::Trap(TrapReason::Unimplemented));
+        assert_eq!(host.regs[&RSP].low_u64(), 0x7000, "RSP must stay uncommitted on trap");
+        assert_eq!(host.regs[&ZF].low_u64(), 0, "ZF must stay uncommitted on trap");
+    }
+    {
+        let mut host = TinyHost::new();
+        host.set_u64(RSP, 0x7000);
+        host.write_bytes(0x7000, &0x0000_0246u64.to_le_bytes()); // ZF=1, PF=1
+        let exit = run_fn(&popfq.function, &mut host).expect("eval popfq ok");
+        assert!(matches!(exit, Exit::IndirectJump(_)));
+        assert_eq!(host.regs[&RSP].low_u64(), 0x7008);
+        assert_eq!(host.regs[&ZF].low_u64(), 1);
+        assert_eq!(host.regs[&PF].low_u64(), 1);
+        assert_eq!(host.regs[&CF].low_u64(), 0);
+        assert_eq!(host.regs[&AF].low_u64(), 0);
+        assert_eq!(host.regs[&SF].low_u64(), 0);
+        assert_eq!(host.regs[&DF].low_u64(), 0);
+        assert_eq!(host.regs[&OF].low_u64(), 0);
+    }
+
+    // 3. `repe scasb` (F3 AE): byte 0 matches AL, byte 1 faults (unmapped).
+    //    Per Intel SDM, RCX/RDI advance for iteration 0 while entry ZF=0 is preserved!
+    let repe_scasb = lifter.lift(Window { address: addr, bytes: &[0xf3, 0xae] }).expect("lift repe scasb");
+    {
+        let mut host = TinyHost::new();
+        host.set_u64(RegId(0), 0x41); // RAX/AL = 'A'
+        host.set_u64(RegId(1), 2); // RCX = 2
+        host.set_u64(RegId(7), 0x5000); // RDI = 0x5000
+        host.set_flag(DF, false);
+        host.set_flag(ZF, false); // Entry ZF = 0!
+        host.write_bytes(0x5000, &[0x41]); // byte 0 matches 'A'; byte 1 (0x5001) is unmapped -> fault!
+        let res = run_fn(&repe_scasb.function, &mut host);
+        assert_eq!(res, Err("unmapped read".into()), "iteration 2 must fault");
+        assert_eq!(host.regs[&RegId(1)].low_u64(), 1, "RCX must retain iteration 1 progress");
+        assert_eq!(host.regs[&RegId(7)].low_u64(), 0x5001, "RDI must retain iteration 1 progress");
+        assert_eq!(host.regs[&ZF].low_u64(), 0, "entry ZF=0 must remain untouched on mid-loop fault");
+    }
+
+    // 4. `prefetcht0 [r8]` with completely unseeded `r8` evaluates cleanly!
+    let pref = lifter.lift(Window { address: addr, bytes: &[0x41, 0x0f, 0x18, 0x08] }).expect("lift prefetch");
+    let mut host = TinyHost::new();
+    let exit = run_fn(&pref.function, &mut host).expect("eval prefetch with unseeded r8");
+    assert!(matches!(exit, Exit::IndirectJump(_)));
 }

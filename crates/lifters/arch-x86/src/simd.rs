@@ -133,7 +133,10 @@ fn moves(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
                 b.operand(i, 1, width)?
             };
             let merge_high = matches!(code, Movhps_xmm_m64 | Movhpd_xmm_m64 | Movlhps_xmm_xmm);
-            let merge_low = (matches!(code, Movss_xmm_xmmm32 | Movsd_xmm_xmmm64) && src_xmm)
+            let merge_low = (matches!(
+                code,
+                Movss_xmm_xmmm32 | Movss_xmmm32_xmm | Movsd_xmm_xmmm64 | Movsd_xmmm64_xmm
+            ) && src_xmm)
                 || matches!(code, Movlps_xmm_m64 | Movlpd_xmm_m64 | Movhlps_xmm_xmm);
             let value = if !dst_xmm {
                 src
