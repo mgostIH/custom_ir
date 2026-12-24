@@ -5475,3 +5475,39 @@ Frozen Rust commit: `48b6384a` (`48b6384a6b77703714d542b568ea59bbf16af6c6`; **al
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Audited baseline cache:** `/home/dennis/.cache/custom_ir-cert-baseline/r72-48b6384a`.
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round72-48b6384a-evidence.tar.gz` (`116,869` B; SHA-256 `94c05037e07e1a730ebdb0c8fd2426cb9a0579c707c8a8d8ed23eb28c2d8d3fe`; `16/16` `sha256sum -c` OK, `0` forbidden files).
+
+## 75 — Round 74 & Round 73
+
+- **Round 74 (`c4f76bf4`, merged to `master` first):** zero V34 / `Cargo.lock` / `sat_solver.rev` delta; `83/83` Python tool tests, `mgba_conformance` `10/10`, `MGBA_BUILD_DIR=""` stub settles in `0.04s`, `r74-astra` **`Approved`**.
+- **Round 73 (`98e463a5` prod / `85e0cf01` test-only, rebased onto `c4f76bf4`):** zero V34 / `Cargo.lock` / `sat_solver.rev` delta. Quiet-host `tools/cert_round.py --jobs 12 --audit-lifter-expansion` vs. R72 `48b6384a` (`/tmp/r73-r72-bin`, `55e5f5d4…`; `b1_wall_seconds=368.518s`, `reuse_b1_j12=True`): **`21/21` `j1/j4 == j12`**, **`21/21` `cold == warm` (`0` misses)**, **`4/4` live `trace-audit v2`** (`0` ambiguous, `0` discrepancies), **`13/21` exact R72→R73 SHA-256 parity**, **`0` lost `exhaustive`, `0` target changes, `0` ambiguous, `0` lost return PCs, `0` new failures/truncations**.
+
+| Target | Exact R72=R73 | R72 → R73 s | R73 Cold / Warm s | V34 Bytes (R72 → R73) | `unm_here` | `unm_trans` | MXCSR | Added ex. / Ret Δ / Fail/Trunc Δ |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| `c_sys_easy` | True | 0.009957 → 0.009599 | 0.011852 / 0.008521 | 6,991 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `c_sys_medium` | True | 0.014309 → 0.014652 | 0.017727 / 0.011573 | 8,364 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `c_sys_hard` | True | 0.011465 → 0.011884 | 0.01337 / 0.009055 | 7,404 | 0 → 0 | 0 → 0 | 4 → 4 | 0 / +0 / +0/+0 |
+| `cpp_hard` | True | 0.074303 → 0.080322 | 0.084758 / 0.042789 | 27,440 | 0 → 0 | 0 → 0 | 58 → 58 | 0 / +0 / +0/+0 |
+| `abi_hard` | True | 0.013641 → 0.012482 | 0.015242 / 0.008826 | 7,426 | 0 → 0 | 0 → 0 | 8 → 8 | 0 / +0 / +0/+0 |
+| `obf_easy` | True | 0.019163 → 0.019613 | 0.020602 / 0.009873 | 6,893 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `obf_medium` | True | 0.026771 → 0.025919 | 0.027651 / 0.011387 | 6,773 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `obf_hard` | True | 0.014619 → 0.014904 | 0.016186 / 0.010753 | 7,111 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `rust_hard` | True | 7.82405 → 12.106508 | 7.757131 / 0.9285 | 360,964 | 0 → 0 | 0 → 0 | 7 → 7 | 0 / +0 / +0/+0 |
+| `emerald` | True | 11.049525 → 14.684054 | 14.685631 / 5.150108 | 7,768,921 | 0 → 0 | 0 → 0 | 0 → 0 | 0 / +0 / +0/+0 |
+| `sm64-default` | True | 4.298493 → 6.502841 | 4.399433 / 1.332279 | 1,130,794 | 17 → 17 | 475 → 475 | 0 → 0 | 0 / +0 / +0/+0 |
+| `zlib1.alone` | True | 1.469415 → 1.606446 | 1.57874 / 0.283763 | 268,606 | 4 → 4 | 56 → 56 | 0 → 0 | 0 / +0 / +0/+0 |
+| `sqlite3.alone` | True | 15.945815 → 20.195482 | 16.133982 / 2.126692 | 2,752,364 | 4 → 4 | 1,024 → 1,024 | 491 → 491 | 0 / +0 / +0/+0 |
+| `fmod.alone` | False | 24.608695 → 25.394125 | 25.69277 / 4.488871 | 4,220,514 → 4,264,517 | 73 → 43 | 2,403 → 2,297 | 19,698 → 20,530 | +4 / +74 / +0/-1 |
+| `libcocos2d.alone` | False | 4.368453 → 5.571734 | 5.367339 / 3.568223 | 14,208,010 → 14,222,799 | 14 → 12 | 1,216 → 1,216 | 5,630 → 5,630 | 0 / +3 / +0/+0 |
+| `libExtensions.alone` | False | 0.442822 → 0.473261 | 0.50076 / 0.399363 | 942,795 → 943,939 | 5 → 5 | 47 → 47 | 521 → 521 | 0 / +1 / +0/+0 |
+| `libcocos2d.linked` | False | 4.532225 → 4.403357 | 5.342358 / 3.550822 | 14,171,778 → 14,186,489 | 14 → 12 | 1,220 → 1,220 | 5,630 → 5,630 | 0 / +3 / +0/+0 |
+| `libExtensions.linked` | False | 2.080599 → 2.232956 | 2.208116 / 2.063053 | 651,247 → 651,509 | 5 → 5 | 163 → 163 | 521 → 521 | 0 / +1 / +0/+0 |
+| `GeometryDash.linked` | False | 45.471559 → 71.40187 | 46.480986 / 17.217963 | 11,892,237 → 11,900,104 | 26 → 19 | 4,549 → 4,535 | 31,215 → 31,215 | 0 / +8 / +0/+0 |
+| `libExtensions.linked+optin` | False | 2.092521 → 2.240507 | 2.197564 / 2.049637 | 651,387 → 651,609 | 5 → 5 | 163 → 163 | 521 → 521 | 0 / +1 / +0/+0 |
+| `GeometryDash.linked+optin` | False | 45.123948 → 71.182025 | 46.225934 / 17.161958 | 11,993,626 → 11,999,005 | 26 → 19 | 4,549 → 4,535 | 31,215 → 31,215 | 0 / +8 / +0/+0 |
+
+- **Emerald QIDX v15:** `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R72).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Portable release smoke:** `custom-ir-alpha-r73-linux-x86_64.tar.gz` (`37,236,812` B; SHA-256 `926f754f03d3ff12b677594510c31aa045a31a753266cb629fbfd70b912a12fa`; `status: passed`, `mcp: {opt_ir_ok: true, tools_count: 39}`, `ir-linux-adapter: ExactMatch`, `ir-gdb-adapter: Returned / return_boundary_only`, `ir-mgba-adapter: stub_honest`).
+- **Candidate cache:** `/home/dennis/.cache/custom_ir-cert-baseline/r73-85e0cf01`.
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round73-85e0cf01-evidence.tar.gz` (`16,766` B; SHA-256 `39c551e2b0f50a9f0a1271c62bc6b73908b5ee01274074d74c593e19bc56f41a`; `5/5` `sha256sum -c` OK, `0` forbidden files).
+- **Timing note:** R73 `j12` column reflects reused B.1 wave runs (sharing CPU across wave workers), whereas `Cold` column runs serially (`rust_hard` `7.76s` cold vs `7.82s` R72; `GeometryDash.linked` `46.48s` cold vs `45.47s` R72; `fmod.alone` `25.69s` cold vs `24.61s` R72).
