@@ -450,12 +450,16 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         return Ok(DiffRun { arch: machine.contract().target, report });
     }
     machine.remove(id).map_err(runtime_error)?;
-    // Probe the full ymm0h..15h bank once: only fall back on explicit
-    // UnknownRegister/UnsupportedCapability, never swallow transport closure or
-    // assume ymm1h..15h exist from ymm0h alone.
+    // Probe the full ymm0h..15h bank once (lockstep IRPB v8 peers; pre-R73 peers
+    // reject RegId(48..=63) at wire decode and fail closed without reusing a closed
+    // transport). Fall back cleanly when the peer reports unavailable/missing ymmh.
     let has_ymmh = match machine.snapshot(&StateQuery { regs: (48..64).map(RegId).collect(), mem_spans: Vec::new() }) {
         Ok(ps) => (48..64).all(|n| ps.regs.contains_key(&RegId(n))),
-        Err(ir_protocol::RuntimeError::UnknownRegister(RegId(48..=63)) | ir_protocol::RuntimeError::UnsupportedCapability(_)) => false,
+        Err(
+            ir_protocol::RuntimeError::UnknownRegister(RegId(48..=63))
+            | ir_protocol::RuntimeError::MissingRegister(RegId(48..=63))
+            | ir_protocol::RuntimeError::UnsupportedCapability(_),
+        ) => false,
         Err(err) => return Err(runtime_error(err)),
     };
     if has_ymmh {
