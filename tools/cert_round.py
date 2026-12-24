@@ -369,6 +369,28 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
     corroborated_to_exhaustive = []
     ambiguous_siblings = []
 
+    # Catch missing-source transitions at identical non-None blocks (e.g.
+    # Open(source=None, block=7) -> Exhaustive(source=[0,104], block=7)).
+    def by_block(sites):
+        mapped = {}
+        for (owner, block, kind, source), (state, targets, _details) in sites.items():
+            if block is not None:
+                mapped.setdefault((owner, block, kind), []).append((source, state, targets))
+        return mapped
+
+    old_blocks = by_block(before)
+    new_blocks = by_block(after)
+    for bkey in sorted(set(old_blocks) & set(new_blocks)):
+        old_srcs = {src for src, _s, _t in old_blocks[bkey]}
+        new_srcs = {src for src, _s, _t in new_blocks[bkey]}
+        if old_srcs != new_srcs and (None in old_srcs or None in new_srcs):
+            ambiguous_siblings.append({
+                'key': [list(bkey[0]), bkey[2], None],
+                'block': bkey[1],
+                'old_sources': [None if s is None else list(s) for s in sorted(old_srcs, key=lambda x: x or (-1, -1))],
+                'new_sources': [None if s is None else list(s) for s in sorted(new_srcs, key=lambda x: x or (-1, -1))],
+            })
+
     for sem_key in sorted(set(old_groups) | set(new_groups), key=lambda k: (k[0], k[1], k[2] or (-1, -1))):
         old_list = old_groups.get(sem_key, [])
         new_list = new_groups.get(sem_key, [])

@@ -144,7 +144,7 @@ def parse_dynamic_tags(readelf_output: str) -> dict[str, list[str]]:
     """Extract NEEDED, RPATH, and RUNPATH bracketed entries from `readelf -d`."""
     tags: dict[str, list[str]] = {'NEEDED': [], 'RPATH': [], 'RUNPATH': []}
     for line in readelf_output.splitlines():
-        m = re.search(r'\((NEEDED|RPATH|RUNPATH)\)\s+[^:]+:\s+\[([^\]]*)\]', line)
+        m = re.search(r'\((NEEDED|RPATH|RUNPATH)\)\s+[^:]+:\s+\[(.*)\]\s*$', line)
         if m:
             tags[m.group(1)].append(m.group(2))
     return tags
@@ -153,11 +153,13 @@ def parse_dynamic_tags(readelf_output: str) -> dict[str, list[str]]:
 def is_allowed_system_lib_path(path_str: str) -> bool:
     if not path_str.startswith('/'):
         return False
+    # Resolve the original path BEFORE normpath so symlink/.. traversals are resolved
+    # by the filesystem first rather than lexically erased.
+    resolved = str(Path(path_str).resolve(strict=False))
     norm = os.path.normpath(path_str)
-    resolved = str(Path(norm).resolve(strict=False))
     return all(
         any(candidate.startswith(sys_p) or candidate == sys_p.rstrip('/') for sys_p in SYSTEM_LIB_PREFIXES)
-        for candidate in (norm, resolved)
+        for candidate in (resolved, norm)
     )
 
 

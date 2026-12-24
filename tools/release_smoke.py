@@ -222,11 +222,18 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
     if replies[0].get('id') != 1 or replies[1].get('id') != 2 or replies[2].get('id') != 3:
         raise ValueError(f'unexpected MCP reply IDs: {[r.get("id") for r in replies]}')
     init_res = replies[0]['result']
+    server_info = init_res.get('serverInfo') if isinstance(init_res, dict) else None
+    capabilities = init_res.get('capabilities') if isinstance(init_res, dict) else None
     if (
         not isinstance(init_res, dict)
         or init_res.get('protocolVersion') != '2025-11-25'
-        or not isinstance(init_res.get('capabilities'), dict)
-        or not isinstance(init_res.get('serverInfo'), dict)
+        or not isinstance(capabilities, dict)
+        or not isinstance(capabilities.get('tools'), dict)
+        or not isinstance(server_info, dict)
+        or not isinstance(server_info.get('name'), str)
+        or not server_info['name'].strip()
+        or not isinstance(server_info.get('version'), str)
+        or not server_info['version'].strip()
     ):
         raise ValueError(f'invalid MCP initialize result: {init_res!r}')
     tools = [t['name'] for t in replies[1]['result']['tools']]
@@ -235,7 +242,14 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
     content = replies[2]['result']['content'][0]['text']
     parsed = json.loads(content)
     out_ir = parsed.get('output', '')
-    if parsed.get('truncated') or 'add' not in out_ir or '0:bv64' in out_ir:
+    add_match = re.search(r'^\s*%(\w+):\s*bv64\s*=\s*add\s+%(\w+),\s*%(\w+)\s*$', out_ir, re.MULTILINE)
+    if (
+        parsed.get('truncated')
+        or add_match is None
+        or add_match.group(2) == add_match.group(3)
+        or '0:bv64' in out_ir
+        or not re.search(rf'^\s*ret\s+%{re.escape(add_match.group(1))}\s*$', out_ir, re.MULTILINE)
+    ):
         raise ValueError(f'unexpected opt_ir MCP output (expected simplified add without 0:bv64): {parsed}')
     return {'tools_count': len(tools), 'opt_ir_ok': True}
 
@@ -480,9 +494,18 @@ def check_mgba_adapter(
     if not has_bin:
         raise ValueError(f'manifest reports ir-mgba-adapter={status!r}, but binary is missing')
     if status == 'stub':
-        proc = subprocess.run([str(binary), '--help'], cwd=cwd, env=env, capture_output=True, text=True, check=False)
-        if proc.returncode != 0 and 'without live mGBA' not in (proc.stderr + proc.stdout) and 'usage:' not in (proc.stderr + proc.stdout).lower():
-            raise ValueError(f'stub ir-mgba-adapter behaved unexpectedly ({proc.returncode}): {proc.stderr}')
+        with tempfile.TemporaryDirectory(prefix='mgba-stub-rom-') as td:
+            fake_rom = Path(td) / 'stub.gba'
+            fake_rom.write_bytes(b'\x00' * 192)
+            proc = subprocess.run(
+                [str(binary), '--rom', str(fake_rom)],
+                stdin=subprocess.DEVNULL, cwd=cwd, env=env, capture_output=True, text=True, timeout=10, check=False,
+            )
+        combined = proc.stderr + proc.stdout
+        if proc.returncode == 0 or 'ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)' not in combined:
+            raise ValueError(
+                f'stub ir-mgba-adapter did not emit expected unavailable diagnostic (rc={proc.returncode}): {combined!r}'
+            )
         rd = subprocess.run(['readelf', '-d', str(binary)], cwd=cwd, env=env, capture_output=True, text=True, check=True)
         if 'libmgba' in rd.stdout:
             raise ValueError('manifest labels ir-mgba-adapter as stub, but binary links libmgba')
@@ -532,6 +555,18 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
                 raise ValueError(f'manifest advertises license {lic_name!r}, but file is missing')
             required.add(lic_name)
         verify_checksums(root, required_paths=required)
+        for name, meta in manifest_bins.items():
+            bin_path = root / 'bin' / name
+            if not isinstance(meta, dict):
+                raise ValueError(f'MANIFEST.json binaries[{name!r}] must be an object')
+            actual_size = bin_path.stat().st_size
+            actual_sha = sha256_file(bin_path)
+            if meta.get('size_bytes') != actual_size or meta.get('sha256') != actual_sha:
+                raise ValueError(
+                    f'MANIFEST.json metadata mismatch for {name}: '
+                    f'manifest=({meta.get("size_bytes")}, {meta.get("sha256")}), '
+                    f'actual=({actual_size}, {actual_sha})'
+                )
         check_rpaths(root, manifest_bins, env, allow_nonportable_rpath=allow_nonportable_rpath)
 
         cli = root / 'bin' / 'custom-ir'

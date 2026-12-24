@@ -110,6 +110,13 @@ class ReleasePackageTests(unittest.TestCase):
             find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['relative/lib']}),
             ['RUNPATH:relative/lib'],
         )
+        # Bracket ']' inside a legal path must not truncate parsing before later RUNPATH entries.
+        bracket_sample = ' 0x000000000000001d (RUNPATH) Library runpath: [/opt/a]b:/home/dev/lib]\n'
+        self.assertEqual(parse_dynamic_tags(bracket_sample)['RUNPATH'], ['/opt/a]b:/home/dev/lib'])
+        self.assertEqual(
+            find_forbidden_paths(parse_dynamic_tags(bracket_sample)),
+            ['RUNPATH:/opt/a]b', 'RUNPATH:/home/dev/lib'],
+        )
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             pkg = root / 'pkg'

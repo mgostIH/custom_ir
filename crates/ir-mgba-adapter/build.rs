@@ -129,10 +129,11 @@ fn main() {
                 PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"))
                     .join(dir)
             };
-            if let Some(existing) = abs_dir.ancestors().find(|p| p.exists()) {
-                // Watch the nearest existing ancestor instead of nonexistent files:
-                // Cargo treats missing rerun-if-changed inputs as permanently dirty.
-                println!("cargo::rerun-if-changed={}", existing.display());
+            // Only watch the requested build directory when it already exists:
+            // walking up to a shared parent or `/` creates unbounded recursive watches,
+            // and watching nonexistent files keeps stub builds permanently dirty.
+            if abs_dir.is_dir() {
+                println!("cargo::rerun-if-changed={}", abs_dir.display());
             }
         }
         println!(

@@ -452,6 +452,33 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertFalse(res_shrunk['hard_soundness_ok'])
             self.assertEqual(res_shrunk['ambiguous_siblings'], 1)
 
+            # Open(source=None) -> Exhaustive(source=[0, 104]) at the same block must fail hard.
+            def write_custom_src(path, site):
+                rows = [
+                    {'kind': 'header', 'version': INDEX_VERSION,
+                     'header': {'semantic_contract': {'sha1': 'ab' * 20, 'isa': 'x86'}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': [site]},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+
+            unsourced = write_custom_src(root / 'unsourced.index', {
+                'kind': 'computed_call', 'source': None, 'block': 7, 'completeness': 'open', 'targets': [],
+            })
+            sourced = write_custom_src(root / 'sourced.index', {
+                'kind': 'computed_call', 'source': [0, 104], 'block': 7, 'completeness': 'exhaustive', 'targets': [[0, 200]],
+            })
+            res_src = expansion_diff(unsourced, sourced)
+            self.assertFalse(res_src['hard_soundness_ok'])
+            self.assertEqual(res_src['ambiguous_siblings'], 1)
+
             # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
             rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)
             digest = sha256(rich)
