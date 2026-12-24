@@ -149,12 +149,18 @@ def inventory(path, expected_version=None):
     transfers = {}
     returns, counts = Counter(), Counter()
     functions = 0
+    unmodeled_here = 0
+    unmodeled_transitive = 0
+    mxcsr_guard_sites = 0
+    isa = None
     with gzip.open(path, 'rb') as stream:
         header = json.loads(stream.readline())
         version = header['version']
         require(header['kind'] == 'header' and type(version) is int and version == want,
                 f'{path}: invalid header (expected schema V{want}, got {version!r})')
-        image = header['header']['semantic_contract']['sha1']
+        contract = header['header']['semantic_contract']
+        image = contract['sha1']
+        isa = contract.get('isa')
         require(len(bytes.fromhex(image)) == 20, f'{path}: invalid image identity')
         end = None
         failed_entries = set()
@@ -181,6 +187,9 @@ def inventory(path, expected_version=None):
                 failed_entries.add(owner)
             if trunc:
                 truncated_entries.add(owner)
+            unmodeled_here += int(bool(local.get('unmodeled_here')))
+            unmodeled_transitive += int(bool(local.get('unmodeled')))
+            mxcsr_guard_sites += int(local.get('mxcsr_guard_sites', 0))
             counts[owner] = local.get('machine_returns', 0)
             returns.update((owner, tuple(pc)) for pc in local.get('machine_return_sites', ()))
             if not failed:
@@ -201,7 +210,9 @@ def inventory(path, expected_version=None):
                 transfers[key] = state, targets, json.dumps(details, sort_keys=True, separators=(',', ':'))
         require(end == functions and functions > 0 and not stream.read(1), f'{path}: invalid end record')
     states.update(machine_returns=counts.total(), functions=functions, failures=len(failed_entries),
-                  delegation_truncated=len(truncated_entries), version=header['version'], image_sha1=image)
+                  delegation_truncated=len(truncated_entries), version=header['version'], image_sha1=image,
+                  unmodeled_here=unmodeled_here, unmodeled_transitive=unmodeled_transitive,
+                  mxcsr_guard_sites=mxcsr_guard_sites, isa=isa)
     return states, transfers, returns, counts, frozenset(failed_entries), frozenset(truncated_entries)
 
 
@@ -293,6 +304,181 @@ def _validate_v33_to_v34_change(key, old_entry, new_entry, candidate):
         return 'captured_linked_import'
 
     raise ValueError(f'{candidate}: changed indirect_sites at {key}')
+
+
+def expansion_diff(baseline, candidate, baseline_version=None, candidate_version=None, *,
+                   baseline_sha=None, candidate_sha=None, cached_states=None, target_name=None,
+                   require_byte_parity=False):
+    """Compare two indexes under opt-in --audit-lifter-expansion mode.
+
+    Matches indirect sites semantically by (owner, kind, source) across pure IR
+    block-ID shifts without silently forgiving any real lost exhaustive site,
+    changed target set, ambiguous sibling mismatch, or open->exhaustive promotion.
+    """
+    want_base = INDEX_VERSION if baseline_version is None else baseline_version
+    want_cand = INDEX_VERSION if candidate_version is None else candidate_version
+    if baseline_sha is None:
+        baseline_sha = sha256(baseline)
+    if candidate_sha is None:
+        candidate_sha = sha256(candidate)
+    if baseline_sha == candidate_sha and want_base == want_cand:
+        if cached_states is not None:
+            require(cached_states.get('version') == want_cand,
+                    f'{candidate}: cached baseline version {cached_states.get("version")!r} != V{want_cand}')
+            states = dict(cached_states)
+        else:
+            states = inventory(candidate, want_cand)[0]
+        return {
+            'baseline': states, 'candidate': states, 'byte_identical': True,
+            'non_x86_parity_ok': True, 'hard_soundness_ok': True,
+            'lost_exhaustive': 0, 'exhaustive_target_changes': 0,
+            'block_id_shifted_exhaustive': 0, 'added_exhaustive': 0,
+            'open_to_exhaustive': 0, 'corroborated_to_exhaustive': 0,
+            'ambiguous_siblings': 0, 'lost_machine_return_sites': 0,
+            'lost_machine_returns': 0, 'machine_returns_delta': 0,
+            'unmodeled_here_delta': 0, 'unmodeled_transitive_delta': 0,
+            'mxcsr_guard_sites_delta': 0, 'failures_delta': 0,
+            'truncation_delta': 0, 'issues': [], 'details': {},
+        }
+    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, want_base)
+    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, want_cand)
+    require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
+    non_x86 = require_byte_parity or (old.get('isa') not in (None, 'x86'))
+    issues = []
+    if non_x86:
+        issues.append(f'{target_name or candidate}: non-x86 target changed SHA-256 ({baseline_sha[:12]} -> {candidate_sha[:12]})')
+
+    # Group indirect sites semantically by (owner, kind, source) while preserving
+    # canonical sibling multiplicity.
+    def group(sites):
+        grouped = {}
+        for (owner, block, kind, source), (state, targets, details_json) in sites.items():
+            grouped.setdefault((owner, kind, source), []).append((block, state, targets, details_json))
+        return grouped
+
+    old_groups = group(before)
+    new_groups = group(after)
+    lost_exhaustive = []
+    target_changes = []
+    shifted_exhaustive = 0
+    added_exhaustive = []
+    open_to_exhaustive = []
+    corroborated_to_exhaustive = []
+    ambiguous_siblings = []
+
+    for sem_key in sorted(set(old_groups) | set(new_groups), key=lambda k: (k[0], k[1], k[2] or (-1, -1))):
+        old_list = old_groups.get(sem_key, [])
+        new_list = new_groups.get(sem_key, [])
+        if len(old_list) == 1 and len(new_list) == 1:
+            ob, os_, ot, _ = old_list[0]
+            nb, ns, nt, _ = new_list[0]
+            if os_ == 'exhaustive':
+                if ns != 'exhaustive':
+                    lost_exhaustive.append({'key': list(sem_key), 'old_block': ob, 'new_block': nb, 'new_state': ns})
+                elif ot != nt:
+                    target_changes.append({
+                        'key': list(sem_key), 'old_block': ob, 'new_block': nb,
+                        'lost_targets': [list(t) for t in sorted(ot - nt)],
+                        'added_targets': [list(t) for t in sorted(nt - ot)],
+                    })
+                elif ob != nb:
+                    shifted_exhaustive += 1
+            elif os_ == 'open' and ns == 'exhaustive':
+                open_to_exhaustive.append({'key': list(sem_key), 'old_block': ob, 'new_block': nb})
+            elif os_ == 'corroborated' and ns == 'exhaustive':
+                corroborated_to_exhaustive.append({'key': list(sem_key), 'old_block': ob, 'new_block': nb})
+            continue
+
+        # Multi-sibling or changed-multiplicity groups: match exact (block, state, targets)
+        # first, then match pure block-ID permutations by (state, targets). Never silently
+        # forgive leftovers or cross-state promotions.
+        rem_old = Counter((b, s, t) for b, s, t, _ in old_list)
+        rem_new = Counter((b, s, t) for b, s, t, _ in new_list)
+        exact = rem_old & rem_new
+        rem_old -= exact
+        rem_new -= exact
+        old_st = Counter((s, t) for (b, s, t), n in rem_old.items() for _ in range(n))
+        new_st = Counter((s, t) for (b, s, t), n in rem_new.items() for _ in range(n))
+        perm = old_st & new_st
+        for (s, _t), n in perm.items():
+            if s == 'exhaustive':
+                shifted_exhaustive += n
+        old_st -= perm
+        new_st -= perm
+        if not old_st and not new_st:
+            continue
+        if old_st and new_st and len(old_list) > 1 or (old_st and new_st and len(new_list) > 1):
+            ambiguous_siblings.append({
+                'key': list(sem_key),
+                'old_multiplicity': len(old_list),
+                'new_multiplicity': len(new_list),
+                'unmatched_old': [{'state': s, 'targets': len(t), 'count': n} for (s, t), n in old_st.items()],
+                'unmatched_new': [{'state': s, 'targets': len(t), 'count': n} for (s, t), n in new_st.items()],
+            })
+        else:
+            for (s, _t), n in old_st.items():
+                if s == 'exhaustive':
+                    for _ in range(n):
+                        lost_exhaustive.append({'key': list(sem_key), 'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list)})
+            for (s, _t), n in new_st.items():
+                if s == 'exhaustive':
+                    for _ in range(n):
+                        added_exhaustive.append({'key': list(sem_key), 'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list)})
+
+    missing = old_returns - new_returns
+    fewer = old_counts - new_counts
+    failures_delta = len(new_failed) - len(old_failed)
+    trunc_delta = len(new_trunc) - len(old_trunc)
+    new_failures = sorted(new_failed - old_failed)
+    new_truncs = sorted(new_trunc - old_trunc)
+    if lost_exhaustive:
+        issues.append(f'lost_exhaustive={len(lost_exhaustive)}')
+    if target_changes:
+        issues.append(f'exhaustive_target_changes={len(target_changes)}')
+    if open_to_exhaustive:
+        issues.append(f'open_to_exhaustive={len(open_to_exhaustive)}')
+    if corroborated_to_exhaustive:
+        issues.append(f'corroborated_to_exhaustive={len(corroborated_to_exhaustive)}')
+    if ambiguous_siblings:
+        issues.append(f'ambiguous_siblings={len(ambiguous_siblings)}')
+    if new_failures:
+        issues.append(f'new_failures={len(new_failures)}')
+    if new_truncs:
+        issues.append(f'new_delegation_truncated={len(new_truncs)}')
+    if old_counts.keys() != new_counts.keys():
+        issues.append('changed_function_entries')
+
+    hard_ok = not issues
+    return {
+        'baseline': old, 'candidate': new, 'byte_identical': False,
+        'non_x86_parity_ok': not non_x86, 'hard_soundness_ok': hard_ok,
+        'lost_exhaustive': len(lost_exhaustive),
+        'exhaustive_target_changes': len(target_changes),
+        'block_id_shifted_exhaustive': shifted_exhaustive,
+        'added_exhaustive': len(added_exhaustive),
+        'open_to_exhaustive': len(open_to_exhaustive),
+        'corroborated_to_exhaustive': len(corroborated_to_exhaustive),
+        'ambiguous_siblings': len(ambiguous_siblings),
+        'lost_machine_return_sites': missing.total(),
+        'lost_machine_returns': fewer.total(),
+        'machine_returns_delta': new['machine_returns'] - old['machine_returns'],
+        'unmodeled_here_delta': new['unmodeled_here'] - old['unmodeled_here'],
+        'unmodeled_transitive_delta': new['unmodeled_transitive'] - old['unmodeled_transitive'],
+        'mxcsr_guard_sites_delta': new['mxcsr_guard_sites'] - old['mxcsr_guard_sites'],
+        'failures_delta': failures_delta,
+        'truncation_delta': trunc_delta,
+        'issues': issues,
+        'details': {
+            'lost_exhaustive': lost_exhaustive[:20],
+            'exhaustive_target_changes': target_changes[:20],
+            'open_to_exhaustive': open_to_exhaustive[:20],
+            'corroborated_to_exhaustive': corroborated_to_exhaustive[:20],
+            'ambiguous_siblings': ambiguous_siblings[:20],
+            'lost_machine_return_sites': [[list(owner), list(pc), count] for (owner, pc), count in sorted(missing.items())[:20]],
+            'new_failures': [list(e) for e in new_failures[:20]],
+            'new_delegation_truncated': [list(e) for e in new_truncs[:20]],
+        },
+    }
 
 
 def soundness(baseline, candidate, baseline_version=None, candidate_version=None, *,
@@ -542,6 +728,28 @@ def save(out, summary):
                 for name, r in summary['b2'].items() for s in [r['soundness']] if s.get('v34_changed_sites', 0)]
     if v34_rows:
         table('V33 → V34 additive corroboration', 'secondary_rtti | captured_target (linked_import) | Changed sites', v34_rows)
+    if summary.get('audit_lifter_expansion'):
+        table(
+            'Lifter-expansion audit deltas (baseline → candidate)',
+            'Exact SHA | unm_here | unm_trans | MXCSR | Shifted ex. | Added ex. | Lost ex. | Target chg | Ambig. | Ret Δ (lost PCs) | Fail/Trunc Δ | OK',
+            ((name, [
+                s.get('byte_identical', False),
+                f"{s['baseline'].get('unmodeled_here', 0)} → {s['candidate'].get('unmodeled_here', 0)}",
+                f"{s['baseline'].get('unmodeled_transitive', 0)} → {s['candidate'].get('unmodeled_transitive', 0)}",
+                f"{s['baseline'].get('mxcsr_guard_sites', 0)} → {s['candidate'].get('mxcsr_guard_sites', 0)}",
+                s.get('block_id_shifted_exhaustive', 0),
+                s.get('added_exhaustive', 0),
+                s.get('lost_exhaustive', 0),
+                s.get('exhaustive_target_changes', 0),
+                s.get('ambiguous_siblings', 0),
+                f"{s.get('machine_returns_delta', 0):+d} ({s.get('lost_machine_return_sites', 0)})",
+                f"{s.get('failures_delta', 0):+d}/{s.get('truncation_delta', 0):+d}",
+                s.get('hard_soundness_ok', True),
+            ])
+             for name, r in summary['b2'].items() for s in [r['soundness']]))
+        if summary.get('expansion_issues'):
+            lines.extend(['', '## Expansion-audit hard failures', ''])
+            lines.extend(f'- {item}' for item in summary['expansion_issues'])
     (out / 'cert_b_summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     (out / 'cert_b_summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
 
@@ -569,12 +777,14 @@ def certify(args):
                                            inputs_sha, [t[0] for t in targets])
                        if args.baseline_cache else None)
     summary = dict(status='running', mode='dry-run' if args.dry_run else 'full', jobs=args.jobs,
+                   audit_lifter_expansion=bool(args.audit_lifter_expansion),
                    skip_b1=args.skip_b1, skip_cold_warm=args.skip_cold_warm,
                    reuse_b1_j12=(not args.skip_b1 and args.jobs == 12),
                    baseline_cache_hit=(cached_baseline is not None),
                    full_serial=args.full_serial, b1_mode=b1_mode,
                    sm64=sm64_info,
-                   baseline_sha256=baseline_sha256, candidate_sha256=candidate_sha256, b1={}, b2={}, b3={})
+                   baseline_sha256=baseline_sha256, candidate_sha256=candidate_sha256, b1={}, b2={}, b3={},
+                   expansion_issues=[])
     save(out, summary)
     baseline, candidate, serial = {}, {}, {}
     b1_j12 = {}
@@ -628,7 +838,7 @@ def certify(args):
             summary['b1_wall_seconds'] = round(time.perf_counter() - b1_start, 3)
             save(out, summary)
         for target in targets:
-            name = target[0]
+            name, flags, _ = target
             print('B.2', name, flush=True)
             cached_states = None
             if cached_baseline is not None:
@@ -639,33 +849,64 @@ def certify(args):
                 candidate[name], b = b1_j12[name]
             else:
                 candidate[name], b = build(args.candidate, target, out / 'candidate', args.jobs, candidate)
-            check = soundness(
-                baseline[name], candidate[name], args.baseline_version,
-                baseline_sha=a['sha256'], candidate_sha=b['sha256'], cached_states=cached_states,
-            )
+            if args.audit_lifter_expansion:
+                check = expansion_diff(
+                    baseline[name], candidate[name], args.baseline_version,
+                    baseline_sha=a['sha256'], candidate_sha=b['sha256'], cached_states=cached_states,
+                    target_name=name, require_byte_parity=(flags[0] in ('inspect', 'n64')),
+                )
+                if not check['hard_soundness_ok']:
+                    summary['expansion_issues'].append(f"{name}: {', '.join(check['issues'])}")
+            else:
+                check = soundness(
+                    baseline[name], candidate[name], args.baseline_version,
+                    baseline_sha=a['sha256'], candidate_sha=b['sha256'], cached_states=cached_states,
+                )
             if args.baseline_cache and cached_baseline is None:
                 baseline_cache_entries[name] = (baseline[name], a, check['baseline'])
             if args.save_candidate_cache:
                 candidate_cache_entries[name] = (candidate[name], b, check['candidate'])
             if args.skip_cold_warm:
                 cold, warm = None, None
+                replay_identical = None
             else:
                 archive, cold = build(args.candidate, target, out / 'cold', args.jobs, candidate, reusable=True)
                 _, warm = build(args.candidate, target, out / 'warm', args.jobs, candidate, reusable=True, reuse=archive)
-                require(cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
-                        and warm['misses'] == warm['reanalyzed_sccs'] == 0, f'{name}: incomplete replay: {warm}')
-                require(cold['sha256'] == warm['sha256'], f'{name}: cold != warm')
-            replay_identical = None if args.skip_cold_warm else True
+                replay_ok = (cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
+                             and warm['misses'] == warm['reanalyzed_sccs'] == 0 and cold['sha256'] == warm['sha256'])
+                if args.audit_lifter_expansion:
+                    replay_identical = replay_ok
+                    if not replay_ok:
+                        summary['expansion_issues'].append(f'{name}: cold/warm replay mismatch or misses')
+                else:
+                    require(cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
+                            and warm['misses'] == warm['reanalyzed_sccs'] == 0, f'{name}: incomplete replay: {warm}')
+                    require(cold['sha256'] == warm['sha256'], f'{name}: cold != warm')
+                    replay_identical = True
             summary['b2'][name] = dict(baseline=a, candidate=b, cold=cold, warm=warm, identical=replay_identical, soundness=check)
             save(out, summary)
         for name in TINY if args.dry_run else TRACE:
             print('B.3', name, flush=True)
-            summary['b3'][name] = trace_audit(args, name, candidate[name])
+            if args.audit_lifter_expansion:
+                try:
+                    summary['b3'][name] = trace_audit(args, name, candidate[name])
+                except (OSError, ValueError, KeyError, TypeError, EOFError) as err:
+                    summary['b3'][name] = {'error': str(err), 'matched_closed': 0, 'matched_corroborated': 0,
+                                           'newly_witnessed_open': 0, 'ambiguous': 0, 'discrepancies': 1}
+                    summary['expansion_issues'].append(f'trace {name}: {err}')
+            else:
+                summary['b3'][name] = trace_audit(args, name, candidate[name])
             save(out, summary)
     except (OSError, ValueError, KeyError, TypeError, EOFError) as error:
         summary.update(status='failed', error=str(error))
         save(out, summary)
         raise
+    if args.audit_lifter_expansion and summary['expansion_issues']:
+        summary.update(status='failed', error='lifter-expansion audit failed hard soundness gates; candidate cache NOT saved')
+        if args.baseline_cache and cached_baseline is None:
+            write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
+        save(out, summary)
+        raise ValueError(summary['error'])
     if args.baseline_cache and cached_baseline is None:
         write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
     if args.save_candidate_cache:
@@ -683,6 +924,8 @@ def main():
     parser.add_argument('--dry-run', action='store_true', help='real tiny sweep of two ELFs plus SM64 project validation')
     parser.add_argument('--skip-b1', action='store_true', help='skip candidate j1/j12 determinism')
     parser.add_argument('--skip-cold-warm', action='store_true', help='skip B.2 cold/warm SCC replay (Tier 1 runtime/CLI rounds)')
+    parser.add_argument('--audit-lifter-expansion', action='store_true',
+                        help='opt-in ISA-expansion audit mode: run all targets, match block-ID shifts semantically, enforce exact non-x86 parity, and refuse cache save on soundness failures')
     parser.add_argument('--baseline-cache', type=Path, help='reuse/populate verified baseline V34 archive cache directory')
     parser.add_argument('--save-candidate-cache', type=Path, help='save passed candidate V34 archives as baseline cache for the next round')
     parser.add_argument('--full-serial', action='store_true', help='run sequential j1==j12 on every target including giants (release mode)')

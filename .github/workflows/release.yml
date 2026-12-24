@@ -1,0 +1,82 @@
+name: release
+
+# Builds and clean-room smoke-tests a portable Linux x86-64 release archive.
+# Does not invent a LICENSE file; pass optional license metadata only after
+# owner sign-off.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions: read-all
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Portable Linux x86-64 release archive & clean-room smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: custom_ir
+      - id: solver
+        run: |
+          rev=$(sh custom_ir/tools/check_solver_pin.sh --print)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SAT_SOLVER_REPOSITORY || format('{0}/sat_solver', github.repository_owner) }}
+          ref: ${{ steps.solver.outputs.rev }}
+          path: sat_solver
+      - run: sh custom_ir/tools/check_solver_pin.sh
+      - name: Policy check
+        working-directory: custom_ir
+        run: python3 tools/check_workspace_policy.py
+      - name: Install pinned Rust toolchain
+        working-directory: custom_ir
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: custom_ir
+      - name: Fetch locked dependencies
+        working-directory: custom_ir
+        run: cargo fetch --locked
+      - name: Build portable release binaries (explicit MGBA_BUILD_DIR="" opt-out)
+        working-directory: custom_ir
+        env:
+          CARGO_NET_OFFLINE: "true"
+          MGBA_BUILD_DIR: ""
+          RUSTC_WRAPPER: ""
+        run: |
+          cargo build --locked --offline --release \
+            -p ir-cli --bin custom-ir \
+            -p ir-linux-adapter --bin ir-linux-adapter \
+            -p ir-gdb-adapter --bin ir-gdb-adapter \
+            -p ir-mgba-adapter --bin ir-mgba-adapter
+      - name: Package portable tarball, MANIFEST.json, and SHA256SUMS
+        working-directory: custom_ir
+        run: |
+          tag="${GITHUB_REF_NAME:-alpha}"
+          python3 tools/release_package.py \
+            --bin-dir target/release \
+            --out-dir dist \
+            --archive-name "custom-ir-${tag}-linux-x86_64.tar.gz"
+      - name: Clean-room extracted-artifact smoke (scrubbed env, no checkout in PATH)
+        working-directory: custom_ir
+        run: |
+          tag="${GITHUB_REF_NAME:-alpha}"
+          python3 tools/release_smoke.py \
+            --archive "dist/custom-ir-${tag}-linux-x86_64.tar.gz"
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-ir-linux-x86_64
+          path: |
+            custom_ir/dist/*.tar.gz
+            custom_ir/dist/MANIFEST.json
+            custom_ir/dist/SHA256SUMS

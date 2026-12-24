@@ -1,7 +1,7 @@
 use std::{
     env,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
 };
 
@@ -88,29 +88,55 @@ fn default_mgba_build_dir() -> Option<PathBuf> {
     candidate.is_dir().then_some(candidate)
 }
 
-fn find_mgba_build_dir() -> Option<PathBuf> {
-    let dir = env::var_os("MGBA_BUILD_DIR")
-        .map(PathBuf::from)
-        .or_else(default_mgba_build_dir)?;
+fn find_mgba_build_dir() -> (Option<PathBuf>, Option<PathBuf>) {
+    let dir = match env::var_os("MGBA_BUILD_DIR") {
+        // Explicit empty string opts out of live mGBA linking so portable
+        // release builds never pick up a workstation checkout implicitly.
+        Some(val) if val.is_empty() => return (None, None),
+        Some(val) => PathBuf::from(val),
+        None => match default_mgba_build_dir() {
+            Some(dir) => dir,
+            None => return (None, default_mgba_candidate_dir()),
+        },
+    };
     let lib = dir.join("libmgba.so");
     let flags = dir.join("CMakeFiles/mgba.dir/flags.make");
     let ninja = dir.join("build.ninja");
-    (lib.is_file() && (flags.is_file() || ninja.is_file())).then_some(dir)
+    if lib.is_file() && (flags.is_file() || ninja.is_file()) {
+        (Some(dir), None)
+    } else {
+        (None, Some(dir))
+    }
+}
+
+fn default_mgba_candidate_dir() -> Option<PathBuf> {
+    let manifest = env::var_os("CARGO_MANIFEST_DIR")?;
+    Some(PathBuf::from(manifest).join("../../../Github/mgba/build"))
 }
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_mgba)");
     println!("cargo::rerun-if-env-changed=MGBA_BUILD_DIR");
     println!("cargo::rerun-if-env-changed=CC");
+    println!("cargo::rerun-if-env-changed=AR");
     println!("cargo::rerun-if-changed=c/mgba_shim.h");
     println!("cargo::rerun-if-changed=c/mgba_shim.c");
 
-    let Some(build_dir) = find_mgba_build_dir() else {
+    let (found, watch_absent) = find_mgba_build_dir();
+    let Some(build_dir) = found else {
+        if let Some(dir) = watch_absent {
+            // Re-run build.rs when libmgba.so or CMake/Ninja metadata appears so
+            // Cargo never serves a stale stub build across identical env vars.
+            println!("cargo::rerun-if-changed={}", dir.join("libmgba.so").display());
+            println!("cargo::rerun-if-changed={}", dir.join("CMakeFiles/mgba.dir/flags.make").display());
+            println!("cargo::rerun-if-changed={}", dir.join("build.ninja").display());
+        }
         println!(
             "cargo::warning=libmgba.so not found (set MGBA_BUILD_DIR); building ir-mgba-adapter without live mGBA support"
         );
         return;
     };
+    println!("cargo::rerun-if-changed={}", build_dir.join("libmgba.so").display());
 
     let flags_path = build_dir.join("CMakeFiles/mgba.dir/flags.make");
     let ninja_path = build_dir.join("build.ninja");
@@ -188,9 +214,10 @@ fn main() {
         panic!("archiving libmgba_shim.a failed with status {ar_status}");
     }
 
-    let build_dir_str = Path::new(&build_dir)
+    let source_dir = build_dir.canonicalize().expect("resolve mGBA build directory");
+    let source_str = source_dir
         .to_str()
-        .expect("MGBA_BUILD_DIR must be valid UTF-8");
+        .expect("canonical MGBA_BUILD_DIR must be valid UTF-8");
     println!("cargo::rustc-link-search=native={}", out_dir.display());
     println!("cargo::rustc-link-lib=static=mgba_shim");
     // Link arguments (including the adapter's rpath) do not propagate to
@@ -199,18 +226,17 @@ fn main() {
     #[cfg(unix)]
     {
         let search = out_dir.join("mgba");
-        let source = build_dir.canonicalize().expect("resolve mGBA build directory");
-        if search.read_link().as_ref().ok() != Some(&source) {
+        if search.read_link().as_ref().ok() != Some(&source_dir) {
             if search.is_symlink() {
                 fs::remove_file(&search).expect("unlink previous mGBA build");
             }
-            std::os::unix::fs::symlink(source, &search).expect("link mGBA build");
+            std::os::unix::fs::symlink(&source_dir, &search).expect("link mGBA build");
         }
         println!("cargo::rustc-link-search=native={}", search.display());
     }
     #[cfg(not(unix))]
-    println!("cargo::rustc-link-search=native={build_dir_str}");
+    println!("cargo::rustc-link-search=native={source_str}");
     println!("cargo::rustc-link-lib=dylib=mgba");
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{build_dir_str}");
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{source_str}");
     println!("cargo::rustc-cfg=has_mgba");
 }

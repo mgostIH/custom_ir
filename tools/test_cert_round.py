@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from cert_round import (
-    INDEX_VERSION, b1_waves, inventory, left_jobs_for,
+    INDEX_VERSION, b1_waves, expansion_diff, inventory, left_jobs_for,
     load_baseline_cache, sha256, soundness, write_baseline_cache,
 )
 
@@ -313,3 +313,117 @@ class FastModeScheduling(unittest.TestCase):
     def test_b1_waves_rejects_cycles(self):
         with self.assertRaisesRegex(ValueError, 'cyclic B.1 dependencies'):
             b1_waves([('a', [], ('b',)), ('b', [], ('a',))])
+
+
+class LifterExpansionAudit(unittest.TestCase):
+    @staticmethod
+    def write_index(path, sites, *, isa='x86', returns=(), count=0, kind='complete',
+                    truncated=False, unmodeled_here=False, unmodeled=False, mxcsr=0):
+        local = {'machine_returns': count, 'machine_return_sites': returns}
+        if unmodeled_here:
+            local['unmodeled_here'] = True
+        if unmodeled:
+            local['unmodeled'] = True
+        if mxcsr:
+            local['mxcsr_guard_sites'] = mxcsr
+        result = {'kind': kind}
+        if kind == 'failed':
+            result.update(failure='limit', retained={})
+            joined = {}
+        else:
+            result.update(body={'local': local, 'machine': {}})
+            joined = {'indirect_sites': [
+                {'kind': skind, 'source': [0, src], 'block': block,
+                 'completeness': comp, 'targets': targets}
+                for block, skind, src, comp, targets in sites
+            ]}
+        rows = [
+            {'kind': 'header', 'version': INDEX_VERSION,
+             'header': {'semantic_contract': {'sha1': 'ab' * 20, 'isa': isa}}},
+            {'kind': 'function', 'data': {
+                'entry': [0, 100],
+                'component': {'result': result, 'delegation_truncated': truncated},
+                'joined': joined,
+            }},
+            {'kind': 'end', 'functions': 1},
+        ]
+        with gzip.open(path, 'wt') as stream:
+            for row in rows:
+                print(json.dumps(row), file=stream)
+        return path
+
+    def test_block_id_shift_matches_semantically_while_real_loss_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = self.write_index(
+                root / 'old.index',
+                [(2, 'computed_call', 104, 'exhaustive', [[0, 200], [0, 300]])],
+                unmodeled_here=True, unmodeled=True, mxcsr=1,
+            )
+            shifted = self.write_index(
+                root / 'shifted.index',
+                [(9, 'computed_call', 104, 'exhaustive', [[0, 300], [0, 200]])],
+                mxcsr=3,
+            )
+            res = expansion_diff(old, shifted)
+            self.assertTrue(res['hard_soundness_ok'])
+            self.assertEqual(res['block_id_shifted_exhaustive'], 1)
+            self.assertEqual(res['lost_exhaustive'], 0)
+            self.assertEqual(res['unmodeled_here_delta'], -1)
+            self.assertEqual(res['unmodeled_transitive_delta'], -1)
+            self.assertEqual(res['mxcsr_guard_sites_delta'], 2)
+
+            lost = self.write_index(
+                root / 'lost.index',
+                [(9, 'computed_call', 104, 'open', [])],
+            )
+            res_lost = expansion_diff(old, lost)
+            self.assertFalse(res_lost['hard_soundness_ok'])
+            self.assertEqual(res_lost['lost_exhaustive'], 1)
+
+            target_chg = self.write_index(
+                root / 'chg.index',
+                [(9, 'computed_call', 104, 'exhaustive', [[0, 200], [0, 400]])],
+            )
+            res_chg = expansion_diff(old, target_chg)
+            self.assertFalse(res_chg['hard_soundness_ok'])
+            self.assertEqual(res_chg['exhaustive_target_changes'], 1)
+
+    def test_open_to_exhaustive_and_ambiguous_siblings_fail_hard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = self.write_index(root / 'old.index', [(1, 'computed_call', 104, 'open', [])])
+            new = self.write_index(root / 'new.index', [(4, 'computed_call', 104, 'exhaustive', [[0, 200]])])
+            res = expansion_diff(old, new)
+            self.assertFalse(res['hard_soundness_ok'])
+            self.assertEqual(res['open_to_exhaustive'], 1)
+
+            sib_old = self.write_index(root / 'so.index', [
+                (1, 'computed_call', 104, 'exhaustive', [[0, 200]]),
+                (2, 'computed_call', 104, 'open', []),
+            ])
+            sib_new = self.write_index(root / 'sn.index', [
+                (5, 'computed_call', 104, 'exhaustive', [[0, 300]]),
+                (6, 'computed_call', 104, 'open', []),
+            ])
+            res_sib = expansion_diff(sib_old, sib_new)
+            self.assertFalse(res_sib['hard_soundness_ok'])
+            self.assertEqual(res_sib['ambiguous_siblings'], 1)
+
+            sib_perm = self.write_index(root / 'sp.index', [
+                (5, 'computed_call', 104, 'open', []),
+                (6, 'computed_call', 104, 'exhaustive', [[0, 200]]),
+            ])
+            res_perm = expansion_diff(sib_old, sib_perm)
+            self.assertTrue(res_perm['hard_soundness_ok'])
+            self.assertEqual(res_perm['block_id_shifted_exhaustive'], 1)
+
+    def test_non_x86_requires_exact_byte_parity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = self.write_index(root / 'gba1.index', [], isa='arm', count=1, returns=[[0, 108]])
+            new = self.write_index(root / 'gba2.index', [], isa='arm', count=1, returns=[[0, 108]])
+            res = expansion_diff(old, new, target_name='emerald', require_byte_parity=True)
+            self.assertFalse(res['non_x86_parity_ok'])
+            self.assertFalse(res['hard_soundness_ok'])
+            self.assertEqual(res['byte_identical'], False)
