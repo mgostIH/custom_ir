@@ -444,6 +444,14 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertEqual(res['lost_exhaustive'], 1)
             self.assertEqual(res['open_to_exhaustive'], 1)
 
+            # Disjoint-block contraction {Exhaustive(T), Open} -> {Exhaustive(T)} must fail hard.
+            shrunk = self.write_index(root / 'shrunk.index', [
+                (9, 'computed_call', 104, 'exhaustive', [[0, 200]]),
+            ])
+            res_shrunk = expansion_diff(sib_old, shrunk)
+            self.assertFalse(res_shrunk['hard_soundness_ok'])
+            self.assertEqual(res_shrunk['ambiguous_siblings'], 1)
+
             # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
             rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)
             digest = sha256(rich)

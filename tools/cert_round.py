@@ -431,6 +431,19 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
                     'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list),
                 })
 
+        # Reject ambiguous contractions/expansions where multiplicity changed and we
+        # had to pair remaining rows without a shared block-ID correspondence
+        # (e.g. old {Exhaustive(T), Open} vs new {Exhaustive(T)} at disjoint blocks).
+        if len(old_list) != len(new_list) and rem_old and rem_new:
+            ambiguous_siblings.append({
+                'key': list(sem_key),
+                'old_multiplicity': len(old_list),
+                'new_multiplicity': len(new_list),
+                'unmatched_old': [{'block': b, 'state': s, 'targets': len(t), 'count': n} for (b, s, t), n in rem_old.items()],
+                'unmatched_new': [{'block': b, 'state': s, 'targets': len(t), 'count': n} for (b, s, t), n in rem_new.items()],
+            })
+            continue
+
         old_st = Counter((s, t) for (_b, s, t), n in rem_old.items() for _ in range(n))
         new_st = Counter((s, t) for (_b, s, t), n in rem_new.items() for _ in range(n))
         perm = old_st & new_st

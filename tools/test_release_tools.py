@@ -98,6 +98,18 @@ class ReleasePackageTests(unittest.TestCase):
             find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['/usr/lib/x86_64-linux-gnu']}),
             [],
         )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['/usr/lib:']}),
+            ['RUNPATH:<empty>'],
+        )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['/usr/lib/../../opt/mgba/build']}),
+            ['RUNPATH:/usr/lib/../../opt/mgba/build'],
+        )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['relative/lib']}),
+            ['RUNPATH:relative/lib'],
+        )
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             pkg = root / 'pkg'

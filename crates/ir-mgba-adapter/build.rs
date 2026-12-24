@@ -122,12 +122,18 @@ fn main() {
 
     let (found, watch_absent) = find_mgba_build_dir();
     let Some(build_dir) = found else {
-        if let Some(dir) = watch_absent
-            && let Some(existing) = dir.ancestors().find(|p| p.exists())
-        {
-            // Watch the nearest existing ancestor instead of nonexistent files:
-            // Cargo treats missing rerun-if-changed inputs as permanently dirty.
-            println!("cargo::rerun-if-changed={}", existing.display());
+        if let Some(dir) = watch_absent {
+            let abs_dir = if dir.is_absolute() {
+                dir
+            } else {
+                PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"))
+                    .join(dir)
+            };
+            if let Some(existing) = abs_dir.ancestors().find(|p| p.exists()) {
+                // Watch the nearest existing ancestor instead of nonexistent files:
+                // Cargo treats missing rerun-if-changed inputs as permanently dirty.
+                println!("cargo::rerun-if-changed={}", existing.display());
+            }
         }
         println!(
             "cargo::warning=libmgba.so not found (set MGBA_BUILD_DIR); building ir-mgba-adapter without live mGBA support"

@@ -81,6 +81,6 @@ jobs:
         with:
           name: custom-ir-linux-x86_64
           path: |
-            custom_ir/dist/*.tar.gz
+            custom_ir/dist/${{ steps.archive.outputs.name }}
             custom_ir/dist/MANIFEST.json
             custom_ir/dist/SHA256SUMS

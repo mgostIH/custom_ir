@@ -88,7 +88,7 @@ def verify_source_layout(
                 rel = p.resolve().relative_to(repo_root).as_posix()
             except ValueError:
                 continue
-            status_cmd.append(f':(exclude){rel}')
+            status_cmd.append(f':(exclude,literal){rel}')
         dirty = bool(subprocess.run(status_cmd, capture_output=True, text=True, check=True).stdout.strip())
         return {
             'source_mode': 'git_checkout',
@@ -150,6 +150,17 @@ def parse_dynamic_tags(readelf_output: str) -> dict[str, list[str]]:
     return tags
 
 
+def is_allowed_system_lib_path(path_str: str) -> bool:
+    if not path_str.startswith('/'):
+        return False
+    norm = os.path.normpath(path_str)
+    resolved = str(Path(norm).resolve(strict=False))
+    return all(
+        any(candidate.startswith(sys_p) or candidate == sys_p.rstrip('/') for sys_p in SYSTEM_LIB_PREFIXES)
+        for candidate in (norm, resolved)
+    )
+
+
 def find_forbidden_paths(
     tags: dict[str, list[str]],
     extra_forbidden: tuple[str, ...] = (),
@@ -161,8 +172,11 @@ def find_forbidden_paths(
     prefixes = WORKSTATION_PREFIXES + tuple(p for p in extra_forbidden if p)
     for kind in ('NEEDED', 'RPATH', 'RUNPATH'):
         for val in tags.get(kind, ()):
-            for part in val.split(':'):
+            parts = val.split(':')
+            for part in parts:
                 if not part:
+                    if kind in ('RPATH', 'RUNPATH'):
+                        bad.append(f'{kind}:<empty>')
                     continue
                 if any(part.startswith(prefix) or prefix in part for prefix in prefixes):
                     bad.append(f'{kind}:{part}')
@@ -172,19 +186,18 @@ def find_forbidden_paths(
                         bad.append(f'{kind}:{part}')
                     continue
                 if part.startswith('/'):
-                    if not any(part.startswith(sys_p) or part == sys_p.rstrip('/') for sys_p in SYSTEM_LIB_PREFIXES):
+                    if not is_allowed_system_lib_path(part):
                         bad.append(f'{kind}:{part}')
                     continue
                 if part == '$ORIGIN' or part.startswith('$ORIGIN/'):
                     rel = part[len('$ORIGIN'):].lstrip('/')
                     if pkg_root is not None and bin_path is not None:
-                        resolved = (bin_path.parent / rel).resolve()
+                        resolved = (bin_path.parent / rel).resolve(strict=False)
                         try:
                             resolved.relative_to(pkg_root.resolve())
                         except ValueError:
                             bad.append(f'{kind}:{part}')
                     elif '..' in Path(rel).parts:
-                        # Reject escaping relative $ORIGIN paths before package layout is known.
                         depth = 0
                         for comp in Path(rel).parts:
                             if comp == '..':
@@ -195,14 +208,8 @@ def find_forbidden_paths(
                             elif comp not in ('', '.'):
                                 depth += 1
                     continue
-                if pkg_root is not None and bin_path is not None:
-                    resolved = (bin_path.parent / part).resolve()
-                    try:
-                        resolved.relative_to(pkg_root.resolve())
-                    except ValueError:
-                        bad.append(f'{kind}:{part}')
-                else:
-                    bad.append(f'{kind}:{part}')
+                # Bare relative RPATH/RUNPATH entries depend on process cwd and are never portable.
+                bad.append(f'{kind}:{part}')
     return bad
 
 
@@ -244,8 +251,9 @@ def probe_tool_version(argv: list[str]) -> str | None:
     return first[0].strip() if first else None
 
 
-def build_portable_release(repo_root: Path, jobs: int | None = None) -> Path:
-    """Build portable Linux x86-64 release binaries with explicit MGBA_BUILD_DIR='' opt-out."""
+def build_portable_release(repo_root: Path, jobs: int | None = None) -> dict[str, Path]:
+    """Build portable Linux x86-64 release binaries with explicit MGBA_BUILD_DIR='' opt-out
+    and return Cargo's exact emitted executable paths (respecting CARGO_BUILD_TARGET)."""
     env = dict(os.environ)
     env['MGBA_BUILD_DIR'] = ''
     env['RUSTC_WRAPPER'] = ''
@@ -254,6 +262,7 @@ def build_portable_release(repo_root: Path, jobs: int | None = None) -> Path:
     cmd = [
         'cargo', 'build', '--manifest-path', str(repo_root / 'Cargo.toml'),
         '--target-dir', str(target_dir),
+        '--message-format=json-render-diagnostics',
         '--release', '--locked', '--offline',
         '-p', 'ir-cli', '--bin', 'custom-ir',
         '-p', 'ir-linux-adapter', '--bin', 'ir-linux-adapter',
@@ -262,10 +271,26 @@ def build_portable_release(repo_root: Path, jobs: int | None = None) -> Path:
     ]
     if jobs:
         cmd.extend(['-j', str(jobs)])
-    proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
     if proc.returncode != 0:
         raise ValueError(f'portable cargo release build failed with exit {proc.returncode}')
-    return target_dir / 'release'
+    emitted: dict[str, Path] = {}
+    for line in proc.stdout.splitlines():
+        if not line.startswith('{'):
+            continue
+        msg = json.loads(line)
+        if msg.get('reason') != 'compiler-artifact':
+            continue
+        exe = msg.get('executable')
+        target = msg.get('target') or {}
+        if exe and 'bin' in (target.get('kind') or ()) and target.get('name') in BINARIES:
+            emitted[target['name']] = Path(exe).resolve()
+    missing = sorted(set(BINARIES) - set(emitted))
+    if missing:
+        raise ValueError(f'cargo build did not emit expected executables: {missing}')
+    return emitted
 
 
 def write_deterministic_tar_gz(archive_path: Path, root_prefix: str, files: dict[str, bytes | Path]) -> None:
@@ -308,36 +333,31 @@ def package_release(args: argparse.Namespace) -> dict:
         ignore_paths=ignore_paths,
     )
     if args.build:
-        bin_dir = build_portable_release(repo_root, jobs=args.jobs)
+        bin_paths = build_portable_release(repo_root, jobs=args.jobs)
+        forbidden_extra = (str(repo_root), *(str(p.parent) for p in bin_paths.values()))
     else:
         bin_dir = args.bin_dir.resolve()
+        bin_paths = {name: bin_dir / name for name in BINARIES}
+        forbidden_extra = (str(repo_root), str(bin_dir))
 
-    forbidden_extra = (str(repo_root), str(bin_dir))
     binaries_meta: dict[str, dict] = {}
     adapters: dict[str, str] = {}
     files: dict[str, bytes | Path] = {}
 
     for name in BINARIES:
-        path = bin_dir / name
+        path = bin_paths[name]
         if not path.is_file():
             if name == 'ir-mgba-adapter' and args.allow_missing_mgba:
                 adapters[name] = 'absent'
                 continue
             raise ValueError(f'required binary missing: {path}')
         info = inspect_binary_elf(path, extra_forbidden=forbidden_extra)
+        if info['forbidden_paths'] and not args.allow_nonportable_rpath:
+            raise ValueError(f'{name} leaks nonportable ELF paths: {info["forbidden_paths"]}')
         if name == 'ir-mgba-adapter':
-            status = classify_mgba_adapter(info)
-            if status == 'live_nonportable' and not args.allow_nonportable_rpath:
-                raise ValueError(
-                    f'{name} links libmgba with nonportable paths {info["forbidden_paths"]}; '
-                    'rebuild with MGBA_BUILD_DIR="" for a portable release archive'
-                )
-            adapters[name] = status
-        else:
-            if info['forbidden_paths'] and not args.allow_nonportable_rpath:
-                raise ValueError(f'{name} leaks nonportable ELF paths: {info["forbidden_paths"]}')
-            if name != 'custom-ir':
-                adapters[name] = 'live'
+            adapters[name] = classify_mgba_adapter(info)
+        elif name != 'custom-ir':
+            adapters[name] = 'live'
         binaries_meta[name] = info
         files[f'bin/{name}'] = path
 
@@ -349,9 +369,9 @@ def package_release(args: argparse.Namespace) -> dict:
         license_name = 'LICENSE'
         files[license_name] = lic
 
-    cli_version = probe_tool_version([str(bin_dir / 'custom-ir'), '--version'])
+    cli_version = probe_tool_version([str(bin_paths['custom-ir']), '--version'])
     if not cli_version:
-        raise ValueError(f'custom-ir --version failed or returned empty output for {bin_dir / "custom-ir"}')
+        raise ValueError(f'custom-ir --version failed or returned empty output for {bin_paths["custom-ir"]}')
     manifest = {
         'schema': 'custom_ir_release_manifest_v1',
         'product': 'custom-ir',

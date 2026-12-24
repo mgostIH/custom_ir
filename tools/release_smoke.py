@@ -26,8 +26,8 @@ import threading
 sys.dont_write_bytecode = True
 
 from release_package import (
-    MANDATORY_BINARIES, WORKSTATION_PREFIXES, find_forbidden_paths, parse_dynamic_tags,
-    sha256_file, verify_elf_x86_64,
+    MANDATORY_BINARIES, find_forbidden_paths,
+    is_allowed_system_lib_path, parse_dynamic_tags, sha256_file, verify_elf_x86_64,
 )
 
 
@@ -83,6 +83,32 @@ def verify_checksums(root: Path, required_paths: set[str] | None = None) -> None
             raise ValueError(f'SHA256SUMS missing required entries: {missing}')
 
 
+def _check_ldd_allowed(name: str, ldd_stdout: str, pkg_root: Path, *, allow_nonportable_rpath: bool) -> None:
+    if 'not found' in ldd_stdout:
+        raise ValueError(f'extracted binary {name} has unresolved libraries:\n{ldd_stdout}')
+    if allow_nonportable_rpath:
+        return
+    resolved_root = pkg_root.resolve()
+    for line in ldd_stdout.splitlines():
+        if '=>' in line:
+            rhs = line.split('=>', 1)[1].strip()
+            if not rhs or rhs.startswith('('):
+                continue
+            lib_path = rhs.split()[0]
+        else:
+            token = line.strip().split()[0] if line.strip() else ''
+            if not token.startswith('/'):
+                continue
+            lib_path = token
+        if is_allowed_system_lib_path(lib_path):
+            continue
+        try:
+            Path(lib_path).resolve(strict=False).relative_to(resolved_root)
+            continue
+        except ValueError:
+            raise ValueError(f'extracted binary {name} resolves library outside allowed roots ({lib_path}):\n{ldd_stdout}')
+
+
 def check_rpaths(
     root: Path,
     binaries: dict,
@@ -115,12 +141,7 @@ def check_rpaths(
         ldd = subprocess.run(['ldd', str(path)], cwd=root, env=env, capture_output=True, text=True, check=False)
         if ldd.returncode != 0:
             raise ValueError(f'ldd failed on {path}: {ldd.stderr.strip()}')
-        if 'not found' in ldd.stdout:
-            raise ValueError(f'extracted binary {name} has unresolved libraries:\n{ldd.stdout}')
-        if not allow_nonportable_rpath:
-            for prefix in WORKSTATION_PREFIXES:
-                if prefix in ldd.stdout:
-                    raise ValueError(f'extracted binary {name} resolves library from {prefix}:\n{ldd.stdout}')
+        _check_ldd_allowed(name, ldd.stdout, root, allow_nonportable_rpath=allow_nonportable_rpath)
 
 
 def check_cli_and_fixtures(cli: Path, cwd: Path, env: dict[str, str], manifest: dict) -> str:
@@ -203,8 +224,7 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
     init_res = replies[0]['result']
     if (
         not isinstance(init_res, dict)
-        or not isinstance(init_res.get('protocolVersion'), str)
-        or not init_res['protocolVersion']
+        or init_res.get('protocolVersion') != '2025-11-25'
         or not isinstance(init_res.get('capabilities'), dict)
         or not isinstance(init_res.get('serverInfo'), dict)
     ):
@@ -337,9 +357,10 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
     port = srv.getsockname()[1]
     srv.settimeout(10.0)
     errors: list[str] = []
+    detached = False
 
     def serve() -> None:
-        nonlocal cur_rip
+        nonlocal cur_rip, detached
         try:
             conn, _ = srv.accept()
             with conn:
@@ -397,6 +418,8 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
                             _send_rsp_reply(conn, b'E01')
                     elif pkt in ('D', 'k'):
                         _send_rsp_reply(conn, b'OK', require_ack=(pkt == 'D'))
+                        if pkt == 'D':
+                            detached = True
                         break
                     elif pkt.startswith('qOffsets'):
                         _send_rsp_reply(conn, b'Text=0;Data=0;Bss=0')
@@ -425,8 +448,11 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
         )
     finally:
         t.join(timeout=5.0)
-    if proc.returncode != 0:
-        raise ValueError(f'ir-gdb-adapter mock RSP smoke failed ({proc.returncode}): {proc.stderr or proc.stdout} (srv={errors})')
+    if proc.returncode != 0 or errors or not detached:
+        raise ValueError(
+            f'ir-gdb-adapter mock RSP smoke failed (rc={proc.returncode}, detached={detached}, srv={errors}): '
+            f'{proc.stderr or proc.stdout}'
+        )
     report = json.loads(proc.stdout)
     if report.get('mode') != 'return_boundary_only' or report.get('status') != 'Returned':
         raise ValueError(f'unexpected gdb diff-exec report: {json.dumps(report)[:400]}')
@@ -467,12 +493,7 @@ def check_mgba_adapter(
     ldd = subprocess.run(['ldd', str(binary)], cwd=cwd, env=env, capture_output=True, text=True, check=True)
     if 'libmgba' not in ldd.stdout:
         raise ValueError(f'manifest labels ir-mgba-adapter as {status}, but ldd shows no libmgba:\n{ldd.stdout}')
-    if 'not found' in ldd.stdout:
-        raise ValueError(f'live ir-mgba-adapter has unresolved libraries:\n{ldd.stdout}')
-    if not allow_nonportable_rpath:
-        for prefix in WORKSTATION_PREFIXES:
-            if prefix in ldd.stdout:
-                raise ValueError(f'live ir-mgba-adapter resolves library from workstation path {prefix}:\n{ldd.stdout}')
+    _check_ldd_allowed('ir-mgba-adapter', ldd.stdout, root, allow_nonportable_rpath=allow_nonportable_rpath)
     help_proc = subprocess.run([str(binary), '--help'], cwd=cwd, env=env, capture_output=True, text=True, check=False)
     if help_proc.returncode not in (0, 2) or 'usage:' not in (help_proc.stderr + help_proc.stdout).lower():
         raise ValueError(f'live ir-mgba-adapter failed startup --help check ({help_proc.returncode}): {help_proc.stderr}')
@@ -503,6 +524,13 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
         if set(manifest_bins) != expected_bins or actual_bins != expected_bins:
             raise ValueError(f'archive bin mismatch: manifest={sorted(manifest_bins)}, actual={sorted(actual_bins)}, expected={sorted(expected_bins)}')
         required = {'MANIFEST.json', *(f'bin/{name}' for name in expected_bins)}
+        lic_name = manifest.get('license')
+        if lic_name is not None:
+            if not isinstance(lic_name, str) or not lic_name or '/' in lic_name or '\\' in lic_name or lic_name in ('.', '..'):
+                raise ValueError(f'invalid manifest license filename: {lic_name!r}')
+            if not (root / lic_name).is_file():
+                raise ValueError(f'manifest advertises license {lic_name!r}, but file is missing')
+            required.add(lic_name)
         verify_checksums(root, required_paths=required)
         check_rpaths(root, manifest_bins, env, allow_nonportable_rpath=allow_nonportable_rpath)
 
