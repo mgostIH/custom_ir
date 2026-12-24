@@ -19,7 +19,7 @@ pub(crate) const USAGE: &str = "\
 Usage: custom-ir patch init --file PATCH.json <IMAGE> [--base HEX] [--name NAME]
        custom-ir patch add --file PATCH.json <IMAGE> [--base HEX] --addr HEX --original HEX --replacement HEX [--label TEXT]
        custom-ir patch remove --file PATCH.json <IMAGE> [--base HEX] --addr HEX
-       custom-ir patch list --workspace DIR [--format text|json]
+       custom-ir patch list --workspace DIR [--format text|json]  (scans <DIR>/patches/*.json)
        custom-ir patch show --file PATCH.json [--format text|json]
        custom-ir patch verify --file PATCH.json <IMAGE> [--base HEX] [--format text|json]
        custom-ir patch export --file PATCH.json <IMAGE> [--base HEX] --out NEW_BINARY

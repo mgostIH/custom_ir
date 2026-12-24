@@ -682,7 +682,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "format": {"type": "string", "enum": ["json"]},
         }
     });
-    tool(name, "Compare two symbols/entries inside the startup-bound image (or BaseImage vs revision_id when revision_id is supplied; zero request-supplied paths). Use compare_functions for inline IR. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
+    tool(name, "Compare two symbols/entries inside the startup-bound image (provide left and right selector objects; when revision_id is supplied, right compares the patched ImageRevision against left's BaseImage; zero request-supplied paths). Use compare_functions for inline IR. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
         json!({"left": side, "right": side, "options": options, "revision_id": string()}),
         &["left", "right"])
 }
@@ -702,14 +702,16 @@ fn patch_edit_schema() -> Value {
 }
 
 pub(super) fn patch_create(name: &str) -> Value {
-    tool(name, "Create a bounded in-memory ImageRevision (max 16 revisions, max 64 KiB total patch bytes) over the startup-bound image without modifying disk binaries. Persists only when --writable-patches or --project + --writable-overlay was passed at startup.",
-        json!({"edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": string()}),
+    let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
+    tool(name, "Create a bounded in-memory ImageRevision (max 16 revisions, max 64 KiB total patch bytes) over the startup-bound image without modifying disk binaries. Omit `name` for memory-only revisions; supplying `name` persists under patches/<name>.json and requires --writable-patches (with --project or --overlay) or --project + --writable-overlay at startup.",
+        json!({"edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name}),
         &["edits"])
 }
 
 pub(super) fn patch_apply_inline(name: &str) -> Value {
-    tool(name, "Compose additional inline edits onto base_revision_id (or 'base') to derive a new immutable in-memory ImageRevision.",
-        json!({"base_revision_id": string(), "edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": string()}),
+    let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
+    tool(name, "Compose additional inline edits onto base_revision_id (or 'base') to derive a new immutable in-memory ImageRevision. Omit `name` for memory-only revisions; supplying `name` persists under patches/<name>.json and requires writable patch flags at startup.",
+        json!({"base_revision_id": string(), "edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name}),
         &["edits"])
 }
 

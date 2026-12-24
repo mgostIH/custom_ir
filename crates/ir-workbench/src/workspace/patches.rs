@@ -498,10 +498,14 @@ pub fn write_new_file_safe(dst: &Path, bytes: &[u8]) -> Result<(), String> {
             let _ = fs::remove_file(&tmp_path);
         }
         drop(stage_fd);
-        // Skip pathname rmdir in non-sticky group/other-writable parents (untrusted writers).
+        // Skip pathname rmdir in non-sticky world-writable or shared group-writable parents.
+        let proc_gid = fs::metadata("/proc/self").ok().map(|m| m.gid());
         let parent_trusted = dir_fd.metadata().is_ok_and(|dm| {
             let mode = dm.mode();
-            (mode & 0o022) == 0 || (mode & 0o1000) != 0
+            let sticky = (mode & 0o1000) != 0;
+            let other_w = (mode & 0o002) != 0;
+            let group_w = (mode & 0o020) != 0;
+            sticky || (!other_w && (!group_w || (dm.uid() == proc_uid && proc_gid == Some(dm.gid()))))
         });
         if parent_trusted
             && let Ok(meta) = fs::symlink_metadata(&stage_path)

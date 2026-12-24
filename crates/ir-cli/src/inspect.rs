@@ -969,18 +969,19 @@ pub(crate) fn render_patched(
         receipts: None,
     };
     let text_comments = !matches!(moved_opts.format, Format::Json | Format::PseudoJson | Format::IrJson | Format::Dossier);
-    if let Some(note) = &index_joins {
-        if text_comments {
-            writeln!(out, "# index_joins: {note}").map_err(|e| e.to_string())?;
-        } else {
-            eprintln!("index_joins: {note}");
-        }
-    } else if meta.is_patched() {
+    if meta.is_patched() {
         if text_comments {
             writeln!(out, "# image_revision: {} (base={} effective={} edits={})", meta.revision_id.short(), meta.base_sha1, meta.effective_sha1, meta.patches.edits().len())
                 .map_err(|e| e.to_string())?;
         } else {
             eprintln!("image_revision: {} (base={} effective={} edits={})", meta.revision_id.short(), meta.base_sha1, meta.effective_sha1, meta.patches.edits().len());
+        }
+    }
+    if let Some(note) = &index_joins {
+        if text_comments {
+            writeln!(out, "# index_joins: {note}").map_err(|e| e.to_string())?;
+        } else {
+            eprintln!("index_joins: {note}");
         }
     }
     if let Some(rebound) = &rebound_ov

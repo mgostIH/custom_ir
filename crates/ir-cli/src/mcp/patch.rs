@@ -203,7 +203,7 @@ fn validate_persist_target(
     };
     validate_patch_name(name)?;
     let Some(ws) = store.persist_workspace.as_deref() else {
-        return Err("patch persistence disabled (start MCP with --writable-patches or --project + --writable-overlay)".into());
+        return Err("named patch persistence disabled (start MCP with --writable-patches and --project DIR/--overlay PATH, or --project + --writable-overlay); omit \"name\" to create an in-memory revision".into());
     };
     Ok(Some((ws.to_path_buf(), name.to_string())))
 }

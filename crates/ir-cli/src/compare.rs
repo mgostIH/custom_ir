@@ -42,6 +42,7 @@ Stage 2: relational behavior
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
+      For --base-vs-patch, pass callee-saved registers (e.g. rbx) explicitly to check preservation.
   --zero-extend REG:BITS         Repeatable entry premise: bits above the low BITS are zero.
       For narrow arguments only when guaranteed by the caller, never inferred.
   --private-stack REG:BYTES:ALIGN[:RESIDUE] Hide [entry SP - BYTES, SP); SP % ALIGN == RESIDUE (default 0)

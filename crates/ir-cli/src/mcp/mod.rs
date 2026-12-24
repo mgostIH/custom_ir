@@ -53,6 +53,7 @@ or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
 --project binds one immutable v5 proof session or an inspection project to
 an ELF, PE, GBA or N64 startup image. N64 immutable-boot-ranges require inspection.
+--writable-patches requires --project DIR or --overlay PATH to persist named patch sets.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 runtime_plan_probes uses only a startup --index and does not run an executable.
 --assume-default-mxcsr binds the startup Receipt v5 session policy only; per-call tools
