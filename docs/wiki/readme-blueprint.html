@@ -65,7 +65,7 @@
 <ol>
   <li><strong>Two-sentence hook + badge row:</strong> Pure-Rust multi-level binary IR (L0→L3) with an in-process pure-Rust CDCL/SMT solver (<code>sat_solver</code>), zero external C++ solver needed for <code>cargo test</code>, <code>unsafe_code = "forbid"</code> outside 3 audited boundaries.</li>
   <li><strong>Why this exists (3 bullets):</strong> Traditional decompilers rewrite truth in place; <code>custom_ir</code> separates lossless L0/L1, additive L2 whole-program evidence, and proof-backed L3 contract summaries.</li>
-  <li><strong>One clean diagram:</strong> Reuse Figure 1 (<code>Binary → L0 → L1 → L2 → Pseudo/MCP</code> with L3 SMT &amp; IRPB v6 runtime lanes underneath).</li>
+  <li><strong>One clean diagram:</strong> Reuse Figure 1 (<code>Binary → L0 → L1 → L2 → Pseudo/MCP</code> with L3 SMT &amp; IRPB v7 runtime lanes underneath).</li>
   <li><strong>Verified 60-second quickstart:</strong>
     <pre><code>sh tools/check_solver_pin.sh
 cargo run --release -p ir-cli --bin custom-ir -- inspect --fixture thumb --format brief
@@ -97,7 +97,7 @@ cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords -
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
       Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>
   </div>

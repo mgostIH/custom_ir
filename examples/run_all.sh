@@ -202,8 +202,18 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
     sleep 0.25
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT" --elf "$TMP/demo04.elf" \
-        --probe exec:dispatch --trace-out "$TMP/demo05.trace.json" \
+        --probe exec:dispatch \
         --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.probe.json"
+    kill "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+    PORT2="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+    qemu-x86_64 -g "$PORT2" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
+    QEMU_PID=$!
+    trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+    sleep 0.25
+    "$BIN" runtime probe --gdb "127.0.0.1:$PORT2" --elf "$TMP/demo04.elf" \
+        --probe exec:dispatch --probe exec:handler_mul --max-events 1 --trace-out "$TMP/demo05.trace.json" \
+        --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.stop.json"
     kill "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true
     python3 -c '
@@ -213,8 +223,15 @@ assert doc["event_count"] >= 1, doc
 assert any(e["payload"]["kind"] == "Hit" for e in doc["events"]), doc
 assert doc["complete"] is True, doc
 assert doc["stop"]["reason"]["kind"] == "Exited", doc
-print("  demo05 OK: GDB RSP probe events=", doc["event_count"])
-' "$TMP/demo05.probe.json"
+assert doc["evidence_level"] == "unverified", doc
+assert doc["image_identity_role"] == "bound_base_image", doc
+stopped = json.load(open(sys.argv[2]))
+assert stopped["evidence_level"] == "verified_at_stop", stopped
+assert stopped["image_identity_role"] == "verified", stopped
+trace = json.load(open(sys.argv[3]))
+assert trace["trace_version"] == 2 and trace["truncated"] is True, trace
+print("  demo05 OK: GDB RSP exit=unverified, live-stop trace_v2=verified_at_stop events=", doc["event_count"])
+' "$TMP/demo05.probe.json" "$TMP/demo05.stop.json" "$TMP/demo05.trace.json"
     PASSED=$((PASSED + 1))
 else
     echo "  demo05 SKIP: ir-gdb-adapter or qemu-x86_64 unavailable"

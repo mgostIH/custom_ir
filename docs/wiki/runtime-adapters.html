@@ -62,7 +62,7 @@
 <table class="infobox">
   <caption>Runtime &amp; Adapters</caption>
   <tbody>
-    <tr><th>Wire protocol</th><td><strong>IRPB v6</strong> (magic <code>IRPB</code>)</td></tr>
+    <tr><th>Wire protocol</th><td><strong>IRPB v7</strong> (magic <code>IRPB</code>)</td></tr>
     <tr><th>Trace format</th><td><strong>v2</strong> (image-bound)</td></tr>
     <tr><th>Linux adapter</th><td><code>ptrace</code> (<span class="badge audit">sys.rs unsafe</span>)</td></tr>
     <tr><th>GBA adapter</th><td>mGBA shim (<span class="badge audit">C FFI</span>)</td></tr>
@@ -71,12 +71,12 @@
   </tbody>
 </table>
 
-<p>Static analysis alone can leave indirect calls <code>Open</code> or hypotheses unconfirmed. <code>custom_ir</code> pairs its static index with a uniform binary observation protocol (<code>IRPB v6</code>) so live Linux processes, reversible GBA emulators, and remote GDB stubs all feed the same <code>EventJournal</code> and <code>trace-audit v2</code> verifier.</p>
+<p>Static analysis alone can leave indirect calls <code>Open</code> or hypotheses unconfirmed. <code>custom_ir</code> pairs its static index with a uniform binary observation protocol (<code>IRPB v7</code>) so live Linux processes, reversible GBA emulators, and remote GDB stubs all feed the same <code>EventJournal</code> and <code>trace-audit v2</code> verifier, gated by a 5-tier monotonic <code>EvidenceLevel</code> and <code>CodeGeneration</code>.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#protocol">IRPB v6 wire protocol (ir-protocol)</a></li><li><a href="#engine">Pure-Rust observation engine (ir-runtime)</a></li><li><a href="#adapters">The three target adapters</a></li><li><a href="#attest">Pre-Hello executable attestation</a></li><li><a href="#trace">trace-audit v2 &amp; trace-diff</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#protocol">IRPB v7 wire protocol (ir-protocol)</a></li><li><a href="#engine">Pure-Rust observation engine (ir-runtime)</a></li><li><a href="#adapters">The three target adapters</a></li><li><a href="#attest">Pre-Hello executable attestation</a></li><li><a href="#trace">trace-audit v2 &amp; trace-diff</a></li></ol></nav>
 
-<h2 id="protocol"><code>IRPB v6</code> wire protocol (<code>ir-protocol</code>)</h2>
-<p><code>ir-protocol</code> (3,742 src LOC) depends solely on <code>arch-common</code> and <code>ir-core</code>. It defines machine traits, <code>EventPayload</code>, <code>PartialState</code>, <code>ProbeSpec</code>, <code>CheckpointStore</code>, and the framed <code>IRPB\x06</code> binary codec. Every adapter links <em>only</em> <code>ir-protocol</code> directly.</p>
+<h2 id="protocol"><code>IRPB v7</code> wire protocol (<code>ir-protocol</code>)</h2>
+<p><code>ir-protocol</code> depends solely on <code>arch-common</code> and <code>ir-core</code>. It defines machine traits, <code>EventPayload</code>, <code>PartialState</code>, <code>ProbeSpec</code>, <code>CheckpointStore</code>, <code>EvidenceLevel</code> (<code>Diverged &lt; Unverified &lt; Sampled &lt; VerifiedAtStop &lt; VerifiedInterval</code>), <code>CodeGeneration</code>, <code>AttestationReport</code>, <code>ThreadInfo</code>, <code>StopReason::Interrupted</code>, and the framed <code>IRPB\x07</code> binary codec (messages <code>0x0b..0x0e</code>). Every adapter links <em>only</em> <code>ir-protocol</code> directly.</p>
 
 <h2 id="engine">Pure-Rust observation engine (<code>ir-runtime</code>)</h2>
 <p><code>ir-runtime</code> (4,004 src LOC, safe Rust) implements the branch-aware <code>EventJournal</code>, <code>IrEvalMachine</code>, <code>diff_exec</code> / <code>find_divergence</code>, and rollback orchestration over checkpoints and watchpoints. Live execution is strictly opt-in (<code>--allow-live-runtime</code>) and executes the supplied target — it is not a sandbox.</p>
@@ -87,25 +87,25 @@
   <caption>Target adapter comparison</caption>
   <thead><tr><th>Adapter</th><th>Target</th><th>Boundary</th><th>Key capabilities</th></tr></thead>
   <tbody>
-    <tr><td><code>ir-linux-adapter</code></td><td>Linux x86-64 launched child</td><td><code>unsafe</code> isolated in <code>src/sys.rs</code> (<code>ptrace</code>)</td><td>Live probes, memory/register observation, controlled mutation, <code>diff_exec</code></td></tr>
-    <tr><td><code>ir-mgba-adapter</code></td><td>GBA (ARM7TDMI) via mGBA</td><td><code>src/ffi.rs</code> + <code>c/mgba_shim.&#123;h,c&#125;</code></td><td>Reversible execution, watchpoints, key schedules, savestate/savedata checkpoints</td></tr>
-    <tr><td><code>ir-gdb-adapter</code></td><td>Any GDB RSP TCP stub (QEMU, hardware debuggers)</td><td>Pure Rust (<code>#![forbid(unsafe_code)]</code>)</td><td>Cross-ISA remote probing, bounded RSP parsing, stop/thread tracking, mandatory attestation</td></tr>
+    <tr><td><code>ir-linux-adapter</code></td><td>Linux x86-64 launched child</td><td><code>unsafe</code> isolated in <code>src/sys.rs</code> (<code>ptrace</code>)</td><td>Live probes, <code>PTRACE_O_TRACEEXIT</code> + boundary checks (<code>VerifiedAtStop</code>), controlled mutation, <code>diff_exec</code></td></tr>
+    <tr><td><code>ir-mgba-adapter</code></td><td>GBA (ARM7TDMI) via mGBA</td><td><code>src/ffi.rs</code> + <code>c/mgba_shim.&#123;h,c&#125;</code></td><td>Reversible execution (<code>VerifiedInterval</code>), watchpoints, key schedules, savestate/savedata checkpoints</td></tr>
+    <tr><td><code>ir-gdb-adapter</code></td><td>Any GDB RSP TCP stub (QEMU, hardware debuggers)</td><td>Pure Rust (<code>#![forbid(unsafe_code)]</code>)</td><td>Watchpoints (<code>Z2</code>–<code>Z4</code>), <code>Z1</code> fallback, async <code>\x03</code> interrupt, bounded threads, PE <code>DIR64</code> &amp; GBA GPIO-hole attestation</td></tr>
   </tbody>
 </table>
 </div>
 
 <h2 id="attest">Pre-<code>Hello</code> executable attestation</h2>
-<p>Before accepting a remote GDB RSP session, <code>ir-gdb-adapter</code> performs mandatory pre-<code>Hello</code> executable-byte attestation against the local ELF/image bytes so observations cannot silently come from a mismatched binary or stale build.</p>
+<p>Before accepting a remote GDB RSP session, <code>ir-gdb-adapter</code> performs mandatory pre-<code>Hello</code> executable-byte attestation against the local ELF/PE/N64/ROM bytes (clipping PE <code>DIR64</code> relocations and skipping GBA GPIO holes at <code>0x080000c0..0x08000100</code>). On exit (<code>W</code>/<code>X</code>), RSP cannot re-read target memory, so run-to-exit downgrades honestly to <code>Unverified</code> (<code>bound_base_image</code>); use <code>--max-events</code> or a break probe for <code>Trace v2</code> export. <code>Trace v2</code> and <code>propose_attributed</code> also refuse <code>Unverified</code>, <code>Sampled</code>, <code>Diverged</code>, non-initial <code>CodeGeneration</code>, and mutated lineages.</p>
 
 <h2 id="trace"><code>trace-audit v2</code> &amp; <code>trace-diff</code></h2>
 <p><code>custom-ir trace-audit INDEX TRACE</code> compares live runtime witnesses against recorded static indirect sites — reporting counts of closed, corroborated, newly observed open, ambiguous, and discrepant sites. <strong>Important soundness rule (Round 63):</strong> non-excluding evidence such as secondary RTTI witnesses never produces negative <code>trace-audit</code> discrepancy claims. <code>trace-diff</code> isolates differences between two captures of the same image.</p>
 
-      <div class="catlinks"><strong>Categories:</strong> Runtime | IRPB v6 | ptrace | mGBA | GDB RSP | Trace Audit</div>
+      <div class="catlinks"><strong>Categories:</strong> Runtime | IRPB v7 | ptrace | mGBA | GDB RSP | Trace Audit</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
       Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>
   </div>

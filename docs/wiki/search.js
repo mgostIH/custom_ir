@@ -62,14 +62,14 @@
     {
       title: "Runtime, Adapters & Trace Audit",
       url: "runtime-adapters.html",
-      summary: "IRPB v6 wire protocol, ir-runtime EventJournal, Linux ptrace, reversible mGBA shim, pure-Rust GDB RSP with pre-Hello attestation, trace-audit v2.",
-      keywords: "runtime irpb v6 ptrace mgba gdb rsp attestation trace-audit trace-diff eventjournal checkpoints watchpoints"
+      summary: "IRPB v7 wire protocol, 5-tier EvidenceLevel, ir-runtime EventJournal, Linux ptrace (VerifiedAtStop), reversible mGBA shim, pure-Rust GDB RSP with watchpoints, threads & attestation, trace-audit v2.",
+      keywords: "runtime irpb v7 ptrace mgba gdb rsp attestation evidence_level code_generation watchpoints threads trace-audit trace-diff eventjournal checkpoints"
     },
     {
       title: "Formats & Wire Versions",
       url: "formats-versions.html",
-      summary: "All 12 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v6, Overlay v2, Pseudo JSON v1) and cutover policy.",
-      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v6 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json"
+      summary: "All 12 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v7, Overlay v2, Pseudo JSON v1) and cutover policy.",
+      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v7 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json"
     },
     {
       title: "CLI, MCP Server & Showcase Demos",

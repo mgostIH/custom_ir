@@ -63,15 +63,15 @@
 
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 66 tree — all 12 frozen)</caption>
-  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R64</th><th>Notes</th></tr></thead>
+  <caption>All entries in <code>versions.toml</code> (current Round 67 tree — only <code>[irpb]</code> bumped)</caption>
+  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R67</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
     <tr><td>QIDX query cache (<code>[qidx]</code>)</td><td class="num">15 (<code>IRQIDX</code>)</td><td>Frozen</td><td>Typed <code>StatsSummary</code> &amp; lazy decode; index schema checked independently</td></tr>
     <tr><td>Receipts wire (<code>[receipt]</code>)</td><td class="num">5</td><td>Frozen</td><td>Tags: <code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code></td></tr>
     <tr><td>Proof propose tag</td><td><code>custom-ir-proof-propose-v2</code></td><td>Frozen</td><td>Workbench proof-proposal wire tag</td></tr>
     <tr><td>Trace (<code>[trace]</code>)</td><td class="num">2</td><td>Frozen</td><td>Image-bound runtime observation traces</td></tr>
-    <tr><td>IRPB (<code>[irpb]</code>)</td><td class="num">6 (<code>IRPB</code>)</td><td>Frozen</td><td>Binary target-adapter framing protocol</td></tr>
+    <tr><td>IRPB (<code>[irpb]</code>)</td><td class="num"><strong>7</strong> (<code>IRPB</code>)</td><td><strong>Bumped (6 → 7)</strong></td><td>Adds <code>EvidenceLevel</code>, <code>CodeGeneration</code>, <code>AttestationReport</code>, <code>ThreadInfo</code>, <code>StopReason::Interrupted</code>, and messages <code>0x0b..0x0e</code></td></tr>
     <tr><td>Overlay (<code>[overlay]</code>)</td><td class="num">2</td><td>Frozen</td><td>Image-bound analyst/agent metadata (names, structs, enums, notes)</td></tr>
     <tr><td>Hypotheses</td><td class="num">1</td><td>Frozen</td><td>Tracked analyst hypotheses</td></tr>
     <tr><td>Assumptions</td><td class="num">1</td><td>Frozen</td><td>Explicitly stated assumptions (e.g., MCP <code>assumption_add</code>)</td></tr>
@@ -84,15 +84,15 @@
 
 <h2>Cutover &amp; compatibility policy</h2>
 <div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33 for tagged <code>InstalledMode</code> and <code>secondary_rtti</code>, Round 64 bumped <em>only</em> Schema 33 → 34 for replay-bound <code>CapturedCrossing::LinkedImport</code> / <code>linked_captured_helpers</code> and negative-<code>vptr</code> secondary→primary RTTI corroboration, and Rounds 65–66 kept all 12 entries 100% frozen (<code>0</code> lines changed in <code>versions.toml</code>), preserving exact <code>21/21</code> byte-identical V34 parity across R64, R65, and R66.
+  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, and Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op (leaving V34, QIDX v15, and the other 10 formats frozen with exact <code>21/21</code> R66↔R67 V34 parity).
 </div>
 
-      <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v6</div>
+      <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v7</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
       Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v6</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
+      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
       No guest source code included.
     </footer>
   </div>
