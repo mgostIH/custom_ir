@@ -275,6 +275,7 @@ impl Builder {
         count: Val,
         body: impl FnOnce(&mut Self, Val) -> Result<(Val, Val), String>,
     ) -> Result<(), String> {
+        let saved = (self.ea, self.checked);
         let entry = self.blocks.len();
         let body_start = entry + 1;
         let loop_edge = |v: Val| Edge {
@@ -295,6 +296,7 @@ impl Builder {
             yes: loop_edge(count),
             no: done,
         };
+        (self.ea, self.checked) = saved;
         Ok(())
     }
     fn canonical(&mut self, v: Val, reason: TrapReason) {

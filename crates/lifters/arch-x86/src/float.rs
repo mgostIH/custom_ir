@@ -37,16 +37,12 @@ enum Scalar {
     reason = "exact iced_x86::Code allowlist for legacy scalar and packed floating-point ops"
 )]
 pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
-    if lift_scalar(b, i)?
+    Ok(lift_scalar(b, i)?
         || lift_packed_fp(b, i)?
         || lift_horizontal_fp(b, i)?
         || lift_round_fp(b, i)?
         || lift_blend_fp(b, i)?
-        || lift_packed_conversion(b, i)?
-    {
-        return Ok(true);
-    }
-    Ok(false)
+        || lift_packed_conversion(b, i)?)
 }
 
 #[allow(

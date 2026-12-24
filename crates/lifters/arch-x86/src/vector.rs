@@ -118,6 +118,9 @@ pub(crate) fn read_narrow_or_xmm(b: &mut Builder, i: &Instruction, op_idx: u32, 
 /// Capture both operands of a 2-operand legacy SSE instruction before any write,
 /// preserving exact aliasing semantics when `op0 == op1` without double-reading.
 pub(crate) fn capture_binary(b: &mut Builder, i: &Instruction, desc: VectorDesc) -> Result<(Val, Val), String> {
+    if i.op0_kind() != OpKind::Register {
+        return Err("capture_binary expects register destination operand 0".into());
+    }
     let dst = read_src(b, i, 0, VectorDesc { aligned_mem: false, ..desc })?;
     let src = if i.op0_kind() == OpKind::Register
         && i.op1_kind() == OpKind::Register

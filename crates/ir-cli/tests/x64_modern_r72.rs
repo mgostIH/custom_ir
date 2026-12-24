@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 //! Round 72 end-to-end verification of the unified x86-64 SIMD/VEX pipeline
-//! and Tier 1 modern x86-64 ISA coverage (`x86-64-v2`, missing SSE2 packed FP/int
-//! + `movnt*`, BMI1/BMI2, fences, prefetches, `repne scasb`, `pushfq`/`popfq`,
+//! and Tier 1 modern x86-64 ISA coverage (`x86-64-v2`, missing SSE2 packed FP/int,
+//! `movnt*`, BMI1/BMI2, fences, prefetches, `repne scasb`, `pushfq`/`popfq`,
 //! `lahf`/`sahf`, `cmpxchg16b`), plus explicit refusal boundaries for R73
 //! VEX.128/256 vector instructions and separate-track `syscall`.
 
@@ -93,10 +93,43 @@ fn assert_zero_unimplemented_pseudo(label: &str, text: &str) {
 fn assert_zero_unimplemented_ir_json(label: &str, bytes: &[u8]) {
     let val: serde_json::Value = serde_json::from_slice(bytes)
         .unwrap_or_else(|e| panic!("{label}: invalid ir-json: {e}"));
-    let raw = val.to_string().to_ascii_lowercase();
+    let funcs = val["functions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{label}: missing functions array in ir-json"));
+    assert!(!funcs.is_empty(), "{label}: empty functions array in ir-json");
+    for f in funcs {
+        let blocks = f["blocks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: missing blocks array in ir-json"));
+        for b in blocks {
+            let term = &b["terminator"];
+            assert!(
+                !(term["op"].as_str() == Some("trap_exit")
+                    && term["reason"].as_str() == Some("unimplemented")),
+                "{label}: unexpected structural trap_exit(unimplemented) in block {:?}:\n{b}",
+                b["id"]
+            );
+        }
+    }
+}
+
+fn assert_has_structural_unimplemented_ir_json(label: &str, bytes: &[u8]) {
+    let val: serde_json::Value = serde_json::from_slice(bytes)
+        .unwrap_or_else(|e| panic!("{label}: invalid ir-json: {e}"));
+    let funcs = val["functions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{label}: missing functions array in ir-json"));
+    let has_unimpl = funcs.iter().any(|f| {
+        f["blocks"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b["terminator"]["op"].as_str() == Some("trap_exit")
+                    && b["terminator"]["reason"].as_str() == Some("unimplemented")
+            })
+        })
+    });
     assert!(
-        !raw.contains("unimplemented") && !raw.contains("unmodeled"),
-        "{label}: unexpected unimplemented/unmodeled in ir-json:\n{val}"
+        has_unimpl,
+        "{label}: expected structural trap_exit(unimplemented) in lifted IR body, got:\n{val}"
     );
 }
 
@@ -199,7 +232,7 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
         );
     }
 
-    // 4. Concrete evaluation of `ssse3_sse4_mix` directly returns cleanly (no fences).
+    // 4. Concrete evaluation of `ssse3_sse4_mix` directly returns cleanly and produces a concrete 64-bit rax.
     let out_v2 = run_cli(&[
         "eval",
         "--elf",
@@ -232,6 +265,50 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
         Some("Returned"),
         "eval did not cleanly return on ssse3_sse4_mix: {val_v2}"
     );
+    assert!(
+        val_v2["final_regs"]["rax"].as_str().is_some_and(|s| s.starts_with("0x")),
+        "missing concrete rax return value from ssse3_sse4_mix: {val_v2}"
+    );
+
+    // 5. Concrete evaluation of `sse2_packed_fp32` and `sse2_packed_fp64` directly returns cleanly.
+    for fp_sym in ["sse2_packed_fp32", "sse2_packed_fp64"] {
+        let out_fp = run_cli(&[
+            "eval",
+            "--elf",
+            &full_s,
+            "--symbol",
+            fp_sym,
+            "--reg",
+            "mxcsr=0x1f80",
+            "--buf",
+            "rdi=64",
+            "--buf",
+            "rsi=64",
+            "--buf",
+            "rdx=64",
+            "--buf",
+            "rcx=64",
+            "--format",
+            "json",
+        ]);
+        assert!(
+            out_fp.status.success(),
+            "eval failed on {fp_sym}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_fp.stdout),
+            String::from_utf8_lossy(&out_fp.stderr)
+        );
+        let val_fp: serde_json::Value = serde_json::from_slice(&out_fp.stdout)
+            .unwrap_or_else(|e| panic!("eval JSON parse failed on {fp_sym}: {e}"));
+        assert_eq!(
+            val_fp["verdict"]["kind"].as_str(),
+            Some("Returned"),
+            "eval did not cleanly return on {fp_sym}: {val_fp}"
+        );
+        assert!(
+            val_fp["final_regs"]["rax"].as_str().is_some_and(|s| s.starts_with("0x")),
+            "missing concrete rax return value from {fp_sym}: {val_fp}"
+        );
+    }
 
     // 4. Whole-binary index builds cleanly with 0 unimplemented diagnostics on all Tier 1 kernels.
     let dir = TempDir::new("sse2-v2-index");
@@ -278,7 +355,22 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
     let bmi_full_s = bmi_full.to_string_lossy();
     let bmi_strip_s = bmi_strip.to_string_lossy();
 
-    // BMI1/BMI2 GPR-only VEX kernels must lift with 0 Unimplemented and evaluate cleanly to 0.
+    // BMI1/BMI2 GPR-only VEX kernels must lift with 0 Unimplemented and return exact concrete rax values.
+    let a: u64 = 0x1234_5678_9abc_def0;
+    let b: u64 = 0x0fed_cba9_8765_4321;
+    let bmi1_expected = {
+        let x = a | 0x8;
+        let y = b | 0x10;
+        let z = a | 0x20;
+        let t = b | 0x40;
+        let andn = (!a) & b;
+        let blsmsk = (y.wrapping_sub(1)) ^ y;
+        let blsi = x.isolate_lowest_one();
+        let blsr = (z.wrapping_sub(1)) & z;
+        let tz = u64::from(t.trailing_zeros());
+        let bextr = (((a ^ b) >> 4) & 0xfff) << 3;
+        format!("{:#x}", andn ^ blsmsk ^ blsi ^ blsr ^ tz ^ bextr)
+    };
     for sym in ["bmi1_ops", "bmi2_ops"] {
         let pc = elf_symbol_pc(&bmi_full, sym);
         let entry_arg = format!("{pc:#x}");
@@ -334,9 +426,16 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
             Some("Returned"),
             "eval did not cleanly return on {sym}: {val}"
         );
+        let got_rax = val["final_regs"]["rax"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing final_regs.rax for {sym}: {val}"));
+        assert!(got_rax.starts_with("0x"), "non-hex rax for {sym}: {got_rax}");
+        if sym == "bmi1_ops" {
+            assert_eq!(got_rax, bmi1_expected, "bmi1_ops exact rax mismatch: {val}");
+        }
     }
 
-    // VEX.128 vector/FMA kernels MUST remain cleanly unimplemented until R73 adds ymm0h..15h.
+    // VEX.128 vector/FMA kernels MUST remain structurally unimplemented until R73 adds ymm0h..15h.
     for sym in ["vex128_scalar_packed", "vex128_vs_sse_upper_half"] {
         let out_ir = run_cli(&["inspect", "--elf", &bmi_full_s, "--symbol", sym, "--format", "ir-json"]);
         assert!(
@@ -344,14 +443,13 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
             "ir-json failed on {sym}: {}",
             String::from_utf8_lossy(&out_ir.stderr)
         );
-        let text = String::from_utf8_lossy(&out_ir.stdout).to_ascii_lowercase();
-        assert!(
-            text.contains("unimplemented") || text.contains("unmodeled"),
-            "VEX.128 kernel {sym} must remain cleanly unimplemented in R72 (no ymm0h..15h yet), got:\n{text}"
+        assert_has_structural_unimplemented_ir_json(
+            &format!("x64_bmi_vex128.elf:{sym}"),
+            &out_ir.stdout,
         );
     }
 
-    // `syscall` MUST remain cleanly refused/unimplemented (separate track; never Barrier+Havoc).
+    // `syscall` MUST remain structurally refused/unimplemented (separate track; never Barrier+Havoc).
     let sys_s = sys_elf.to_string_lossy();
     let out_sys = run_cli(&["inspect", "--elf", &sys_s, "--symbol", "raw_sys0", "--format", "ir-json"]);
     assert!(
@@ -359,9 +457,51 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
         "ir-json failed on raw_sys0: {}",
         String::from_utf8_lossy(&out_sys.stderr)
     );
-    let sys_text = String::from_utf8_lossy(&out_sys.stdout).to_ascii_lowercase();
+    assert_has_structural_unimplemented_ir_json(
+        "x64_syscall_static.elf:raw_sys0",
+        &out_sys.stdout,
+    );
+}
+
+#[test]
+fn self_contained_vex_refusal_and_tier1_pipeline_invariants() {
+    // Runs unconditionally even on clean checkouts without external `ir_benchmarks`.
+    use arch_common::{Lifter, Window};
+    use ir_core::{ast::Term, provenance::Address};
+
+    let lifter = arch_x86::X86;
+    let addr = Address { context: arch_common::registers::x86::LONG, pc: 0x401000 };
+
+    // VEX.128 `vaddps xmm0, xmm1, xmm2` (C5 F0 58 C2) MUST be refused in R72.
+    let vex_vec = lifter
+        .lift(Window { address: addr, bytes: &[0xc5, 0xf0, 0x58, 0xc2] })
+        .expect("lift vaddps");
     assert!(
-        sys_text.contains("unimplemented") || sys_text.contains("unmodeled") || sys_text.contains("syscall"),
-        "raw_sys0 must keep syscall explicitly unmodeled/boundary-refused, got:\n{sys_text}"
+        vex_vec.function.blocks.iter().any(|b| {
+            matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
+        }),
+        "VEX.128 vaddps must lift to TrapExit(Unimplemented) without ymm0h..15h"
+    );
+
+    // BMI1 `andn rax, rcx, rdx` (C4 E2 F0 F2 C2) MUST lift cleanly (no Unimplemented).
+    let bmi_andn = lifter
+        .lift(Window { address: addr, bytes: &[0xc4, 0xe2, 0xf0, 0xf2, 0xc2] })
+        .expect("lift andn");
+    assert!(
+        !bmi_andn.function.blocks.iter().any(|b| {
+            matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
+        }),
+        "BMI1 andn must lift cleanly"
+    );
+
+    // `syscall` (0F 05) MUST remain cleanly unimplemented (never Barrier+Havoc).
+    let sys = lifter
+        .lift(Window { address: addr, bytes: &[0x0f, 0x05] })
+        .expect("lift syscall");
+    assert!(
+        sys.function.blocks.iter().any(|b| {
+            matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
+        }),
+        "syscall must remain TrapExit(Unimplemented) in R72"
     );
 }
