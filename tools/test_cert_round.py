@@ -477,7 +477,15 @@ class LifterExpansionAudit(unittest.TestCase):
             })
             res_src = expansion_diff(unsourced, sourced)
             self.assertFalse(res_src['hard_soundness_ok'])
-            self.assertEqual(res_src['ambiguous_siblings'], 1)
+            self.assertGreaterEqual(res_src['ambiguous_siblings'], 1)
+
+            # Combined source recovery + block renumbering must also fail closed.
+            sourced_renum = write_custom_src(root / 'sourced_renum.index', {
+                'kind': 'computed_call', 'source': [0, 104], 'block': 9, 'completeness': 'exhaustive', 'targets': [[0, 200]],
+            })
+            res_renum = expansion_diff(unsourced, sourced_renum)
+            self.assertFalse(res_renum['hard_soundness_ok'])
+            self.assertGreaterEqual(res_renum['ambiguous_siblings'], 1)
 
             # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
             rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)

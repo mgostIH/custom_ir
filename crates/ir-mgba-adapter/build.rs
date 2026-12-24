@@ -86,15 +86,15 @@ fn default_mgba_build_dir() -> Option<PathBuf> {
     default_mgba_candidate_dir().filter(|dir| dir.is_dir())
 }
 
-fn find_mgba_build_dir() -> (Option<PathBuf>, Option<PathBuf>) {
-    let dir = match env::var_os("MGBA_BUILD_DIR") {
+fn find_mgba_build_dir() -> (Option<PathBuf>, Option<(PathBuf, bool)>) {
+    let (dir, explicit) = match env::var_os("MGBA_BUILD_DIR") {
         // Explicit empty string opts out of live mGBA linking so portable
         // release builds never pick up a workstation checkout implicitly.
         Some(val) if val.is_empty() => return (None, None),
-        Some(val) => PathBuf::from(val),
+        Some(val) => (PathBuf::from(val), true),
         None => match default_mgba_build_dir() {
-            Some(dir) => dir,
-            None => return (None, default_mgba_candidate_dir()),
+            Some(dir) => (dir, false),
+            None => return (None, default_mgba_candidate_dir().map(|d| (d, false))),
         },
     };
     let lib = dir.join("libmgba.so");
@@ -103,8 +103,30 @@ fn find_mgba_build_dir() -> (Option<PathBuf>, Option<PathBuf>) {
     if lib.is_file() && (flags.is_file() || ninja.is_file()) {
         (Some(dir), None)
     } else {
-        (None, Some(dir))
+        (None, Some((dir, explicit)))
     }
+}
+
+fn is_safe_bounded_watch_dir(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() || dir.parent().is_none() {
+        return false;
+    }
+    if dir == std::path::Path::new("/tmp") {
+        return false;
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from)
+        && dir == home
+    {
+        return false;
+    }
+    for var in ["CARGO_MANIFEST_DIR", "OUT_DIR"] {
+        if let Some(val) = env::var_os(var)
+            && PathBuf::from(val).starts_with(dir)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn default_mgba_candidate_dir() -> Option<PathBuf> {
@@ -122,17 +144,22 @@ fn main() {
 
     let (found, watch_absent) = find_mgba_build_dir();
     let Some(build_dir) = found else {
-        if let Some(dir) = watch_absent {
+        if let Some((dir, explicit)) = watch_absent {
             let abs_dir = if dir.is_absolute() {
                 dir
             } else {
                 PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"))
                     .join(dir)
             };
-            // Only watch the requested build directory when it already exists:
-            // walking up to a shared parent or `/` creates unbounded recursive watches,
-            // and watching nonexistent files keeps stub builds permanently dirty.
             if abs_dir.is_dir() {
+                println!("cargo::rerun-if-changed={}", abs_dir.display());
+            } else if let Some(safe) = abs_dir.ancestors().find(|p| is_safe_bounded_watch_dir(p)) {
+                // Watch a bounded existing ancestor disjoint from `/`, `/tmp`, $HOME,
+                // CARGO_MANIFEST_DIR, and OUT_DIR so creating the build dir triggers a rebuild.
+                println!("cargo::rerun-if-changed={}", safe.display());
+            } else if explicit {
+                // Explicitly configured MGBA_BUILD_DIR with no safe bounded ancestor:
+                // watch the target path directly so creating it never leaves a cached stub.
                 println!("cargo::rerun-if-changed={}", abs_dir.display());
             }
         }

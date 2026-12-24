@@ -391,6 +391,30 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
                 'new_sources': [None if s is None else list(s) for s in sorted(new_srcs, key=lambda x: x or (-1, -1))],
             })
 
+    # Also catch combined source recovery + block renumbering (e.g.
+    # Open(source=None, block=7) -> Exhaustive(source=[0,104], block=9)): if an
+    # unmatched source=None site and an unmatched source!=None site share (owner, kind),
+    # correspondence is ambiguous; fail closed rather than recording an addition.
+    unmatched_by_ok = {}
+    for (owner, block, kind, source), (state, targets, _details) in before.items():
+        if (owner, block, kind, source) not in after or after[(owner, block, kind, source)][:2] != (state, targets):
+            unmatched_by_ok.setdefault((owner, kind), ([], []))[0].append((block, source, state))
+    for (owner, block, kind, source), (state, targets, _details) in after.items():
+        if (owner, block, kind, source) not in before or before[(owner, block, kind, source)][:2] != (state, targets):
+            unmatched_by_ok.setdefault((owner, kind), ([], []))[1].append((block, source, state))
+    for (owner, kind), (u_old, u_new) in sorted(unmatched_by_ok.items()):
+        old_has_none = any(src is None for _b, src, _s in u_old)
+        old_has_src = any(src is not None for _b, src, _s in u_old)
+        new_has_none = any(src is None for _b, src, _s in u_new)
+        new_has_src = any(src is not None for _b, src, _s in u_new)
+        if (old_has_none and new_has_src) or (new_has_none and old_has_src):
+            ambiguous_siblings.append({
+                'key': [list(owner), kind, None],
+                'reason': 'ambiguous_source_transition',
+                'unmatched_old_count': len(u_old),
+                'unmatched_new_count': len(u_new),
+            })
+
     for sem_key in sorted(set(old_groups) | set(new_groups), key=lambda k: (k[0], k[1], k[2] or (-1, -1))):
         old_list = old_groups.get(sem_key, [])
         new_list = new_groups.get(sem_key, [])

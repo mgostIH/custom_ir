@@ -242,15 +242,17 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
     content = replies[2]['result']['content'][0]['text']
     parsed = json.loads(content)
     out_ir = parsed.get('output', '')
-    add_match = re.search(r'^\s*%(\w+):\s*bv64\s*=\s*add\s+%(\w+),\s*%(\w+)\s*$', out_ir, re.MULTILINE)
-    if (
-        parsed.get('truncated')
-        or add_match is None
-        or add_match.group(2) == add_match.group(3)
-        or '0:bv64' in out_ir
-        or not re.search(rf'^\s*ret\s+%{re.escape(add_match.group(1))}\s*$', out_ir, re.MULTILINE)
-    ):
-        raise ValueError(f'unexpected opt_ir MCP output (expected simplified add without 0:bv64): {parsed}')
+    exact_add = re.fullmatch(
+        r'(?://[^\n]*\n)*'
+        r'fn @smoke_add\(%(\w+): bv64, %(\w+): bv64\) -> bv64 \{\s*'
+        r'\w+:\s*'
+        r'%(\w+): bv64 = add (?:%\1, %\2|%\2, %\1)\s*'
+        r'ret %\3\s*'
+        r'\}\s*',
+        out_ir.strip(),
+    )
+    if parsed.get('truncated') or exact_add is None or exact_add.group(1) == exact_add.group(2):
+        raise ValueError(f'unexpected opt_ir MCP output (expected exact simplified add of params): {parsed}')
     return {'tools_count': len(tools), 'opt_ir_ok': True}
 
 
