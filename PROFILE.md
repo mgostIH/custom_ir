@@ -5309,3 +5309,36 @@ Frozen Rust commit: `5a9fca8c` (`5a9fca8ca557f8044ac9a85118a7f42a6cb460ab`; **IR
 - **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64/R65/R66).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round67-5a9fca8c-evidence.tar.gz` (`115,417` B; SHA-256 `2060aa662d0f26bef3c43544ce2cdbf948b77bdc0ffe586a9164673bbcf3c876`; `29/29` `sha256sum -c` OK, `0` forbidden files).
+
+## 70 — Round 68
+
+Frozen Rust commit: `a8b7a050` (`a8b7a050d307736d4136e2a929a7dd948bf7a54e`; adds **`[patch_set] version = 1`**; **Schema V34**, **QIDX v15**, **IRPB v7**, and all 10 other `versions.toml` formats 100% frozen; **`0` lines changed** in `Cargo.lock`). Quiet-host `tools/cert_round.py --jobs 12` vs. R67 `5a9fca8c`: total `15m28s`, B.1 wall `352.138 s` (`j4==j12` on giants, parallel waves).
+
+| Target | Left jobs | R67 → R68 s (B.2) | Left s → j12 s (B.1) | Warm s (Reused / Misses) | V34 Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 1 | 0.010475 → 0.009955 | 0.020329 → 0.010155 | 0.008001 (22 / 0) | 6,991 (`251d4b106fae`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 1 | 0.014984 → 0.014105 | 0.029742 → 0.01416 | 0.011905 (29 / 0) | 8,364 (`bc21c94b03e0`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 1 | 0.011693 → 0.01166 | 0.023463 → 0.011911 | 0.008829 (18 / 0) | 7,404 (`0e6e085c9992`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 1 | 0.075727 → 0.077551 | 0.2005 → 0.082655 | 0.046225 (100 / 0) | 27,440 (`6d8c1b2c9ed6`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 1 | 0.013319 → 0.013461 | 0.024893 → 0.011753 | 0.008737 (25 / 0) | 7,426 (`f068c2668173`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 1 | 0.019689 → 0.019165 | 0.026885 → 0.019706 | 0.009685 (22 / 0) | 6,893 (`55da37c705b1`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 1 | 0.025137 → 0.025268 | 0.044449 → 0.025526 | 0.010772 (23 / 0) | 6,773 (`2bd3b52b190b`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 1 | 0.014357 → 0.013962 | 0.02482 → 0.014058 | 0.010843 (21 / 0) | 7,111 (`b04e6577cb5c`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 1 | 7.506015 → 7.543331 | 32.052931 → 11.359438 | 0.966297 (577 / 0) | 360,962 (`e18c89005e7c`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 4 | 10.712397 → 10.789015 | 26.665363 → 14.081655 | 4.971811 (15878 / 0) | 7,768,921 (`a2a038416666`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 1 | 4.116368 → 4.121224 | 34.859616 → 5.989935 | 1.252696 (2300 / 0) | 1,130,794 (`59e89149568d`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1 | 1.486638 → 1.429523 | 6.704474 → 1.599744 | 0.27623 (185 / 0) | 268,606 (`dc6f1cbd734b`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 4 | 15.224132 → 15.405513 | 27.326483 → 19.80799 | 2.079394 (1470 / 0) | 2,752,367 (`54bfdaf73907`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 4 | 22.565405 → 22.813213 | 61.859354 → 22.42304 | 3.91239 (3838 / 0) | 5,506,845 (`ec19a1454437`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 1 | 4.299339 → 4.224342 | 33.45275 → 5.412521 | 3.497041 (5361 / 0) | 14,211,897 (`f0c1baa390ee`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.alone` | 1 | 0.428881 → 0.425321 | 2.403552 → 0.48212 | 0.430153 (1071 / 0) | 939,231 (`a0ac358c050a`) | 329 / 542 / 1,646 / 775 |
+| `libcocos2d.linked` | 1 | 4.293362 → 4.257634 | 24.621377 → 4.241611 | 3.498401 (5361 / 0) | 14,176,422 (`762d696b68d9`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.linked` | 1 | 2.059262 → 2.078873 | 4.965201 → 2.178172 | 2.027702 (1071 / 0) | 647,049 (`2cd8d34949cc`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked` | 4 | 43.085408 → 44.064206 | 119.630013 → 68.573167 | 16.781562 (16119 / 0) | 11,887,452 (`4354738807da`) | 24,510 / 9,926 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 1 | 2.037017 → 2.077343 | 4.957591 → 2.162583 | 2.050212 (1071 / 0) | 647,193 (`2b01e1b94df2`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 4 | 43.844613 → 43.942751 | 118.54276 → 69.133745 | 16.795864 (16119 / 0) | 11,988,094 (`b84cb05145c3`) | 23,484 / 10,952 / 61,234 / 16,060 |
+
+- **Exact parity & monotonicity:** `21/21` bit-identical `j1/j4 == j12`, `21/21` byte-identical R67↔R68 V34 archives (`0` diffs, `0` soundness deltas, `0` lost exhaustive, `0` open → exhaustive, `0` lost return PCs, `0` lost returns), `21/21` `cold == warm` (`0` warm misses).
+- **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R67).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round68-a8b7a050-evidence.tar.gz` (`113,724` B; SHA-256 `7bb5fae074874114502934d8b7eb45ac663946ec2a0bcd534832e2f39ea79d47`; `27/27` `sha256sum -c` OK, `0` forbidden files).

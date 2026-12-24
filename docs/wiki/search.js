@@ -68,20 +68,20 @@
     {
       title: "Formats & Wire Versions",
       url: "formats-versions.html",
-      summary: "All 12 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v7, Overlay v2, Pseudo JSON v1) and cutover policy.",
-      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v7 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json"
+      summary: "All 13 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v7, Overlay v2, Pseudo JSON v1, PatchSet v1) and cutover policy.",
+      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v7 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json patch_set"
     },
     {
       title: "CLI, MCP Server & Showcase Demos",
       url: "cli-mcp-examples.html",
-      summary: "All 27 custom-ir subcommands (incl. search-image), 59 MCP tools with startup capability gates and loopback boundary, and 6 zero-copyright runnable demos in examples/.",
-      keywords: "cli custom-ir mcp tools json-rpc loopback examples demos search-image literals field-search table-entries overlay search 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop"
+      summary: "All 28 custom-ir subcommands (incl. patch, search-image), 64 MCP tools with startup capability gates and loopback boundary, and 6 zero-copyright runnable demos in examples/.",
+      keywords: "cli custom-ir mcp tools json-rpc loopback examples demos patch patch_create apply_revision search-image literals field-search table-entries overlay search 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop"
     },
     {
       title: "Evidence, Benchmarks & Limitations",
       url: "evidence-history.html",
-      summary: "Measured Round 62 (V32), Round 63 (V33), Round 64 (V34), and Round 65 (frozen V34 parity) certification tables, V34 corpus hits, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
-      keywords: "evidence certification benchmark round 62 round 63 round 64 round 65 profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
+      summary: "Measured Round 62 (V32), Round 63 (V33), Round 64 (V34), Round 65–66 (frozen V34), and Round 68 (frozen V34 + PatchSet v1) certification tables, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
+      keywords: "evidence certification benchmark round 62 round 63 round 64 round 65 round 66 round 68 patch_set profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
     },
     {
       title: "Public README Blueprint",

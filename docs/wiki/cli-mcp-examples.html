@@ -63,9 +63,9 @@
   <caption>Frontends</caption>
   <tbody>
     <tr><th>Binary</th><td><code>custom-ir</code> (<code>ir-cli</code>)</td></tr>
-    <tr><th>CLI commands</th><td><strong>27</strong> (incl. <code>search-image</code>, <code>help</code>)</td></tr>
+    <tr><th>CLI commands</th><td><strong>28</strong> (incl. <code>patch</code>, <code>search-image</code>, <code>help</code>)</td></tr>
     <tr><th>MCP transport</th><td>stdio JSON-RPC 2.0</td></tr>
-    <tr><th>MCP tools</th><td><strong>59</strong> (38 base + 12 writable + 9 runtime)</td></tr>
+    <tr><th>MCP tools</th><td><strong>64</strong> (43 base/target + 12 writable + 9 runtime)</td></tr>
     <tr><th>Output cap</th><td>64 KiB default (4 MiB max)</td></tr>
     <tr><th>Showcase demos</th><td><strong>6</strong> runnable (<code>examples/run_all.sh</code>)</td></tr>
   </tbody>
@@ -73,9 +73,9 @@
 
 <p>Everything in <code>custom_ir</code> is accessible through one <code>BrokenPipe</code>-safe CLI binary (<code>custom-ir</code>) and an optional stdio JSON-RPC MCP server tailored for interactive agents. MCP is <strong>read-only by default</strong>, binds strictly to startup-declared resources, and rejects mutating or live tools unless explicit flags are passed.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 27 custom-ir CLI commands</a></li><li><a href="#mcp">The 59 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 6 zero-copyright showcase demos</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 28 custom-ir CLI commands</a></li><li><a href="#mcp">The 64 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 6 zero-copyright showcase demos</a></li></ol></nav>
 
-<h2 id="cli">The 27 <code>custom-ir</code> CLI commands</h2>
+<h2 id="cli">The 28 <code>custom-ir</code> CLI commands</h2>
 <div class="table-scroll">
 <table class="wikitable">
   <caption>Grouped CLI surface (<code>crates/ir-cli/src/lib.rs</code>)</caption>
@@ -85,20 +85,20 @@
     <tr><td>Audit &amp; traces</td><td><code>audit</code>, <code>trace-audit</code>, <code>trace-diff</code>, <code>trace</code>, <code>runtime</code></td></tr>
     <tr><td>Eval &amp; standalone IR</td><td><code>eval</code>, <code>opt</code>, <code>learn</code></td></tr>
     <tr><td>Verify &amp; explain</td><td><code>verify</code>, <code>check</code>, <code>compare</code>, <code>challenge</code>, <code>why</code>, <code>proof</code></td></tr>
-    <tr><td>State &amp; agents</td><td><code>overlay</code>, <code>workspace</code>, <code>mcp</code>, <code>help</code></td></tr>
+    <tr><td>State &amp; agents</td><td><code>overlay</code>, <code>patch</code>, <code>workspace</code>, <code>mcp</code>, <code>help</code></td></tr>
   </tbody>
 </table>
 </div>
 
-<h2 id="mcp">The 59 MCP tools &amp; capability gates</h2>
-<p>Every tool in <code>crates/ir-cli/src/mcp/registry.rs</code> declares its exact startup capability requirements (<code>RequiresIndex</code>, <code>RequiresTarget</code>, <code>RequiresWritableOverlay</code>, <code>RequiresLiveRuntime</code>, <code>RequiresLiveLinux</code>). Writable and runtime tools stay completely hidden (and return <code>unknown tool</code>) unless opted in at startup. Round 65 added <code>search_image</code> (startup-bound image only; rejects disk paths and isolates <code>Archive::Independent</code>) plus query filters for <code>--field-search</code>, <code>--table-entries</code>, <code>--indirect-sites --slot/--vptr</code>, <code>--xrefs --exact-only</code>, <code>--refs-from --preview</code>, and architectural register selectors (<code>:rcx</code>, <code>:rdi</code>, <code>:a0</code>, <code>:r0</code>). Round 66 added <code>read-bytes --words u64|u32</code> (CLI + MCP <code>words</code>), flat pseudo windowing (<code>--around-pc</code>/<code>--blocks</code>/<code>--radius-blocks</code>/<code>--limit-blocks</code>, incl. N64 CLI &amp; MCP) and <code>--slice-to</code>/<code>--slice-from --format pseudo</code>, compact default <code>--function</code> with <code>--verbose</code> parity, <code>--use-index-assumptions</code>, 4-tier ranked reverse lookup on <code>--indirect-tables</code> / <code>search-image --pointer --index</code>, and opt-in <code>--field-search --include-local-displacements</code>.</p>
+<h2 id="mcp">The 64 MCP tools &amp; capability gates</h2>
+<p>Every tool in <code>crates/ir-cli/src/mcp/registry.rs</code> declares its exact startup capability requirements (<code>RequiresIndex</code>, <code>RequiresTarget</code>, <code>RequiresWritableOverlay</code>, <code>RequiresLiveRuntime</code>, <code>RequiresLiveLinux</code>). Writable and runtime tools stay completely hidden (and return <code>unknown tool</code>) unless opted in at startup. Round 65 added <code>search_image</code> (startup-bound image only; rejects disk paths and isolates <code>Archive::Independent</code>) plus query filters for <code>--field-search</code>, <code>--table-entries</code>, <code>--indirect-sites --slot/--vptr</code>, <code>--xrefs --exact-only</code>, <code>--refs-from --preview</code>, and architectural register selectors (<code>:rcx</code>, <code>:rdi</code>, <code>:a0</code>, <code>:r0</code>). Round 66 added <code>read-bytes --words u64|u32</code> (CLI + MCP <code>words</code>), flat pseudo windowing (<code>--around-pc</code>/<code>--blocks</code>/<code>--radius-blocks</code>/<code>--limit-blocks</code>, incl. N64 CLI &amp; MCP) and <code>--slice-to</code>/<code>--slice-from --format pseudo</code>, compact default <code>--function</code> with <code>--verbose</code> parity, <code>--use-index-assumptions</code>, 4-tier ranked reverse lookup on <code>--indirect-tables</code> / <code>search-image --pointer --index</code>, and opt-in <code>--field-search --include-local-displacements</code>. Round 68 added <code>custom-ir patch</code> (<code>init</code>/<code>add</code>/<code>remove</code>/<code>list</code>/<code>show</code>/<code>verify</code>/<code>export</code>), <code>--patch</code> &amp; <code>compare --base-vs-patch</code>, 5 startup-bound MCP <code>patch_*</code> tools (persisting under <code>patches/&lt;name&gt;.json</code> only with <code>--writable-patches</code> or <code>--project</code>+<code>--writable-overlay</code>), optional <code>revision_id</code> across analysis/check/compare/runtime tools, and GDB <code>apply_revision</code>.</p>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>MCP tool registry (59 total)</caption>
+  <caption>MCP tool registry (64 total)</caption>
   <thead><tr><th>Group</th><th>Count</th><th>Tools</th></tr></thead>
   <tbody>
     <tr><td>Index queries &amp; audits</td><td class="num">14</td><td><code>index_stats</code>, <code>trace_audit</code>, <code>trace_diff</code>, <code>audit</code>, <code>find_symbols</code>, <code>query_function</code>, <code>query_index</code>, <code>query_field_deps</code>, <code>query_field_accesses</code>, <code>query_layout</code>, <code>query_touches</code>, <code>open_breakdown</code>, <code>index_scorecard</code>, <code>query_call_sites</code></td></tr>
-    <tr><td>Target inspection &amp; eval</td><td class="num">9</td><td><code>read_image_bytes</code>, <code>search_image</code>, <code>eval_function</code>, <code>eval_snapshot</code>, <code>eval_call_sites</code>, <code>decompile_pseudo</code>, <code>export_ir</code>, <code>slice_function</code>, <code>specialize_function</code></td></tr>
+    <tr><td>Target inspection, eval &amp; patches</td><td class="num">14</td><td><code>read_image_bytes</code>, <code>search_image</code>, <code>eval_function</code>, <code>eval_snapshot</code>, <code>eval_call_sites</code>, <code>decompile_pseudo</code>, <code>export_ir</code>, <code>slice_function</code>, <code>specialize_function</code>, <code>patch_create</code>, <code>patch_apply_inline</code>, <code>patch_list</code>, <code>patch_inspect</code>, <code>patch_drop</code></td></tr>
     <tr><td>Proofs, checks &amp; learning</td><td class="num">15</td><td><code>compare_functions</code>, <code>proof_lemma</code>, <code>proof_propose</code>, <code>proof_compare</code>, <code>opt_ir</code>, <code>eval_ir</code>, <code>scaffold_machine</code>, <code>learn_machine</code>, <code>challenge_observation</code>, <code>explain_why</code>, <code>check_reach</code>, <code>check_bounds</code>, <code>check_assert</code>, <code>check_depends_on</code>, <code>check_sink</code></td></tr>
     <tr><td>Writable overlay / workspace (<code>--writable-overlay</code>)</td><td class="num">12</td><td><code>annotate_symbol</code>, <code>define_struct</code>, <code>add_site_note</code>, <code>overlay_apply_batch</code>, <code>workspace_status</code>, <code>workspace_undo</code>, <code>workspace_reload</code>, <code>workspace_refresh</code>, <code>workspace_premise_accept</code>, <code>workspace_premise_revoke</code>, <code>assumption_add</code>, <code>assumption_list</code></td></tr>
     <tr><td>Live runtime (<code>--allow-live-runtime</code>)</td><td class="num">9</td><td><code>runtime_plan_probes</code>, <code>runtime_probe</code>, <code>runtime_diff_exec</code>, <code>runtime_diverge</code>, <code>runtime_session_start</code>, <code>runtime_session_inspect</code>, <code>runtime_session_control</code>, <code>runtime_session_close</code>, <code>runtime_session_extract_observations</code></td></tr>

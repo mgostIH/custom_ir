@@ -61,7 +61,7 @@
       
 <p>Every major round runs quiet-host release certification via <code>tools/cert_round.py</code> across <strong>21 targets</strong> (9 ELF binaries, GBA ARM/Thumb ROM+ELF, N64 MIPS III ROM, and 10 standalone/linked PE32+ EXE/DLL configurations including <code>+optin</code>).</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#r64">Round 64 certification (Schema V34)</a></li><li><a href="#r65">Round 65 certification (Frozen V34)</a></li><li><a href="#r66">Round 66 certification (Frozen V34)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#r62">Round 62 certification baseline (Schema V32)</a></li><li><a href="#r63">Round 63 certification (Schema V33)</a></li><li><a href="#r64">Round 64 certification (Schema V34)</a></li><li><a href="#r65">Round 65 certification (Frozen V34)</a></li><li><a href="#r66">Round 66 certification (Frozen V34)</a></li><li><a href="#r68">Round 68 certification (Frozen V34 + PatchSet v1)</a></li><li><a href="#trace">Live trace-audit v2 results</a></li><li><a href="#limits">Honest limitations &amp; non-claims</a></li></ol></nav>
 
 <h2 id="r62">Round 62 certification baseline (Schema V32)</h2>
 <p>Copied verbatim from <code>PROFILE.md §64</code> — frozen Rust commit <code>ff7ce2e5</code> (test/scorecard commit <code>ce8376ac</code>; total cert wall <code>15m30s</code>, B.1 wall <code>353.382 s</code>; <code>21/21</code> bit-identical <code>j1/j4 == j12</code>, <code>21/21</code> byte-identical R61 ↔ R62, <code>21/21</code> <code>cold == warm</code> with <code>0</code> warm misses, <code>0</code> lost exhaustive, <code>0</code> lost returns):</p>
@@ -193,7 +193,23 @@
   <li><strong>Evidence archive:</strong> <code>custom_ir-round66-2104cd90-evidence.tar.gz</code> (<code>63,445</code> B, SHA-256 <code>6ba4a8c4145a40d1ed32b185792318a1f65424f0d84ed9af5835c27df7a8fff6</code>; <code>9/9</code> <code>sha256sum -c</code> OK, <code>0</code> forbidden files).</li>
 </ul>
 
-<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62–66)</h2>
+<h2 id="r68">Round 68 certification (Frozen Schema V34 + PatchSet v1)</h2>
+<div class="mbox ok">
+  <strong>Passed (<code>a8b7a050</code>, 15m28s, B.1 wall 352.138 s vs. R67 <code>5a9fca8c</code>):</strong>
+  <code>[patch_set] version = 1</code> added; V34, QIDX v15, IRPB v7, and 10 other formats frozen; <code>0</code> lines changed in <code>Cargo.lock</code> &middot;
+  <code>21/21</code> bit-identical <code>j1/j4 == j12</code> V34 archives &middot;
+  <code>21/21</code> exact byte-for-byte R67↔R68 V34 parity (<code>0</code> diffs, <code>0</code> soundness deltas) &middot;
+  <code>21/21</code> <code>cold == warm</code> (<code>0</code> warm misses) &middot;
+  <code>4/4</code> live <code>trace-audit v2</code> clean (<code>0</code> ambiguous, <code>0</code> discrepancies).
+</div>
+<ul>
+  <li><strong>Static &amp; policy gates:</strong> <code>check_solver_pin.sh</code> OK; <code>check_workspace_policy.py</code> OK (25 crates, 9/9 <code>cargo tree --all-features</code> isolation checks); <code>clippy --workspace --all-targets -- -D warnings</code> <strong>0 workspace warnings</strong>; <strong>184</strong> external <code>Cargo.lock</code> tuples unchanged; <code>0</code> local absolute paths in code/docs.</li>
+  <li><strong>Test suites (all PASS; 1 pre-existing Emerald-gated test noted):</strong> unfiltered workspace tests <strong>3,662 passed / 1 pre-existing failure / 35 ignored</strong> (231 suites; <code>check_queries::real_bios_div_lifts_swi_as_arch_barrier</code> reproduces identically on R67 <code>5a9fca8c</code>; without <code>POKEEMERALD_DIR</code>, <code>check_queries</code> passes <strong>27/27</strong> = <strong>3,663 passed</strong>); doctests <strong>72/72</strong>; Python <code>tools</code> <strong>72/72</strong>, <code>contracts/runtime</code> <strong>11/11</strong>, <code>tools/trace</code> <strong>17/17</strong>; <code>examples/run_all.sh</code> <strong>6/6</strong> (<code>MCP tools=56</code>); release <code>mcp</code> <strong>121/121</strong>; release <code>ir-fuzz --test oracles</code> <strong>44/44</strong> (2 ignored); release <code>ir-gdb-adapter</code> <strong>13/13</strong>; <code>attestation</code> <strong>1/1</strong>; <code>mgba_conformance</code> <strong>4/4</strong>; <code>o32_fixture</code> <strong>3/3</strong>; <code>ir-lean --ignored</code> <strong>17/17</strong>; <code>emerald_receipt --ignored</code> <strong>3/3</strong> (16.50s); <code>x86_benchmarks --ignored</code> <strong>3/3</strong> (0.34s).</li>
+  <li><strong>Emerald QIDX v15:</strong> SHA-256 <code>ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a</code> (bit-identical to R64–R67).</li>
+  <li><strong>Evidence archive:</strong> <code>custom_ir-round68-a8b7a050-evidence.tar.gz</code> (<code>113,724</code> B, SHA-256 <code>7bb5fae074874114502934d8b7eb45ac663946ec2a0bcd534832e2f39ea79d47</code>; <code>27/27</code> <code>sha256sum -c</code> OK, <code>0</code> forbidden files).</li>
+</ul>
+
+<h2 id="trace">Live <code>trace-audit v2</code> results (Round 62–68)</h2>
 <ul>
   <li><code>c_sys_easy</code>: 10 closed, 0 ambiguous, 0 discrepancies.</li>
   <li><code>c_sys_medium</code>: 18 corroborated, 0 ambiguous, 0 discrepancies.</li>
@@ -212,7 +228,7 @@
   </ul>
 </div>
 
-      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63 | Round 64 | Round 65 | Round 66</div>
+      <div class="catlinks"><strong>Categories:</strong> Evidence | Certification | Benchmarks | Round 62 | Round 63 | Round 64 | Round 65 | Round 66 | Round 68</div>
     </main>
     <footer class="wiki-footer">
       Generated offline for human exploration and README planning &middot; Zero external network assets &middot;

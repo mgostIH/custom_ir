@@ -63,8 +63,8 @@
 
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 67 tree — only <code>[irpb]</code> bumped)</caption>
-  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R67</th><th>Notes</th></tr></thead>
+  <caption>All entries in <code>versions.toml</code> (current Round 68 tree — adds <code>[patch_set]</code> v1)</caption>
+  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R68</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
     <tr><td>QIDX query cache (<code>[qidx]</code>)</td><td class="num">15 (<code>IRQIDX</code>)</td><td>Frozen</td><td>Typed <code>StatsSummary</code> &amp; lazy decode; index schema checked independently</td></tr>
@@ -78,13 +78,14 @@
     <tr><td>Workspace build</td><td class="num">1</td><td>Frozen</td><td>Managed workspace build provenance</td></tr>
     <tr><td>Accepted premises</td><td class="num">1</td><td>Frozen</td><td>Explicitly accepted typed premises</td></tr>
     <tr><td>Pseudo JSON</td><td class="num">1</td><td>Frozen (additive)</td><td><code>op_detail</code> added compatibly alongside <code>op_kind</code> in R63</td></tr>
+    <tr><td>Patch set (<code>[patch_set]</code>)</td><td class="num"><strong>1</strong></td><td><strong>Added in R68</strong></td><td>Canonical fixed-length <code>ImageRevision</code> overlays under <code>patches/&lt;name&gt;.json</code>, strictly separate from presentation-only Overlay v2</td></tr>
   </tbody>
 </table>
 </div>
 
 <h2>Cutover &amp; compatibility policy</h2>
 <div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, and Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op (leaving V34, QIDX v15, and the other 10 formats frozen with exact <code>21/21</code> R66↔R67 V34 parity).
+  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op, and Round 68 added <em>only</em> <code>[patch_set] version = 1</code> for first-class binary patching (leaving V34, QIDX v15, IRPB v7, and the other 10 formats frozen with exact <code>21/21</code> R67↔R68 V34 parity).
 </div>
 
       <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v7</div>
