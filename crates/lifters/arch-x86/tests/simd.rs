@@ -534,20 +534,27 @@ fn packed_conversions_use_the_correct_lanes_and_memory_widths() -> Result<(), St
 
 #[test]
 fn non_legacy_xmm_forms_are_explicitly_unsupported() -> Result<(), String> {
-    for code in [
-        &[0x0f, 0xef, 0xc1][..],   // PXOR mm0, mm1
-        &[0xc5, 0xf9, 0xef, 0xc1], // VPXOR xmm0, xmm0, xmm1
-    ] {
-        let lifted = lift(code)?;
-        assert_eq!(lifted.len, code.len());
-        for source in lifted.provenance.values() {
-            assert_eq!(source[0].bytes.as_ref(), code);
-        }
-        check_trap(
-            &Executable::new(&lifted.function)?,
-            State::new(UPPER, SRC_UPPER, RESET),
-            TrapReason::Unimplemented,
-        )?;
+    let mmx = &[0x0f, 0xef, 0xc1][..]; // PXOR mm0, mm1 (still unsupported)
+    let lifted = lift(mmx)?;
+    assert_eq!(lifted.len, mmx.len());
+    for source in lifted.provenance.values() {
+        assert_eq!(source[0].bytes.as_ref(), mmx);
     }
+    check_trap(
+        &Executable::new(&lifted.function)?,
+        State::new(UPPER, SRC_UPPER, RESET),
+        TrapReason::Unimplemented,
+    )?;
+
+    // VEX.128 VPXOR xmm0, xmm0, xmm1 is now supported (Round 73) and zeroes ymm0h.
+    let vpxor = &[0xc5, 0xf9, 0xef, 0xc1][..];
+    let v_lifted = lift(vpxor)?;
+    assert_eq!(v_lifted.len, vpxor.len());
+    let mut state = State::new(UPPER, SRC_UPPER, RESET);
+    state.ram.regs.insert(RegId(48), Bits::from_u64(XMM_WIDTH, 0xdead_beef));
+    let exit = Executable::new(&v_lifted.function)?.start(&[])?.run(&mut state, 256)?;
+    assert_eq!(exit, Exit::IndirectJump(Address { context: LONG, pc: PC + vpxor.len() as u64 }));
+    assert_eq!(state.ram.regs[&RegId(32)], xmm(UPPER ^ SRC_UPPER));
+    assert_eq!(state.ram.regs[&RegId(48)], Bits::from_u64(XMM_WIDTH, 0));
     Ok(())
 }

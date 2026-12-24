@@ -902,21 +902,36 @@ fn int_ops(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     // Cross-lane 256-bit extract/insert/permute (`WholeVector`)
     match code {
         VEX_Vextracti128_xmmm128_ymm_imm8 | VEX_Vextractf128_xmmm128_ymm_imm8 => {
-            let src = read_src(b, i, 1, VectorDesc::vex256(false))?;
-            let off = if (i.immediate8() & 1) != 0 { 128 } else { 0 };
-            let chunk = b.extract(src, off, XMM_WIDTH);
+            let chunk = if i.op1_kind() == OpKind::Register {
+                let r = i.op1_register();
+                if !r.is_ymm() || r.number() >= 16 {
+                    return Err("vextract*128 expects YMM0..YMM15 source register".into());
+                }
+                let base = if (i.immediate8() & 1) != 0 { 48 } else { 32 };
+                b.read(RegId(base + r.number() as u16), XMM_WIDTH)
+            } else {
+                let src = read_src(b, i, 1, VectorDesc::vex256(false))?;
+                let off = if (i.immediate8() & 1) != 0 { 128 } else { 0 };
+                b.extract(src, off, XMM_WIDTH)
+            };
             write_dst(b, i, VectorDesc::vex128(false), chunk)?;
             return Ok(true);
         }
         VEX_Vinserti128_ymm_ymm_xmmm128_imm8 | VEX_Vinsertf128_ymm_ymm_xmmm128_imm8 => {
             let desc = VectorDesc::vex256(false);
-            let s1 = read_src(b, i, 1, desc)?;
+            let r = i.op1_register();
+            if i.op1_kind() != OpKind::Register || !r.is_ymm() || r.number() >= 16 {
+                return Err("vinsert*128 expects YMM0..YMM15 operand 1 register".into());
+            }
+            let n = r.number() as u16;
             let s2 = read_src(b, i, 2, VectorDesc::vex128(false))?;
             let val = if (i.immediate8() & 1) != 0 {
-                let lo = b.extract(s1, 0, XMM_WIDTH);
+                // Inserting into upper half reads only the low half (xmmN).
+                let lo = b.read(RegId(32 + n), XMM_WIDTH);
                 b.concat(s2, lo)
             } else {
-                let hi = b.extract(s1, 128, XMM_WIDTH);
+                // Inserting into lower half reads only the high half (ymmNh).
+                let hi = b.read(RegId(48 + n), XMM_WIDTH);
                 b.concat(hi, s2)
             };
             write_dst(b, i, desc, val)?;

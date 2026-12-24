@@ -860,15 +860,18 @@ pub(super) fn run_avx_differential(dir: &Path) -> Result<(), String> {
     let (ops, unavailable) = avx_operations();
     // Verify 32-byte aligned VEX loads/stores fault #GP on 16-byte-aligned-only addresses (r15+16),
     // while unaligned VEX ALU ops succeed cleanly in the batch above.
-    for (m, operands) in [
+    let mut align_faults = vec![
         ("vmovaps", "ymm0, ymmword ptr [r15+16]"),
         ("vmovapd", "ymmword ptr [r15+16], ymm1"),
         ("vmovdqa", "ymm2, ymmword ptr [r15+16]"),
         ("vmovntdq", "ymmword ptr [r15+16], ymm3"),
         ("vmovntps", "ymmword ptr [r15+16], ymm4"),
         ("vmovntpd", "ymmword ptr [r15+16], ymm5"),
-        ("vmovntdqa", "ymm6, ymmword ptr [r15+16]"),
-    ] {
+    ];
+    if std::is_x86_feature_detected!("avx2") {
+        align_faults.push(("vmovntdqa", "ymm6, ymmword ptr [r15+16]"));
+    }
+    for (m, operands) in align_faults {
         let mut input = [0u8; 8 + STATE];
         put(&mut input, 8 + 15 * 8, SANDBOX);
         let op = avx_op("avx_align", m, operands, AvxInput::Random, 1);

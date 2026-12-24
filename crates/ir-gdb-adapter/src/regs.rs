@@ -1,5 +1,5 @@
 //! Architecture register layout mapping between GDB RSP packets and IRPB v8.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ir_protocol::{Bits, Endian, Isa, MachineTarget, RegId, Width, registers, validate_regs};
 
@@ -163,8 +163,13 @@ impl RegLayout {
         let mut ordered = xml_regs.to_vec();
         ordered.sort_by_key(|r| r.regnum);
         let mut slots = Vec::with_capacity(ordered.len());
+        let mut seen_regnums = BTreeSet::new();
+        let mut seen_ir_regs = BTreeSet::new();
         let mut offset = 0usize;
         for r in ordered {
+            if !seen_regnums.insert(r.regnum) {
+                return Err(format!("duplicate GDB register number {}", r.regnum));
+            }
             let byte_len = usize::from(r.bitsize).div_ceil(8);
             let mut ir_reg = match target.profile().isa() {
                 Isa::X86_64 => map_x86_name(&r.name),
@@ -176,6 +181,14 @@ impl RegLayout {
                 && target.bank().width(reg).is_none_or(|w| r.bitsize != w.bits())
             {
                 ir_reg = None;
+            }
+            if let Some(reg) = ir_reg
+                && !seen_ir_regs.insert(reg)
+            {
+                return Err(format!(
+                    "duplicate GDB XML mapping for IR register RegId({}) (slot {:?})",
+                    reg.0, r.name
+                ));
             }
             slots.push(RegSlot {
                 gdb_regnum: r.regnum,
@@ -480,11 +493,17 @@ fn map_x86_name(name: &str) -> Option<RegId> {
         "gs_base" => Some(registers::x86::GS_BASE),
         "eflags" | "rflags" => Some(registers::x86::RFLAGS),
         _ => {
-            if let Some(n) = name.strip_prefix("xmm").and_then(|n| n.parse::<u16>().ok()).filter(|&n| n < 16) {
+            if let Some(n) = name
+                .strip_prefix("xmm")
+                .filter(|s| s.len() == 1 || !s.starts_with('0'))
+                .and_then(|n| n.parse::<u16>().ok())
+                .filter(|&n| n < 16)
+            {
                 Some(RegId(32 + n))
             } else {
                 name.strip_prefix("ymm")
                     .and_then(|s| s.strip_suffix('h'))
+                    .filter(|s| s.len() == 1 || !s.starts_with('0'))
                     .and_then(|n| n.parse::<u16>().ok())
                     .filter(|&n| n < 16)
                     .map(|n| RegId(48 + n))
@@ -685,5 +704,19 @@ mod tests {
         assert!(!decoded.contains_key(&RegId(51)), "truncated ymm3h must be omitted");
         assert!(!decoded.contains_key(&RegId(52)), "non-exact-bitsize ymm4h must never decode");
         assert!(!decoded.contains_key(&RegId(53)), "absent ymm5h must never be fabricated as 0");
+
+        let dup_xml = vec![
+            crate::xml::XmlReg { name: "rax".into(), bitsize: 64, regnum: 0 },
+            crate::xml::XmlReg { name: "rip".into(), bitsize: 64, regnum: 1 },
+            crate::xml::XmlReg { name: "ymm0h".into(), bitsize: 128, regnum: 2 },
+            crate::xml::XmlReg { name: "ymm0h".into(), bitsize: 128, regnum: 3 },
+        ];
+        assert!(RegLayout::from_xml(MachineTarget::X86_SYSV, &dup_xml).is_err());
+        assert!(map_x86_name("ymm00h").is_none());
+        let dup_num = vec![
+            crate::xml::XmlReg { name: "rax".into(), bitsize: 64, regnum: 0 },
+            crate::xml::XmlReg { name: "rip".into(), bitsize: 64, regnum: 0 },
+        ];
+        assert!(RegLayout::from_xml(MachineTarget::X86_SYSV, &dup_num).is_err());
     }
 }

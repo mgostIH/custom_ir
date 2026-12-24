@@ -223,7 +223,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
                 seed_site(site, Seed::Site(site));
             }
             if backward {
-                seeds.extend(returns().flat_map(|id| abi.all_result_registers().map(move |reg| Seed::RegisterAtExit(id, reg))));
+                seeds.extend(returns().flat_map(|id| abi.all_result_registers_with_companions().map(move |reg| Seed::RegisterAtExit(id, reg))));
             }
         }
         Selector::Register(reg) => {

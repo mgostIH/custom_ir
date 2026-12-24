@@ -14,7 +14,7 @@ pub(super) fn register_names(input: &Input<'_>) -> BTreeMap<u16, &'static str> {
     let Some(name) = input.supplements.reg_names else { return BTreeMap::new() };
     let abi = input.abi;
     let mut ids = BTreeSet::from([abi.stack_pointer]);
-    ids.extend(abi.all_arg_registers().chain(abi.all_result_registers()).chain(abi.callee_saved.iter().copied()));
+    ids.extend(abi.all_arg_registers_with_companions().chain(abi.all_result_registers_with_companions()).chain(abi.callee_saved.iter().copied()));
     match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => { ids.insert(reg); }
         ReturnAddress::Stack { .. } | ReturnAddress::None => {}
@@ -65,7 +65,7 @@ fn result_writes(
     input: &Input<'_>, addr: Address, f: &Function, reverse: &[Vec<usize>], seeds: &mut Seeds,
 ) {
     let frame = &input.analysis.frames[&addr];
-    for reg in input.abi.all_result_registers().filter(|r| input.analysis.signatures[&addr].outputs.contains_key(r)) {
+    for reg in input.abi.all_result_registers_with_companions().filter(|r| input.analysis.signatures[&addr].outputs.contains_key(r)) {
         let mut pending = frame.machine_returns.iter().filter(|(_, r)| r.scratch != Some(reg))
             .map(|(block, _)| block.0 as usize).collect::<Vec<_>>();
         let mut visited = vec![false; f.blocks.len()];

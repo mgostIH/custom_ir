@@ -77,6 +77,15 @@ fn self_contained_vex256_fma3_and_vzeroupper_semantics() {
     let mut vex_state = vex_exec.start(&[]).expect("vex start");
     assert!(matches!(vex_state.run(&mut env2, 64).expect("vex run"), Exit::IndirectJump(_)));
     assert_eq!(env2.0.regs[&RegId(48)], Bits::from_u64(xmm_w, 0), "VEX.128 vpaddd must zero ymm0h");
+
+    // vinserti128 ymm0, ymm1, xmm2, 1 (C4 E3 75 38 C2 01) must NOT read unused ymm1h (RegId(49)).
+    let vins = lifter.lift(Window { address: addr, bytes: &[0xc4, 0xe3, 0x75, 0x38, 0xc2, 0x01] }).expect("vinserti128");
+    let vins_reads: Vec<RegId> = vins.function.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| {
+        if let Op::ReadReg(r, _) = i.op { Some(r) } else { None }
+    }).collect();
+    assert!(vins_reads.contains(&RegId(33)), "vinserti128 imm=1 must read xmm1");
+    assert!(vins_reads.contains(&RegId(34)), "vinserti128 imm=1 must read xmm2");
+    assert!(!vins_reads.contains(&RegId(49)), "vinserti128 imm=1 must NOT read unused ymm1h");
 }
 
 #[test]

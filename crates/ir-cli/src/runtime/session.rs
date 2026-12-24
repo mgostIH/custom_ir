@@ -2270,7 +2270,9 @@ fn parse_write_regs(arch: MachineTarget, registers: &BTreeMap<String, String>) -
             }
             Bits::from_u64(width, val)
         };
-        delta.regs.insert(reg, bits);
+        if delta.regs.insert(reg, bits).is_some() {
+            return Err(format!("duplicate or conflicting register assignment for {name:?} (RegId({}))", reg.0));
+        }
     }
     Ok(delta)
 }
@@ -2649,5 +2651,10 @@ mod tests {
             &BTreeMap::from([("ymm0h".into(), "not-hex".into())]),
         );
         assert!(bad_hex.is_err(), "non-hex value must fail for ymm0h");
+        let conflict = parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &BTreeMap::from([("r48".into(), "0x1".into()), ("ymm0h".into(), "0x2".into())]),
+        );
+        assert!(conflict.is_err(), "conflicting alias writes r48 vs ymm0h must fail");
     }
 }
