@@ -447,8 +447,8 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
 fn mxcsr_guard_does_not_hide_unmodeled_opcodes() -> Result<(), String> {
     let dir = TestDir::new();
     let image = dir.0.join("mixed.elf");
-    // ADDSS xmm0,xmm1; VPXOR xmm0,xmm0,xmm1 (unmodeled).
-    fs::write(&image, x86_executable(0x401000, &[0xf3, 0x0f, 0x58, 0xc1, 0xc5, 0xf9, 0xef, 0xc1]))
+    // ADDSS xmm0,xmm1; PXOR mm0,mm1 (unmodeled MMX).
+    fs::write(&image, x86_executable(0x401000, &[0xf3, 0x0f, 0x58, 0xc1, 0x0f, 0xef, 0xc1]))
         .map_err(|e| e.to_string())?;
     let image = image.to_str().ok_or("non-UTF8 ELF path")?;
     let path = dir.0.join("mixed.index");
