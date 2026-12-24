@@ -364,7 +364,12 @@ impl Tracee {
                     buf.truncate(iov.iov_len);
                     return Ok(Some(buf));
                 }
-                Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EIO | libc::ENOSYS)) => {
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL | libc::EIO | libc::ENOSYS | libc::ENODEV)
+                    ) =>
+                {
                     return Ok(None);
                 }
                 Err(err) => return Err(err),

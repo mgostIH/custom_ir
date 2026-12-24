@@ -450,11 +450,14 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         return Ok(DiffRun { arch: machine.contract().target, report });
     }
     machine.remove(id).map_err(runtime_error)?;
-    // Probe RegId(48) once before extending the query with the full ymm0h..15h bank
-    // so non-AVX kernels or older v8 peers fail the probe cleanly.
-    let has_ymmh = machine
-        .snapshot(&StateQuery { regs: vec![RegId(48)], mem_spans: Vec::new() })
-        .is_ok_and(|ps| ps.regs.contains_key(&RegId(48)));
+    // Probe the full ymm0h..15h bank once: only fall back on explicit
+    // UnknownRegister/UnsupportedCapability, never swallow transport closure or
+    // assume ymm1h..15h exist from ymm0h alone.
+    let has_ymmh = match machine.snapshot(&StateQuery { regs: (48..64).map(RegId).collect(), mem_spans: Vec::new() }) {
+        Ok(ps) => (48..64).all(|n| ps.regs.contains_key(&RegId(n))),
+        Err(ir_protocol::RuntimeError::UnknownRegister(RegId(48..=63)) | ir_protocol::RuntimeError::UnsupportedCapability(_)) => false,
+        Err(err) => return Err(runtime_error(err)),
+    };
     if has_ymmh {
         query.regs.extend((48..64).map(RegId));
     }

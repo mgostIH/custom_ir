@@ -721,7 +721,47 @@ fn fma3(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         };
         let a = if neg_prod { negate_non_nan(b, a_raw) } else { a_raw };
         let c = if neg_add { negate_non_nan(b, c_raw) } else { c_raw };
-        let (val, flags) = b.fp(FpInst { kind: FpKind::Fma, format, policy: SSE_POLICY }, &[a, m_raw, c, rm]);
+        let (val, raw_flags) = b.fp(FpInst { kind: FpKind::Fma, format, policy: SSE_POLICY }, &[a, m_raw, c, rm]);
+        // Intel SDM FMA: when the product is 0 * inf and the addend c is a quiet NaN
+        // (with neither factor an sNaN), IE remains clear rather than signaling invalid.
+        let mag = |b: &mut Builder, x: Val| b.bin(Binary::And, x, lit(w, !format.sign_mask()));
+        let is_zero = |b: &mut Builder, m: Val| b.bin(Binary::Eq, m, lit(w, 0));
+        let is_inf = |b: &mut Builder, m: Val| b.bin(Binary::Eq, m, lit(w, format.exp_mask()));
+        let is_qnan = |b: &mut Builder, m: Val| b.bin(Binary::ULe, lit(w, format.exp_mask() | format.quiet_mask()), m);
+        let is_snan = |b: &mut Builder, m: Val| {
+            let above_inf = b.bin(Binary::ULt, lit(w, format.exp_mask()), m);
+            let below_q = b.bin(Binary::ULt, m, lit(w, format.exp_mask() | format.quiet_mask()));
+            b.bin(Binary::And, above_inf, below_q)
+        };
+        let ma = mag(b, a);
+        let mm = mag(b, m_raw);
+        let mc = mag(b, c);
+        let z_i = {
+            let za = is_zero(b, ma);
+            let im = is_inf(b, mm);
+            b.bin(Binary::And, za, im)
+        };
+        let i_z = {
+            let ia = is_inf(b, ma);
+            let zm = is_zero(b, mm);
+            b.bin(Binary::And, ia, zm)
+        };
+        let inv_prod = b.bin(Binary::Or, z_i, i_z);
+        let c_qnan = is_qnan(b, mc);
+        let not_snan_a = {
+            let s = is_snan(b, ma);
+            b.bin(Binary::Xor, s, lit(Width::B1, 1))
+        };
+        let not_snan_m = {
+            let s = is_snan(b, mm);
+            b.bin(Binary::Xor, s, lit(Width::B1, 1))
+        };
+        let sup0 = b.bin(Binary::And, inv_prod, c_qnan);
+        let sup1 = b.bin(Binary::And, not_snan_a, not_snan_m);
+        let suppress_ie = b.bin(Binary::And, sup0, sup1);
+        let flags_w = Width::new(5).expect("FP flags width");
+        let cleared = b.bin(Binary::And, raw_flags, lit(flags_w, 0x0f));
+        let flags = b.emit(Op::Select, flags_w, &[suppress_ie, cleared, raw_flags]);
         let st = mxcsr_status(b, flags, denormal);
         acc_status = Some(match acc_status {
             Some(prev) => b.bin(Binary::Or, prev, st),

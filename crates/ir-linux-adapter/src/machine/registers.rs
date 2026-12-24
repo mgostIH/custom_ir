@@ -8,10 +8,9 @@ pub(super) const TF: u64 = 1 << 8;
 const WRITABLE_FLAGS: u64 = 0x8d5 | TF | (1 << 10) | (1 << 14) | (1 << 16) | (1 << 18);
 const XFEATURE_MASK_SSE: u64 = 1 << 1;
 const XFEATURE_MASK_YMM: u64 = 1 << 2;
-const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
-const FPX_SW_MAGIC1_OFF: usize = 464;
-const FPX_SW_XFEATURES_OFF: usize = 472;
-const FPX_SW_XSTATE_SIZE_OFF: usize = 480;
+// Linux NT_X86_XSTATE stores the enabled user_xfeatures (XCR0) mask at offset 464
+// (struct user_i387_struct software-reserved area), not the signal-frame FP_XSTATE_MAGIC1.
+const XSTATE_XCR0_OFF: usize = 464;
 const XSTATE_MXCSR_OFF: usize = 24;
 const XSTATE_XMM_OFF: usize = 160;
 const XSTATE_BV_OFF: usize = 512;
@@ -29,13 +28,9 @@ fn xstate_has_standard_ymm(buf: &[u8]) -> bool {
     if buf.len() < XSTATE_YMMH_END {
         return false;
     }
-    let magic1 = u32::from_le_bytes(buf[FPX_SW_MAGIC1_OFF..FPX_SW_MAGIC1_OFF + 4].try_into().expect("4 bytes"));
-    if magic1 == FP_XSTATE_MAGIC1 {
-        let xfeatures = u64::from_le_bytes(buf[FPX_SW_XFEATURES_OFF..FPX_SW_XFEATURES_OFF + 8].try_into().expect("8 bytes"));
-        let xstate_size = u32::from_le_bytes(buf[FPX_SW_XSTATE_SIZE_OFF..FPX_SW_XSTATE_SIZE_OFF + 4].try_into().expect("4 bytes"));
-        if (xfeatures & XFEATURE_MASK_YMM) == 0 || usize::try_from(xstate_size).is_ok_and(|sz| sz > buf.len()) {
-            return false;
-        }
+    let xcr0 = u64::from_le_bytes(buf[XSTATE_XCR0_OFF..XSTATE_XCR0_OFF + 8].try_into().expect("8 bytes"));
+    if (xcr0 & XFEATURE_MASK_YMM) == 0 {
+        return false;
     }
     let xcomp_bv = u64::from_le_bytes(buf[XSTATE_COMP_BV_OFF..XSTATE_COMP_BV_OFF + 8].try_into().expect("8 bytes"));
     // Refuse compacted XSAVE headers rather than misreading fixed offset 576.
@@ -193,9 +188,6 @@ impl Registers {
                             let bv = xstate_bv(buf);
                             if (bv & XFEATURE_MASK_SSE) == 0 {
                                 buf[XSTATE_XMM_OFF..XSTATE_XMM_OFF + 16 * 16].fill(0);
-                                if buf[XSTATE_MXCSR_OFF..XSTATE_MXCSR_OFF + 4] == [0; 4] {
-                                    buf[XSTATE_MXCSR_OFF..XSTATE_MXCSR_OFF + 4].copy_from_slice(&0x1f80u32.to_le_bytes());
-                                }
                             }
                             let off = XSTATE_XMM_OFF + usize::from(n - 32) * 16;
                             buf[off..off + 16].copy_from_slice(&bytes[..16]);
@@ -262,20 +254,13 @@ mod tests {
     fn xstate_header_checks_length_and_compacted_format() {
         assert!(!xstate_has_standard_ymm(&vec![0u8; 576]));
         let mut std_buf = vec![0u8; XSTATE_YMMH_END];
-        assert!(xstate_has_standard_ymm(&std_buf));
-        std_buf[FPX_SW_MAGIC1_OFF..FPX_SW_MAGIC1_OFF + 4]
-            .copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
-        assert!(!xstate_has_standard_ymm(&std_buf), "FP_XSTATE_MAGIC1 without YMM feature bit must be rejected");
-        std_buf[FPX_SW_XFEATURES_OFF..FPX_SW_XFEATURES_OFF + 8]
+        assert!(!xstate_has_standard_ymm(&std_buf), "zero XCR0 mask must not expose YMM");
+        std_buf[XSTATE_XCR0_OFF..XSTATE_XCR0_OFF + 8]
+            .copy_from_slice(&(1u64 << 9).to_le_bytes());
+        assert!(!xstate_has_standard_ymm(&std_buf), "PKRU-only XCR0 without YMM must not expose YMM");
+        std_buf[XSTATE_XCR0_OFF..XSTATE_XCR0_OFF + 8]
             .copy_from_slice(&(XFEATURE_MASK_SSE | XFEATURE_MASK_YMM).to_le_bytes());
-        std_buf[FPX_SW_XSTATE_SIZE_OFF..FPX_SW_XSTATE_SIZE_OFF + 4]
-            .copy_from_slice(&(XSTATE_YMMH_END as u32).to_le_bytes());
         assert!(xstate_has_standard_ymm(&std_buf));
-        std_buf[FPX_SW_XSTATE_SIZE_OFF..FPX_SW_XSTATE_SIZE_OFF + 4]
-            .copy_from_slice(&((XSTATE_YMMH_END + 64) as u32).to_le_bytes());
-        assert!(!xstate_has_standard_ymm(&std_buf), "truncated xstate_size must be rejected");
-        std_buf[FPX_SW_XSTATE_SIZE_OFF..FPX_SW_XSTATE_SIZE_OFF + 4]
-            .copy_from_slice(&(XSTATE_YMMH_END as u32).to_le_bytes());
         std_buf[XSTATE_COMP_BV_OFF..XSTATE_COMP_BV_OFF + 8]
             .copy_from_slice(&(1u64 << 63).to_le_bytes());
         assert!(!xstate_has_standard_ymm(&std_buf));

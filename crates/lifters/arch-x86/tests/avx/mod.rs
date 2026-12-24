@@ -210,7 +210,15 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
             let lane_bytes = usize::from(format.width().bits() / 8);
             let lanes = usize::from(width_bits / format.width().bits());
             let row = n / 4;
-            if row < vals.len() {
+            if n == op.samples - 1 && !unary && mem_op != Some(2) {
+                // Explicit distinct-NaN pair (+qNaN, -sNaN) in lane 0 (checked before row < vals.len()).
+                let (qn, sn) = (vals[vals.len() - 4], vals[vals.len() - 1]);
+                let lhs_off = if mem_op == Some(99) { YMM } else { YMM + 32 };
+                let rhs_off = if mem_op == Some(99) { YMM + 32 } else { YMM + 2 * 32 };
+                fp_put(bytes, lhs_off, format, qn);
+                fp_put(bytes, rhs_off, format, sn);
+                put(bytes, CSR, 0x1f80);
+            } else if row < vals.len() {
                 for l in 0..lanes {
                     let a = vals[(row + l * 3) % vals.len()];
                     let b = vals[(row * 5 + l * 7 + 1) % vals.len()];
@@ -227,14 +235,6 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
                     }
                 }
                 put(bytes, CSR, 0x1f80 | (((n & 3) as u64) << 13));
-            } else if n == op.samples - 1 && !unary && mem_op != Some(2) {
-                // Explicit distinct-NaN pair (+qNaN, -sNaN) in lane 0.
-                let (qn, sn) = (vals[vals.len() - 4], vals[vals.len() - 1]);
-                let lhs_off = if mem_op == Some(99) { YMM } else { YMM + 32 };
-                let rhs_off = if mem_op == Some(99) { YMM + 32 } else { YMM + 2 * 32 };
-                fp_put(bytes, lhs_off, format, qn);
-                fp_put(bytes, rhs_off, format, sn);
-                put(bytes, CSR, 0x1f80);
             }
         }
         AvxInput::Fma { format, width_bits, mem_op2 } => {
@@ -242,7 +242,30 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
             let lane_bytes = usize::from(format.width().bits() / 8);
             let lanes = usize::from(width_bits / format.width().bits());
             let row = n / 4;
-            if row < vals.len() {
+            if n == op.samples - 1 {
+                // Directed Intel SDM FMA case: (+0) * (+inf) + qNaN must leave IE (bit 0) clear!
+                let (zero_b, inf_b, qnan_b) = match format {
+                    FpFormat::F32 => (0u64, 0x7f80_0000, 0x7fc0_0001),
+                    FpFormat::F64 => (0u64, 0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_0001),
+                };
+                // Works for vfmadd213* (dst=a, src1=m, src2=c) and also stresses other orders.
+                let op2_off = if mem_op2 { MEM + op.mem_offset } else { YMM + 2 * 32 };
+                fp_put(bytes, YMM, format, zero_b);
+                fp_put(bytes, YMM + 32, format, inf_b);
+                fp_put(bytes, op2_off, format, qnan_b);
+                put(bytes, CSR, 0x1f80);
+            } else if n == op.samples - 2 {
+                // Reverse factor order: (+inf) * (+0) + qNaN must also leave IE clear.
+                let (zero_b, inf_b, qnan_b) = match format {
+                    FpFormat::F32 => (0u64, 0x7f80_0000, 0x7fc0_0001),
+                    FpFormat::F64 => (0u64, 0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_0001),
+                };
+                let op2_off = if mem_op2 { MEM + op.mem_offset } else { YMM + 2 * 32 };
+                fp_put(bytes, YMM, format, inf_b);
+                fp_put(bytes, YMM + 32, format, zero_b);
+                fp_put(bytes, op2_off, format, qnan_b);
+                put(bytes, CSR, 0x1f80);
+            } else if row < vals.len() {
                 for l in 0..lanes {
                     let a = vals[(row + l * 2) % vals.len()];
                     let b = vals[(row * 3 + l * 5 + 1) % vals.len()];
@@ -646,7 +669,7 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
             } else if unary {
                 avx_op("avx", m, &format!("{}0, {}2", if wbits == 256 { "ymm" } else { "xmm" }, if wbits == 256 { "ymm" } else { "xmm" }), AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
             } else if mem_op.is_some() {
-                avx_op("avx", m, "ymm0, ymm1, ymmword ptr [r15+1]", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+                avx_op("avx", m, "ymm0, ymm1, ymmword ptr [r15]", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
             } else {
                 let r = if wbits == 256 { "ymm" } else { "xmm" };
                 avx_op("avx", m, &format!("{r}0, {r}1, {r}2"), AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
@@ -793,7 +816,7 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
         for (m, operands, fmt, wbits, mem_op2) in [
             ("vfmadd132ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
             ("vfmadd213ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
-            ("vfmadd231ss", "xmm0, xmm1, dword ptr [r15+1]", FpFormat::F32, 128, true),
+            ("vfmadd231ss", "xmm0, xmm1, dword ptr [r15]", FpFormat::F32, 128, true),
             ("vfmadd132sd", "xmm0, xmm1, xmm2", FpFormat::F64, 128, false),
             ("vfmadd213sd", "xmm0, xmm1, xmm2", FpFormat::F64, 128, false),
             ("vfmsub231ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
@@ -912,7 +935,7 @@ pub(super) fn run_avx_differential(dir: &Path) -> Result<(), String> {
         let id = word(input, 0) as usize;
         let op = &ops[id];
         let mut model = AvxModel::new(&input[8..], (n as u64).wrapping_mul(0x9e37));
-        let exit = executables[id].start(&[])?.run(&mut model, 512)?;
+        let exit = executables[id].start(&[])?.run(&mut model, 2048)?;
         let next = PC + u64::from(lengths[id]);
         let expected_next = Exit::IndirectJump(Address { context: LONG, pc: next });
         let diff = if exit == expected_next {
