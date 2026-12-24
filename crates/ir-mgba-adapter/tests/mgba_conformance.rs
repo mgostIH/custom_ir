@@ -109,9 +109,14 @@ fn check_gba_reversible_contract<M: MutableMachine + ReversibleMachine>(machine:
     machine.remove(bx_probe).unwrap();
 }
 
+fn require_live() -> bool {
+    std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
+}
+
 #[test]
 fn mgba_machine_satisfies_reversible_conformance() {
     if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
         eprintln!("skipping mgba_machine_satisfies_reversible_conformance: libmgba unavailable");
         return;
     }
@@ -129,6 +134,7 @@ fn mgba_machine_satisfies_reversible_conformance() {
 #[test]
 fn mgba_adapter_binary_satisfies_irpb_reversible_conformance() {
     if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
         eprintln!("skipping mgba_adapter_binary_satisfies_irpb_reversible_conformance: libmgba unavailable");
         return;
     }
@@ -195,6 +201,7 @@ fn write_custom_rom(tag: &str, bytes: &[u8]) -> PathBuf {
 #[test]
 fn thumb_pop_r0_bx_r0_counts_as_link_register_return() {
     if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
         eprintln!("skipping thumb_pop_r0_bx_r0_counts_as_link_register_return: libmgba unavailable");
         return;
     }
@@ -240,6 +247,7 @@ fn thumb_pop_r0_bx_r0_counts_as_link_register_return() {
 #[test]
 fn hardware_irq_during_return_stops_at_interrupt_boundary() {
     if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
         eprintln!("skipping hardware_irq_during_return_stops_at_interrupt_boundary: libmgba unavailable");
         return;
     }
@@ -297,6 +305,7 @@ fn hardware_irq_during_return_stops_at_interrupt_boundary() {
 #[test]
 fn multi_frame_boot_key_schedule_wram_mutate_checkpoint_and_watchpoint() {
     if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
         eprintln!("skipping multi_frame_boot_key_schedule_wram_mutate_checkpoint_and_watchpoint: libmgba unavailable");
         return;
     }

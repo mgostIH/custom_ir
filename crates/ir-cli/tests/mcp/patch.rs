@@ -277,19 +277,25 @@ fn patch_apply_inline_list_drop_inspect_and_revision_id_diagnostics() {
     assert_eq!(cli_verify["patch"]["effective_sha1"], r1["effective_sha1"]);
     assert_eq!(cli_verify["affected_symbols"], r1["affected_symbols"]);
 
-    let mcp_eval = parse_out(&mcp.tool(
+    let mcp_eval_raw = mcp.tool(
         "eval_function",
         json!({"entry": "answer", "revision_id": r1_id}),
         false,
-    ));
+    );
+    assert!(mcp_eval_raw["metadata"].is_null(), "patched eval must suppress base metadata: {mcp_eval_raw}");
+    let mcp_eval = parse_out(&mcp_eval_raw);
     let cli_eval_raw = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["eval", "--elf", path_text(&elf), "--patch", path_text(&patch_file), "--symbol", "answer", "--format", "json"])
+        .args(["eval", "--elf", path_text(&elf), "--index", path_text(&idx), "--patch", path_text(&patch_file), "--symbol", "answer", "--format", "json"])
         .output()
         .expect("cli eval");
     assert!(cli_eval_raw.status.success(), "{}", String::from_utf8_lossy(&cli_eval_raw.stderr));
-    let cli_eval: Value = serde_json::from_slice(&cli_eval_raw.stdout).expect("cli eval json");
+    let mut cli_eval: Value = serde_json::from_slice(&cli_eval_raw.stdout).expect("cli eval json");
+    let cli_patch = cli_eval.as_object_mut().expect("cli eval obj").remove("patch").expect("cli eval patch metadata");
+    assert_eq!(cli_patch["revision_id"], mcp_eval_raw["patch"]["revision_id"]);
+    assert_eq!(cli_patch["effective_sha1"], mcp_eval_raw["patch"]["effective_sha1"]);
+    assert_eq!(cli_patch["edit_count"], mcp_eval_raw["patch"]["edit_count"]);
     assert_eq!(mcp_eval["final_regs"]["rax"], "0x2a", "{mcp_eval}");
-    assert_eq!(cli_eval["final_regs"]["rax"], mcp_eval["final_regs"]["rax"]);
+    assert_eq!(cli_eval, mcp_eval, "full normalized CLI and MCP patched eval JSON must match");
 
     let mcp_dec = mcp.tool(
         "decompile_pseudo",

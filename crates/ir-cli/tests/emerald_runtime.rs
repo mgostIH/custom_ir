@@ -105,24 +105,39 @@ impl Drop for McpClient {
     }
 }
 
+fn require_live() -> bool {
+    std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
+}
+
 fn locate_emerald_and_adapter() -> Option<(PathBuf, PathBuf, PathBuf)> {
     static PROBED: OnceLock<Option<(PathBuf, PathBuf, PathBuf)>> = OnceLock::new();
     PROBED
         .get_or_init(|| {
-            let dir = PathBuf::from(std::env::var_os("POKEEMERALD_DIR")?);
+            let strict = require_live();
+            let Some(dir_os) = std::env::var_os("POKEEMERALD_DIR") else {
+                if strict {
+                    panic!("CUSTOM_IR_REQUIRE_LIVE=1 requires POKEEMERALD_DIR to be set");
+                }
+                return None;
+            };
+            let dir = PathBuf::from(dir_os);
             let rom = dir.join("pokeemerald.gba");
             let elf = dir.join("pokeemerald.elf");
             if !rom.is_file() || !elf.is_file() {
-                eprintln!("skipping emerald_runtime: missing pokeemerald.gba/.elf in {}", dir.display());
-                return None;
+                panic!(
+                    "POKEEMERALD_DIR is set but missing pokeemerald.gba/.elf in {}",
+                    dir.display()
+                );
             }
             let bin = Path::new(env!("CARGO_BIN_EXE_custom-ir"));
             let adapter = std::env::var_os("CUSTOM_IR_MGBA_ADAPTER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| bin.parent().expect("bin dir").join("ir-mgba-adapter"));
             if !adapter.is_file() {
-                eprintln!("skipping emerald_runtime: ir-mgba-adapter not built at {}", adapter.display());
-                return None;
+                panic!(
+                    "POKEEMERALD_DIR is set but ir-mgba-adapter is not built at {}",
+                    adapter.display()
+                );
             }
             // Single shared probe using a unique tiny temp ROM (avoids parallel races and loading 16 MB).
             let probe_rom = std::env::temp_dir().join(format!("ir-emerald-probe-{}.gba", std::process::id()));
@@ -132,15 +147,20 @@ fn locate_emerald_and_adapter() -> Option<(PathBuf, PathBuf, PathBuf)> {
                 .stdin(Stdio::null())
                 .output();
             let _ = fs::remove_file(&probe_rom);
-            if let Ok(out) = probe {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if stderr.contains("without libmgba")
-                    || stderr.contains("mGBA support is not compiled")
-                    || stderr.contains("not available")
-                {
-                    eprintln!("skipping emerald_runtime: {stderr}");
-                    return None;
+            match probe {
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if stderr.contains("without libmgba")
+                        || stderr.contains("mGBA support is not compiled")
+                        || stderr.contains("not available")
+                    {
+                        panic!(
+                            "POKEEMERALD_DIR is set but {} lacks libmgba support: {stderr}",
+                            adapter.display()
+                        );
+                    }
                 }
+                Err(e) => panic!("failed probing ir-mgba-adapter at {}: {e}", adapter.display()),
             }
             Some((dir, rom, adapter))
         })
@@ -532,7 +552,9 @@ fn emerald_headless_cli_diverge_and_diff_exec() {
         .expect("runtime diverge same");
     assert!(same.status.success(), "{}", String::from_utf8_lossy(&same.stderr));
     let same_doc: Value = serde_json::from_slice(&same.stdout).expect("diverge same json");
-    assert_ne!(same_doc["status"], "Divergence", "{same_doc}");
+    assert_eq!(same_doc["status"], "Inconclusive", "{same_doc}");
+    assert_eq!(same_doc["truncated"], "step_limit", "{same_doc}");
+    assert_eq!(same_doc["steps"], 500_000, "{same_doc}");
 
     let diff = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args([
@@ -545,6 +567,7 @@ fn emerald_headless_cli_diverge_and_diff_exec() {
         .output()
         .expect("runtime diverge diff");
     let diff_doc: Value = serde_json::from_slice(&diff.stdout).expect("diverge diff json");
+    assert!(diff.status.success(), "stderr={} doc={diff_doc}", String::from_utf8_lossy(&diff.stderr));
     assert_eq!(diff_doc["status"], "Divergence", "stderr={} doc={diff_doc}", String::from_utf8_lossy(&diff.stderr));
     assert_eq!(diff_doc["kind"], "write_delta", "{diff_doc}");
     assert!(

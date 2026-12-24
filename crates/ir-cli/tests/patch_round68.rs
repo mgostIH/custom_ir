@@ -638,6 +638,36 @@ fn scenario08_overlay_v2_rebinds_and_marks_dirty_sites_without_mutating_disk() {
         pseudo_out.contains(&format!("start site note {PATCHED_OVERLAY_MARKER}")),
         "expected site-level overlay dirty marker in rendered pseudo:\n{pseudo_out}"
     );
+
+    // Name-only analyst function note (no comment) must surface dirty_functions without fabricating [overlay:agent].
+    let mut ov_clean = Overlay::new(base.digest()).expect("overlay clean");
+    ov_clean.image_base = Some(base.load_base());
+    ov_clean.functions.insert(
+        "0x401150".into(),
+        FunctionNote {
+            name: Some(Stamped::new("opaque_fn".into(), OverlayProvenance::Analyst)),
+            comment: None,
+            ..Default::default()
+        },
+    );
+    let ov_clean_p = dir.join("overlay_name_only.json");
+    let ov_clean_bytes = serde_json::to_vec_pretty(&ov_clean).expect("ser clean");
+    fs::write(&ov_clean_p, &ov_clean_bytes).expect("write clean overlay");
+    let ins_clean = run_cli(&[
+        "inspect", "--elf", path_str(&elf_p), "--entry", "0x401150",
+        "--format", "pseudo", "--patch", path_str(&val_p), "--overlay", path_str(&ov_clean_p),
+    ]);
+    assert!(ins_clean.status.success(), "{}", String::from_utf8_lossy(&ins_clean.stderr));
+    let pseudo_clean = String::from_utf8_lossy(&ins_clean.stdout);
+    assert!(
+        pseudo_clean.contains("dirty_functions=") && pseudo_clean.contains("0x401150"),
+        "expected dirty_functions selector on name-only patched function:\n{pseudo_clean}"
+    );
+    assert!(
+        !pseudo_clean.contains("[overlay:agent]"),
+        "must not fabricate [overlay:agent] on commentless dirty function:\n{pseudo_clean}"
+    );
+    assert_eq!(fs::read(&ov_clean_p).expect("re-read clean"), ov_clean_bytes, "overlay_name_only.json must never be mutated");
     assert_eq!(fs::read(&ov_p).expect("re-read"), ov_bytes, "overlay.json must never be mutated");
     let _ = PcSelector::parse("0x401150").expect("selector");
     let _ = read_patch_file;

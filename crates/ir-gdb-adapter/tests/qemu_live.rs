@@ -248,9 +248,14 @@ fn arm_le_thumb_exit_elf(code: u8) -> Vec<u8> {
     buf
 }
 
+fn require_live() -> bool {
+    std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
+}
+
 #[test]
 fn live_qemu_x86_64_attest_snapshot_probe_and_exit() {
     if !Path::new("/usr/bin/qemu-x86_64").is_file() || !Path::new("/usr/bin/cc").is_file() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires qemu-x86_64 and cc");
         eprintln!("skipping live qemu-x86_64 test: tools missing");
         return;
     }
@@ -503,6 +508,7 @@ fn live_qemu_x86_64_attest_snapshot_probe_and_exit() {
 #[test]
 fn live_qemu_mips_be_attest_snapshot_and_exit() {
     if !Path::new("/usr/bin/qemu-mips").is_file() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires qemu-mips");
         eprintln!("skipping live qemu-mips test: qemu-mips missing");
         return;
     }
@@ -635,6 +641,7 @@ fn live_qemu_mips_be_attest_snapshot_and_exit() {
 #[test]
 fn live_qemu_arm_thumb_attest_bp_mutate_and_exit() {
     if !Path::new("/usr/bin/qemu-arm").is_file() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires qemu-arm");
         eprintln!("skipping live qemu-arm test: qemu-arm missing");
         return;
     }

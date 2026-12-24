@@ -220,6 +220,10 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
     if !Path::new("/usr/bin/qemu-x86_64").is_file() || !Path::new("/usr/bin/cc").is_file() {
+        assert!(
+            !std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1"),
+            "CUSTOM_IR_REQUIRE_LIVE=1 requires qemu-x86_64 and cc"
+        );
         eprintln!("skipping live_qemu_x86_64_apply_revision_readback_exec_and_revert: tools missing");
         return;
     }

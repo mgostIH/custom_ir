@@ -189,18 +189,29 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
     }
     let n64_orig_sha = sha1_hex(&n64_bytes);
     let n64_p = dir.join("m.z64");
+    let n64_idx = dir.join("n64.index");
     let n64_patch = dir.join("n64.json");
     fs::write(&n64_p, &n64_bytes).expect("write n64");
+    assert!(
+        cli(&["inspect", "--n64", pstr(&n64_p), "--entry", "0xffffffff80000400", "--index-all", "--index-out", pstr(&n64_idx)]).status.success(),
+        "build n64 base index"
+    );
     let n64_base = admit(ImageSource::N64(n64_bytes), PlacementRequest::default(), AdmissionPolicy::AllowRawCartridge).expect("admit n64");
     let n64_ps = PatchSet::from_edits(vec![
         PatchEdit::new(0xffff_ffff_8000_0400, 0x2402_0001u32.to_be_bytes().to_vec(), 0x2402_0002u32.to_be_bytes().to_vec(), None).expect("n64 edit"),
     ]).expect("n64 ps");
     write_patch_file(&n64_patch, &PatchSetFile::from_patch_set(Some("n64_2".into()), &n64_base, &n64_ps)).expect("write n64 patch");
 
-    let n64_ins = cli(&["inspect", "--n64", pstr(&n64_p), "--patch", pstr(&n64_patch), "--entry", "0xffffffff80000400", "--format", "pseudo"]);
+    let n64_ins = cli(&["inspect", "--n64", pstr(&n64_p), "--index", pstr(&n64_idx), "--patch", pstr(&n64_patch), "--entry", "0xffffffff80000400", "--format", "pseudo"]);
     assert!(n64_ins.status.success(), "{}", String::from_utf8_lossy(&n64_ins.stderr));
     let n64_ins_txt = String::from_utf8_lossy(&n64_ins.stdout);
-    assert!(n64_ins_txt.contains("0x2") || n64_ins_txt.contains("2"), "{n64_ins_txt}");
+    let (n64_hdr, n64_body): (Vec<&str>, Vec<&str>) = n64_ins_txt
+        .lines()
+        .partition(|line| line.starts_with("# "));
+    let n64_hdr_txt = n64_hdr.join("\n");
+    let n64_body_txt = n64_body.join("\n");
+    assert!(n64_hdr_txt.contains("Unavailable"), "stale N64 base index must be marked Unavailable: {n64_hdr_txt}");
+    assert!(n64_body_txt.contains("0x2"), "expected patched constant 0x2 in pseudo body:\n{n64_body_txt}");
 
     let n64_eval = cli(&["eval", "--n64", pstr(&n64_p), "--patch", pstr(&n64_patch), "--entry", "0xffffffff80000400", "--format", "json"]);
     assert!(n64_eval.status.success(), "{}", String::from_utf8_lossy(&n64_eval.stderr));
