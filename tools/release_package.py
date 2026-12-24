@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -20,8 +21,12 @@ import tomllib
 sys.dont_write_bytecode = True
 
 BINARIES = ('custom-ir', 'ir-linux-adapter', 'ir-gdb-adapter', 'ir-mgba-adapter')
+MANDATORY_BINARIES = ('custom-ir', 'ir-linux-adapter', 'ir-gdb-adapter')
+RESERVED_METADATA = frozenset(('MANIFEST.json', 'SHA256SUMS'))
 WORKSTATION_PREFIXES = ('/home/', '/Users/', '/tmp/')
+SYSTEM_LIB_PREFIXES = ('/lib/', '/lib64/', '/usr/lib/', '/usr/lib64/')
 FIXED_MTIME = 1700000000
+ARCHIVE_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 
 
 def sha256_file(path: Path) -> str:
@@ -40,12 +45,24 @@ def read_solver_rev(repo_root: Path) -> str:
     return rev
 
 
-def verify_source_layout(repo_root: Path, solver_dir: Path | None = None, *, require_git: bool = False) -> dict:
+def verify_source_layout(
+    repo_root: Path,
+    solver_dir: Path | None = None,
+    *,
+    require_git: bool = False,
+    require_canonical_solver: bool = False,
+    ignore_paths: tuple[Path, ...] = (),
+) -> dict:
     """Validate the two-repo source layout, distinguishing Git pin verification
     from unverified source-archive provenance."""
     repo_root = repo_root.resolve()
     solver_rev = read_solver_rev(repo_root)
-    solver = (solver_dir or (repo_root.parent / 'sat_solver')).resolve()
+    canonical_solver = (repo_root.parent / 'sat_solver').resolve()
+    solver = (solver_dir or canonical_solver).resolve()
+    if require_canonical_solver and solver != canonical_solver:
+        raise ValueError(
+            f'--solver-dir {solver} does not match the canonical sibling Cargo uses ({canonical_solver})'
+        )
     if not solver.is_dir():
         raise ValueError(f'sibling sat_solver directory not found: {solver}')
     if not (solver / 'Cargo.toml').is_file():
@@ -58,14 +75,21 @@ def verify_source_layout(repo_root: Path, solver_dir: Path | None = None, *, req
 
     if repo_is_git and solver_is_git:
         check_script = repo_root / 'tools' / 'check_solver_pin.sh'
-        if check_script.is_file():
-            proc = subprocess.run(['sh', str(check_script), str(solver)], capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                raise ValueError(f'check_solver_pin.sh failed: {(proc.stderr or proc.stdout).strip()}')
+        if not check_script.is_file():
+            raise ValueError(f'missing solver pin checker: {check_script}')
+        proc = subprocess.run(['sh', str(check_script), str(solver)], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ValueError(f'check_solver_pin.sh failed: {(proc.stderr or proc.stdout).strip()}')
         head = subprocess.run(['git', '-C', str(repo_root), 'rev-parse', '--verify', 'HEAD'],
                               capture_output=True, text=True, check=True).stdout.strip()
-        dirty = bool(subprocess.run(['git', '-C', str(repo_root), 'status', '--porcelain', '--untracked-files=normal'],
-                                    capture_output=True, text=True, check=True).stdout.strip())
+        status_cmd = ['git', '-C', str(repo_root), 'status', '--porcelain', '--untracked-files=normal', '--', '.']
+        for p in ignore_paths:
+            try:
+                rel = p.resolve().relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            status_cmd.append(f':(exclude){rel}')
+        dirty = bool(subprocess.run(status_cmd, capture_output=True, text=True, check=True).stdout.strip())
         return {
             'source_mode': 'git_checkout',
             'custom_ir_rev': head,
@@ -83,6 +107,39 @@ def verify_source_layout(repo_root: Path, solver_dir: Path | None = None, *, req
     }
 
 
+def validate_archive_name(archive_name: str) -> str:
+    if '/' in archive_name or '\\' in archive_name or archive_name in ('.', '..'):
+        raise ValueError(f'--archive-name must be a single filename without path separators: {archive_name!r}')
+    if not ARCHIVE_NAME_RE.fullmatch(archive_name):
+        raise ValueError(f'--archive-name must contain only ASCII letters, digits, dot, underscore, or hyphen: {archive_name!r}')
+    if archive_name in RESERVED_METADATA:
+        raise ValueError(f'--archive-name must not use reserved metadata name {archive_name!r}')
+    if archive_name.endswith('.tar.gz'):
+        stem = archive_name.removesuffix('.tar.gz')
+    elif archive_name.endswith('.tgz'):
+        stem = archive_name.removesuffix('.tgz')
+    else:
+        raise ValueError(f'--archive-name must end with .tar.gz or .tgz: {archive_name!r}')
+    if not stem or stem in ('.', '..') or '..' in stem:
+        raise ValueError(f'--archive-name must have a safe nonempty stem: {archive_name!r}')
+    return stem
+
+
+def verify_elf_x86_64(path: Path) -> None:
+    with path.open('rb') as stream:
+        hdr = stream.read(20)
+    if len(hdr) < 20 or hdr[:4] != b'\x7fELF':
+        raise ValueError(f'{path} is not an ELF file')
+    ei_class, ei_data = hdr[4], hdr[5]
+    if ei_class != 2 or ei_data != 1:
+        raise ValueError(f'{path} must be ELF64 little-endian (class={ei_class}, data={ei_data})')
+    e_type, e_machine = struct.unpack_from('<HH', hdr, 16)
+    if e_type not in (2, 3):
+        raise ValueError(f'{path} must be ET_EXEC or ET_DYN executable (e_type={e_type})')
+    if e_machine != 62:
+        raise ValueError(f'{path} is not x86-64 ELF (e_machine={e_machine})')
+
+
 def parse_dynamic_tags(readelf_output: str) -> dict[str, list[str]]:
     """Extract NEEDED, RPATH, and RUNPATH bracketed entries from `readelf -d`."""
     tags: dict[str, list[str]] = {'NEEDED': [], 'RPATH': [], 'RUNPATH': []}
@@ -93,23 +150,69 @@ def parse_dynamic_tags(readelf_output: str) -> dict[str, list[str]]:
     return tags
 
 
-def find_forbidden_paths(tags: dict[str, list[str]], extra_forbidden: tuple[str, ...] = ()) -> list[str]:
+def find_forbidden_paths(
+    tags: dict[str, list[str]],
+    extra_forbidden: tuple[str, ...] = (),
+    *,
+    bin_path: Path | None = None,
+    pkg_root: Path | None = None,
+) -> list[str]:
     bad: list[str] = []
     prefixes = WORKSTATION_PREFIXES + tuple(p for p in extra_forbidden if p)
     for kind in ('NEEDED', 'RPATH', 'RUNPATH'):
         for val in tags.get(kind, ()):
             for part in val.split(':'):
+                if not part:
+                    continue
                 if any(part.startswith(prefix) or prefix in part for prefix in prefixes):
+                    bad.append(f'{kind}:{part}')
+                    continue
+                if kind == 'NEEDED':
+                    if '/' in part:
+                        bad.append(f'{kind}:{part}')
+                    continue
+                if part.startswith('/'):
+                    if not any(part.startswith(sys_p) or part == sys_p.rstrip('/') for sys_p in SYSTEM_LIB_PREFIXES):
+                        bad.append(f'{kind}:{part}')
+                    continue
+                if part == '$ORIGIN' or part.startswith('$ORIGIN/'):
+                    rel = part[len('$ORIGIN'):].lstrip('/')
+                    if pkg_root is not None and bin_path is not None:
+                        resolved = (bin_path.parent / rel).resolve()
+                        try:
+                            resolved.relative_to(pkg_root.resolve())
+                        except ValueError:
+                            bad.append(f'{kind}:{part}')
+                    elif '..' in Path(rel).parts:
+                        # Reject escaping relative $ORIGIN paths before package layout is known.
+                        depth = 0
+                        for comp in Path(rel).parts:
+                            if comp == '..':
+                                depth -= 1
+                                if depth < -1:
+                                    bad.append(f'{kind}:{part}')
+                                    break
+                            elif comp not in ('', '.'):
+                                depth += 1
+                    continue
+                if pkg_root is not None and bin_path is not None:
+                    resolved = (bin_path.parent / part).resolve()
+                    try:
+                        resolved.relative_to(pkg_root.resolve())
+                    except ValueError:
+                        bad.append(f'{kind}:{part}')
+                else:
                     bad.append(f'{kind}:{part}')
     return bad
 
 
 def inspect_binary_elf(path: Path, extra_forbidden: tuple[str, ...] = ()) -> dict:
+    verify_elf_x86_64(path)
     proc = subprocess.run(['readelf', '-d', str(path)], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise ValueError(f'readelf -d failed on {path}: {proc.stderr.strip()}')
     tags = parse_dynamic_tags(proc.stdout)
-    forbidden = find_forbidden_paths(tags, extra_forbidden)
+    forbidden = find_forbidden_paths(tags, extra_forbidden, bin_path=path)
     return {
         'sha256': sha256_file(path),
         'size_bytes': path.stat().st_size,
@@ -146,8 +249,11 @@ def build_portable_release(repo_root: Path, jobs: int | None = None) -> Path:
     env = dict(os.environ)
     env['MGBA_BUILD_DIR'] = ''
     env['RUSTC_WRAPPER'] = ''
+    target_dir = (Path(env['CARGO_TARGET_DIR']) if env.get('CARGO_TARGET_DIR') else repo_root / 'target').resolve()
+    env['CARGO_TARGET_DIR'] = str(target_dir)
     cmd = [
         'cargo', 'build', '--manifest-path', str(repo_root / 'Cargo.toml'),
+        '--target-dir', str(target_dir),
         '--release', '--locked', '--offline',
         '-p', 'ir-cli', '--bin', 'custom-ir',
         '-p', 'ir-linux-adapter', '--bin', 'ir-linux-adapter',
@@ -156,10 +262,10 @@ def build_portable_release(repo_root: Path, jobs: int | None = None) -> Path:
     ]
     if jobs:
         cmd.extend(['-j', str(jobs)])
-    proc = subprocess.run(cmd, env=env, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
     if proc.returncode != 0:
         raise ValueError(f'portable cargo release build failed with exit {proc.returncode}')
-    return repo_root / 'target' / 'release'
+    return target_dir / 'release'
 
 
 def write_deterministic_tar_gz(archive_path: Path, root_prefix: str, files: dict[str, bytes | Path]) -> None:
@@ -189,8 +295,18 @@ def write_deterministic_tar_gz(archive_path: Path, root_prefix: str, files: dict
 
 def package_release(args: argparse.Namespace) -> dict:
     repo_root = args.repo_root.resolve()
+    out_dir = args.out_dir.resolve()
+    archive_name = args.archive_name or 'custom-ir-alpha-linux-x86_64.tar.gz'
+    root_prefix = validate_archive_name(archive_name)
+    ignore_paths = (out_dir / archive_name, out_dir / 'MANIFEST.json', out_dir / 'SHA256SUMS')
     versions = parse_versions(repo_root / 'versions.toml')
-    source_info = verify_source_layout(repo_root, args.solver_dir, require_git=not args.allow_non_git)
+    source_info = verify_source_layout(
+        repo_root,
+        args.solver_dir,
+        require_git=not args.allow_non_git,
+        require_canonical_solver=bool(args.build),
+        ignore_paths=ignore_paths,
+    )
     if args.build:
         bin_dir = build_portable_release(repo_root, jobs=args.jobs)
     else:
@@ -230,10 +346,12 @@ def package_release(args: argparse.Namespace) -> dict:
         lic = args.license_file.resolve()
         if not lic.is_file():
             raise ValueError(f'--license-file not found: {lic}')
-        license_name = lic.name
+        license_name = 'LICENSE'
         files[license_name] = lic
 
     cli_version = probe_tool_version([str(bin_dir / 'custom-ir'), '--version'])
+    if not cli_version:
+        raise ValueError(f'custom-ir --version failed or returned empty output for {bin_dir / "custom-ir"}')
     manifest = {
         'schema': 'custom_ir_release_manifest_v1',
         'product': 'custom-ir',
@@ -260,12 +378,7 @@ def package_release(args: argparse.Namespace) -> dict:
     checksum_bytes = ('\n'.join(checksum_lines) + '\n').encode('utf-8')
     files['SHA256SUMS'] = checksum_bytes
 
-    out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = args.archive_name or 'custom-ir-alpha-linux-x86_64.tar.gz'
-    if '/' in archive_name or '\\' in archive_name or '..' in Path(archive_name).parts or archive_name in ('.', '..'):
-        raise ValueError(f'--archive-name must be a single filename without path separators: {archive_name!r}')
-    root_prefix = archive_name.removesuffix('.tar.gz').removesuffix('.tgz')
     archive_path = out_dir / archive_name
     write_deterministic_tar_gz(archive_path, root_prefix, files)
     archive_sha = sha256_file(archive_path)

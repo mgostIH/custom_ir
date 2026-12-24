@@ -58,22 +58,24 @@ jobs:
             -p ir-linux-adapter --bin ir-linux-adapter \
             -p ir-gdb-adapter --bin ir-gdb-adapter \
             -p ir-mgba-adapter --bin ir-mgba-adapter
+      - name: Compute safe release archive name
+        id: archive
+        run: |
+          tag="$(printf '%s' "${GITHUB_REF_NAME:-alpha}" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-64)"
+          tag="${tag:-alpha}"
+          echo "name=custom-ir-${tag}-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
       - name: Package portable tarball, MANIFEST.json, and SHA256SUMS
         working-directory: custom_ir
         run: |
-          tag="${GITHUB_REF_NAME:-alpha}"
-          tag="${tag//\//-}"
           python3 tools/release_package.py \
             --bin-dir target/release \
             --out-dir dist \
-            --archive-name "custom-ir-${tag}-linux-x86_64.tar.gz"
+            --archive-name "${{ steps.archive.outputs.name }}"
       - name: Clean-room extracted-artifact smoke (scrubbed env, no checkout in PATH)
         working-directory: custom_ir
         run: |
-          tag="${GITHUB_REF_NAME:-alpha}"
-          tag="${tag//\//-}"
           python3 tools/release_smoke.py \
-            --archive "dist/custom-ir-${tag}-linux-x86_64.tar.gz"
+            --archive "dist/${{ steps.archive.outputs.name }}"
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v4
         with:

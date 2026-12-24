@@ -25,7 +25,10 @@ import threading
 
 sys.dont_write_bytecode = True
 
-from release_package import WORKSTATION_PREFIXES, find_forbidden_paths, parse_dynamic_tags, sha256_file
+from release_package import (
+    MANDATORY_BINARIES, WORKSTATION_PREFIXES, find_forbidden_paths, parse_dynamic_tags,
+    sha256_file, verify_elf_x86_64,
+)
 
 
 def scrubbed_env(home_dir: Path) -> dict[str, str]:
@@ -44,9 +47,11 @@ def extract_archive(archive: Path, dest: Path) -> Path:
             p = Path(member.name)
             if p.is_absolute() or '..' in p.parts:
                 raise ValueError(f'unsafe tar entry: {member.name}')
+            if member.issym() or member.islnk():
+                raise ValueError(f'link entry disallowed in release archive: {member.name}')
         tf.extractall(dest, filter='data')
-    entries = [p for p in dest.iterdir() if p.is_dir()]
-    if len(entries) != 1:
+    entries = list(dest.iterdir())
+    if len(entries) != 1 or not entries[0].is_dir() or entries[0].is_symlink():
         raise ValueError(f'expected single top-level directory in archive, found {entries}')
     return entries[0]
 
@@ -85,18 +90,29 @@ def check_rpaths(
     *,
     allow_nonportable_rpath: bool = False,
 ) -> None:
-    for name in binaries:
-        path = root / 'bin' / name
-        if not path.is_file():
-            raise ValueError(f'manifest binary missing from archive: {name}')
-        proc = subprocess.run(['readelf', '-d', str(path)], env=env, capture_output=True, text=True, check=False)
+    bin_dir = root / 'bin'
+    if not bin_dir.is_dir():
+        raise ValueError('bin/ directory missing from extracted archive')
+    actual_bins = sorted(p.name for p in bin_dir.iterdir() if p.is_file() or p.is_symlink())
+    expected_bins = sorted(binaries)
+    if actual_bins != expected_bins:
+        raise ValueError(f'bin/ contents {actual_bins} do not match MANIFEST.json binaries {expected_bins}')
+    missing_mandatory = sorted(set(MANDATORY_BINARIES) - set(actual_bins))
+    if missing_mandatory:
+        raise ValueError(f'missing mandatory binaries in archive: {missing_mandatory}')
+    for name in expected_bins:
+        path = bin_dir / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f'manifest binary missing or symlink in archive: {name}')
+        verify_elf_x86_64(path)
+        proc = subprocess.run(['readelf', '-d', str(path)], cwd=root, env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ValueError(f'readelf -d failed on {path}: {proc.stderr.strip()}')
         tags = parse_dynamic_tags(proc.stdout)
-        bad = find_forbidden_paths(tags)
+        bad = find_forbidden_paths(tags, bin_path=path, pkg_root=root)
         if bad and not allow_nonportable_rpath:
-            raise ValueError(f'extracted binary {name} leaks workstation paths: {bad}')
-        ldd = subprocess.run(['ldd', str(path)], env=env, capture_output=True, text=True, check=False)
+            raise ValueError(f'extracted binary {name} leaks nonportable paths: {bad}')
+        ldd = subprocess.run(['ldd', str(path)], cwd=root, env=env, capture_output=True, text=True, check=False)
         if ldd.returncode != 0:
             raise ValueError(f'ldd failed on {path}: {ldd.stderr.strip()}')
         if 'not found' in ldd.stdout:
@@ -173,17 +189,26 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
     )
     if proc.returncode != 0:
         raise ValueError(f'mcp exited {proc.returncode}: {proc.stderr}')
-    lines = [line for line in proc.stdout.splitlines() if line]
-    if len(lines) != 3:
-        raise ValueError(f'expected 3 JSON-RPC replies on stdout, got {len(lines)}: {proc.stdout!r}')
+    lines = proc.stdout.splitlines()
+    if len(lines) != 3 or any(not line for line in lines):
+        raise ValueError(f'expected 3 non-empty JSON-RPC replies on stdout, got {len(lines)}: {proc.stdout!r}')
     replies = []
     for line in lines:
         obj = json.loads(line)
-        if obj.get('jsonrpc') != '2.0' or 'error' in obj:
+        if obj.get('jsonrpc') != '2.0' or 'error' in obj or 'result' not in obj:
             raise ValueError(f'invalid or error MCP response: {obj}')
         replies.append(obj)
     if replies[0].get('id') != 1 or replies[1].get('id') != 2 or replies[2].get('id') != 3:
         raise ValueError(f'unexpected MCP reply IDs: {[r.get("id") for r in replies]}')
+    init_res = replies[0]['result']
+    if (
+        not isinstance(init_res, dict)
+        or not isinstance(init_res.get('protocolVersion'), str)
+        or not init_res['protocolVersion']
+        or not isinstance(init_res.get('capabilities'), dict)
+        or not isinstance(init_res.get('serverInfo'), dict)
+    ):
+        raise ValueError(f'invalid MCP initialize result: {init_res!r}')
     tools = [t['name'] for t in replies[1]['result']['tools']]
     if 'opt_ir' not in tools:
         raise ValueError(f'opt_ir missing from MCP tools/list: {tools[:10]}')
@@ -229,6 +254,15 @@ def check_linux_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) ->
 def _rsp_packet(payload: bytes) -> bytes:
     ck = sum(payload) & 0xff
     return b'$' + payload + b'#' + f'{ck:02x}'.encode('ascii')
+
+
+def _send_rsp_reply(conn: socket.socket, payload: bytes, *, require_ack: bool = True) -> None:
+    conn.sendall(_rsp_packet(payload))
+    if not require_ack:
+        return
+    ack = conn.recv(1)
+    if ack != b'+':
+        raise ValueError(f'expected GDB client ACK +, got {ack!r} for reply {payload!r}')
 
 
 def _read_rsp_packet(conn: socket.socket) -> str | None:
@@ -315,17 +349,17 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
                     if pkt is None:
                         break
                     if pkt.startswith('qSupported'):
-                        conn.sendall(_rsp_packet(b'PacketSize=4000;swbreak+;hwbreak+'))
+                        _send_rsp_reply(conn, b'PacketSize=4000;swbreak+;hwbreak+')
                     elif pkt == '?':
-                        conn.sendall(_rsp_packet(b'T05thread:1;'))
+                        _send_rsp_reply(conn, b'T05thread:1;')
                     elif pkt == 'vCont?':
-                        conn.sendall(_rsp_packet(b'vCont;c;s;t'))
+                        _send_rsp_reply(conn, b'vCont;c')
                     elif pkt.startswith('Hg') or pkt.startswith('Hc'):
-                        conn.sendall(_rsp_packet(b'OK'))
+                        _send_rsp_reply(conn, b'OK')
                     elif pkt == 'qfThreadInfo':
-                        conn.sendall(_rsp_packet(b'm1'))
+                        _send_rsp_reply(conn, b'm1')
                     elif pkt == 'qsThreadInfo':
-                        conn.sendall(_rsp_packet(b'l'))
+                        _send_rsp_reply(conn, b'l')
                     elif pkt == 'g':
                         cur_regs = list(regs)
                         cur_bytes = (
@@ -334,40 +368,40 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
                             + struct.pack('<I', eflags)
                             + b'\x00' * (6 * 4)
                         )
-                        conn.sendall(_rsp_packet(cur_bytes.hex().encode('ascii')))
+                        _send_rsp_reply(conn, cur_bytes.hex().encode('ascii'))
                     elif pkt.startswith('Z0,'):
                         addr_s = pkt[3:].split(',', 1)[0]
                         bps.add(int(addr_s, 16))
-                        conn.sendall(_rsp_packet(b'OK'))
+                        _send_rsp_reply(conn, b'OK')
                     elif pkt.startswith('z0,'):
                         addr_s = pkt[3:].split(',', 1)[0]
                         bps.discard(int(addr_s, 16))
-                        conn.sendall(_rsp_packet(b'OK'))
+                        _send_rsp_reply(conn, b'OK')
                     elif pkt == 'c' or pkt.startswith('vCont;c'):
                         if ret_addr in bps:
                             cur_rip = ret_addr
                             regs[0] = 22  # smoke_fn(5) = 22
                             regs[7] = stack_base + 8
-                        conn.sendall(_rsp_packet(b'T05swbreak:;thread:1;'))
+                        _send_rsp_reply(conn, b'T05swbreak:;thread:1;')
                     elif pkt.startswith('m'):
                         addr_s, len_s = pkt[1:].split(',')
                         addr = int(addr_s, 16)
                         length = int(len_s, 16)
                         if p_vaddr <= addr and addr + length <= p_vaddr + p_filesz:
                             start = addr - p_vaddr
-                            conn.sendall(_rsp_packet(seg_bytes[start:start + length].hex().encode('ascii')))
+                            _send_rsp_reply(conn, seg_bytes[start:start + length].hex().encode('ascii'))
                         elif stack_base <= addr and addr + length <= stack_base + len(stack_mem):
                             start = addr - stack_base
-                            conn.sendall(_rsp_packet(stack_mem[start:start + length].hex().encode('ascii')))
+                            _send_rsp_reply(conn, stack_mem[start:start + length].hex().encode('ascii'))
                         else:
-                            conn.sendall(_rsp_packet(b'E01'))
+                            _send_rsp_reply(conn, b'E01')
                     elif pkt in ('D', 'k'):
-                        conn.sendall(_rsp_packet(b'OK'))
+                        _send_rsp_reply(conn, b'OK', require_ack=(pkt == 'D'))
                         break
                     elif pkt.startswith('qOffsets'):
-                        conn.sendall(_rsp_packet(b'Text=0;Data=0;Bss=0'))
+                        _send_rsp_reply(conn, b'Text=0;Data=0;Bss=0')
                     else:
-                        conn.sendall(_rsp_packet(b''))
+                        _send_rsp_reply(conn, b'')
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
         finally:
@@ -399,34 +433,52 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
     return {'status': report['status'], 'mode': report['mode'], 'entry': hex(entry_va)}
 
 
-def check_mgba_adapter(root: Path, env: dict[str, str], manifest: dict, *, expect_live: bool) -> dict:
+def check_mgba_adapter(
+    root: Path,
+    cwd: Path,
+    env: dict[str, str],
+    manifest: dict,
+    *,
+    expect_live: bool,
+    allow_nonportable_rpath: bool = False,
+) -> dict:
     status = manifest.get('adapters', {}).get('ir-mgba-adapter', 'absent')
     binary = root / 'bin' / 'ir-mgba-adapter'
-    if expect_live and status != 'live':
+    has_bin = binary.is_file()
+    if has_bin and status == 'absent':
+        raise ValueError('bin/ir-mgba-adapter is present but manifest reports absent')
+    if expect_live and status not in ('live', 'live_nonportable'):
         raise ValueError(f'expected live ir-mgba-adapter, manifest reports {status!r}')
     if status == 'absent':
         return {'status': 'absent'}
+    if not has_bin:
+        raise ValueError(f'manifest reports ir-mgba-adapter={status!r}, but binary is missing')
     if status == 'stub':
-        proc = subprocess.run([str(binary), '--help'], env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run([str(binary), '--help'], cwd=cwd, env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0 and 'without live mGBA' not in (proc.stderr + proc.stdout) and 'usage:' not in (proc.stderr + proc.stdout).lower():
             raise ValueError(f'stub ir-mgba-adapter behaved unexpectedly ({proc.returncode}): {proc.stderr}')
-        # Verify stub truly does NOT link libmgba.
-        rd = subprocess.run(['readelf', '-d', str(binary)], capture_output=True, text=True, check=True)
+        rd = subprocess.run(['readelf', '-d', str(binary)], cwd=cwd, env=env, capture_output=True, text=True, check=True)
         if 'libmgba' in rd.stdout:
             raise ValueError('manifest labels ir-mgba-adapter as stub, but binary links libmgba')
         return {'status': 'stub_honest'}
-    if status == 'live_nonportable':
+    if status == 'live_nonportable' and not allow_nonportable_rpath:
         raise ValueError('ir-mgba-adapter links libmgba with nonportable workstation RPATH')
-    # Live: verify libmgba is actually linked and ldd resolves without workstation prefixes.
-    ldd = subprocess.run(['ldd', str(binary)], env=env, capture_output=True, text=True, check=True)
+    # Verify libmgba resolves via ldd and the executable starts cleanly (--help).
+    ldd = subprocess.run(['ldd', str(binary)], cwd=cwd, env=env, capture_output=True, text=True, check=True)
     if 'libmgba' not in ldd.stdout:
-        raise ValueError(f'manifest labels ir-mgba-adapter as live, but ldd shows no libmgba:\n{ldd.stdout}')
+        raise ValueError(f'manifest labels ir-mgba-adapter as {status}, but ldd shows no libmgba:\n{ldd.stdout}')
     if 'not found' in ldd.stdout:
         raise ValueError(f'live ir-mgba-adapter has unresolved libraries:\n{ldd.stdout}')
-    for prefix in WORKSTATION_PREFIXES:
-        if prefix in ldd.stdout:
-            raise ValueError(f'live ir-mgba-adapter resolves library from workstation path {prefix}:\n{ldd.stdout}')
-    return {'status': 'live_portable'}
+    if not allow_nonportable_rpath:
+        for prefix in WORKSTATION_PREFIXES:
+            if prefix in ldd.stdout:
+                raise ValueError(f'live ir-mgba-adapter resolves library from workstation path {prefix}:\n{ldd.stdout}')
+    help_proc = subprocess.run([str(binary), '--help'], cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    if help_proc.returncode not in (0, 2) or 'usage:' not in (help_proc.stderr + help_proc.stdout).lower():
+        raise ValueError(f'live ir-mgba-adapter failed startup --help check ({help_proc.returncode}): {help_proc.stderr}')
+    if status == 'live_nonportable':
+        return {'status': 'live_nonportable_linkage_only'}
+    return {'status': 'live_linkage_only'}
 
 
 def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rpath: bool = False) -> dict:
@@ -443,9 +495,16 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
         root = extract_archive(archive, extract_dir)
         verify_checksums(root)
         manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
-        required = {'MANIFEST.json', *(f'bin/{name}' for name in manifest['binaries'])}
+        manifest_bins = manifest.get('binaries')
+        if not isinstance(manifest_bins, dict):
+            raise ValueError('MANIFEST.json missing binaries mapping')
+        actual_bins = {p.name for p in (root / 'bin').iterdir()} if (root / 'bin').is_dir() else set()
+        expected_bins = set(MANDATORY_BINARIES) | (actual_bins & {'ir-mgba-adapter'}) | (set(manifest_bins) & {'ir-mgba-adapter'})
+        if set(manifest_bins) != expected_bins or actual_bins != expected_bins:
+            raise ValueError(f'archive bin mismatch: manifest={sorted(manifest_bins)}, actual={sorted(actual_bins)}, expected={sorted(expected_bins)}')
+        required = {'MANIFEST.json', *(f'bin/{name}' for name in expected_bins)}
         verify_checksums(root, required_paths=required)
-        check_rpaths(root, manifest['binaries'], env, allow_nonportable_rpath=allow_nonportable_rpath)
+        check_rpaths(root, manifest_bins, env, allow_nonportable_rpath=allow_nonportable_rpath)
 
         cli = root / 'bin' / 'custom-ir'
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)
@@ -453,7 +512,11 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
         elf = build_smoke_elf(build_dir, env)
         linux_res = check_linux_adapter(cli, elf, empty_cwd, env)
         gdb_res = check_gdb_adapter(cli, elf, empty_cwd, env)
-        mgba_res = check_mgba_adapter(root, env, manifest, expect_live=expect_live_mgba)
+        mgba_res = check_mgba_adapter(
+            root, empty_cwd, env, manifest,
+            expect_live=expect_live_mgba,
+            allow_nonportable_rpath=allow_nonportable_rpath,
+        )
         return {
             'status': 'passed',
             'archive': str(archive),

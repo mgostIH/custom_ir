@@ -6,7 +6,7 @@ import unittest
 
 from release_package import (
     classify_mgba_adapter, find_forbidden_paths, parse_dynamic_tags,
-    verify_source_layout, write_deterministic_tar_gz,
+    validate_archive_name, verify_elf_x86_64, verify_source_layout, write_deterministic_tar_gz,
 )
 from release_smoke import extract_archive, verify_checksums
 
@@ -75,3 +75,82 @@ class ReleasePackageTests(unittest.TestCase):
             ext.mkdir()
             with self.assertRaisesRegex(ValueError, 'unsafe tar entry'):
                 extract_archive(bad, ext)
+
+    def test_archive_name_rpath_elf_and_link_guards(self):
+        self.assertEqual(validate_archive_name('custom-ir-v0.1.0-linux-x86_64.tar.gz'), 'custom-ir-v0.1.0-linux-x86_64')
+        for bad_name in ('SHA256SUMS', 'MANIFEST.json', '.tar.gz', '../x.tar.gz', 'foo<bar>.tar.gz', 'a/b.tar.gz', 'x.zip'):
+            with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
+                validate_archive_name(bad_name)
+
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': ['libc.so.6'], 'RPATH': [], 'RUNPATH': ['/opt/mgba/build']}),
+            ['RUNPATH:/opt/mgba/build'],
+        )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': ['/usr/lib/libc.so.6'], 'RPATH': [], 'RUNPATH': []}),
+            ['NEEDED:/usr/lib/libc.so.6'],
+        )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['$ORIGIN/../../outside']}),
+            ['RUNPATH:$ORIGIN/../../outside'],
+        )
+        self.assertEqual(
+            find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['/usr/lib/x86_64-linux-gnu']}),
+            [],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pkg = root / 'pkg'
+            bin_dir = pkg / 'bin'
+            lib_dir = pkg / 'lib'
+            bin_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+            fake_bin = bin_dir / 'custom-ir'
+            fake_bin.write_bytes(b'\x7fELF\x02\x01' + b'\x00' * 10 + b'\x02\x00\xb7\x00')
+            with self.assertRaisesRegex(ValueError, 'not x86-64 ELF'):
+                verify_elf_x86_64(fake_bin)
+            self.assertEqual(
+                find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['$ORIGIN/../lib']}, bin_path=fake_bin, pkg_root=pkg),
+                [],
+            )
+            self.assertEqual(
+                find_forbidden_paths({'NEEDED': [], 'RPATH': [], 'RUNPATH': ['$ORIGIN/../../lib']}, bin_path=fake_bin, pkg_root=pkg),
+                ['RUNPATH:$ORIGIN/../../lib'],
+            )
+            # Symlink member and extra top-level regular file must both be rejected.
+            sym_tar = root / 'sym.tar.gz'
+            with tarfile.open(sym_tar, 'w:gz') as tf:
+                link = tarfile.TarInfo(name='pkg/evil')
+                link.type = tarfile.SYMTYPE
+                link.linkname = 'other'
+                tf.addfile(link)
+            ext1 = root / 'ext1'
+            ext1.mkdir()
+            with self.assertRaisesRegex(ValueError, 'link entry disallowed'):
+                extract_archive(sym_tar, ext1)
+
+            extra_tar = root / 'extra.tar.gz'
+            with tarfile.open(extra_tar, 'w:gz') as tf:
+                import io
+                d = tarfile.TarInfo(name='pkg/a.txt')
+                d.size = 1
+                tf.addfile(d, io.BytesIO(b'x'))
+                e = tarfile.TarInfo(name='stray.txt')
+                e.size = 1
+                tf.addfile(e, io.BytesIO(b'y'))
+            ext2 = root / 'ext2'
+            ext2.mkdir()
+            with self.assertRaisesRegex(ValueError, 'single top-level directory'):
+                extract_archive(extra_tar, ext2)
+
+    def test_verify_source_layout_rejects_noncanonical_solver_when_required(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            repo = base / 'custom_ir'
+            alt = base / 'alt_solver'
+            repo.mkdir()
+            alt.mkdir()
+            (repo / 'sat_solver.rev').write_text('a' * 40 + '\n', encoding='utf-8')
+            (alt / 'Cargo.toml').write_text('[package]\nname = "sat"\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'canonical sibling'):
+                verify_source_layout(repo, alt, require_canonical_solver=True)

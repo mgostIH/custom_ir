@@ -122,12 +122,12 @@ fn main() {
 
     let (found, watch_absent) = find_mgba_build_dir();
     let Some(build_dir) = found else {
-        if let Some(dir) = watch_absent {
-            // Re-run build.rs when libmgba.so or CMake/Ninja metadata appears so
-            // Cargo never serves a stale stub build across identical env vars.
-            println!("cargo::rerun-if-changed={}", dir.join("libmgba.so").display());
-            println!("cargo::rerun-if-changed={}", dir.join("CMakeFiles/mgba.dir/flags.make").display());
-            println!("cargo::rerun-if-changed={}", dir.join("build.ninja").display());
+        if let Some(dir) = watch_absent
+            && let Some(existing) = dir.ancestors().find(|p| p.exists())
+        {
+            // Watch the nearest existing ancestor instead of nonexistent files:
+            // Cargo treats missing rerun-if-changed inputs as permanently dirty.
+            println!("cargo::rerun-if-changed={}", existing.display());
         }
         println!(
             "cargo::warning=libmgba.so not found (set MGBA_BUILD_DIR); building ir-mgba-adapter without live mGBA support"
@@ -235,6 +235,10 @@ fn main() {
     #[cfg(not(unix))]
     println!("cargo::rustc-link-search=native={source_str}");
     println!("cargo::rustc-link-lib=dylib=mgba");
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{source_str}");
+    // Pass rpath via -Xlinker so canonical paths containing commas are not split by -Wl,.
+    println!("cargo::rustc-link-arg=-Xlinker");
+    println!("cargo::rustc-link-arg=-rpath");
+    println!("cargo::rustc-link-arg=-Xlinker");
+    println!("cargo::rustc-link-arg={source_str}");
     println!("cargo::rustc-cfg=has_mgba");
 }

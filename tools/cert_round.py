@@ -322,7 +322,8 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
     if candidate_sha is None:
         candidate_sha = sha256(candidate)
     if baseline_sha == candidate_sha and want_base == want_cand:
-        if cached_states is not None:
+        audit_keys = ('unmodeled_here', 'unmodeled_transitive', 'mxcsr_guard_sites', 'isa')
+        if cached_states is not None and all(k in cached_states for k in audit_keys):
             require(cached_states.get('version') == want_cand,
                     f'{candidate}: cached baseline version {cached_states.get("version")!r} != V{want_cand}')
             states = dict(cached_states)
@@ -392,15 +393,46 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
             continue
 
         # Multi-sibling or changed-multiplicity groups: match exact (block, state, targets)
-        # first, then match pure block-ID permutations by (state, targets). Never silently
-        # forgive leftovers or cross-state promotions.
+        # first, then pair conflicting shared non-None block IDs directly (so two same-PC
+        # siblings swapping Exhaustive/Open at unchanged block IDs never cancel), then match
+        # pure block-ID permutations by (state, targets) across disjoint block IDs.
         rem_old = Counter((b, s, t) for b, s, t, _ in old_list)
         rem_new = Counter((b, s, t) for b, s, t, _ in new_list)
         exact = rem_old & rem_new
         rem_old -= exact
         rem_new -= exact
-        old_st = Counter((s, t) for (b, s, t), n in rem_old.items() for _ in range(n))
-        new_st = Counter((s, t) for (b, s, t), n in rem_new.items() for _ in range(n))
+
+        old_by_b = {b: (s, t) for (b, s, t) in rem_old if b is not None}
+        new_by_b = {b: (s, t) for (b, s, t) in rem_new if b is not None}
+        shared_blocks = sorted(set(old_by_b) & set(new_by_b))
+        for b in shared_blocks:
+            os_, ot = old_by_b[b]
+            ns, nt = new_by_b[b]
+            del rem_old[(b, os_, ot)]
+            del rem_new[(b, ns, nt)]
+            if os_ == 'exhaustive':
+                if ns != 'exhaustive':
+                    lost_exhaustive.append({'key': list(sem_key), 'old_block': b, 'new_block': b, 'new_state': ns})
+                elif ot != nt:
+                    target_changes.append({
+                        'key': list(sem_key), 'old_block': b, 'new_block': b,
+                        'lost_targets': [list(t) for t in sorted(ot - nt)],
+                        'added_targets': [list(t) for t in sorted(nt - ot)],
+                    })
+            elif os_ == 'open' and ns == 'exhaustive':
+                open_to_exhaustive.append({'key': list(sem_key), 'old_block': b, 'new_block': b})
+            elif os_ == 'corroborated' and ns == 'exhaustive':
+                corroborated_to_exhaustive.append({'key': list(sem_key), 'old_block': b, 'new_block': b})
+            else:
+                ambiguous_siblings.append({
+                    'key': list(sem_key),
+                    'old_block': b, 'new_block': b,
+                    'old_state': os_, 'new_state': ns,
+                    'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list),
+                })
+
+        old_st = Counter((s, t) for (_b, s, t), n in rem_old.items() for _ in range(n))
+        new_st = Counter((s, t) for (_b, s, t), n in rem_new.items() for _ in range(n))
         perm = old_st & new_st
         for (s, _t), n in perm.items():
             if s == 'exhaustive':
@@ -409,7 +441,7 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
         new_st -= perm
         if not old_st and not new_st:
             continue
-        if old_st and new_st and len(old_list) > 1 or (old_st and new_st and len(new_list) > 1):
+        if old_st and new_st and (len(old_list) > 1 or len(new_list) > 1):
             ambiguous_siblings.append({
                 'key': list(sem_key),
                 'old_multiplicity': len(old_list),
@@ -492,7 +524,8 @@ def soundness(baseline, candidate, baseline_version=None, candidate_version=None
     if candidate_sha is None:
         candidate_sha = sha256(candidate)
     if baseline_sha == candidate_sha and want_base == want_cand:
-        if cached_states is not None:
+        audit_keys = ('unmodeled_here', 'unmodeled_transitive', 'mxcsr_guard_sites', 'isa')
+        if cached_states is not None and all(k in cached_states for k in audit_keys):
             require(cached_states.get('version') == want_cand,
                     f'{candidate}: cached baseline version {cached_states.get("version")!r} != V{want_cand}')
             states = dict(cached_states)

@@ -427,3 +427,30 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertFalse(res['non_x86_parity_ok'])
             self.assertFalse(res['hard_soundness_ok'])
             self.assertEqual(res['byte_identical'], False)
+
+    def test_same_block_sibling_swap_and_incomplete_cache_shortcut(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sib_old = self.write_index(root / 'so.index', [
+                (1, 'computed_call', 104, 'exhaustive', [[0, 200]]),
+                (2, 'computed_call', 104, 'open', []),
+            ])
+            sib_swap = self.write_index(root / 'ss.index', [
+                (1, 'computed_call', 104, 'open', []),
+                (2, 'computed_call', 104, 'exhaustive', [[0, 200]]),
+            ])
+            res = expansion_diff(sib_old, sib_swap)
+            self.assertFalse(res['hard_soundness_ok'])
+            self.assertEqual(res['lost_exhaustive'], 1)
+            self.assertEqual(res['open_to_exhaustive'], 1)
+
+            # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
+            rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)
+            digest = sha256(rich)
+            res_cached = expansion_diff(
+                rich, rich, baseline_sha=digest, candidate_sha=digest,
+                cached_states={'version': INDEX_VERSION},
+            )
+            self.assertEqual(res_cached['candidate']['unmodeled_here'], 1)
+            self.assertEqual(res_cached['candidate']['unmodeled_transitive'], 1)
+            self.assertEqual(res_cached['candidate']['mxcsr_guard_sites'], 2)
