@@ -392,20 +392,23 @@ port = None
 for _ in range(5):
     cand = free_port()
     p = subprocess.Popen(["qemu-x86_64", "-g", str(cand), elf_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 5.0
     ready = False
-    while time.monotonic() < deadline:
-        if p.poll() is not None:
-            break
-        if owns_port(p.pid, cand):
-            ready = True
-            break
-        time.sleep(0.01)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if p.poll() is not None:
+                break
+            if owns_port(p.pid, cand):
+                ready = True
+                break
+            time.sleep(0.01)
+    finally:
+        if not ready:
+            p.kill()
+            p.wait()
     if ready:
         qemu, port = p, cand
         break
-    p.kill()
-    p.wait()
 assert qemu is not None, "failed starting qemu-x86_64 with owned GDB port"
 
 env = {**os.environ, "CUSTOM_IR_GDB_ADAPTER": gdb_adapter}

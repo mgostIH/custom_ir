@@ -136,12 +136,21 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
     );
 
     let non_utf8_patch = dir.join("nonutf8.json");
-    std::fs::write(&non_utf8_patch, b"\xff\xfe\xfd\x00{").expect("write");
+    let target_tag = ir_workbench::workspace::patches::format_target_tag(arch_common::MachineTarget::X86_SYSV);
+    let zero_rev = "0".repeat(64);
+    let mut non_utf8_bytes = format!(
+        r#"{{"format_version":1,"base_sha1":"{}","target":"{target_tag}","static_base":"0x0","revision_id":"{zero_rev}","edits":[{{"addr":"0x401000","original_hex":"90","replacement_hex":"91","label":""#,
+        "0".repeat(40)
+    )
+    .into_bytes();
+    non_utf8_bytes.push(0xff);
+    non_utf8_bytes.extend_from_slice(br#""}]}"#);
+    std::fs::write(&non_utf8_patch, non_utf8_bytes).expect("write");
     assert_clean_failure_after_path(
         { let mut c = bin(); c.args(["patch", "show", "--file"]).arg(&non_utf8_patch); c },
         "non-utf8 patch json",
         &non_utf8_patch,
-        &["utf-8", "utf8", "expected"],
+        &["utf-8", "utf8", "unicode"],
     );
 
     let big_patch = dir.join("oversized.json");
@@ -155,8 +164,6 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
 
     let wrong_base_patch = dir.join("wrong_base.json");
     let fake_sha = "f".repeat(40);
-    let zero_rev = "0".repeat(64);
-    let target_tag = ir_workbench::workspace::patches::format_target_tag(arch_common::MachineTarget::X86_SYSV);
     std::fs::write(
         &wrong_base_patch,
         format!(
@@ -203,12 +210,18 @@ fn adversarial_patch_and_overlay_inputs_fail_cleanly() {
 
     // 4. Corrupt, truncated, and non-UTF8 Overlay v2 files (overlay search reads and parses).
     let bad_ov = dir.join("bad_overlay.json");
-    std::fs::write(&bad_ov, b"\x80\x81{corrupt overlay").expect("write");
+    let mut bad_ov_bytes = format!(
+        r#"{{"overlay_version":2,"revision":0,"image_sha1":"{elf_sha}","functions":{{"0x1000":{{"name":""#
+    )
+    .into_bytes();
+    bad_ov_bytes.push(0xff);
+    bad_ov_bytes.extend_from_slice(br#""}}}}}"#);
+    std::fs::write(&bad_ov, bad_ov_bytes).expect("write");
     assert_clean_failure_after_path(
         { let mut c = bin(); c.args(["overlay", "search", "--overlay"]).arg(&bad_ov); c },
         "corrupt non-utf8 overlay",
         &bad_ov,
-        &["utf-8", "utf8", "expected", "invalid"],
+        &["utf-8", "utf8", "unicode"],
     );
     let trunc_ov = dir.join("trunc_overlay.json");
     std::fs::write(&trunc_ov, br#"{"overlay_version":2,"revision":"#).expect("write");

@@ -259,10 +259,10 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
             "revision_id": rev_id,
             "options": {"check_callee_saved": true}
         }), true);
-        let o32_msg = o32_err["output"].as_str().expect("err text").to_ascii_lowercase();
+        let o32_msg = o32_err["output"].as_str().expect("err text");
         assert!(
-            o32_msg.contains("o32") || o32_msg.contains("callee-saved") || o32_msg.contains("callee_saved"),
-            "expected O32 callee-saved refusal, got: {o32_err}"
+            o32_msg.contains("--check-callee-saved is not supported for ABI \"o32\""),
+            "expected exact O32 callee-saved refusal, got: {o32_err}"
         );
         drop(stdin);
         let _ = child.0.wait();
@@ -432,9 +432,21 @@ fn real_binary_patch_matrix_env_gated() {
             | ir_image::ImageBytes::Pe(_)
             | ir_image::ImageBytes::Gba { .. } => unreachable!(),
         };
-        let orig = read_va(&base, &[], entry, 4);
-        let repl = 0x2402_002au32.to_be_bytes().to_vec(); // addiu $v0, $zero, 42
-        let (repl, exp) = if orig == repl { (0x2402_002bu32.to_be_bytes().to_vec(), "0x2b") } else { (repl, "0x2a") };
+        let orig = read_va(&base, &[], entry, 12);
+        // addiu $v0, $zero, 42; jr $ra; nop
+        let mut repl = Vec::with_capacity(12);
+        repl.extend_from_slice(&0x2402_002au32.to_be_bytes());
+        repl.extend_from_slice(&0x03e0_0008u32.to_be_bytes());
+        repl.extend_from_slice(&0x0000_0000u32.to_be_bytes());
+        let (repl, exp) = if orig == repl {
+            let mut alt = Vec::with_capacity(12);
+            alt.extend_from_slice(&0x2402_002bu32.to_be_bytes());
+            alt.extend_from_slice(&0x03e0_0008u32.to_be_bytes());
+            alt.extend_from_slice(&0x0000_0000u32.to_be_bytes());
+            (alt, "0x2b")
+        } else {
+            (repl, "0x2a")
+        };
         let pfile = dir.join("sm64.json");
         let ps = PatchSet::from_edits(vec![
             PatchEdit::new(entry, orig, repl, None).expect("edit"),
@@ -443,6 +455,10 @@ fn real_binary_patch_matrix_env_gated() {
         let ins = cli(&["inspect", "--n64", pstr(&n64_p), "--patch", pstr(&pfile), "--entry", &format!("{entry:#x}"), "--format", "pseudo"]);
         assert!(ins.status.success(), "{}", String::from_utf8_lossy(&ins.stderr));
         assert!(String::from_utf8_lossy(&ins.stdout).contains(exp), "{}", String::from_utf8_lossy(&ins.stdout));
+        let ev = cli(&["eval", "--n64", pstr(&n64_p), "--patch", pstr(&pfile), "--entry", &format!("{entry:#x}"), "--max-steps", "8", "--format", "json"]);
+        assert!(ev.status.success(), "{}", String::from_utf8_lossy(&ev.stderr));
+        let ev_doc: Value = serde_json::from_slice(&ev.stdout).expect("sm64 eval json");
+        assert_eq!(ev_doc["final_regs"]["$v0"], exp, "{ev_doc}");
         assert_eq!(file_sha1(&n64_p), before, "SM64 ROM must stay byte-identical");
     }
 }
