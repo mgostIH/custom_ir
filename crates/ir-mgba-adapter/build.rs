@@ -108,20 +108,26 @@ fn find_mgba_build_dir() -> (Option<PathBuf>, Option<(PathBuf, bool)>) {
 }
 
 fn is_safe_bounded_watch_dir(dir: &std::path::Path) -> bool {
-    if !dir.is_dir() || dir.parent().is_none() {
+    if !dir.is_dir() {
         return false;
     }
-    if dir == std::path::Path::new("/tmp") {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    if canon_dir.parent().is_none() {
+        return false;
+    }
+    if fs::canonicalize("/tmp").is_ok_and(|tmp| canon_dir == tmp) {
         return false;
     }
     if let Some(home) = env::var_os("HOME").map(PathBuf::from)
-        && dir == home
+        && fs::canonicalize(home).is_ok_and(|h| canon_dir == h)
     {
         return false;
     }
     for var in ["CARGO_MANIFEST_DIR", "OUT_DIR"] {
         if let Some(val) = env::var_os(var)
-            && PathBuf::from(val).starts_with(dir)
+            && fs::canonicalize(val).is_ok_and(|p| p.starts_with(&canon_dir))
         {
             return false;
         }

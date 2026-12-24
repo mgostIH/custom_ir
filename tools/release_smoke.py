@@ -251,7 +251,11 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
         r'\}\s*',
         out_ir.strip(),
     )
-    if parsed.get('truncated') or exact_add is None or exact_add.group(1) == exact_add.group(2):
+    if (
+        parsed.get('truncated')
+        or exact_add is None
+        or len({exact_add.group(1), exact_add.group(2), exact_add.group(3)}) != 3
+    ):
         raise ValueError(f'unexpected opt_ir MCP output (expected exact simplified add of params): {parsed}')
     return {'tools_count': len(tools), 'opt_ir_ok': True}
 

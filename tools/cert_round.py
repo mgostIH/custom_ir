@@ -368,52 +368,13 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
     open_to_exhaustive = []
     corroborated_to_exhaustive = []
     ambiguous_siblings = []
+    residual_by_ok = {}
 
-    # Catch missing-source transitions at identical non-None blocks (e.g.
-    # Open(source=None, block=7) -> Exhaustive(source=[0,104], block=7)).
-    def by_block(sites):
-        mapped = {}
-        for (owner, block, kind, source), (state, targets, _details) in sites.items():
-            if block is not None:
-                mapped.setdefault((owner, block, kind), []).append((source, state, targets))
-        return mapped
-
-    old_blocks = by_block(before)
-    new_blocks = by_block(after)
-    for bkey in sorted(set(old_blocks) & set(new_blocks)):
-        old_srcs = {src for src, _s, _t in old_blocks[bkey]}
-        new_srcs = {src for src, _s, _t in new_blocks[bkey]}
-        if old_srcs != new_srcs and (None in old_srcs or None in new_srcs):
-            ambiguous_siblings.append({
-                'key': [list(bkey[0]), bkey[2], None],
-                'block': bkey[1],
-                'old_sources': [None if s is None else list(s) for s in sorted(old_srcs, key=lambda x: x or (-1, -1))],
-                'new_sources': [None if s is None else list(s) for s in sorted(new_srcs, key=lambda x: x or (-1, -1))],
-            })
-
-    # Also catch combined source recovery + block renumbering (e.g.
-    # Open(source=None, block=7) -> Exhaustive(source=[0,104], block=9)): if an
-    # unmatched source=None site and an unmatched source!=None site share (owner, kind),
-    # correspondence is ambiguous; fail closed rather than recording an addition.
-    unmatched_by_ok = {}
-    for (owner, block, kind, source), (state, targets, _details) in before.items():
-        if (owner, block, kind, source) not in after or after[(owner, block, kind, source)][:2] != (state, targets):
-            unmatched_by_ok.setdefault((owner, kind), ([], []))[0].append((block, source, state))
-    for (owner, block, kind, source), (state, targets, _details) in after.items():
-        if (owner, block, kind, source) not in before or before[(owner, block, kind, source)][:2] != (state, targets):
-            unmatched_by_ok.setdefault((owner, kind), ([], []))[1].append((block, source, state))
-    for (owner, kind), (u_old, u_new) in sorted(unmatched_by_ok.items()):
-        old_has_none = any(src is None for _b, src, _s in u_old)
-        old_has_src = any(src is not None for _b, src, _s in u_old)
-        new_has_none = any(src is None for _b, src, _s in u_new)
-        new_has_src = any(src is not None for _b, src, _s in u_new)
-        if (old_has_none and new_has_src) or (new_has_none and old_has_src):
-            ambiguous_siblings.append({
-                'key': [list(owner), kind, None],
-                'reason': 'ambiguous_source_transition',
-                'unmatched_old_count': len(u_old),
-                'unmatched_new_count': len(u_new),
-            })
+    def note_residual(owner, kind, source, *, is_old, count):
+        if count <= 0:
+            return
+        bucket = residual_by_ok.setdefault((owner, kind), [set(), set()])
+        bucket[0 if is_old else 1].add(source is None)
 
     for sem_key in sorted(set(old_groups) | set(new_groups), key=lambda k: (k[0], k[1], k[2] or (-1, -1))):
         old_list = old_groups.get(sem_key, [])
@@ -510,13 +471,24 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
             })
         else:
             for (s, _t), n in old_st.items():
+                note_residual(sem_key[0], sem_key[1], sem_key[2], is_old=True, count=n)
                 if s == 'exhaustive':
                     for _ in range(n):
                         lost_exhaustive.append({'key': list(sem_key), 'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list)})
             for (s, _t), n in new_st.items():
+                note_residual(sem_key[0], sem_key[1], sem_key[2], is_old=False, count=n)
                 if s == 'exhaustive':
                     for _ in range(n):
                         added_exhaustive.append({'key': list(sem_key), 'old_multiplicity': len(old_list), 'new_multiplicity': len(new_list)})
+
+    # Catch missing-source transitions (same block or renumbered block) ONLY across
+    # residual unmatched sites so legitimate pure block renumbering passes cleanly.
+    for (owner, kind), (old_none_flags, new_none_flags) in sorted(residual_by_ok.items()):
+        if (True in old_none_flags and False in new_none_flags) or (True in new_none_flags and False in old_none_flags):
+            ambiguous_siblings.append({
+                'key': [list(owner), kind, None],
+                'reason': 'ambiguous_source_transition',
+            })
 
     missing = old_returns - new_returns
     fewer = old_counts - new_counts

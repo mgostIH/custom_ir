@@ -487,6 +487,33 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertFalse(res_renum['hard_soundness_ok'])
             self.assertGreaterEqual(res_renum['ambiguous_siblings'], 1)
 
+            # Pure block renumbering of both an unsourced and a sourced unchanged site must pass.
+            def write_pair(path, b_none, b_src):
+                rows = [
+                    {'kind': 'header', 'version': INDEX_VERSION,
+                     'header': {'semantic_contract': {'sha1': 'ab' * 20, 'isa': 'x86'}}},
+                    {'kind': 'function', 'data': {
+                        'entry': [0, 100],
+                        'component': {'result': {'kind': 'complete', 'body': {'local': {'machine_returns': 0, 'machine_return_sites': []}, 'machine': {}}}, 'delegation_truncated': False},
+                        'joined': {'indirect_sites': [
+                            {'kind': 'computed_call', 'source': None, 'block': b_none, 'completeness': 'open', 'targets': []},
+                            {'kind': 'computed_call', 'source': [0, 104], 'block': b_src, 'completeness': 'exhaustive', 'targets': [[0, 200]]},
+                        ]},
+                    }},
+                    {'kind': 'end', 'functions': 1},
+                ]
+                with gzip.open(path, 'wt') as stream:
+                    for row in rows:
+                        print(json.dumps(row), file=stream)
+                return path
+
+            pair_old = write_pair(root / 'pair_old.index', 1, 2)
+            pair_new = write_pair(root / 'pair_new.index', 10, 20)
+            res_pair = expansion_diff(pair_old, pair_new)
+            self.assertTrue(res_pair['hard_soundness_ok'], res_pair)
+            self.assertEqual(res_pair['ambiguous_siblings'], 0)
+            self.assertEqual(res_pair['block_id_shifted_exhaustive'], 1)
+
             # Pre-R74 cache entries lacking audit fields must re-inventory rather than returning 0.
             rich = self.write_index(root / 'rich.index', [], unmodeled_here=True, unmodeled=True, mxcsr=2)
             digest = sha256(rich)
