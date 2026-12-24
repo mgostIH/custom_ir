@@ -610,9 +610,20 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
 
     // --- Round 72 Tier 1 additions (CPUID-gated per ISA family) ---
 
-    // Fences, prefetches, LAHF/SAHF, PUSHFQ/POPFQ, SCAS* (base x86-64)
-    for m in ["mfence", "lfence", "sfence", "lahf", "sahf"] {
+    // Fences, prefetches, PUSHFQ/POPFQ, SCAS* (base x86-64); LAHF/SAHF (CPUID.80000001H:ECX[0])
+    for m in ["mfence", "lfence", "sfence"] {
         ops.push(op_fam("base", m, "", 0));
+    }
+    let has_lahf_lm = {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        max_ext >= 0x8000_0001 && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1) != 0
+    };
+    if has_lahf_lm {
+        for m in ["lahf", "sahf"] {
+            ops.push(op_fam("lahf_lm", m, "", 0));
+        }
+    } else {
+        unavailable.push("lahf_lm");
     }
     for m in ["prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta"] {
         ops.push(op_fam("base", m, "byte ptr [r15]", 0));

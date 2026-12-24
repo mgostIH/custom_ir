@@ -787,4 +787,13 @@ fn self_contained_r72_sol_soundness_edge_cases() {
     let mut host = TinyHost::new();
     let exit = run_fn(&pref.function, &mut host).expect("eval prefetch with unseeded r8");
     assert!(matches!(exit, Exit::IndirectJump(_)));
+
+    // 5. `repne scasb` (F2 AE) with RCX = 0 and completely unseeded RAX, RDI, and DF
+    //    must reach fallthrough cleanly without reading RAX or DF!
+    let repne_scasb = lifter.lift(Window { address: addr, bytes: &[0xf2, 0xae] }).expect("lift repne scasb");
+    let mut host = TinyHost::new();
+    host.set_u64(RegId(1), 0); // RCX = 0 only; RAX, RDI, DF unseeded!
+    let exit = run_fn(&repne_scasb.function, &mut host).expect("eval zero-count repne scasb");
+    assert!(matches!(exit, Exit::IndirectJump(_)), "expected fallthrough: {exit:?}");
+    assert_eq!(host.regs[&RegId(1)].low_u64(), 0);
 }

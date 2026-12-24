@@ -3,8 +3,8 @@ use crate::{
     build::{Builder, Val, lit},
     scalar::integer,
     vector::{
-        VectorDesc, XMM_WIDTH, capture_binary, lane, lanes, per_128_lane, read_narrow_or_xmm,
-        read_src, upper, write_dst,
+        VectorDesc, XMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
+        read_narrow_or_xmm, read_src, upper, write_dst,
     },
 };
 use iced_x86::{Code, Instruction, OpKind};
@@ -161,13 +161,13 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         ToInt { .. } => fp(b, FpKind::ToInt { width: integer(i, 0)?, signed: true }, &[rhs, rm]),
         Convert(to) => fp(b, FpKind::Convert(to), &[rhs, rm]),
     };
-    let value = if let Some(dst) = dst {
+    if let Some(dst) = dst {
         let hi = upper(b, dst, value.width());
-        b.concat(hi, value)
+        let merged = b.concat(hi, value);
+        write_dst(b, i, VectorDesc::legacy128(false), merged)?;
     } else {
-        value
-    };
-    b.store(i, 0, value)?;
+        b.store(i, 0, value)?;
+    }
     let status = mxcsr_status(b, flags, denormal);
     update_mxcsr(b, mxcsr, status);
     Ok(true)
@@ -290,12 +290,12 @@ fn lift_horizontal_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> 
     let per_vec = 128 / w.bits();
     let pairs = per_vec / 2;
     let mut acc_status: Option<Val> = None;
-    let result = per_128_lane(b, desc, |b, _| {
+    let result = per_128_lane(b, desc, |b, chunk_off| {
         let mut out_lanes = Vec::with_capacity(usize::from(per_vec));
         for source in [dst, src] {
             for p in 0..pairs {
-                let lhs = lane(b, source, w, 2 * p);
-                let rhs = lane(b, source, w, 2 * p + 1);
+                let lhs = lane_in_chunk(b, source, chunk_off, w, 2 * p);
+                let rhs = lane_in_chunk(b, source, chunk_off, w, 2 * p + 1);
                 let denormal = Some(denormal_source(b, format, rhs, Some(lhs)));
                 let (val, flags) = b.fp(FpInst { kind, format, policy: SSE_POLICY }, &[lhs, rhs, rm]);
                 let st = mxcsr_status(b, flags, denormal);

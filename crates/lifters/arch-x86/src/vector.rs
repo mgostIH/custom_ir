@@ -78,6 +78,20 @@ impl VectorDesc {
     pub(crate) const fn admitted(self) -> bool {
         matches!(self.form, VectorForm::Legacy128) && matches!(self.upper_write, UpperWrite::Preserve)
     }
+
+    /// Normalized `(lhs, rhs)` operand indices for binary vector ops:
+    /// legacy 2-operand SSE reads `(op0, op1)`; 3-operand VEX reads `(op1, op2)`.
+    pub(crate) const fn binary_src_indices(self) -> (u32, u32) {
+        match self.form {
+            VectorForm::Legacy128 => (0, 1),
+            VectorForm::Vex128 | VectorForm::Vex256 => (1, 2),
+        }
+    }
+
+    /// Normalized source operand index for unary vector ops (`op1` in both Legacy and VEX).
+    pub(crate) const fn unary_src_index(self) -> u32 {
+        1
+    }
 }
 
 /// Read one architectural vector operand (register or a single memory load op).
@@ -115,22 +129,24 @@ pub(crate) fn read_narrow_or_xmm(b: &mut Builder, i: &Instruction, op_idx: u32, 
     }
 }
 
-/// Capture both operands of a 2-operand legacy SSE instruction before any write,
-/// preserving exact aliasing semantics when `op0 == op1` without double-reading.
+/// Capture both source operands of a binary vector instruction before any write,
+/// using `desc.binary_src_indices()` (`(0, 1)` for legacy SSE, `(1, 2)` for 3-op VEX)
+/// and preserving exact aliasing semantics when `lhs == rhs` without double-reading.
 pub(crate) fn capture_binary(b: &mut Builder, i: &Instruction, desc: VectorDesc) -> Result<(Val, Val), String> {
     if i.op0_kind() != OpKind::Register {
         return Err("capture_binary expects register destination operand 0".into());
     }
-    let dst = read_src(b, i, 0, VectorDesc { aligned_mem: false, ..desc })?;
-    let src = if i.op0_kind() == OpKind::Register
-        && i.op1_kind() == OpKind::Register
-        && i.op0_register() == i.op1_register()
+    let (lhs_idx, rhs_idx) = desc.binary_src_indices();
+    let lhs = read_src(b, i, lhs_idx, VectorDesc { aligned_mem: false, ..desc })?;
+    let rhs = if i.op_kind(lhs_idx) == OpKind::Register
+        && i.op_kind(rhs_idx) == OpKind::Register
+        && i.op_register(lhs_idx) == i.op_register(rhs_idx)
     {
-        dst
+        lhs
     } else {
-        read_src(b, i, 1, desc)?
+        read_src(b, i, rhs_idx, desc)?
     };
-    Ok((dst, src))
+    Ok((lhs, rhs))
 }
 
 /// Write a single vector destination (register or single architectural store op).
@@ -147,6 +163,20 @@ pub(crate) fn write_dst(b: &mut Builder, i: &Instruction, desc: VectorDesc, valu
 
 pub(crate) fn lane(b: &mut Builder, v: Val, w: Width, n: u16) -> Val {
     b.extract(v, w.bits() * n, w)
+}
+
+/// Extract lane `n` of width `w` within the 128-bit chunk starting at `chunk_bit_offset`.
+pub(crate) fn lane_in_chunk(b: &mut Builder, v: Val, chunk_bit_offset: u16, w: Width, n: u16) -> Val {
+    b.extract(v, chunk_bit_offset + w.bits() * n, w)
+}
+
+/// Extract the full 128-bit chunk starting at `chunk_bit_offset`.
+pub(crate) fn chunk_slice(b: &mut Builder, v: Val, chunk_bit_offset: u16) -> Val {
+    if v.width() == XMM_WIDTH && chunk_bit_offset == 0 {
+        v
+    } else {
+        b.extract(v, chunk_bit_offset, XMM_WIDTH)
+    }
 }
 
 pub(crate) fn lanes(b: &mut Builder, count: u16, mut each: impl FnMut(&mut Builder, u16) -> Val) -> Val {

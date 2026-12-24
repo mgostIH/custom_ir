@@ -151,7 +151,11 @@ fn moves(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             } else {
                 b.emit(Op::ZExt(XMM_WIDTH), XMM_WIDTH, &[src])
             };
-            b.store(i, 0, value)?;
+            if dst_xmm {
+                write_dst(b, i, VectorDesc::legacy128(false), value)?;
+            } else {
+                b.store(i, 0, value)?;
+            }
             Ok(true)
         }
         _ => Ok(false),

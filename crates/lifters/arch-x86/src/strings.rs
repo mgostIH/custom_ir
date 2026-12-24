@@ -109,17 +109,28 @@ fn lift_scas(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         OpKind::MemoryESRDI => (R::RDI, R::RCX, Width::B64),
         _ => return Ok(false),
     };
-    let df = b.read(DF, Width::B1);
     let size = u64::from(width.bits() / 8);
-    let delta = b.emit(Op::Select, address_width, &[
-        df,
-        lit(address_width, size.wrapping_neg()),
-        lit(address_width, size),
-    ]);
     let access = Access { width, endian: Endian::Little, align: 1 };
-    let acc = b.gpr(acc_reg)?;
 
-    let step_scas = |b: &mut Builder| -> Result<(crate::build::Val, crate::build::Val, crate::build::Val, crate::build::Val), String> {
+    // Read DF and the accumulator inside the step body so a zero-count REP/REPE/REPNE SCAS
+    // never depends on DF or RAX in partial-state evaluation.
+    let step_scas = |b: &mut Builder| -> Result<
+        (
+            crate::build::Val,
+            crate::build::Val,
+            crate::build::Val,
+            crate::build::Val,
+            crate::build::Val,
+        ),
+        String,
+    > {
+        let df = b.read(DF, Width::B1);
+        let delta = b.emit(Op::Select, address_width, &[
+            df,
+            lit(address_width, size.wrapping_neg()),
+            lit(address_width, size),
+        ]);
+        let acc = b.gpr(acc_reg)?;
         let dst = b.gpr(dst_reg)?;
         let addr = b.extend(dst, Width::B64, false);
         b.check_access(addr, width, GP);
@@ -128,10 +139,10 @@ fn lift_scas(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         let [diff, cf, of] = b.carry(true, acc, mem_val, lit(Width::B1, 0));
         let next_dst = b.bin(Binary::Add, dst, delta);
         b.store_register(dst_reg, next_dst)?;
-        Ok((mem_val, diff, cf, of))
+        Ok((acc, mem_val, diff, cf, of))
     };
 
-    let commit_flags = |b: &mut Builder, (mem_val, diff, cf, of)| {
+    let commit_flags = |b: &mut Builder, (acc, mem_val, diff, cf, of)| {
         b.write(CF, cf);
         b.write(OF, of);
         write_af(b, acc, mem_val, diff);
@@ -142,13 +153,13 @@ fn lift_scas(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         let repne = i.has_repne_prefix();
         let count = b.gpr(count_reg)?;
         // When count == 0, `repeat_while` skips the body and commit block completely,
-        // preserving RDI and all flags untouched. If a later iteration faults, prior
-        // iterations' RCX/RDI progress is retained while entry flags remain untouched,
-        // matching the Intel SDM rule for REP/REPE/REPNE SCAS.
+        // preserving RDI and all flags untouched without reading DF or RAX. If a later
+        // iteration faults, prior iterations' RCX/RDI progress is retained while entry
+        // flags remain untouched, matching the Intel SDM rule for REP/REPE/REPNE SCAS.
         b.repeat_while(
             count,
             |b, cur_count| {
-                let state @ (_, diff, _, _) = step_scas(b)?;
+                let state @ (_, _, diff, _, _) = step_scas(b)?;
                 let next_count = b.bin(Binary::Sub, cur_count, lit(address_width, 1));
                 b.store_register(count_reg, next_count)?;
                 let zf = b.bin(Binary::Eq, diff, lit(width, 0));
