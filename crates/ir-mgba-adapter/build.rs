@@ -83,9 +83,7 @@ fn parse_ninja_flags(build_ninja: &str) -> (Vec<String>, Vec<String>) {
 }
 
 fn default_mgba_build_dir() -> Option<PathBuf> {
-    let manifest = env::var_os("CARGO_MANIFEST_DIR")?;
-    let candidate = PathBuf::from(manifest).join("../../../Github/mgba/build");
-    candidate.is_dir().then_some(candidate)
+    default_mgba_candidate_dir().filter(|dir| dir.is_dir())
 }
 
 fn find_mgba_build_dir() -> (Option<PathBuf>, Option<PathBuf>) {

@@ -51,36 +51,60 @@ def extract_archive(archive: Path, dest: Path) -> Path:
     return entries[0]
 
 
-def verify_checksums(root: Path) -> None:
+def verify_checksums(root: Path, required_paths: set[str] | None = None) -> None:
     sums_path = root / 'SHA256SUMS'
     if not sums_path.is_file():
         raise ValueError('SHA256SUMS missing from extracted archive')
     lines = [line.strip() for line in sums_path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not lines:
         raise ValueError('SHA256SUMS is empty')
+    seen: set[str] = set()
     for line in lines:
         digest, rel = line.split(None, 1)
         rel = rel.lstrip('*')
-        target = root / rel
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or '..' in rel_path.parts or not rel_path.parts:
+            raise ValueError(f'unsafe SHA256SUMS path: {rel!r}')
+        target = root / rel_path
         if not target.is_file():
             raise ValueError(f'SHA256SUMS entry missing: {rel}')
         actual = sha256_file(target)
         if actual != digest:
             raise ValueError(f'SHA256 mismatch for {rel}: expected {digest}, got {actual}')
+        seen.add(rel_path.as_posix())
+    if required_paths is not None:
+        missing = sorted(required_paths - seen)
+        if missing:
+            raise ValueError(f'SHA256SUMS missing required entries: {missing}')
 
 
-def check_rpaths(root: Path, binaries: dict, *, allow_nonportable_rpath: bool = False) -> None:
+def check_rpaths(
+    root: Path,
+    binaries: dict,
+    env: dict[str, str],
+    *,
+    allow_nonportable_rpath: bool = False,
+) -> None:
     for name in binaries:
         path = root / 'bin' / name
         if not path.is_file():
             raise ValueError(f'manifest binary missing from archive: {name}')
-        proc = subprocess.run(['readelf', '-d', str(path)], capture_output=True, text=True, check=False)
+        proc = subprocess.run(['readelf', '-d', str(path)], env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ValueError(f'readelf -d failed on {path}: {proc.stderr.strip()}')
         tags = parse_dynamic_tags(proc.stdout)
         bad = find_forbidden_paths(tags)
         if bad and not allow_nonportable_rpath:
             raise ValueError(f'extracted binary {name} leaks workstation paths: {bad}')
+        ldd = subprocess.run(['ldd', str(path)], env=env, capture_output=True, text=True, check=False)
+        if ldd.returncode != 0:
+            raise ValueError(f'ldd failed on {path}: {ldd.stderr.strip()}')
+        if 'not found' in ldd.stdout:
+            raise ValueError(f'extracted binary {name} has unresolved libraries:\n{ldd.stdout}')
+        if not allow_nonportable_rpath:
+            for prefix in WORKSTATION_PREFIXES:
+                if prefix in ldd.stdout:
+                    raise ValueError(f'extracted binary {name} resolves library from {prefix}:\n{ldd.stdout}')
 
 
 def check_cli_and_fixtures(cli: Path, cwd: Path, env: dict[str, str], manifest: dict) -> str:
@@ -165,8 +189,9 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
         raise ValueError(f'opt_ir missing from MCP tools/list: {tools[:10]}')
     content = replies[2]['result']['content'][0]['text']
     parsed = json.loads(content)
-    if parsed.get('truncated') or 'add' not in parsed.get('output', ''):
-        raise ValueError(f'unexpected opt_ir MCP output: {parsed}')
+    out_ir = parsed.get('output', '')
+    if parsed.get('truncated') or 'add' not in out_ir or '0:bv64' in out_ir:
+        raise ValueError(f'unexpected opt_ir MCP output (expected simplified add without 0:bv64): {parsed}')
     return {'tools_count': len(tools), 'opt_ir_ok': True}
 
 
@@ -219,7 +244,17 @@ def _read_rsp_packet(conn: socket.socket) -> str | None:
         if not ch:
             return None
         if ch == b'#':
-            conn.recv(2)
+            ck_bytes = bytearray()
+            while len(ck_bytes) < 2:
+                more = conn.recv(2 - len(ck_bytes))
+                if not more:
+                    return None
+                ck_bytes.extend(more)
+            got_ck = int(ck_bytes.decode('ascii'), 16)
+            want_ck = sum(buf) & 0xff
+            if got_ck != want_ck:
+                conn.sendall(b'-')
+                return None
             conn.sendall(b'+')
             return buf.decode('ascii', errors='replace')
         buf.extend(ch)
@@ -256,7 +291,6 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
     regs = [0] * 16
     regs[5] = 5               # rdi
     regs[7] = 0x7fffffffe000  # rsp
-    rip = entry_va
     eflags = 0x202
     stack_mem = struct.pack('<Q', ret_addr) + b'\x00' * 56
     stack_base = 0x7fffffffe000
@@ -334,7 +368,7 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
                         conn.sendall(_rsp_packet(b'Text=0;Data=0;Bss=0'))
                     else:
                         conn.sendall(_rsp_packet(b''))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             errors.append(str(exc))
         finally:
             srv.close()
@@ -359,7 +393,10 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
         t.join(timeout=5.0)
     if proc.returncode != 0:
         raise ValueError(f'ir-gdb-adapter mock RSP smoke failed ({proc.returncode}): {proc.stderr or proc.stdout} (srv={errors})')
-    return {'status': 'passed', 'entry': hex(entry_va)}
+    report = json.loads(proc.stdout)
+    if report.get('mode') != 'return_boundary_only' or report.get('status') != 'Returned':
+        raise ValueError(f'unexpected gdb diff-exec report: {json.dumps(report)[:400]}')
+    return {'status': report['status'], 'mode': report['mode'], 'entry': hex(entry_va)}
 
 
 def check_mgba_adapter(root: Path, env: dict[str, str], manifest: dict, *, expect_live: bool) -> dict:
@@ -380,8 +417,10 @@ def check_mgba_adapter(root: Path, env: dict[str, str], manifest: dict, *, expec
         return {'status': 'stub_honest'}
     if status == 'live_nonportable':
         raise ValueError('ir-mgba-adapter links libmgba with nonportable workstation RPATH')
-    # Live: verify ldd resolves all libraries without workstation prefixes.
+    # Live: verify libmgba is actually linked and ldd resolves without workstation prefixes.
     ldd = subprocess.run(['ldd', str(binary)], env=env, capture_output=True, text=True, check=True)
+    if 'libmgba' not in ldd.stdout:
+        raise ValueError(f'manifest labels ir-mgba-adapter as live, but ldd shows no libmgba:\n{ldd.stdout}')
     if 'not found' in ldd.stdout:
         raise ValueError(f'live ir-mgba-adapter has unresolved libraries:\n{ldd.stdout}')
     for prefix in WORKSTATION_PREFIXES:
@@ -404,7 +443,9 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
         root = extract_archive(archive, extract_dir)
         verify_checksums(root)
         manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
-        check_rpaths(root, manifest['binaries'], allow_nonportable_rpath=allow_nonportable_rpath)
+        required = {'MANIFEST.json', *(f'bin/{name}' for name in manifest['binaries'])}
+        verify_checksums(root, required_paths=required)
+        check_rpaths(root, manifest['binaries'], env, allow_nonportable_rpath=allow_nonportable_rpath)
 
         cli = root / 'bin' / 'custom-ir'
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)

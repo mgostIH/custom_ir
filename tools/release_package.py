@@ -263,6 +263,8 @@ def package_release(args: argparse.Namespace) -> dict:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_name = args.archive_name or 'custom-ir-alpha-linux-x86_64.tar.gz'
+    if '/' in archive_name or '\\' in archive_name or '..' in Path(archive_name).parts or archive_name in ('.', '..'):
+        raise ValueError(f'--archive-name must be a single filename without path separators: {archive_name!r}')
     root_prefix = archive_name.removesuffix('.tar.gz').removesuffix('.tgz')
     archive_path = out_dir / archive_name
     write_deterministic_tar_gz(archive_path, root_prefix, files)

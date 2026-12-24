@@ -34,9 +34,6 @@ jobs:
           ref: ${{ steps.solver.outputs.rev }}
           path: sat_solver
       - run: sh custom_ir/tools/check_solver_pin.sh
-      - name: Policy check
-        working-directory: custom_ir
-        run: python3 tools/check_workspace_policy.py
       - name: Install pinned Rust toolchain
         working-directory: custom_ir
         run: rustup toolchain install
@@ -46,6 +43,9 @@ jobs:
       - name: Fetch locked dependencies
         working-directory: custom_ir
         run: cargo fetch --locked
+      - name: Policy check
+        working-directory: custom_ir
+        run: python3 tools/check_workspace_policy.py
       - name: Build portable release binaries (explicit MGBA_BUILD_DIR="" opt-out)
         working-directory: custom_ir
         env:
@@ -62,6 +62,7 @@ jobs:
         working-directory: custom_ir
         run: |
           tag="${GITHUB_REF_NAME:-alpha}"
+          tag="${tag//\//-}"
           python3 tools/release_package.py \
             --bin-dir target/release \
             --out-dir dist \
@@ -70,6 +71,7 @@ jobs:
         working-directory: custom_ir
         run: |
           tag="${GITHUB_REF_NAME:-alpha}"
+          tag="${tag//\//-}"
           python3 tools/release_smoke.py \
             --archive "dist/custom-ir-${tag}-linux-x86_64.tar.gz"
       - name: Upload verified release artifacts

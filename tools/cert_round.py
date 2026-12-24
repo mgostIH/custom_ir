@@ -343,8 +343,10 @@ def expansion_diff(baseline, candidate, baseline_version=None, candidate_version
     old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, want_base)
     new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, want_cand)
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
-    non_x86 = require_byte_parity or (old.get('isa') not in (None, 'x86'))
+    non_x86 = require_byte_parity or old.get('isa') != 'x86' or new.get('isa') != 'x86'
     issues = []
+    if old.get('isa') != new.get('isa'):
+        issues.append(f"{target_name or candidate}: ISA changed {old.get('isa')!r} -> {new.get('isa')!r}")
     if non_x86:
         issues.append(f'{target_name or candidate}: non-x86 target changed SHA-256 ({baseline_sha[:12]} -> {candidate_sha[:12]})')
 
@@ -903,9 +905,9 @@ def certify(args):
         raise
     if args.audit_lifter_expansion and summary['expansion_issues']:
         summary.update(status='failed', error='lifter-expansion audit failed hard soundness gates; candidate cache NOT saved')
+        save(out, summary)
         if args.baseline_cache and cached_baseline is None:
             write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
-        save(out, summary)
         raise ValueError(summary['error'])
     if args.baseline_cache and cached_baseline is None:
         write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
