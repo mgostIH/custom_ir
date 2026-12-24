@@ -1,6 +1,7 @@
 use crate::{
-    DF, GP,
+    CF, DF, GP, OF,
     build::{Builder, lit},
+    scalar::{write_af, write_szp},
 };
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register as R};
 use ir_core::ast::*;
@@ -20,6 +21,9 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             return Ok(true);
         }
         _ => {}
+    }
+    if lift_scas(b, i)? {
+        return Ok(true);
     }
     let (width, movs, acc) = match i.code() {
         Code::Movsb_m8_m8 => (Width::B8, true, R::AL),
@@ -84,6 +88,67 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         })?;
     } else {
         iteration(b)?;
+    }
+    Ok(true)
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "exact iced_x86::Code allowlist for SCAS string scan instructions"
+)]
+fn lift_scas(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+    let (width, acc_reg) = match i.code() {
+        Code::Scasb_AL_m8 => (Width::B8, R::AL),
+        Code::Scasw_AX_m16 => (Width::B16, R::AX),
+        Code::Scasd_EAX_m32 => (Width::B32, R::EAX),
+        Code::Scasq_RAX_m64 => (Width::B64, R::RAX),
+        _ => return Ok(false),
+    };
+    let (dst_reg, count_reg, address_width) = match i.op1_kind() {
+        OpKind::MemoryESEDI => (R::EDI, R::ECX, Width::B32),
+        OpKind::MemoryESRDI => (R::RDI, R::RCX, Width::B64),
+        _ => return Ok(false),
+    };
+    let df = b.read(DF, Width::B1);
+    let size = u64::from(width.bits() / 8);
+    let delta = b.emit(Op::Select, address_width, &[
+        df,
+        lit(address_width, size.wrapping_neg()),
+        lit(address_width, size),
+    ]);
+    let access = Access { width, endian: Endian::Little, align: 1 };
+    let acc = b.gpr(acc_reg)?;
+
+    let iteration = |b: &mut Builder| -> Result<crate::build::Val, String> {
+        let dst = b.gpr(dst_reg)?;
+        let addr = b.extend(dst, Width::B64, false);
+        b.check_access(addr, width, GP);
+        let mem_val = b.emit(Op::ReadMem(access), width, &[addr]);
+        // A faulting memory read leaves RDI, RCX, and all flags uncommitted.
+        let [diff, cf, of] = b.carry(true, acc, mem_val, lit(Width::B1, 0));
+        let next_dst = b.bin(Binary::Add, dst, delta);
+        b.store_register(dst_reg, next_dst)?;
+        b.write(CF, cf);
+        b.write(OF, of);
+        write_af(b, acc, mem_val, diff);
+        write_szp(b, diff);
+        Ok(b.bin(Binary::Eq, diff, lit(width, 0)))
+    };
+
+    if i.has_repe_prefix() || i.has_repne_prefix() {
+        let repne = i.has_repne_prefix();
+        let count = b.gpr(count_reg)?;
+        // When count == 0, `repeat_while` skips the body completely, preserving
+        // all flags and RDI untouched.
+        b.repeat_while(count, |b, cur_count| {
+            let zf = iteration(b)?;
+            let next_count = b.bin(Binary::Sub, cur_count, lit(address_width, 1));
+            b.store_register(count_reg, next_count)?;
+            let keep_going = if repne { b.un(Unary::Not, zf) } else { zf };
+            Ok((next_count, keep_going))
+        })?;
+    } else {
+        let _ = iteration(b)?;
     }
     Ok(true)
 }

@@ -2,7 +2,7 @@ use crate::{
     AF, CF, OF, PF, SF, UNDEFINED_FLAGS, ZF,
     build::{Builder, Val, lit, width_of},
 };
-use iced_x86::{ConditionCode as CC, Instruction, Mnemonic as M, OpKind};
+use iced_x86::{Code, ConditionCode as CC, Instruction, Mnemonic as M, OpKind, Register as R};
 use ir_core::ast::*;
 
 pub(super) fn integer(i: &Instruction, n: u32) -> Result<Width, String> {
@@ -207,6 +207,45 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         b.terminate(crate::UD);
     } else if m == M::Hlt {
         b.terminate(crate::GP);
+    } else if matches!(i.code(), Code::Mfence | Code::Lfence | Code::Sfence) {
+        b.barrier(BarrierReason::Fence);
+    } else if matches!(
+        i.code(),
+        Code::Prefetcht0_m8
+            | Code::Prefetcht1_m8
+            | Code::Prefetcht2_m8
+            | Code::Prefetchnta_m8
+            | Code::Prefetchw_m8
+            | Code::Prefetchwt1_m8
+    ) {
+        // Architectural prefetch hints never fault (even on non-canonical or unmapped addresses).
+        let _ = b.address(i)?;
+    } else if i.code() == Code::Lahf {
+        let cf = b.read(CF, Width::B1);
+        let pf = b.read(PF, Width::B1);
+        let af = b.read(AF, Width::B1);
+        let zf = b.read(ZF, Width::B1);
+        let sf = b.read(SF, Width::B1);
+        let lo2 = b.concat(lit(Width::B1, 1), cf);
+        let mid_lo = b.concat(lit(Width::B1, 0), pf);
+        let lo4 = b.concat(mid_lo, lo2);
+        let hi2 = b.concat(lit(Width::B1, 0), af);
+        let mid_hi = b.concat(sf, zf);
+        let hi4 = b.concat(mid_hi, hi2);
+        let ah = b.concat(hi4, lo4);
+        b.store_register(R::AH, ah)?;
+    } else if i.code() == Code::Sahf {
+        let ah = b.gpr(R::AH)?;
+        let cf = b.extract(ah, 0, Width::B1);
+        let pf = b.extract(ah, 2, Width::B1);
+        let af = b.extract(ah, 4, Width::B1);
+        let zf = b.extract(ah, 6, Width::B1);
+        let sf = b.extract(ah, 7, Width::B1);
+        b.write(CF, cf);
+        b.write(PF, pf);
+        b.write(AF, af);
+        b.write(ZF, zf);
+        b.write(SF, sf);
     } else if !matches!(m, M::Nop | M::Endbr64 | M::Pause) {
         return Ok(false);
     }

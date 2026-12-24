@@ -1,6 +1,6 @@
 //! Near stack transfers in flat long mode (no CET shadow stack or segment changes).
 use crate::build::{Builder, Val, lit};
-use crate::{RSP, SS};
+use crate::{AF, CF, DF, OF, PF, RSP, SF, SS, ZF};
 use iced_x86::{Code, Instruction, OpKind, Register};
 use ir_core::ast::*;
 
@@ -84,6 +84,40 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
                 b.write(RSP, next);
             }
             b.store(i, 0, value)?;
+        }
+    } else if code == Code::Pushfq {
+        // User-mode Linux RFLAGS: bit 1 (reserved) = 1, bit 9 (IF) = 1,
+        // plus the seven modeled status/direction flags.
+        let mut rflags = lit(Width::B64, 0x0202);
+        for (flag, bit) in [
+            (CF, 0u64),
+            (PF, 2),
+            (AF, 4),
+            (ZF, 6),
+            (SF, 7),
+            (DF, 10),
+            (OF, 11),
+        ] {
+            let v = b.read(flag, Width::B1);
+            let shifted = b.emit(Op::Select, Width::B64, &[v, lit(Width::B64, 1u64 << bit), lit(Width::B64, 0)]);
+            rflags = b.bin(Binary::Or, rflags, shifted);
+        }
+        push(b, rflags, None);
+    } else if code == Code::Popfq {
+        let (rflags, next) = pop(b, Width::B64, 0);
+        // Commit RSP and user-modifiable status/direction flags (ignoring privileged/reserved bits).
+        b.write(RSP, next);
+        for (flag, bit) in [
+            (CF, 0u16),
+            (PF, 2),
+            (AF, 4),
+            (ZF, 6),
+            (SF, 7),
+            (DF, 10),
+            (OF, 11),
+        ] {
+            let v = b.extract(rflags, bit, Width::B1);
+            b.write(flag, v);
         }
     } else if code == Code::Leaveq {
         let frame = b.gpr(Register::RBP)?;

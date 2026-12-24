@@ -98,11 +98,17 @@ enum Input {
     FpConvert(FpFormat),
     FpFromInt,
     PackedConvert { format: Option<FpFormat>, lanes: usize, at: usize },
+    PackedFp { format: FpFormat, unary: bool, same: bool },
     String { size: u64, movs: bool, repeat: bool, addr32: bool, fs: bool },
+    Scas { size: u64, repeat: bool, repne: bool, addr32: bool },
     Segment { addr32: bool },
+    StackFlags { pop: bool },
+    Cmpxchg16b,
+    BmiIndex,
 }
 
 struct Op {
+    family: &'static str,
     asm: String,
     undefined: u64,
     memory: bool,
@@ -111,7 +117,12 @@ struct Op {
 }
 
 fn op(mnemonic: &str, operands: &str, undefined: u64) -> Op {
+    op_fam("base", mnemonic, operands, undefined)
+}
+
+fn op_fam(family: &'static str, mnemonic: &str, operands: &str, undefined: u64) -> Op {
     Op {
+        family,
         asm: format!("{mnemonic} {operands}"),
         undefined,
         memory: operands.contains('['),
@@ -592,10 +603,353 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
         for (src, at) in [("xmm1", XMM + 16), ("xmm15", XMM + 15 * 16), (mem, at)] {
             ops.push(Op {
                 input: Input::PackedConvert { format, lanes, at },
-                ..op(m, &format!("xmm15, {src}"), 0)
+                ..op_fam("sse2", m, &format!("xmm15, {src}"), 0)
             });
         }
     }
+
+    // --- Round 72 Tier 1 additions (CPUID-gated per ISA family) ---
+
+    // Fences, prefetches, LAHF/SAHF, PUSHFQ/POPFQ, SCAS* (base x86-64)
+    for m in ["mfence", "lfence", "sfence", "lahf", "sahf"] {
+        ops.push(op_fam("base", m, "", 0));
+    }
+    for m in ["prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta"] {
+        ops.push(op_fam("base", m, "byte ptr [r15]", 0));
+    }
+    ops.push(Op {
+        memory: true,
+        input: Input::StackFlags { pop: false },
+        ..op_fam("base", "pushfq", "", 0)
+    });
+    ops.push(Op {
+        memory: true,
+        input: Input::StackFlags { pop: true },
+        ..op_fam("base", "popfq", "", 0)
+    });
+    for (suffix, size) in [("b", 1u64), ("w", 2), ("d", 4), ("q", 8)] {
+        for (prefix, repeat, repne, addr32) in [
+            ("", false, false, false),
+            ("repe ", true, false, false),
+            ("repne ", true, true, false),
+            ("addr32 repne ", true, true, true),
+        ] {
+            ops.push(Op {
+                memory: true,
+                input: Input::Scas { size, repeat, repne, addr32 },
+                ..op_fam("base", &format!("{prefix}scas{suffix}"), "", 0)
+            });
+        }
+    }
+
+    // CMPXCHG16B (cx16)
+    if std::is_x86_feature_detected!("cmpxchg16b") {
+        for m in ["cmpxchg16b", "lock cmpxchg16b"] {
+            ops.push(Op {
+                memory: true,
+                input: Input::Cmpxchg16b,
+                ..op_fam("cx16", m, "xmmword ptr [r15]", 0)
+            });
+        }
+    } else {
+        unavailable.push("cx16");
+    }
+
+    // Baseline SSE2 completion: packed FP, scalar/packed CMP*, CVT*2SI/DQ, packed int mul/sad, movnt*
+    for (format, suffix) in [(FpFormat::F32, "ps"), (FpFormat::F64, "pd")] {
+        for m in ["add", "sub", "mul", "div", "sqrt", "min", "max"] {
+            for (dst, src, same) in [
+                ("xmm0", "xmm1", false),
+                ("xmm15", "xmm15", true),
+                ("xmm0", "xmmword ptr [r15]", false),
+            ] {
+                ops.push(Op {
+                    input: Input::PackedFp { format, unary: m == "sqrt", same },
+                    ..op_fam("sse2", &format!("{m}{suffix}"), &format!("{dst}, {src}"), 0)
+                });
+            }
+        }
+        for pred in 0..8u8 {
+            for (dst, src, same) in [
+                ("xmm0", "xmm1", false),
+                ("xmm15", "xmm15", true),
+                ("xmm0", "xmmword ptr [r15]", false),
+            ] {
+                ops.push(Op {
+                    input: Input::PackedFp { format, unary: false, same },
+                    ..op_fam("sse2", &format!("cmp{suffix}"), &format!("{dst}, {src}, {pred}"), 0)
+                });
+            }
+        }
+    }
+    for (format, suffix, mem) in [
+        (FpFormat::F32, "ss", "dword ptr [r15]"),
+        (FpFormat::F64, "sd", "qword ptr [r15]"),
+    ] {
+        for pred in 0..8u8 {
+            ops.push(Op {
+                input: Input::Fp { format, unary: false, same: false },
+                ..op_fam("sse2", &format!("cmp{suffix}"), &format!("xmm0, xmm1, {pred}"), 0)
+            });
+            ops.push(Op {
+                input: Input::Fp { format, unary: false, same: false },
+                ..op_fam("sse2", &format!("cmp{suffix}"), &format!("xmm0, {mem}, {pred}"), 0)
+            });
+        }
+        for gpr in ["eax", "rax"] {
+            for src in ["xmm1", mem] {
+                ops.push(Op {
+                    input: Input::FpConvert(format),
+                    ..op_fam("sse2", &format!("cvt{suffix}2si"), &format!("{gpr}, {src}"), 0)
+                });
+            }
+        }
+    }
+    for (m, format, lanes) in [
+        ("cvttps2dq", FpFormat::F32, 4),
+        ("cvtps2dq", FpFormat::F32, 4),
+        ("cvttpd2dq", FpFormat::F64, 2),
+        ("cvtpd2dq", FpFormat::F64, 2),
+    ] {
+        for (src, at) in [("xmm1", XMM + 16), ("xmm15", XMM + 15 * 16), ("xmmword ptr [r15]", MEM)] {
+            ops.push(Op {
+                input: Input::PackedConvert { format: Some(format), lanes, at },
+                ..op_fam("sse2", m, &format!("xmm15, {src}"), 0)
+            });
+        }
+    }
+    for m in ["pmullw", "pmulhw", "pmulhuw", "pmaddwd", "psadbw"] {
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(op_fam("sse2", m, &format!("xmm15, {src}"), 0));
+        }
+    }
+    for m in ["movntdq", "movntps", "movntpd"] {
+        ops.push(op_fam("sse2", m, "xmmword ptr [r15], xmm1", 0));
+    }
+    ops.push(op_fam("sse2", "movnti", "dword ptr [r15+1], r9d", 0));
+    ops.push(op_fam("sse2", "movnti", "qword ptr [r15+1], r9", 0));
+
+    // SSE3
+    if std::is_x86_feature_detected!("sse3") {
+        ops.push(op_fam("sse3", "lddqu", "xmm15, xmmword ptr [r15+1]", 0));
+        for src in ["xmm1", "xmm15", "qword ptr [r15+1]"] {
+            ops.push(op_fam("sse3", "movddup", &format!("xmm15, {src}"), 0));
+        }
+        for m in ["movshdup", "movsldup"] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(op_fam("sse3", m, &format!("xmm15, {src}"), 0));
+            }
+        }
+        for (m, format) in [
+            ("haddps", FpFormat::F32),
+            ("hsubps", FpFormat::F32),
+            ("haddpd", FpFormat::F64),
+            ("hsubpd", FpFormat::F64),
+        ] {
+            for (src, same) in [("xmm1", false), ("xmm15", true), ("xmmword ptr [r15]", false)] {
+                ops.push(Op {
+                    input: Input::PackedFp { format, unary: false, same },
+                    ..op_fam("sse3", m, &format!("xmm0, {src}"), 0)
+                });
+            }
+        }
+    } else {
+        unavailable.push("sse3");
+    }
+
+    // SSSE3
+    if std::is_x86_feature_detected!("ssse3") {
+        for m in [
+            "pshufb", "pabsb", "pabsw", "pabsd", "psignb", "psignw", "psignd",
+            "pmulhrsw", "phaddw", "phaddd", "phsubw", "phsubd",
+        ] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(op_fam("ssse3", m, &format!("xmm15, {src}"), 0));
+            }
+        }
+        for imm in [0u8, 1, 5, 15, 16, 17, 31, 32, 255] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(op_fam("ssse3", "palignr", &format!("xmm15, {src}, {imm}"), 0));
+            }
+        }
+    } else {
+        unavailable.push("ssse3");
+    }
+
+    // SSE4.1
+    if std::is_x86_feature_detected!("sse4.1") {
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(op_fam("sse4_1", "ptest", &format!("xmm15, {src}"), 0));
+        }
+        for (m, mem) in [
+            ("pmovzxbw", "qword ptr [r15+1]"),
+            ("pmovzxbd", "dword ptr [r15+1]"),
+            ("pmovzxbq", "word ptr [r15+1]"),
+            ("pmovzxwd", "qword ptr [r15+1]"),
+            ("pmovzxwq", "dword ptr [r15+1]"),
+            ("pmovzxdq", "qword ptr [r15+1]"),
+            ("pmovsxbw", "qword ptr [r15+1]"),
+            ("pmovsxbd", "dword ptr [r15+1]"),
+            ("pmovsxbq", "word ptr [r15+1]"),
+            ("pmovsxwd", "qword ptr [r15+1]"),
+            ("pmovsxwq", "dword ptr [r15+1]"),
+            ("pmovsxdq", "qword ptr [r15+1]"),
+        ] {
+            for src in ["xmm1", "xmm15", mem] {
+                ops.push(op_fam("sse4_1", m, &format!("xmm15, {src}"), 0));
+            }
+        }
+        for m in [
+            "pmulld", "pmuldq", "pminsb", "pminsd", "pminuw", "pminud",
+            "pmaxsb", "pmaxsd", "pmaxuw", "pmaxud", "pcmpeqq", "packusdw",
+        ] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(Op {
+                    input: if m == "packusdw" { Input::Pack(32) } else { Input::Random },
+                    ..op_fam("sse4_1", m, &format!("xmm15, {src}"), 0)
+                });
+            }
+        }
+        for m in ["pblendvb", "blendvps", "blendvpd"] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(op_fam("sse4_1", m, &format!("xmm15, {src}, xmm0"), 0));
+            }
+        }
+        for imm in [0u8, 0x05, 0x0a, 0x55, 0xff] {
+            for src in ["xmm1", "xmmword ptr [r15]"] {
+                ops.push(op_fam("sse4_1", "pblendw", &format!("xmm15, {src}, {imm}"), 0));
+            }
+        }
+        for imm in [0u8, 0x5, 0xa, 0xf] {
+            ops.push(op_fam("sse4_1", "blendps", &format!("xmm15, xmm1, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "blendps", &format!("xmm15, xmmword ptr [r15], {imm}"), 0));
+        }
+        for imm in [0u8, 1, 2, 3] {
+            ops.push(op_fam("sse4_1", "blendpd", &format!("xmm15, xmm1, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "blendpd", &format!("xmm15, xmmword ptr [r15], {imm}"), 0));
+        }
+        for imm in [0u8, 7, 15, 255] {
+            ops.push(op_fam("sse4_1", "pinsrb", &format!("xmm15, r9d, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pinsrb", &format!("xmm15, byte ptr [r15+1], {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrb", &format!("r9d, xmm15, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrb", &format!("byte ptr [r15+1], xmm15, {imm}"), 0));
+        }
+        for imm in [0u8, 1, 3, 255] {
+            ops.push(op_fam("sse4_1", "pinsrd", &format!("xmm15, r9d, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pinsrd", &format!("xmm15, dword ptr [r15+1], {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrd", &format!("r9d, xmm15, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrd", &format!("dword ptr [r15+1], xmm15, {imm}"), 0));
+        }
+        for imm in [0u8, 1, 255] {
+            ops.push(op_fam("sse4_1", "pinsrq", &format!("xmm15, r9, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pinsrq", &format!("xmm15, qword ptr [r15+1], {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrq", &format!("r9, xmm15, {imm}"), 0));
+            ops.push(op_fam("sse4_1", "pextrq", &format!("qword ptr [r15+1], xmm15, {imm}"), 0));
+        }
+        for imm in [0u8, 1, 2, 3, 4, 8, 9, 10, 11, 12] {
+            for (m, format, scalar, mem) in [
+                ("roundss", FpFormat::F32, true, "dword ptr [r15]"),
+                ("roundsd", FpFormat::F64, true, "qword ptr [r15]"),
+                ("roundps", FpFormat::F32, false, "xmmword ptr [r15]"),
+                ("roundpd", FpFormat::F64, false, "xmmword ptr [r15]"),
+            ] {
+                for src in ["xmm1", mem] {
+                    ops.push(Op {
+                        input: if scalar {
+                            Input::FpConvert(format)
+                        } else {
+                            Input::PackedFp { format, unary: true, same: false }
+                        },
+                        ..op_fam("sse4_1", m, &format!("xmm0, {src}, {imm}"), 0)
+                    });
+                }
+            }
+        }
+    } else {
+        unavailable.push("sse4_1");
+    }
+
+    // SSE4.2
+    if std::is_x86_feature_detected!("sse4.2") {
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(op_fam("sse4_2", "pcmpgtq", &format!("xmm15, {src}"), 0));
+        }
+        for operands in [
+            "eax, bl",
+            "eax, byte ptr [r15+1]",
+            "rax, bl",
+            "rax, byte ptr [r15+1]",
+            "eax, bx",
+            "eax, word ptr [r15+1]",
+            "eax, ebx",
+            "eax, dword ptr [r15+1]",
+            "rax, rbx",
+            "rax, qword ptr [r15+1]",
+        ] {
+            ops.push(op_fam("sse4_2", "crc32", operands, 0));
+        }
+    } else {
+        unavailable.push("sse4_2");
+    }
+
+    // BMI1 (VEX GPR-only)
+    if std::is_x86_feature_detected!("bmi1") {
+        for (dst, s1, s2, mem) in [
+            ("eax", "ebx", "ecx", "dword ptr [r15+1]"),
+            ("rax", "rbx", "rcx", "qword ptr [r15+1]"),
+        ] {
+            for src in [s2, mem] {
+                ops.push(op_fam("bmi1", "andn", &format!("{dst}, {s1}, {src}"), P | A));
+            }
+            for src in [s1, mem] {
+                ops.push(Op {
+                    input: Input::BmiIndex,
+                    ..op_fam("bmi1", "bextr", &format!("{dst}, {src}, {s2}"), P | A | S)
+                });
+                for m in ["blsi", "blsmsk", "blsr"] {
+                    ops.push(Op {
+                        input: Input::Scan(if dst == "rax" { 64 } else { 32 }),
+                        ..op_fam("bmi1", m, &format!("{dst}, {src}"), P | A)
+                    });
+                }
+            }
+        }
+    } else {
+        unavailable.push("bmi1");
+    }
+
+    // BMI2 (VEX GPR-only)
+    if std::is_x86_feature_detected!("bmi2") {
+        for (dst, d2, s1, s2, mem) in [
+            ("eax", "r9d", "ebx", "ecx", "dword ptr [r15+1]"),
+            ("rax", "r9", "rbx", "rcx", "qword ptr [r15+1]"),
+        ] {
+            for src in [s1, mem] {
+                ops.push(Op {
+                    input: Input::BmiIndex,
+                    ..op_fam("bmi2", "bzhi", &format!("{dst}, {src}, {s2}"), P | A)
+                });
+                ops.push(op_fam("bmi2", "mulx", &format!("{dst}, {d2}, {src}"), 0));
+                ops.push(op_fam("bmi2", "mulx", &format!("{dst}, {dst}, {src}"), 0));
+                for imm in [0u8, 1, 13, 31, 32, 63, 255] {
+                    ops.push(op_fam("bmi2", "rorx", &format!("{dst}, {src}, {imm}"), 0));
+                }
+                for m in ["shlx", "shrx", "sarx"] {
+                    ops.push(Op {
+                        input: Input::BmiIndex,
+                        ..op_fam("bmi2", m, &format!("{dst}, {src}, {s2}"), 0)
+                    });
+                }
+            }
+            for src in [s2, mem] {
+                ops.push(op_fam("bmi2", "pdep", &format!("{dst}, {s1}, {src}"), 0));
+                ops.push(op_fam("bmi2", "pext", &format!("{dst}, {s1}, {src}"), 0));
+            }
+        }
+    } else {
+        unavailable.push("bmi2");
+    }
+
     (ops, unavailable)
 }
 
@@ -886,6 +1240,82 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
                 put(bytes, 8, high | count);
             }
         }
+        Input::PackedFp { format, unary, same } => {
+            let values = fp_values(format);
+            let lane_count = 128 / usize::from(format.width().bits());
+            let lane_bytes = usize::from(format.width().bits() / 8);
+            let row = n / 4;
+            if row < values.len() {
+                for l in 0..lane_count {
+                    let a = values[(row + l * 5) % values.len()];
+                    let b_val = values[(row * 3 + l * 7 + 1) % values.len()];
+                    if same {
+                        fp_put(bytes, XMM + 15 * 16 + l * lane_bytes, format, a);
+                    } else {
+                        if !unary {
+                            fp_put(bytes, XMM + l * lane_bytes, format, a);
+                        }
+                        fp_put(
+                            bytes,
+                            (if op.memory { MEM } else { XMM + 16 }) + l * lane_bytes,
+                            format,
+                            b_val,
+                        );
+                    }
+                }
+            }
+            if row < values.len() || n % 8 < 4 {
+                put(bytes, CSR, word(bytes, CSR) & !0x3f);
+            }
+        }
+        Input::Scas { size, repeat, repne, addr32 } => {
+            let count = if repeat { (n as u64) % 5 } else { 1 };
+            let backward = (n / 5) % 2 == 1;
+            let flags = (word(bytes, RFLAGS) & !D) | if backward { D } else { 0 };
+            put(bytes, RFLAGS, flags);
+            let shift = if backward { count.saturating_sub(1) * size } else { 0 };
+            let start = SANDBOX + shift;
+            let high = if addr32 { 0x1234_u64 << 32 } else { 0 };
+            put(bytes, 7 * 8, high | start);
+            if repeat {
+                put(bytes, 8, high | count);
+            }
+            let target = word(bytes, 0);
+            let idx = (n / 10) % 4;
+            if repne && idx < 3 && (idx as u64) < count {
+                let off = if backward { (count - 1 - idx as u64) * size } else { (idx as u64) * size };
+                bytes[MEM + off as usize..MEM + (off + size) as usize]
+                    .copy_from_slice(&target.to_le_bytes()[..size as usize]);
+            } else if !repne && count > 0 {
+                for k in 0..count.min(idx as u64) {
+                    let off = if backward { (count - 1 - k) * size } else { k * size };
+                    bytes[MEM + off as usize..MEM + (off + size) as usize]
+                        .copy_from_slice(&target.to_le_bytes()[..size as usize]);
+                }
+            }
+        }
+        Input::StackFlags { pop } => {
+            put(bytes, 4 * 8, SANDBOX + 16);
+            if pop {
+                let f = (rng.next() & (STATUS | D)) | 0x0202;
+                put(bytes, MEM + 16, f);
+            }
+        }
+        Input::Cmpxchg16b => {
+            if n.is_multiple_of(2) {
+                put(bytes, 0, word(bytes, MEM));
+                put(bytes, 2 * 8, word(bytes, MEM + 8));
+            }
+        }
+        Input::BmiIndex => {
+            let edges: [u64; 12] = [0, 1, 7, 15, 31, 32, 33, 63, 64, 65, 255, 0x0804];
+            let v = if n < edges.len() {
+                edges[n] | ((edges[(n * 5 + 3) % edges.len()] & 0xff) << 8)
+            } else {
+                rng.next()
+            };
+            put(bytes, 8, v);
+        }
         Input::Segment { addr32 } => {
             let offset = n as u64 % 8;
             let addr = if addr32 {
@@ -918,9 +1348,12 @@ fn corpus(ops: &[Op]) -> Vec<u8> {
             Input::FpConvert(format) => 4 * fp_values(format).len() + 120,
             Input::FpFromInt => 56,
             Input::PackedConvert { format, .. } => 4 * packed_corner_len(format) + 64,
+            Input::PackedFp { format, .. } => 4 * fp_values(format).len() + 32,
+            Input::Scas { .. } => 40,
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. } | Input::Bswap16
-            | Input::PackedCount(_) | Input::Pack(_) | Input::String { .. } | Input::Segment { .. } => 24,
+            | Input::PackedCount(_) | Input::Pack(_) | Input::String { .. } | Input::Segment { .. }
+            | Input::StackFlags { .. } | Input::Cmpxchg16b | Input::BmiIndex => 24,
         };
         for n in 0..samples {
             inputs.extend_from_slice(&(id as u64).to_le_bytes());
@@ -1241,8 +1674,9 @@ impl Model {
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. }
             | Input::PackedCount(_) | Input::Pack(_) | Input::Fp { .. } | Input::FpConvert(_)
-            | Input::FpFromInt | Input::PackedConvert { .. } | Input::String { .. }
-            | Input::Segment { .. } => {}
+            | Input::FpFromInt | Input::PackedConvert { .. } | Input::PackedFp { .. }
+            | Input::String { .. } | Input::Scas { .. } | Input::Segment { .. }
+            | Input::StackFlags { .. } | Input::Cmpxchg16b | Input::BmiIndex => {}
         }
         let mut diff = String::new();
         let mut check = |name: &str, got: &Bits, expected| {
@@ -1356,6 +1790,17 @@ fn subnormal_input(op: &Op, bytes: &[u8]) -> bool {
     } else if let Input::PackedConvert { format: Some(format), lanes, at } = op.input {
         let lane_bytes = usize::from(format.width().bits() / 8);
         (0..lanes).any(|lane| subnormal(format, at + lane * lane_bytes))
+    } else if let Input::PackedFp { format, unary, same } = op.input {
+        let lanes = 128 / usize::from(format.width().bits());
+        let lane_bytes = usize::from(format.width().bits() / 8);
+        (0..lanes).any(|l| {
+            if same {
+                subnormal(format, XMM + 15 * 16 + l * lane_bytes)
+            } else {
+                subnormal(format, source + l * lane_bytes)
+                    || (!unary && subnormal(format, XMM + l * lane_bytes))
+            }
+        })
     } else {
         false
     }
@@ -1405,12 +1850,21 @@ fn native_differential() -> Result<(), String> {
         ("movaps", "xmm15, xmmword ptr [r15+1]"),
         ("movapd", "xmmword ptr [r15+1], xmm1"),
         ("movdqa", "xmmword ptr [r15+1], xmm1"),
+        ("movntdq", "xmmword ptr [r15+1], xmm1"),
+        ("movntps", "xmmword ptr [r15+1], xmm1"),
+        ("movntpd", "xmmword ptr [r15+1], xmm1"),
         ("paddd", "xmm15, xmmword ptr [r15+1]"),
         ("andps", "xmm15, xmmword ptr [r15+1]"),
+        ("addps", "xmm15, xmmword ptr [r15+1]"),
     ] {
         let mut input = [0; 8 + STATE];
         put(&mut input, 8 + 15 * 8, SANDBOX);
         check_fault(&scratch.0, op(m, operands, 0), &input, 11, arch_x86::GP)?;
+    }
+    if std::is_x86_feature_detected!("cmpxchg16b") {
+        let mut input = [0; 8 + STATE];
+        put(&mut input, 8 + 15 * 8, SANDBOX);
+        check_fault(&scratch.0, op_fam("cx16", "cmpxchg16b", "xmmword ptr [r15+8]", 0), &input, 11, arch_x86::GP)?;
     }
     for (width, _, b, _, size) in REGS {
         for (m, signed) in [("div", false), ("idiv", true)] {
@@ -1471,6 +1925,7 @@ fn native_differential() -> Result<(), String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut matched = 0;
+    let mut family_stats: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     let mut unsupported = BTreeMap::new();
     let mut compared_subnormal = 0;
     let mut legacy_subnormal_guard = 0;
@@ -1509,9 +1964,13 @@ fn native_differential() -> Result<(), String> {
         } else if exit == expected_next && !op.unsupported {
             diff = model.difference(output, op, input, next);
             *masks.entry(op.undefined).or_insert(0) += 1;
-            matched += usize::from(diff.is_empty());
+            let ok = diff.is_empty();
+            matched += usize::from(ok);
+            let entry = family_stats.entry(op.family).or_default();
+            if ok { entry.0 += 1; } else { entry.1 += 1; }
             compared_subnormal += usize::from(expected_subnormal);
         } else {
+            family_stats.entry(op.family).or_default().1 += 1;
             rounding += usize::from(exit == Exit::Trap(TrapReason::FpRoundingMode));
             typed_subnormal += usize::from(exit == Exit::Trap(TrapReason::FpSubnormal));
             legacy_subnormal_guard += usize::from(
@@ -1548,6 +2007,7 @@ fn native_differential() -> Result<(), String> {
         eprintln!("  undefined RFLAGS mask {mask:#05x}: {count} cases");
     }
     eprintln!("  unsupported (mnemonic, memory)={unsupported:?}");
+    eprintln!("  family stats (passed, failed)={family_stats:?}");
     eprintln!("  unavailable CPU features={unavailable:?}");
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     assert!(matched >= 20_000, "only {matched} cases compared");

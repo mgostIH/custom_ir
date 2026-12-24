@@ -4,6 +4,7 @@ use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Tran
 use build::Builder;
 use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, IntelFormatter, Mnemonic as M, OpKind};
 use ir_core::{ast::*, provenance::*};
+mod bmi;
 mod build;
 mod float;
 mod integer;
@@ -14,6 +15,7 @@ mod shift;
 mod simd;
 mod stack;
 mod strings;
+mod vector;
 
 pub use leaf::{LeafExit, win64_leaf};
 
@@ -184,23 +186,28 @@ impl Lifter for AnalysisView {
             return Err("instruction fetch crosses canonical address boundary".into());
         }
         let mut b = Builder::new(i.next_ip(), *self);
-        let supported =
-            i.encoding() == EncodingKind::Legacy
-                && (!i.has_lock_prefix()
-                    || (i.op0_kind() == OpKind::Memory
-                        && matches!(
-                            i.mnemonic(),
-                            M::Add | M::Adc | M::And | M::Or | M::Xor | M::Sub
-                                | M::Sbb | M::Inc | M::Dec | M::Neg | M::Not | M::Bts
-                                | M::Btr | M::Btc | M::Xadd | M::Xchg | M::Cmpxchg
-                        )))
+        let supported = if i.encoding() == EncodingKind::Legacy {
+            (!i.has_lock_prefix()
+                || (i.op0_kind() == OpKind::Memory
+                    && matches!(
+                        i.mnemonic(),
+                        M::Add | M::Adc | M::And | M::Or | M::Xor | M::Sub
+                            | M::Sbb | M::Inc | M::Dec | M::Neg | M::Not | M::Bts
+                            | M::Btr | M::Btc | M::Xadd | M::Xchg | M::Cmpxchg
+                            | M::Cmpxchg16b
+                    )))
                 && (|| -> Result<bool, String> {
                     Ok(scalar::lift(&mut b, &i)?
                         || integer::lift(&mut b, &i)?
                         || stack::lift(&mut b, &i)?
                         || strings::lift(&mut b, &i)?
                         || simd::lift(&mut b, &i)?)
-                })() == Ok(true);
+                })() == Ok(true)
+        } else if i.encoding() == EncodingKind::VEX {
+            !i.has_lock_prefix() && bmi::lift(&mut b, &i) == Ok(true)
+        } else {
+            false
+        };
         // A successful call has one final taken exit after all memory and
         // canonical-address guards. Never attach metadata to a rejected encoding.
         let block = b.current_block();

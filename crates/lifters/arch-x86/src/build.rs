@@ -123,6 +123,17 @@ impl Builder {
             args: vec![v.operand()],
         });
     }
+    pub(crate) fn barrier(&mut self, reason: BarrierReason) {
+        self.insts.push(Inst {
+            op: Op::Barrier(reason),
+            results: vec![],
+            args: vec![],
+        });
+    }
+    pub(crate) fn const_bits(&mut self, bits: Bits) -> Val {
+        let w = bits.width();
+        self.emit(Op::Const(bits), w, &[])
+    }
     fn end(&mut self, term: Term) {
         self.blocks.push(Block {
             params: vec![],
@@ -249,6 +260,33 @@ impl Builder {
         let param = self.bind(count.width());
         let next = body(self, Val::Ssa(param))?;
         let again = self.bin(Binary::Ne, next, lit(next.width(), 0));
+        let done = Edge { block: BlockId(self.blocks.len() as u32 + 1), args: vec![] };
+        self.end(Term::BranchIf { cond: again.operand(), yes: loop_edge(next), no: done.clone() });
+        self.blocks[body_start].params.push(param);
+        self.blocks[entry].term = Term::BranchIf {
+            cond: nonzero.operand(),
+            yes: loop_edge(count),
+            no: done,
+        };
+        Ok(())
+    }
+    pub(crate) fn repeat_while(
+        &mut self,
+        count: Val,
+        body: impl FnOnce(&mut Self, Val) -> Result<(Val, Val), String>,
+    ) -> Result<(), String> {
+        let entry = self.blocks.len();
+        let body_start = entry + 1;
+        let loop_edge = |v: Val| Edge {
+            block: BlockId(body_start as u32),
+            args: vec![v.operand()],
+        };
+        let nonzero = self.bin(Binary::Ne, count, lit(count.width(), 0));
+        self.end(Term::Jump(loop_edge(count)));
+        let param = self.bind(count.width());
+        let (next, keep_going) = body(self, Val::Ssa(param))?;
+        let nonzero_next = self.bin(Binary::Ne, next, lit(next.width(), 0));
+        let again = self.bin(Binary::And, nonzero_next, keep_going);
         let done = Edge { block: BlockId(self.blocks.len() as u32 + 1), args: vec![] };
         self.end(Term::BranchIf { cond: again.operand(), yes: loop_edge(next), no: done.clone() });
         self.blocks[body_start].params.push(param);

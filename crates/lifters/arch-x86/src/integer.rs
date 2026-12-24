@@ -8,7 +8,7 @@ use crate::{
     build::{Builder, Val, lit},
     scalar::{integer, msb, undefined_flags, write_af, write_szp},
 };
-use iced_x86::{Instruction, Mnemonic as M, OpKind, Register as R};
+use iced_x86::{Code, Instruction, Mnemonic as M, OpKind, Register as R};
 use ir_core::ast::*;
 
 pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
@@ -21,6 +21,8 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         M::Bswap => byte_swap(b, i)?,
         M::Shld | M::Shrd => double_shift(b, i)?,
         M::Xchg | M::Xadd | M::Cmpxchg => exchange(b, i)?,
+        M::Cmpxchg16b => cmpxchg16b(b, i)?,
+        M::Crc32 => crc32(b, i)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -367,4 +369,66 @@ fn exchange(b: &mut Builder, i: &Instruction) -> Result<(), String> {
         _ => unreachable!("exchange mnemonic"),
     }
     Ok(())
+}
+
+/// 128-bit compare-and-exchange (`CMPXCHG16B` / `LOCK CMPXCHG16B`), scoped to
+/// the single-threaded memory model with x86-64's architectural 16-byte alignment check.
+fn cmpxchg16b(b: &mut Builder, i: &Instruction) -> Result<(), String> {
+    if i.code() != Code::Cmpxchg16b_m128 {
+        return Err("unsupported cmpxchg16b encoding".into());
+    }
+    b.require_aligned_xmm(i)?;
+    let w128 = Width::new(128).expect("128-bit CAS width");
+    let mem = b.operand(i, 0, w128)?;
+    let rax = b.gpr(R::RAX)?;
+    let rdx = b.gpr(R::RDX)?;
+    let rbx = b.gpr(R::RBX)?;
+    let rcx = b.gpr(R::RCX)?;
+    let expected = b.concat(rdx, rax);
+    let replacement = b.concat(rcx, rbx);
+    let equal = b.bin(Binary::Eq, mem, expected);
+    b.conditional(
+        equal,
+        |b| b.store(i, 0, replacement),
+        |b| {
+            // SDM: write cycle still occurs on mismatch.
+            b.store(i, 0, mem)?;
+            let lo = b.extract(mem, 0, Width::B64);
+            let hi = b.extract(mem, 64, Width::B64);
+            b.store_register(R::RAX, lo)?;
+            b.store_register(R::RDX, hi)
+        },
+    )?;
+    b.write(ZF, equal);
+    Ok(())
+}
+
+/// SSE4.2 `CRC32` (CRC32C Castagnoli, bit-reflected polynomial `0x82F6_3B78`).
+fn crc32(b: &mut Builder, i: &Instruction) -> Result<(), String> {
+    let (dst_w, src_w) = match i.code() {
+        Code::Crc32_r32_rm8 => (Width::B32, Width::B8),
+        Code::Crc32_r64_rm8 => (Width::B64, Width::B8),
+        Code::Crc32_r32_rm16 => (Width::B32, Width::B16),
+        Code::Crc32_r32_rm32 => (Width::B32, Width::B32),
+        Code::Crc32_r64_rm64 => (Width::B64, Width::B64),
+        _ => return Err("unsupported crc32 encoding".into()),
+    };
+    let dst = b.operand(i, 0, dst_w)?;
+    let src = b.operand(i, 1, src_w)?;
+    let mut acc = b.extract(dst, 0, Width::B32);
+    let poly = lit(Width::B32, 0x82f6_3b78);
+    let nbytes = src_w.bits() / 8;
+    for byte_idx in 0..nbytes {
+        let byte = b.extract(src, byte_idx * 8, Width::B8);
+        let byte32 = b.extend(byte, Width::B32, false);
+        acc = b.bin(Binary::Xor, acc, byte32);
+        for _ in 0..8 {
+            let lsb = b.extract(acc, 0, Width::B1);
+            let shifted = b.bin(Binary::LShr, acc, lit(Width::B32, 1));
+            let xored = b.bin(Binary::Xor, shifted, poly);
+            acc = b.emit(Op::Select, Width::B32, &[lsb, xored, shifted]);
+        }
+    }
+    let out = b.extend(acc, dst_w, false);
+    b.store(i, 0, out)
 }
