@@ -108,6 +108,7 @@ struct AbiScalars {
     call_stack_home: u16,
     pointer_width: Width,
     pointer_displacement: PointerDisplacement,
+    code_pointer: arch_common::CodePointerKind,
     return_address: ReturnAddress<'static>,
     arg_banks: ArgBankLayout,
 }
@@ -127,6 +128,7 @@ impl AbiScalars {
             call_stack_home: abi.call_stack_home,
             pointer_width: abi.pointer_width,
             pointer_displacement: abi.pointer_displacement,
+            code_pointer: abi.code_pointer,
             return_address,
             arg_banks: abi.arg_banks,
         }, contexts)

@@ -437,22 +437,24 @@ impl Abi<'_> {
         self.fp_results.iter().any(|&r| self.vector_high_companion(r) == Some(reg))
     }
 
-    /// Candidate parameter registers plus upper-half vector companion cells.
+    /// Candidate parameter registers plus upper-half vector companion cells
+    /// (positional integer/FP registers first, then companion high halves).
     pub fn all_arg_registers_with_companions(&self) -> impl Iterator<Item = RegId> + '_ {
-        self.args.iter().copied().chain(
-            self.fp_args
-                .iter()
-                .flat_map(|&r| [Some(r), self.vector_high_companion(r)].into_iter().flatten()),
-        )
+        self.args
+            .iter()
+            .copied()
+            .chain(self.fp_args.iter().copied())
+            .chain(self.fp_args.iter().filter_map(|&r| self.vector_high_companion(r)))
     }
 
-    /// Result registers plus upper-half vector companion cells.
+    /// Result registers plus upper-half vector companion cells
+    /// (ordered `[results..., fp_results..., companions...]` to match call-site rendering).
     pub fn all_result_registers_with_companions(&self) -> impl Iterator<Item = RegId> + '_ {
-        self.results.iter().copied().chain(
-            self.fp_results
-                .iter()
-                .flat_map(|&r| [Some(r), self.vector_high_companion(r)].into_iter().flatten()),
-        )
+        self.results
+            .iter()
+            .copied()
+            .chain(self.fp_results.iter().copied())
+            .chain(self.fp_results.iter().filter_map(|&r| self.vector_high_companion(r)))
     }
 
     pub fn is_arg_register(&self, reg: RegId) -> bool {

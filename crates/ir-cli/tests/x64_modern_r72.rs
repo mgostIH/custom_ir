@@ -257,10 +257,11 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
     let val: serde_json::Value = serde_json::from_slice(&out_eval.stdout)
         .unwrap_or_else(|e| panic!("eval JSON parse failed on main: {e}"));
     let verdict_kind = val["verdict"]["kind"].as_str();
-    let verdict_detail = val["verdict"]["detail"].as_str();
+    // In R73 `barrier[fence]` executes cleanly under sequential ordinary memory,
+    // so `main` runs all the way to the external `printf@plt` GOT import slot (0x403000).
+    let got_printf = val["verdict"]["address"].as_u64() == Some(0x403000);
     assert!(
-        verdict_kind == Some("Returned")
-            || (verdict_kind == Some("UnmodeledEvent") && verdict_detail == Some("barrier fence")),
+        verdict_kind == Some("Returned") || (verdict_kind == Some("UnmappedRead") && got_printf),
         "unexpected eval verdict on x64_sse2_v2.elf:main: {val}"
     );
     if verdict_kind == Some("Returned") {
@@ -511,7 +512,7 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
         }
     }
 
-    // VEX.128 vector/FMA kernels MUST remain structurally unimplemented until R73 adds ymm0h..15h.
+    // VEX.128 vector/FMA kernels MUST lift cleanly in R73 (zero Unimplemented traps).
     for sym in ["vex128_scalar_packed", "vex128_vs_sse_upper_half"] {
         let out_ir = run_cli(&["inspect", "--elf", &bmi_full_s, "--symbol", sym, "--format", "ir-json"]);
         assert!(
@@ -519,9 +520,11 @@ fn x64_bmi_lifted_cleanly_while_vex128_and_syscall_stay_refused() {
             "ir-json failed on {sym}: {}",
             String::from_utf8_lossy(&out_ir.stderr)
         );
-        assert_has_structural_unimplemented_ir_json(
-            &format!("x64_bmi_vex128.elf:{sym}"),
-            &out_ir.stdout,
+        let val: serde_json::Value = serde_json::from_slice(&out_ir.stdout).expect("parse ir-json");
+        let text = val.to_string();
+        assert!(
+            !text.contains("unimplemented"),
+            "R73 VEX.128 kernel {sym} must lift without unimplemented traps: {text}"
         );
     }
 
@@ -548,15 +551,21 @@ fn self_contained_vex_refusal_and_tier1_pipeline_invariants() {
     let lifter = arch_x86::X86;
     let addr = Address { context: arch_common::registers::x86::LONG, pc: 0x401000 };
 
-    // VEX.128 `vaddps xmm0, xmm1, xmm2` (C5 F0 58 C2) MUST be refused in R72.
+    // VEX.128 `vaddps xmm0, xmm1, xmm2` (C5 F0 58 C2) MUST lift cleanly and zero ymm0h (`RegId(48)`).
     let vex_vec = lifter
         .lift(Window { address: addr, bytes: &[0xc5, 0xf0, 0x58, 0xc2] })
         .expect("lift vaddps");
     assert!(
-        vex_vec.function.blocks.iter().any(|b| {
+        !vex_vec.function.blocks.iter().any(|b| {
             matches!(b.term, Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
         }),
-        "VEX.128 vaddps must lift to TrapExit(Unimplemented) without ymm0h..15h"
+        "VEX.128 vaddps must lift cleanly in R73"
+    );
+    assert!(
+        vex_vec.function.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(inst.op, ir_core::ast::Op::WriteReg(ir_core::ast::RegId(48), w) if w.bits() == 128)
+        }),
+        "VEX.128 vaddps targeting xmm0 must write ymm0h (RegId(48)) to zero upper half"
     );
 
     // BMI1 `andn rax, rcx, rdx` (C4 E2 F0 F2 C2) MUST lift cleanly (no Unimplemented).

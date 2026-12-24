@@ -16,6 +16,7 @@ mod simd;
 mod stack;
 mod strings;
 mod vector;
+mod vex;
 
 pub use leaf::{LeafExit, win64_leaf};
 
@@ -206,7 +207,7 @@ impl Lifter for AnalysisView {
         } else if i.encoding() == EncodingKind::VEX {
             !i.has_lock_prefix()
                 && (|| -> Result<bool, String> {
-                    Ok(bmi::lift(&mut b, &i)? || simd::lift_vex(&mut b, &i)?)
+                    Ok(bmi::lift(&mut b, &i)? || vex::lift(&mut b, &i)?)
                 })() == Ok(true)
         } else {
             false

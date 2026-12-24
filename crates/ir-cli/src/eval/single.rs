@@ -239,6 +239,25 @@ fn apply_registers(
     used: &mut BTreeSet<RegId>,
 ) -> Result<(), String> {
     for (name, value) in &opts.regs {
+        if guest.x86() && name.eq_ignore_ascii_case("rflags") {
+            let flags = match value {
+                Literal::Text(text) => Bits::parse(ir_core::ast::Width::B64, text)?.low_u64(),
+                Literal::Number(word) => *word,
+            };
+            if (flags & !0x0cd5) != 0x0202 {
+                return Err(format!(
+                    "unsupported RFLAGS value {flags:#x}: expected (flags & !0x0cd5) == 0x0202 (only CF/PF/AF/ZF/SF/DF/OF may vary; reserved bit 1 and IF=0x200 must match)"
+                ));
+            }
+            for (flag_id, bit) in arch_common::registers::x86::FLAGS {
+                if !used.insert(flag_id) {
+                    let flag_name = guest.reg_name(flag_id)?;
+                    return Err(format!("--reg rflags conflicts with explicit --reg {flag_name}"));
+                }
+                cfg.initial_regs.insert(flag_id, Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1));
+            }
+            continue;
+        }
         let reg = guest.register(name)?;
         bind(cfg, used, reg)?;
         let bits = match value {

@@ -326,6 +326,52 @@ impl Tracee {
         Ok(())
     }
 
+    pub fn xstate(&self) -> io::Result<Option<Vec<u8>>> {
+        // Linux <linux/elf.h>: NT_X86_XSTATE = 0x202.
+        const NT_X86_XSTATE: usize = 0x202;
+        // Standard non-compacted x86-64 XSAVE buffer covers FXSAVE (512B),
+        // header (64B), YMM_Hi128 (256B), and room for larger enabled states.
+        let mut buf = vec![0u8; 4096];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // SAFETY: GETREGSET writes at most iov.iov_len bytes into buf and updates
+        // iov.iov_len to the exact kernel-written length.
+        let res = unsafe {
+            ptrace(
+                libc::PTRACE_GETREGSET,
+                self.pid,
+                NT_X86_XSTATE as VoidPtr,
+                (&raw mut iov).cast(),
+            )
+        };
+        match res {
+            Ok(_) => {
+                if iov.iov_len < 576 || iov.iov_len > buf.len() {
+                    return Ok(None);
+                }
+                buf.truncate(iov.iov_len);
+                Ok(Some(buf))
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EIO | libc::ENOSYS)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn set_xstate(&self, buf: &[u8]) -> io::Result<()> {
+        const NT_X86_XSTATE: usize = 0x202;
+        let mut copy = buf.to_vec();
+        let mut iov = libc::iovec { iov_base: copy.as_mut_ptr().cast(), iov_len: copy.len() };
+        // SAFETY: SETREGSET reads at most iov.iov_len bytes from copy for the call.
+        unsafe {
+            ptrace(
+                libc::PTRACE_SETREGSET,
+                self.pid,
+                NT_X86_XSTATE as VoidPtr,
+                (&raw mut iov).cast(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn read(&self, addr: u64, bytes: &mut [u8]) -> usize {
         let local = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
         let remote = libc::iovec { iov_base: addr as _, iov_len: bytes.len() };

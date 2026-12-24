@@ -1407,7 +1407,7 @@ impl Exposure {
     }
 
     fn publish_arguments(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract, site: Site) {
-        for reg in abi.all_arg_registers() {
+        for reg in abi.all_arg_registers_with_companions() {
             match regs.get(&reg).copied() {
                 Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
                     Some(offset) => {
@@ -2071,7 +2071,7 @@ fn recover_pass(
                         }
                     }
                 } else {
-                    if abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                    if abi.all_arg_registers_with_companions().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
                         exposure.expose(ReturnRejection::CallArgument, term);
                     }
                 }
@@ -2099,20 +2099,20 @@ fn recover_pass(
                 }
             }
             Term::Return(args) => {
-                if args.iter().any(publishes) || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                if args.iter().any(publishes) || abi.all_result_registers_with_companions().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
                     exposure.expose(ReturnRejection::ReturnValue, term);
                 }
             }
             // Machine returns are represented by indirect jumps and expose ABI result registers.
             Term::IndirectJump { context, target } => {
                 if publishes(context) || publishes(target) { exposure.expose(ReturnRejection::JumpTarget, term); }
-                else if abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                else if abi.all_result_registers_with_companions().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
                     exposure.expose(ReturnRejection::ReturnValue, term);
                 }
                 if has_owned_home(abi, contract) {
                     let block = BlockId(block as u32);
                     if provisional_returns.is_none_or(|returns| returns.contains(&block)) {
-                        skipped_indirect.push((block, abi.all_arg_registers()
+                        skipped_indirect.push((block, abi.all_arg_registers_with_companions()
                             .any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()))));
                     } else {
                         exposure.publish_arguments(&regs, abi, contract, term);

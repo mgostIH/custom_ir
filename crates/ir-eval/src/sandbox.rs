@@ -1523,6 +1523,7 @@ impl MachineEnv for Host<'_> {
                 reason,
                 pc: self.pc,
             }),
+            Event::Barrier(BarrierReason::Fence) => Ok(None),
             Event::Barrier(reason) => Err(self.unmodeled(format!("barrier {reason}"))),
             Event::DeviceRead(id, _) => Err(self.unmodeled(format!("device read {id}"))),
             Event::DeviceWrite(id, _) => Err(self.unmodeled(format!("device write {id}"))),

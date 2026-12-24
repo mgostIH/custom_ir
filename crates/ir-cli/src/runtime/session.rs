@@ -1321,19 +1321,7 @@ impl SessionManager {
                 if registers.len() > MAX_REGS_PER_OP {
                     return Err(format!("at most {MAX_REGS_PER_OP} registers per write_regs"));
                 }
-                let mut delta = StateDelta::default();
-                for (name, val_s) in &registers {
-                    let reg = parse_reg(arch, name)?;
-                    let width = arch.bank().width(reg).ok_or_else(|| format!("unknown register width for {name:?}"))?;
-                    if width.bits() > 64 {
-                        return Err(format!("register {name:?} ({}-bit) exceeds 64-bit write_regs limit", width.bits()));
-                    }
-                    let val = parse_u64(val_s, "register value")?;
-                    if width.bits() < 64 && (val >> width.bits()) != 0 {
-                        return Err(format!("value {val_s:?} exceeds {}-bit width of register {name:?}", width.bits()));
-                    }
-                    delta.regs.insert(reg, Bits::from_u64(width, val));
-                }
+                let delta = parse_write_regs(arch, &registers)?;
                 let count = delta.regs.len();
                 session.drain(id, None)?;
                 let prev_adapter_gen = session.machine(id)?.machine().attestation().code_generation;
@@ -2267,6 +2255,26 @@ fn default_context(arch: MachineTarget) -> u32 {
     u32::from(arch.profile().isa() == arch_common::Isa::Gba)
 }
 
+fn parse_write_regs(arch: MachineTarget, registers: &BTreeMap<String, String>) -> Result<StateDelta, String> {
+    let mut delta = StateDelta::default();
+    for (name, val_s) in registers {
+        let reg = parse_reg(arch, name)?;
+        let width = arch.bank().width(reg).ok_or_else(|| format!("unknown register width for {name:?}"))?;
+        let bits = if width.bits() > 64 {
+            Bits::parse(width, val_s)
+                .map_err(|e| format!("invalid {}-bit value {val_s:?} for register {name:?}: {e}", width.bits()))?
+        } else {
+            let val = parse_u64(val_s, "register value")?;
+            if width.bits() < 64 && (val >> width.bits()) != 0 {
+                return Err(format!("value {val_s:?} exceeds {}-bit width of register {name:?}", width.bits()));
+            }
+            Bits::from_u64(width, val)
+        };
+        delta.regs.insert(reg, bits);
+    }
+    Ok(delta)
+}
+
 fn parse_reg(arch: MachineTarget, name: &str) -> Result<RegId, String> {
     if let Some(num) = name.strip_prefix("reg").or_else(|| name.strip_prefix('r'))
         && let Ok(id) = num.parse::<u16>()
@@ -2614,5 +2622,32 @@ mod tests {
         assert!(parse_reg(MachineTarget::X86_SYSV, "reg999").is_err());
         assert!(parse_reg(MachineTarget::GBA, "reg999").is_err());
         assert!(parse_reg(MachineTarget::X86_SYSV, "no_such_reg").is_err());
+    }
+
+    #[test]
+    fn parse_write_regs_accepts_128bit_hex_and_rejects_overflow() {
+        let ok = parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &BTreeMap::from([
+                ("xmm0".into(), "0x0123456789abcdef0011223344556677".into()),
+                ("ymm0h".into(), "0xfedcba9876543210ffeeddccbbaa9988".into()),
+                ("rax".into(), "0x42".into()),
+            ]),
+        )
+        .expect("128-bit write_regs");
+        assert_eq!(ok.regs[&RegId(32)].width().bits(), 128);
+        assert_eq!(ok.regs[&RegId(48)].width().bits(), 128);
+        assert_eq!(ok.regs[&RegId(0)].low_u64(), 0x42);
+
+        let too_wide = parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &BTreeMap::from([("xmm0".into(), "0x100000000000000000000000000000000".into())]),
+        );
+        assert!(too_wide.is_err(), "129-bit value must fail for xmm0");
+        let bad_hex = parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &BTreeMap::from([("ymm0h".into(), "not-hex".into())]),
+        );
+        assert!(bad_hex.is_err(), "non-hex value must fail for ymm0h");
     }
 }

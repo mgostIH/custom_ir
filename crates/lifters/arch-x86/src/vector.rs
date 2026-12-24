@@ -142,7 +142,9 @@ fn check_vec_reg(r: Register, desc: VectorDesc) -> Result<(), String> {
     match desc.form {
         VectorForm::Legacy128 | VectorForm::Vex128 if r.is_xmm() => Ok(()),
         VectorForm::Vex256 if r.is_ymm() => Ok(()),
-        _ => Err("vector register width does not match instruction descriptor".into()),
+        VectorForm::Legacy128 | VectorForm::Vex128 | VectorForm::Vex256 => {
+            Err("vector register width does not match instruction descriptor".into())
+        }
     }
 }
 

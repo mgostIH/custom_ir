@@ -3,7 +3,7 @@ use crate::{
     build::{Builder, Val, lit},
     scalar::integer,
     vector::{
-        VectorDesc, XMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
+        VectorDesc, XMM_WIDTH, YMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
         read_narrow_or_xmm, read_src, upper, write_dst,
     },
 };
@@ -13,7 +13,7 @@ use ir_core::ast::*;
 const MXCSR_EXCEPTIONS_MASKED: u32 = 0x1f80;
 const MXCSR_FLAGS_AND_RC: u32 = 0x603f;
 
-const SSE_POLICY: FpPolicy = FpPolicy {
+pub(super) const SSE_POLICY: FpPolicy = FpPolicy {
     daz: false,
     ftz: false,
     nan: NanPolicy::FirstNegative,
@@ -105,13 +105,14 @@ pub(super) fn lift_scalar_desc(
     let merge_vec = has_xmm_dst.then(|| b.operand(i, merge_idx, XMM_WIDTH)).transpose()?;
     let compare_lhs_vec = matches!(form, Compare { .. }).then(|| b.operand(i, 0, XMM_WIDTH)).transpose()?;
     let lhs_src_vec = merge_vec.or(compare_lhs_vec);
-    let same = !matches!(form, FromInt | ToInt { .. } | Convert(_) | Arithmetic(FpKind::Sqrt))
-        && i.op_kind(lhs_idx) == OpKind::Register
+    let same_reg = i.op_kind(lhs_idx) == OpKind::Register
         && i.op_kind(rhs_idx) == OpKind::Register
         && i.op_register(lhs_idx) == i.op_register(rhs_idx);
+    let same = !matches!(form, FromInt | ToInt { .. } | Convert(_) | Arithmetic(FpKind::Sqrt)) && same_reg;
+    let reuse_rhs_capture = !matches!(form, FromInt | ToInt { .. }) && same_reg && lhs_src_vec.is_some();
     let rhs = if matches!(form, FromInt) {
         b.operand(i, rhs_idx, integer(i, rhs_idx)?)?
-    } else if same {
+    } else if reuse_rhs_capture {
         b.extract(lhs_src_vec.expect("XMM lhs"), 0, format.width())
     } else if i.op_kind(rhs_idx) == OpKind::Memory {
         b.operand(i, rhs_idx, format.width())?
@@ -641,12 +642,6 @@ pub(crate) fn fp_cmp_pred_avx(b: &mut Builder, format: FpFormat, lhs: Val, rhs: 
     (mask, flags)
 }
 
-/// Evaluate one SSE `CMPPS`/`CMPPD`/`CMPSS`/`CMPSD` predicate (`0..=7`), returning
-/// `(all-ones-or-zero mask of format width, 5-bit IR FP exception flags)`.
-fn fp_cmp_pred(b: &mut Builder, format: FpFormat, lhs: Val, rhs: Val, pred: u8) -> (Val, Val) {
-    fp_cmp_pred_avx(b, format, lhs, rhs, pred & 7)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum PackedConv {
     IntToFp { to: FpFormat, count: u16 },
@@ -668,6 +663,13 @@ pub(super) fn lift_packed_conversion_desc(
     let src_bits = lane_width.bits() * count;
     let source = if src_bits == desc.width().bits() {
         read_src(b, i, desc.unary_src_index(), desc)?
+    } else if src_bits == YMM_WIDTH.bits() {
+        let src_desc = if desc.is_vex() {
+            VectorDesc::vex256(desc.aligned_mem)
+        } else {
+            return Err("legacy 128-bit conversion cannot read 256-bit source".into());
+        };
+        read_src(b, i, desc.unary_src_index(), src_desc)?
     } else {
         read_narrow_or_xmm(
             b,

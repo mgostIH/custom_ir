@@ -526,14 +526,15 @@ fn failed_effects_and_budget_return_exact_verdicts_at_the_site() -> Result<(), S
             1,
         ),
         (
-            "barrier[fence]",
+            "barrier[7]",
             "ret",
             Verdict::UnmodeledEvent {
-                detail: "barrier fence".into(),
+                detail: "barrier 7".into(),
                 pc,
             },
             1,
         ),
+        ("barrier[fence]", "ret", Verdict::Returned, 2),
         (
             "%v: bv8 = read_input[2, bv8]",
             "ret",

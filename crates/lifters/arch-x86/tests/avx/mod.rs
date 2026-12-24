@@ -197,7 +197,7 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
             }
         }
         AvxInput::Shuffle => {
-            if n % 4 == 0 {
+            if n.is_multiple_of(4) {
                 // Mix in-lane and negative (bit-7) bytes for vpshufb/vpblendvb.
                 for q in 0..4 {
                     put(bytes, YMM + 2 * 32 + q * 8, 0x810f_0007_8002_0e05u64.wrapping_add(q as u64 * 0x0101_0101_0101_0101));
@@ -214,13 +214,27 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
                 for l in 0..lanes {
                     let a = vals[(row + l * 3) % vals.len()];
                     let b = vals[(row * 5 + l * 7 + 1) % vals.len()];
-                    if !unary {
-                        fp_put(bytes, YMM + 32 + l * lane_bytes, format, a);
+                    if mem_op == Some(99) {
+                        // Legacy 2-operand SSE `addps xmm0, xmm1` reads xmm0 and xmm1.
+                        fp_put(bytes, YMM + l * lane_bytes, format, a);
+                        fp_put(bytes, YMM + 32 + l * lane_bytes, format, b);
+                    } else {
+                        if !unary {
+                            fp_put(bytes, YMM + 32 + l * lane_bytes, format, a);
+                        }
+                        let rhs_off = if mem_op.is_some() { MEM + op.mem_offset } else { YMM + 2 * 32 };
+                        fp_put(bytes, rhs_off + l * lane_bytes, format, b);
                     }
-                    let rhs_off = if mem_op.is_some() { MEM + op.mem_offset } else { YMM + 2 * 32 };
-                    fp_put(bytes, rhs_off + l * lane_bytes, format, b);
                 }
                 put(bytes, CSR, 0x1f80 | (((n & 3) as u64) << 13));
+            } else if n == op.samples - 1 && !unary && mem_op != Some(2) {
+                // Explicit distinct-NaN pair (+qNaN, -sNaN) in lane 0.
+                let (qn, sn) = (vals[vals.len() - 4], vals[vals.len() - 1]);
+                let lhs_off = if mem_op == Some(99) { YMM } else { YMM + 32 };
+                let rhs_off = if mem_op == Some(99) { YMM + 32 } else { YMM + 2 * 32 };
+                fp_put(bytes, lhs_off, format, qn);
+                fp_put(bytes, rhs_off, format, sn);
+                put(bytes, CSR, 0x1f80);
             }
         }
         AvxInput::Fma { format, width_bits, mem_op2 } => {
@@ -359,7 +373,7 @@ _start:
 .Loutputs: .skip {output_size}
 .Loutputs_end:
 .section .sandbox,"aw",@nobits
-.balign 32
+.balign 128
 .Lsandbox: .skip {MEM_BYTES}
 .section .testcases,"ax"
 .balign {STUB}
@@ -383,7 +397,9 @@ _start:
     asm
 }
 
-fn compile_and_run_avx(dir: &Path, ops: &[AvxOp], inputs: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+type AvxRunOutput = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn compile_and_run_avx(dir: &Path, ops: &[AvxOp], inputs: &[u8]) -> Result<AvxRunOutput, String> {
     let write = |name, bytes: &[u8]| fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"));
     let read = |name| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
     let count = inputs.len() / (8 + STATE);
@@ -493,7 +509,7 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
     let mut unavailable = Vec::new();
     // Phase 73.2: verify legacy SSE preserves independently randomized non-zero ymm0h..15h sentinels.
     ops.push(avx_op("legacy_preserve", "paddd", "xmm0, xmm1", AvxInput::Random, 16));
-    ops.push(avx_op("legacy_preserve", "addps", "xmm0, xmm1", AvxInput::PackedFp { format: FpFormat::F32, width_bits: 128, unary: false, mem_op: None }, 24));
+    ops.push(avx_op("legacy_preserve", "addps", "xmm0, xmm1", AvxInput::PackedFp { format: FpFormat::F32, width_bits: 128, unary: false, mem_op: Some(99) }, 24));
     ops.push(avx_op("legacy_preserve", "movaps", "xmm3, xmmword ptr [r15]", AvxInput::Random, 8));
     ops.push(avx_op("legacy_preserve", "psadbw", "xmm4, xmm5", AvxInput::Random, 8));
     ops.push(avx_op("legacy_preserve", "blendvps", "xmm6, xmm7", AvxInput::Shuffle, 12));
@@ -502,25 +518,360 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
     let has_avx = std::is_x86_feature_detected!("avx");
     let has_avx2 = std::is_x86_feature_detected!("avx2");
     let has_fma = std::is_x86_feature_detected!("fma");
-    if !has_avx {
+
+    if has_avx {
+        // State transitions
+        ops.push(avx_op("avx", "vzeroupper", "", AvxInput::Random, 8));
+        ops.push(avx_op("avx", "vzeroall", "", AvxInput::Random, 8));
+
+        // Moves, unaligned & aligned loads/stores, broadcasts, partial merges
+        for (m, operands) in [
+            ("vmovups", "xmm0, xmm1"),
+            ("vmovups", "xmm0, xmmword ptr [r15+1]"),
+            ("vmovups", "xmmword ptr [r15+1], xmm2"),
+            ("vmovups", "ymm0, ymm1"),
+            ("vmovups", "ymm0, ymmword ptr [r15+1]"),
+            ("vmovups", "ymmword ptr [r15+1], ymm2"),
+            ("vmovupd", "ymm3, ymmword ptr [r15+3]"),
+            ("vmovdqu", "xmm4, xmmword ptr [r15+5]"),
+            ("vmovdqu", "ymm4, ymmword ptr [r15+5]"),
+            ("vmovdqu", "ymmword ptr [r15+5], ymm5"),
+            ("vmovaps", "ymm0, ymmword ptr [r15]"),
+            ("vmovaps", "ymmword ptr [r15], ymm1"),
+            ("vmovapd", "ymm2, ymmword ptr [r15]"),
+            ("vmovdqa", "ymm3, ymmword ptr [r15]"),
+            ("vmovntdq", "ymmword ptr [r15], ymm4"),
+            ("vmovntps", "ymmword ptr [r15], ymm5"),
+            ("vmovntpd", "ymmword ptr [r15], ymm6"),
+            ("vlddqu", "ymm7, ymmword ptr [r15+7]"),
+            ("vmovd", "xmm0, eax"),
+            ("vmovd", "eax, xmm1"),
+            ("vmovq", "xmm2, rbx"),
+            ("vmovq", "rbx, xmm3"),
+            ("vmovq", "xmm4, xmm5"),
+            ("vmovss", "xmm0, xmm1, xmm2"),
+            ("vmovss", "xmm0, dword ptr [r15+1]"),
+            ("vmovsd", "xmm0, xmm1, xmm2"),
+            ("vmovsd", "xmm0, qword ptr [r15+1]"),
+            ("vmovhlps", "xmm0, xmm1, xmm2"),
+            ("vmovlhps", "xmm0, xmm1, xmm2"),
+            ("vmovhps", "xmm0, xmm1, qword ptr [r15+1]"),
+            ("vmovlps", "xmm0, xmm1, qword ptr [r15+1]"),
+            ("vmovhps", "qword ptr [r15+1], xmm2"),
+            ("vmovlpd", "qword ptr [r15+1], xmm3"),
+            ("vmovddup", "xmm0, xmm1"),
+            ("vmovddup", "ymm0, ymm1"),
+            ("vmovshdup", "ymm0, ymmword ptr [r15+1]"),
+            ("vmovsldup", "ymm0, ymmword ptr [r15+1]"),
+            ("vbroadcastss", "xmm0, dword ptr [r15+1]"),
+            ("vbroadcastss", "ymm0, dword ptr [r15+1]"),
+            ("vbroadcastsd", "ymm0, qword ptr [r15+1]"),
+            ("vbroadcastf128", "ymm0, xmmword ptr [r15+1]"),
+            ("vextractf128", "xmm0, ymm1, 0"),
+            ("vextractf128", "xmm0, ymm1, 1"),
+            ("vextractf128", "xmmword ptr [r15+1], ymm1, 1"),
+            ("vinsertf128", "ymm0, ymm1, xmm2, 0"),
+            ("vinsertf128", "ymm0, ymm1, xmm2, 1"),
+            ("vinsertf128", "ymm0, ymm1, xmmword ptr [r15+1], 1"),
+            ("vperm2f128", "ymm0, ymm1, ymm2, 0x20"),
+            ("vperm2f128", "ymm0, ymm1, ymm2, 0x83"),
+            ("vperm2f128", "ymm0, ymm1, ymm2, 0x38"),
+            ("vpermilps", "ymm0, ymm1, 0x1b"),
+            ("vpermilpd", "ymm0, ymm1, 0x05"),
+            ("vpermilps", "ymm0, ymm1, ymm2"),
+            ("vpermilpd", "ymm0, ymm1, ymm2"),
+            ("vshufps", "ymm0, ymm1, ymm2, 0xb4"),
+            ("vshufpd", "ymm0, ymm1, ymm2, 0x0a"),
+            ("vunpcklps", "ymm0, ymm1, ymm2"),
+            ("vunpckhps", "ymm0, ymm1, ymm2"),
+            ("vunpcklpd", "ymm0, ymm1, ymm2"),
+            ("vunpckhpd", "ymm0, ymm1, ymm2"),
+            ("vblendps", "ymm0, ymm1, ymm2, 0xa5"),
+            ("vblendpd", "ymm0, ymm1, ymm2, 0x06"),
+            ("vblendvps", "ymm0, ymm1, ymm2, ymm3"),
+            ("vblendvpd", "ymm0, ymm1, ymm2, ymm3"),
+            ("vblendvps", "xmm0, xmm1, xmm2, xmm3"),
+            ("vxorps", "xmm0, xmm1, xmm2"),
+            ("vxorps", "ymm0, ymm1, ymm2"),
+            ("vandnps", "ymm0, ymm1, ymmword ptr [r15+1]"),
+            ("vorpd", "ymm0, ymm1, ymm2"),
+            ("vmovmskps", "eax, xmm1"),
+            ("vmovmskps", "rax, ymm1"),
+            ("vmovmskpd", "eax, ymm1"),
+            ("vtestps", "xmm0, xmm1"),
+            ("vtestps", "ymm0, ymm1"),
+            ("vtestpd", "ymm0, ymm1"),
+            ("vptest", "xmm0, xmm1"),
+            ("vptest", "ymm0, ymmword ptr [r15+1]"),
+        ] {
+            ops.push(avx_op("avx", m, operands, AvxInput::Shuffle, 10));
+        }
+
+        // Packed FP 128 & 256 (including unaligned memory operand!)
+        for (m, fmt, wbits, unary, mem_op) in [
+            ("vaddps", FpFormat::F32, 128, false, None),
+            ("vaddps", FpFormat::F32, 256, false, Some(2)),
+            ("vsubps", FpFormat::F32, 256, false, None),
+            ("vmulps", FpFormat::F32, 256, false, None),
+            ("vdivps", FpFormat::F32, 256, false, None),
+            ("vsqrtps", FpFormat::F32, 256, true, None),
+            ("vminps", FpFormat::F32, 256, false, None),
+            ("vmaxps", FpFormat::F32, 256, false, None),
+            ("vaddpd", FpFormat::F64, 256, false, None),
+            ("vmulpd", FpFormat::F64, 128, false, None),
+            ("vdivpd", FpFormat::F64, 256, false, None),
+            ("vsqrtpd", FpFormat::F64, 256, true, None),
+            ("vminpd", FpFormat::F64, 256, false, None),
+            ("vmaxpd", FpFormat::F64, 256, false, None),
+            ("vhaddps", FpFormat::F32, 256, false, None),
+            ("vhsubps", FpFormat::F32, 256, false, None),
+            ("vhaddpd", FpFormat::F64, 256, false, None),
+            ("vhsubpd", FpFormat::F64, 256, false, None),
+            ("vcvtdq2ps", FpFormat::F32, 256, true, None),
+            ("vcvtps2dq", FpFormat::F32, 256, true, None),
+            ("vcvttps2dq", FpFormat::F32, 256, true, None),
+            ("vcvtps2pd", FpFormat::F32, 128, true, None),
+            ("vcvtpd2ps", FpFormat::F64, 256, true, None),
+            ("vcvtpd2dq", FpFormat::F64, 256, true, None),
+            ("vcvttpd2dq", FpFormat::F64, 256, true, None),
+            ("vroundps", FpFormat::F32, 256, true, None),
+            ("vroundpd", FpFormat::F64, 256, true, None),
+        ] {
+            let mut ao = if m.starts_with("vround") {
+                avx_op("avx", m, "ymm0, ymm2, 0x09", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            } else if m == "vcvtps2pd" {
+                avx_op("avx", m, "ymm0, xmm2", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            } else if matches!(m, "vcvtpd2ps" | "vcvtpd2dq" | "vcvttpd2dq") {
+                avx_op("avx", m, "xmm0, ymm2", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            } else if unary {
+                avx_op("avx", m, &format!("{}0, {}2", if wbits == 256 { "ymm" } else { "xmm" }, if wbits == 256 { "ymm" } else { "xmm" }), AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            } else if mem_op.is_some() {
+                avx_op("avx", m, "ymm0, ymm1, ymmword ptr [r15+1]", AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            } else {
+                let r = if wbits == 256 { "ymm" } else { "xmm" };
+                avx_op("avx", m, &format!("{r}0, {r}1, {r}2"), AvxInput::PackedFp { format: fmt, width_bits: wbits, unary, mem_op }, 28)
+            };
+            if mem_op.is_some() {
+                ao.mem_offset = 1;
+            }
+            ops.push(ao);
+        }
+
+        // Scalar VEX FP (3-op merge from op1 + ZeroUpper on ymm0h!)
+        for (m, operands, fmt) in [
+            ("vaddss", "xmm0, xmm1, xmm2", FpFormat::F32),
+            ("vsubsd", "xmm0, xmm1, xmm2", FpFormat::F64),
+            ("vdivsd", "xmm0, xmm1, xmm2", FpFormat::F64),
+            ("vsqrtsd", "xmm0, xmm1, xmm2", FpFormat::F64),
+            ("vmaxsd", "xmm0, xmm1, xmm2", FpFormat::F64),
+            ("vminss", "xmm0, xmm1, xmm1", FpFormat::F32),
+            ("vcomisd", "xmm1, xmm2", FpFormat::F64),
+            ("vucomiss", "xmm1, xmm2", FpFormat::F32),
+            ("vcvtss2sd", "xmm0, xmm1, xmm2", FpFormat::F32),
+            ("vcvtsd2ss", "xmm0, xmm1, xmm2", FpFormat::F64),
+            ("vcvtsi2sd", "xmm0, xmm1, eax", FpFormat::F64),
+            ("vcvttss2si", "rax, xmm2", FpFormat::F32),
+            ("vroundsd", "xmm0, xmm1, xmm2, 0x04", FpFormat::F64),
+        ] {
+            ops.push(avx_op("avx", m, operands, AvxInput::PackedFp { format: fmt, width_bits: 128, unary: false, mem_op: None }, 28));
+        }
+
+        // ALL 32 AVX VCMPPS predicates (0..=31) including signaling/quiet & FALSE/TRUE on NaN!
+        for pred in 0..32u8 {
+            ops.push(avx_op(
+                "avx",
+                "vcmpps",
+                &format!("xmm0, xmm1, xmm2, {pred}"),
+                AvxInput::PackedFp { format: FpFormat::F32, width_bits: 128, unary: false, mem_op: None },
+                24,
+            ));
+        }
+        ops.push(avx_op(
+            "avx",
+            "vcmppd",
+            "ymm0, ymm1, ymm2, 0x1d",
+            AvxInput::PackedFp { format: FpFormat::F64, width_bits: 256, unary: false, mem_op: None },
+            24,
+        ));
+    } else {
         unavailable.push("avx");
     }
-    if !has_avx2 {
+
+    if has_avx2 {
+        for (m, operands) in [
+            ("vpbroadcastb", "ymm0, byte ptr [r15+1]"),
+            ("vpbroadcastb", "ymm0, xmm1"),
+            ("vpbroadcastw", "ymm0, word ptr [r15+1]"),
+            ("vpbroadcastd", "ymm0, dword ptr [r15+1]"),
+            ("vpbroadcastd", "ymm0, xmm1"),
+            ("vpbroadcastq", "ymm0, qword ptr [r15+1]"),
+            ("vbroadcasti128", "ymm0, xmmword ptr [r15+1]"),
+            ("vbroadcastss", "ymm0, xmm1"),
+            ("vbroadcastsd", "ymm0, xmm1"),
+            ("vextracti128", "xmm0, ymm1, 1"),
+            ("vinserti128", "ymm0, ymm1, xmm2, 1"),
+            ("vperm2i128", "ymm0, ymm1, ymm2, 0x31"),
+            ("vpermq", "ymm0, ymm1, 0x4e"),
+            ("vpermpd", "ymm0, ymm1, 0x1b"),
+            ("vpermd", "ymm0, ymm1, ymm2"),
+            ("vpermps", "ymm0, ymm1, ymm2"),
+            ("vpaddb", "ymm0, ymm1, ymm2"),
+            ("vpaddw", "ymm0, ymm1, ymm2"),
+            ("vpaddd", "ymm0, ymm1, ymm2"),
+            ("vpaddq", "ymm0, ymm1, ymm2"),
+            ("vpsubd", "ymm0, ymm1, ymm2"),
+            ("vpaddsb", "ymm0, ymm1, ymm2"),
+            ("vpaddsw", "ymm0, ymm1, ymm2"),
+            ("vpsubsb", "ymm0, ymm1, ymm2"),
+            ("vpsubsw", "ymm0, ymm1, ymm2"),
+            ("vpaddusb", "ymm0, ymm1, ymm2"),
+            ("vpsubusw", "ymm0, ymm1, ymm2"),
+            ("vpmullw", "ymm0, ymm1, ymm2"),
+            ("vpmulld", "ymm0, ymm1, ymm2"),
+            ("vpmulhw", "ymm0, ymm1, ymm2"),
+            ("vpmulhuw", "ymm0, ymm1, ymm2"),
+            ("vpmuludq", "ymm0, ymm1, ymm2"),
+            ("vpmuldq", "ymm0, ymm1, ymm2"),
+            ("vpmaddwd", "ymm0, ymm1, ymm2"),
+            ("vpmulhrsw", "ymm0, ymm1, ymm2"),
+            ("vpsadbw", "ymm0, ymm1, ymm2"),
+            ("vpabsb", "ymm0, ymm1"),
+            ("vpsignd", "ymm0, ymm1, ymm2"),
+            ("vpavgb", "ymm0, ymm1, ymm2"),
+            ("vpavgw", "ymm0, ymm1, ymm2"),
+            ("vpminsd", "ymm0, ymm1, ymm2"),
+            ("vpmaxud", "ymm0, ymm1, ymm2"),
+            ("vpcmpeqb", "ymm0, ymm1, ymm2"),
+            ("vpcmpgtd", "ymm0, ymm1, ymm2"),
+            ("vpcmpgtq", "ymm0, ymm1, ymm2"),
+            ("vpmovmskb", "eax, ymm1"),
+            ("vpmovmskb", "rax, xmm1"),
+            ("vpshufb", "ymm0, ymm1, ymm2"),
+            ("vpshufd", "ymm0, ymm1, 0x1b"),
+            ("vpshufhw", "ymm0, ymm1, 0x39"),
+            ("vpshuflw", "ymm0, ymm1, 0x4e"),
+            ("vpalignr", "ymm0, ymm1, ymm2, 5"),
+            ("vphaddd", "ymm0, ymm1, ymm2"),
+            ("vphsubw", "ymm0, ymm1, ymm2"),
+            ("vpackuswb", "ymm0, ymm1, ymm2"),
+            ("vpackssdw", "ymm0, ymm1, ymm2"),
+            ("vpackusdw", "ymm0, ymm1, ymm2"),
+            ("vpunpcklbw", "ymm0, ymm1, ymm2"),
+            ("vpunpckhdq", "ymm0, ymm1, ymm2"),
+            ("vpblendw", "ymm0, ymm1, ymm2, 0x55"),
+            ("vpblendd", "ymm0, ymm1, ymm2, 0xa5"),
+            ("vpblendvb", "ymm0, ymm1, ymm2, ymm3"),
+            ("vpblendvb", "xmm0, xmm1, xmm2, xmm3"),
+            ("vpslld", "ymm0, ymm1, 5"),
+            ("vpsrld", "ymm0, ymm1, xmm2"),
+            ("vpsrad", "ymm0, ymm1, 33"),
+            ("vpslldq", "ymm0, ymm1, 5"),
+            ("vpsllvd", "ymm0, ymm1, ymm2"),
+            ("vpsllvq", "ymm0, ymm1, ymm2"),
+            ("vpsrlvd", "ymm0, ymm1, ymm2"),
+            ("vpsrlvq", "ymm0, ymm1, ymm2"),
+            ("vpsravd", "ymm0, ymm1, ymm2"),
+            ("vpmovzxbw", "ymm0, xmm1"),
+            ("vpmovzxbd", "ymm0, qword ptr [r15+1]"),
+            ("vpmovsxwd", "ymm0, xmm1"),
+            ("vpmovsxdq", "ymm0, xmm1"),
+            ("vpinsrb", "xmm0, xmm1, eax, 5"),
+            ("vpinsrd", "xmm0, xmm1, eax, 2"),
+            ("vpinsrq", "xmm0, xmm1, rbx, 1"),
+            ("vpextrd", "eax, xmm1, 2"),
+            ("vpextrq", "rbx, xmm1, 1"),
+        ] {
+            ops.push(avx_op("avx2", m, operands, AvxInput::PackedInt { width_bits: 256 }, 12));
+        }
+        // Explicitly test VEX.128 register dst zeros ymm0h immediately after non-zero sentinel!
+        ops.push(avx_op("avx2", "vpaddd", "xmm0, xmm1, xmm2", AvxInput::PackedInt { width_bits: 128 }, 8));
+    } else {
         unavailable.push("avx2");
     }
-    if !has_fma {
+
+    if has_fma {
+        for (m, operands, fmt, wbits, mem_op2) in [
+            ("vfmadd132ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
+            ("vfmadd213ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
+            ("vfmadd231ss", "xmm0, xmm1, dword ptr [r15+1]", FpFormat::F32, 128, true),
+            ("vfmadd132sd", "xmm0, xmm1, xmm2", FpFormat::F64, 128, false),
+            ("vfmadd213sd", "xmm0, xmm1, xmm2", FpFormat::F64, 128, false),
+            ("vfmsub231ss", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
+            ("vfnmadd213sd", "xmm0, xmm1, xmm2", FpFormat::F64, 128, false),
+            ("vfnmsub132ps", "xmm0, xmm1, xmm2", FpFormat::F32, 128, false),
+            ("vfmadd132ps", "ymm0, ymm1, ymm2", FpFormat::F32, 256, false),
+            ("vfmadd213ps", "ymm0, ymm1, ymm2", FpFormat::F32, 256, false),
+            ("vfmadd231ps", "ymm0, ymm1, ymm2", FpFormat::F32, 256, false),
+            ("vfmadd132pd", "ymm0, ymm1, ymm2", FpFormat::F64, 256, false),
+            ("vfmsub213pd", "ymm0, ymm1, ymm2", FpFormat::F64, 256, false),
+            ("vfnmadd231ps", "ymm0, ymm1, ymm2", FpFormat::F32, 256, false),
+            ("vfnmsub213pd", "ymm0, ymm1, ymm2", FpFormat::F64, 256, false),
+            ("vfmaddsub132ps", "ymm0, ymm1, ymm2", FpFormat::F32, 256, false),
+            ("vfmsubadd231pd", "ymm0, ymm1, ymm2", FpFormat::F64, 256, false),
+            // Aliasing cases: dst == src1 / src2 / src3!
+            ("vfmadd231ps", "ymm0, ymm0, ymm1", FpFormat::F32, 256, false),
+            ("vfmadd213ps", "ymm0, ymm1, ymm0", FpFormat::F32, 256, false),
+            ("vfmadd132sd", "xmm0, xmm0, xmm0", FpFormat::F64, 128, false),
+        ] {
+            let mut ao = avx_op("fma", m, operands, AvxInput::Fma { format: fmt, width_bits: wbits, mem_op2 }, 84);
+            if mem_op2 {
+                ao.mem_offset = 1;
+            }
+            ops.push(ao);
+        }
+    } else {
         unavailable.push("fma");
     }
-    let _ = (has_avx, has_avx2, has_fma);
+
     (ops, unavailable)
 }
 
 pub(super) fn run_avx_differential(dir: &Path) -> Result<(), String> {
     if !std::is_x86_feature_detected!("avx") {
-        eprintln!("skipping 32-byte AVX oracle: host CPU/OS lacks AVX");
-        return Ok(());
+        if std::env::var_os("CUSTOM_IR_ALLOW_NO_AVX").is_some() {
+            eprintln!("skipping 32-byte AVX oracle (CUSTOM_IR_ALLOW_NO_AVX set): host CPU/OS lacks AVX");
+            return Ok(());
+        }
+        return Err("32-byte AVX oracle requires CPU/OS AVX support (set CUSTOM_IR_ALLOW_NO_AVX=1 to skip)".into());
     }
     let (ops, unavailable) = avx_operations();
+    // Verify 32-byte aligned VEX loads/stores fault #GP on 16-byte-aligned-only addresses (r15+16),
+    // while unaligned VEX ALU ops succeed cleanly in the batch above.
+    for (m, operands) in [
+        ("vmovaps", "ymm0, ymmword ptr [r15+16]"),
+        ("vmovapd", "ymmword ptr [r15+16], ymm1"),
+        ("vmovdqa", "ymm2, ymmword ptr [r15+16]"),
+        ("vmovntdq", "ymmword ptr [r15+16], ymm3"),
+        ("vmovntps", "ymmword ptr [r15+16], ymm4"),
+        ("vmovntpd", "ymmword ptr [r15+16], ymm5"),
+    ] {
+        let mut input = [0u8; 8 + STATE];
+        put(&mut input, 8 + 15 * 8, SANDBOX);
+        let op = avx_op("avx_align", m, operands, AvxInput::Random, 1);
+        let write = |name, bytes: &[u8]| fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"));
+        let read = |name| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+        write("input.bin", &input)?;
+        write("avx_fault.s", assembly(&[op], 1).as_bytes())?;
+        for (cmd, args) in [
+            ("as", &["--64", "-o", "avx_fault.o", "avx_fault.s"][..]),
+            ("ld", &["-o", "avx_fault", &format!("--section-start=.sandbox={SANDBOX:#x}"), "avx_fault.o"]),
+            ("objcopy", &["--dump-section", ".testcases=avx_fcode.bin", "--dump-section", ".testlens=avx_flen.bin", "avx_fault", "avx_fcopy"]),
+        ] {
+            let out = Command::new(cmd).current_dir(dir).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+        let fstatus = Command::new("./avx_fault").current_dir(dir).output().map_err(|e| format!("./avx_fault: {e}"))?;
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(fstatus.status.signal(), Some(11), "expected SIGSEGV for unaligned 32B {m}");
+        let fcode = read("avx_fcode.bin")?;
+        let flen = read("avx_flen.bin")?[0];
+        let lifted = X86.lift(Window { address: Address { context: LONG, pc: PC }, bytes: &fcode[..usize::from(flen)] })?;
+        let mut model = AvxModel::new(&input[8..], 0);
+        let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut model, 512)?;
+        assert_eq!(exit, Exit::Trap(arch_x86::GP), "expected #GP for unaligned 32B {m}");
+    }
     let mut inputs = Vec::new();
     let mut rng = Rng(SEED);
     for (id, op) in ops.iter().enumerate() {
@@ -588,5 +939,13 @@ pub(super) fn run_avx_differential(dir: &Path) -> Result<(), String> {
     );
     assert!(mismatches.is_empty(), "AVX oracle mismatches: {mismatches:#?}");
     assert!(family_stats.get("legacy_preserve").is_some_and(|&(p, f)| p > 0 && f == 0));
+    for (feat, fam) in [("avx", "avx"), ("avx2", "avx2"), ("fma", "fma")] {
+        if !unavailable.contains(&feat) {
+            assert!(
+                family_stats.get(fam).is_some_and(|&(p, f)| p > 0 && f == 0),
+                "expected nonzero matched runs for available family {fam}: {family_stats:?}"
+            );
+        }
+    }
     Ok(())
 }

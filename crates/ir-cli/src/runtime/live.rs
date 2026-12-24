@@ -28,7 +28,7 @@ fn runtime_error(error: RuntimeError) -> String { error.to_string() }
 
 fn reg(name: &str) -> Result<RegId, String> {
     if name == "rflags" { return Ok(RFLAGS); }
-    (0..48).map(RegId).find(|&r| arch_x86::X86.register(r).is_some_and(|r| r.name == name))
+    (0..64).map(RegId).find(|&r| arch_x86::X86.register(r).is_some_and(|r| r.name == name))
         .ok_or_else(|| format!("unknown x86 register {name:?}"))
 }
 
@@ -450,6 +450,14 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         return Ok(DiffRun { arch: machine.contract().target, report });
     }
     machine.remove(id).map_err(runtime_error)?;
+    // Capability-gate ymm0h..15h so non-AVX kernels or older v8 peers are never
+    // sent unsolicited high-register queries.
+    let has_ymmh = machine
+        .snapshot(&StateQuery { regs: vec![RegId(48)], mem_spans: Vec::new() })
+        .is_ok_and(|ps| ps.regs.contains_key(&RegId(48)));
+    if has_ymmh {
+        query.regs.extend((48..64).map(RegId));
+    }
     let contract = machine.contract().clone();
     let spans = captures.into_iter().map(|(addr,len,module)| {
         let addr = if module { contract.placement.static_to_runtime(addr).ok_or("relocated capture overflows")? } else { addr };
@@ -467,7 +475,11 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         read_only_image.insert(addr, bytes.to_vec(), false).map_err(runtime_error)?;
     }
     let sp = RegId(4);
-    let config = DiffConfig { entry_query: query, final_regs: [0, 3, 4, 5, 12, 13, 14, 15].map(RegId).to_vec(), mem_spans: spans,
+    let mut final_regs = [0, 3, 4, 5, 12, 13, 14, 15].map(RegId).to_vec();
+    if has_ymmh {
+        final_regs.extend([32, 33, 48, 49].map(RegId));
+    }
+    let config = DiffConfig { entry_query: query, final_regs, mem_spans: spans,
         stack_window: Some(StackWindow { sp, below: stack_bytes, above: stack_bytes.clamp(8, 256) }), read_only_image };
     let program = Program::new(elf);
     let arch = contract.target;

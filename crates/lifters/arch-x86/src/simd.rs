@@ -44,11 +44,6 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     Ok(true)
 }
 
-pub(crate) fn lift_vex(_b: &mut Builder, _i: &Instruction) -> Result<bool, String> {
-    // Populated in Phase 73.3 once the 32-byte AVX differential oracle lands.
-    Ok(false)
-}
-
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "exact iced_x86::Code allowlist for legacy SSE moves and streaming stores"

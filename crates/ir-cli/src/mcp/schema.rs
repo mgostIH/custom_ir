@@ -810,7 +810,7 @@ pub(super) fn runtime_session_control(name: &str) -> Value {
             "checkpoint_id": {"type": "integer", "minimum": 1},
             "mask": string(),
             "hex": string(),
-            "registers": {"type": "object", "additionalProperties": string()},
+            "registers": {"type": "object", "additionalProperties": string(), "description": "Map of register name to decimal/0x-hex value (for >64-bit registers such as xmm0 or ymm0h, pass a 0x-hex value fitting the register width)."},
             "thread_id": string(),
             "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
             "revision_id": string(),
