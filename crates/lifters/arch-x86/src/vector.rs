@@ -201,6 +201,80 @@ pub(crate) fn capture_binary(b: &mut Builder, i: &Instruction, desc: VectorDesc)
     Ok((lhs, rhs))
 }
 
+/// Read only the requested 128-bit halves of a YMM register operand.
+/// Memory operands are always loaded in full (preserving faults/side effects)
+/// before selecting the requested halves.
+pub(crate) fn read_ymm_halves(
+    b: &mut Builder,
+    i: &Instruction,
+    op_idx: u32,
+    need_lo: bool,
+    need_hi: bool,
+) -> Result<(Option<Val>, Option<Val>), String> {
+    if i.op_kind(op_idx) == OpKind::Memory {
+        let full = read_src(b, i, op_idx, VectorDesc::vex256(false))?;
+        let lo = need_lo.then(|| b.extract(full, 0, XMM_WIDTH));
+        let hi = need_hi.then(|| b.extract(full, 128, XMM_WIDTH));
+        return Ok((lo, hi));
+    }
+    let r = i.op_register(op_idx);
+    check_vec_reg(r, VectorDesc::vex256(false))?;
+    let n = r.number() as u16;
+    let lo = need_lo.then(|| b.read(RegId(32 + n), XMM_WIDTH));
+    let hi = need_hi.then(|| b.read(RegId(48 + n), XMM_WIDTH));
+    Ok((lo, hi))
+}
+
+/// Blend two 256-bit VEX operands under an immediate mask, reading only the
+/// 128-bit register halves actually selected while preserving memory loads.
+pub(crate) fn lift_vex256_imm_blend(
+    b: &mut Builder,
+    i: &Instruction,
+    w: Width,
+) -> Result<(), String> {
+    let imm = i.immediate8();
+    let count = 256 / w.bits();
+    let half_count = count / 2;
+    let half_mask = ((1u16 << half_count) - 1) as u8;
+    let lo_mask = imm & half_mask;
+    let hi_mask = (imm >> half_count) & half_mask;
+    let lhs_lo_need = lo_mask != half_mask;
+    let lhs_hi_need = hi_mask != half_mask;
+    let rhs_is_mem = i.op_kind(2) == OpKind::Memory;
+    let rhs_lo_need = rhs_is_mem || lo_mask != 0;
+    let rhs_hi_need = rhs_is_mem || hi_mask != 0;
+    let same_reg = i.op_kind(1) == OpKind::Register
+        && i.op_kind(2) == OpKind::Register
+        && i.op_register(1) == i.op_register(2);
+    let (lhs_lo, lhs_hi) = if same_reg {
+        read_ymm_halves(b, i, 1, lhs_lo_need || rhs_lo_need, lhs_hi_need || rhs_hi_need)?
+    } else {
+        read_ymm_halves(b, i, 1, lhs_lo_need, lhs_hi_need)?
+    };
+    let (rhs_lo, rhs_hi) = if same_reg {
+        (lhs_lo, lhs_hi)
+    } else {
+        read_ymm_halves(b, i, 2, rhs_lo_need, rhs_hi_need)?
+    };
+    let pick_half = |b: &mut Builder, lhs_h: Option<Val>, rhs_h: Option<Val>, mask: u8| {
+        if mask == 0 {
+            return lhs_h.expect("lhs half required");
+        }
+        if mask == half_mask {
+            return rhs_h.expect("rhs half required");
+        }
+        let l = lhs_h.expect("lhs half required");
+        let r = rhs_h.expect("rhs half required");
+        lanes(b, half_count, |b, n| {
+            if ((mask >> n) & 1) != 0 { lane(b, r, w, n) } else { lane(b, l, w, n) }
+        })
+    };
+    let lo = pick_half(b, lhs_lo, rhs_lo, lo_mask);
+    let hi = pick_half(b, lhs_hi, rhs_hi, hi_mask);
+    let merged = b.concat(hi, lo);
+    write_dst(b, i, VectorDesc::vex256(false), merged)
+}
+
 /// Capture all three source operands `(op0, op1, op2)` of a destructive-dest
 /// FMA3 instruction before any write, reusing values on register aliases.
 pub(crate) fn capture_ternary(b: &mut Builder, i: &Instruction, desc: VectorDesc) -> Result<(Val, Val, Val), String> {

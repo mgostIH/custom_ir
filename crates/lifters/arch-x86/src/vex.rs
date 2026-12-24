@@ -28,7 +28,8 @@ use crate::{
     simd::packed,
     vector::{
         VectorDesc, XMM_WIDTH, YMM_WIDTH, capture_binary, capture_ternary, chunk_slice,
-        lane, lane_in_chunk, lanes, per_128_lane, read_narrow_or_xmm, read_src, upper, write_dst,
+        lane, lane_in_chunk, lanes, lift_vex256_imm_blend, per_128_lane,
+        read_narrow_or_xmm, read_src, read_ymm_halves, upper, write_dst,
     },
 };
 use iced_x86::{Code, Instruction, OpKind};
@@ -902,68 +903,84 @@ fn int_ops(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     // Cross-lane 256-bit extract/insert/permute (`WholeVector`)
     match code {
         VEX_Vextracti128_xmmm128_ymm_imm8 | VEX_Vextractf128_xmmm128_ymm_imm8 => {
-            let chunk = if i.op1_kind() == OpKind::Register {
-                let r = i.op1_register();
-                if !r.is_ymm() || r.number() >= 16 {
-                    return Err("vextract*128 expects YMM0..YMM15 source register".into());
-                }
-                let base = if (i.immediate8() & 1) != 0 { 48 } else { 32 };
-                b.read(RegId(base + r.number() as u16), XMM_WIDTH)
-            } else {
-                let src = read_src(b, i, 1, VectorDesc::vex256(false))?;
-                let off = if (i.immediate8() & 1) != 0 { 128 } else { 0 };
-                b.extract(src, off, XMM_WIDTH)
-            };
+            let need_hi = (i.immediate8() & 1) != 0;
+            let (lo, hi) = read_ymm_halves(b, i, 1, !need_hi, need_hi)?;
+            let chunk = if need_hi { hi } else { lo }.expect("selected half read");
             write_dst(b, i, VectorDesc::vex128(false), chunk)?;
             return Ok(true);
         }
         VEX_Vinserti128_ymm_ymm_xmmm128_imm8 | VEX_Vinsertf128_ymm_ymm_xmmm128_imm8 => {
             let desc = VectorDesc::vex256(false);
-            let r = i.op1_register();
-            if i.op1_kind() != OpKind::Register || !r.is_ymm() || r.number() >= 16 {
-                return Err("vinsert*128 expects YMM0..YMM15 operand 1 register".into());
-            }
-            let n = r.number() as u16;
+            let into_hi = (i.immediate8() & 1) != 0;
+            let (lo, hi) = read_ymm_halves(b, i, 1, into_hi, !into_hi)?;
             let s2 = read_src(b, i, 2, VectorDesc::vex128(false))?;
-            let val = if (i.immediate8() & 1) != 0 {
-                // Inserting into upper half reads only the low half (xmmN).
-                let lo = b.read(RegId(32 + n), XMM_WIDTH);
-                b.concat(s2, lo)
+            let val = if into_hi {
+                b.concat(s2, lo.expect("low half read"))
             } else {
-                // Inserting into lower half reads only the high half (ymmNh).
-                let hi = b.read(RegId(48 + n), XMM_WIDTH);
-                b.concat(hi, s2)
+                b.concat(hi.expect("high half read"), s2)
             };
             write_dst(b, i, desc, val)?;
             return Ok(true);
         }
         VEX_Vperm2i128_ymm_ymm_ymmm256_imm8 | VEX_Vperm2f128_ymm_ymm_ymmm256_imm8 => {
             let desc = VectorDesc::vex256(false);
-            let (s1, s2) = capture_binary(b, i, desc)?;
             let imm = i.immediate8();
-            let pick = |b: &mut Builder, sel: u8, zero: bool| {
-                if zero {
+            let lo_sel = (imm & 3, (imm & 0x08) != 0);
+            let hi_sel = ((imm >> 4) & 3, (imm & 0x80) != 0);
+            let uses = |target: u8| {
+                (!lo_sel.1 && lo_sel.0 == target) || (!hi_sel.1 && hi_sel.0 == target)
+            };
+            let s2_mem = i.op_kind(2) == OpKind::Memory;
+            let s1_lo_need = uses(0);
+            let s1_hi_need = uses(1);
+            let s2_lo_need = s2_mem || uses(2);
+            let s2_hi_need = s2_mem || uses(3);
+            let same_reg = i.op_kind(1) == OpKind::Register
+                && i.op_kind(2) == OpKind::Register
+                && i.op_register(1) == i.op_register(2);
+            let (s1_lo, s1_hi) = if same_reg {
+                read_ymm_halves(b, i, 1, s1_lo_need || s2_lo_need, s1_hi_need || s2_hi_need)?
+            } else {
+                read_ymm_halves(b, i, 1, s1_lo_need, s1_hi_need)?
+            };
+            let (s2_lo, s2_hi) = if same_reg {
+                (s1_lo, s1_hi)
+            } else {
+                read_ymm_halves(b, i, 2, s2_lo_need, s2_hi_need)?
+            };
+            let pick = |sel: (u8, bool)| {
+                if sel.1 {
                     lit(XMM_WIDTH, 0)
                 } else {
-                    match sel & 3 {
-                        0 => b.extract(s1, 0, XMM_WIDTH),
-                        1 => b.extract(s1, 128, XMM_WIDTH),
-                        2 => b.extract(s2, 0, XMM_WIDTH),
-                        _ => b.extract(s2, 128, XMM_WIDTH),
+                    match sel.0 {
+                        0 => s1_lo.expect("s1.lo read"),
+                        1 => s1_hi.expect("s1.hi read"),
+                        2 => s2_lo.expect("s2.lo read"),
+                        _ => s2_hi.expect("s2.hi read"),
                     }
                 }
             };
-            let lo = pick(b, imm & 3, (imm & 0x08) != 0);
-            let hi = pick(b, (imm >> 4) & 3, (imm & 0x80) != 0);
+            let lo = pick(lo_sel);
+            let hi = pick(hi_sel);
             let merged = b.concat(hi, lo);
             write_dst(b, i, desc, merged)?;
             return Ok(true);
         }
         VEX_Vpermq_ymm_ymmm256_imm8 | VEX_Vpermpd_ymm_ymmm256_imm8 => {
             let desc = VectorDesc::vex256(false);
-            let src = read_src(b, i, 1, desc)?;
             let imm = u16::from(i.immediate8());
-            let val = lanes(b, 4, |b, n| lane(b, src, Width::B64, (imm >> (2 * n)) & 3));
+            let is_mem = i.op_kind(1) == OpKind::Memory;
+            let need_lo = is_mem || (0..4u16).any(|n| ((imm >> (2 * n)) & 3) < 2);
+            let need_hi = is_mem || (0..4u16).any(|n| ((imm >> (2 * n)) & 3) >= 2);
+            let (lo, hi) = read_ymm_halves(b, i, 1, need_lo, need_hi)?;
+            let val = lanes(b, 4, |b, n| {
+                let idx = (imm >> (2 * n)) & 3;
+                if idx < 2 {
+                    lane(b, lo.expect("lo half read"), Width::B64, idx)
+                } else {
+                    lane(b, hi.expect("hi half read"), Width::B64, idx - 2)
+                }
+            });
             write_dst(b, i, desc, val)?;
             return Ok(true);
         }
@@ -1093,14 +1110,14 @@ fn int_ops(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         return Ok(true);
     }
     if matches!(code, VEX_Vpblendd_xmm_xmm_xmmm128_imm8 | VEX_Vpblendd_ymm_ymm_ymmm256_imm8) {
-        let desc = if code == VEX_Vpblendd_ymm_ymm_ymmm256_imm8 {
-            VectorDesc::vex256(false)
-        } else {
-            VectorDesc::vex128(false)
-        };
+        if code == VEX_Vpblendd_ymm_ymm_ymmm256_imm8 {
+            lift_vex256_imm_blend(b, i, Width::B32)?;
+            return Ok(true);
+        }
+        let desc = VectorDesc::vex128(false);
         let (lhs, rhs) = capture_binary(b, i, desc)?;
         let imm = i.immediate8();
-        let val = lanes(b, desc.width().bits() / 32, |b, n| {
+        let val = lanes(b, 4, |b, n| {
             if ((imm >> n) & 1) != 0 { lane(b, rhs, Width::B32, n) } else { lane(b, lhs, Width::B32, n) }
         });
         write_dst(b, i, desc, val)?;

@@ -86,6 +86,28 @@ fn self_contained_vex256_fma3_and_vzeroupper_semantics() {
     assert!(vins_reads.contains(&RegId(33)), "vinserti128 imm=1 must read xmm1");
     assert!(vins_reads.contains(&RegId(34)), "vinserti128 imm=1 must read xmm2");
     assert!(!vins_reads.contains(&RegId(49)), "vinserti128 imm=1 must NOT read unused ymm1h");
+
+    let read_regs = |bytes: &[u8]| -> Vec<RegId> {
+        let lifted = lifter.lift(Window { address: addr, bytes }).expect("lift");
+        lifted.function.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| {
+            if let Op::ReadReg(r, _) = i.op { Some(r) } else { None }
+        }).collect()
+    };
+    // vperm2i128 ymm0, ymm1, ymm2, 0x20 -> only xmm1 (33) and xmm2 (34).
+    let vp2 = read_regs(&[0xc4, 0xe3, 0x75, 0x46, 0xc2, 0x20]);
+    assert!(vp2.contains(&RegId(33)) && vp2.contains(&RegId(34)));
+    assert!(!vp2.contains(&RegId(49)) && !vp2.contains(&RegId(50)));
+    // vpermq ymm0, ymm1, 0x00 -> only xmm1 (33).
+    let vpq = read_regs(&[0xc4, 0xe3, 0xfd, 0x00, 0xc1, 0x00]);
+    assert!(vpq.contains(&RegId(33)) && !vpq.contains(&RegId(49)));
+    // vpblendd ymm0, ymm1, ymm2, 0xf0 -> only xmm1 (33) and ymm2h (50).
+    let vpbd = read_regs(&[0xc4, 0xe3, 0x75, 0x02, 0xc2, 0xf0]);
+    assert!(vpbd.contains(&RegId(33)) && vpbd.contains(&RegId(50)));
+    assert!(!vpbd.contains(&RegId(49)) && !vpbd.contains(&RegId(34)));
+    // vblendps ymm0, ymm1, ymm2, 0xf0 -> only xmm1 (33) and ymm2h (50).
+    let vbps = read_regs(&[0xc4, 0xe3, 0x75, 0x0c, 0xc2, 0xf0]);
+    assert!(vbps.contains(&RegId(33)) && vbps.contains(&RegId(50)));
+    assert!(!vbps.contains(&RegId(49)) && !vbps.contains(&RegId(34)));
 }
 
 #[test]

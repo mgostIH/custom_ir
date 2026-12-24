@@ -3,8 +3,8 @@ use crate::{
     build::{Builder, Val, lit},
     scalar::integer,
     vector::{
-        VectorDesc, XMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes, per_128_lane,
-        read_narrow_or_xmm, read_src, upper, write_dst,
+        VectorDesc, VectorForm, XMM_WIDTH, capture_binary, lane, lane_in_chunk, lanes,
+        lift_vex256_imm_blend, per_128_lane, read_narrow_or_xmm, read_src, upper, write_dst,
     },
 };
 use iced_x86::{Code, Instruction, OpKind};
@@ -513,6 +513,10 @@ pub(super) fn lift_blend_fp_desc(
     w: Width,
     variable: bool,
 ) -> Result<bool, String> {
+    if !variable && desc.form == VectorForm::Vex256 {
+        lift_vex256_imm_blend(b, i, w)?;
+        return Ok(true);
+    }
     let (dst, src) = capture_binary(b, i, desc)?;
     let mask_vec = if variable {
         if desc.is_vex() {
