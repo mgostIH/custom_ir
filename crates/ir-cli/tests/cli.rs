@@ -157,7 +157,11 @@ fn scorecard_rejects_output_aliases_without_modifying_index() {
     fs::hard_link(&index, &hard).expect("hard link");
     for path in [&index, &symbolic, &hard] {
         let run = custom_ir(&["scorecard", input, "--output", path.to_str().expect("UTF-8 path")]);
-        assert!(!run.status.success() && text(&run.stderr).contains("aliases input index"), "{}", text(&run.stderr));
+        assert!(
+            !run.status.success() && text(&run.stderr).contains("refusing to overwrite input index"),
+            "{}",
+            text(&run.stderr)
+        );
         assert_eq!(fs::read(&index).expect("preserved index"), original);
     }
     fs::remove_dir_all(dir).expect("remove temporary directory");
