@@ -746,10 +746,14 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
             ("haddpd", FpFormat::F64),
             ("hsubpd", FpFormat::F64),
         ] {
-            for (src, same) in [("xmm1", false), ("xmm15", true), ("xmmword ptr [r15]", false)] {
+            for (dst, src, same) in [
+                ("xmm0", "xmm1", false),
+                ("xmm15", "xmm15", true),
+                ("xmm0", "xmmword ptr [r15]", false),
+            ] {
                 ops.push(Op {
                     input: Input::PackedFp { format, unary: false, same },
-                    ..op_fam("sse3", m, &format!("xmm15, {src}"), 0)
+                    ..op_fam("sse3", m, &format!("{dst}, {src}"), 0)
                 });
             }
         }
