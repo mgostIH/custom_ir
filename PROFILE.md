@@ -5375,3 +5375,36 @@ Frozen Rust commit: `977d812a` (`977d812ac3922f4b1e4e4f6d9b62024e35e51868`; **al
 - **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (repeated-build verified, bit-identical to R64–R68).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round69-977d812a-evidence.tar.gz` (`204,792` B; SHA-256 `744e9a52b4e764ae2bec4da5be36fe2a71db93edf7bd23cb429f102cbbb2b9de`; `43/43` `sha256sum -c` OK, `0` forbidden files).
+
+## 72 — Round 70
+
+Frozen Rust commit: `db0a848c` (`db0a848cb2e48262509f393e5690cc0a0a54713b`; **`[irpb] version = 7 → 8`**; **Schema V34**, **QIDX v15**, and all 11 other `versions.toml` formats 100% frozen; **`0` lines changed** in `Cargo.lock`). Tier 1 quiet-host `tools/cert_round.py --jobs 12 --skip-b1 --skip-cold-warm` vs. R69 `977d812a` (with `--baseline-cache .../r69-977d812a` and `--save-candidate-cache .../r70-db0a848c`): **`skip_b1=true`**, **`skip_cold_warm=true`**, **`reuse_b1_j12=false`**, **`baseline_cache_hit=false`** (first run populating both caches for warm R71+ runs); combined task wall time incl. post-cert hash check, Emerald QIDX v15, and `REQUIRE_ALL=1 ./examples/run_all.sh` **`5m51s`** (vs. R69 `15m32s` for `cert_round.py` alone).
+
+| Target | R69 → R70 s (B.2) | V34 Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | --- |
+| `c_sys_easy` | 0.010613 → 0.009863 | 6,991 (`251d4b106fae`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 0.015034 → 0.015237 | 8,364 (`bc21c94b03e0`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 0.012068 → 0.011416 | 7,404 (`0e6e085c9992`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 0.080729 → 0.077965 | 27,440 (`6d8c1b2c9ed6`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 0.014118 → 0.01349 | 7,426 (`f068c2668173`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 0.019145 → 0.019546 | 6,893 (`55da37c705b1`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 0.026781 → 0.025708 | 6,773 (`2bd3b52b190b`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 0.014148 → 0.014514 | 7,111 (`b04e6577cb5c`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 7.758174 → 7.735267 | 360,962 (`e18c89005e7c`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 10.950923 → 11.053678 | 7,768,921 (`a2a038416666`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 4.197017 → 4.23366 | 1,130,794 (`59e89149568d`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1.465844 → 1.5202 | 268,606 (`dc6f1cbd734b`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 15.773407 → 15.659187 | 2,752,367 (`54bfdaf73907`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 23.553649 → 23.203728 | 5,506,845 (`ec19a1454437`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 4.384651 → 4.317414 | 14,211,897 (`f0c1baa390ee`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.alone` | 0.457128 → 0.445743 | 939,231 (`a0ac358c050a`) | 329 / 542 / 1,646 / 775 |
+| `libcocos2d.linked` | 4.325079 → 4.362866 | 14,176,422 (`762d696b68d9`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.linked` | 2.370914 → 2.271551 | 647,049 (`2cd8d34949cc`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked` | 47.872773 → 44.66996 | 11,887,452 (`4354738807da`) | 24,510 / 9,926 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 2.14829 → 2.069448 | 647,193 (`2b01e1b94df2`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 44.650605 → 44.627245 | 11,988,094 (`b84cb05145c3`) | 23,484 / 10,952 / 61,234 / 16,060 |
+
+- **Exact parity & monotonicity:** `21/21` explicit byte-for-byte R69↔R70 V34 SHA-256 parity (`0` diffs, `0` soundness deltas, `0` lost exhaustive, `0` open → exhaustive, `0` lost return PCs, `0` lost returns). B.1 `j1/j12` and B.2 `cold/warm` skipped under Tier 1 (`--skip-b1 --skip-cold-warm`); `r69-977d812a` and `r70-db0a848c` caches populated under `/home/dennis/.cache/custom_ir-cert-baseline/` for R71+.
+- **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R69).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round70-db0a848c-evidence.tar.gz` (`105,724` B; SHA-256 `32211e730ffc567da6c880221041b2077383fadd2df410e80d21bd547926962d`; `19/19` `sha256sum -c` OK, `0` forbidden files).
