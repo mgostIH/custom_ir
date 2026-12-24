@@ -536,10 +536,10 @@ fn aggregate_flags_are_protocol_views_not_machine_ir_cells() {
             ret %new
     }").expect("flags"))]);
     let mut m = IrEvalMachine::new(contract(), (&body, &obs), sparse(ENTRY, [])).expect("machine");
-    m.apply(&StateDelta { regs: [(RFLAGS, Bits::from_u64(Width::B64, 2))].into(), ..Default::default() }).expect("flags delta");
+    m.apply(&StateDelta { regs: [(RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), ..Default::default() }).expect("flags delta");
     assert!(matches!(m.run(RunUntil::Exit), Err(RuntimeError::InvalidProgram(_, msg)) if msg.contains("physical register")));
     let state = m.snapshot(&StateQuery { regs: vec![RFLAGS, cf], ..Default::default() }).expect("aggregate snapshot");
-    assert_eq!((state.regs[&RFLAGS].low_u64(), state.regs[&cf].low_u64()), (2, 0));
+    assert_eq!((state.regs[&RFLAGS].low_u64(), state.regs[&cf].low_u64()), (0x202, 0));
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
 #[test]
 fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
     let flag = arch_common::registers::x86::CF;
-    let regs = [(RFLAGS, Bits::from_u64(Width::B64, 0)), (flag, Bits::from_u64(Width::B1, 1))];
+    let regs = [(RFLAGS, Bits::from_u64(Width::B64, 0x202)), (flag, Bits::from_u64(Width::B1, 1))];
     let body = program(vec![], Term::Return(vec![]));
     assert!(matches!(IrEvalMachine::new(contract(), (&body, &*FLAT), sparse(ENTRY, regs.clone())), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
     assert!(matches!(IrEvalMachine::new(contract(), (&body, &*FLAT), sparse(ENTRY, [(flag, Bits::from_u64(Width::B8, 1))])), Err(RuntimeError::RegisterWidth { reg, .. }) if reg == flag));
@@ -573,6 +573,38 @@ fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
     assert!(matches!(m.install(bad), Err(RuntimeError::InvalidProbe)));
     let s = m.snapshot(&StateQuery { regs: vec![flag, RFLAGS], mem_spans: vec![] }).expect("unchanged flags");
     assert_eq!(s.regs[&flag].low_u64(), s.regs[&RFLAGS].low_u64() & 1);
+}
+
+#[test]
+fn unsupported_x86_rflags_profile_rejected_at_init_and_apply() {
+    let body = program(vec![], Term::Return(vec![]));
+    for bad_rflags in [0x0020_0202u64, 0x0004_0202, 0x0000_4202, 0x0000_0302, 0x0000_0002, 0] {
+        let seed = sparse(ENTRY, [(RFLAGS, Bits::from_u64(Width::B64, bad_rflags))]);
+        let err = IrEvalMachine::new(contract(), (&body, &*FLAT), seed)
+            .err()
+            .expect("unsupported RFLAGS rejected at init");
+        assert!(
+            matches!(err, RuntimeError::Protocol(ir_protocol::ProtocolError::InvalidValue)),
+            "bad_rflags={bad_rflags:#x}: {err}"
+        );
+    }
+    let mut m = IrEvalMachine::new(
+        contract(),
+        (&body, &*FLAT),
+        sparse(ENTRY, [(RFLAGS, Bits::from_u64(Width::B64, 0x0246))]),
+    )
+    .expect("supported CPL3 RFLAGS profile");
+    let err = m
+        .apply(&StateDelta {
+            regs: [(RFLAGS, Bits::from_u64(Width::B64, 0x0020_0202))].into(),
+            ..Default::default()
+        })
+        .expect_err("unsupported RFLAGS rejected at apply");
+    assert!(matches!(err, RuntimeError::Protocol(ir_protocol::ProtocolError::InvalidValue)));
+    let snap = m
+        .snapshot(&StateQuery { regs: vec![RFLAGS], mem_spans: vec![] })
+        .expect("snapshot after rejected apply");
+    assert_eq!(snap.regs[&RFLAGS].low_u64(), 0x0246);
 }
 
 #[test]

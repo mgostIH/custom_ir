@@ -388,12 +388,31 @@ pub struct IrEvalMachine<'a, P> {
     validated: BTreeMap<(usize, usize), Executable<'a>>,
 }
 
+/// Modeled x86-64 status/direction flags (`CF|PF|AF|ZF|SF|DF|OF`).
+const MODELED_X86_RFLAGS_MASK: u64 = 0x0cd5;
+/// Supported CPL3 non-modeled x86-64 RFLAGS bits (`bit 1 = 1, IF = 1`).
+/// Unmodeled user-writable or system bits (e.g., `TF`, `NT`, `AC`, `ID`, or `IF = 0`)
+/// are rejected at replay initialization and mutation boundaries so lifted `PUSHFQ`/`POPFQ`
+/// never silently drop or retain stale aggregate RFLAGS bits.
+const SUPPORTED_X86_RFLAGS_FIXED: u64 = 0x0202;
+
+fn validate_x86_rflags_profile(arch: MachineTarget, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
+    if arch.profile().isa() == arch_common::Isa::X86_64
+        && let Some(flags) = regs.get(&RFLAGS)
+        && (flags.low_u64() & !MODELED_X86_RFLAGS_MASK) != SUPPORTED_X86_RFLAGS_FIXED
+    {
+        return Err(RuntimeError::Protocol(ir_protocol::ProtocolError::InvalidValue));
+    }
+    Ok(())
+}
+
 impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     pub fn new(contract: ImageContract, program: P, mut initial: PartialState) -> Result<Self, RuntimeError> {
         contract.placement.validate()?;
         let arch = contract.target;
         let entry = initial.module_coord()?;
         ir_protocol::contract::validate_regs(arch, &initial.regs)?;
+        validate_x86_rflags_profile(arch, &initial.regs)?;
         ir_protocol::contract::validate_position(arch, entry, &initial.regs, Some(&contract.placement))?;
         if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(flags) = initial.regs.get(&RFLAGS) {
             let flags = flags.low_u64();
@@ -898,6 +917,7 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
         }
         let arch = self.contract.target;
         ir_protocol::contract::validate_regs(arch, &delta.regs)?;
+        validate_x86_rflags_profile(arch, &delta.regs)?;
         let state = &self.state.state;
         // Reject live memory writes that overlap any active lifted instruction or
         // redirected destination's provenance range so `IrEvalMachine` never executes stale IR.
