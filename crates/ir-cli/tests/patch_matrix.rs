@@ -2,15 +2,16 @@
 //! GBA, N64 + env-gated real-binary checks for PE, matched Emerald, and SM64 N64).
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use arch_common::image_sha1;
 use ir_image::{AdmissionPolicy, ImageSource, PatchEdit, PatchSet, PlacementRequest, admit, hex_digest};
 use ir_workbench::workspace::patches::{PatchSetFile, write_patch_file};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[allow(dead_code)]
 #[path = "support/eval_elf.rs"]
@@ -210,16 +211,62 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
     assert!(!n64_cmp.status.success(), "compare --base-vs-patch must cleanly refuse N64");
     let n64_cmp_err = String::from_utf8_lossy(&n64_cmp.stderr);
     assert!(
-        !n64_cmp_err.contains("panicked at") && !n64_cmp_err.is_empty(),
-        "unexpected N64 compare refusal stderr: {n64_cmp_err:?}"
+        n64_cmp_err.contains("unknown option --n64"),
+        "expected exact CLI rejection for --n64, got: {n64_cmp_err:?}"
     );
-    assert!(
-        n64_cmp_err.to_ascii_lowercase().contains("n64")
-            || n64_cmp_err.to_ascii_lowercase().contains("o32")
-            || n64_cmp_err.to_ascii_lowercase().contains("unsupported")
-            || n64_cmp_err.to_ascii_lowercase().contains("requires"),
-        "expected clean N64 refusal message, got: {n64_cmp_err:?}"
-    );
+    // Test O32 check_callee_saved refusal directly via revisioned MCP proof_compare.
+    {
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+                .args(["mcp", "--n64", pstr(&n64_p)])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn n64 mcp"),
+        );
+        let mut stdin = child.0.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.0.stdout.take().expect("stdout"));
+        let mut call = |id: u64, name: &str, args: Value, expect_err: bool| -> Value {
+            let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+            writeln!(stdin, "{msg}").expect("write");
+            stdin.flush().expect("flush");
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).expect("read"), 0, "EOF from n64 mcp");
+            let resp: Value = serde_json::from_str(&line).expect("json-rpc");
+            assert_eq!(resp["result"]["isError"].as_bool(), Some(expect_err), "{name}: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("payload")
+        };
+        let created = call(1, "patch_create", json!({
+            "edits": [{
+                "addr": "0xffffffff80000400",
+                "original_hex": "24020001",
+                "replacement_hex": "24020002"
+            }]
+        }), false);
+        let rev_id = serde_json::from_str::<Value>(created["output"].as_str().expect("out"))
+            .expect("rev json")["revision_id"].as_str().expect("rev id").to_owned();
+        let o32_err = call(2, "proof_compare", json!({
+            "left": {"entry": "0xffffffff80000400"},
+            "right": {"entry": "0xffffffff80000400"},
+            "revision_id": rev_id,
+            "options": {"check_callee_saved": true}
+        }), true);
+        let o32_msg = o32_err["output"].as_str().expect("err text").to_ascii_lowercase();
+        assert!(
+            o32_msg.contains("o32") || o32_msg.contains("callee-saved") || o32_msg.contains("callee_saved"),
+            "expected O32 callee-saved refusal, got: {o32_err}"
+        );
+        drop(stdin);
+        let _ = child.0.wait();
+    }
     assert_eq!(file_sha1(&n64_p), n64_orig_sha);
 }
 
@@ -248,34 +295,74 @@ fn read_va(base: &ir_image::AdmittedImage, raw: &[u8], va: u64, len: usize) -> V
 fn real_binary_patch_matrix_env_gated() {
     let dir = TempDir::new("real");
 
+    // 0. Real ELF: ir_benchmarks/bin/c_sys_easy.elf (gated on IR_BENCHMARKS_DIR).
+    if let Some(bench_dir) = std::env::var_os("IR_BENCHMARKS_DIR").map(PathBuf::from) {
+        let elf_p = bench_dir.join("bin").join("c_sys_easy.elf");
+        assert!(elf_p.is_file(), "IR_BENCHMARKS_DIR set but missing {}", elf_p.display());
+        let before = file_sha1(&elf_p);
+        let bytes = fs::read(&elf_p).expect("read c_sys_easy.elf");
+        let base = admit(ImageSource::Elf(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("admit c_sys_easy");
+        let (&addr, (sym, sz)) = base
+            .symbols()
+            .functions()
+            .iter()
+            .find(|(_, (n, _))| n == "step_global_fsm")
+            .expect("step_global_fsm symbol");
+        assert!(*sz >= 6, "step_global_fsm too small: {sz}");
+        let orig = read_va(&base, &bytes, addr.pc, 6);
+        let repl = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
+        let (repl, exp) = if orig == repl { (vec![0xb8, 0x2b, 0x00, 0x00, 0x00, 0xc3], "0x2b") } else { (repl, "0x2a") };
+        let pfile = dir.join("c_sys_easy.json");
+        let ps = PatchSet::from_edits(vec![
+            PatchEdit::new(addr.pc, orig, repl, None).expect("elf edit"),
+        ]).expect("elf ps");
+        write_patch_file(&pfile, &PatchSetFile::from_patch_set(Some("elf_real".into()), &base, &ps)).expect("write");
+        let ins = cli(&["inspect", "--elf", pstr(&elf_p), "--patch", pstr(&pfile), "--symbol", sym, "--format", "pseudo"]);
+        assert!(ins.status.success(), "{}", String::from_utf8_lossy(&ins.stderr));
+        assert!(String::from_utf8_lossy(&ins.stdout).contains(exp), "{}", String::from_utf8_lossy(&ins.stdout));
+        let ev = cli(&["eval", "--elf", pstr(&elf_p), "--patch", pstr(&pfile), "--symbol", sym, "--reg", "rdi=0", "--format", "json"]);
+        assert!(ev.status.success(), "{}", String::from_utf8_lossy(&ev.stderr));
+        let ev_doc: Value = serde_json::from_slice(&ev.stdout).expect("elf eval json");
+        assert_eq!(ev_doc["final_regs"]["rax"], exp, "{ev_doc}");
+        assert_eq!(file_sha1(&elf_p), before, "c_sys_easy.elf must stay byte-identical");
+    }
+
     // 1. Real PE: sqlite3.dll & GeometryDash.exe (gated on CUSTOM_IR_PE_DIR).
     if let Some(pe_dir) = std::env::var_os("CUSTOM_IR_PE_DIR").map(PathBuf::from) {
         let sqlite = pe_dir.join("sqlite3.dll");
-        if sqlite.is_file() {
+        assert!(sqlite.is_file(), "CUSTOM_IR_PE_DIR set but missing {}", sqlite.display());
+        {
             let before = file_sha1(&sqlite);
             let bytes = fs::read(&sqlite).expect("read sqlite3.dll");
             let base = admit(ImageSource::Pe(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("admit sqlite3");
-            let (&addr, (sym, _)) = base
+            let (&addr, (sym, sz)) = base
                 .symbols()
                 .functions()
                 .iter()
-                .find(|(_, (n, sz))| *sz >= 4 && n == "sqlite3_libversion_number")
-                .or_else(|| base.symbols().functions().iter().find(|(_, (_, sz))| *sz >= 5))
+                .find(|(_, (n, sz))| *sz >= 6 && n == "sqlite3_libversion_number")
+                .or_else(|| base.symbols().functions().iter().find(|(_, (_, sz))| *sz >= 6))
                 .expect("sqlite3 export");
-            let raw_fn = read_va(&base, &bytes, addr.pc, 5);
+            assert!(*sz >= 6);
+            let raw_fn = read_va(&base, &bytes, addr.pc, 6);
             let pfile = dir.join("sqlite.json");
-            let repl = vec![0xb8, 0x2a, 0x00, 0x00, 0x00]; // mov eax, 42
-            let repl = if raw_fn == repl { vec![0xb8, 0x2b, 0x00, 0x00, 0x00] } else { repl };
+            let repl = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
+            let (repl, exp) = if raw_fn == repl { (vec![0xb8, 0x2b, 0x00, 0x00, 0x00, 0xc3], "0x2b") } else { (repl, "0x2a") };
             let ps = PatchSet::from_edits(vec![
                 PatchEdit::new(addr.pc, raw_fn, repl, None).expect("edit"),
             ]).expect("ps");
             write_patch_file(&pfile, &PatchSetFile::from_patch_set(Some("sq".into()), &base, &ps)).expect("write");
             let ins = cli(&["inspect", "--pe", pstr(&sqlite), "--patch", pstr(&pfile), "--symbol", sym, "--format", "pseudo"]);
             assert!(ins.status.success(), "{}", String::from_utf8_lossy(&ins.stderr));
+            assert!(String::from_utf8_lossy(&ins.stdout).contains(exp), "{}", String::from_utf8_lossy(&ins.stdout));
+            let ev = cli(&["eval", "--pe", pstr(&sqlite), "--patch", pstr(&pfile), "--symbol", sym, "--format", "json"]);
+            assert!(ev.status.success(), "{}", String::from_utf8_lossy(&ev.stderr));
+            let ev_doc: Value = serde_json::from_slice(&ev.stdout).expect("sqlite eval json");
+            assert_eq!(ev_doc["final_regs"]["rax"], exp, "{ev_doc}");
             assert_eq!(file_sha1(&sqlite), before, "sqlite3.dll must stay byte-identical");
         }
         let gd = pe_dir.join("GeometryDash.exe");
-        if gd.is_file() {
+        assert!(gd.is_file(), "CUSTOM_IR_PE_DIR set but missing {}", gd.display());
+        {
             let before = file_sha1(&gd);
             let bytes = fs::read(&gd).expect("read gd");
             let base = admit(ImageSource::Pe(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("admit gd");
@@ -291,6 +378,7 @@ fn real_binary_patch_matrix_env_gated() {
             assert_eq!(cmp.status.code(), Some(2), "GD open CFG must honestly return UNKNOWN (exit 2): stderr={} stdout={}", String::from_utf8_lossy(&cmp.stderr), String::from_utf8_lossy(&cmp.stdout));
             let doc: Value = serde_json::from_slice(&cmp.stdout).expect("gd cmp json");
             assert_eq!(doc["verdict"], "Unknown", "{doc}");
+            assert_eq!(doc["blocker"]["kind"], "open_cfg", "{doc}");
             assert_eq!(file_sha1(&gd), before, "GeometryDash.exe must stay byte-identical");
         }
     }
@@ -299,50 +387,62 @@ fn real_binary_patch_matrix_env_gated() {
     if let Some(em_dir) = std::env::var_os("POKEEMERALD_DIR").map(PathBuf::from) {
         let rom_p = em_dir.join("pokeemerald.gba");
         let elf_p = em_dir.join("pokeemerald.elf");
-        if rom_p.is_file() && elf_p.is_file() {
+        assert!(rom_p.is_file(), "POKEEMERALD_DIR set but missing {}", rom_p.display());
+        assert!(elf_p.is_file(), "POKEEMERALD_DIR set but missing {}", elf_p.display());
+        {
             let rom_before = file_sha1(&rom_p);
             let elf_before = file_sha1(&elf_p);
             let rom = fs::read(&rom_p).expect("read rom");
             let elf = fs::read(&elf_p).expect("read elf");
             let base = admit(ImageSource::Gba { rom: &rom, symbols: Some(&elf) }, PlacementRequest::default(), AdmissionPolicy::RequireMatchedCartridge).expect("admit emerald");
-            let (&addr, _) = base
+            let (&addr, (_, sz)) = base
                 .symbols()
                 .functions()
                 .iter()
                 .find(|(_, (n, _))| n == "SanitizeItemId")
                 .expect("SanitizeItemId");
-            let orig = read_va(&base, &rom, addr.pc, 2);
+            assert!(*sz >= 4, "SanitizeItemId too small: {sz}");
+            let orig = read_va(&base, &rom, addr.pc, 4);
             let pfile = dir.join("emerald.json");
             let ps = PatchSet::from_edits(vec![
-                PatchEdit::new(addr.pc, orig, vec![0x00, 0xbf], None).expect("nop edit"),
+                PatchEdit::new(addr.pc, orig, vec![0x2a, 0x20, 0x70, 0x47], None).expect("movs r0,#42; bx lr"),
             ]).expect("ps");
             write_patch_file(&pfile, &PatchSetFile::from_patch_set(Some("em".into()), &base, &ps)).expect("write");
             let ins = cli(&["inspect", "--real", pstr(&em_dir), "--patch", pstr(&pfile), "--symbol", "SanitizeItemId", "--format", "pseudo"]);
             assert!(ins.status.success(), "{}", String::from_utf8_lossy(&ins.stderr));
+            assert!(String::from_utf8_lossy(&ins.stdout).contains("0x2a"), "{}", String::from_utf8_lossy(&ins.stdout));
+            let ev = cli(&["eval", "--real", pstr(&em_dir), "--patch", pstr(&pfile), "--symbol", "SanitizeItemId", "--format", "json"]);
+            assert!(ev.status.success(), "{}", String::from_utf8_lossy(&ev.stderr));
+            let ev_doc: Value = serde_json::from_slice(&ev.stdout).expect("emerald eval json");
+            assert_eq!(ev_doc["final_regs"]["r0"], "0x2a", "{ev_doc}");
             assert_eq!(file_sha1(&rom_p), rom_before);
             assert_eq!(file_sha1(&elf_p), elf_before);
         }
     }
 
     // 3. Real N64 ROM (gated on CUSTOM_IR_SM64_ROM).
-    if let Some(n64_p) = std::env::var_os("CUSTOM_IR_SM64_ROM").map(PathBuf::from)
-        && n64_p.is_file()
-    {
+    if let Some(n64_p) = std::env::var_os("CUSTOM_IR_SM64_ROM").map(PathBuf::from) {
+        assert!(n64_p.is_file(), "CUSTOM_IR_SM64_ROM set but missing {}", n64_p.display());
         let before = file_sha1(&n64_p);
         let bytes = fs::read(&n64_p).expect("read n64");
         let base = admit(ImageSource::N64(bytes), PlacementRequest::default(), AdmissionPolicy::AllowRawCartridge).expect("admit n64");
         let entry = match base.bytes() {
             ir_image::ImageBytes::N64(img) => img.entry.pc,
-            _ => unreachable!(),
+            ir_image::ImageBytes::Elf(_)
+            | ir_image::ImageBytes::Pe(_)
+            | ir_image::ImageBytes::Gba { .. } => unreachable!(),
         };
         let orig = read_va(&base, &[], entry, 4);
+        let repl = 0x2402_002au32.to_be_bytes().to_vec(); // addiu $v0, $zero, 42
+        let (repl, exp) = if orig == repl { (0x2402_002bu32.to_be_bytes().to_vec(), "0x2b") } else { (repl, "0x2a") };
         let pfile = dir.join("sm64.json");
         let ps = PatchSet::from_edits(vec![
-            PatchEdit::new(entry, orig, 0x0000_0000u32.to_be_bytes().to_vec(), None).expect("edit"),
+            PatchEdit::new(entry, orig, repl, None).expect("edit"),
         ]).expect("ps");
         write_patch_file(&pfile, &PatchSetFile::from_patch_set(Some("sm64".into()), &base, &ps)).expect("write");
         let ins = cli(&["inspect", "--n64", pstr(&n64_p), "--patch", pstr(&pfile), "--entry", &format!("{entry:#x}"), "--format", "pseudo"]);
         assert!(ins.status.success(), "{}", String::from_utf8_lossy(&ins.stderr));
+        assert!(String::from_utf8_lossy(&ins.stdout).contains(exp), "{}", String::from_utf8_lossy(&ins.stdout));
         assert_eq!(file_sha1(&n64_p), before, "SM64 ROM must stay byte-identical");
     }
 }

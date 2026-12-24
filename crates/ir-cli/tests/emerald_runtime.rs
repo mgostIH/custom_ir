@@ -480,20 +480,24 @@ fn emerald_headless_irpb_scheduled_keys_and_rom_immutability() {
         };
         wire.apply(&iwram_delta)
             .expect("iwram mutate");
-        // Verify Trace v2 journal exporters refuse unpatched export after a data-only WRAM mutation.
-        let mut journal = ir_runtime::EventJournal::new(
+        // Verify Trace v2 journal exporters refuse unpatched export after a data-only WRAM mutation
+        // on a genuinely attested (verified_interval) journal.
+        let att = wire.attestation();
+        assert_eq!(att.evidence_level, ir_protocol::EvidenceLevel::VerifiedInterval, "{att:?}");
+        let mut journal = ir_runtime::EventJournal::new_with_attestation(
             ir_runtime::journal::SessionId::new(1).expect("sid"),
             contract.clone(),
             vec![],
+            att,
         )
         .expect("journal");
         let mut_cursor = journal.apply(iwram_delta).expect("record data-only mutation");
         let err_all = ir_workbench::trace_export::to_ir_trace_v2_with_report(&journal)
             .expect_err("Trace v2 export must refuse mutated journal");
-        assert!(err_all.to_string().contains("refusing unpatched Trace v2 export"), "{err_all}");
+        assert!(err_all.to_string().contains("journal contains live mutation branch(es)"), "{err_all}");
         let err_branch = ir_workbench::trace_export::to_ir_trace_v2_branch_with_report(&journal, mut_cursor.branch)
             .expect_err("Trace v2 branch export must refuse mutated lineage");
-        assert!(err_branch.to_string().contains("refusing unpatched Trace v2 export"), "{err_branch}");
+        assert!(err_branch.to_string().contains("selected lineage includes mutated branch"), "{err_branch}");
         wire.restore(cp).expect("restore");
         wire.release_checkpoint(cp).expect("release");
         drop(wire);

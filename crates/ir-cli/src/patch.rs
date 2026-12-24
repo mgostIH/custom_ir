@@ -1,6 +1,7 @@
 //! CLI patch-set management (`custom-ir patch ...`) and shared helpers for
 //! `--patch PATH` single-function local re-analysis across CLI commands.
 use std::{
+    collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -74,6 +75,16 @@ impl PatchMeta {
         }
         obj
     }
+}
+
+pub(crate) fn affected_symbols(base: &AdmittedImage, patches: &PatchSet) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for (addr, (name, size)) in base.symbols().functions() {
+        if patches.overlaps(addr.pc, (*size).max(1)) {
+            names.insert(name.clone());
+        }
+    }
+    names.into_iter().take(64).collect()
 }
 
 pub(crate) fn load_and_bind(patch_path: &Path, base: &AdmittedImage) -> Result<ImageRevision, String> {
@@ -423,6 +434,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 let text = serde_json::to_string_pretty(&json!({
                     "verified": true,
                     "patch": meta.json(None),
+                    "affected_symbols": affected_symbols(&raw.image, &meta.patches),
                     "edits": parsed.edits,
                 }))
                 .map_err(|e| e.to_string())?;

@@ -296,8 +296,8 @@ mod tests {
     fn rejects_malformed_oversized_and_excess_xml() {
         let mut next = 0;
         // Unclosed tags and comments do not panic or loop.
-        assert!(parse_target_xml_bytes("<target><!-- unclosed comment", &mut next).unwrap().0.is_empty());
-        assert!(parse_target_xml_bytes("<target><reg name=\"rax\"", &mut next).unwrap().0.is_empty());
+        assert!(parse_target_xml_bytes("<target><!-- unclosed comment", &mut next).expect("unclosed comment").0.is_empty());
+        assert!(parse_target_xml_bytes("<target><reg name=\"rax\"", &mut next).expect("unclosed reg").0.is_empty());
         // Missing/invalid attributes fail cleanly.
         assert!(parse_target_xml_bytes(r#"<reg bitsize="64"/>"#, &mut next).is_err());
         assert!(parse_target_xml_bytes(r#"<reg name="rax"/>"#, &mut next).is_err());
@@ -336,8 +336,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut buf = [0u8; 4096];
             let mut acc = Vec::new();
-            loop {
-                let Ok(n) = stream.read(&mut buf) else { break };
+            while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 { break; }
                 acc.extend_from_slice(&buf[..n]);
                 while let Some(start) = acc.iter().position(|&b| b == b'$') {

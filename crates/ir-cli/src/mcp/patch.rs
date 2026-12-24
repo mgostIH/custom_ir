@@ -5,7 +5,7 @@
 //! `<workspace>/patches/<name>.json` ONLY when `--writable-patches` (or
 //! `--project` + `--writable-overlay`) was explicitly enabled at startup.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Write,
     path::PathBuf,
 };
@@ -18,7 +18,7 @@ use ir_workbench::workspace::patches::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{image_bytes::Image, patch::PatchMeta};
+use crate::{image_bytes::Image, patch::{PatchMeta, affected_symbols}};
 
 use super::{Active, InvalidParams, ToolContext, ToolResult, invalid, parse};
 
@@ -182,16 +182,6 @@ fn decode_edits(raw: Vec<InlineEdit>) -> Result<PatchSet, String> {
         parsed.push(PatchEdit::new(addr, orig, repl, item.label).map_err(|e| e.to_string())?);
     }
     PatchSet::sorted(parsed).map_err(|e| e.to_string())
-}
-
-fn affected_symbols(base: &Image, patches: &PatchSet) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for (addr, (name, size)) in base.symbols().functions() {
-        if patches.overlaps(addr.pc, (*size).max(1)) {
-            names.insert(name.clone());
-        }
-    }
-    names.into_iter().take(64).collect()
 }
 
 fn validate_persist_target(

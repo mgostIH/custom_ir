@@ -1166,12 +1166,12 @@ mod tests {
 
     #[test]
     fn rle_and_stop_reply_adversarial_edge_cases() {
-        assert!(expand_rle(b"*").is_err(), "leading RLE '*'");
+        assert!(expand_rle(b"*!").is_err(), "leading RLE '*' with valid repeat count");
         assert!(expand_rle(b"0*").is_err(), "truncated RLE");
         assert!(expand_rle(&[b'0', b'*', 31]).is_err(), "count byte below 32");
         assert!(expand_rle(&[b'0', b'*', 127]).is_err(), "count byte above 126");
-        assert!(expand_rle(&[b'0', b'*', b'#']).is_err(), "forbidden '#' repeat byte");
-        assert!(expand_rle(&[b'0', b'*', b'$']).is_err(), "forbidden '$' repeat byte");
+        assert!(expand_rle(b"0*#").is_err(), "forbidden '#' repeat byte");
+        assert!(expand_rle(b"0*$").is_err(), "forbidden '$' repeat byte");
         // Expanding past MAX_PACKET_BYTES must fail without OOM.
         let mut oversized = vec![b'0'];
         let chunks = (MAX_PACKET_BYTES / 97) + 2;
@@ -1295,7 +1295,8 @@ mod tests {
             }
         });
         let mut c3 = RspClient::connect(&a3, Duration::from_secs(3)).expect("console connect");
-        assert!(c3.recv_stop_reply().is_err(), "exceeding O console packet cap must error");
+        let err = c3.recv_stop_reply().expect_err("exceeding O console packet cap must error");
+        assert!(err.contains("exceeded maximum console output packets"), "{err}");
         drop(c3);
         let _ = h3.join();
     }

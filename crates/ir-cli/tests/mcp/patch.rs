@@ -275,6 +275,7 @@ fn patch_apply_inline_list_drop_inspect_and_revision_id_diagnostics() {
     let cli_verify: Value = serde_json::from_slice(&cli_verify_raw.stdout).expect("verify json");
     assert_eq!(cli_verify["patch"]["revision_id"], r1["revision_id"]);
     assert_eq!(cli_verify["patch"]["effective_sha1"], r1["effective_sha1"]);
+    assert_eq!(cli_verify["affected_symbols"], r1["affected_symbols"]);
 
     let mcp_eval = parse_out(&mcp.tool(
         "eval_function",
@@ -298,6 +299,19 @@ fn patch_apply_inline_list_drop_inspect_and_revision_id_diagnostics() {
     assert!(mcp_dec["metadata"].is_null(), "patched decompile must suppress base metadata: {mcp_dec}");
     assert_eq!(mcp_dec["patch"]["revision_id"], r1_id);
     assert!(output(&mcp_dec).contains("0x2a"), "{}", output(&mcp_dec));
+    let cli_dec_raw = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .args(["inspect", "--elf", path_text(&elf), "--patch", path_text(&patch_file), "--entry", &format!("{fn_va:#x}"), "--format", "pseudo"])
+        .output()
+        .expect("cli pseudo");
+    assert!(cli_dec_raw.status.success(), "{}", String::from_utf8_lossy(&cli_dec_raw.stderr));
+    let cli_dec = String::from_utf8_lossy(&cli_dec_raw.stdout);
+    let (cli_header, cli_body) = cli_dec.split_once('\n').expect("cli header + body");
+    assert!(
+        cli_header.starts_with(&format!("# image_revision: {}", mcp_dec["patch"]["short_id"].as_str().expect("short_id")))
+            && cli_header.contains(&format!("effective={}", mcp_dec["patch"]["effective_sha1"].as_str().expect("eff"))),
+        "unexpected CLI patch header: {cli_header}"
+    );
+    assert_eq!(output(&mcp_dec).trim(), cli_body.trim(), "CLI and MCP patched pseudo body must match");
 
     // 10. proof_compare check_callee_saved rejected without revision_id, accepted with revision_id and detects rax change.
     let ccs_base_err = mcp.tool(
@@ -328,6 +342,57 @@ fn patch_apply_inline_list_drop_inspect_and_revision_id_diagnostics() {
     assert!(obs_regs.iter().any(|r| r == 0), "rax (0) must remain observed with check_callee_saved+registers=[rbx]: {cmp_doc}");
     assert!(obs_regs.iter().any(|r| r == 3), "rbx (3) must be observed: {cmp_doc}");
     assert!(obs_regs.iter().any(|r| r == 12), "r12 (12) must be observed: {cmp_doc}");
+
+    // 11. MAX_REVISIONS (16) capacity rejection and recovery after patch_drop.
+    let mut created_ids = Vec::new();
+    for i in 0..15u8 {
+        let rev = parse_out(&mcp.tool(
+            "patch_create",
+            json!({
+                "edits": [{
+                    "addr": format!("{patch_va:#x}"),
+                    "original_hex": orig_hex,
+                    "replacement_hex": format!("b8{:02x}000000", 0x30 + i)
+                }]
+            }),
+            false,
+        ));
+        created_ids.push(rev["revision_id"].as_str().expect("rev id").to_owned());
+    }
+    let full_list = parse_out(&mcp.tool("patch_list", json!({}), false));
+    assert_eq!(full_list["revisions"].as_array().expect("revisions").len(), 16);
+    let over_cap = mcp.tool(
+        "patch_create",
+        json!({
+            "edits": [{
+                "addr": format!("{patch_va:#x}"),
+                "original_hex": orig_hex,
+                "replacement_hex": "b850000000"
+            }]
+        }),
+        true,
+    );
+    assert!(
+        output(&over_cap).contains("in-memory revision limit reached (16); call patch_drop first"),
+        "{}",
+        output(&over_cap)
+    );
+    let freed = parse_out(&mcp.tool("patch_drop", json!({"revision_id": created_ids[0]}), false));
+    assert_eq!(freed["dropped"], true);
+    let recovered = parse_out(&mcp.tool(
+        "patch_create",
+        json!({
+            "edits": [{
+                "addr": format!("{patch_va:#x}"),
+                "original_hex": orig_hex,
+                "replacement_hex": "b850000000"
+            }]
+        }),
+        false,
+    ));
+    assert!(recovered["revision_id"].as_str().is_some_and(|s| s.len() == 64), "{recovered}");
+    let after_list = parse_out(&mcp.tool("patch_list", json!({}), false));
+    assert_eq!(after_list["revisions"].as_array().expect("revisions").len(), 16);
 
     mcp.finish();
     assert_eq!(fs::read(&elf).expect("re-read elf"), elf_bytes, "input ELF must stay byte-identical");

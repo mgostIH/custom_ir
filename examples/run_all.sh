@@ -409,63 +409,73 @@ for _ in range(5):
 assert qemu is not None, "failed starting qemu-x86_64 with owned GDB port"
 
 env = {**os.environ, "CUSTOM_IR_GDB_ADAPTER": gdb_adapter}
-mcp = None
 try:
-    mcp = subprocess.Popen(
-        [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
-    )
-    def call(cid, name, args, expect_err=False):
-        mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
-        mcp.stdin.flush()
-        resp = json.loads(mcp.stdout.readline())
-        assert resp["result"]["isError"] is expect_err, (name, resp)
-        return json.loads(resp["result"]["content"][0]["text"])
+    mcp = None
+    try:
+        mcp = subprocess.Popen(
+            [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+        )
+        def call(cid, name, args, expect_err=False):
+            mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
+            mcp.stdin.flush()
+            resp = json.loads(mcp.stdout.readline())
+            assert resp["result"]["isError"] is expect_err, (name, resp)
+            return json.loads(resp["result"]["content"][0]["text"])
 
-    c1 = call(1, "patch_create", {"edits": [{"addr": hex(patch_va), "original_hex": "b829000000", "replacement_hex": "b82a000000"}]})
-    rev1 = json.loads(c1["output"])
-    assert rev1["revision_id"] == cli_rev_id, (rev1, verify)
+        c1 = call(1, "patch_create", {"edits": [{"addr": hex(patch_va), "original_hex": "b829000000", "replacement_hex": "b82a000000"}]})
+        rev1 = json.loads(c1["output"])
+        assert rev1["revision_id"] == cli_rev_id, (rev1, verify)
 
-    c2 = call(2, "patch_apply_inline", {"base_revision_id": cli_rev_id, "edits": [{"addr": hex(tail_va), "original_hex": f"{tail_orig:02x}", "replacement_hex": f"{tail_repl:02x}"}]})
-    rev2 = json.loads(c2["output"])
-    assert rev2["parent_revision_id"] == cli_rev_id, rev2
+        c2 = call(2, "patch_apply_inline", {"base_revision_id": cli_rev_id, "edits": [{"addr": hex(tail_va), "original_hex": f"{tail_orig:02x}", "replacement_hex": f"{tail_repl:02x}"}]})
+        rev2 = json.loads(c2["output"])
+        assert rev2["parent_revision_id"] == cli_rev_id, rev2
 
-    dec = call(3, "decompile_pseudo", {"target": "answer", "revision_id": cli_rev_id})
-    assert dec["metadata"] is None and "0x2a" in dec["output"], dec
+        dec = call(3, "decompile_pseudo", {"target": "answer", "revision_id": cli_rev_id})
+        assert dec["metadata"] is None and "0x2a" in dec["output"], dec
 
-    ev = call(4, "eval_function", {"entry": "answer", "revision_id": cli_rev_id})
-    assert json.loads(ev["output"])["final_regs"]["rax"] == "0x2a", ev
+        ev = call(4, "eval_function", {"entry": "answer", "revision_id": cli_rev_id})
+        assert json.loads(ev["output"])["final_regs"]["rax"] == "0x2a", ev
 
-    st = json.loads(call(5, "runtime_session_start", {"backend": "gdb", "gdb_endpoint": f"127.0.0.1:{port}"})["output"])
-    sid = st["session_id"]
-    call(6, "runtime_session_control", {"session_id": sid, "action": "continue_to_pc", "addr": hex(e_entry)})
+        st = json.loads(call(5, "runtime_session_start", {"backend": "gdb", "gdb_endpoint": f"127.0.0.1:{port}"})["output"])
+        sid = st["session_id"]
+        call(6, "runtime_session_control", {"session_id": sid, "action": "continue_to_pc", "addr": hex(e_entry)})
 
-    app = call(7, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": cli_rev_id})
-    app_doc = json.loads(app["output"])
-    assert app["metadata"] is None and app_doc["changed_bytes"] == 1 and app_doc["evidence_level"] == "diverged", app
+        app = call(7, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": cli_rev_id})
+        app_doc = json.loads(app["output"])
+        assert app["metadata"] is None and app_doc["changed_bytes"] == 1 and app_doc["evidence_level"] == "diverged", app
 
-    insp1 = json.loads(call(8, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
-    assert insp1["memory"][0]["hex"] == "b82a000000", insp1
+        insp1 = json.loads(call(8, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
+        assert insp1["memory"][0]["hex"] == "b82a000000", insp1
 
-    rev_back = call(9, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": "base"})
-    rev_back_doc = json.loads(rev_back["output"])
-    assert rev_back["metadata"] is None and rev_back_doc["changed_bytes"] == 1 and rev_back_doc["code_generation"] == 2, rev_back
+        rev_back = call(9, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": "base"})
+        rev_back_doc = json.loads(rev_back["output"])
+        assert rev_back["metadata"] is None and rev_back_doc["changed_bytes"] == 1 and rev_back_doc["code_generation"] == 2, rev_back
 
-    insp2 = json.loads(call(10, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
-    assert insp2["memory"][0]["hex"] == "b829000000", insp2
+        insp2 = json.loads(call(10, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
+        assert insp2["memory"][0]["hex"] == "b829000000", insp2
 
-    call(11, "runtime_session_extract_observations", {"session_id": sid}, expect_err=True)
-    closed = call(12, "runtime_session_close", {"session_id": sid})
-    assert closed["metadata"] is None, closed
+        call(11, "runtime_session_extract_observations", {"session_id": sid}, expect_err=True)
+        closed = call(12, "runtime_session_close", {"session_id": sid})
+        assert closed["metadata"] is None, closed
+
+        mcp.stdin.close()
+        rc = mcp.wait(timeout=3)
+        assert rc == 0, f"expected clean MCP exit 0, got {rc}"
+    finally:
+        if mcp is not None:
+            if mcp.poll() is None:
+                try:
+                    if mcp.stdin is not None and not mcp.stdin.closed:
+                        mcp.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    mcp.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    mcp.kill()
+                    mcp.wait()
 finally:
-    if mcp is not None:
-        if mcp.stdin is not None:
-            mcp.stdin.close()
-        try:
-            mcp.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            mcp.kill()
-            mcp.wait()
     qemu.kill()
     qemu.wait()
 
