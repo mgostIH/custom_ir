@@ -90,6 +90,9 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         }
         let mut value = context.sessions.start(context.live, context.gba_rom, context.gdb_extra, req, resolved)?;
         let sid = value.get("session_id").and_then(Value::as_u64);
+        if sid.is_some_and(|id| context.sessions.is_patched_or_diverged(id)) {
+            context.index_metadata = false;
+        }
         let backend = value.get("backend").cloned();
         let mut trimmed = false;
         for key in ["gba_scope", "attestation", "evidence_level", "code_generation", "objects", "base_sha1", "effective_sha1"] {
@@ -137,7 +140,7 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
 pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::InspectRequest = parse(arguments)?;
-    if context.sessions.is_patched(req.session_id) {
+    if context.sessions.is_patched_or_diverged(req.session_id) {
         context.index_metadata = false;
     }
     let res = context.sessions.inspect(req);
@@ -146,7 +149,8 @@ pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContex
 
 pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
-    if arguments.get("session_id").and_then(Value::as_u64).is_some_and(|sid| context.sessions.is_patched(sid))
+    let sid = arguments.get("session_id").and_then(Value::as_u64);
+    if sid.is_some_and(|id| context.sessions.is_patched_or_diverged(id))
         || arguments.get("action").and_then(Value::as_str) == Some("apply_revision")
     {
         context.index_metadata = false;
@@ -166,7 +170,9 @@ pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContex
             stored.meta.static_base,
         ))
     });
-    if res.as_ref().is_ok_and(|v| v.get("patched") == Some(&Value::Bool(true)) || v.get("action").and_then(Value::as_str) == Some("apply_revision")) {
+    if sid.is_some_and(|id| context.sessions.is_patched_or_diverged(id))
+        || res.as_ref().is_ok_and(|v| v.get("patched") == Some(&Value::Bool(true)) || v.get("action").and_then(Value::as_str) == Some("apply_revision"))
+    {
         context.index_metadata = false;
     }
     emit_json(res, context)
@@ -175,7 +181,7 @@ pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContex
 pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::CloseRequest = parse(arguments)?;
-    if context.sessions.is_patched(req.session_id) {
+    if context.sessions.is_patched_or_diverged(req.session_id) {
         context.index_metadata = false;
     }
     let res = context.sessions.close(req.session_id);
@@ -185,7 +191,7 @@ pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<
 pub(super) fn runtime_session_extract_observations(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::ExtractRequest = parse(arguments)?;
-    if context.sessions.is_patched(req.session_id) {
+    if context.sessions.is_patched_or_diverged(req.session_id) {
         context.index_metadata = false;
     }
     let res = context.sessions.extract_observations(req);

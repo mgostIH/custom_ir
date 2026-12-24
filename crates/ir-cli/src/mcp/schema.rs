@@ -669,6 +669,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "assume_default_mxcsr": boolean(),
             "observe": {"type": "string", "enum": ["return", "events", "ram"]},
             "registers": {"type": "array", "items": string()},
+            "check_callee_saved": boolean(),
             "zero_extend": {"type": "array", "items": string()},
             "private_stack": string(),
             "left_table": string(),
@@ -682,7 +683,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "format": {"type": "string", "enum": ["json"]},
         }
     });
-    tool(name, "Compare two symbols/entries inside the startup-bound image (provide left and right selector objects; when revision_id is supplied, right compares the patched ImageRevision against left's BaseImage; zero request-supplied paths). Use compare_functions for inline IR. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
+    tool(name, "Compare two symbols/entries inside the startup-bound image (provide left and right selector objects; when revision_id is supplied, right compares the patched ImageRevision against left's BaseImage, and options.check_callee_saved expands ABI callee-saved GPRs; zero request-supplied paths). Use compare_functions for inline IR. Always emits JSON. Pass assume_default_mxcsr: true explicitly in options when desired.",
         json!({"left": side, "right": side, "options": options, "revision_id": string()}),
         &["left", "right"])
 }

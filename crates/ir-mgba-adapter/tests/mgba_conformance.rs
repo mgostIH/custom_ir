@@ -11,7 +11,7 @@ use ir_protocol::transport::TransportMachine;
 use ir_protocol::{
     AddrSpan, Bits, Boundary, CheckpointBudget, CheckpointId, Coord, EventPayload,
     ImageContract, ImageDigest, MemSpanQuery, MutableMachine, ObservableMachine,
-    PRIMARY_INPUT_PORT, Placement, RegId, ReturnGoal, ReversibleMachine, RunUntil,
+    PRIMARY_INPUT_PORT, Placement, ProbeMode, RegId, ReturnGoal, ReversibleMachine, RunUntil,
     RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, TransferKind, Width,
 };
 
@@ -177,6 +177,13 @@ fn finish_rom(mut rom: Vec<u8>) -> Vec<u8> {
     rom
 }
 
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn write_custom_rom(tag: &str, bytes: &[u8]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ir_mgba_test_{}_{tag}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -284,5 +291,127 @@ fn hardware_irq_during_return_stops_at_interrupt_boundary() {
         matches!(stop.reason, StopReason::ExternalBoundary(Boundary::Interrupt(TargetAddr::Module(_)))),
         "expected Boundary::Interrupt, got {stop:?}"
     );
+    let _ = fs::remove_dir_all(rom_path.parent().unwrap());
+}
+
+#[test]
+fn multi_frame_boot_key_schedule_wram_mutate_checkpoint_and_watchpoint() {
+    if !is_available() {
+        eprintln!("skipping multi_frame_boot_key_schedule_wram_mutate_checkpoint_and_watchpoint: libmgba unavailable");
+        return;
+    }
+    let mut rom = vec![0u8; 0x200];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    // Header entry @ 0x0800_0000: b 0x0800_00c0
+    put32(&mut rom, 0x00, 0xea00_002e);
+    // ARM @ 0x0800_00c0:
+    //   r0 = KEYINPUT (0x0400_0130), r1 = IWRAM (0x0300_0000)
+    //   loop:
+    //     r2 = [r1 + 0]; r2 += 1; [r1 + 0] = r2
+    //     r3 = (~ldrh([r0])) & 0x03ff
+    //     r4 = [r1 + 4]; r4 |= r3; [r1 + 4] = r4
+    //     b loop
+    put32(&mut rom, 0xc0, 0xe59f_0038); // ldr r0, [pc, #0x38] -> 0x100 (KEYINPUT)
+    put32(&mut rom, 0xc4, 0xe59f_1038); // ldr r1, [pc, #0x38] -> 0x104 (IWRAM)
+    put32(&mut rom, 0xc8, 0xe59f_5038); // ldr r5, [pc, #0x38] -> 0x108 (0x03ff)
+    // loop @ 0xcc:
+    put32(&mut rom, 0xcc, 0xe591_2000); // ldr r2, [r1]
+    put32(&mut rom, 0xd0, 0xe282_2001); // add r2, r2, #1
+    put32(&mut rom, 0xd4, 0xe581_2000); // str r2, [r1]
+    put32(&mut rom, 0xd8, 0xe1d0_30b0); // ldrh r3, [r0]
+    put32(&mut rom, 0xdc, 0xe1e0_3003); // mvn r3, r3
+    put32(&mut rom, 0xe0, 0xe003_3005); // and r3, r3, r5
+    put32(&mut rom, 0xe4, 0xe591_4004); // ldr r4, [r1, #4]
+    put32(&mut rom, 0xe8, 0xe184_4003); // orr r4, r4, r3
+    put32(&mut rom, 0xec, 0xe581_4004); // str r4, [r1, #4]
+    put32(&mut rom, 0xf0, 0xeaff_fff5); // b 0xcc
+    put32(&mut rom, 0x100, 0x0400_0130);
+    put32(&mut rom, 0x104, GBA_IWRAM_BASE);
+    put32(&mut rom, 0x108, 0x03ff);
+
+    let rom_path = write_custom_rom("multiframe_sched", &finish_rom(rom));
+    let _rom_dir_guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let schedule = ir_mgba_adapter::parse_key_schedule("1-2:A+Start,3:B").expect("parse schedule");
+    assert_eq!(ir_mgba_adapter::keys_at_frame(&schedule, 0), 0);
+    assert_eq!(ir_mgba_adapter::keys_at_frame(&schedule, 1), 0x0009);
+    assert_eq!(ir_mgba_adapter::keys_at_frame(&schedule, 3), 0x0002);
+
+    let run_once = || {
+        let mut cfg = MgbaConfig::new(rom_path.clone());
+        cfg.boot_frames = 4;
+        cfg.key_schedule = schedule.clone();
+        cfg.checkpoint_budget = CheckpointBudget {
+            max_checkpoints: 2,
+            max_total_bytes: 16 * 1024 * 1024,
+        };
+        let mut m = MgbaMachine::open(&cfg).expect("open MgbaMachine");
+        let q = StateQuery {
+            regs: vec![RegId(2), RegId(4), RegId(15)],
+            mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 0x20).unwrap())],
+        };
+        let booted = m.snapshot(&q).expect("booted snapshot");
+        let count = u32::from_le_bytes(booted.mem.read_exact(u64::from(GBA_IWRAM_BASE), 4).unwrap().try_into().unwrap());
+        let seen_keys = u32::from_le_bytes(booted.mem.read_exact(u64::from(GBA_IWRAM_BASE + 4), 4).unwrap().try_into().unwrap());
+        assert!(count > 100, "expected multi-frame loop progress, got {count}");
+        assert_eq!(seen_keys, 0x000b, "expected A|Start|B observed across scheduled frames, got {seen_keys:#x}");
+
+        // Checkpoint, mutate WRAM + verify readback, restore checkpoint + verify revert.
+        let cp = m.checkpoint().expect("checkpoint");
+        m.apply(&StateDelta {
+            mem: vec![(u64::from(GBA_IWRAM_BASE + 0x10), 0xdead_beefu32.to_le_bytes().to_vec())],
+            ..StateDelta::default()
+        })
+        .expect("wram mutate");
+        let mutated = m.snapshot(&q).expect("mutated snapshot");
+        assert_eq!(
+            mutated.mem.read_exact(u64::from(GBA_IWRAM_BASE + 0x10), 4).unwrap(),
+            0xdead_beefu32.to_le_bytes()
+        );
+        // ROM stays strictly read-only.
+        assert!(matches!(
+            m.apply(&StateDelta {
+                mem: vec![(u64::from(GBA_ROM_BASE), vec![0x00])],
+                ..StateDelta::default()
+            }),
+            Err(RuntimeError::ReadOnlyMemory(_))
+        ));
+        m.restore(cp).expect("restore");
+        let restored = m.snapshot(&q).expect("restored snapshot");
+        assert_eq!(restored.mem, booted.mem);
+        m.release_checkpoint(cp).expect("release");
+
+        // Install write watchpoint on loop counter IWRAM+0x00 and verify WatchHit delta fires.
+        let wp = m
+            .install(ir_protocol::ProbeSpec {
+                trigger: ir_protocol::Trigger::MemAccess {
+                    span: AddrSpan::new(u64::from(GBA_IWRAM_BASE), 4).unwrap(),
+                    access: ir_protocol::AccessKind::Write,
+                },
+                projections: vec![ir_protocol::Projection::WriteDelta],
+                mode: ProbeMode::Stream,
+            })
+            .expect("install counter watchpoint");
+        let stop = m.run(RunUntil::Steps(30)).expect("step with watchpoint");
+        assert_eq!(stop.reason, StopReason::StepLimit);
+        let events = m.drain_events().expect("drain events");
+        let hit = events
+            .iter()
+            .find(|e| matches!(e.payload, EventPayload::WatchHit { .. }))
+            .expect("expected WatchHit on loop counter");
+        let EventPayload::WatchHit { delta: Some(delta), .. } = &hit.payload else {
+            panic!("expected WriteDelta on WatchHit");
+        };
+        let old_v = u32::from_le_bytes(delta.old_bytes.as_slice().try_into().unwrap());
+        let new_v = u32::from_le_bytes(delta.new_bytes.as_slice().try_into().unwrap());
+        assert_eq!(new_v, old_v.wrapping_add(1), "counter delta mismatch: {old_v} -> {new_v}");
+        m.remove(wp).expect("remove wp");
+        (booted.regs, booted.mem)
+    };
+
+    let first = run_once();
+    let second = run_once();
+    assert_eq!(first, second, "multi-frame scheduled boot must be deterministic");
     let _ = fs::remove_dir_all(rom_path.parent().unwrap());
 }

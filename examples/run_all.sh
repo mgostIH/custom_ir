@@ -1,7 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Run all 6 Round 62 zero-copyright showcase demos end-to-end.
+# Run all 7 zero-copyright showcase demos end-to-end.
 set -euo pipefail
+
+REQUIRE_ALL="${REQUIRE_ALL:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --require-all) REQUIRE_ALL=1 ;;
+        --help|-h)
+            echo "usage: $0 [--require-all] (or REQUIRE_ALL=1)"
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${CUSTOM_IR_BIN:-$ROOT/target/release/custom-ir}"
@@ -271,8 +286,201 @@ print("  demo06 OK: MCP tools=", len(names))
 PY
 PASSED=$((PASSED + 1))
 
+echo "=== Demo 07: First-Class Patch Revision Loop (CLI + compare + MCP + live QEMU apply_revision) ==="
+if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
+    cc -O0 -no-pie -g0 "$ROOT/examples/07_patch_revision_loop/demo.c" -o "$TMP/demo07.elf"
+    "$BIN" elf "$TMP/demo07.elf" --index-all --index-out "$TMP/demo07.index.gz"
+    python3 - "$BIN" "$GDB_ADAPTER" "$TMP/demo07.elf" "$TMP/demo07.index.gz" "$TMP/demo07.patch.json" <<'PY'
+import hashlib, json, os, socket, struct, subprocess, sys, time
+
+bin_path, gdb_adapter, elf_path, idx_path, patch_path = sys.argv[1:]
+orig_bytes = open(elf_path, "rb").read()
+orig_sha1 = hashlib.sha1(orig_bytes).hexdigest()
+
+# Minimal ELF64 parser to locate `answer()` entry, `mov $0x29,%eax`, and a disjoint byte.
+e_entry = struct.unpack_from("<Q", orig_bytes, 24)[0]
+e_phoff = struct.unpack_from("<Q", orig_bytes, 32)[0]
+e_shoff = struct.unpack_from("<Q", orig_bytes, 40)[0]
+e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", orig_bytes, 54)
+loads = []
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", orig_bytes, off)
+    if p_type == 1:
+        loads.append((p_vaddr, p_filesz, p_offset))
+def va_to_off(va, n):
+    for s, l, o in loads:
+        if s <= va and va + n <= s + l:
+            return o + (va - s)
+    raise RuntimeError(f"VA {va:#x} not mapped")
+
+sym_va = None
+for i in range(e_shnum):
+    soff = e_shoff + i * e_shentsize
+    _, sh_type, _, _, sh_offset, sh_size, sh_link, _, _, sh_entsize = struct.unpack_from("<IIQQQQIIQQ", orig_bytes, soff)
+    if sh_type == 2 and sh_entsize >= 24:
+        str_off = e_shoff + sh_link * e_shentsize
+        _, _, _, _, st_off, st_size, _, _, _, _ = struct.unpack_from("<IIQQQQIIQQ", orig_bytes, str_off)
+        strtab = orig_bytes[st_off:st_off + st_size]
+        for j in range(0, sh_size, sh_entsize):
+            st_name, _, _, _, st_value, st_sz = struct.unpack_from("<IBBHQQ", orig_bytes, sh_offset + j)
+            end = strtab.index(b"\x00", st_name)
+            if strtab[st_name:end] == b"answer":
+                sym_va = st_value
+                sym_sz = max(st_sz, 16)
+                break
+assert sym_va is not None, "answer symbol not found"
+fn_off = va_to_off(sym_va, sym_sz)
+rel = orig_bytes[fn_off:fn_off + sym_sz].index(bytes([0xb8, 0x29, 0x00, 0x00, 0x00]))
+patch_va = sym_va + rel
+tail_va = patch_va + 5
+tail_orig = orig_bytes[va_to_off(tail_va, 1)]
+tail_repl = tail_orig ^ 0xff
+
+# 1. CLI patch init / add / verify + compare --base-vs-patch --check-callee-saved.
+subprocess.run([bin_path, "patch", "init", "--file", patch_path, "--elf", elf_path, "--name", "demo07"], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([
+    bin_path, "patch", "add", "--file", patch_path, "--elf", elf_path,
+    "--addr", hex(patch_va), "--original", "b829000000", "--replacement", "b82a000000", "--label", "ret42",
+], check=True, stdout=subprocess.DEVNULL)
+verify = json.loads(subprocess.check_output([bin_path, "patch", "verify", "--file", patch_path, "--elf", elf_path, "--format", "json"], text=True))
+assert verify["verified"] is True, verify
+cli_rev_id = verify["patch"]["revision_id"]
+
+cmp_proc = subprocess.run([
+    bin_path, "compare", "--base-vs-patch", "--elf", elf_path, "--patch", patch_path,
+    "--symbol", "answer", "--check-callee-saved", "--format", "json",
+], text=True, capture_output=True)
+assert cmp_proc.returncode == 1, (cmp_proc.returncode, cmp_proc.stderr, cmp_proc.stdout)
+cmp_doc = json.loads(cmp_proc.stdout)
+assert cmp_doc["verdict"] == "Divergent", cmp_doc
+assert 0 in cmp_doc["contract"]["registers"] and 3 in cmp_doc["contract"]["registers"], cmp_doc
+
+# 2. Live QEMU -g listener owned by the spawned qemu-x86_64 process.
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def owns_port(pid, port):
+    inodes = set()
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                tgt = os.readlink(f"/proc/{pid}/fd/{fd}")
+                if tgt.startswith("socket:[") and tgt.endswith("]"):
+                    inodes.add(tgt[8:-1])
+            except OSError:
+                pass
+    except OSError:
+        return False
+    suffix = f":{port:04X}"
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            for line in open(table).read().splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 10 and cols[1].endswith(suffix) and cols[3] == "0A" and cols[9] in inodes:
+                    return True
+        except OSError:
+            pass
+    return False
+
+qemu = None
+port = None
+for _ in range(5):
+    cand = free_port()
+    p = subprocess.Popen(["qemu-x86_64", "-g", str(cand), elf_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        if p.poll() is not None:
+            break
+        if owns_port(p.pid, cand):
+            ready = True
+            break
+        time.sleep(0.01)
+    if ready:
+        qemu, port = p, cand
+        break
+    p.kill()
+    p.wait()
+assert qemu is not None, "failed starting qemu-x86_64 with owned GDB port"
+
+env = {**os.environ, "CUSTOM_IR_GDB_ADAPTER": gdb_adapter}
+mcp = subprocess.Popen(
+    [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+)
+try:
+    def call(cid, name, args, expect_err=False):
+        mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
+        mcp.stdin.flush()
+        resp = json.loads(mcp.stdout.readline())
+        assert resp["result"]["isError"] is expect_err, (name, resp)
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    c1 = call(1, "patch_create", {"edits": [{"addr": hex(patch_va), "original_hex": "b829000000", "replacement_hex": "b82a000000"}]})
+    rev1 = json.loads(c1["output"])
+    assert rev1["revision_id"] == cli_rev_id, (rev1, verify)
+
+    c2 = call(2, "patch_apply_inline", {"base_revision_id": cli_rev_id, "edits": [{"addr": hex(tail_va), "original_hex": f"{tail_orig:02x}", "replacement_hex": f"{tail_repl:02x}"}]})
+    rev2 = json.loads(c2["output"])
+    assert rev2["parent_revision_id"] == cli_rev_id, rev2
+
+    dec = call(3, "decompile_pseudo", {"target": "answer", "revision_id": cli_rev_id})
+    assert dec["metadata"] is None and "0x2a" in dec["output"], dec
+
+    ev = call(4, "eval_function", {"entry": "answer", "revision_id": cli_rev_id})
+    assert json.loads(ev["output"])["final_regs"]["rax"] == "0x2a", ev
+
+    st = json.loads(call(5, "runtime_session_start", {"backend": "gdb", "gdb_endpoint": f"127.0.0.1:{port}"})["output"])
+    sid = st["session_id"]
+    call(6, "runtime_session_control", {"session_id": sid, "action": "continue_to_pc", "addr": hex(e_entry)})
+
+    app = call(7, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": cli_rev_id})
+    app_doc = json.loads(app["output"])
+    assert app["metadata"] is None and app_doc["changed_bytes"] == 1 and app_doc["evidence_level"] == "diverged", app
+
+    insp1 = json.loads(call(8, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
+    assert insp1["memory"][0]["hex"] == "b82a000000", insp1
+
+    rev_back = call(9, "runtime_session_control", {"session_id": sid, "action": "apply_revision", "revision_id": "base"})
+    rev_back_doc = json.loads(rev_back["output"])
+    assert rev_back["metadata"] is None and rev_back_doc["changed_bytes"] == 1 and rev_back_doc["code_generation"] == 2, rev_back
+
+    insp2 = json.loads(call(10, "runtime_session_inspect", {"session_id": sid, "memory": [f"{patch_va:#x}:5"]})["output"])
+    assert insp2["memory"][0]["hex"] == "b829000000", insp2
+
+    call(11, "runtime_session_extract_observations", {"session_id": sid}, expect_err=True)
+    closed = call(12, "runtime_session_close", {"session_id": sid})
+    assert closed["metadata"] is None, closed
+finally:
+    mcp.stdin.close()
+    try:
+        mcp.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        mcp.kill()
+        mcp.wait()
+    qemu.kill()
+    qemu.wait()
+
+assert hashlib.sha1(open(elf_path, "rb").read()).hexdigest() == orig_sha1, "input ELF modified!"
+print("  demo07 OK: patch CLI + compare + MCP + live QEMU apply_revision/revert rev=", cli_rev_id[:12])
+PY
+    PASSED=$((PASSED + 1))
+else
+    echo "  demo07 SKIP: ir-gdb-adapter or qemu-x86_64 unavailable"
+    SKIPPED=$((SKIPPED + 1))
+fi
+
 if [[ "$SKIPPED" -eq 0 ]]; then
     echo "All $PASSED showcase demos PASSED."
 else
-    echo "$PASSED passed, $SKIPPED skipped (build missing adapters to run all 6)."
+    echo "$PASSED passed, $SKIPPED skipped (build missing adapters to run all 7)."
+    if [[ "$REQUIRE_ALL" -eq 1 ]]; then
+        echo "error: --require-all / REQUIRE_ALL=1 rejected $SKIPPED skipped demo(s)" >&2
+        exit 1
+    fi
 fi

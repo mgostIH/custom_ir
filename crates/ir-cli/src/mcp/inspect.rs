@@ -4,7 +4,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use crate::{eval, format::{Format as InspectFormat, IrFormat}};
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
-use super::{FunctionTarget, InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_number, present_string, selector};
+use super::{InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_number, present_string, selector};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +34,17 @@ struct Decompile {
     radius_blocks: Option<usize>,
     #[serde(default, deserialize_with = "present_number")]
     limit_blocks: Option<usize>,
+    #[serde(default, deserialize_with = "present_string")]
+    revision_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    #[serde(default, alias = "selector", deserialize_with = "present_string")]
+    target: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    revision_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,11 +97,27 @@ struct Specialize {
 #[derive(Clone, Copy)]
 pub(super) enum Kind { Decompile, Export, Slice, Specialize }
 
-fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectOptions), InvalidParams> {
+fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectOptions, Option<String>), InvalidParams> {
     fn take<T: DeserializeOwned>(args: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<T>, InvalidParams> {
         args.remove(key).map(serde_json::from_value).transpose().map_err(|e| invalid(format!("{key}: {e}")))
     }
     let args = arguments.as_object_mut().ok_or_else(|| invalid("expected an object"))?;
+    if matches!(kind, Kind::Slice | Kind::Specialize) && args.contains_key("revision_id") {
+        let tool_name = match kind {
+            Kind::Slice => "slice_function",
+            Kind::Specialize => "specialize_function",
+            Kind::Decompile | Kind::Export => unreachable!(),
+        };
+        return Err(invalid(format!(
+            "revision_id is not supported by {tool_name}; use decompile_pseudo, export_ir, eval_function, check_*, or proof_compare"
+        )));
+    }
+    if matches!(kind, Kind::Decompile | Kind::Export)
+        && let Some(raw) = args.get("revision_id")
+        && raw.as_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)"));
+    }
     let max_functions = take::<usize>(args, "max_functions")?;
     let root_only = take::<bool>(args, "root_only")?;
     let assume_default_mxcsr = take(args, "assume_default_mxcsr")?.unwrap_or(false);
@@ -99,9 +126,9 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
         let view = take::<String>(args, "view")?;
         (view.as_deref().map(View::parse).transpose().map_err(invalid)?, take(args, "mem2reg")?.unwrap_or(false))
     };
-    let (target, mut options) = match kind {
+    let (target, mut options, rev_id) = match kind {
         Kind::Decompile => {
-            let Decompile { target, strict, verbose, smt_prune, around_pc, blocks, radius_blocks, limit_blocks } = parse(arguments)?;
+            let Decompile { target, strict, verbose, smt_prune, around_pc, blocks, radius_blocks, limit_blocks, revision_id } = parse(arguments)?;
             if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
             if around_pc.is_some() && blocks.is_some() {
                 return Err(invalid("around_pc and blocks are mutually exclusive"));
@@ -139,11 +166,11 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             }
             options.window_radius = radius_blocks;
             options.window_limit = limit_blocks;
-            (target, options)
+            (target, options, revision_id)
         }
         Kind::Export => {
-            let FunctionTarget { target } = parse(arguments)?;
-            (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads))
+            let Export { target, revision_id } = parse(arguments)?;
+            (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads), revision_id)
         }
         Kind::Slice => {
             let Slice { target, direction, seed, format, strict_flat_memory, full_memory, radius_blocks, limit_blocks } = parse(arguments)?;
@@ -169,7 +196,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             options.direction_slice = Some(query);
             options.window_radius = radius_blocks;
             options.window_limit = limit_blocks;
-            (target, options)
+            (target, options, None)
         }
         Kind::Specialize => {
             let Specialize { target, regs, format, include_initial_data, verbose, strict, closed_image,
@@ -197,9 +224,12 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
                 selector(&literal)?;
                 options.specialize.add_owned(reg, literal).map_err(invalid)?;
             }
-            (target, options)
+            (target, options, None)
         }
     };
+    if rev_id.as_deref() == Some("") {
+        return Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)"));
+    }
     if let Some(max) = max_functions {
         if !(1..=options.limits.max_functions).contains(&max) {
             return Err(invalid(format!("max_functions must be in 1..={}", options.limits.max_functions)));
@@ -209,17 +239,12 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     }
     if let Some(root_only) = root_only { options.root_only = root_only; }
     options.view = View::resolve(view, mem2reg, options.pseudo_strict).map_err(invalid)?;
-    Ok((function_target(target)?, options))
+    Ok((function_target(target)?, options, rev_id))
 }
 
-pub(super) fn run(kind: Kind, mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let rev_id = if matches!(kind, Kind::Decompile | Kind::Export) {
-        super::patch::peel_revision_id(&mut arguments)?
-    } else {
-        None
-    };
+pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let ToolContext { active, bound, project, overlay, trace, out, spec, revisions, index_metadata, patch_meta, .. } = context;
-    let (target, options) = inspect_options(kind, arguments)?;
+    let (target, options, rev_id) = inspect_options(kind, arguments)?;
     Ok(spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
         if let Some(raw_rev) = rev_id.as_deref()
             && let Some(stored) = revisions.resolve(raw_rev)?

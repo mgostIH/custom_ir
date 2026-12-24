@@ -1163,4 +1163,139 @@ mod tests {
         assert!(decode_reg_slots("x0").is_err());
         assert!(decode_reg_slots("01x").is_err());
     }
+
+    #[test]
+    fn rle_and_stop_reply_adversarial_edge_cases() {
+        assert!(expand_rle(b"0*").is_err(), "truncated RLE");
+        assert!(expand_rle(&[b'0', b'*', 31]).is_err(), "count byte below 32");
+        assert!(expand_rle(&[b'0', b'*', 127]).is_err(), "count byte above 126");
+        assert!(expand_rle(&[b'0', b'*', b'#']).is_err(), "forbidden '#' repeat byte");
+        assert!(expand_rle(&[b'0', b'*', b'$']).is_err(), "forbidden '$' repeat byte");
+        // Expanding past MAX_PACKET_BYTES must fail without OOM.
+        let mut oversized = vec![b'0'];
+        let chunks = (MAX_PACKET_BYTES / 97) + 2;
+        for _ in 0..chunks {
+            oversized.extend_from_slice(&[b'*', 126]);
+        }
+        assert!(expand_rle(&oversized).is_err(), "oversized RLE expansion must fail");
+
+        assert!(parse_stop_reply("Tzz").is_err());
+        assert!(parse_stop_reply("T05watch:zz;").is_err());
+        assert!(parse_stop_reply("Wzz").is_err());
+        assert!(parse_stop_reply("W").is_err());
+        assert!(parse_stop_reply("Xzz").is_err());
+        assert!(parse_stop_reply("Q").is_err());
+        assert!(parse_stop_reply("").is_err());
+    }
+
+    #[test]
+    fn fragmented_reads_nak_retry_limit_and_console_packet_cap() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        fn read_cmd(s: &mut TcpStream, acc: &mut Vec<u8>) -> Option<String> {
+            let mut buf = [0u8; 256];
+            loop {
+                if let Some(start) = acc.iter().position(|&b| b == b'$')
+                    && let Some(rel_end) = acc[start + 1..].iter().position(|&b| b == b'#')
+                {
+                    let end = start + 1 + rel_end;
+                    if acc.len() >= end + 3 {
+                        let cmd = String::from_utf8_lossy(&acc[start + 1..end]).into_owned();
+                        acc.drain(..end + 3);
+                        return Some(cmd);
+                    }
+                }
+                let n = s.read(&mut buf).ok()?;
+                if n == 0 { return None; }
+                acc.extend_from_slice(&buf[..n]);
+            }
+        }
+
+        fn serve_handshake(s: &mut TcpStream, acc: &mut Vec<u8>, byte_by_byte: bool) {
+            let send = |s: &mut TcpStream, bytes: &[u8]| {
+                if byte_by_byte {
+                    for &b in bytes {
+                        let _ = s.write_all(&[b]);
+                        let _ = s.flush();
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    let _ = s.write_all(bytes);
+                    let _ = s.flush();
+                }
+            };
+            while let Some(cmd) = read_cmd(s, acc) {
+                let _ = s.write_all(b"+");
+                let _ = s.flush();
+                if cmd.starts_with("qSupported") {
+                    send(s, &frame_packet(b"PacketSize=400"));
+                } else if cmd == "vCont?" {
+                    send(s, &frame_packet(b""));
+                } else if cmd == "qC" {
+                    send(s, &frame_packet(b""));
+                    return;
+                }
+            }
+        }
+
+        // 1. One-byte-at-a-time fragmented RSP packet reads.
+        let l1 = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let a1 = format!("127.0.0.1:{}", l1.local_addr().expect("addr").port());
+        let h1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().expect("accept");
+            let mut acc = Vec::new();
+            serve_handshake(&mut s, &mut acc, true);
+            for &b in &frame_packet(b"OK") {
+                if s.write_all(&[b]).is_err() || s.flush().is_err() { return; }
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut ack = [0u8; 1];
+            let _ = s.read(&mut ack);
+        });
+        let mut c1 = RspClient::connect(&a1, Duration::from_secs(3)).expect("fragmented connect");
+        assert_eq!(c1.features.packet_size, 0x400);
+        assert_eq!(c1.recv_raw().expect("fragmented OK"), b"OK");
+        drop(c1);
+        let _ = h1.join();
+
+        // 2. NAK retry limit on repeated bad checksums marks client desynced and errors out.
+        let l2 = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let a2 = format!("127.0.0.1:{}", l2.local_addr().expect("addr").port());
+        let h2 = thread::spawn(move || {
+            let (mut s, _) = l2.accept().expect("accept");
+            let mut acc = Vec::new();
+            serve_handshake(&mut s, &mut acc, false);
+            let mut buf = [0u8; 64];
+            for _ in 0..MAX_RETRIES {
+                if s.write_all(b"$OK#00").is_err() || s.flush().is_err() { return; }
+                let _ = s.read(&mut buf);
+            }
+        });
+        let mut c2 = RspClient::connect(&a2, Duration::from_secs(3)).expect("nak connect");
+        let err = c2.recv_raw().expect_err("bad checksum retry limit");
+        assert!(err.contains("retry limit exceeded"), "{err}");
+        assert!(c2.is_desynced());
+        drop(c2);
+        let _ = h2.join();
+
+        // 3. Consecutive O<hex> console packets exceeding MAX_XFER_CHUNKS fail cleanly.
+        let l3 = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let a3 = format!("127.0.0.1:{}", l3.local_addr().expect("addr").port());
+        let h3 = thread::spawn(move || {
+            let (mut s, _) = l3.accept().expect("accept");
+            let mut acc = Vec::new();
+            serve_handshake(&mut s, &mut acc, false);
+            let o_pkt = frame_packet(b"O4142");
+            let mut buf = [0u8; 64];
+            for _ in 0..=MAX_XFER_CHUNKS {
+                if s.write_all(&o_pkt).is_err() || s.flush().is_err() { return; }
+                let _ = s.read(&mut buf);
+            }
+        });
+        let mut c3 = RspClient::connect(&a3, Duration::from_secs(3)).expect("console connect");
+        assert!(c3.recv_stop_reply().is_err(), "exceeding O console packet cap must error");
+        drop(c3);
+        let _ = h3.join();
+    }
 }

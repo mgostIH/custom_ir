@@ -42,7 +42,9 @@ Stage 2: relational behavior
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
-      For --base-vs-patch, pass callee-saved registers (e.g. rbx) explicitly to check preservation.
+  --check-callee-saved           With --base-vs-patch only: also observe the target ABI's
+      standard callee-saved GPRs (SysV rbx/rsp/rbp/r12-r15; Win64 adds rsi/rdi;
+      AAPCS r4-r11/sp) alongside the return register and any --register flags.
   --zero-extend REG:BITS         Repeatable entry premise: bits above the low BITS are zero.
       For narrow arguments only when guaranteed by the caller, never inferred.
   --private-stack REG:BYTES:ALIGN[:RESIDUE] Hide [entry SP - BYTES, SP); SP % ALIGN == RESIDUE (default 0)
@@ -77,6 +79,8 @@ pub(super) struct Options {
     #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
+    #[serde(skip)]
+    check_callee_saved: bool,
     zero_extend: Vec<String>,
     #[serde(deserialize_with = "present")]
     private_stack: Option<String>,
@@ -159,6 +163,7 @@ pub(crate) struct BoundOptionsRequest {
     #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
+    check_callee_saved: bool,
     zero_extend: Vec<String>,
     #[serde(deserialize_with = "present")]
     private_stack: Option<String>,
@@ -186,6 +191,7 @@ impl BoundOptionsRequest {
             assume_default_mxcsr: self.assume_default_mxcsr,
             observe: self.observe,
             registers: self.registers,
+            check_callee_saved: self.check_callee_saved,
             zero_extend: self.zero_extend,
             private_stack: self.private_stack,
             left_table: self.left_table,
@@ -239,6 +245,9 @@ impl BoundSideRequest {
 }
 
 pub(crate) fn run_bound(bound: &BoundImage<'_, '_>, request: BoundCompareRequest, out: &mut impl Write) -> Result<u8, String> {
+    if request.options.check_callee_saved {
+        return Err("check_callee_saved requires revision_id (base-vs-patch comparison)".into());
+    }
     let left = request.left.into_source(bound)?;
     let right = request.right.into_source(bound)?;
     let mut options = request.options.into_options();
@@ -729,6 +738,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
         if flag == "--canonical-inputs" { o.canonical_inputs = true; continue; }
         if flag == "--assume-default-mxcsr" { o.assume_default_mxcsr = true; continue; }
         if flag == "--base-vs-patch" { base_vs_patch = true; continue; }
+        if flag == "--check-callee-saved" { o.check_callee_saved = true; continue; }
         let value = image_bytes::value(&flag, &mut args)?;
         match flag.as_str() {
             "--patch" => single_patch = Some(value),
@@ -793,6 +803,9 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             }
         }
     }
+    if o.check_callee_saved && !base_vs_patch {
+        return Err("--check-callee-saved requires --base-vs-patch".into());
+    }
     if base_vs_patch || single_patch.is_some() {
         if !inputs[0].is_empty() || !inputs[1].is_empty() {
             return Err("--base-vs-patch/--patch cannot be combined with --left-* or --right-* options".into());
@@ -853,7 +866,7 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     let mut queries = [(CheckKind::Assert, &o.assert), (CheckKind::Bounds, &o.bounds), (CheckKind::Reach, &o.reach)].into_iter()
         .filter_map(|(kind, query)| query.as_deref().map(|query| (kind, query)));
     let property = queries.next();
-    if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
+    if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty() || o.check_callee_saved
         || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()
         || o.axioms.is_some() || o.left_axioms.is_some() || o.right_axioms.is_some()
         || !o.ram.is_empty() || !o.init_reg.is_empty()) {
@@ -880,6 +893,9 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
         Source::Ir(_) | Source::Machine(_, _, None, _) | Source::Gba(..) => false,
     }) {
         return Err("receipt packages require exception-inclusive comparison".into());
+    }
+    if o.check_callee_saved && (left_ax.is_some() || right_ax.is_some()) {
+        return Err("--check-callee-saved is not supported with --axioms".into());
     }
     let comparison = if !matched {
         claim::Comparison::new(claim::CompareVerdict::Unknown, unknown("contract", "subject kind, ABI or signature mismatch"))
@@ -1012,6 +1028,9 @@ fn compare_with_axioms_cli(
     }
     if !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() {
         return Err("--axioms in compare does not support --zero-extend or --left-table/--right-table yet".into());
+    }
+    if o.check_callee_saved {
+        return Err("--check-callee-saved is not supported with --axioms".into());
     }
     let stack_base = 0x7000_0000_u64;
     let raw_stack_size = if let Some(spec) = o.private_stack.as_deref() {
@@ -1150,9 +1169,7 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Compar
     };
     let arch = abi.map(|a| if a.name == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter });
     let reg = |name| check::register(name, arch);
-    if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
-    let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
-    if registers.is_empty() && let Some(abi) = abi { registers.extend(abi.results.first()); }
+    let registers = observed_registers(abi, &o.registers, o.check_callee_saved, arch)?;
     if o.zero_extend.len() > 64 { return Err("at most 64 register premises".into()); }
     let mut zero_extend = BTreeMap::new();
     for spec in &o.zero_extend {
@@ -1249,6 +1266,38 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
     Ok(claim::Comparison::new(verdict, report))
 }
 
+fn observed_registers(
+    abi: Option<&arch_common::Abi<'_>>,
+    explicit: &[String],
+    check_callee_saved: bool,
+    arch: Option<&dyn arch_common::Lifter>,
+) -> Result<BTreeSet<RegId>, String> {
+    if explicit.len() > 64 {
+        return Err("at most 64 observed registers".into());
+    }
+    let mut registers = explicit
+        .iter()
+        .map(|name| check::register(name, arch))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if (registers.is_empty() || check_callee_saved)
+        && let Some(abi) = abi
+    {
+        registers.extend(abi.results.first());
+    }
+    if check_callee_saved {
+        let abi = abi.ok_or("--check-callee-saved is not supported for standalone IR")?;
+        registers.extend(callee_saved_gprs(abi)?);
+    }
+    Ok(registers)
+}
+
+fn callee_saved_gprs(abi: &arch_common::Abi<'_>) -> Result<Vec<RegId>, String> {
+    match abi.name {
+        "sysv" | "win64" | "aapcs" => Ok(abi.callee_saved.iter().copied().filter(|r| r.0 < 16).collect()),
+        other => Err(format!("--check-callee-saved is not supported for ABI {other:?}")),
+    }
+}
+
 fn bits(b: &Bits) -> Value { json!({"width_bits":b.width(),"value":b.to_string()}) }
 
 fn registers(bank: &BTreeMap<RegId, Bits>) -> Value {
@@ -1291,4 +1340,79 @@ fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
             "host_reads":w.host_reads.iter().map(|(&(i,_),v)|json!({"ordinal":i,"bits":bits(v)})).collect::<Vec<_>>(),
             "host_registers":w.host_registers.iter().map(|(i,r)|json!({"ordinal":i,"registers":registers(r)})).collect::<Vec<_>>()},
         "left":execution(&w.left,d.faults[0]),"right":execution(&w.right,d.faults[1])})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callee_saved_gprs_match_abi_and_reject_unsupported() {
+        let sysv = callee_saved_gprs(&arch_common::abi::SYSV).expect("sysv");
+        assert_eq!(sysv, vec![RegId(3), RegId(4), RegId(5), RegId(12), RegId(13), RegId(14), RegId(15)]);
+        assert!(!sysv.contains(&arch_common::registers::x86::FS_BASE));
+
+        let win64 = callee_saved_gprs(&arch_common::abi::WIN64).expect("win64");
+        assert_eq!(
+            win64,
+            vec![RegId(3), RegId(4), RegId(5), RegId(6), RegId(7), RegId(12), RegId(13), RegId(14), RegId(15)]
+        );
+        assert!(!win64.contains(&arch_common::registers::x86::GS_BASE));
+        assert!(win64.iter().all(|r| r.0 < 16));
+
+        let aapcs = callee_saved_gprs(&arch_common::abi::AAPCS).expect("aapcs");
+        assert_eq!(
+            aapcs,
+            vec![RegId(4), RegId(5), RegId(6), RegId(7), RegId(8), RegId(9), RegId(10), RegId(11), RegId(13)]
+        );
+
+        let err = callee_saved_gprs(&arch_common::abi::O32).expect_err("o32 unsupported");
+        assert!(err.contains("o32"), "{err}");
+
+        let mut out = Vec::new();
+        let cli_err = cli(
+            vec!["--check-callee-saved".into(), "--left-ir".into(), "a".into(), "--right-ir".into(), "b".into()],
+            &mut out,
+        )
+        .expect_err("must require --base-vs-patch");
+        assert!(cli_err.contains("--base-vs-patch"), "{cli_err}");
+
+        // Exercise the production register-selection helper directly.
+        let with_flag = observed_registers(
+            Some(&arch_common::abi::SYSV),
+            &["rbx".into()],
+            true,
+            Some(&arch_x86::X86),
+        )
+        .expect("observed registers with check_callee_saved");
+        assert!(with_flag.contains(&RegId(0)), "rax must remain observed when --check-callee-saved is set");
+        assert!(with_flag.contains(&RegId(3)), "rbx must remain observed");
+        for r in &sysv {
+            assert!(with_flag.contains(r), "missing callee-saved reg {r:?}");
+        }
+        let without_flag = observed_registers(
+            Some(&arch_common::abi::SYSV),
+            &["rbx".into()],
+            false,
+            Some(&arch_x86::X86),
+        )
+        .expect("observed registers without check_callee_saved");
+        assert_eq!(without_flag, BTreeSet::from([RegId(3)]));
+
+        // Early --axioms rejection fires before loading sides.
+        let ax_err = run(
+            [
+                Source::Ir(standalone::inline("fn @a() -> () { entry: ret }").expect("a")),
+                Source::Ir(standalone::inline("fn @b() -> () { entry: ret }").expect("b")),
+            ],
+            Options {
+                check_callee_saved: true,
+                axioms: Some("unused.json".into()),
+                ..Options::default()
+            },
+            &mut out,
+        )
+        .expect_err("must reject --check-callee-saved with --axioms before loading sides");
+        assert_eq!(ax_err, "--check-callee-saved is not supported with --axioms");
+    }
 }

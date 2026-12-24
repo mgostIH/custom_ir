@@ -37,7 +37,7 @@ pub(crate) mod session {
             _r: StartRequest,
             _p: Option<(ir_image::RevisionId, ir_image::PatchSet, String, u64)>,
         ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn is_patched(&self, _id: u64) -> bool { false }
+        pub(crate) fn is_patched_or_diverged(&mut self, _id: u64) -> bool { false }
         pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn control_json(
             &mut self,

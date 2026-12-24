@@ -18,7 +18,7 @@ use ir_image::{
     AdmittedImage, ImageRevision, MAX_PATCH_EDITS, MAX_PATCH_TOTAL_BYTES, PatchEdit, PatchSet,
     RevisionId,
 };
-use ir_index::overlay::{Overlay, OverlayProvenance, PcSelector, Stamped};
+use ir_index::overlay::{Overlay, PcSelector, Stamped};
 use serde::{Deserialize, Serialize};
 
 pub const PATCH_SET_VERSION: u32 = 1;
@@ -1131,9 +1131,11 @@ fn base_inst_span_len(base: &AdmittedImage, sel: PcSelector, fallback_ctx: u32) 
 /// Re-bind presentation-only `Overlay v2` metadata onto `rev` in memory.
 ///
 /// Function names, structs, enums, and site notes carry over via existing
-/// `PcSelector` / `<entry>@<source>` anchors, and any site or function
+/// `PcSelector` / `<entry>@<source>` anchors. Any site or function
 /// overlapping patched bytes (including bytes inside a multi-byte base
-/// instruction) is marked explicitly with [`PATCHED_OVERLAY_MARKER`].
+/// instruction) is recorded in `patched_functions` / `patched_sites`, and
+/// existing comments are suffixed with [`PATCHED_OVERLAY_MARKER`] without
+/// fabricating provenance on commentless notes.
 /// `overlay.json` on disk is never modified.
 pub fn rebind_overlay_for_revision(
     overlay: &Overlay,
@@ -1220,14 +1222,10 @@ pub fn rebind_overlay_for_revision(
 }
 
 fn append_marker(slot: &mut Option<Stamped<String>>) {
-    match slot {
-        Some(stamped) if !stamped.value.contains(PATCHED_OVERLAY_MARKER) => {
-            stamped.value = format!("{} {PATCHED_OVERLAY_MARKER}", stamped.value);
-        }
-        Some(_) => {}
-        None => {
-            *slot = Some(Stamped::new(PATCHED_OVERLAY_MARKER.to_owned(), OverlayProvenance::Agent));
-        }
+    if let Some(stamped) = slot
+        && !stamped.value.contains(PATCHED_OVERLAY_MARKER)
+    {
+        stamped.value = format!("{} {PATCHED_OVERLAY_MARKER}", stamped.value);
     }
 }
 
@@ -1235,7 +1233,7 @@ fn append_marker(slot: &mut Option<Stamped<String>>) {
 mod tests {
     use super::*;
     use ir_image::{AdmissionPolicy, ImageSource, PlacementRequest, admit};
-    use ir_index::overlay::{FunctionNote, OVERLAY_VERSION, SiteNote};
+    use ir_index::overlay::{FunctionNote, OVERLAY_VERSION, OverlayProvenance, SiteNote};
 
     #[test]
     fn patch_store_validates_names_symlinks_bindings_and_rebinds_overlay_read_only() {
@@ -1363,6 +1361,10 @@ mod tests {
         let rebound = rebind_overlay_for_revision(&ov, &base, &rev, Some((0x0800_0100, 0x0800_0120)), &BTreeSet::new());
         assert_eq!(ov, orig_ov, "original overlay must stay untouched");
         assert!(rebound.patched_functions.contains("0x08000100"));
+        assert!(
+            rebound.overlay.functions["0x08000100"].comment.is_none(),
+            "commentless dirty function must not synthesize fake [overlay:agent] comment provenance"
+        );
         assert!(rebound.patched_sites.contains("0x08000100/ctx1@0x08000101/ctx1"));
         assert!(rebound.patched_sites.contains("0x08000101"));
         assert!(!rebound.patched_sites.contains("0x08000100/ctx1@0x08000180/ctx1"));
@@ -1388,9 +1390,11 @@ mod tests {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
     #[test]
     fn write_new_file_safe_is_exclusive_symlink_safe_and_lock_serializes() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ir-wb-safe-export-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 
         let dst = dir.join("out.bin");
         write_new_file_safe(&dst, b"first").expect("initial exclusive write");

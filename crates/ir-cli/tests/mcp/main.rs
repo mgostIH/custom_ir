@@ -31,6 +31,7 @@ mod check;
 mod evaluate;
 mod helpers;
 mod inspection;
+mod patch;
 mod query;
 mod runtime_overlay;
 mod startup;

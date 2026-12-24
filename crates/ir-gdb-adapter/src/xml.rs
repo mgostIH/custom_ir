@@ -291,4 +291,84 @@ mod tests {
         assert_eq!(multi[0].segment_base, 0x1000);
         assert_eq!(multi[1].segment_base, 0x2000);
     }
+
+    #[test]
+    fn rejects_malformed_oversized_and_excess_xml() {
+        let mut next = 0;
+        // Unclosed tags and comments do not panic or loop.
+        assert!(parse_target_xml_bytes("<target><!-- unclosed comment", &mut next).unwrap().0.is_empty());
+        assert!(parse_target_xml_bytes("<target><reg name=\"rax\"", &mut next).unwrap().0.is_empty());
+        // Missing/invalid attributes fail cleanly.
+        assert!(parse_target_xml_bytes(r#"<reg bitsize="64"/>"#, &mut next).is_err());
+        assert!(parse_target_xml_bytes(r#"<reg name="rax"/>"#, &mut next).is_err());
+        assert!(parse_target_xml_bytes(r#"<reg name="rax" bitsize="0"/>"#, &mut next).is_err());
+        assert!(parse_target_xml_bytes(r#"<reg name="rax" bitsize="1025"/>"#, &mut next).is_err());
+        assert!(parse_target_xml_bytes(r#"<reg name="rax" bitsize="64" regnum="zz"/>"#, &mut next).is_err());
+
+        // Oversized target.xml and libraries.xml hit MAX_XML_BYTES.
+        let huge = " ".repeat(MAX_XML_BYTES + 1);
+        assert!(parse_target_xml_bytes(&huge, &mut next).is_err());
+        assert!(parse_libraries_xml(&huge).is_err());
+
+        // Exceeding MAX_XML_INCLUDES and MAX_XML_REGS fails cleanly.
+        let many_inc = (0..=MAX_XML_INCLUDES)
+            .map(|i| format!(r#"<xi:include href="f{i}.xml"/>"#))
+            .collect::<String>();
+        assert!(parse_target_xml_bytes(&many_inc, &mut next).is_err());
+
+        let many_regs = (0..=MAX_XML_REGS)
+            .map(|i| format!(r#"<reg name="r{i}" bitsize="32"/>"#))
+            .collect::<String>();
+        assert!(parse_target_xml_bytes(&many_regs, &mut next).is_err());
+    }
+
+    #[test]
+    fn xi_include_cycles_terminate_cleanly_over_rsp() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+        use crate::rsp::frame_packet;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let mut acc = Vec::new();
+            loop {
+                let Ok(n) = stream.read(&mut buf) else { break };
+                if n == 0 { break; }
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(start) = acc.iter().position(|&b| b == b'$') {
+                    let Some(rel_end) = acc[start + 1..].iter().position(|&b| b == b'#') else { break };
+                    let end = start + 1 + rel_end;
+                    if acc.len() < end + 3 { break; }
+                    let cmd = String::from_utf8_lossy(&acc[start + 1..end]).into_owned();
+                    acc.drain(..end + 3);
+                    let _ = stream.write_all(b"+");
+                    let reply = if cmd.starts_with("qSupported") {
+                        "PacketSize=400;qXfer:features:read+".to_owned()
+                    } else if cmd.contains("target.xml") {
+                        r#"l<target><xi:include href="a.xml"/><reg name="rax" bitsize="64" regnum="0"/></target>"#.to_owned()
+                    } else if cmd.contains("a.xml") {
+                        r#"l<feature><xi:include href="b.xml"/></feature>"#.to_owned()
+                    } else if cmd.contains("b.xml") {
+                        r#"l<feature><xi:include href="a.xml"/><xi:include href="target.xml"/><reg name="rbx" bitsize="64" regnum="1"/></feature>"#.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    if stream.write_all(&frame_packet(reply.as_bytes())).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let mut client = RspClient::connect(&addr, Duration::from_secs(3)).expect("connect");
+        let regs = fetch_target_xml(&mut client).expect("cycle terminates").expect("some regs");
+        assert_eq!(regs.len(), 2);
+        drop(client);
+        let _ = handle.join();
+    }
 }

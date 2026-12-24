@@ -987,20 +987,23 @@ pub(crate) fn render_patched(
     if let Some(rebound) = &rebound_ov
         && (!rebound.patched_functions.is_empty() || !rebound.patched_sites.is_empty())
     {
+        let mut msg = format!(
+            "overlay_dirty: functions={} sites={}",
+            rebound.patched_functions.len(),
+            rebound.patched_sites.len()
+        );
+        if !rebound.patched_functions.is_empty() {
+            let names: Vec<&str> = rebound.patched_functions.iter().map(String::as_str).collect();
+            msg.push_str(&format!(" dirty_functions={}", names.join(",")));
+        }
+        if !rebound.patched_sites.is_empty() {
+            let names: Vec<&str> = rebound.patched_sites.iter().map(String::as_str).collect();
+            msg.push_str(&format!(" dirty_sites={}", names.join(",")));
+        }
         if text_comments {
-            writeln!(
-                out,
-                "# overlay_dirty: functions={} sites={}",
-                rebound.patched_functions.len(),
-                rebound.patched_sites.len()
-            )
-            .map_err(|e| e.to_string())?;
+            writeln!(out, "# {msg}").map_err(|e| e.to_string())?;
         } else {
-            eprintln!(
-                "overlay_dirty: functions={} sites={}",
-                rebound.patched_functions.len(),
-                rebound.patched_sites.len()
-            );
+            eprintln!("{msg}");
         }
     }
     bound::render(out, &patched, None, &target, moved_opts, resources)

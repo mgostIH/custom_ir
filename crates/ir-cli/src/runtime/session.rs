@@ -140,6 +140,10 @@ struct LiveSession {
     active_thread: Option<String>,
     thread_epoch: u64,
     snapshot_threads: BTreeMap<u64, (Option<String>, u64)>,
+    /// Sticky latch set as soon as the adapter reports divergence or code mutation,
+    /// before journal retention checks, so metadata stays suppressed even if
+    /// journal publication fails or the adapter is reaped.
+    diverged_or_mutated_code: bool,
 }
 
 fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
@@ -171,6 +175,12 @@ fn target_addr_json(loc: TargetAddr) -> Value {
 }
 
 impl LiveSession {
+    fn note_attestation(&mut self, att: &AttestationReport) {
+        if att.evidence_level == EvidenceLevel::Diverged || att.code_generation.0 > 0 {
+            self.diverged_or_mutated_code = true;
+        }
+    }
+
     fn machine(&mut self, id: u64) -> Result<&mut AdapterProcess, String> {
         let Some(proc) = self.process.as_mut() else {
             let reason = self.terminal_reason.as_deref().unwrap_or("exited or poisoned");
@@ -182,8 +192,13 @@ impl LiveSession {
 
     fn terminate(&mut self, reason: String) {
         self.terminal_reason = Some(reason);
-        // Drop process immediately so child is reaped without waiting for close.
-        self.process.take();
+        // Capture cached transport attestation before dropping the adapter so metadata
+        // stays suppressed even if a lost reply marked the transport Diverged.
+        if let Some(mut proc) = self.process.take() {
+            let att = proc.machine().attestation();
+            self.note_attestation(&att);
+            let _ = self.journal.record_attestation(&att);
+        }
         self.probes.clear();
     }
 
@@ -235,6 +250,7 @@ impl LiveSession {
         };
         let charge = self.journal.inventory_charge(self.process.as_mut().expect("drained process").machine().loaded_objects());
         let attestation = self.process.as_mut().expect("drained process").machine().attestation();
+        self.note_attestation(&attestation);
         if !events.is_empty() || stop.is_some() || charge != 0 {
             self.retain(256 + charge + events.iter().map(ir_protocol::RuntimeEvent::retained_bytes).sum::<usize>(), stop)?;
         }
@@ -304,11 +320,20 @@ impl SessionManager {
         Self::default()
     }
 
-    pub(crate) fn is_patched(&self, id: u64) -> bool {
-        self.sessions.get(&id).is_some_and(|s| {
-            !s.active_revision.is_base()
-                || s.journal.contract().sha1.to_string() != s.base_image.digest()
-        })
+    pub(crate) fn is_patched_or_diverged(&mut self, id: u64) -> bool {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        if let Some(proc) = s.process.as_mut() {
+            let att = proc.machine().attestation();
+            s.note_attestation(&att);
+        }
+        let att = s.journal.attestation();
+        s.diverged_or_mutated_code
+            || !s.active_revision.is_base()
+            || s.journal.contract().sha1.to_string() != s.base_image.digest()
+            || att.evidence_level == EvidenceLevel::Diverged
+            || att.code_generation.0 > 0
     }
 
     pub(crate) fn start(
@@ -661,6 +686,8 @@ impl SessionManager {
                 active_thread: initial_thread,
                 thread_epoch: 0,
                 snapshot_threads: BTreeMap::new(),
+                diverged_or_mutated_code: attestation.evidence_level == EvidenceLevel::Diverged
+                    || attestation.code_generation.0 > 0,
             },
         );
         let mut resp = json!({
@@ -1078,6 +1105,7 @@ impl SessionManager {
                 if let Err(e) = session.machine(id)?.machine().apply(&delta) {
                     if let Some(proc) = session.process.as_mut() {
                         let att = proc.machine().attestation();
+                        session.note_attestation(&att);
                         let _ = session.journal.record_attestation(&att);
                     }
                     if is_fatal_transport_error(&e) {
@@ -1091,7 +1119,9 @@ impl SessionManager {
                     ));
                 }
                 let mut att = session.machine(id)?.machine().attestation();
+                session.note_attestation(&att);
                 let scope = if att.code_generation != prev_adapter_gen {
+                    session.diverged_or_mutated_code = true;
                     let new_gen = att.code_generation.max(prev_journal_gen.next().map_err(|e| e.to_string())?);
                     att.code_generation = new_gen;
                     MutationScope::Code { new_generation: new_gen }
@@ -1143,6 +1173,7 @@ impl SessionManager {
                 if let Err(e) = session.machine(id)?.machine().apply(&delta) {
                     if let Some(proc) = session.process.as_mut() {
                         let att = proc.machine().attestation();
+                        session.note_attestation(&att);
                         let _ = session.journal.record_attestation(&att);
                     }
                     if is_fatal_transport_error(&e) {
@@ -1156,7 +1187,9 @@ impl SessionManager {
                     ));
                 }
                 let mut att = session.machine(id)?.machine().attestation();
+                session.note_attestation(&att);
                 let scope = if att.code_generation != prev_adapter_gen {
+                    session.diverged_or_mutated_code = true;
                     let new_gen = att.code_generation.max(prev_journal_gen.next().map_err(|e| e.to_string())?);
                     att.code_generation = new_gen;
                     MutationScope::Code { new_generation: new_gen }
@@ -1280,6 +1313,7 @@ impl SessionManager {
                                     ))),
                                 };
                                 let _ = session.journal.record_attestation(&diverged);
+                                session.diverged_or_mutated_code = true;
                                 let att = session.journal.attestation();
                                 return Err(format!(
                                     "apply_revision preflight original byte mismatch at {static_addr:#x}+{off:#x} (runtime {target_addr:#x}): expected {exp_byte:#04x}, remote {got:#04x} (evidence_level={}, code_generation={})",
@@ -1317,6 +1351,7 @@ impl SessionManager {
                     for (rt_addr, next_bytes) in chunk {
                         chunk_delta.mem.push((*rt_addr, next_bytes.clone()));
                     }
+                    session.diverged_or_mutated_code = true;
                     match session.machine(id)?.machine().apply(&chunk_delta) {
                         Ok(()) => {
                             let chunk_att = session.machine(id)?.machine().attestation();
@@ -1627,6 +1662,9 @@ fn parse_reg(arch: MachineTarget, name: &str) -> Result<RegId, String> {
     if arch.profile().isa() == arch_common::Isa::X86_64 && name == "rflags" {
         return Ok(arch_common::registers::x86::RFLAGS);
     }
+    if arch.profile().isa() == arch_common::Isa::Gba && name.eq_ignore_ascii_case("cpsr") {
+        return Err("GBA does not expose a packed 'cpsr' register; use the individual flag registers: n, z, c, v, t".into());
+    }
     arch.bank().physical().map(|(r, _)| r).find(|&r| arch.bank().name(r) == Some(name))
         .ok_or_else(|| format!("unknown {} register {name:?}", arch.profile().isa()))
 }
@@ -1796,6 +1834,10 @@ mod tests {
         assert_eq!(parse_reg(MachineTarget::X86_SYSV, "rflags").expect("rflags"), arch_common::registers::x86::RFLAGS);
         assert_eq!(parse_reg(MachineTarget::GBA, "r0").expect("r0"), RegId(0));
         assert_eq!(parse_reg(MachineTarget::GBA, "lr").expect("lr"), arch_common::registers::gba::LR);
+        let cpsr_err = parse_reg(MachineTarget::GBA, "cpsr").expect_err("gba cpsr hint");
+        assert!(cpsr_err.contains("n, z, c, v, t"), "{cpsr_err}");
+        let cpsr_upper = parse_reg(MachineTarget::GBA, "CPSR").expect_err("gba CPSR hint");
+        assert!(cpsr_upper.contains("n, z, c, v, t"), "{cpsr_upper}");
         assert!(parse_reg(MachineTarget::X86_SYSV, "reg999").is_err());
         assert!(parse_reg(MachineTarget::GBA, "reg999").is_err());
         assert!(parse_reg(MachineTarget::X86_SYSV, "no_such_reg").is_err());
