@@ -5408,3 +5408,36 @@ Frozen Rust commit: `db0a848c` (`db0a848cb2e48262509f393e5690cc0a0a54713b`; **`[
 - **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R69).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round70-db0a848c-evidence.tar.gz` (`105,724` B; SHA-256 `32211e730ffc567da6c880221041b2077383fadd2df410e80d21bd547926962d`; `19/19` `sha256sum -c` OK, `0` forbidden files).
+
+## 73 — Round 71
+
+Frozen Rust commit: `8082d287` (test-only `cli.rs` alignment `e3b8298d`; **all `versions.toml` formats 100% frozen — `0` lines changed**; **`0` lines changed** in `Cargo.lock`). Tier 1 quiet-host `tools/cert_round.py --jobs 12 --skip-b1 --skip-cold-warm` vs. R70 `db0a848c` (with `--save-candidate-cache .../r71-8082d287`): `5m49s` cert wall time (`9m28s` incl. `3m39s` R70 baseline build and Emerald QIDX v15).
+
+| Target | R70 → R71 s (B.2) | V34 Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn |
+| --- | ---: | ---: | --- |
+| `c_sys_easy` | 0.010943 → 0.010582 | 6,991 (`251d4b106fae`) | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | 0.016138 → 0.015878 | 8,364 (`bc21c94b03e0`) | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | 0.012398 → 0.012296 | 7,404 (`0e6e085c9992`) | 5 / 2 / 0 / 24 |
+| `cpp_hard` | 0.077187 → 0.076059 | 27,440 (`6d8c1b2c9ed6`) | 9 / 39 / 0 / 60 |
+| `abi_hard` | 0.013365 → 0.012948 | 7,426 (`f068c2668173`) | 3 / 1 / 0 / 22 |
+| `obf_easy` | 0.018761 → 0.018746 | 6,893 (`55da37c705b1`) | 2 / 2 / 0 / 19 |
+| `obf_medium` | 0.024836 → 0.025207 | 6,773 (`2bd3b52b190b`) | 3 / 2 / 2 / 20 |
+| `obf_hard` | 0.013506 → 0.014173 | 7,111 (`b04e6577cb5c`) | 3 / 1 / 1 / 27 |
+| `rust_hard` | 7.609183 → 7.671032 | 360,962 (`e18c89005e7c`) | 119 / 1,661 / 164 / 533 |
+| `emerald` | 10.905417 → 11.041724 | 7,768,921 (`a2a038416666`) | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | 4.227094 → 4.159525 | 1,130,794 (`59e89149568d`) | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | 1.432145 → 1.535008 | 268,606 (`dc6f1cbd734b`) | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | 15.625789 → 16.427266 | 2,752,367 (`54bfdaf73907`) | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | 23.343936 → 23.169973 | 5,506,845 (`ec19a1454437`) | 1,475 / 442 / 442 / 3,797 |
+| `libcocos2d.alone` | 4.282778 → 4.294467 | 14,211,897 (`f0c1baa390ee`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.alone` | 0.457639 → 0.429773 | 939,231 (`a0ac358c050a`) | 329 / 542 / 1,646 / 775 |
+| `libcocos2d.linked` | 4.312856 → 4.419576 | 14,176,422 (`762d696b68d9`) | 657 / 2,151 / 2,230 / 5,549 |
+| `libExtensions.linked` | 2.104183 → 2.106386 | 647,049 (`2cd8d34949cc`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked` | 45.18597 → 45.575567 | 11,887,452 (`4354738807da`) | 24,510 / 9,926 / 61,234 / 16,060 |
+| `libExtensions.linked+optin` | 2.081751 → 2.082447 | 647,193 (`2b01e1b94df2`) | 329 / 542 / 1,646 / 775 |
+| `GeometryDash.linked+optin` | 45.595573 → 45.21262 | 11,988,094 (`b84cb05145c3`) | 23,484 / 10,952 / 61,234 / 16,060 |
+
+- **Exact parity & monotonicity:** `21/21` exact byte-for-byte R70→R71 V34 SHA-256 parity (`0` diffs, `0` soundness deltas). Candidate baseline cache saved at `/home/dennis/.cache/custom_ir-cert-baseline/r71-8082d287`.
+- **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R70).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round71-e3b8298d-evidence.tar.gz` (`103,156` B; SHA-256 `faafe96c9a1016b7cee5ad980fd5c03b7ba487e72a77067e870d4e31297b18c2`; `7/7` `sha256sum -c` OK, `0` forbidden files).
