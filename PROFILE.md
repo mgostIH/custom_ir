@@ -5441,3 +5441,37 @@ Frozen Rust commit: `8082d287` (test-only `cli.rs` alignment `e3b8298d`; **all `
 - **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R70).
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Evidence archive:** `/home/dennis/.cache/custom_ir-round71-e3b8298d-evidence.tar.gz` (`103,156` B; SHA-256 `faafe96c9a1016b7cee5ad980fd5c03b7ba487e72a77067e870d4e31297b18c2`; `7/7` `sha256sum -c` OK, `0` forbidden files).
+
+## 74 — Round 72
+
+Frozen Rust commit: `48b6384a` (`48b6384a6b77703714d542b568ea59bbf16af6c6`; **all `versions.toml` formats 100% frozen — `0` lines changed vs. `be2c796e`**; **`0` lines changed** in `Cargo.lock`). Tier 2 quiet-host `tools/cert_round.py --jobs 12` vs. R71 `8082d287` (`baseline_cache_hit=true`, `b1_wall_seconds=363.818s`) passed `21/21` B.1 `j1/j4 == j12` and exited `1` at B.2 `fmod.alone` strictly due to expected x86-64 lifter expansion; supplemental script completed `cold==warm` on the remaining 8 PE targets (`21/21` total, `0` warm misses) and `4/4` live `trace-audit v2`.
+
+| Target | Exact R71=R72 | R71 → R72 Cold s | R72 Warm s | V34 Bytes (R71 → R72) | `unm_here` / `unm` | MXCSR guards | Open / Corrob. / Exhaust. / MachRet |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- |
+| `c_sys_easy` | True | 0.010582 → 0.013228 | 0.008735 | 6,991 | n/a | n/a | 2 / 1 / 2 / 27 |
+| `c_sys_medium` | True | 0.015878 → 0.017884 | 0.011909 | 8,364 | n/a | n/a | 3 / 9 / 0 / 23 |
+| `c_sys_hard` | True | 0.012296 → 0.013113 | 0.009422 | 7,404 | n/a | n/a | 5 / 2 / 0 / 24 |
+| `cpp_hard` | True | 0.076059 → 0.088225 | 0.04837 | 27,440 | n/a | n/a | 9 / 39 / 0 / 60 |
+| `abi_hard` | True | 0.012948 → 0.015628 | 0.008932 | 7,426 | n/a | n/a | 3 / 1 / 0 / 22 |
+| `obf_easy` | True | 0.018746 → 0.021113 | 0.010141 | 6,893 | n/a | n/a | 2 / 2 / 0 / 19 |
+| `obf_medium` | True | 0.025207 → 0.027563 | 0.011637 | 6,773 | n/a | n/a | 3 / 2 / 2 / 20 |
+| `obf_hard` | True | 0.014173 → 0.016731 | 0.010816 | 7,111 | n/a | n/a | 3 / 1 / 1 / 27 |
+| `rust_hard` | False | 7.671032 → 7.625323 | 0.975369 | 360,962 → 360,964 | 0 / 0 | 3 | 119 / 1,661 / 164 / 533 |
+| `emerald` | True | 11.041724 → 14.484736 | 5.036079 | 7,768,921 | n/a | n/a | 721 / 319 / 754 / 15,306 |
+| `sm64-default` | True | 4.159525 → 4.330521 | 1.274254 | 1,130,794 | n/a | n/a | 319 / 0 / 0 / 2,174 |
+| `zlib1.alone` | True | 1.535008 → 1.56765 | 0.289441 | 268,606 | 2 / 52 | 0 | 60 / 2 / 94 / 242 |
+| `sqlite3.alone` | False | 16.427266 → 15.972424 | 2.128504 | 2,752,367 → 2,752,364 | 2 / 1,017 | 491 | 737 / 1,705 / 93 / 2,181 |
+| `fmod.alone` | False | 23.169973 → 24.843705 | 4.356899 | 5,506,845 → 4,220,514 | 143→70 / 2,478→2,360 | 17,206→19,697 | 1,475→1,482 / 442 / 442→445 / 3,797→3,812 |
+| `libcocos2d.alone` | False | 4.294467 → 5.333866 | 3.553184 | 14,211,897 → 14,208,010 | 21→13 / 903→881 | 4,685→4,693 | 657→658 / 2,151 / 2,230 / 5,549→5,556 |
+| `libExtensions.alone` | False | 0.429773 → 0.509607 | 0.40065 | 939,231 → 942,795 | 5→4 / 29→28 | 457→462 | 329 / 542→544 / 1,646 / 775→777 |
+| `libcocos2d.linked` | False | 4.419576 → 5.295891 | 3.498673 | 14,176,422 → 14,171,778 | 21→13 / 902→880 | 4,685→4,693 | 657→658 / 2,151 / 2,230 / 5,549→5,556 |
+| `libExtensions.linked` | False | 2.106386 → 2.186423 | 2.039538 | 647,049 → 651,247 | 5→4 / 22→21 | 96→101 | 329 / 542→544 / 1,646 / 775→777 |
+| `GeometryDash.linked` | False | 45.575567 → 45.915462 | 16.970352 | 11,887,452 → 11,892,237 | 28→19 / 242→224 | 3,100→3,159 | 24,510→24,531 / 9,926→9,924 / 61,234→61,239 / 16,060→16,065 |
+| `libExtensions.linked+optin` | False | 2.082447 → 2.143949 | 2.009387 | 647,193 → 651,387 | 5→4 / 22→21 | 96→101 | 329 / 542→544 / 1,646 / 775→777 |
+| `GeometryDash.linked+optin` | False | 45.21262 → 45.934165 | 16.990411 | 11,988,094 → 11,993,626 | 28→19 / 242→224 | 3,100→3,159 | 23,484→23,505 / 10,952→10,950 / 61,234→61,239 / 16,060→16,065 |
+
+- **Audited lifter-expansion parity:** `0` true lost `exhaustive` sites across all 21 targets (4 `fmod.alone`, 2 `libcocos2d`, and 39 `GeometryDash` sites are pure IR block-ID shifts with identical `(owner, kind, source)` and target sets); `+8` net new `exhaustive` (`+3` `fmod.alone`, `+5` `GeometryDash.linked/+optin`). All 4 `lost_machine_return_sites` trace to 3 instructions R71 previously left unmodeled (`fmod.dll` `0x180115908` `mulps`/`addps`, `fmod.dll` `0x180124030` `movntps` + `0x18012405b` `sfence`, `libcocos2d.dll` `0x1800e42bd` `ptest` exposing `vcruntime140.dll!memcmp`). `rust_hard` (+2 B) and `sqlite3.alone` (-3 B) are op-index shifts with `0` site/state/count changes.
+- **Emerald QIDX v15:** SHA-256 `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a` (bit-identical to R64–R71).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Audited baseline cache:** `/home/dennis/.cache/custom_ir-cert-baseline/r72-48b6384a`.
+- **Evidence archive:** `/home/dennis/.cache/custom_ir-round72-48b6384a-evidence.tar.gz` (`116,869` B; SHA-256 `94c05037e07e1a730ebdb0c8fd2426cb9a0579c707c8a8d8ed23eb28c2d8d3fe`; `16/16` `sha256sum -c` OK, `0` forbidden files).
