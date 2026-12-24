@@ -251,6 +251,10 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    pub(crate) fn from_admitted(path: PathBuf, admitted: AdmittedImage) -> Self {
+        Self { admitted, path }
+    }
+
     pub(crate) fn into_admitted(self) -> AdmittedImage { self.admitted }
 }
 

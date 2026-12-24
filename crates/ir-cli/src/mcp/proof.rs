@@ -31,8 +31,27 @@ pub(super) fn proof_propose(arguments: Value, context: &mut ToolContext<'_, '_, 
     emit(proof::run_propose(request), context)
 }
 
-pub(super) fn proof_compare(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+pub(super) fn proof_compare(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
     let request: BoundCompareRequest = parse(arguments)?;
     let bound = context.spec.target(context.bound).map_err(super::invalid)?;
+    if let Some(raw_rev) = rev_id.as_deref()
+        && let Some(stored) = match context.revisions.resolve(raw_rev) {
+            Ok(s) => s,
+            Err(msg) => return Ok(Err(msg)),
+        }
+    {
+        context.index_metadata = false;
+        context.patch_meta = Some(stored.meta.json(None));
+        return Ok(compare::run_base_vs_patch(
+            bound,
+            &stored.image,
+            request.left,
+            request.right,
+            request.options,
+            &mut context.out,
+        )
+        .map(|_| ()));
+    }
     Ok(compare::run_bound(bound, request, &mut context.out).map(|_| ()))
 }

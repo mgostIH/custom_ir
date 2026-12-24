@@ -135,8 +135,9 @@ pub(crate) fn inspect_bound(
     let restricted = resources.project.filter(|project| !project.manifest.code.is_empty()).map(|project| project.intersect_code(&code));
     let code = restricted.as_deref().unwrap_or(&code);
     let max_functions = options.index.max_functions_explicit.then_some(options.limits.max_functions);
+    let export_ir = options.export_ir;
     inspect(out, &[entry], discovery_limits(max_functions, false), Output {
-        format: options.format, view, emit_ir: false, export_ir: None, verbose: options.verbose,
+        format: options.format, view, emit_ir: options.emit_ir, export_ir, export_exclusive: options.export_exclusive, verbose: options.verbose,
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
         slices: Vec::new(), slice_only: false, summary_only: false,
         direction_slice: options.direction_slice, specialize: options.specialize,
@@ -189,6 +190,7 @@ struct Output {
     view: IrView,
     emit_ir: bool,
     export_ir: Option<PathBuf>,
+    export_exclusive: bool,
     verbose: bool,
     strict: bool,
     smt_prune: bool,
@@ -383,7 +385,11 @@ fn inspect(
     };
     let mut prepared = prepare_module(&d, &O32, frame, view)?;
     if let Some(path) = &output.export_ir {
-        return Ok(crate::emit::export(path, entry, &prepared)?);
+        return if output.export_exclusive {
+            Ok(crate::emit::export_exclusive(path, entry, &prepared)?)
+        } else {
+            Ok(crate::emit::export(path, entry, &prepared)?)
+        };
     }
     let proofs = output.smt_prune.then(|| crate::inspect::smt_prune::prepare(&mut prepared, &O32, view, frame,
         scan.image.readonly, output.root_only.then_some(roots), !declared_contracts.is_empty()
@@ -505,6 +511,7 @@ pub fn run(
     let mut smt_prune = false;
     let mut overlay = crate::overlay::Options::default();
     let mut trace_path = None;
+    let mut patch_file: Option<PathBuf> = None;
     let mut seed_parameter_tables = false;
     let mut aligned = false;
     let mut slices = Vec::new();
@@ -597,6 +604,9 @@ pub fn run(
                 view = Some(value().as_deref().and_then(|v| View::parse(v.to_str()?).ok())
                     .ok_or("--view needs canonical, guided or clean")?);
             }
+            Some("--patch") => {
+                patch_file = Some(PathBuf::from(value().ok_or("--patch requires a path")?));
+            }
             Some("--mem2reg") => mem2reg = true,
             Some("--entry") => {
                 entry = Some(address(value().as_deref().and_then(|v| v.to_str()).ok_or("--entry needs a hex PC")?)?.address())
@@ -625,12 +635,31 @@ pub fn run(
             _ => return Err(format!("unknown option {:?}", a.to_string_lossy()).into()),
         }
     }
+    let patched_file = patch_file;
+    if let Some(patch_path) = &patched_file {
+        if rom.is_none() {
+            return Err("--patch requires an N64 ROM path".into());
+        }
+        if index.index_out.is_some() {
+            return Err("--patch cannot build a whole-image index (--index-out)".into());
+        }
+        if immutable || !rodata.is_empty() || index.project.is_some() {
+            return Err("--patch cannot be combined with --project, --immutable-boot-payload, or --immutable-boot-rodata on N64".into());
+        }
+        if !slices.is_empty() || slice_only || summary_only || direction_slice.is_some() || specialize.enabled() || trace_path.is_some() {
+            return Err("--patch does not support --slice, --slice-only, --summary-only, --slice-to/--slice-from, --specialize, or --trace on N64".into());
+        }
+        if entry.is_none() {
+            return Err("n64 --patch requires --entry HEX".into());
+        }
+        let _ = patch_path;
+    }
     let mut limits = discovery_limits(max_functions, index.index_out.is_some());
     let mut output = Output {
         format: format.unwrap_or(Format::Text),
         view: mips_view(View::resolve(view, mem2reg, strict)?),
         emit_ir,
-        export_ir, verbose, aligned,
+        export_ir, export_exclusive: false, verbose, aligned,
         strict, root_only, smt_prune,
         slices,
         slice_only,
@@ -707,6 +736,11 @@ pub fn run(
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
         return Err("--export-ir requires a separate text inspection".into());
     }
+    if let (Some(out_path), Some(rom_path)) = (&output.export_ir, &rom)
+        && crate::emit::same_file(out_path, rom_path)
+    {
+        return Err("refusing to overwrite the input N64 ROM with --export-ir".into());
+    }
     if index.index_out.is_some() && (format.is_some() || emit_ir || aligned || output.view != IrView::Canonical
         || !output.slices.is_empty() || output.slice_only || output.summary_only) {
         return Err("--index-all uses the canonical L1 view and cannot emit inspection formats, IR or slices".into());
@@ -722,6 +756,36 @@ pub fn run(
     }
     if !output.slices.is_empty() && output.format != Format::Brief {
         return Err("--slice is supported only with --format brief".into());
+    }
+    if let Some(patch_path) = patched_file {
+        let rom_path = rom.as_deref().ok_or("--patch requires an N64 ROM path")?;
+        let target_entry = entry.ok_or("n64 --patch requires --entry HEX")?;
+        let raw = crate::patch::load_raw_image(None, None, Some(rom_path), None, None, None, None)?;
+        let site = ir_index::GuestSite::resolve(
+            &O32,
+            ir_index::overlay::PcSelector { pc: target_entry.pc, context: Some(target_entry.context.0) },
+        )?;
+        let mut opts = crate::inspect::options::Options::default();
+        opts.format = output.format;
+        opts.view = View::resolve(view, mem2reg, strict)?;
+        opts.pseudo_strict = output.strict;
+        opts.smt_prune = output.smt_prune;
+        opts.assume_aligned_loads = output.aligned;
+        opts.emit_ir = output.emit_ir;
+        opts.export_ir = output.export_ir;
+        opts.verbose = output.verbose;
+        opts.root_only = output.root_only;
+        opts.entries = vec![site];
+        opts.index_file = index_file;
+        opts.limits.max_functions = limits.max_functions;
+        opts.index.max_functions_explicit = max_functions.is_some();
+        opts.overlay = overlay;
+        opts.around_pc = output.around_pc;
+        opts.window_blocks = output.window_blocks;
+        opts.window_radius = output.window_radius;
+        opts.window_limit = output.window_limit;
+        crate::inspect::render_patched(out, raw.image, &mut opts, None, &patch_path)?;
+        return Ok(());
     }
     let load_started = index.profile_out.as_ref().map(|_| Instant::now());
     let boot = if fixture {

@@ -117,6 +117,7 @@ struct CliArgs<'a> {
     project: Option<&'a Path>,
     summaries: Option<&'a Path>,
     base: Option<u64>,
+    patch_file: Option<&'a Path>,
     caller_index: Option<&'a Path>,
     use_caller_ranges: bool,
     format: TextFormat,
@@ -163,7 +164,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         cli.queries.into_iter().map(|(kind, query)| kind.parse(None, query)).collect::<Result<Vec<_>, _>>().map_err(AnalysisError::from).and_then(
             |queries| {
                 let request = CheckRequest { queries: &queries, config };
-                input.check(out, request, cli.caller_index.map(CallerSource::Archive))
+                input.check(out, request, cli.caller_index.map(CallerSource::Archive), cli.patch_file)
             },
         );
     match status {
@@ -185,6 +186,14 @@ impl<'a> CliArgs<'a> {
             (true, false) => return Err("--index requires --use-caller-ranges".into()),
             (false, true) => return Err("--use-caller-ranges requires --index INDEX".into()),
             (true, true) | (false, false) => {}
+        }
+        if self.patch_file.is_some() {
+            if self.caller_index.is_some() || self.use_caller_ranges {
+                return Err("Unavailable (patched revision cannot join base-image --index/--use-caller-ranges)".into());
+            }
+            if self.project.is_some() || self.summaries.is_some() {
+                return Err("--patch cannot be combined with --project or --callee-summary (patched revisions never bind base receipts)".into());
+            }
         }
         let input = self.input()?;
         let settings = self.settings;
@@ -288,9 +297,13 @@ impl Input<'_> {
         out: &mut impl Write,
         request: CheckRequest<'_>,
         index: Option<CallerSource<'_>>,
+        patch_file: Option<&Path>,
     ) -> Result<ReportStatus, AnalysisError> {
         let (image, root, project, source) = match self {
             Self::Ir(path) => {
+                if patch_file.is_some() {
+                    return Err("--patch does not apply to standalone --ir input".into());
+                }
                 let request = request.validate_inline(ProofPolicy::Local)?;
                 return check_inline(out, crate::standalone::load(path)?, request).map_err(Into::into);
             }
@@ -316,6 +329,16 @@ impl Input<'_> {
                 (image, root, project, Some(bytes))
             }
         };
+        if let Some(patch_path) = patch_file {
+            let (patched, meta) = crate::patch::apply_to_image(image, patch_path)?;
+            if let Some(CallerSource::Archive(_)) = index {
+                return Err(meta.unavailable_note("base").into());
+            }
+            return crate::guest::with_input(&patched, None, None, request.config.settings.mxcsr, |bound| {
+                let request = request.validate_image(bound, ProofPolicy::Local)?;
+                BoundImage::check(out, BoundRoot::Explicit(root), request, None)
+            });
+        }
         crate::guest::with_input(&image, source, project, request.config.settings.mxcsr, |bound| {
             let request = request.validate_image(bound, ProofPolicy::Local)?;
             BoundImage::check(out, BoundRoot::Explicit(root), request, index)
@@ -357,6 +380,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<CliArgs<'_>, String> {
                         .map_err(|_| format!("bad load base {raw:?}"))?,
                 );
             }
+            "--patch" => set_once(&mut cli.patch_file, Path::new(value()?), flag)?,
             "--rom" => return Err(crate::image_bytes::N64_PATH.into()),
             "--entry" => cli.entry = Some(value()?),
             "--symbol" => cli.symbol = Some(value()?),

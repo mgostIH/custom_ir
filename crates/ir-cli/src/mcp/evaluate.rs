@@ -17,8 +17,9 @@ struct ReadImageBytes {
 #[serde(untagged)]
 enum ImageAddress { Number(u64), Hex(String) }
 
-pub(super) fn read_image_bytes(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { out, bound, spec, .. } = context;
+pub(super) fn read_image_bytes(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let ToolContext { out, bound, spec, revisions, patch_meta, .. } = context;
     let image = bound.map(|bound| bound.image);
     let ReadImageBytes { address, length, words } = parse(arguments)?;
     let address = match address {
@@ -26,7 +27,17 @@ pub(super) fn read_image_bytes(arguments: Value, context: &mut ToolContext<'_, '
         ImageAddress::Hex(text) => image_bytes::parse_address(&text).ok_or_else(|| invalid("invalid guest address"))?,
     };
     image_bytes::check_length(length).map_err(invalid)?;
-    let image = match spec.target(image) { Ok(image) => image, Err(message) => return Ok(Err(message.into())) };
+    let base_image = match spec.target(image) { Ok(image) => image, Err(message) => return Ok(Err(message.into())) };
+    let stored = match rev_id.as_deref().map(|id| revisions.resolve(id)).transpose() {
+        Ok(s) => s.flatten(),
+        Err(msg) => return Ok(Err(msg)),
+    };
+    let image = if let Some(s) = stored {
+        *patch_meta = Some(s.meta.json(None));
+        &s.image
+    } else {
+        base_image
+    };
     let address = image.data_address(address).map_err(invalid)?;
     if let Some(format) = words {
         let preview = image.read_words(address, length, format).map_err(invalid)?;
@@ -122,14 +133,25 @@ pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '
     Ok(result)
 }
 
-pub(super) fn eval_function(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { active, out, bound, spec, .. } = context;
+pub(super) fn eval_function(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let ToolContext { active, out, bound, spec, revisions, index_metadata, patch_meta, .. } = context;
     let image = bound.map(|bound| bound.image);
     let request = parse::<eval::SingleOptions>(arguments)?.validate().map_err(invalid)?;
     Ok(spec.target(image).map_err(str::to_owned)
-        .and_then(|image| match active.as_mut() {
-            Some(active) => active.with_bound_session(|session| request.evaluate(image, Some(session)))?,
-            None => request.evaluate(image, None),
+        .and_then(|image| {
+            if let Some(raw_rev) = rev_id.as_deref()
+                && let Some(stored) = revisions.resolve(raw_rev)?
+            {
+                let note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta);
+                *index_metadata = false;
+                *patch_meta = Some(stored.meta.json(note.as_deref()));
+                return request.evaluate(&stored.image, None);
+            }
+            match active.as_mut() {
+                Some(active) => active.with_bound_session(|session| request.evaluate(image, Some(session)))?,
+                None => request.evaluate(image, None),
+            }
         })
         .and_then(|result| eval::write_json(out, &result)))
 }

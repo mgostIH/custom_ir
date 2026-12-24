@@ -18,7 +18,8 @@ pub(super) const USAGE: &str = "\
 Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
        custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
        custom-ir compare --left-gba-elf FILE --left-gba-rom FILE --left-symbol NAME --right-gba-elf FILE --right-gba-rom FILE --right-symbol NAME [OPTIONS]
-Each side also accepts --SIDE-pe FILE, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
+       custom-ir compare --base-vs-patch --patch FILE.json (--elf FILE | --pe FILE | --gba-elf FILE --gba-rom FILE) (--symbol NAME | --entry 0xPC) [OPTIONS]
+Each side also accepts --SIDE-pe FILE, --SIDE-patch FILE.json, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
 Compare supplied L1, x86-64 L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
 Stage 1: independent properties (check host)
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
@@ -244,6 +245,70 @@ pub(crate) fn run_bound(bound: &BoundImage<'_, '_>, request: BoundCompareRequest
     run([left, right], options, out)
 }
 
+pub(crate) fn run_base_vs_patch(
+    base: &BoundImage<'_, '_>,
+    patched: &Image,
+    left_req: BoundSideRequest,
+    right_req: BoundSideRequest,
+    opts_req: BoundOptionsRequest,
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let patched_bound = BoundImage {
+        image: patched,
+        cartridge: None,
+        receipts: None,
+        project_data: None,
+    };
+    let left_target = match (left_req.symbol, left_req.entry) {
+        (Some(sym), None) => Target::Symbol(sym),
+        (None, Some(entry)) => {
+            Target::Entry(ir_index::overlay::PcSelector::parse(&entry).ok_or("invalid left entry")?)
+        }
+        _ => return Err("compare requires exactly one of symbol or entry on left".into()),
+    };
+    let right_target = match (right_req.symbol, right_req.entry) {
+        (Some(sym), None) => Target::Symbol(sym),
+        (None, Some(entry)) => {
+            Target::Entry(ir_index::overlay::PcSelector::parse(&entry).ok_or("invalid right entry")?)
+        }
+        _ => return Err("compare requires exactly one of symbol or entry on right".into()),
+    };
+    let parse_mode = |m: Option<String>| -> Result<Option<ir_core::ast::ContextId>, String> {
+        match m.as_deref() {
+            None => Ok(None),
+            Some("arm") => Ok(Some(arch_common::registers::gba::ARM)),
+            Some("thumb") => Ok(Some(arch_common::registers::gba::THUMB)),
+            Some(other) => Err(format!("expected arm or thumb, got {other:?}")),
+        }
+    };
+    let right_mode = parse_mode(right_req.mode)?;
+    let left_mode = parse_mode(left_req.mode)?;
+    let left_base_no_receipts = BoundImage {
+        image: base.image,
+        cartridge: base.cartridge,
+        receipts: None,
+        project_data: None,
+    };
+    let mut options = opts_req.into_options();
+    options.format = TextFormat::Json;
+    if matches!(patched.bytes(), ImageBytes::Gba { .. }) {
+        let right_addr = match &right_target {
+            Target::Symbol(name) => resolve_patched_gba_symbol(patched, name, right_mode)?,
+            Target::Entry(pc) => resolve_patched_gba_entry(patched, *pc, right_mode)?,
+        };
+        let resolved_right = Target::Entry(ir_index::overlay::PcSelector {
+            pc: right_addr.pc,
+            context: Some(right_addr.context.0),
+        });
+        let left_src = Source::Bound(&left_base_no_receipts, left_target, left_mode);
+        let right_src = Source::Bound(&patched_bound, resolved_right, right_mode);
+        return run([left_src, right_src], options, out);
+    }
+    let left_src = Source::Bound(&left_base_no_receipts, left_target, left_mode);
+    let right_src = Source::Bound(&patched_bound, right_target, right_mode);
+    run([left_src, right_src], options, out)
+}
+
 #[derive(Default)]
 struct Input {
     ir: Option<String>,
@@ -253,25 +318,55 @@ struct Input {
     mode: Option<ir_core::ast::ContextId>,
     target: Option<Target>,
     receipts: Option<String>,
+    patch_file: Option<String>,
     keep_raw: bool,
 }
 
 impl Input {
+    fn is_empty(&self) -> bool {
+        self.ir.is_none()
+            && !self.image.is_set()
+            && self.gba_elf.is_none()
+            && self.gba_rom.is_none()
+            && self.mode.is_none()
+            && self.target.is_none()
+            && self.receipts.is_none()
+            && self.patch_file.is_none()
+    }
+
     fn load(self) -> Result<Source<'static, 'static>, String> {
         match (self.ir, self.image.is_set(), self.gba_elf, self.gba_rom, self.target) {
             (Some(path), false, None, None, None) if self.receipts.is_none() && self.mode.is_none() => {
+                if self.patch_file.is_some() {
+                    return Err("--patch does not apply to standalone IR input".into());
+                }
                 Ok(Source::Ir(standalone::load(Path::new(&path))?))
             }
             (None, true, None, None, Some(target)) if self.mode.is_none() => {
                 let (image, raw) = self.image.load_for_project(self.receipts.is_some() || self.keep_raw)?;
-                Ok(Source::Machine(Box::new(image.ok_or("missing image")?), target, self.receipts, raw))
+                let mut image = image.ok_or("missing image")?;
+                let mut raw = raw;
+                if let Some(patch_path) = self.patch_file {
+                    if self.receipts.is_some() {
+                        return Err("--patch cannot be combined with --receipts".into());
+                    }
+                    image = crate::patch::apply_to_image(image, Path::new(&patch_path))?.0;
+                    raw = None;
+                }
+                Ok(Source::Machine(Box::new(image), target, self.receipts, raw))
             }
             (None, false, Some(elf_path), Some(rom_path), Some(target)) => {
                 let elf_bytes = ir_core::io::read_file(Path::new(&elf_path), gba_image::MAX_ELF_BYTES)
                     .map_err(|e| format!("{elf_path}: {e}"))?;
                 let rom_bytes = ir_core::io::read_file(Path::new(&rom_path), gba_image::MAX_ROM_BYTES)
                     .map_err(|e| format!("{rom_path}: {e}"))?;
-                let image = Image::cartridge(rom_path.into(), rom_bytes, elf_bytes)?;
+                let mut image = Image::cartridge(rom_path.into(), rom_bytes, elf_bytes)?;
+                if let Some(patch_path) = self.patch_file {
+                    if self.receipts.is_some() {
+                        return Err("--patch cannot be combined with --receipts".into());
+                    }
+                    image = crate::patch::apply_to_image(image, Path::new(&patch_path))?.0;
+                }
                 Ok(Source::Gba(Box::new(image), target, self.mode, self.receipts))
             }
             _ => Err("each side needs one IR file, one ELF/PE, or one paired GBA ELF+ROM with a symbol or entry".into()),
@@ -351,6 +446,19 @@ impl<'b, 'e> Source<'b, 'e> {
                 let ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = img.bytes() else {
                     return Err("missing GBA ELF/ROM".into());
                 };
+                if img.is_patched() {
+                    let bound = bound(&img);
+                    let root = resolve_patched_gba_root(&img, &target, mode)?;
+                    let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                    return match BoundImage::check(&mut bytes, root, request, None) {
+                        Ok(status) => {
+                            let summary = match status { check::ReportStatus::Verdict(_, s) => s, check::ReportStatus::QueryError(_) => None };
+                            Ok(QuerySide::Checked { report: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, summary })
+                        }
+                        Err(check::AnalysisError::Receipt(why)) => Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
+                        Err(check::AnalysisError::Message(reason)) => Err(reason),
+                    };
+                }
                 let parsed = gba_image::parse_elf(elf_bytes)?;
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
                 let session = match receipts.as_ref().map(|dir| check::Session::load(Path::new(dir), &img, None, None, false)).transpose() {
@@ -417,6 +525,15 @@ impl<'b, 'e> Source<'b, 'e> {
                 let ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = img.bytes() else {
                     return Err("missing GBA ELF/ROM".into());
                 };
+                if img.is_patched() {
+                    let image = bound(&img);
+                    let root = resolve_patched_gba_root(&img, &target, mode)?;
+                    return image.with_subject(root, settings(), ir_core::observation::CommitPoint::Exit, |subject, _, _| {
+                        let readonly = subject.prepared.readonly();
+                        let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
+                        f(Subject { label: &subject.label, body: ComparisonBody::Machine(subject), side, applications: json!([]) }, contract)
+                    });
+                }
                 let parsed = gba_image::parse_elf(elf_bytes)?;
                 let cart = gba_image::ExecutableRom::new(&parsed, rom)?;
                 let mut image = bound(&img);
@@ -519,17 +636,118 @@ fn set(slot: &mut Option<Target>, value: Target, flag: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn resolve_patched_gba_entry(
+    img: &Image,
+    pc: ir_index::overlay::PcSelector,
+    mode: Option<ir_core::ast::ContextId>,
+) -> Result<ir_core::provenance::Address, String> {
+    let explicit = match (pc.context.map(ir_core::ast::ContextId), mode) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!("conflicting GBA entry context {a:?} and --mode {b:?}"));
+        }
+        (a, b) => a.or(b),
+    };
+    let ctx = if let Some(c) = explicit {
+        c
+    } else if pc.pc & 1 != 0 {
+        arch_common::registers::gba::THUMB
+    } else {
+        let mut found = BTreeSet::new();
+        for r in img.executable().ranges() {
+            if (r.start..r.end).contains(&pc.pc) {
+                found.insert(r.context);
+            }
+        }
+        if found.len() != 1 {
+            return Err(format!(
+                "patched GBA entry {:#x} requires explicit ARM/Thumb mode ({} matching ranges)",
+                pc.pc,
+                found.len()
+            ));
+        }
+        ir_core::ast::ContextId(*found.iter().next().expect("one range"))
+    };
+    let norm_pc = if ctx == arch_common::registers::gba::THUMB { pc.pc & !1 } else { pc.pc };
+    let canonical = img.target().pc(ctx, norm_pc).map_err(|e| e.to_string())?.address();
+    Ok(canonical)
+}
+
+fn resolve_patched_gba_symbol(
+    img: &Image,
+    name: &str,
+    mode: Option<ir_core::ast::ContextId>,
+) -> Result<ir_core::provenance::Address, String> {
+    let hits: Vec<_> = img
+        .symbols()
+        .functions()
+        .iter()
+        .filter(|(_, (n, _))| n == name)
+        .map(|(&addr, _)| addr)
+        .collect();
+    let addr = match hits.as_slice() {
+        &[addr] => addr,
+        [] => return Err(format!("unknown patched GBA symbol {name:?}")),
+        _ => return Err(format!("ambiguous patched GBA symbol {name:?}")),
+    };
+    if let Some(m) = mode
+        && addr.context != m
+    {
+        return Err(format!(
+            "patched GBA symbol {name:?} has context {}, conflicting with requested mode {}",
+            addr.context.0, m.0
+        ));
+    }
+    Ok(addr)
+}
+
+fn resolve_patched_gba_root(img: &Image, target: &Target, mode: Option<ir_core::ast::ContextId>) -> Result<check::BoundRoot<'static>, String> {
+    let address = match target {
+        Target::Symbol(name) => resolve_patched_gba_symbol(img, name, mode)?,
+        Target::Entry(pc) => resolve_patched_gba_entry(img, *pc, mode)?,
+    };
+    Ok(check::BoundRoot::Explicit(ElfRoot::Entry(ir_index::GuestSite::resolve(
+        &arch_common::abi::AAPCS,
+        ir_index::overlay::PcSelector { pc: address.pc, context: Some(address.context.0) },
+    )?)))
+}
+
 pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String> {
     let mut inputs = [Input::default(), Input::default()];
     let mut o = Options::default();
+    let mut base_vs_patch = false;
+    let mut single_patch: Option<String> = None;
+    let mut single_image = image_bytes::Options::default();
+    let mut single_gba_elf: Option<String> = None;
+    let mut single_gba_rom: Option<String> = None;
+    let mut single_mode: Option<ir_core::ast::ContextId> = None;
+    let mut single_target: Option<Target> = None;
     let mut args = args.into_iter();
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
         if !matches!(flag.as_str(), "--register" | "--zero-extend" | "--ram" | "--init-reg") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
         if flag == "--canonical-inputs" { o.canonical_inputs = true; continue; }
         if flag == "--assume-default-mxcsr" { o.assume_default_mxcsr = true; continue; }
+        if flag == "--base-vs-patch" { base_vs_patch = true; continue; }
         let value = image_bytes::value(&flag, &mut args)?;
         match flag.as_str() {
+            "--patch" => single_patch = Some(value),
+            "--elf" | "--pe" | "--base" => {
+                single_image.take(&flag, &mut std::iter::once(value).peekable())?;
+            }
+            "--gba-elf" => single_gba_elf = Some(value),
+            "--gba-rom" => single_gba_rom = Some(value),
+            "--mode" => {
+                single_mode = Some(match value.as_str() {
+                    "arm" => arch_common::registers::gba::ARM,
+                    "thumb" => arch_common::registers::gba::THUMB,
+                    _ => return Err(format!("expected arm or thumb, got {value:?}")),
+                });
+            }
+            "--symbol" => set(&mut single_target, Target::Symbol(value), &flag)?,
+            "--entry" => {
+                let pc = ir_index::overlay::PcSelector::parse(&value).ok_or("expected hexadecimal entry")?;
+                set(&mut single_target, Target::Entry(pc), &flag)?;
+            }
             "--format" => o.format = match value.as_str() {
                 "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("expected text or json".into()),
             },
@@ -562,6 +780,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                         _ => return Err(format!("expected arm or thumb, got {value:?}")),
                     }),
                     "receipts" => input.receipts = Some(value),
+                    "patch" => input.patch_file = Some(value),
                     "symbol" => set(&mut input.target, Target::Symbol(value), &flag)?,
                     "entry" => {
                         let pc = ir_index::overlay::PcSelector::parse(&value).ok_or("expected hexadecimal entry")?;
@@ -572,6 +791,42 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                 }
             }
         }
+    }
+    if base_vs_patch || single_patch.is_some() {
+        if !inputs[0].is_empty() || !inputs[1].is_empty() {
+            return Err("--base-vs-patch/--patch cannot be combined with --left-* or --right-* options".into());
+        }
+        let patch_path = single_patch.ok_or("--base-vs-patch requires --patch PATH")?;
+        let target = single_target.ok_or("--base-vs-patch requires --symbol NAME or --entry ADDR")?;
+        let (base_img, is_gba) = match (single_image.is_set(), single_gba_elf, single_gba_rom) {
+            (true, None, None) => (single_image.load()?.ok_or("missing image")?, false),
+            (false, Some(elf_path), Some(rom_path)) => {
+                let elf_bytes = ir_core::io::read_file(Path::new(&elf_path), gba_image::MAX_ELF_BYTES)
+                    .map_err(|e| format!("{elf_path}: {e}"))?;
+                let rom_bytes = ir_core::io::read_file(Path::new(&rom_path), gba_image::MAX_ROM_BYTES)
+                    .map_err(|e| format!("{rom_path}: {e}"))?;
+                (Image::cartridge(rom_path.into(), rom_bytes, elf_bytes)?, true)
+            }
+            _ => return Err("--base-vs-patch requires --elf, --pe, or --gba-elf + --gba-rom".into()),
+        };
+        let rev = crate::patch::load_and_bind(Path::new(&patch_path), &base_img)?;
+        let patched_img = Image::from_admitted(base_img.path.clone(), rev.into_admitted());
+        let left_t = match &target {
+            Target::Symbol(s) => Target::Symbol(s.clone()),
+            Target::Entry(p) => Target::Entry(*p),
+        };
+        let sources = if is_gba {
+            [
+                Source::Gba(Box::new(base_img), left_t, single_mode, None),
+                Source::Gba(Box::new(patched_img), target, single_mode, None),
+            ]
+        } else {
+            [
+                Source::Machine(Box::new(base_img), left_t, None, None),
+                Source::Machine(Box::new(patched_img), target, None, None),
+            ]
+        };
+        return run(sources, o, out);
     }
     let [mut l, mut r] = inputs;
     let any_ax = o.left_axioms.is_some() || o.right_axioms.is_some() || o.axioms.is_some();
@@ -612,7 +867,7 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
         _ => false,
     };
     let x86_machine = matches!(sources, [Source::Machine(..), Source::Machine(..)])
-        || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if b.cartridge.is_none()));
+        || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if matches!(b.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))));
     if (o.canonical_inputs || o.assume_default_mxcsr)
         && (property.is_some() || left_ax.is_some() || right_ax.is_some() || !x86_machine)
     {

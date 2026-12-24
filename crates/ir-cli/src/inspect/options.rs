@@ -42,6 +42,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --radius-blocks N             Radius around --around-pc or slice seeds (default: 2 for --around-pc)
   --limit-blocks N              Cap displayed blocks in a pseudo window or pseudo slice
   --overlay PATH                Presentation-only names and notes (default: project overlay.json)
+  --patch PATH                  Apply an image-bound patch_set v1 JSON in memory (no index rebuild)
   --allow-sha1-mismatch         Explicitly accept an overlay for a different image
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
                                 exact function symbol/export name or the one containing NAME
@@ -152,6 +153,8 @@ pub(crate) struct Options {
     pub observed_vptr_stability: bool,
     pub workspace_premises: Option<std::collections::BTreeSet<ir_workbench::workspace::refresh::AcceptedPremise>>,
     pub index_file: Option<PathBuf>,
+    pub patch_file: Option<PathBuf>,
+    pub export_exclusive: bool,
     pub project: Option<ir_analysis::project::Project>,
     pub sidecar: Option<ir_index::overlay::Overlay>,
     pub trace: Option<ir_index::trace::Trace>,
@@ -364,6 +367,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 options.links.push((name.to_owned(), path.into()));
             }
             "--index" => options.index_file = Some(value()?.into()),
+            "--patch" => options.patch_file = Some(value()?.into()),
             "--checkout" => options.checkout = Some(image_bytes::checkout_path(&mut args)?.into()),
             "--emit-ir" => options.emit_ir = true,
             "--export-ir" => options.export_ir = Some(value()?.into()),

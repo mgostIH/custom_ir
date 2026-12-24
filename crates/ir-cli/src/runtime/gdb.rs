@@ -10,14 +10,14 @@ use std::{
 };
 
 use arch_common::{Isa, MachineTarget};
-use ir_image::{elf, n64, pe};
+use ir_image::{ImageRevision, elf, n64, pe};
 use ir_index::{ImagePlacement, WorkspaceSession};
 use ir_protocol::{
     AccessKind, AddrSpan, Coord, ImageContract, ImageDigest, ObservableMachine, Placement,
     ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason, TransferKind,
     Trigger, TruncationReason,
 };
-use object::{Endianness, Object, ObjectSegment, ObjectSymbol};
+use object::{Endianness, Object, ObjectSection, ObjectSegment, ObjectSymbol};
 
 use crate::format::Format;
 
@@ -41,6 +41,25 @@ pub(super) struct ExecSpanArg {
     pub len: u64,
 }
 
+const MAX_ARGV_PATCH_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) struct PatchOverlayArg {
+    pub static_va: u64,
+    pub file_offset: u64,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 pub(super) struct GdbTarget {
     pub image_path: PathBuf,
     pub target: MachineTarget,
@@ -49,6 +68,10 @@ pub(super) struct GdbTarget {
     pub format_flag: &'static str,
     pub static_base: u64,
     pub sha1: ImageDigest,
+    pub effective_sha1: ImageDigest,
+    pub revision_id: ir_image::RevisionId,
+    pub patch_static_base: Option<u64>,
+    pub patch_overlays: Vec<PatchOverlayArg>,
     pub exec_spans: Vec<ExecSpanArg>,
     pub map_spans: Vec<AddrSpan>,
     pub probe_spans: Vec<AddrSpan>,
@@ -170,6 +193,10 @@ impl GdbTarget {
             format_flag,
             static_base,
             sha1,
+            effective_sha1: sha1,
+            revision_id: ir_image::RevisionId::BASE,
+            patch_static_base: None,
+            patch_overlays: Vec::new(),
             exec_spans,
             map_spans,
             probe_spans: Vec::new(),
@@ -233,6 +260,10 @@ impl GdbTarget {
             format_flag: "pe",
             static_base: parsed.base(),
             sha1,
+            effective_sha1: sha1,
+            revision_id: ir_image::RevisionId::BASE,
+            patch_static_base: None,
+            patch_overlays: Vec::new(),
             exec_spans,
             map_spans,
             probe_spans: Vec::new(),
@@ -279,6 +310,10 @@ impl GdbTarget {
             format_flag: "gba",
             static_base: gba_image::ROM,
             sha1,
+            effective_sha1: sha1,
+            revision_id: ir_image::RevisionId::BASE,
+            patch_static_base: None,
+            patch_overlays: Vec::new(),
             exec_spans,
             map_spans: vec![map_span],
             // Allow probing valid code inside the excluded 0x0800_00c0..0x0800_0100 window
@@ -316,6 +351,10 @@ impl GdbTarget {
             format_flag: "n64",
             static_base: entry,
             sha1: ImageDigest(image.sha1),
+            effective_sha1: ImageDigest(image.sha1),
+            revision_id: ir_image::RevisionId::BASE,
+            patch_static_base: None,
+            patch_overlays: Vec::new(),
             exec_spans: vec![ExecSpanArg {
                 file_offset: n64::BOOT_START as u64,
                 static_va: entry,
@@ -330,10 +369,195 @@ impl GdbTarget {
         })
     }
 
+    pub(super) fn resolve_patch_file_offset(&self, addr: u64, len: u64) -> Result<u64, String> {
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| format!("patch address {addr:#x} ({len}B) overflows"))?;
+        match self.format_flag {
+            "gba" => {
+                let off = addr
+                    .checked_sub(gba_image::ROM)
+                    .ok_or_else(|| format!("GBA patch address {addr:#x} below ROM base"))?;
+                let off_end = off
+                    .checked_add(len)
+                    .ok_or("GBA patch file offset overflow")?;
+                if off_end > self.raw_bytes.len() as u64 {
+                    return Err(format!("GBA patch at {addr:#x} ({len}B) past end of ROM"));
+                }
+                Ok(off)
+            }
+            "n64" => {
+                let off = addr
+                    .checked_sub(self.static_base)
+                    .and_then(|delta| delta.checked_add(n64::BOOT_START as u64))
+                    .ok_or_else(|| format!("N64 patch address {addr:#x} outside boot payload"))?;
+                let off_end = off
+                    .checked_add(len)
+                    .ok_or("N64 patch file offset overflow")?;
+                let boot_end = self.raw_bytes.len().min(n64::BOOT_START + 0x10_0000) as u64;
+                if off_end > boot_end {
+                    return Err(format!("N64 patch at {addr:#x} ({len}B) past end of boot payload"));
+                }
+                Ok(off)
+            }
+            "pe" => {
+                let obj = object::File::parse(&*self.raw_bytes).map_err(|e| e.to_string())?;
+                for sec in obj.sections() {
+                    let Some((file_off, file_sz)) = sec.file_range() else { continue };
+                    let va = sec.address();
+                    let va_end = va.saturating_add(file_sz);
+                    if addr >= va && end <= va_end {
+                        return Ok(file_off + (addr - va));
+                    }
+                }
+                Err(format!("PE patch at {addr:#x} ({len}B) does not lie inside a single file-backed section"))
+            }
+            _ => {
+                let obj = object::File::parse(&*self.raw_bytes).map_err(|e| e.to_string())?;
+                for seg in obj.segments() {
+                    let (file_off, file_sz) = seg.file_range();
+                    if file_sz == 0 {
+                        continue;
+                    }
+                    let va = if self.target.profile().isa() == Isa::MipsO32 {
+                        sign_extend_mips_selector(seg.address())
+                    } else {
+                        seg.address()
+                    };
+                    let va_end = va.saturating_add(file_sz);
+                    if addr >= va && end <= va_end {
+                        return Ok(file_off + (addr - va));
+                    }
+                }
+                Err(format!("ELF patch at {addr:#x} ({len}B) does not lie inside a single file-backed segment"))
+            }
+        }
+    }
+
+    /// Overlay a validated `ImageRevision` onto expected remote attestation bytes
+    /// without touching the original binary on disk.
+    pub(super) fn apply_revision(&mut self, rev: &ImageRevision) -> Result<(), String> {
+        if !rev.is_patched() {
+            return Ok(());
+        }
+        let base_hex = self.sha1.to_string();
+        if rev.base_sha1() != base_hex {
+            return Err(format!(
+                "patch revision {} base SHA-1 {} does not match GDB image {base_hex}",
+                rev.revision_id().short(),
+                rev.base_sha1()
+            ));
+        }
+        let patch_base = rev.admitted_image().load_base();
+        let use_patch_base = !matches!(self.format_flag, "gba" | "n64") && patch_base != self.static_base;
+        let pe_parsed = if self.format_flag == "pe" {
+            let req = if use_patch_base { Some(patch_base) } else { None };
+            Some(pe::Executable::load(&self.raw_bytes, req)?)
+        } else {
+            None
+        };
+        let mut overlays = Vec::with_capacity(rev.patches().edits().len());
+        for edit in rev.patches().edits() {
+            if edit.len() > MAX_ARGV_PATCH_BYTES {
+                return Err(format!(
+                    "patch edit at {:#x} ({}B) exceeds GDB CLI overlay transport limit ({MAX_ARGV_PATCH_BYTES}B)",
+                    edit.addr(),
+                    edit.len()
+                ));
+            }
+            let span_va = if use_patch_base {
+                edit.addr()
+                    .checked_sub(patch_base)
+                    .and_then(|rva| rva.checked_add(self.static_base))
+                    .ok_or_else(|| format!("patch edit VA {:#x} outside revision static base {patch_base:#x}", edit.addr()))?
+            } else {
+                edit.addr()
+            };
+            let span_end_va = span_va
+                .checked_add(edit.len() as u64)
+                .ok_or_else(|| format!("patch edit translated VA overflows at {span_va:#x}"))?;
+            let file_offset = self.resolve_patch_file_offset(span_va, edit.len() as u64)?;
+            let file_end = file_offset + edit.len() as u64;
+            if let Some(pe) = pe_parsed.as_ref()
+                && !pe.dir64_relocs_in(edit.addr(), edit.len() as u64).is_empty()
+            {
+                return Err(format!(
+                    "patch edit at {:#x} overlaps PE DIR64 relocation slot",
+                    edit.addr()
+                ));
+            }
+            for &(reloc_off, _, backed) in &self.reloc_dir64_specs {
+                let reloc_end = reloc_off.saturating_add(u64::from(backed));
+                if file_offset < reloc_end && reloc_off < file_end {
+                    return Err(format!(
+                        "patch edit at {:#x} overlaps PE DIR64 relocation slot at file offset {reloc_off:#x}",
+                        edit.addr()
+                    ));
+                }
+            }
+            let mut matched_span = false;
+            for span in &self.exec_spans {
+                let span_end = span.static_va.saturating_add(span.len);
+                let span_file_end = span.file_offset.saturating_add(span.len);
+                let va_hit = span_va < span_end && span.static_va < span_end_va;
+                let file_hit = file_offset < span_file_end && span.file_offset < file_end;
+                if va_hit {
+                    if span_va < span.static_va || span_end_va > span_end {
+                        return Err(format!(
+                            "patch edit at {:#x} straddles GDB executable span {:#x}..{span_end:#x}",
+                            edit.addr(),
+                            span.static_va
+                        ));
+                    }
+                    let expected_off = span.file_offset + (span_va - span.static_va);
+                    if file_offset != expected_off {
+                        return Err(format!(
+                            "patch edit file offset mismatch at {:#x}: expected {expected_off:#x}, got {file_offset:#x}",
+                            edit.addr()
+                        ));
+                    }
+                    matched_span = true;
+                } else if file_hit {
+                    return Err(format!(
+                        "patch edit at {:#x} aliases executable span file offset {:#x}..{span_file_end:#x}",
+                        edit.addr(),
+                        span.file_offset
+                    ));
+                }
+            }
+            if !matched_span {
+                return Err(format!(
+                    "patch edit at {:#x} ({}B) lies outside attested GDB executable spans",
+                    edit.addr(),
+                    edit.len()
+                ));
+            }
+            let raw = self
+                .raw_bytes
+                .get(file_offset as usize..file_end as usize)
+                .ok_or_else(|| format!("patch edit at {:#x} past end of image", edit.addr()))?;
+            if raw != edit.original() {
+                return Err(format!("patch edit original byte mismatch at {:#x}", edit.addr()));
+            }
+            overlays.push(PatchOverlayArg {
+                static_va: edit.addr(),
+                file_offset,
+                original: edit.original().to_vec(),
+                replacement: edit.replacement().to_vec(),
+            });
+        }
+        let eff: ImageDigest = rev.effective_sha1().parse().map_err(|e: ir_protocol::RuntimeError| e.to_string())?;
+        self.effective_sha1 = eff;
+        self.revision_id = rev.revision_id();
+        self.patch_static_base = use_patch_base.then_some(patch_base);
+        self.patch_overlays = overlays;
+        Ok(())
+    }
+
     pub(super) fn expected_contract(&self) -> Result<ImageContract, String> {
         Ok(ImageContract {
             target: self.target,
-            sha1: self.sha1,
+            sha1: self.effective_sha1,
             placement: Placement {
                 static_base: self.static_base,
                 runtime_base: self.static_base,
@@ -400,15 +624,38 @@ impl GdbTarget {
                 .join(",");
             cmd.arg("--reloc-dir64-off").arg(list);
         }
+        if !self.patch_overlays.is_empty() {
+            if let Some(pb) = self.patch_static_base {
+                cmd.arg("--patch-static-base").arg(format!("{pb:#x}"));
+            }
+            cmd.arg("--expect-effective-sha1")
+                .arg(self.effective_sha1.to_string());
+            for ov in &self.patch_overlays {
+                cmd.arg("--patch-overlay").arg(format!(
+                    "{:#x}:{:#x}:{}:{}",
+                    ov.static_va,
+                    ov.file_offset,
+                    hex_lower(&ov.original),
+                    hex_lower(&ov.replacement),
+                ));
+            }
+        }
         cmd
     }
 
     fn verify_index(&self, session: &WorkspaceSession) -> Result<(), String> {
         let c = &session.header().semantic_contract;
-        if c.sha1 != self.sha1.to_string() {
+        if !self.revision_id.is_base() {
+            return Err(format!(
+                "Unavailable (patched revision {}; base index covers base {})",
+                self.revision_id.short(),
+                c.sha1
+            ));
+        }
+        if c.sha1 != self.effective_sha1.to_string() {
             return Err(format!(
                 "--index SHA-1 {} does not match bound GDB image {}",
-                c.sha1, self.sha1
+                c.sha1, self.effective_sha1
             ));
         }
         let expected_isa = self.target.profile().isa().as_str();

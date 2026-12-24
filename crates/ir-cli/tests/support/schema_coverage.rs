@@ -6,12 +6,13 @@ use super::{Client, TempDir, cli_output, eval_elf, json, path_text, Value};
 // are listed separately. A fixed format is an exception on that tool only.
 const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("eval", "eval_function eval_snapshot eval_call_sites eval_ir", "elf pe real n64 base checkout"),
+    ("eval", "eval_function", "patch"),
     ("eval", "eval_function eval_snapshot eval_call_sites", "index write-overlay format"),
     ("eval", "eval_snapshot", "snapshot"),
     ("eval", "", "seed"),
     ("inspect", "decompile_pseudo export_ir slice_function specialize_function",
         "elf pe real n64 base checkout project rom arm thumb hardware fixture"),
-    ("inspect", "decompile_pseudo export_ir", "overlay allow-sha1-mismatch format"),
+    ("inspect", "decompile_pseudo export_ir", "overlay allow-sha1-mismatch format patch"),
     ("inspect", "decompile_pseudo export_ir slice_function", "index"),
     ("inspect", "", "use-index-assumptions"),
     ("inspect", "decompile_pseudo", "trace receipts"),
@@ -32,9 +33,9 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     // stay on the CLI; --scaffold selects a distinct, index-bound tool.
     ("learn", "learn_machine", "elf pe real n64 base checkout project"),
     ("learn", "scaffold_machine", "scaffold index"),
-    ("check", "check_reach check_bounds check_assert check_depends_on check_sink", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
+    ("check", "check_reach check_bounds check_assert check_depends_on check_sink", "elf pe real n64 base checkout project patch callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
-    ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts ram init-reg canonical-inputs assume-default-mxcsr"),
+    ("compare", "compare_functions", "elf pe base gba-elf gba-rom mode symbol entry left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts left-patch right-patch base-vs-patch patch ram init-reg canonical-inputs assume-default-mxcsr"),
 ];
 
 // A binding is a CLI spelling or spelling:property for a renamed field. List
@@ -327,9 +328,9 @@ fn runtime_cli_flags_are_bound_or_published_by_mode() {
     let mut classified = BTreeSet::new();
     for (subcommand, tool, bindings, private) in [
         ("plan", "runtime_plan_probes", "target open-only include-global-writes max-probes", "index format"),
-        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames keys max-steps gdb pe n64 runtime-base on-close allow-unverified"),
-        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames keys keys-a keys-b max-steps gdb gdb-b pe n64 runtime-base on-close allow-unverified"),
-        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames keys force-entry arm thumb reg gdb pe n64 runtime-base on-close allow-unverified"),
+        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames keys max-steps gdb pe n64 patch runtime-base on-close allow-unverified"),
+        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames keys keys-a keys-b max-steps gdb gdb-b pe n64 patch runtime-base on-close allow-unverified"),
+        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames keys force-entry arm thumb reg gdb pe n64 patch runtime-base on-close allow-unverified"),
     ] {
         let properties = &definitions.iter().find(|t| t["name"] == tool).expect("runtime schema")["inputSchema"]["properties"];
         let mut accepted = BTreeSet::new();

@@ -437,7 +437,11 @@ fn report_discovery(
     let mut prepared = prepare_module(discovered, abi, frame, view)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
-        return crate::emit::export(path, *root, &prepared);
+        return if options.export_exclusive {
+            crate::emit::export_exclusive(path, *root, &prepared)
+        } else {
+            crate::emit::export(path, *root, &prepared)
+        };
     }
     let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
     let mut proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
@@ -525,6 +529,14 @@ fn emit(
         ..input.supplements
     };
     let input = Input { supplements, ..input };
+    let resources = if resources
+        .is_some_and(|r| r.index.is_none() && r.project.is_none() && r.receipts.is_none())
+        && matches!(options.format, Format::Text | Format::Brief | Format::Dossier)
+    {
+        None
+    } else {
+        resources
+    };
     if let Some(resources) = resources {
         let trace_fallback = options.trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation {
             trace, classes: &options.trace_classes,
@@ -754,7 +766,8 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     match source {
         Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
         Source::Fixture(mode) => {
-            if receipts_dir.is_some() { return Err("--receipts requires a file-backed ELF, PE, or paired GBA checkout".into()); }
+            if options.patch_file.is_some() { return Err("--patch does not apply to built-in --fixture input".into()); }
+    if receipts_dir.is_some() { return Err("--receipts requires a file-backed ELF, PE, or paired GBA checkout".into()); }
             let multi_ir_json = mode.is_none() && options.format == Format::IrJson;
             let multi_pseudo_json = mode.is_none() && options.format == Format::PseudoJson;
             let multi_json = multi_ir_json || multi_pseudo_json;
@@ -824,21 +837,170 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         }
         Source::Real(RealPath::Checkout(ref dir)) => {
             let resolved = gba_image::checkout(dir.clone())?;
+            if let Some(out_path) = options.export_ir.as_deref()
+                && (crate::emit::same_file(out_path, &resolved.join("pokeemerald.gba"))
+                    || crate::emit::same_file(out_path, &resolved.join("pokeemerald.elf")))
+            {
+                return Err("refusing to overwrite an input cartridge file with --export-ir".into());
+            }
+            if let Some(patch_path) = options.patch_file.take() {
+                let raw = crate::patch::load_raw_image(None, None, None, None, Some(Some(&resolved)), None, None)?;
+                return render_patched(out, raw.image, &mut options, receipts_dir.as_deref(), &patch_path);
+            }
             real::run(&resolved, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Real(RealPath::Direct(ref path)) if path.is_dir() => {
+            if let Some(out_path) = options.export_ir.as_deref()
+                && (crate::emit::same_file(out_path, &path.join("pokeemerald.gba"))
+                    || crate::emit::same_file(out_path, &path.join("pokeemerald.elf")))
+            {
+                return Err("refusing to overwrite an input cartridge file with --export-ir".into());
+            }
+            if let Some(patch_path) = options.patch_file.take() {
+                let raw = crate::patch::load_raw_image(None, None, None, None, Some(Some(path)), None, None)?;
+                return render_patched(out, raw.image, &mut options, receipts_dir.as_deref(), &patch_path);
+            }
             real::run(path, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Real(RealPath::Direct(path)) | Source::Rom(path) => {
             if receipts_dir.is_some() { return Err("--receipts requires a paired ELF/ROM directory, ELF, or PE".into()); }
+            if let Some(out_path) = options.export_ir.as_deref()
+                && crate::emit::same_file(out_path, &path)
+            {
+                return Err("refusing to overwrite the input binary with --export-ir".into());
+            }
+            if let Some(patch_path) = options.patch_file.take() {
+                let raw = crate::patch::load_raw_image(None, None, None, Some(&path), None, None, None)?;
+                return render_patched(out, raw.image, &mut options, None, &patch_path);
+            }
             rom::run(&path, &mut options, out)
         }
         Source::Executable(kind, ref path) => {
+            if let Some(out_path) = options.export_ir.as_deref()
+                && crate::emit::same_file(out_path, path)
+            {
+                return Err("refusing to overwrite the input binary with --export-ir".into());
+            }
+            if let Some(patch_path) = options.patch_file.take() {
+                let (elf, pe) = match kind {
+                    executable::Kind::Elf => (Some(path.as_path()), None),
+                    executable::Kind::Pe => (None, Some(path.as_path())),
+                };
+                let raw = crate::patch::load_raw_image(elf, pe, None, None, None, None, options.base)?;
+                return render_patched(out, raw.image, &mut options, receipts_dir.as_deref(), &patch_path);
+            }
             executable::run(kind, path, &mut options, receipts_dir.as_deref(), out)
         }
         Source::Hardware { traces } => {
+            if options.patch_file.is_some() { return Err("--patch does not apply to --hardware".into()); }
             if receipts_dir.is_some() { return Err("--receipts does not apply to --hardware".into()); }
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }
     }
+}
+
+pub(crate) fn render_patched(
+    out: &mut impl Write,
+    base: crate::image_bytes::Image,
+    options: &mut Options,
+    receipts_dir: Option<&std::path::Path>,
+    patch_path: &std::path::Path,
+) -> Result<(), String> {
+    if options.index.index_out.is_some() {
+        return Err("--patch cannot build a whole-image index (--index-out); use local single-function re-analysis".into());
+    }
+    if options.use_index_assumptions {
+        return Err("--patch cannot be combined with --use-index-assumptions (base index assumptions do not apply to patched revisions)".into());
+    }
+    if options.index.project.is_some() || options.project.is_some() {
+        return Err("--patch cannot be combined with --project contracts (use --overlay for presentation annotations)".into());
+    }
+    if options.trace_path.is_some() || options.trace.is_some() {
+        return Err("--patch cannot be combined with --trace (base-image traces do not describe patched bytes)".into());
+    }
+    if receipts_dir.is_some() {
+        return Err("--patch cannot be combined with --receipts (patched revisions never mint or attach base Receipt v5 proofs)".into());
+    }
+    if let Some(out_path) = options.export_ir.as_deref() {
+        let is_gba_checkout = matches!(base.bytes(), ir_image::ImageBytes::Gba { symbols: Some(_), .. }) && base.path.is_dir();
+        if crate::emit::same_file(out_path, &base.path)
+            || crate::emit::same_file(out_path, patch_path)
+            || (is_gba_checkout
+                && (crate::emit::same_file(out_path, &base.path.join("pokeemerald.gba"))
+                    || crate::emit::same_file(out_path, &base.path.join("pokeemerald.elf"))))
+        {
+            return Err("refusing to overwrite the input binary or patch file with --export-ir".into());
+        }
+    }
+    let rev = crate::patch::load_and_bind(patch_path, &base)?;
+    let meta = crate::patch::PatchMeta::from_revision(&rev);
+    let patched = crate::image_bytes::Image::from_admitted(base.path.clone(), rev.into_admitted());
+    let index_joins = if let Some(idx_path) = options.index_file.as_deref() {
+        let session = ir_index::WorkspaceSession::open(idx_path)?;
+        Some(meta.unavailable_note(&session.header().semantic_contract.sha1))
+    } else {
+        None
+    };
+    let rebound_ov = match options.overlay.load(options.index.project.as_deref(), Some(Identity::image(&base)))? {
+        Some(ov) => Some(crate::patch::rebind_overlay(&ov, &base, &meta, None)?),
+        None => None,
+    };
+    let target = match (options.symbols.as_slice(), options.entries.as_slice()) {
+        ([sym], []) => sym.clone(),
+        ([], [entry]) => {
+            let sel = entry.selector();
+            if let Some(ctx) = sel.context {
+                format!("{:#x}/ctx{ctx}", sel.pc)
+            } else {
+                format!("{:#x}", sel.pc)
+            }
+        }
+        _ => return Err("--patch inspection requires exactly one --symbol NAME or --entry ADDR".into()),
+    };
+    let mut moved_opts = std::mem::take(options);
+    moved_opts.index_file = None;
+    moved_opts.export_exclusive = true;
+    moved_opts.sidecar = rebound_ov.as_ref().map(|r| r.overlay.clone());
+    let resources = bound::Resources {
+        index: None,
+        project: None,
+        overlay: rebound_ov.as_ref().map(|r| &r.overlay),
+        trace: None,
+        receipts: None,
+    };
+    let text_comments = !matches!(moved_opts.format, Format::Json | Format::PseudoJson | Format::IrJson | Format::Dossier);
+    if let Some(note) = &index_joins {
+        if text_comments {
+            writeln!(out, "# index_joins: {note}").map_err(|e| e.to_string())?;
+        } else {
+            eprintln!("index_joins: {note}");
+        }
+    } else if meta.is_patched() {
+        if text_comments {
+            writeln!(out, "# image_revision: {} (base={} effective={} edits={})", meta.revision_id.short(), meta.base_sha1, meta.effective_sha1, meta.patches.edits().len())
+                .map_err(|e| e.to_string())?;
+        } else {
+            eprintln!("image_revision: {} (base={} effective={} edits={})", meta.revision_id.short(), meta.base_sha1, meta.effective_sha1, meta.patches.edits().len());
+        }
+    }
+    if let Some(rebound) = &rebound_ov
+        && (!rebound.patched_functions.is_empty() || !rebound.patched_sites.is_empty())
+    {
+        if text_comments {
+            writeln!(
+                out,
+                "# overlay_dirty: functions={} sites={}",
+                rebound.patched_functions.len(),
+                rebound.patched_sites.len()
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            eprintln!(
+                "overlay_dirty: functions={} sites={}",
+                rebound.patched_functions.len(),
+                rebound.patched_sites.len()
+            );
+        }
+    }
+    bound::render(out, &patched, None, &target, moved_opts, resources)
 }

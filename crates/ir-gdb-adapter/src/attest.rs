@@ -15,7 +15,184 @@ pub const MAX_ATTEST_SAMPLE_BYTES: usize = 4096;
 pub const MAX_ATTEST_SPANS: usize = 64;
 pub const MAX_RELOC_OFFSETS: usize = 65_536;
 pub const MAX_REVERIFY_BYTES: u64 = 512 * 1024;
+pub const MAX_PATCH_OVERLAY_EDITS: usize = 4096;
+pub const MAX_PATCH_OVERLAY_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_BYTES: u64 = 512 << 20;
+
+/// One validated fixed-length patch overlay applied in memory to expected remote
+/// bytes before executable attestation (never touches the bound file on disk).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatchOverlayEdit {
+    pub static_va: u64,
+    pub file_offset: u64,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+}
+
+/// Static placement bases used when translating patched VAs to adapter spans
+/// and hashing the domain-separated effective image digest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PatchBases {
+    pub static_base: u64,
+    pub patch_static_base: Option<u64>,
+}
+
+/// Validate sorted, non-overlapping patch overlays against the bound base image,
+/// reject overlaps with `DIR64` relocations or inconsistent `exec_spans`, apply
+/// replacements in memory, and return the domain-separated effective SHA-1
+/// matching `ir_image::patch::effective_digest_for_revision`.
+pub fn apply_patch_overlays(
+    image_bytes: &mut [u8],
+    base_sha1: ImageDigest,
+    target: ir_protocol::MachineTarget,
+    bases: PatchBases,
+    exec_spans: &[AttestSpan],
+    reloc_specs: &[RelocSpec],
+    edits: &[PatchOverlayEdit],
+) -> Result<ImageDigest, String> {
+    if edits.is_empty() {
+        return Ok(base_sha1);
+    }
+    if edits.len() > MAX_PATCH_OVERLAY_EDITS {
+        return Err(format!("too many --patch-overlay entries (max {MAX_PATCH_OVERLAY_EDITS})"));
+    }
+    let static_base = bases.static_base;
+    let exec_base = bases.patch_static_base.unwrap_or(static_base);
+    let mut total = 0usize;
+    let mut prev_va_end = 0u64;
+    let mut file_ranges: Vec<(u64, u64)> = Vec::with_capacity(edits.len());
+    for (i, edit) in edits.iter().enumerate() {
+        if edit.original.is_empty() || edit.original.len() != edit.replacement.len() {
+            return Err(format!("invalid patch overlay length at {:#x}", edit.static_va));
+        }
+        if edit.original == edit.replacement {
+            return Err(format!("no-op patch overlay at {:#x}", edit.static_va));
+        }
+        let len = edit.original.len();
+        total = total
+            .checked_add(len)
+            .ok_or("patch overlay total bytes overflow")?;
+        if total > MAX_PATCH_OVERLAY_BYTES {
+            return Err(format!("patch overlay total bytes exceed {MAX_PATCH_OVERLAY_BYTES}"));
+        }
+        let va_end = edit
+            .static_va
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("patch overlay VA overflows at {:#x}", edit.static_va))?;
+        if i > 0 && edit.static_va < prev_va_end {
+            return Err(format!("patch overlay edits must be strictly sorted and non-overlapping at {:#x}", edit.static_va));
+        }
+        prev_va_end = va_end;
+        let span_va = match target.profile().format() {
+            ir_protocol::BinaryFormat::GbaRom | ir_protocol::BinaryFormat::N64 => edit.static_va,
+            ir_protocol::BinaryFormat::Elf
+            | ir_protocol::BinaryFormat::Pe
+            | ir_protocol::BinaryFormat::Raw => edit
+                .static_va
+                .checked_sub(exec_base)
+                .and_then(|rva| rva.checked_add(static_base))
+                .ok_or_else(|| format!("patch overlay VA {:#x} outside --patch-static-base {exec_base:#x}", edit.static_va))?,
+        };
+        let span_edit_end = span_va
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("patch overlay translated VA overflows at {span_va:#x}"))?;
+        let file_end = edit
+            .file_offset
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("patch overlay file offset overflows at {:#x}", edit.file_offset))?;
+        if file_end > image_bytes.len() as u64 {
+            return Err(format!("patch overlay file range {:#x}..{file_end:#x} past end of image", edit.file_offset));
+        }
+        let mut matched_span = false;
+        for span in exec_spans {
+            let span_va_end = span.static_va.saturating_add(span.len);
+            let span_file_end = span.file_offset.saturating_add(span.len);
+            let va_hit = span_va < span_va_end && span.static_va < span_edit_end;
+            let file_hit = edit.file_offset < span_file_end && span.file_offset < file_end;
+            if va_hit {
+                if span_va < span.static_va || span_edit_end > span_va_end {
+                    return Err(format!("patch overlay at {:#x} straddles exec span boundary {:#x}..{span_va_end:#x}", edit.static_va, span.static_va));
+                }
+                let expected_off = span.file_offset.saturating_add(span_va - span.static_va);
+                if edit.file_offset != expected_off {
+                    return Err(format!(
+                        "patch overlay file offset mismatch at {:#x}: expected {expected_off:#x}, got {:#x}",
+                        edit.static_va, edit.file_offset
+                    ));
+                }
+                matched_span = true;
+            } else if file_hit {
+                return Err(format!(
+                    "patch overlay at {:#x} aliases exec span file range {:#x}..{span_file_end:#x}",
+                    edit.static_va, span.file_offset
+                ));
+            }
+        }
+        if !matched_span {
+            return Err(format!(
+                "patch overlay at {:#x} ({len}B) lies outside attested executable spans",
+                edit.static_va
+            ));
+        }
+        for reloc in reloc_specs {
+            let backed = reloc.orig_word.map_or(8u64, |(_, n)| u64::from(n));
+            let reloc_end = reloc.file_offset.saturating_add(backed);
+            if edit.file_offset < reloc_end && reloc.file_offset < file_end {
+                return Err(format!(
+                    "patch overlay at {:#x} overlaps DIR64 relocation slot at file offset {:#x}",
+                    edit.static_va, reloc.file_offset
+                ));
+            }
+        }
+        file_ranges.push((edit.file_offset, file_end));
+        let start = edit.file_offset as usize;
+        let end = file_end as usize;
+        if image_bytes[start..end] != edit.original[..] {
+            return Err(format!(
+                "patch overlay original byte mismatch at {:#x} (file offset {:#x})",
+                edit.static_va, edit.file_offset
+            ));
+        }
+    }
+    file_ranges.sort_unstable();
+    for pair in file_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(format!("patch overlay edits overlap in file offset space at {:#x}", pair[1].0));
+        }
+    }
+    for edit in edits {
+        let start = edit.file_offset as usize;
+        let end = start + edit.replacement.len();
+        image_bytes[start..end].copy_from_slice(&edit.replacement);
+    }
+    let base_hex = base_sha1.to_string();
+    let (isa, abi) = target.identity();
+    // Matches `AdmittedImage::load_base()` in `ir-image`, which reports 0 for
+    // `Placement::Cartridge` (GBA) and `Placement::MappedBoot` (N64).
+    let rev_base = match target.profile().format() {
+        ir_protocol::BinaryFormat::GbaRom | ir_protocol::BinaryFormat::N64 => 0,
+        ir_protocol::BinaryFormat::Elf
+        | ir_protocol::BinaryFormat::Pe
+        | ir_protocol::BinaryFormat::Raw => exec_base,
+    };
+    let mut data = Vec::new();
+    data.extend_from_slice(b"custom-ir-patched-image-v1\0");
+    data.extend_from_slice(&(base_hex.len() as u32).to_le_bytes());
+    data.extend_from_slice(base_hex.as_bytes());
+    data.extend_from_slice(&(isa.len() as u32).to_le_bytes());
+    data.extend_from_slice(isa.as_bytes());
+    data.extend_from_slice(&(abi.len() as u32).to_le_bytes());
+    data.extend_from_slice(abi.as_bytes());
+    data.extend_from_slice(&rev_base.to_le_bytes());
+    data.extend_from_slice(&(edits.len() as u64).to_le_bytes());
+    for edit in edits {
+        data.extend_from_slice(&edit.static_va.to_le_bytes());
+        data.extend_from_slice(&(edit.original.len() as u64).to_le_bytes());
+        data.extend_from_slice(&edit.original);
+        data.extend_from_slice(&edit.replacement);
+    }
+    Ok(ImageDigest(image_sha1(&data)))
+}
 
 /// Describes an immutable executable segment inside the local image file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,6 +404,37 @@ pub fn attest_remote_bytes_with_relocs(
     reloc_specs: &[RelocSpec],
     allow_unverified: bool,
 ) -> Result<RemotePlacement, String> {
+    attest_remote_bytes_with_overlays(
+        client,
+        image_bytes,
+        image_path,
+        expected_sha1,
+        static_base,
+        explicit_runtime_base,
+        exec_spans,
+        map_spans,
+        reloc_specs,
+        &[],
+        None,
+        allow_unverified,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attest_remote_bytes_with_overlays(
+    client: &mut RspClient,
+    image_bytes: &[u8],
+    image_path: &std::path::Path,
+    expected_sha1: ImageDigest,
+    static_base: u64,
+    explicit_runtime_base: Option<u64>,
+    exec_spans: &[AttestSpan],
+    map_spans: &[AddrSpan],
+    reloc_specs: &[RelocSpec],
+    patch_overlays: &[PatchOverlayEdit],
+    patch_static_base: Option<u64>,
+    allow_unverified: bool,
+) -> Result<RemotePlacement, String> {
     if exec_spans.is_empty() {
         return Err("remote attestation requires at least one executable span (--exec-span)".into());
     }
@@ -300,6 +508,7 @@ pub fn attest_remote_bytes_with_relocs(
     let keep_reverify = total_exec_bytes <= MAX_REVERIFY_BYTES;
     let mut verified_bytes = 0u64;
     let mut mismatch_detail: Option<String> = None;
+    let mut covered_windows: Vec<(u64, u64)> = Vec::new();
     for span in exec_spans {
         let runtime_va = span.static_va.wrapping_add(slide);
         let mapped = AddrSpan::new(runtime_va, span.len).map_err(|e| e.to_string())?;
@@ -307,6 +516,7 @@ pub fn attest_remote_bytes_with_relocs(
 
         // Verify head and tail (covering spans of 1..=8192 bytes completely).
         let head_len = (span.len as usize).min(MAX_ATTEST_SAMPLE_BYTES);
+        covered_windows.push((span.static_va, span.static_va.saturating_add(head_len as u64)));
         match verify_sample(client, image_bytes, span.file_offset, runtime_va, head_len, reloc_specs, slide) {
             Ok(expected_bytes) => {
                 verified_bytes = verified_bytes.saturating_add(head_len as u64);
@@ -327,11 +537,83 @@ pub fn attest_remote_bytes_with_relocs(
             let tail_off = span.len - tail_len as u64;
             let file_off = span.file_offset.checked_add(tail_off).ok_or("span file offset overflow")?;
             let va = runtime_va.checked_add(tail_off).ok_or("span runtime VA overflow")?;
+            let tail_static = span.static_va.saturating_add(tail_off);
+            covered_windows.push((tail_static, tail_static.saturating_add(tail_len as u64)));
             match verify_sample(client, image_bytes, file_off, va, tail_len, reloc_specs, slide) {
                 Ok(expected_bytes) => {
                     verified_bytes = verified_bytes.saturating_add(tail_len as u64);
                     if keep_reverify {
                         let span_va = AddrSpan::new(va, tail_len as u64).map_err(|e| e.to_string())?;
+                        reverify_spans.push((span_va, expected_bytes));
+                    }
+                }
+                Err(SampleError::Mismatch(diag)) if allow_unverified => {
+                    if mismatch_detail.is_none() {
+                        mismatch_detail = Some(diag);
+                    }
+                }
+                Err(SampleError::Mismatch(diag) | SampleError::Fatal(diag)) => return Err(diag),
+            }
+        }
+    }
+    // Explicitly verify any patch overlay bytes that fell outside the sampled
+    // head/tail windows (e.g. middle of a >8 KiB executable section).
+    covered_windows.sort_unstable();
+    let patch_base = patch_static_base.unwrap_or(static_base);
+    for edit in patch_overlays {
+        let edit_span_va = if exec_spans.iter().any(|s| {
+            let s_end = s.static_va.saturating_add(s.len);
+            edit.static_va >= s.static_va
+                && edit.static_va < s_end
+                && edit.file_offset == s.file_offset.saturating_add(edit.static_va - s.static_va)
+        }) {
+            edit.static_va
+        } else {
+            edit.static_va
+                .checked_sub(patch_base)
+                .and_then(|rva| rva.checked_add(static_base))
+                .ok_or("patch verify VA outside --patch-static-base")?
+        };
+        let mut cursor = edit_span_va;
+        let edit_end = edit_span_va.saturating_add(edit.original.len() as u64);
+        for &(win_lo, win_hi) in &covered_windows {
+            if win_hi <= cursor {
+                continue;
+            }
+            if win_lo >= edit_end {
+                break;
+            }
+            if cursor < win_lo {
+                let seg_len = (win_lo - cursor) as usize;
+                let off = edit.file_offset.checked_add(cursor - edit_span_va).ok_or("patch verify offset overflow")?;
+                let va = cursor.wrapping_add(slide);
+                match verify_sample(client, image_bytes, off, va, seg_len, reloc_specs, slide) {
+                    Ok(expected_bytes) => {
+                        verified_bytes = verified_bytes.saturating_add(seg_len as u64);
+                        if keep_reverify {
+                            let span_va = AddrSpan::new(va, seg_len as u64).map_err(|e| e.to_string())?;
+                            reverify_spans.push((span_va, expected_bytes));
+                        }
+                    }
+                    Err(SampleError::Mismatch(diag)) if allow_unverified => {
+                        if mismatch_detail.is_none() {
+                            mismatch_detail = Some(diag);
+                        }
+                    }
+                    Err(SampleError::Mismatch(diag) | SampleError::Fatal(diag)) => return Err(diag),
+                }
+            }
+            cursor = cursor.max(win_hi);
+        }
+        if cursor < edit_end {
+            let seg_len = (edit_end - cursor) as usize;
+            let off = edit.file_offset.checked_add(cursor - edit_span_va).ok_or("patch verify offset overflow")?;
+            let va = cursor.wrapping_add(slide);
+            match verify_sample(client, image_bytes, off, va, seg_len, reloc_specs, slide) {
+                Ok(expected_bytes) => {
+                    verified_bytes = verified_bytes.saturating_add(seg_len as u64);
+                    if keep_reverify {
+                        let span_va = AddrSpan::new(va, seg_len as u64).map_err(|e| e.to_string())?;
                         reverify_spans.push((span_va, expected_bytes));
                     }
                 }

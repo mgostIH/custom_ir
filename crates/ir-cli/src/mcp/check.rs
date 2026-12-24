@@ -104,7 +104,8 @@ fn wire_fields(kind: CheckKind, arguments: &Value) -> Result<(), InvalidParams> 
     Ok(())
 }
 
-pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+pub(super) fn run(kind: CheckKind, mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
     wire_fields(kind, &arguments)?;
     let mut wire: Check = parse(arguments)?;
     let query_text = wire.query.as_deref().ok_or_else(|| invalid("missing required field 'query'"))?;
@@ -116,6 +117,9 @@ pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'
         }
     }
     let source = if let Some(ir) = wire.ir.as_deref() {
+        if rev_id.is_some() {
+            return Err(invalid("revision_id does not apply to inline IR"));
+        }
         context.index_metadata = false;
         if wire.target.is_some() {
             return Err(invalid("inline IR cannot be combined with a function selector"));
@@ -137,6 +141,9 @@ pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'
         emit_ir: false,
         telemetry: None,
     };
+    if rev_id.as_deref().is_some_and(|id| id != "base") {
+        context.index_metadata = false;
+    }
     config.validate(mode, ProofPolicy::Bounded, std::iter::once(kind)).map_err(invalid)?;
     let query = match kind.parse(wire.block.as_deref(), query_text) {
         Ok(query) => query,
@@ -148,7 +155,7 @@ pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'
             let request = request.validate_inline(ProofPolicy::Bounded).map_err(invalid)?;
             check::check_inline(&mut context.out, standalone::inline(ir).map_err(invalid)?, request).map_err(Into::into)
         }
-        Source::Image(target) => check_image(context, &target, request),
+        Source::Image(target) => check_image(context, &target, request, rev_id.as_deref()),
     };
     Ok(render_status(context, wire.format, status))
 }
@@ -162,9 +169,29 @@ fn check_image(
     context: &mut ToolContext<'_, '_, '_>,
     target: &str,
     request: CheckRequest<'_>,
+    rev_id: Option<&str>,
 ) -> Result<ReportStatus, check::AnalysisError> {
-    let bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
+    let _bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
     let use_caller_ranges = request.config.use_caller_ranges;
+    if let Some(raw_rev) = rev_id
+        && let Some(stored) = context.revisions.resolve(raw_rev)?
+    {
+        context.index_metadata = false;
+        if use_caller_ranges {
+            return Err(stored.meta.unavailable_note("base").into());
+        }
+        let note = super::patch::index_unavailable_note(context.active.as_ref(), &stored.meta);
+        context.patch_meta = Some(stored.meta.json(note.as_deref()));
+        let patched_bound = BoundImage {
+            image: &stored.image,
+            cartridge: None,
+            receipts: None,
+            project_data: None,
+        };
+        let request = request.validate_image(&patched_bound, ProofPolicy::Local)?;
+        return BoundImage::check(&mut context.out, target.into(), request, None);
+    }
+    let bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
     // The request shape was admitted above. Compatibility with the loaded image
     // is an analysis error, as are missing startup resources.
     let request = request.validate_image(bound, ProofPolicy::Bounded)?;

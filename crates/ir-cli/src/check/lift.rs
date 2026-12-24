@@ -91,7 +91,7 @@ impl BoundImage<'_, '_> {
     }
 
     pub(crate) fn has_overrides(&self) -> bool {
-        self.project_data.is_some() || self.receipts.is_some()
+        self.project_data.is_some() || self.receipts.is_some() || self.image.is_patched()
     }
 
     pub(super) fn image_kind(&self) -> ImageKind {
@@ -161,6 +161,54 @@ impl BoundImage<'_, '_> {
             (ImageBytes::Elf(image), ElfRoot::Entry(pc)) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
             (ImageBytes::Pe(image), ElfRoot::Symbol(name)) => executable::pe_symbol(image, name)?,
             (ImageBytes::Pe(image), ElfRoot::Entry(pc)) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
+            (ImageBytes::Gba { .. }, selector)
+                if self.image.is_patched() && self.image.identity().matched_symbols() =>
+            {
+                match selector {
+                    ElfRoot::Symbol(name) => {
+                        let hits: Vec<_> = self
+                            .image
+                            .symbols()
+                            .functions()
+                            .iter()
+                            .filter(|(_, (n, _))| n == name)
+                            .map(|(&at, _)| at)
+                            .collect();
+                        match hits.as_slice() {
+                            &[entry] => entry,
+                            [] => return Err(format!("unknown patched GBA symbol {name:?}").into()),
+                            _ => return Err(format!("ambiguous patched GBA symbol {name:?}").into()),
+                        }
+                    }
+                    ElfRoot::Entry(site) => {
+                        let sel = site.selector();
+                        let ctx = match sel.context {
+                            Some(c) => ir_core::ast::ContextId(c),
+                            None => {
+                                let matches: Vec<u32> = self
+                                    .image
+                                    .executable()
+                                    .ranges()
+                                    .iter()
+                                    .filter(|r| (r.start..r.end).contains(&sel.pc))
+                                    .map(|r| r.context)
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                match matches.as_slice() {
+                                    &[c] => ir_core::ast::ContextId(c),
+                                    _ => return Err(format!("patched GBA entry {:#x} requires explicit ARM/Thumb context", sel.pc).into()),
+                                }
+                            }
+                        };
+                        self.image
+                            .target()
+                            .pc(ctx, sel.pc)
+                            .map_err(|e| e.to_string())?
+                            .address()
+                    }
+                }
+            }
             (ImageBytes::Gba { .. }, selector) => {
                 let cart = self
                     .cartridge

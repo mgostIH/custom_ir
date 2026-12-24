@@ -111,7 +111,9 @@ pub(super) fn with_bound<T, E: From<String>>(image: &Image, project_data: Option
 ) -> Result<T, E> {
     let elf = crate::eval::cartridge_elf(image)?;
     let cartridge = match (image.bytes(), elf.as_ref()) {
-        (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+        (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) if !image.is_patched() => {
+            Some(gba_image::ExecutableRom::new(elf, bytes)?)
+        }
         _ => None,
     };
     let session = receipts.map(check::Session::from);

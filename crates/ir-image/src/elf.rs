@@ -215,6 +215,17 @@ impl Executable {
         let ph_end = ph_start.0.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
             .ok_or("ELF program header extent overflows")?;
         let headers = [(FileOffset(0), FileOffset(u64::from(header.e_ehsize(endian)))), (ph_start, FileOffset(ph_end))];
+        let sh_table_span = if let Ok(sh_table) = header.section_headers(endian, bytes)
+            && !sh_table.is_empty()
+        {
+            let sh_start = header.e_shoff(endian);
+            (sh_table.len() as u64)
+                .checked_mul(u64::from(header.e_shentsize(endian)))
+                .and_then(|n| sh_start.checked_add(n))
+                .map(|sh_end| (FileOffset(sh_start), FileOffset(sh_end)))
+        } else {
+            None
+        };
         let mut memory = Vec::new();
         let mut file_backed = Vec::new();
         let mut code = Vec::new();
@@ -357,6 +368,13 @@ impl Executable {
                     image.structural_spans.push((seg_start + lo, seg_start + hi, "ELF header/program header table"));
                 }
             }
+            if let Some((sh_lo, sh_hi)) = sh_table_span {
+                let lo = sh_lo.get().saturating_sub(off).min(seg_len);
+                let hi = sh_hi.get().saturating_sub(off).min(seg_len);
+                if lo < hi {
+                    image.structural_spans.push((seg_start + lo, seg_start + hi, "ELF section header table"));
+                }
+            }
         }
         if let Some((at, len)) = dynamic {
             image.structural_spans.push((at, at.saturating_add(len), "ELF PT_DYNAMIC table"));
@@ -379,10 +397,13 @@ impl Executable {
         }
         for s in file.sections() {
             let hdr = s.elf_section_header();
-            if hdr.sh_flags(endian) & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { continue; }
-            let label = match hdr.sh_type(endian) {
+            let sh_type = hdr.sh_type(endian);
+            let label = match sh_type {
                 elf::SHT_DYNAMIC => Some("ELF dynamic table"),
                 elf::SHT_DYNSYM => Some("ELF dynamic symbol table"),
+                elf::SHT_SYMTAB => Some("ELF symbol table"),
+                elf::SHT_STRTAB => Some("ELF string table"),
+                elf::SHT_SYMTAB_SHNDX => Some("ELF symbol section index table"),
                 elf::SHT_HASH | elf::SHT_GNU_HASH => Some("ELF dynamic hash table"),
                 elf::SHT_GNU_VERSYM | elf::SHT_GNU_VERNEED | elf::SHT_GNU_VERDEF => {
                     Some("ELF dynamic symbol version table")
@@ -391,17 +412,36 @@ impl Executable {
                 elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY => {
                     Some("ELF init/fini array")
                 }
-                _ => match s.name().unwrap_or_default() {
+                _ if hdr.sh_flags(endian) & elf::SHF_ALLOC == elf::SHF_ALLOC => match s.name().unwrap_or_default() {
                     ".got" | ".got.plt" => Some("ELF GOT/PLT metadata"),
                     ".plt" | ".plt.sec" | ".plt.got" => Some("ELF PLT metadata"),
                     ".eh_frame" => Some("ELF unwind frame table"),
                     _ => None,
                 },
+                _ => None,
             };
-            if let Some(region) = label
-                && let Ok(VAddr(start)) = place(s.address(), s.size())
-            {
-                image.structural_spans.push((start, start.saturating_add(s.size()), region));
+            if let Some(region) = label {
+                if hdr.sh_flags(endian) & elf::SHF_ALLOC == elf::SHF_ALLOC
+                    && s.size() > 0
+                    && let Ok(VAddr(start)) = place(s.address(), s.size())
+                {
+                    image.structural_spans.push((start, start.saturating_add(s.size()), region));
+                }
+                if let Some((sec_off, sec_len)) = s.file_range()
+                    && sec_len > 0
+                {
+                    let sec_end = sec_off.saturating_add(sec_len);
+                    for &(span, file_off) in &image.file_backed {
+                        let seg_start = span.start().get();
+                        let seg_len = span.len();
+                        let off = file_off.get();
+                        let lo = sec_off.saturating_sub(off).min(seg_len);
+                        let hi = sec_end.saturating_sub(off).min(seg_len);
+                        if lo < hi {
+                            image.structural_spans.push((seg_start + lo, seg_start + hi, region));
+                        }
+                    }
+                }
             }
         }
         let (mut holes, slots, bind_now, mut bindings) = image.relocate(dynamic, end)?;
@@ -716,17 +756,21 @@ impl Executable {
                     sym_count = None;
                 }
             }
+            let req_sym_end = at.saturating_add(max_sym_index.saturating_add(1).saturating_mul(SYM_SIZE));
+            let dynsym_covers_req = self.structural_spans.iter().any(|&(s, e, r)| {
+                r == "ELF dynamic symbol table" && s <= at && e >= req_sym_end
+            });
             if let Some(count) = sym_count {
                 let count = count.max(max_sym_index.saturating_add(1));
                 extra_spans.push((at, at.saturating_add(count.saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
                 if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a)) {
                     extra_spans.push((versym, versym.saturating_add(count.saturating_mul(2)), "ELF DT_VERSYM table"));
                 }
-            } else if !has_dynsym_section {
+            } else if !has_dynsym_section || !dynsym_covers_req {
                 if let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= at) {
-                    extra_spans.push((at, seg_start.saturating_add(seg.len() as u64), "ELF unbounded dynamic symbol table"));
+                    extra_spans.push((at, seg_start.saturating_add(seg.len() as u64).max(req_sym_end), "ELF unbounded dynamic symbol table"));
                 } else {
-                    extra_spans.push((at, at.saturating_add(max_sym_index.saturating_add(1).saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
+                    extra_spans.push((at, req_sym_end, "ELF dynamic symbol table"));
                 }
                 if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a))
                     && let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= versym)

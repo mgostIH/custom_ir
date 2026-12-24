@@ -16,6 +16,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut snapshot = None;
     let mut trace_base = None;
     let mut writable_overlay = false;
+    let mut writable_patches = false;
     let mut allow_live_runtime = false;
     let mut assume_default_mxcsr = false;
     let mut rom_path: Option<std::path::PathBuf> = None;
@@ -41,6 +42,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }
         if flag == "--writable-overlay" {
             if std::mem::replace(&mut writable_overlay, true) { return Err("repeated --writable-overlay".into()); }
+            continue;
+        }
+        if flag == "--writable-patches" {
+            if std::mem::replace(&mut writable_patches, true) { return Err("repeated --writable-patches".into()); }
             continue;
         }
         if flag == "--allow-live-runtime" {
@@ -122,6 +127,25 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     if let Some(path) = snapshot {
         trace.as_mut().ok_or("--snapshot requires --trace")?.attach_snapshots(Path::new(&path))?;
     }
+    if writable_patches && project.is_none() && overlay_path.is_none() {
+        return Err("--writable-patches requires --project DIR or --overlay PATH".into());
+    }
+    let persist_patches_dir = if writable_patches || (writable_overlay && project.is_some()) {
+        project
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                overlay_path.as_deref().map(|p| {
+                    match Path::new(p).parent() {
+                        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+                        _ => std::path::PathBuf::from("."),
+                    }
+                })
+            })
+    } else {
+        None
+    };
+    let mut revisions = super::patch::RevisionStore::new(persist_patches_dir);
     let project = project.as_deref().map(Path::new);
     let (gba_rom, gdb_extra_kind) = if allow_live_runtime && live_path.is_none() {
         if !cfg!(unix) {
@@ -277,15 +301,20 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         });
         let extra = gdb_extra_kind.as_ref().and_then(|(path, kind)| {
             let bytes = generation.source()?;
+            let base = image.and_then(|img| match img.bytes() {
+                ImageBytes::Pe(pe) => Some(pe.base()),
+                ImageBytes::Elf(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
+            });
             Some(crate::runtime::GdbExtraImage {
                 path,
                 kind: *kind,
                 sha1: arch_common::image_sha1(bytes),
                 len: bytes.len() as u64,
+                base,
             })
         });
         let mut serve = |bound: Option<&BoundImage<'_, '_>>| serve_requests(&mut input, &mut out, generation.id(),
-            &mut active, bound, project, &mut overlay, trace, live, gba, extra, cap);
+            &mut active, bound, project, &mut overlay, trace, live, gba, extra, &mut revisions, cap);
         match image {
             Some(image) => guest::with_bound(image, project, sessions.receipts, |bound| serve(Some(bound))),
             None => serve(None),

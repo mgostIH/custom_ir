@@ -57,6 +57,14 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     let guest = Guest::new(image, elf.as_ref())?;
     let code = guest.select_with_names(&Literal::Text(target.to_owned()), session, resources.project, resources.overlay)?;
     let entry = code.address();
+    if let Some(req_mode) = options.mode
+        && entry.context != req_mode
+    {
+        return Err(format!(
+            "target {target:?} has context {}, conflicting with requested mode {}",
+            entry.context.0, req_mode.0
+        ));
+    }
     let roots = [entry];
     let digest = Some(image.digest());
     let admitted = image;
@@ -141,6 +149,41 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, same_function: Some(&same_function), resources: resources_opt,
                 }, |root, at| map.decode_scoped(root, at, lifter), true, aligned, audit);
+            }
+            if image.is_patched() && image.identity().matched_symbols() {
+                let readonly = image.static_dispatch().into_spans();
+                let code = image.executable().ranges();
+                let fn_scopes = image.executable().scopes();
+                let catalog = image.symbols().functions();
+                let mut names = BTreeMap::new();
+                for (&addr, (name, _)) in catalog {
+                    names.insert(addr, name.clone());
+                }
+                let mappings = crate::image_bytes::report_mappings(admitted);
+                let same_function = |entry: Address, target: Address| super::scopes_contain(fn_scopes, entry, target);
+                let _ = lifter;
+                return super::inspect_static_with_audit(out, &options, Inspection {
+                    label: real::QUERY_LABEL, target: MachineTarget::GBA, abi: guest.abi, names: &names, roots: &roots,
+                    image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract: Default::default() },
+                    decode_admission: Some(super::DecodeAdmission { ranges: code, scopes: fn_scopes, ..Default::default() }),
+                    initial_data: &[], frame, index: None,
+                    starts: &|at| catalog.contains_key(&at), local_tables: None, same_function: Some(&same_function), resources: resources_opt,
+                }, |_, at| {
+                    let Ok(pc) = image.target().pc(at.context, at.pc) else { return Ok(None) };
+                    if aligned
+                        && let ImageBytes::Gba { rom, .. } = image.bytes()
+                    {
+                        let ranges = image.executable().ranges();
+                        let past = ranges.partition_point(|r| r.start <= at.pc);
+                        let Some(range) = ranges[..past].last().filter(|r| at.pc < r.end && r.context == at.context.0)
+                        else {
+                            return Ok(None);
+                        };
+                        let slice = &rom[(at.pc - gba_image::ROM) as usize..(range.end - gba_image::ROM) as usize];
+                        return lifter.lift(arch_common::Window { address: at, bytes: slice }).map(Some);
+                    }
+                    image.decode(pc).map_err(|e| e.to_string())
+                }, true, aligned, audit);
             }
             let readonly = ir_image::foldable_rom(bytes);
             if let Some(audit) = audit {

@@ -11,7 +11,7 @@ use std::{
 
 use ir_gdb_adapter::{
     AttestSpan, CloseMode, GdbConfig, GdbMachine, RegLayout, RspClient,
-    attest::{RelocSpec, attest_remote_bytes_with_relocs, read_and_sha1},
+    attest::{PatchBases, PatchOverlayEdit, RelocSpec, apply_patch_overlays, attest_remote_bytes_with_overlays, read_and_sha1},
     xml::fetch_target_xml,
 };
 use ir_protocol::{
@@ -26,6 +26,9 @@ const USAGE: &str = "\
 Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VADDR:LEN [...]
                       [--map-span VADDR:LEN ...] [--probe-span VADDR:LEN ...]
                       [--reloc-dir64-off OFF[:ORIG_WORD_HEX:BACKED_LEN][,...]]
+                      [--patch-overlay STATIC_VA:FILE_OFF:ORIG_HEX:REPL_HEX ...]
+                      [--patch-static-base HEX]
+                      [--expect-effective-sha1 HEX]
                       [--allow-unverified]
                       [--isa x86_64|mips|gba] [--abi sysv|win64|o32|aapcs]
                       [--format elf|pe|n64|gba|raw] [--static-base HEX] [--runtime-base HEX]
@@ -60,6 +63,36 @@ fn parse_map_span(s: &str) -> Result<AddrSpan, String> {
         .map_err(|e| format!("invalid --map-span {s:?}: {e}"))
 }
 
+fn decode_hex_strict(s: &str, name: &str) -> Result<Vec<u8>, String> {
+    let raw = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if raw.is_empty() || !raw.len().is_multiple_of(2) {
+        return Err(format!("invalid hex {name}: expected non-empty even hex string"));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16).ok_or_else(|| format!("invalid hex digit in {name}"))? as u8;
+        let lo = (pair[1] as char).to_digit(16).ok_or_else(|| format!("invalid hex digit in {name}"))? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn parse_patch_overlay(s: &str) -> Result<PatchOverlayEdit, String> {
+    let mut parts = s.split(':');
+    let (Some(va_s), Some(off_s), Some(orig_s), Some(repl_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("invalid --patch-overlay; expected STATIC_VA:FILE_OFF:ORIG_HEX:REPL_HEX".into());
+    };
+    Ok(PatchOverlayEdit {
+        static_va: parse_u64(va_s, "patch static_va")?,
+        file_offset: parse_u64(off_s, "patch file_offset")?,
+        original: decode_hex_strict(orig_s, "patch original")?,
+        replacement: decode_hex_strict(repl_s, "patch replacement")?,
+    })
+}
+
 fn run() -> Result<(), String> {
     let mut connect = None;
     let mut image = None;
@@ -69,6 +102,8 @@ fn run() -> Result<(), String> {
     let mut static_base = 0u64;
     let mut runtime_base = None;
     let mut expect_sha1: Option<String> = None;
+    let mut expect_effective_sha1: Option<String> = None;
+    let mut patch_static_base: Option<u64> = None;
     let mut timeout_ms = 5000u64;
     let mut max_events = 4096usize;
     let mut close_mode = CloseMode::Detach;
@@ -76,6 +111,7 @@ fn run() -> Result<(), String> {
     let mut map_spans = Vec::new();
     let mut probe_spans = Vec::new();
     let mut reloc_specs = Vec::new();
+    let mut patch_overlays = Vec::new();
     let mut allow_unverified = false;
 
     let mut args = env::args().skip(1);
@@ -112,6 +148,9 @@ fn run() -> Result<(), String> {
                     reloc_specs.push(RelocSpec { file_offset, orig_word });
                 }
             }
+            "--patch-overlay" => patch_overlays.push(parse_patch_overlay(&next()?)?),
+            "--patch-static-base" => patch_static_base = Some(parse_u64(&next()?, "patch-static-base")?),
+            "--expect-effective-sha1" => expect_effective_sha1 = Some(next()?),
             "--allow-unverified" => allow_unverified = true,
             "--isa" => {
                 isa = match next()?.as_str() {
@@ -177,7 +216,7 @@ fn run() -> Result<(), String> {
     let profile = TargetProfile::for_format(isa, format)
         .ok_or_else(|| format!("unsupported target combination isa={isa:?} format={format:?}"))?;
     let target = MachineTarget::bind(profile, abi).map_err(|e| e.to_string())?;
-    let (image_bytes, sha1) = read_and_sha1(&image)?;
+    let (mut image_bytes, sha1) = read_and_sha1(&image)?;
     if let Some(expected_hex) = expect_sha1 {
         let parsed: ImageDigest = expected_hex
             .parse()
@@ -185,6 +224,27 @@ fn run() -> Result<(), String> {
         if parsed != sha1 {
             return Err(format!(
                 "bound image SHA-1 mismatch: expected {parsed}, actual {sha1}"
+            ));
+        }
+    }
+    reloc_specs.sort_by_key(|r| (r.file_offset, r.orig_word));
+    reloc_specs.dedup();
+    let effective_sha1 = apply_patch_overlays(
+        &mut image_bytes,
+        sha1,
+        target,
+        PatchBases { static_base, patch_static_base },
+        &spans,
+        &reloc_specs,
+        &patch_overlays,
+    )?;
+    if let Some(expected_eff) = expect_effective_sha1 {
+        let parsed: ImageDigest = expected_eff
+            .parse()
+            .map_err(|e: ir_protocol::RuntimeError| e.to_string())?;
+        if parsed != effective_sha1 {
+            return Err(format!(
+                "effective patched image SHA-1 mismatch: expected {parsed}, actual {effective_sha1}"
             ));
         }
     }
@@ -200,19 +260,20 @@ fn run() -> Result<(), String> {
         base_layout
     };
 
-    // Remote executable-byte attestation against the exact SHA-1-checked buffer BEFORE IRPB Hello.
-    reloc_specs.sort_by_key(|r| (r.file_offset, r.orig_word));
-    reloc_specs.dedup();
-    let remote = attest_remote_bytes_with_relocs(
+    // Remote executable-byte attestation against the exact SHA-1-checked (and
+    // optionally patch-overlaid) in-memory buffer BEFORE IRPB Hello.
+    let remote = attest_remote_bytes_with_overlays(
         &mut client,
         &image_bytes,
         &image,
-        sha1,
+        effective_sha1,
         static_base,
         runtime_base,
         &spans,
         &map_spans,
         &reloc_specs,
+        &patch_overlays,
+        patch_static_base,
         allow_unverified,
     )?;
     let slide = remote.placement.runtime_base.wrapping_sub(static_base);
@@ -222,7 +283,7 @@ fn run() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let contract = ImageContract {
         target,
-        sha1,
+        sha1: effective_sha1,
         placement: remote.placement,
     };
     let mut machine = GdbMachine::new(

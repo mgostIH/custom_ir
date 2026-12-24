@@ -23,6 +23,7 @@ mod explain;
 mod inspect;
 mod learn;
 mod overlay;
+mod patch;
 mod proof;
 mod query;
 mod registry;
@@ -35,7 +36,7 @@ pub(super) use startup::run;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH] | --rom PATH)] [--max-output-bytes N]
-                     [--project PATH] [--assume-default-mxcsr] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
+                     [--project PATH] [--assume-default-mxcsr] [--overlay PATH [--writable-overlay]] [--writable-patches] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
                      [--allow-live-runtime]
 
 --real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
@@ -83,7 +84,8 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
     project_data: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>,
-    gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>, cap: usize,
+    gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
+    revisions: &mut patch::RevisionStore, cap: usize,
 ) -> Result<(), String> {
     let mut sessions = crate::runtime::session::SessionManager::new();
     let mut line = Vec::new();
@@ -100,7 +102,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, generation.get(), active, bound, project_data, overlay, trace, live, gba_rom, gdb_extra, &mut sessions, cap)
+            respond(content, generation.get(), active, bound, project_data, overlay, trace, live, gba_rom, gdb_extra, &mut sessions, revisions, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -275,7 +277,8 @@ fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound:
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
-    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    sessions: &mut crate::runtime::session::SessionManager,
+    revisions: &mut patch::RevisionStore, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
@@ -316,7 +319,7 @@ fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound:
             indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(),
             live: live.is_some() || gba_rom.is_some() || gdb_extra.is_some(), live_linux: live.is_some(),
         })),
-        "tools/call" => call(params, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, cap),
+        "tools/call" => call(params, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, revisions, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -379,7 +382,7 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
 }
 
 fn option_field(key: &str) -> bool {
-    !matches!(key, "target" | "selector" | "ir" | "query" | "kind" | "site" | "value" | "observation"
+    !matches!(key, "target" | "selector" | "revision_id" | "ir" | "query" | "kind" | "site" | "value" | "observation"
         | "direction" | "seed" | "include_contracts" | "options")
 }
 
@@ -427,10 +430,12 @@ struct ToolContext<'a, 'index, 'elf> {
     gba_rom: Option<crate::runtime::GbaLiveImage<'a>>,
     gdb_extra: Option<crate::runtime::GdbExtraImage<'a>>,
     sessions: &'a mut crate::runtime::session::SessionManager,
+    revisions: &'a mut patch::RevisionStore,
     cap: usize,
     out: Bounded,
     query_error: bool,
     index_metadata: bool,
+    patch_meta: Option<Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,7 +443,8 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
     project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>,
     gba_rom: Option<crate::runtime::GbaLiveImage<'_>>, gdb_extra: Option<crate::runtime::GdbExtraImage<'_>>,
-    sessions: &mut crate::runtime::session::SessionManager, cap: usize,
+    sessions: &mut crate::runtime::session::SessionManager,
+    revisions: &mut patch::RevisionStore, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
     let spec = registry::specs().iter().find(|spec| spec.name == name);
@@ -449,10 +455,10 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
-    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, cap, out: Bounded::new(cap),
-        query_error: false, index_metadata };
+    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, gba_rom, gdb_extra, sessions, revisions, cap, out: Bounded::new(cap),
+        query_error: false, index_metadata, patch_meta: None };
     let result = spec.invoke(arguments, &mut context)?;
-    let ToolContext { active, mut out, query_error, index_metadata, .. } = context;
+    let ToolContext { active, mut out, query_error, index_metadata, patch_meta, .. } = context;
     let is_error = query_error || result.is_err();
     if let Err(message) = result {
         out = Bounded::new(cap);
@@ -462,7 +468,7 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         active.metadata(include_contracts || spec.metadata == Metadata::Full));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
-        metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
+        metadata, patch: patch_meta, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
     }).map_err(|_| (-32603, "Could not encode tool result".into()))?;
     Ok(json!({"isError": is_error, "content": [{"type": "text", "text": text}]}))
 }
@@ -477,6 +483,8 @@ pub(super) fn write_optimization(optimized: opt::OptOutput, out: &mut impl Write
 #[derive(Serialize)]
 struct ToolOutput<'a> {
     metadata: Option<IndexMetadata<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch: Option<Value>,
     output: &'a str,
     truncated: bool,
     original_bytes: usize,

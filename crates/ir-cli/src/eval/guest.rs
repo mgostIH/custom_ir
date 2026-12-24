@@ -17,7 +17,9 @@ impl<'a, 'e> Guest<'a, 'e> {
             ImageBytes::N64(_) => (&arch_mips::Vr4300, &arch_common::abi::O32),
         };
         let cartridge = match (image.bytes(), elf) {
-            (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+            (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) if !image.is_patched() => {
+                Some(gba_image::ExecutableRom::new(elf, bytes)?)
+            }
             _ => None,
         };
         Ok(Self { image, cartridge, lifter, abi })
@@ -54,13 +56,29 @@ impl<'a, 'e> Guest<'a, 'e> {
             ImageBytes::Elf(image) => executable::elf_symbol(image, text),
             ImageBytes::Pe(image) => executable::pe_symbol(image, text),
             ImageBytes::Gba { .. } => {
-                let rom =
-                    self.cartridge.as_ref().ok_or("cartridge symbols require a matched image directory or index")?;
-                let selected = rom.select(&[text.to_owned()], &[], None)?;
-                let &[entry] = selected.roots.as_slice() else {
-                    return Err(format!("ambiguous cartridge symbol {text:?}"));
-                };
-                Ok(entry)
+                if let Some(rom) = &self.cartridge {
+                    let selected = rom.select(&[text.to_owned()], &[], None)?;
+                    let &[entry] = selected.roots.as_slice() else {
+                        return Err(format!("ambiguous cartridge symbol {text:?}"));
+                    };
+                    return Ok(entry);
+                }
+                if self.image.is_patched() && self.image.identity().matched_symbols() {
+                    let hits: Vec<Address> = self
+                        .image
+                        .symbols()
+                        .functions()
+                        .iter()
+                        .filter(|(_, (name, _))| name == text)
+                        .map(|(&addr, _)| addr)
+                        .collect();
+                    return match hits.as_slice() {
+                        &[entry] => Ok(entry),
+                        [] => Err(format!("unknown patched cartridge symbol {text:?}")),
+                        _ => Err(format!("ambiguous cartridge symbol {text:?}")),
+                    };
+                }
+                Err("cartridge symbols require a matched image directory or index".into())
             }
             ImageBytes::N64(_) => Err(format!("symbol {text:?} needs a matching index")),
         }
@@ -181,11 +199,23 @@ impl<'a, 'e> Guest<'a, 'e> {
             ImageBytes::Elf(image) => {
                 executable::symbol_matches(query, coord, symbols.chain(executable::elf_symbols(image)))
             }
-            ImageBytes::Gba { .. } | ImageBytes::N64(_) => executable::symbol_matches(
-                query,
-                coord,
-                symbols.chain(self.cartridge.iter().flat_map(|c| c.executable_symbols())),
-            ),
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
+                let patched_syms = (self.cartridge.is_none() && self.image.is_patched() && self.image.identity().matched_symbols())
+                    .then(|| {
+                        self.image
+                            .symbols()
+                            .functions()
+                            .iter()
+                            .map(|(&addr, (name, _))| (name.as_str(), addr))
+                    });
+                executable::symbol_matches(
+                    query,
+                    coord,
+                    symbols
+                        .chain(self.cartridge.iter().flat_map(|c| c.executable_symbols()))
+                        .chain(patched_syms.into_iter().flatten()),
+                )
+            }
         }
     }
 
@@ -199,6 +229,27 @@ impl<'a, 'e> Guest<'a, 'e> {
             if let Some(cartridge) = &self.cartridge {
                 let selected = cartridge.select(&[], &[pc], None)?;
                 return selected.roots.first().copied().ok_or_else(|| "no executable cartridge entry".into());
+            }
+            if self.image.is_patched() && self.image.identity().matched_symbols() {
+                let ctx = if pc & 1 != 0 {
+                    arch_common::registers::gba::THUMB
+                } else {
+                    let mut found = std::collections::BTreeSet::new();
+                    for r in self.image.executable().ranges() {
+                        if (r.start..r.end).contains(&pc) {
+                            found.insert(r.context);
+                        }
+                    }
+                    if found.len() != 1 {
+                        return Err(format!(
+                            "patched GBA entry {pc:#x} requires explicit ARM/Thumb context ({} matching ranges)",
+                            found.len()
+                        ));
+                    }
+                    ir_core::ast::ContextId(*found.iter().next().expect("one range"))
+                };
+                let norm = if ctx == arch_common::registers::gba::THUMB { pc & !1 } else { pc };
+                return self.image.target().pc(ctx, norm).map(|p| p.address()).map_err(|e| e.to_string());
             }
             if pc & 1 == 0
                 && let Some(index) = index

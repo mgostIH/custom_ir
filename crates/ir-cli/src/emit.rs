@@ -90,10 +90,135 @@ pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &P
     Ok(())
 }
 
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn random_export_suffix() -> Result<String, String> {
+    use std::io::Read as _;
+    static EXPORT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut rand = [0u8; 16];
+    let mut urand = std::fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    urand.read_exact(&mut rand).map_err(|e| format!("/dev/urandom: {e}"))?;
+    let nonce = EXPORT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hex = String::with_capacity(32);
+    for b in rand {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(format!("{}.{nonce}.{hex}", std::process::id()))
+}
+
+/// Exclusively export standalone IR via `ir_workbench::workspace::patches::write_new_file_safe`
+/// (pinned directory chain, private `0o700` staging dir, `hard_link` publish) so protected
+/// patched exports can never replace or overwrite any existing file, symlink, or input image.
+pub(crate) fn export_exclusive(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let mut buf = Vec::new();
+    replay_sites(&mut buf, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write!(&mut buf, "{}", body.function()).map_err(|e| format!("{}: {e}", path.display()))?;
+    ir_workbench::workspace::patches::write_new_file_safe(path, &buf)
+}
+
 pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
     let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
-    replay_sites(&mut out, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
-    let body = body.function();
-    write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))
+    let leaf = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("{}: invalid output file name", path.display()))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        let proc_uid = std::fs::metadata("/proc/self").map_err(|e| format!("/proc/self: {e}"))?.uid();
+        let dir_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o200000 | 0o400000 | 0o2000000) // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            .open(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
+        let suffix = random_export_suffix()?;
+        let stage_path = std::path::PathBuf::from(format!("/proc/self/fd/{}/.{leaf}.stage.{suffix}", dir_fd.as_raw_fd()));
+        let target_path = std::path::PathBuf::from(format!("/proc/self/fd/{}/{leaf}", dir_fd.as_raw_fd()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let stage_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o200000 | 0o400000 | 0o2000000)
+            .open(&stage_path)
+            .map_err(|_| format!("{}: staging dir unexpectedly replaced", path.display()))?;
+        let stage_meta = stage_fd.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if !stage_meta.is_dir() || (stage_meta.mode() & 0o777) != 0o700 || stage_meta.uid() != proc_uid {
+            return Err(format!("{}: staging dir ownership or permissions unexpectedly changed", path.display()));
+        }
+        let tmp = std::path::PathBuf::from(format!("/proc/self/fd/{}/payload", stage_fd.as_raw_fd()));
+        let mut created = false;
+        let res = (|| -> Result<(), String> {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(0o400000 | 0o2000000)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            created = true;
+            let mut out = std::io::BufWriter::new(file);
+            replay_sites(&mut out, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let body = body.function();
+            write!(out, "{body}").and_then(|()| out.flush()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = out.into_inner().map_err(|e| format!("{}: {e}", path.display()))?;
+            file.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
+            let open_meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+            let link_meta = std::fs::symlink_metadata(&tmp).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !link_meta.is_file() || link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
+                return Err(format!("{}: staged export inode changed before publish", path.display()));
+            }
+            // Keep `file` and `stage_fd` open across rename so the staged inode stays pinned;
+            // atomic rename never truncates an existing or hard-linked inode.
+            std::fs::rename(&tmp, &target_path).map_err(|e| format!("{}: {e}", path.display()))?;
+            drop(file);
+            Ok(())
+        })();
+        if created && res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        drop(stage_fd);
+        // Skip pathname rmdir in non-sticky group/other-writable parents (untrusted writers).
+        let parent_trusted = dir_fd.metadata().is_ok_and(|dm| {
+            let mode = dm.mode();
+            (mode & 0o022) == 0 || (mode & 0o1000) != 0
+        });
+        if parent_trusted
+            && let Ok(meta) = std::fs::symlink_metadata(&stage_path)
+            && meta.dev() == stage_meta.dev()
+            && meta.ino() == stage_meta.ino()
+        {
+            let _ = std::fs::remove_dir(&stage_path);
+        }
+        res
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
+    {
+        let _ = (path, body, leaf, parent);
+        Err("safe IR export requires Linux x86/x86_64 directory-fd pinning".into())
+    }
 }

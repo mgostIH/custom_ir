@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::{check::CheckKind, runtime::LiveImage, target::TargetBindError};
 
-use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, evaluate, explain, inspect, invalid, learn, overlay, proof, query, runtime, schema, standalone};
+use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, evaluate, explain, inspect, invalid, learn, overlay, patch, proof, query, runtime, schema, standalone};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
@@ -208,6 +208,11 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(runtime_session_control, runtime::runtime_session_control).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_close, runtime::runtime_session_close).requires(&[RequiresLiveRuntime]).startup_only(),
         tool!(runtime_session_extract_observations, runtime::runtime_session_extract_observations).requires(&[RequiresLiveRuntime]).startup_only(),
+        tool!(patch_create, patch::patch_create).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
+        tool!(patch_apply_inline, patch::patch_apply_inline).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
+        tool!(patch_list, patch::patch_list).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
+        tool!(patch_inspect, patch::patch_inspect).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
+        tool!(patch_drop, patch::patch_drop).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
     ];
     SPECS
 }
@@ -243,9 +248,10 @@ mod tests {
     fn missing_startup_capabilities_preserve_wire_errors() -> Result<(), String> {
         let mut overlay = overlay::State::default();
         let mut sessions = crate::runtime::session::SessionManager::new();
+        let mut revisions = patch::RevisionStore::default();
         let mut call = |name, arguments| {
             let request = json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}});
-            respond(request.to_string().as_bytes(), 1, &mut None, None, None, &mut overlay, None, None, None, None, &mut sessions, 4096)
+            respond(request.to_string().as_bytes(), 1, &mut None, None, None, &mut overlay, None, None, None, None, &mut sessions, &mut revisions, 4096)
                 .expect("JSON-RPC response")
         };
         let no_index = "no active index; use --index at startup";

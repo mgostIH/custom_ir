@@ -183,3 +183,47 @@ fn entry_seed_rejects_late_even_after_eventless_run_and_rejects_interventions() 
         }
     }
 }
+
+#[test]
+fn restore_restores_revision_identity_without_rewinding_code_generation_or_evidence() {
+    let mut j = journal();
+    let base_ck = CheckpointId(11);
+    assert_eq!(j.initial_revision(), None);
+    assert_eq!(j.revision(), None);
+    j.checkpoint(base_ck).expect("base checkpoint");
+    assert_eq!(j.binding(base_ck).expect("binding").revision, None);
+
+    let rev_a = [0xaa; 32];
+    let rev_b = [0xbb; 32];
+    let diverged = ir_protocol::AttestationReport {
+        evidence_level: EvidenceLevel::Diverged,
+        code_generation: CodeGeneration(1),
+        verified_bytes: 0,
+        total_exec_bytes: 0,
+        detail: Some("live patch".into()),
+    };
+    assert!(j.apply_revision_scoped(StateDelta::default(), CodeGeneration::INITIAL, Some(rev_a), &diverged).is_err());
+    j.apply_revision_scoped(StateDelta::default(), CodeGeneration(1), Some(rev_a), &diverged).expect("apply rev_a");
+    assert_eq!(j.revision(), Some(rev_a));
+    assert_eq!(j.attestation().code_generation, CodeGeneration(1));
+    assert_eq!(j.attestation().evidence_level, EvidenceLevel::Diverged);
+
+    let rev_ck = CheckpointId(12);
+    j.checkpoint(rev_ck).expect("rev_a checkpoint");
+    let mut gen2 = diverged.clone();
+    gen2.code_generation = CodeGeneration(2);
+    j.apply_revision_scoped(StateDelta::default(), CodeGeneration(2), Some(rev_b), &gen2).expect("apply rev_b");
+    assert_eq!(j.revision(), Some(rev_b));
+
+    j.restore(rev_ck).expect("restore rev_a");
+    assert_eq!(j.revision(), Some(rev_a));
+    assert_eq!(j.attestation().code_generation, CodeGeneration(2));
+    assert_eq!(j.attestation().evidence_level, EvidenceLevel::Diverged);
+
+    j.restore(base_ck).expect("restore base");
+    assert_eq!(j.revision(), None);
+    assert_eq!(j.attestation().code_generation, CodeGeneration(2));
+    assert_eq!(j.attestation().evidence_level, EvidenceLevel::Diverged);
+
+    assert!(j.set_initial_revision(Some(rev_a)).is_err());
+}

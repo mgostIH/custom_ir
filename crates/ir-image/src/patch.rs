@@ -354,6 +354,7 @@ impl ImageRevision {
     pub fn patches(&self) -> &PatchSet { &self.patches }
     pub fn is_patched(&self) -> bool { !self.patches.is_empty() }
     pub fn admitted_image(&self) -> &AdmittedImage { &self.admitted }
+    pub fn into_admitted(self) -> AdmittedImage { self.admitted }
 
     /// True when a base symbol's `[addr, addr + len)` body overlaps any patch edit.
     pub fn is_symbol_patched(&self, addr: u64, len: u64) -> bool {

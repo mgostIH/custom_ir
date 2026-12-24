@@ -28,7 +28,7 @@ pub const MAX_PATCH_FILE_BYTES: u64 = 2 << 20;
 const MAX_PATCH_NAME_LEN: usize = 64;
 const MAX_PATCH_FILES: usize = 256;
 const MAX_PATCH_DIR_SCAN: usize = 1024;
-const PATCH_LOCK_FILE: &str = ".patches.lock";
+pub const PATCH_LOCK_FILE: &str = ".patches.lock";
 const PATCH_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 static PATCH_STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -412,6 +412,203 @@ fn pinned_child(dir: &File, name: &str) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+fn random_stage_suffix() -> Result<String, String> {
+    let mut rand = [0u8; 16];
+    let mut urand = File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    urand.read_exact(&mut rand).map_err(|e| format!("/dev/urandom: {e}"))?;
+    let nonce = PATCH_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    Ok(format!("{}.{nonce}.{}", std::process::id(), encode_hex_bytes(&rand)))
+}
+
+/// Exclusively create `dst` inside a symlink-free pinned parent directory chain
+/// (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) by staging inside a private `0700`
+/// random-named subdirectory, syncing, verifying `(dev, ino)` with the open
+/// handle still alive, and publishing via `hard_link` (never overwriting an
+/// existing file, never following symlinks, and never unlinking `dst` on failure).
+pub fn write_new_file_safe(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
+    {
+        let _ = (dst, bytes);
+        Err("safe patch export requires Linux x86/x86_64 directory-fd pinning".into())
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        let leaf = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && *n != PATCH_LOCK_FILE)
+            .ok_or_else(|| format!("{}: invalid or reserved output file name", dst.display()))?;
+        let parent = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_fd = pin_dir_chain(parent, false)?;
+        let child = pinned_child(&dir_fd, leaf);
+        let suffix = random_stage_suffix()?;
+        let stage_name = format!(".{leaf}.stage.{suffix}");
+        let stage_path = pinned_child(&dir_fd, &stage_name);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_path)
+            .map_err(|e| format!("{}: failed creating private staging dir ({e})", dst.display()))?;
+        let proc_uid = fs::metadata("/proc/self").map_err(|e| format!("/proc/self: {e}"))?.uid();
+        let stage_fd = match open_dir_nofollow(&stage_path) {
+            Ok(fd) => fd,
+            Err(_) => return Err(format!("{}: staging dir unexpectedly replaced", dst.display())),
+        };
+        let stage_meta = stage_fd.metadata().map_err(|e| format!("{}: {e}", dst.display()))?;
+        if !stage_meta.is_dir()
+            || (stage_meta.mode() & 0o777) != 0o700
+            || stage_meta.uid() != proc_uid
+        {
+            return Err(format!("{}: staging dir ownership, permissions, or type unexpectedly changed", dst.display()));
+        }
+        let tmp_path = pinned_child(&stage_fd, "payload");
+        let mut created_payload = false;
+        let res = (|| -> Result<(), String> {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(0o400000 | 0o2000000) // O_NOFOLLOW | O_CLOEXEC
+                .open(&tmp_path)
+                .map_err(|e| format!("{}: failed staging temp file ({e})", dst.display()))?;
+            created_payload = true;
+            f.write_all(bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+            f.sync_all().map_err(|e| format!("{}: {e}", dst.display()))?;
+            let open_meta = f.metadata().map_err(|e| format!("{}: {e}", dst.display()))?;
+            let link_meta = fs::symlink_metadata(&tmp_path).map_err(|e| format!("{}: {e}", dst.display()))?;
+            if !link_meta.is_file()
+                || link_meta.dev() != open_meta.dev()
+                || link_meta.ino() != open_meta.ino()
+            {
+                return Err(format!("{}: staged file inode changed before publish", dst.display()));
+            }
+            // Keep `f` and `stage_fd` open through `hard_link` so the staged inode stays pinned.
+            fs::hard_link(&tmp_path, &child)
+                .map_err(|e| format!("{}: refusing to overwrite existing/symlink output ({e})", dst.display()))?;
+            drop(f);
+            let _ = dir_fd.sync_all();
+            Ok(())
+        })();
+        // Always clean up via the retained `stage_fd`; only remove `stage_path` if its inode still matches.
+        if created_payload {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        drop(stage_fd);
+        // Skip pathname rmdir in non-sticky group/other-writable parents (untrusted writers).
+        let parent_trusted = dir_fd.metadata().is_ok_and(|dm| {
+            let mode = dm.mode();
+            (mode & 0o022) == 0 || (mode & 0o1000) != 0
+        });
+        if parent_trusted
+            && let Ok(meta) = fs::symlink_metadata(&stage_path)
+            && meta.dev() == stage_meta.dev()
+            && meta.ino() == stage_meta.ino()
+        {
+            let _ = fs::remove_dir(&stage_path);
+        }
+        res
+    }
+}
+
+/// Exclusively create a new patch-set JSON file (refusing existing files and symlinks).
+pub fn write_patch_file_exclusive(path: &Path, file: &PatchSetFile) -> Result<(), String> {
+    let _ = file.validate_and_decode()?;
+    let mut encoded = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_PATCH_FILE_BYTES {
+        return Err(format!("encoded patch file exceeds {MAX_PATCH_FILE_BYTES} bytes"));
+    }
+    write_new_file_safe(path, &encoded)
+}
+
+/// Locked handle pinning a patch file's parent directory descriptor so
+/// read–modify–publish transactions cannot escape the lock via parent rename
+/// and share `.patches.lock` with workspace store operations.
+pub struct PatchFileLock {
+    dir_fd: File,
+    dir_display: PathBuf,
+    file_name: String,
+    _file: File,
+}
+
+impl PatchFileLock {
+    pub fn read(&self) -> Result<PatchSetFile, String> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            let target = pinned_child(&self.dir_fd, &self.file_name);
+            read_patch_from_path(&target, &self.dir_display.join(&self.file_name))
+        }
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
+        {
+            Err("patch file locking requires Linux x86/x86_64 directory-fd pinning".into())
+        }
+    }
+
+    pub fn write(&self, file: &PatchSetFile) -> Result<(), String> {
+        write_patch_in_dir(Some(&self.dir_fd), &self.dir_display, &self.file_name, file)
+    }
+}
+
+/// Hold the shared `.patches.lock` inside `path`'s pinned parent directory for
+/// read–modify–publish CLI edits without reopening `path` by name.
+pub fn with_patch_file_lock<T>(path: &Path, f: impl FnOnce(&PatchFileLock) -> Result<T, String>) -> Result<T, String> {
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
+    {
+        let _ = (path, f);
+        Err("patch file locking requires Linux x86/x86_64 directory-fd pinning".into())
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && *n != PATCH_LOCK_FILE)
+            .ok_or_else(|| format!("{}: invalid or reserved patch file name", path.display()))?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_fd = pin_dir_chain(parent, false)?;
+        let lock_path = pinned_child(&dir_fd, PATCH_LOCK_FILE);
+        reject_symlink(&lock_path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(0o400000 | 0o4000 | 0o2000000)
+            .open(&lock_path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
+            return Err(format!("{}: expected a regular lock file", path.display()));
+        }
+        let deadline = Instant::now() + PATCH_LOCK_TIMEOUT;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("{}: lock contention or error: {e}", path.display())),
+            }
+        }
+        let guard = PatchFileLock {
+            dir_fd,
+            dir_display: parent.to_path_buf(),
+            file_name: leaf.to_owned(),
+            _file: file,
+        };
+        f(&guard)
+    }
+}
+
 fn read_patch_from_path(path: &Path, label: &Path) -> Result<PatchSetFile, String> {
     let mut file = open_regular_nofollow(path).map_err(|_| format!("{}: refusing non-regular/symlink or unreadable patch file", label.display()))?;
     let mut buf = Vec::new();
@@ -502,7 +699,8 @@ pub fn write_patch_file(path: &Path, file: &PatchSetFile) -> Result<(), String> 
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("{}: invalid patch filename", path.display()))?;
+            .filter(|s| !s.is_empty() && *s != "." && *s != ".." && *s != PATCH_LOCK_FILE)
+            .ok_or_else(|| format!("{}: invalid or reserved patch filename", path.display()))?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let dir = pin_dir_chain(parent, true)?;
         write_patch_in_dir(Some(&dir), parent, file_name, file)
@@ -636,7 +834,11 @@ pub fn save_workspace_patch_locked(lock: &PatchesLock, name: &str, file: &PatchS
         Ok(meta) if !meta.is_file() => {
             return Err(format!("{}: not a regular file", display_path.display()));
         }
-        Ok(_) => true,
+        Ok(_) => {
+            // Never overwrite an existing non-patch file (e.g. a bound input binary or overlay).
+            let _ = read_patch_from_path(&target, &display_path)?;
+            true
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("{}: {e}", display_path.display())),
     };
@@ -1176,6 +1378,73 @@ mod tests {
             assert!(remove_workspace_patch(&dir, "noclip").expect("remove"));
             assert!(!remove_workspace_patch(&dir, "noclip").expect("remove missing"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    #[test]
+    fn write_new_file_safe_is_exclusive_symlink_safe_and_lock_serializes() {
+        let dir = std::env::temp_dir().join(format!("ir-wb-safe-export-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let dst = dir.join("out.bin");
+        write_new_file_safe(&dst, b"first").expect("initial exclusive write");
+        assert_eq!(fs::read(&dst).expect("read"), b"first");
+        assert!(write_new_file_safe(&dst, b"second").is_err(), "must refuse overwrite");
+        assert_eq!(fs::read(&dst).expect("read preserved"), b"first", "failed write must preserve existing file");
+
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&dst, &link).expect("symlink");
+        assert!(write_new_file_safe(&link, b"via-link").is_err(), "must refuse symlink destination");
+        assert_eq!(fs::read(&dst).expect("read via target"), b"first");
+
+        let dangling = dir.join("dangling.bin");
+        std::os::unix::fs::symlink(dir.join("never.bin"), &dangling).expect("dangling");
+        assert!(write_new_file_safe(&dangling, b"via-dangling").is_err(), "must refuse dangling symlink");
+        assert!(!dir.join("never.bin").exists());
+
+        // Verify no leftover staging dirs/temp files remain in dir.
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("readdir")
+            .map(|e| e.expect("ent").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp.") && !n.contains(".stage.")), "unexpected temp entries: {names:?}");
+
+        // Verify with_patch_file_lock genuinely serializes against another holder of `.patches.lock`.
+        let lock_target = dir.join("patch.json");
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let dir_clone = dir.clone();
+        let holder = std::thread::spawn(move || {
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(dir_clone.join(PATCH_LOCK_FILE))
+                .expect("open lock");
+            lock_file.try_lock().expect("holder acquires shared .patches.lock");
+            tx_locked.send(()).expect("notify locked");
+            let _ = rx_release.recv();
+            drop(lock_file);
+        });
+        rx_locked.recv().expect("wait holder");
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = std::sync::Arc::clone(&entered);
+        let waiter_path = lock_target.clone();
+        let waiter = std::thread::spawn(move || {
+            with_patch_file_lock(&waiter_path, |_| {
+                entered_clone.store(true, Ordering::SeqCst);
+                Ok(42usize)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!entered.load(Ordering::SeqCst), "waiter must block while .patches.lock is held");
+        tx_release.send(()).expect("release holder");
+        holder.join().expect("holder join");
+        assert_eq!(waiter.join().expect("waiter join").expect("lock ok"), 42);
+        assert!(entered.load(Ordering::SeqCst));
         let _ = fs::remove_dir_all(&dir);
     }
 }

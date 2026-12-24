@@ -212,10 +212,36 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     Ok((function_target(target)?, options))
 }
 
-pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { active, bound, project, overlay, trace, out, spec, .. } = context;
+pub(super) fn run(kind: Kind, mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let rev_id = if matches!(kind, Kind::Decompile | Kind::Export) {
+        super::patch::peel_revision_id(&mut arguments)?
+    } else {
+        None
+    };
+    let ToolContext { active, bound, project, overlay, trace, out, spec, revisions, index_metadata, patch_meta, .. } = context;
     let (target, options) = inspect_options(kind, arguments)?;
     Ok(spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
+        if let Some(raw_rev) = rev_id.as_deref()
+            && let Some(stored) = revisions.resolve(raw_rev)?
+        {
+            let index_note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta);
+            let rebound = super::patch::rebind_overlay_for_meta(overlay.value.as_ref(), image, &stored.meta)?;
+            let mut meta_json = stored.meta.json(index_note.as_deref());
+            if let Some(r) = &rebound {
+                meta_json["overlay_dirty_functions"] = serde_json::json!(r.patched_functions);
+                meta_json["overlay_dirty_sites"] = serde_json::json!(r.patched_sites);
+            }
+            *index_metadata = false;
+            *patch_meta = Some(meta_json);
+            let resources = inspection::Resources {
+                index: None,
+                project: None,
+                overlay: rebound.as_ref().map(|r| &r.overlay),
+                trace: None,
+                receipts: None,
+            };
+            return inspection::render(out, &stored.image, None, &target, options, resources);
+        }
         let mut resources = inspection::Resources {
             index: None, project: *project,
             overlay: overlay.value.as_ref(), trace: *trace,

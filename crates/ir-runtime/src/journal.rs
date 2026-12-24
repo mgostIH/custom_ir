@@ -92,6 +92,7 @@ pub struct CheckpointBinding {
     pub mapping: MappingGeneration,
     pub evidence: EvidenceLevel,
     pub code_generation: CodeGeneration,
+    pub revision: Option<[u8; 32]>,
     pub objects: Arc<[LoadedObject]>,
 }
 
@@ -116,6 +117,8 @@ pub struct RecordingSegment {
 pub struct EventJournal {
     image: Arc<ImageContract>,
     attestation: AttestationReport,
+    initial_revision: Option<[u8; 32]>,
+    revision: Option<[u8; 32]>,
     cursor: Cursor,
     mapping: MappingGeneration,
     last_mapping: MappingGeneration,
@@ -154,7 +157,7 @@ impl EventJournal {
         let cursor = Cursor { session, branch: BranchId::FIRST, sequence: Sequence::FIRST };
         let root = Branch { id: cursor.branch, parent: None, cause: BranchCause::Root, start: cursor, head: cursor };
         Ok(Self {
-            image: Arc::new(contract), attestation, cursor, mapping: MappingGeneration::FIRST, last_mapping: MappingGeneration::FIRST, last_epoch: Epoch(0),
+            image: Arc::new(contract), attestation, initial_revision: None, revision: None, cursor, mapping: MappingGeneration::FIRST, last_mapping: MappingGeneration::FIRST, last_epoch: Epoch(0),
             branches: [(root.id, root)].into(), checkpoints: BTreeMap::new(), snapshots: BTreeMap::new(),
             occurrences: Vec::new(), segments: Vec::new(), objects: objects.into(),
         })
@@ -183,6 +186,21 @@ impl EventJournal {
 
     pub fn contract(&self) -> &ImageContract { &self.image }
     pub fn attestation(&self) -> &AttestationReport { &self.attestation }
+    pub fn initial_revision(&self) -> Option<[u8; 32]> { self.initial_revision }
+    pub fn revision(&self) -> Option<[u8; 32]> { self.revision }
+    pub fn set_initial_revision(&mut self, revision: Option<[u8; 32]>) -> Result<(), RuntimeError> {
+        if !self.occurrences.is_empty()
+            || !self.segments.is_empty()
+            || !self.checkpoints.is_empty()
+            || !self.snapshots.is_empty()
+            || self.branches.len() != 1
+        {
+            return Err(RuntimeError::Trace("initial revision can only be set on an empty journal".into()));
+        }
+        self.initial_revision = revision;
+        self.revision = revision;
+        Ok(())
+    }
     pub fn record_attestation(&mut self, report: &AttestationReport) -> Result<(), RuntimeError> {
         report.validate()?;
         self.attestation.merge_conservative(report);
@@ -340,6 +358,7 @@ impl EventJournal {
             mapping: self.mapping,
             evidence: self.attestation.evidence_level,
             code_generation: self.attestation.code_generation,
+            revision: self.revision,
             objects: self.objects.clone(),
         });
         Ok(())
@@ -357,8 +376,27 @@ impl EventJournal {
     pub fn restore(&mut self, id: CheckpointId) -> Result<Cursor, RuntimeError> {
         let saved = self.binding(id)?;
         let objects = saved.objects.clone();
+        let revision = saved.revision;
         let cursor = self.fork(saved.at, saved.mapping, BranchCause::Restore(id))?;
         self.objects = objects;
+        // Restore executable revision identity while keeping code_generation
+        // monotonic and evidence_level conservative (never rewound or upgraded).
+        self.revision = revision;
+        Ok(cursor)
+    }
+
+    pub fn apply_revision_scoped(
+        &mut self,
+        delta: StateDelta,
+        new_generation: CodeGeneration,
+        new_revision: Option<[u8; 32]>,
+        attestation: &AttestationReport,
+    ) -> Result<Cursor, RuntimeError> {
+        if new_generation <= self.attestation.code_generation {
+            return Err(RuntimeError::Trace("apply_revision must strictly advance code_generation".into()));
+        }
+        let cursor = self.apply_scoped(delta, MutationScope::Code { new_generation }, attestation)?;
+        self.revision = new_revision;
         Ok(cursor)
     }
 

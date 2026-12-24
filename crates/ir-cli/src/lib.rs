@@ -28,6 +28,7 @@ pub mod n64;
 mod overlay;
 mod opt;
 pub mod output;
+mod patch;
 mod proof;
 pub use proof::{resolve_elf_frames, resolve_pe_frames};
 mod query;
@@ -69,6 +70,7 @@ Commands:
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
   overlay  Initialize or import image-bound presentation metadata
+  patch    Create, verify, inspect, or export ImageRevision patch sets (patch_set v1)
   workspace  Inspect refresh plans and manage explicitly accepted typed premises
   verify   Prove or test an explicit interface between a lifted guest and an IR spec
   check    Decide reachability, bounds and assertions at block terminators of one function
@@ -179,6 +181,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
         }
         Some((Some("overlay"), _)) => finish("overlay", strings(rest).and_then(|args| stdout(|out| overlay::run(args, out)))),
+        Some((Some("patch"), _)) => finish("patch", strings(rest).and_then(|args| stdout(|out| patch::run(args, out)))),
         Some((Some("workspace"), _)) => finish("workspace", strings(rest).and_then(|args| stdout(|out| workspace::run(args, out)))),
         Some((Some("n64"), _)) => finish_code("n64", 2, stdout(|out| {
             n64::run(rest, out, &mut io::stderr().lock()).map_err(|error| error.to_string())
@@ -268,6 +271,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,
         Some((Some("overlay"), _)) => overlay::USAGE,
+        Some((Some("patch"), _)) => patch::USAGE,
         Some((Some("workspace"), _)) => workspace::USAGE,
         Some((Some("verify"), _)) => {
             let mut sink = Vec::new();

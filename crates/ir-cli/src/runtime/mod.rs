@@ -23,18 +23,10 @@ mod render;
 pub(crate) mod session;
 #[cfg(not(unix))]
 pub(crate) mod session {
-    use serde::Deserialize;
     use serde_json::Value;
+    pub(crate) use super::{CloseRequest, ExtractRequest, InspectRequest, StartRequest};
     #[derive(Default)]
     pub(crate) struct SessionManager;
-    #[derive(Default, Deserialize)]
-    pub(crate) struct StartRequest;
-    #[derive(Deserialize)]
-    pub(crate) struct InspectRequest;
-    #[derive(Deserialize)]
-    pub(crate) struct CloseRequest { pub session_id: u64 }
-    #[derive(Deserialize)]
-    pub(crate) struct ExtractRequest;
     impl SessionManager {
         pub(crate) fn new() -> Self { Self }
         pub(crate) fn start(
@@ -43,12 +35,75 @@ pub(crate) mod session {
             _g: Option<crate::runtime::GbaLiveImage<'_>>,
             _e: Option<crate::runtime::GdbExtraImage<'_>>,
             _r: StartRequest,
+            _p: Option<(ir_image::RevisionId, ir_image::PatchSet, String, u64)>,
         ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn is_patched(&self, _id: u64) -> bool { false }
         pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn control_json(&mut self, _v: Value) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn control_json(
+            &mut self,
+            _v: Value,
+            _lookup: &dyn Fn(&str) -> Result<(ir_image::RevisionId, ir_image::PatchSet, String, u64), String>,
+        ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn close(&mut self, _id: u64) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
         pub(crate) fn extract_observations(&mut self, _req: ExtractRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartRequest {
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub max_events: Option<usize>,
+    #[serde(default)]
+    pub max_steps: Option<u64>,
+    #[serde(default)]
+    pub boot_frames: Option<u32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub gdb_endpoint: Option<String>,
+    #[serde(default)]
+    pub runtime_base: Option<String>,
+    #[serde(default)]
+    pub allow_unverified: bool,
+    #[serde(default)]
+    pub revision_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectRequest {
+    pub session_id: u64,
+    #[serde(default)]
+    pub registers: Vec<String>,
+    #[serde(default)]
+    pub memory: Vec<String>,
+    #[serde(default)]
+    pub include_objects: bool,
+    #[serde(default)]
+    pub include_events: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloseRequest {
+    pub session_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExtractRequest {
+    pub session_id: u64,
+    pub label: Option<String>,
+    pub branch: Option<u64>,
+    pub after: Option<u64>,
+    pub through: Option<u64>,
+    pub snapshot_id: Option<u64>,
+    pub entry: Option<crate::proof::Coordinate>,
 }
 
 pub(crate) const LIVE_SUPPORTED: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -84,15 +139,15 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
              [--boot-frames N] [--keys SPEC] [--state FILE] [--save FILE] [--force-entry]
              [--reg REG=VAL ...] [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--max-steps N] [--adapter PATH] [--format text|json]
        custom-ir runtime probe --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
+             [--patch FILE.json] [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
              [--trace-out FILE] [--max-events N] [--timeout-ms N] [--on-close detach|kill]
              [--allow-unverified] [--adapter PATH] [--format text|json]
        custom-ir runtime diverge --gdb HOST:PORT --gdb-b HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
+             [--patch FILE.json] [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
              [--max-events N] [--timeout-ms N] [--on-close detach|kill] [--allow-unverified]
              [--adapter PATH] [--format text|json]
        custom-ir runtime diff-exec --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             (--symbol NAME | --entry HEX) [--runtime-base HEX] [--timeout-ms N]
+             (--symbol NAME | --entry HEX) [--patch FILE.json] [--runtime-base HEX] [--timeout-ms N]
              [--on-close detach|kill] [--allow-unverified] [--adapter PATH] [--format text|json]
 
 Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
@@ -143,6 +198,7 @@ pub(crate) struct GdbExtraImage<'a> {
     pub kind: GdbExtraKind,
     pub sha1: [u8; 20],
     pub len: u64,
+    pub base: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -354,6 +410,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     let mut force_entry = false;
     let mut reg_overrides: Vec<String> = Vec::new();
     let mut adapter: Option<PathBuf> = None;
+    let mut patch_path: Option<PathBuf> = None;
     let mut index = None;
     let mut format = None;
     let mut trace_out = None;
@@ -420,6 +477,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             "--keys-b" if command == "diverge" => one(&mut keys_b, value()?, &flag)?,
             "--reg" if !observing => reg_overrides.push(value()?),
             "--adapter" => one(&mut adapter, value()?.into(), &flag)?,
+            "--patch" => one(&mut patch_path, value()?.into(), &flag)?,
             "--format" => one(&mut format, output_format(&value()?)?, &flag)?,
             "--index" if observing => one(&mut index, value()?, &flag)?,
             "--probe" if observing => observe.probes.push(value()?),
@@ -484,13 +542,50 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             if command != "diverge" && gdb_endpoint_b.is_some() {
                 return Err("--gdb-b applies only to `runtime diverge --gdb`".into());
             }
-            let target = match (path.as_deref(), pe_path.as_deref(), n64_path.as_deref(), rom_path.as_deref()) {
+            let mut target = match (path.as_deref(), pe_path.as_deref(), n64_path.as_deref(), rom_path.as_deref()) {
                 (Some(p), None, None, None) => gdb::GdbTarget::load_elf(Path::new(p))?,
                 (None, Some(p), None, None) => gdb::GdbTarget::load_pe(p)?,
                 (None, None, Some(p), None) => gdb::GdbTarget::load_n64(p)?,
                 (None, None, None, Some(p)) => gdb::GdbTarget::load_rom(p)?,
                 _ => return Err("runtime --gdb requires exactly one of --elf, --pe, --n64, or --rom".into()),
             };
+            if let Some(patch_file) = patch_path.as_deref() {
+                let parsed = ir_workbench::workspace::patches::read_patch_file(patch_file)?;
+                let parsed_base = ir_workbench::workspace::patches::parse_hex_u64(&parsed.static_base, "static_base")?;
+                let admitted = match target.format_flag {
+                    "pe" => ir_image::admit(
+                        ir_image::ImageSource::Pe(&target.raw_bytes),
+                        ir_image::PlacementRequest::at(parsed_base),
+                        ir_image::AdmissionPolicy::default(),
+                    ),
+                    "n64" => ir_image::admit(
+                        ir_image::ImageSource::N64(target.raw_bytes.clone()),
+                        ir_image::PlacementRequest::default(),
+                        ir_image::AdmissionPolicy::default(),
+                    ),
+                    "gba" => ir_image::admit_cartridge(
+                        target.raw_bytes.clone(),
+                        None,
+                        ir_image::PlacementRequest::default(),
+                        ir_image::AdmissionPolicy::AllowRawCartridge,
+                    ),
+                    _ => {
+                        let req = if target.elf.as_ref().is_some_and(|e| e.pie) {
+                            ir_image::PlacementRequest::at(parsed_base)
+                        } else {
+                            ir_image::PlacementRequest::default()
+                        };
+                        ir_image::admit(
+                            ir_image::ImageSource::Elf(&target.raw_bytes),
+                            req,
+                            ir_image::AdmissionPolicy::default(),
+                        )
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                let rev = parsed.bind_and_apply(&admitted)?;
+                target.apply_revision(&rev)?;
+            }
             let gdb_args = gdb::GdbRunArgs {
                 endpoint,
                 runtime_base,
@@ -524,8 +619,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
         || runtime_base.is_some()
         || on_close.is_some()
         || allow_unverified
+        || patch_path.is_some()
     {
-        return Err("--pe, --n64, --gdb-b, --runtime-base, --on-close, and --allow-unverified require --gdb".into());
+        return Err("--pe, --n64, --gdb-b, --runtime-base, --on-close, --allow-unverified, and --patch require --gdb".into());
     }
     if rom_path.is_some() || real_dir.is_some() {
         #[cfg(not(unix))]

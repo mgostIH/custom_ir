@@ -70,11 +70,29 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         return Err(invalid("runtime_session_start requires --max-output-bytes >= 256 so session_id cannot be truncated"));
     }
     let req: runtime::session::StartRequest = parse(arguments)?;
-    let res = context.sessions.start(context.live, context.gba_rom, context.gdb_extra, req).and_then(|mut value| {
+    let res = (|| {
+        let resolved = match req.revision_id.as_deref() {
+            None | Some("base") => None,
+            Some(id) => {
+                let Some(stored) = context.revisions.resolve(id)? else {
+                    return Err(format!("unknown revision_id {id}"));
+                };
+                Some((
+                    stored.meta.revision_id,
+                    stored.meta.patches.clone(),
+                    stored.meta.base_sha1.clone(),
+                    stored.meta.static_base,
+                ))
+            }
+        };
+        if resolved.is_some() {
+            context.index_metadata = false;
+        }
+        let mut value = context.sessions.start(context.live, context.gba_rom, context.gdb_extra, req, resolved)?;
         let sid = value.get("session_id").and_then(Value::as_u64);
         let backend = value.get("backend").cloned();
         let mut trimmed = false;
-        for key in ["gba_scope", "attestation", "evidence_level", "code_generation", "objects"] {
+        for key in ["gba_scope", "attestation", "evidence_level", "code_generation", "objects", "base_sha1", "effective_sha1"] {
             let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
             if fits {
                 break;
@@ -112,26 +130,54 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
             }
         }
         Ok(value)
-    });
+    })();
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::InspectRequest = parse(arguments)?;
+    if context.sessions.is_patched(req.session_id) {
+        context.index_metadata = false;
+    }
     let res = context.sessions.inspect(req);
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
-    let res = context.sessions.control_json(arguments);
+    if arguments.get("session_id").and_then(Value::as_u64).is_some_and(|sid| context.sessions.is_patched(sid))
+        || arguments.get("action").and_then(Value::as_str) == Some("apply_revision")
+    {
+        context.index_metadata = false;
+    }
+    let revisions = &*context.revisions;
+    let res = context.sessions.control_json(arguments, &|id| {
+        if id == "base" {
+            return Ok((ir_image::RevisionId::BASE, ir_image::PatchSet::empty(), String::new(), 0));
+        }
+        let Some(stored) = revisions.resolve(id)? else {
+            return Err(format!("unknown revision_id {id}"));
+        };
+        Ok((
+            stored.meta.revision_id,
+            stored.meta.patches.clone(),
+            stored.meta.base_sha1.clone(),
+            stored.meta.static_base,
+        ))
+    });
+    if res.as_ref().is_ok_and(|v| v.get("patched") == Some(&Value::Bool(true)) || v.get("action").and_then(Value::as_str) == Some("apply_revision")) {
+        context.index_metadata = false;
+    }
     emit_json(res, context)
 }
 
 pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::CloseRequest = parse(arguments)?;
+    if context.sessions.is_patched(req.session_id) {
+        context.index_metadata = false;
+    }
     let res = context.sessions.close(req.session_id);
     emit_json(res, context)
 }
@@ -139,6 +185,9 @@ pub(super) fn runtime_session_close(arguments: Value, context: &mut ToolContext<
 pub(super) fn runtime_session_extract_observations(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     live_session(&arguments, context)?;
     let req: runtime::session::ExtractRequest = parse(arguments)?;
+    if context.sessions.is_patched(req.session_id) {
+        context.index_metadata = false;
+    }
     let res = context.sessions.extract_observations(req);
     emit_json(res, context)
 }

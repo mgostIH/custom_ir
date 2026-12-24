@@ -44,6 +44,7 @@ struct CliArgs {
     image: Options,
     single: SingleOptions,
     batch: BatchOptions,
+    pub(super) patch_file: Option<String>,
     index: Option<String>,
     overlay: Option<String>,
     snapshot_file: Option<String>,
@@ -223,6 +224,30 @@ impl CliArgs {
     fn evaluate_machine(mut self) -> Result<Value, String> {
         let request = self.choose_machine()?;
         let open_index = || self.index.as_deref().map(WorkspaceSession::open).transpose();
+        if let Some(patch_path) = self.patch_file.take() {
+            if self.overlay.is_some() {
+                return Err("--patch cannot be combined with --write-overlay (Overlay v2 stays bound to BaseImage)".into());
+            }
+            let MachineRun::Single(single) = request else {
+                return Err("--patch in eval supports single-function evaluation only (not --eval-call-sites or --snapshot)".into());
+            };
+            let base = self.image.load()?.ok_or("eval --patch requires --elf, --pe, --real or --n64")?;
+            let (patched, meta) = crate::patch::apply_to_image(base, Path::new(&patch_path))?;
+            let index_joins = if let Some(idx_path) = self.index.as_deref() {
+                let hdr = WorkspaceSession::open(idx_path)?;
+                Some(meta.unavailable_note(&hdr.header().semantic_contract.sha1))
+            } else {
+                None
+            };
+            if let Some(note) = &index_joins {
+                eprintln!("note: index_joins={note}");
+            }
+            let mut result = single.evaluate(&patched, None)?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("patch".into(), meta.json(index_joins.as_deref()));
+            }
+            return Ok(result);
+        }
         let (image, trace, mut index) = match &request {
             MachineRun::Snapshot { path, .. } => {
                 let (image, trace, index) = load_snapshot(self.image, Path::new(path), self.auto_base, open_index)?;
@@ -357,6 +382,7 @@ fn parse(args: Vec<String>) -> Result<CliArgs, String> {
         }
         let mut value = || image_bytes::value(&flag, &mut args);
         match flag_text {
+            "--patch" => opts.patch_file = Some(value()?),
             "--index" => opts.index = Some(value()?),
             "--write-overlay" => opts.overlay = Some(value()?),
             "--entry" => opts.single.entry = Literal::Text(value()?),
