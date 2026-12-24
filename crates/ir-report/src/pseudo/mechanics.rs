@@ -209,9 +209,15 @@ impl<'a> Mechanics<'a> {
                         }
                     }
                 }
-                for reg in abi.all_result_registers().filter(|&reg| Some(reg) != ret.scratch) {
+                for reg in abi.all_result_registers_with_companions().filter(|&reg| Some(reg) != ret.scratch) {
                     if let Some((i, _)) = result_write(input, block, reg) {
-                        let primary = if abi.results.contains(&reg) { abi.results.first() } else { abi.fp_results.first() };
+                        let primary = if abi.is_result_companion(reg) {
+                            None
+                        } else if abi.results.contains(&reg) {
+                            abi.results.first()
+                        } else {
+                            abi.fp_results.first()
+                        };
                         if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))

@@ -274,14 +274,7 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         }
         Pblendvb_xmm_xmmm128 => {
             let desc = VectorDesc::legacy128(true);
-            let (dst, src) = capture_binary(b, i, desc)?;
-            let mask_vec = b.read(RegId(32), XMM_WIDTH); // implicit XMM0
-            let val = lanes(b, desc.width().bits() / 8, |b, n| {
-                let d = lane(b, dst, Width::B8, n);
-                let s = lane(b, src, Width::B8, n);
-                let sel = b.extract(mask_vec, n * 8 + 7, Width::B1);
-                b.emit(Op::Select, Width::B8, &[sel, s, d])
-            });
+            let val = lift_pblendvb_desc(b, i, desc)?;
             (desc, val)
         }
         Pblendw_xmm_xmmm128_imm8 => {
@@ -445,6 +438,25 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     };
     write_dst(b, i, desc, result)?;
     Ok(true)
+}
+
+pub(super) fn lift_pblendvb_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+) -> Result<Val, String> {
+    let (dst, src) = capture_binary(b, i, desc)?;
+    let mask_vec = if desc.is_vex() {
+        read_src(b, i, 3, VectorDesc { aligned_mem: false, ..desc })?
+    } else {
+        b.read(RegId(32), XMM_WIDTH) // implicit XMM0
+    };
+    Ok(lanes(b, desc.width().bits() / 8, |b, n| {
+        let d = lane(b, dst, Width::B8, n);
+        let s = lane(b, src, Width::B8, n);
+        let sel = b.extract(mask_vec, n * 8 + 7, Width::B1);
+        b.emit(Op::Select, Width::B8, &[sel, s, d])
+    }))
 }
 
 fn shuffle(b: &mut Builder, i: &Instruction) -> Result<(VectorDesc, Val), String> {

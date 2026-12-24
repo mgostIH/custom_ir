@@ -76,7 +76,13 @@ impl Calls<'_> {
             live.regs.extend(self.abi.args.iter().copied());
             // A missing callee signature does not establish FP inputs. Keep
             // existing definitions that it could read, without inventing lanes.
-            live.regs.extend(self.abi.fp_args.iter().filter(|r| bank.contains(r)).copied());
+            live.regs.extend(
+                self.abi
+                    .fp_args
+                    .iter()
+                    .flat_map(|&r| [Some(r), self.abi.vector_high_companion(r)].into_iter().flatten())
+                    .filter(|r| bank.contains(r)),
+            );
         }
         live.regs.extend(self.abi.callee_saved.iter().copied());
         live.regs.insert(self.abi.stack_pointer);
@@ -95,7 +101,11 @@ impl Flow {
         let machine_returns = if f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) {
             frame::recover_verified(f, abi, contract, None)?.machine_returns
         } else { BTreeMap::new() };
-        let abi_exit = abi.all_result_registers().chain(abi.callee_saved.iter().copied()).chain([abi.stack_pointer]).collect();
+        let abi_exit = abi
+            .all_result_registers_with_companions()
+            .chain(abi.callee_saved.iter().copied())
+            .chain([abi.stack_pointer])
+            .collect();
         let mut predecessors = vec![vec![]; f.blocks.len()];
         for (n, b) in f.blocks.iter().enumerate() {
             for edge in b.term.edges() { predecessors[edge.block.0 as usize].push(n); }
@@ -158,7 +168,11 @@ pub fn continuations(
 ) -> Result<BTreeMap<BlockId, ContinuationObservation>, String> {
     ir_core::verify::verify(f)?;
     let flow = Flow::new(f, abi, frame)?;
-    let bank = abi.fp_args.iter().copied().collect();
+    let bank = abi
+        .fp_args
+        .iter()
+        .flat_map(|&r| [Some(r), abi.vector_high_companion(r)].into_iter().flatten())
+        .collect();
     let calls = Calls { abi, inputs };
     let ins = flow.solve(f, &bank, &mut |_, term, live| match frame {
         FrameContract::StrictFlatMemory => live.observe_all(&bank, CALL),

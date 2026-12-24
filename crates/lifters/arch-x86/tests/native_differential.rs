@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod avx;
+
 use arch_common::{Lifter, Window};
 use arch_common::registers::x86::{AF, CF, DF, FS_BASE, GS_BASE, LONG, MXCSR, OF, PF, RIP, SF, ZF};
 use arch_x86::{UNDEFINED_FLAGS, UNDEFINED_RESULT,
@@ -2028,5 +2030,6 @@ fn native_differential() -> Result<(), String> {
     assert!(matched >= 20_000, "only {matched} cases compared");
     assert!(compared_subnormal > 0);
     assert_eq!(legacy_subnormal_guard, 0);
+    avx::run_avx_differential(&scratch.0)?;
     Ok(())
 }

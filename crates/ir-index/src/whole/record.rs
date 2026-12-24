@@ -993,7 +993,7 @@ pub(super) fn continuation_reads<'a>(
     if calls.is_empty() { return BTreeMap::new(); }
     let mut reads: BTreeMap<_, Vec<_>> = calls.iter().map(|&(block, _, _)| (block, Vec::new())).collect();
     let mut work = VecDeque::new();
-    let mut lanes: BTreeSet<_> = abi.all_result_registers().collect();
+    let mut lanes: BTreeSet<_> = abi.all_result_registers_with_companions().collect();
     for &(block, _, _) in &calls {
         if let Some(call) = analysis.calls.get(&(key, block)) {
             lanes.extend(call.signature.outputs.keys().copied());
@@ -1003,9 +1003,13 @@ pub(super) fn continuation_reads<'a>(
     for results in lanes.chunks(u64::BITS as usize) {
         let all = u64::MAX >> (u64::BITS as usize - results.len());
         let mask = |reg: RegId| results.iter().position(|&r| r == reg).map_or(0, |i| 1 << i);
-        let exit = abi.all_result_registers().fold(0, |set, r| set | mask(r));
+        let exit = abi.all_result_registers_with_companions().fold(0, |set, r| set | mask(r));
         let fallback = abi.results.iter().fold(0, |set, &r| set | mask(r));
-        let fp = abi.fp_results.iter().fold(0, |set, &r| set | mask(r));
+        let fp = abi
+            .fp_results
+            .iter()
+            .flat_map(|&r| [Some(r), abi.vector_high_companion(r)].into_iter().flatten())
+            .fold(0, |set, r| set | mask(r));
         for state in &mut flow {
             state.live = 0;
             state.explicit_live = 0;

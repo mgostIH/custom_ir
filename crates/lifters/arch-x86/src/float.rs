@@ -22,7 +22,7 @@ const SSE_POLICY: FpPolicy = FpPolicy {
 };
 
 #[derive(Clone, Copy)]
-enum Scalar {
+pub(super) enum Scalar {
     Arithmetic(FpKind),
     MinMax { max: bool },
     Compare { quiet: bool },
@@ -84,22 +84,39 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         Cvtsd2ss_xmm_xmmm64 => (Convert(F32), F64),
         _ => return Ok(false),
     };
-    let dst = if matches!(form, ToInt { .. }) {
-        None
-    } else {
-        Some(b.operand(i, 0, XMM_WIDTH)?)
-    };
-    let same = i.op0_kind() == OpKind::Register
-        && i.op1_kind() == OpKind::Register
-        && i.op0_register() == i.op1_register();
+    lift_scalar_desc(b, i, VectorDesc::legacy128(false), form, format)
+}
+
+pub(super) fn lift_scalar_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    form: Scalar,
+    format: FpFormat,
+) -> Result<bool, String> {
+    use Scalar::*;
+    let vex = desc.is_vex();
+    let is_3op = vex && !matches!(form, Compare { .. } | ToInt { .. });
+    let merge_idx = if vex { 1u32 } else { 0u32 };
+    let rhs_idx = if is_3op { 2u32 } else { 1u32 };
+    let lhs_idx = if is_3op { 1u32 } else { 0u32 };
+    let has_xmm_dst = !matches!(form, Compare { .. } | ToInt { .. });
+
+    let merge_vec = has_xmm_dst.then(|| b.operand(i, merge_idx, XMM_WIDTH)).transpose()?;
+    let compare_lhs_vec = matches!(form, Compare { .. }).then(|| b.operand(i, 0, XMM_WIDTH)).transpose()?;
+    let lhs_src_vec = merge_vec.or(compare_lhs_vec);
+    let same = !matches!(form, FromInt | ToInt { .. } | Convert(_) | Arithmetic(FpKind::Sqrt))
+        && i.op_kind(lhs_idx) == OpKind::Register
+        && i.op_kind(rhs_idx) == OpKind::Register
+        && i.op_register(lhs_idx) == i.op_register(rhs_idx);
     let rhs = if matches!(form, FromInt) {
-        b.operand(i, 1, integer(i, 1)?)?
+        b.operand(i, rhs_idx, integer(i, rhs_idx)?)?
     } else if same {
-        b.extract(dst.expect("XMM destination"), 0, format.width())
-    } else if i.op1_kind() == OpKind::Memory {
-        b.operand(i, 1, format.width())?
+        b.extract(lhs_src_vec.expect("XMM lhs"), 0, format.width())
+    } else if i.op_kind(rhs_idx) == OpKind::Memory {
+        b.operand(i, rhs_idx, format.width())?
     } else {
-        let xmm = b.operand(i, 1, XMM_WIDTH)?;
+        let xmm = b.operand(i, rhs_idx, XMM_WIDTH)?;
         b.extract(xmm, 0, format.width())
     };
     let lhs = if matches!(form, FromInt | ToInt { .. } | Convert(_) | Arithmetic(FpKind::Sqrt)) {
@@ -107,7 +124,7 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     } else if same {
         Some(rhs)
     } else {
-        Some(b.extract(dst.expect("XMM destination"), 0, format.width()))
+        Some(b.extract(lhs_src_vec.expect("XMM lhs"), 0, format.width()))
     };
 
     let mxcsr = checked_mxcsr(b);
@@ -138,7 +155,8 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         }
         CmpPred => {
             let lhs = lhs.expect("binary scalar operand");
-            fp_cmp_pred(b, format, lhs, rhs, i.immediate8() & 7)
+            let pred = if vex { i.immediate8() & 31 } else { i.immediate8() & 7 };
+            fp_cmp_pred_avx(b, format, lhs, rhs, pred)
         }
         Compare { quiet } => {
             let args = [lhs.expect("binary scalar operand"), rhs, rm];
@@ -161,10 +179,10 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         ToInt { .. } => fp(b, FpKind::ToInt { width: integer(i, 0)?, signed: true }, &[rhs, rm]),
         Convert(to) => fp(b, FpKind::Convert(to), &[rhs, rm]),
     };
-    if let Some(dst) = dst {
-        let hi = upper(b, dst, value.width());
+    if let Some(merge) = merge_vec {
+        let hi = upper(b, merge, value.width());
         let merged = b.concat(hi, value);
-        write_dst(b, i, VectorDesc::legacy128(false), merged)?;
+        write_dst(b, i, VectorDesc { aligned_mem: false, ..desc }, merged)?;
     } else {
         b.store(i, 0, value)?;
     }
@@ -173,8 +191,79 @@ fn lift_scalar(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     Ok(true)
 }
 
+pub(super) fn lift_packed_fp_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    op: PackedFp,
+    format: FpFormat,
+) -> Result<bool, String> {
+    let (lhs_idx, rhs_idx) = desc.binary_src_indices();
+    let (lhs_vec, rhs_vec, same) = if matches!(op, PackedFp::Sqrt) {
+        let src = read_src(b, i, desc.unary_src_index(), desc)?;
+        (None, src, false)
+    } else {
+        let same = i.op_kind(lhs_idx) == OpKind::Register
+            && i.op_kind(rhs_idx) == OpKind::Register
+            && i.op_register(lhs_idx) == i.op_register(rhs_idx);
+        let (lhs, rhs) = capture_binary(b, i, desc)?;
+        (Some(lhs), rhs, same)
+    };
+    let mxcsr = checked_mxcsr(b);
+    let rm = match op {
+        PackedFp::Arithmetic(_) | PackedFp::Sqrt => rounding(b, mxcsr),
+        PackedFp::MinMax { .. } | PackedFp::CmpPred => lit(Width::B3, 0),
+    };
+    let w = format.width();
+    let count = desc.width().bits() / w.bits();
+    let pred = if matches!(op, PackedFp::CmpPred) {
+        if desc.is_vex() { i.immediate8() & 31 } else { i.immediate8() & 7 }
+    } else {
+        0
+    };
+    let mut lane_vals = Vec::with_capacity(usize::from(count));
+    let mut acc_status: Option<Val> = None;
+    for n in 0..count {
+        let rhs = lane(b, rhs_vec, w, n);
+        let lhs = lhs_vec.map(|v| if same { rhs } else { lane(b, v, w, n) });
+        let denormal = Some(denormal_source(b, format, rhs, lhs.filter(|_| !same)));
+        let (val, flags) = match op {
+            PackedFp::Arithmetic(kind) => b.fp(
+                FpInst { kind, format, policy: SSE_POLICY },
+                &[lhs.expect("binary lane"), rhs, rm],
+            ),
+            PackedFp::Sqrt => b.fp(
+                FpInst { kind: FpKind::Sqrt, format, policy: SSE_POLICY },
+                &[rhs, rm],
+            ),
+            PackedFp::MinMax { max } => {
+                let lhs = lhs.expect("binary lane");
+                let args = if max { [rhs, lhs, rm] } else { [lhs, rhs, rm] };
+                let (choose_lhs, flags) = b.fp(
+                    FpInst { kind: FpKind::Lt, format, policy: SSE_POLICY },
+                    &args,
+                );
+                (b.emit(Op::Select, w, &[choose_lhs, lhs, rhs]), flags)
+            }
+            PackedFp::CmpPred => fp_cmp_pred_avx(b, format, lhs.expect("binary lane"), rhs, pred),
+        };
+        let status = mxcsr_status(b, flags, denormal);
+        acc_status = Some(match acc_status {
+            Some(prev) => b.bin(Binary::Or, prev, status),
+            None => status,
+        });
+        lane_vals.push(val);
+    }
+    let result = lanes(b, count, |_, n| lane_vals[usize::from(n)]);
+    write_dst(b, i, desc, result)?;
+    if let Some(status) = acc_status {
+        update_mxcsr(b, mxcsr, status);
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Copy)]
-enum PackedFp {
+pub(super) enum PackedFp {
     Arithmetic(FpKind),
     Sqrt,
     MinMax { max: bool },
@@ -208,81 +297,16 @@ fn lift_packed_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         Cmppd_xmm_xmmm128_imm8 => (CmpPred, F64),
         _ => return Ok(false),
     };
-    let desc = VectorDesc::legacy128(true);
-    let (lhs_vec, rhs_vec, same) = if matches!(op, Sqrt) {
-        let src = read_src(b, i, 1, desc)?;
-        (None, src, false)
-    } else {
-        let same = i.op0_kind() == OpKind::Register
-            && i.op1_kind() == OpKind::Register
-            && i.op0_register() == i.op1_register();
-        let (dst, src) = capture_binary(b, i, desc)?;
-        (Some(dst), src, same)
-    };
-    let mxcsr = checked_mxcsr(b);
-    let rm = match op {
-        Arithmetic(_) | Sqrt => rounding(b, mxcsr),
-        MinMax { .. } | CmpPred => lit(Width::B3, 0),
-    };
-    let w = format.width();
-    let count = 128 / w.bits();
-    let pred = if matches!(op, CmpPred) { i.immediate8() & 7 } else { 0 };
-    let mut lane_vals = Vec::with_capacity(usize::from(count));
-    let mut acc_status: Option<Val> = None;
-    for n in 0..count {
-        let rhs = lane(b, rhs_vec, w, n);
-        let lhs = lhs_vec.map(|v| if same { rhs } else { lane(b, v, w, n) });
-        let denormal = Some(denormal_source(b, format, rhs, lhs.filter(|_| !same)));
-        let (val, flags) = match op {
-            Arithmetic(kind) => b.fp(
-                FpInst { kind, format, policy: SSE_POLICY },
-                &[lhs.expect("binary lane"), rhs, rm],
-            ),
-            Sqrt => b.fp(
-                FpInst { kind: FpKind::Sqrt, format, policy: SSE_POLICY },
-                &[rhs, rm],
-            ),
-            MinMax { max } => {
-                let lhs = lhs.expect("binary lane");
-                let args = if max { [rhs, lhs, rm] } else { [lhs, rhs, rm] };
-                let (choose_lhs, flags) = b.fp(
-                    FpInst { kind: FpKind::Lt, format, policy: SSE_POLICY },
-                    &args,
-                );
-                (b.emit(Op::Select, w, &[choose_lhs, lhs, rhs]), flags)
-            }
-            CmpPred => fp_cmp_pred(b, format, lhs.expect("binary lane"), rhs, pred),
-        };
-        let status = mxcsr_status(b, flags, denormal);
-        acc_status = Some(match acc_status {
-            Some(prev) => b.bin(Binary::Or, prev, status),
-            None => status,
-        });
-        lane_vals.push(val);
-    }
-    let result = lanes(b, count, |_, n| lane_vals[usize::from(n)]);
-    write_dst(b, i, desc, result)?;
-    if let Some(status) = acc_status {
-        update_mxcsr(b, mxcsr, status);
-    }
-    Ok(true)
+    lift_packed_fp_desc(b, i, VectorDesc::legacy128(true), op, format)
 }
 
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "exact iced_x86::Code allowlist for SSE3 horizontal FP add/sub"
-)]
-fn lift_horizontal_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
-    use Code::*;
-    use FpFormat::{F32, F64};
-    let (kind, format) = match i.code() {
-        Haddps_xmm_xmmm128 => (FpKind::Add, F32),
-        Hsubps_xmm_xmmm128 => (FpKind::Sub, F32),
-        Haddpd_xmm_xmmm128 => (FpKind::Add, F64),
-        Hsubpd_xmm_xmmm128 => (FpKind::Sub, F64),
-        _ => return Ok(false),
-    };
-    let desc = VectorDesc::legacy128_per_lane(true);
+pub(super) fn lift_horizontal_fp_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    kind: FpKind,
+    format: FpFormat,
+) -> Result<bool, String> {
     let (dst, src) = capture_binary(b, i, desc)?;
     let mxcsr = checked_mxcsr(b);
     let rm = rounding(b, mxcsr);
@@ -317,35 +341,47 @@ fn lift_horizontal_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> 
 
 #[allow(
     clippy::wildcard_enum_match_arm,
-    reason = "exact iced_x86::Code allowlist for SSE4.1 ROUNDSS/SD/PS/PD"
+    reason = "exact iced_x86::Code allowlist for SSE3 horizontal FP add/sub"
 )]
-fn lift_round_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+fn lift_horizontal_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     use Code::*;
     use FpFormat::{F32, F64};
-    let (format, scalar) = match i.code() {
-        Roundss_xmm_xmmm32_imm8 => (F32, true),
-        Roundsd_xmm_xmmm64_imm8 => (F64, true),
-        Roundps_xmm_xmmm128_imm8 => (F32, false),
-        Roundpd_xmm_xmmm128_imm8 => (F64, false),
+    let (kind, format) = match i.code() {
+        Haddps_xmm_xmmm128 => (FpKind::Add, F32),
+        Hsubps_xmm_xmmm128 => (FpKind::Sub, F32),
+        Haddpd_xmm_xmmm128 => (FpKind::Add, F64),
+        Hsubpd_xmm_xmmm128 => (FpKind::Sub, F64),
         _ => return Ok(false),
     };
+    lift_horizontal_fp_desc(b, i, VectorDesc::legacy128_per_lane(true), kind, format)
+}
+
+pub(super) fn lift_round_fp_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    format: FpFormat,
+    scalar: bool,
+) -> Result<bool, String> {
     let imm = i.immediate8();
     let use_mxcsr_rc = (imm & 0x04) != 0;
     let suppress_pe = (imm & 0x08) != 0;
-    let desc = VectorDesc::legacy128(!scalar);
     let w = format.width();
+    let vex = desc.is_vex();
 
-    let (dst_orig, src_vec) = if scalar {
-        let dst = b.operand(i, 0, XMM_WIDTH)?;
-        let src = if i.op1_kind() == OpKind::Memory {
-            b.operand(i, 1, w)?
+    let (merge_orig, src_vec) = if scalar {
+        let merge_idx = if vex { 1u32 } else { 0u32 };
+        let src_idx = if vex { 2u32 } else { 1u32 };
+        let merge = b.operand(i, merge_idx, XMM_WIDTH)?;
+        let src = if i.op_kind(src_idx) == OpKind::Memory {
+            b.operand(i, src_idx, w)?
         } else {
-            let xmm = b.operand(i, 1, XMM_WIDTH)?;
+            let xmm = b.operand(i, src_idx, XMM_WIDTH)?;
             b.extract(xmm, 0, w)
         };
-        (Some(dst), src)
+        (Some(merge), src)
     } else {
-        (None, read_src(b, i, 1, desc)?)
+        (None, read_src(b, i, desc.unary_src_index(), desc)?)
     };
 
     let mxcsr = checked_mxcsr(b);
@@ -362,7 +398,7 @@ fn lift_round_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         lit(Width::B3, ir_rm)
     };
 
-    let count = if scalar { 1u16 } else { 128 / w.bits() };
+    let count = if scalar { 1u16 } else { desc.width().bits() / w.bits() };
     let mut acc_status: Option<Val> = None;
     let mut out_lanes = Vec::with_capacity(usize::from(count));
     for n in 0..count {
@@ -378,16 +414,33 @@ fn lift_round_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     }
 
     let result = if scalar {
-        let hi = upper(b, dst_orig.expect("scalar dst"), w);
+        let hi = upper(b, merge_orig.expect("scalar merge"), w);
         b.concat(hi, out_lanes[0])
     } else {
         lanes(b, count, |_, n| out_lanes[usize::from(n)])
     };
-    write_dst(b, i, VectorDesc::legacy128(false), result)?;
+    write_dst(b, i, VectorDesc { aligned_mem: false, ..desc }, result)?;
     if let Some(status) = acc_status {
         update_mxcsr(b, mxcsr, status);
     }
     Ok(true)
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "exact iced_x86::Code allowlist for SSE4.1 ROUNDSS/SD/PS/PD"
+)]
+fn lift_round_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+    use Code::*;
+    use FpFormat::{F32, F64};
+    let (format, scalar) = match i.code() {
+        Roundss_xmm_xmmm32_imm8 => (F32, true),
+        Roundsd_xmm_xmmm64_imm8 => (F64, true),
+        Roundps_xmm_xmmm128_imm8 => (F32, false),
+        Roundpd_xmm_xmmm128_imm8 => (F64, false),
+        _ => return Ok(false),
+    };
+    lift_round_fp_desc(b, i, VectorDesc::legacy128(!scalar), format, scalar)
 }
 
 fn round_fp_lane(
@@ -452,6 +505,41 @@ fn round_fp_lane(
     (final_val, flags)
 }
 
+pub(super) fn lift_blend_fp_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    w: Width,
+    variable: bool,
+) -> Result<bool, String> {
+    let (dst, src) = capture_binary(b, i, desc)?;
+    let mask_vec = if variable {
+        if desc.is_vex() {
+            Some(read_src(b, i, 3, VectorDesc { aligned_mem: false, ..desc })?)
+        } else {
+            Some(b.read(RegId(32), XMM_WIDTH)) // implicit XMM0
+        }
+    } else {
+        None
+    };
+    let imm = if variable { 0 } else { i.immediate8() };
+    let count = desc.width().bits() / w.bits();
+    let result = lanes(b, count, |b, n| {
+        let d = lane(b, dst, w, n);
+        let s = lane(b, src, w, n);
+        if let Some(mvec) = mask_vec {
+            let sel = b.extract(mvec, (n + 1) * w.bits() - 1, Width::B1);
+            b.emit(Op::Select, w, &[sel, s, d])
+        } else if ((imm >> n) & 1) != 0 {
+            s
+        } else {
+            d
+        }
+    });
+    write_dst(b, i, VectorDesc { aligned_mem: false, ..desc }, result)?;
+    Ok(true)
+}
+
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "exact iced_x86::Code allowlist for SSE4.1 BLENDPS/PD/VPS/VPD"
@@ -465,94 +553,133 @@ fn lift_blend_fp(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         Blendvpd_xmm_xmmm128 => (Width::B64, true),
         _ => return Ok(false),
     };
-    let desc = VectorDesc::legacy128(true);
-    let (dst, src) = capture_binary(b, i, desc)?;
-    let mask_vec = if variable {
-        Some(b.read(RegId(32), XMM_WIDTH)) // implicit XMM0
-    } else {
-        None
+    lift_blend_fp_desc(b, i, VectorDesc::legacy128(true), w, variable)
+}
+
+pub(crate) fn denormal_source3(b: &mut Builder, format: FpFormat, a: Val, c: Val, d: Val) -> Val {
+    let width = format.width();
+    let magnitude = |b: &mut Builder, value| b.bin(Binary::And, value, lit(width, !format.sign_mask()));
+    let subnormal = |b: &mut Builder, mag| {
+        let offset = b.bin(Binary::Sub, mag, lit(width, 1));
+        b.bin(Binary::ULe, offset, lit(width, format.frac_mask() - 1))
     };
-    let imm = if variable { 0 } else { i.immediate8() };
-    let count = 128 / w.bits();
-    let result = lanes(b, count, |b, n| {
-        let d = lane(b, dst, w, n);
-        let s = lane(b, src, w, n);
-        if let Some(mvec) = mask_vec {
-            let sel = b.extract(mvec, (n + 1) * w.bits() - 1, Width::B1);
-            b.emit(Op::Select, w, &[sel, s, d])
-        } else if ((imm >> n) & 1) != 0 {
-            s
-        } else {
-            d
+    let below_nan = |b: &mut Builder, mag| b.bin(Binary::ULe, mag, lit(width, format.exp_mask()));
+    let ma = magnitude(b, a);
+    let mc = magnitude(b, c);
+    let md = magnitude(b, d);
+    let sa = subnormal(b, ma);
+    let sc = subnormal(b, mc);
+    let sd = subnormal(b, md);
+    let any_den_cd = b.bin(Binary::Or, sc, sd);
+    let any_den = b.bin(Binary::Or, sa, any_den_cd);
+    let na = below_nan(b, ma);
+    let nc = below_nan(b, mc);
+    let nd = below_nan(b, md);
+    let no_nan_cd = b.bin(Binary::And, nc, nd);
+    let no_nan = b.bin(Binary::And, na, no_nan_cd);
+    b.bin(Binary::And, any_den, no_nan)
+}
+
+/// Evaluate one SSE (`0..=7`) or AVX (`0..=31`) FP comparison predicate, returning
+/// `(all-ones-or-zero mask of format width, 5-bit IR FP exception flags)`.
+pub(crate) fn fp_cmp_pred_avx(b: &mut Builder, format: FpFormat, lhs: Val, rhs: Val, pred: u8) -> (Val, Val) {
+    let pred = pred & 31;
+    let rm = lit(Width::B3, 0);
+    let fp = |b: &mut Builder, kind| b.fp(FpInst { kind, format, policy: SSE_POLICY }, &[lhs, rhs, rm]);
+    let base = pred & 3;
+    let invert = (pred & 4) != 0;
+    let unord_mode = (pred & 8) != 0;
+    let flip_sig = (pred & 16) != 0;
+    let signaling = matches!(base, 1 | 2) ^ flip_sig;
+    let (raw_bit, op_flags, op_is_sig) = match (base, unord_mode) {
+        (0, false) => {
+            let (bit, flags) = fp(b, FpKind::Eq);
+            (bit, flags, false)
         }
-    });
-    write_dst(b, i, VectorDesc::legacy128(false), result)?;
-    Ok(true)
+        (0, true) => {
+            let (eq, flags) = fp(b, FpKind::Eq);
+            let (u, _) = fp(b, FpKind::Unordered);
+            (b.bin(Binary::Or, eq, u), flags, false)
+        }
+        (1, false) => {
+            let (bit, flags) = fp(b, FpKind::Lt);
+            (bit, flags, true)
+        }
+        (1, true) => {
+            let (lt, flags) = fp(b, FpKind::Lt);
+            let (u, _) = fp(b, FpKind::Unordered);
+            (b.bin(Binary::Or, lt, u), flags, true)
+        }
+        (2, false) => {
+            let (bit, flags) = fp(b, FpKind::Le);
+            (bit, flags, true)
+        }
+        (2, true) => {
+            let (le, flags) = fp(b, FpKind::Le);
+            let (u, _) = fp(b, FpKind::Unordered);
+            (b.bin(Binary::Or, le, u), flags, true)
+        }
+        (3, false) => {
+            let (bit, flags) = fp(b, FpKind::Unordered);
+            (bit, flags, false)
+        }
+        _ => {
+            // FALSE_O / TRUE_U still raise Invalid on sNaN (or qNaN when signaling).
+            let (_, flags) = fp(b, if signaling { FpKind::Lt } else { FpKind::Unordered });
+            (lit(Width::B1, 0), flags, signaling)
+        }
+    };
+    let flags = if signaling == op_is_sig {
+        op_flags
+    } else if signaling {
+        fp(b, FpKind::Lt).1
+    } else {
+        fp(b, FpKind::Unordered).1
+    };
+    let cond = if invert { b.un(Unary::Not, raw_bit) } else { raw_bit };
+    let mask = b.extend(cond, format.width(), true);
+    (mask, flags)
 }
 
 /// Evaluate one SSE `CMPPS`/`CMPPD`/`CMPSS`/`CMPSD` predicate (`0..=7`), returning
 /// `(all-ones-or-zero mask of format width, 5-bit IR FP exception flags)`.
 fn fp_cmp_pred(b: &mut Builder, format: FpFormat, lhs: Val, rhs: Val, pred: u8) -> (Val, Val) {
-    let rm = lit(Width::B3, 0);
-    let (kind, invert) = match pred & 7 {
-        0 => (FpKind::Eq, false),        // EQ (quiet)
-        1 => (FpKind::Lt, false),        // LT (signaling)
-        2 => (FpKind::Le, false),        // LE (signaling)
-        3 => (FpKind::Unordered, false), // UNORD (quiet)
-        4 => (FpKind::Eq, true),         // NEQ (quiet; true on NaN)
-        5 => (FpKind::Lt, true),         // NLT (signaling; true on NaN)
-        6 => (FpKind::Le, true),         // NLE (signaling; true on NaN)
-        _ => (FpKind::Unordered, true),  // ORD (quiet)
-    };
-    let (bit, flags) = b.fp(
-        FpInst { kind, format, policy: SSE_POLICY },
-        &[lhs, rhs, rm],
-    );
-    let cond = if invert { b.un(Unary::Not, bit) } else { bit };
-    let mask = b.extend(cond, format.width(), true);
-    (mask, flags)
+    fp_cmp_pred_avx(b, format, lhs, rhs, pred & 7)
 }
 
 #[derive(Clone, Copy)]
-enum PackedConv {
+pub(super) enum PackedConv {
     IntToFp { to: FpFormat, count: u16 },
     FpToFp { from: FpFormat, to: FpFormat, count: u16 },
     FpToInt { from: FpFormat, count: u16, truncate: bool },
 }
 
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "exact iced_x86::Code allowlist for legacy SSE2 packed conversions"
-)]
-fn lift_packed_conversion(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
-    use Code::*;
-    use FpFormat::{F32, F64};
+pub(super) fn lift_packed_conversion_desc(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+    conv: PackedConv,
+) -> Result<bool, String> {
     use PackedConv::*;
-    let conv = match i.code() {
-        Cvtdq2ps_xmm_xmmm128 => IntToFp { to: F32, count: 4 },
-        Cvtdq2pd_xmm_xmmm64 => IntToFp { to: F64, count: 2 },
-        Cvtps2pd_xmm_xmmm64 => FpToFp { from: F32, to: F64, count: 2 },
-        Cvtpd2ps_xmm_xmmm128 => FpToFp { from: F64, to: F32, count: 2 },
-        Cvttps2dq_xmm_xmmm128 => FpToInt { from: F32, count: 4, truncate: true },
-        Cvtps2dq_xmm_xmmm128 => FpToInt { from: F32, count: 4, truncate: false },
-        Cvttpd2dq_xmm_xmmm128 => FpToInt { from: F64, count: 2, truncate: true },
-        Cvtpd2dq_xmm_xmmm128 => FpToInt { from: F64, count: 2, truncate: false },
-        _ => return Ok(false),
-    };
-    let desc = VectorDesc::legacy128(true);
     let (lane_width, count) = match conv {
         IntToFp { count, .. } => (Width::B32, count),
         FpToFp { from, count, .. } | FpToInt { from, count, .. } => (from.width(), count),
     };
-    let source = if lane_width.bits() * count == XMM_WIDTH.bits() {
-        read_src(b, i, 1, desc)?
+    let src_bits = lane_width.bits() * count;
+    let source = if src_bits == desc.width().bits() {
+        read_src(b, i, desc.unary_src_index(), desc)?
     } else {
-        read_narrow_or_xmm(b, i, 1, Width::B64)?
+        read_narrow_or_xmm(
+            b,
+            i,
+            desc.unary_src_index(),
+            Width::new(src_bits).expect("positive packed conversion source width"),
+        )?
     };
     let mxcsr = checked_mxcsr(b);
-    let exact = matches!(conv, IntToFp { to: F64, .. });
+    let exact = matches!(conv, IntToFp { to: FpFormat::F64, .. });
     let rm = match conv {
-        IntToFp { to: F64, .. } => lit(Width::B3, 0),
+        IntToFp { to: FpFormat::F64, .. } => lit(Width::B3, 0),
         FpToInt { truncate: true, .. } => lit(Width::B3, 1),
         IntToFp { .. } | FpToFp { .. } | FpToInt { truncate: false, .. } => rounding(b, mxcsr),
     };
@@ -577,14 +704,36 @@ fn lift_packed_conversion(b: &mut Builder, i: &Instruction) -> Result<bool, Stri
         out_lanes.push(val);
     }
     let mut value = lanes(b, count, |_, n| out_lanes[usize::from(n)]);
-    if value.width() != XMM_WIDTH {
-        value = b.extend(value, XMM_WIDTH, false);
+    if value.width() != desc.width() {
+        value = b.extend(value, desc.width(), false);
     }
-    write_dst(b, i, VectorDesc::legacy128(false), value)?;
+    write_dst(b, i, VectorDesc { aligned_mem: false, ..desc }, value)?;
     if let Some(status) = acc_status {
         update_mxcsr(b, mxcsr, status);
     }
     Ok(true)
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "exact iced_x86::Code allowlist for legacy SSE2 packed conversions"
+)]
+fn lift_packed_conversion(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+    use Code::*;
+    use FpFormat::{F32, F64};
+    use PackedConv::*;
+    let conv = match i.code() {
+        Cvtdq2ps_xmm_xmmm128 => IntToFp { to: F32, count: 4 },
+        Cvtdq2pd_xmm_xmmm64 => IntToFp { to: F64, count: 2 },
+        Cvtps2pd_xmm_xmmm64 => FpToFp { from: F32, to: F64, count: 2 },
+        Cvtpd2ps_xmm_xmmm128 => FpToFp { from: F64, to: F32, count: 2 },
+        Cvttps2dq_xmm_xmmm128 => FpToInt { from: F32, count: 4, truncate: true },
+        Cvtps2dq_xmm_xmmm128 => FpToInt { from: F32, count: 4, truncate: false },
+        Cvttpd2dq_xmm_xmmm128 => FpToInt { from: F64, count: 2, truncate: true },
+        Cvtpd2dq_xmm_xmmm128 => FpToInt { from: F64, count: 2, truncate: false },
+        _ => return Ok(false),
+    };
+    lift_packed_conversion_desc(b, i, VectorDesc::legacy128(true), conv)
 }
 
 pub(crate) fn checked_mxcsr(b: &mut Builder) -> Val {

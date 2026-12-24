@@ -39,9 +39,14 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     let desc = VectorDesc::legacy128(true);
     let (dst, src) = capture_binary(b, i, desc)?;
     let lhs = if invert_dst { b.un(Unary::Not, dst) } else { dst };
-    let value = b.emit(op, XMM_WIDTH, &[lhs, src]);
+    let value = b.emit(op, desc.width(), &[lhs, src]);
     write_dst(b, i, desc, value)?;
     Ok(true)
+}
+
+pub(crate) fn lift_vex(_b: &mut Builder, _i: &Instruction) -> Result<bool, String> {
+    // Populated in Phase 73.3 once the 32-byte AVX differential oracle lands.
+    Ok(false)
 }
 
 #[allow(

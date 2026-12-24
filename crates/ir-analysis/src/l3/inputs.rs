@@ -72,7 +72,7 @@ impl CalleeInputs {
         let complete: Vec<_> = discovery.bodies.iter().map(|(a, body)| (a, body.function())).filter(|(a, _)| !incomplete.contains(a)).collect();
         let indices: BTreeMap<_, _> = complete.iter().enumerate().map(|(i, (a, _))| (**a, i)).collect();
         let mut graph = Graph::default();
-        graph.track(abi.all_arg_registers());
+        graph.track(abi.all_arg_registers_with_companions());
         let mut result = Self { abi: Some(AbiKey::new(abi)), ..Self::default() };
         for (&address, f) in complete.iter().copied() {
             let recovered = if f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. })) {
@@ -89,8 +89,8 @@ impl CalleeInputs {
             // An opaque transfer in the support body may use either bank. It
             // cannot narrow a banked interface or supply actual FP input evidence.
             if facts.opaque && !abi.fp_args.is_empty() { continue; }
-            facts.inputs.retain(|&r| abi.is_arg_register(r));
-            if abi.all_arg_registers().any(|r| !facts.inputs.contains(&r)) {
+            facts.inputs.retain(|&r| abi.is_arg_register(r) || abi.is_arg_companion(r));
+            if abi.all_arg_registers_with_companions().any(|r| !facts.inputs.contains(&r)) {
                 result.narrowed.insert(address, facts.inputs);
             }
             if !facts.kills.is_empty() { result.kills.insert(address, facts.kills); }
@@ -195,6 +195,26 @@ mod tests {
             Err(error) => assert!(error.contains("register-transfer work budget"), "{error}"),
             Ok(_) => panic!("register-transfer work exhaustion must be reported"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sysv_ymm_companion_input_is_tracked_and_preserved() -> Result<(), String> {
+        let abi = &arch_common::abi::SYSV;
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: 0x401000 };
+        let mut discovery = Discovery::default();
+        discovery.insert_standalone(entry, ir_core::text::parse("fn @ymm_id() -> () {
+            entry: %lo: bv128 = read_reg[32, bv128]
+            %hi: bv128 = read_reg[48, bv128]
+            write_reg[32, bv128] %lo
+            write_reg[48, bv128] %hi
+            ret
+        }")?, Default::default())?;
+        let recovered = CalleeInputs::recover(&discovery, abi)?;
+        assert_eq!(
+            recovered.for_abi(&entry, abi).0,
+            Some(&BTreeSet::from([RegId(32), RegId(48)]))
+        );
         Ok(())
     }
 }

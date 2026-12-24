@@ -1,20 +1,18 @@
 //! Normalized x86-64 SIMD / VEX lowering pipeline.
 //!
-//! Round 72 executes only `Legacy128` (`UpperWrite::Preserve`) through this
-//! pipeline while modeling `Vex128`, `Vex256`, `UpperWrite::{ZeroUpper,Write256}`,
-//! and `LaneScope::{Per128,WholeVector}` in the descriptor types so Round 73
-//! (split physical `ymm0h..15h`, AVX/AVX2/FMA) plugs in without rewriting
-//! instruction decoders or semantics tables.
+//! Models `Legacy128` (`UpperWrite::Preserve`), `Vex128` (`UpperWrite::ZeroUpper`),
+//! `Vex256` (`UpperWrite::Write256`), and `LaneScope::{Per128,WholeVector}` through
+//! one exact-allowlist descriptor pipeline backed by split physical `ymm0h..15h`.
 
-use crate::build::{Builder, Val};
-use iced_x86::{Instruction, OpKind};
+use crate::build::{Builder, Val, lit};
+use iced_x86::{Instruction, OpKind, Register};
 use ir_core::ast::*;
 
 pub(crate) const XMM_WIDTH: Width = Width::new(128).expect("positive XMM width");
+pub(crate) const YMM_WIDTH: Width = Width::new(256).expect("positive YMM width");
 
 /// Architectural vector encoding form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "Vex128/Vex256 forms are modeled for Round 73 YMM plug-in")]
 pub(crate) enum VectorForm {
     Legacy128,
     Vex128,
@@ -23,7 +21,6 @@ pub(crate) enum VectorForm {
 
 /// Architectural behavior for the upper 128 bits (`ymmNh`) of a destination vector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "ZeroUpper/Write256 are modeled for Round 73 YMM plug-in")]
 pub(crate) enum UpperWrite {
     Preserve,
     ZeroUpper,
@@ -32,7 +29,6 @@ pub(crate) enum UpperWrite {
 
 /// Lane grouping scope for shuffles, packs, interleaves, and horizontal ops.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "Per128 vs WholeVector prevents AVX2 cross-lane bugs in Round 73")]
 pub(crate) enum LaneScope {
     Per128,
     WholeVector,
@@ -67,16 +63,61 @@ impl VectorDesc {
         }
     }
 
-    pub(crate) const fn width(self) -> Width {
-        match self.form {
-            VectorForm::Legacy128 | VectorForm::Vex128 => XMM_WIDTH,
-            VectorForm::Vex256 => Width::new(256).expect("positive YMM width"),
+    pub(crate) const fn vex128(aligned_mem: bool) -> Self {
+        Self {
+            form: VectorForm::Vex128,
+            upper_write: UpperWrite::ZeroUpper,
+            lane_scope: LaneScope::WholeVector,
+            aligned_mem,
         }
     }
 
-    /// Round 72 refuses vector VEX forms until split `ymm0h..15h` lands in Round 73.
+    pub(crate) const fn vex128_per_lane(aligned_mem: bool) -> Self {
+        Self {
+            form: VectorForm::Vex128,
+            upper_write: UpperWrite::ZeroUpper,
+            lane_scope: LaneScope::Per128,
+            aligned_mem,
+        }
+    }
+
+    pub(crate) const fn vex256(aligned_mem: bool) -> Self {
+        Self {
+            form: VectorForm::Vex256,
+            upper_write: UpperWrite::Write256,
+            lane_scope: LaneScope::WholeVector,
+            aligned_mem,
+        }
+    }
+
+    pub(crate) const fn vex256_per_lane(aligned_mem: bool) -> Self {
+        Self {
+            form: VectorForm::Vex256,
+            upper_write: UpperWrite::Write256,
+            lane_scope: LaneScope::Per128,
+            aligned_mem,
+        }
+    }
+
+    pub(crate) const fn is_vex(self) -> bool {
+        !matches!(self.form, VectorForm::Legacy128)
+    }
+
+    pub(crate) const fn width(self) -> Width {
+        match self.form {
+            VectorForm::Legacy128 | VectorForm::Vex128 => XMM_WIDTH,
+            VectorForm::Vex256 => YMM_WIDTH,
+        }
+    }
+
+    /// Admit only architecturally consistent `(VectorForm, UpperWrite)` pairs.
     pub(crate) const fn admitted(self) -> bool {
-        matches!(self.form, VectorForm::Legacy128) && matches!(self.upper_write, UpperWrite::Preserve)
+        matches!(
+            (self.form, self.upper_write),
+            (VectorForm::Legacy128, UpperWrite::Preserve)
+                | (VectorForm::Vex128, UpperWrite::ZeroUpper)
+                | (VectorForm::Vex256, UpperWrite::Write256)
+        )
     }
 
     /// Normalized `(lhs, rhs)` operand indices for binary vector ops:
@@ -94,29 +135,38 @@ impl VectorDesc {
     }
 }
 
+fn check_vec_reg(r: Register, desc: VectorDesc) -> Result<(), String> {
+    if r.number() >= 16 {
+        return Err("expected XMM0..XMM15 or YMM0..YMM15 register operand".into());
+    }
+    match desc.form {
+        VectorForm::Legacy128 | VectorForm::Vex128 if r.is_xmm() => Ok(()),
+        VectorForm::Vex256 if r.is_ymm() => Ok(()),
+        _ => Err("vector register width does not match instruction descriptor".into()),
+    }
+}
+
 /// Read one architectural vector operand (register or a single memory load op).
-/// Enforces 16-byte alignment on memory operands when `desc.aligned_mem` is set.
+/// Enforces 16-byte alignment for 128-bit and 32-byte alignment for 256-bit
+/// memory operands when `desc.aligned_mem` is set.
 pub(crate) fn read_src(b: &mut Builder, i: &Instruction, op_idx: u32, desc: VectorDesc) -> Result<Val, String> {
     if !desc.admitted() {
-        return Err("vector form not yet admitted without YMM upper-half bank".into());
+        return Err("invalid vector form/upper-write descriptor combination".into());
     }
     let width = desc.width();
     if i.op_kind(op_idx) == OpKind::Memory {
         if desc.aligned_mem {
-            b.require_aligned_xmm(i)?;
+            b.require_aligned_vector(i, width)?;
         }
         b.operand(i, op_idx, width)
     } else {
-        let r = i.op_register(op_idx);
-        if !r.is_xmm() || r.number() >= 16 {
-            return Err("expected XMM0..XMM15 register operand".into());
-        }
+        check_vec_reg(i.op_register(op_idx), desc)?;
         b.operand(i, op_idx, width)
     }
 }
 
-/// Read a narrower memory operand (e.g. 16/32/64-bit) or full XMM register in one
-/// architectural memory op without splitting into per-lane loads.
+/// Read a narrower memory operand (e.g. 16/32/64/128-bit) or full XMM register
+/// in one architectural memory op without splitting into per-lane loads.
 pub(crate) fn read_narrow_or_xmm(b: &mut Builder, i: &Instruction, op_idx: u32, mem_width: Width) -> Result<Val, String> {
     if i.op_kind(op_idx) == OpKind::Memory {
         b.operand(i, op_idx, mem_width)
@@ -149,16 +199,66 @@ pub(crate) fn capture_binary(b: &mut Builder, i: &Instruction, desc: VectorDesc)
     Ok((lhs, rhs))
 }
 
+/// Capture all three source operands `(op0, op1, op2)` of a destructive-dest
+/// FMA3 instruction before any write, reusing values on register aliases.
+pub(crate) fn capture_ternary(b: &mut Builder, i: &Instruction, desc: VectorDesc) -> Result<(Val, Val, Val), String> {
+    if i.op0_kind() != OpKind::Register {
+        return Err("capture_ternary expects register destination operand 0".into());
+    }
+    let unaligned = VectorDesc { aligned_mem: false, ..desc };
+    let v0 = read_src(b, i, 0, unaligned)?;
+    let same_01 = i.op_kind(1) == OpKind::Register && i.op_register(1) == i.op_register(0);
+    let v1 = if same_01 { v0 } else { read_src(b, i, 1, unaligned)? };
+    let same_02 = i.op_kind(2) == OpKind::Register && i.op_register(2) == i.op_register(0);
+    let same_12 = i.op_kind(1) == OpKind::Register
+        && i.op_kind(2) == OpKind::Register
+        && i.op_register(2) == i.op_register(1);
+    let v2 = if same_02 {
+        v0
+    } else if same_12 {
+        v1
+    } else {
+        read_src(b, i, 2, desc)?
+    };
+    Ok((v0, v1, v2))
+}
+
 /// Write a single vector destination (register or single architectural store op).
-/// This is the single commit choke point where Round 73 attaches `ZeroUpper` / `Write256`.
+/// Legacy SSE writes preserve `ymmNh`; VEX.128 register writes zero `ymmNh`;
+/// VEX.256 writes both `xmmN` and `ymmNh`; memory stores touch zero upper registers.
 pub(crate) fn write_dst(b: &mut Builder, i: &Instruction, desc: VectorDesc, value: Val) -> Result<(), String> {
     if !desc.admitted() {
-        return Err("vector form not yet admitted without YMM upper-half bank".into());
+        return Err("invalid vector form/upper-write descriptor combination".into());
     }
-    if i.op0_kind() == OpKind::Memory && desc.aligned_mem {
-        b.require_aligned_xmm(i)?;
+    if value.width() != desc.width() {
+        return Err("vector result width does not match instruction descriptor".into());
     }
-    b.store(i, 0, value)
+    if i.op0_kind() == OpKind::Memory {
+        if desc.aligned_mem {
+            b.require_aligned_vector(i, desc.width())?;
+        }
+        return b.store(i, 0, value);
+    }
+    if i.op0_kind() != OpKind::Register {
+        return Err("not a vector destination operand".into());
+    }
+    let r = i.op0_register();
+    check_vec_reg(r, desc)?;
+    let idx = r.number() as u16;
+    match desc.upper_write {
+        UpperWrite::Preserve => b.write(RegId(32 + idx), value),
+        UpperWrite::ZeroUpper => {
+            b.write(RegId(32 + idx), value);
+            b.write(RegId(48 + idx), lit(XMM_WIDTH, 0));
+        }
+        UpperWrite::Write256 => {
+            let lo = b.extract(value, 0, XMM_WIDTH);
+            let hi = b.extract(value, 128, XMM_WIDTH);
+            b.write(RegId(32 + idx), lo);
+            b.write(RegId(48 + idx), hi);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn lane(b: &mut Builder, v: Val, w: Width, n: u16) -> Val {

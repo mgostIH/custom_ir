@@ -204,7 +204,10 @@ impl Lifter for AnalysisView {
                         || simd::lift(&mut b, &i)?)
                 })() == Ok(true)
         } else if i.encoding() == EncodingKind::VEX {
-            !i.has_lock_prefix() && bmi::lift(&mut b, &i) == Ok(true)
+            !i.has_lock_prefix()
+                && (|| -> Result<bool, String> {
+                    Ok(bmi::lift(&mut b, &i)? || simd::lift_vex(&mut b, &i)?)
+                })() == Ok(true)
         } else {
             false
         };

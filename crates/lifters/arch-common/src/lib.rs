@@ -420,6 +420,41 @@ impl Abi<'_> {
         self.results.iter().chain(self.fp_results).copied()
     }
 
+    /// Companion upper-half physical storage for a wide vector ABI lane
+    /// (on x86-64: `ymmNh` paired with `xmmN`), without adding extra positional
+    /// argument slots or marking Win64 high halves nonvolatile.
+    pub fn vector_high_companion(&self, reg: RegId) -> Option<RegId> {
+        (self.code_pointer == CodePointerKind::X86Long)
+            .then(|| registers::x86::ymm_high(reg))
+            .flatten()
+    }
+
+    pub fn is_arg_companion(&self, reg: RegId) -> bool {
+        self.fp_args.iter().any(|&r| self.vector_high_companion(r) == Some(reg))
+    }
+
+    pub fn is_result_companion(&self, reg: RegId) -> bool {
+        self.fp_results.iter().any(|&r| self.vector_high_companion(r) == Some(reg))
+    }
+
+    /// Candidate parameter registers plus upper-half vector companion cells.
+    pub fn all_arg_registers_with_companions(&self) -> impl Iterator<Item = RegId> + '_ {
+        self.args.iter().copied().chain(
+            self.fp_args
+                .iter()
+                .flat_map(|&r| [Some(r), self.vector_high_companion(r)].into_iter().flatten()),
+        )
+    }
+
+    /// Result registers plus upper-half vector companion cells.
+    pub fn all_result_registers_with_companions(&self) -> impl Iterator<Item = RegId> + '_ {
+        self.results.iter().copied().chain(
+            self.fp_results
+                .iter()
+                .flat_map(|&r| [Some(r), self.vector_high_companion(r)].into_iter().flatten()),
+        )
+    }
+
     pub fn is_arg_register(&self, reg: RegId) -> bool {
         self.args.contains(&reg) || self.is_fp_arg(reg)
     }

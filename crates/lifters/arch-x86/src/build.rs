@@ -413,9 +413,17 @@ impl Builder {
         self.memory_with_rsp(i, w, None)
     }
     pub(crate) fn require_aligned_xmm(&mut self, i: &Instruction) -> Result<(), String> {
-        let w = Width::new(128).expect("XMM width");
-        let (addr, _) = self.memory(i, w)?;
-        let low = self.extract(addr, 0, Width::new(4).expect("alignment bits"));
+        self.require_aligned_vector(i, Width::new(128).expect("XMM width"))
+    }
+
+    pub(crate) fn require_aligned_vector(&mut self, i: &Instruction, width: Width) -> Result<(), String> {
+        let align_bits = match width.bits() {
+            128 => 4,
+            256 => 5,
+            _ => return Err("unsupported vector alignment width".into()),
+        };
+        let (addr, _) = self.memory(i, width)?;
+        let low = self.extract(addr, 0, Width::new(align_bits).expect("alignment bits"));
         let aligned = self.bin(Binary::Eq, low, lit(low.width(), 0));
         self.require(aligned, GP);
         Ok(())
@@ -491,6 +499,11 @@ impl Builder {
             let r = i.op_register(n);
             let v = if r.is_xmm() && r.number() < 16 {
                 self.read(RegId(32 + r.number() as u16), reg_width(r)?)
+            } else if r.is_ymm() && r.number() < 16 {
+                let xmm_w = Width::new(128).expect("XMM width");
+                let lo = self.read(RegId(32 + r.number() as u16), xmm_w);
+                let hi = self.read(RegId(48 + r.number() as u16), xmm_w);
+                self.concat(hi, lo)
             } else {
                 self.gpr(r)?
             };
@@ -522,6 +535,14 @@ impl Builder {
         }
         if r.is_xmm() && r.number() < 16 {
             self.write(RegId(32 + r.number() as u16), v);
+            return Ok(());
+        }
+        if r.is_ymm() && r.number() < 16 {
+            let xmm_w = Width::new(128).expect("XMM width");
+            let lo = self.extract(v, 0, xmm_w);
+            let hi = self.extract(v, 128, xmm_w);
+            self.write(RegId(32 + r.number() as u16), lo);
+            self.write(RegId(48 + r.number() as u16), hi);
             return Ok(());
         }
         if !r.is_gpr() {

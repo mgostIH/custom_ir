@@ -51,8 +51,23 @@ pub mod x86 {
     /// Aggregate status word, distinct from the individual flags in lifted IR.
     pub const RFLAGS: RegId = RegId(u16::MAX);
     pub const FLAGS: [(RegId, u32); 7] = [(CF, 0), (PF, 2), (AF, 4), (ZF, 6), (SF, 7), (DF, 10), (OF, 11)];
+    /// Split upper 128-bit companion cells for `xmm0..xmm15` (`ymm0h..ymm15h`).
+    /// Logical `YMMn` is `concat(ymmNh, xmmN)`; Win64 preserves only low `xmm6..15`.
+    pub const YMMH_BASE: RegId = RegId(48);
 
-    pub static BANK: RegisterBank = RegisterBank { pc: RIP, gprs: 16, end: 48, lookup };
+    pub const fn ymm_high(xmm: RegId) -> Option<RegId> {
+        if xmm.0 >= 32 && xmm.0 < 48 {
+            Some(RegId(xmm.0 + 16))
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_ymm_high(reg: RegId) -> bool {
+        reg.0 >= 48 && reg.0 < 64
+    }
+
+    pub static BANK: RegisterBank = RegisterBank { pc: RIP, gprs: 16, end: 64, lookup };
 
     fn lookup(id: RegId) -> Option<RegDesc> {
         const NAMES: [&str; 24] = [
@@ -63,6 +78,10 @@ pub mod x86 {
             "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
             "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
         ];
+        const YMMH: [&str; 16] = [
+            "ymm0h", "ymm1h", "ymm2h", "ymm3h", "ymm4h", "ymm5h", "ymm6h", "ymm7h", "ymm8h",
+            "ymm9h", "ymm10h", "ymm11h", "ymm12h", "ymm13h", "ymm14h", "ymm15h",
+        ];
         let (width, name) = match id.0 {
             0..=16 => (Width::B64, NAMES[id.0 as usize]),
             17..=22 => (Width::B1, NAMES[id.0 as usize]),
@@ -72,6 +91,7 @@ pub mod x86 {
             26 => (Width::B64, "gs_base"),
             u16::MAX => (Width::B64, "rflags"),
             32..=47 => (Width::new(128)?, XMM[id.0 as usize - 32]),
+            48..=63 => (Width::new(128)?, YMMH[id.0 as usize - 48]),
             _ => return None,
         };
         Some(RegDesc { id, width, name })

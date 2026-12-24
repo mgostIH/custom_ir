@@ -328,7 +328,7 @@ impl<'a, 'e> Guest<'a, 'e> {
             .iter()
             .filter_map(|&id| self.lifter.register(id).map(|reg| (id, reg.width)))
             .collect();
-        config.result_regs = self.abi.all_result_registers().collect();
+        config.result_regs = self.abi.all_result_registers_with_companions().collect();
         config.register_name = Some(match self.image.bytes() {
             ImageBytes::Pe(_) | ImageBytes::Elf(_) => |id| arch_x86::X86.register(id).map(|r| r.name),
             ImageBytes::Gba { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
