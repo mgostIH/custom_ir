@@ -109,19 +109,31 @@ fn write_pie_elf(path: &Path, code: &[u8]) {
     fs::set_permissions(path, perms).expect("chmod");
 }
 
+fn spawn_retry_busy(cmd: &mut Command, label: &str) -> ChildGuard {
+    // Another test thread may briefly fork between `fs::write` opening and closing
+    // a fresh ELF with O_CLOEXEC, causing transient ETXTBSY (code 26) on Linux.
+    for attempt in 0..20 {
+        match cmd.spawn() {
+            Ok(child) => return ChildGuard(child),
+            Err(err) if err.raw_os_error() == Some(26) && attempt < 19 => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("{label}: {err}"),
+        }
+    }
+    unreachable!("retry loop returns or panics")
+}
+
 fn spawn_gdbserver_launch(bin: &Path) -> (ChildGuard, u16) {
     let mut last_err = String::new();
     for _ in 0..5 {
         let port = free_port();
-        let mut guard = ChildGuard(
-            Command::new(GDBSERVER)
-                .args([&format!("127.0.0.1:{port}")])
-                .arg(bin)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn gdbserver"),
-        );
+        let mut cmd = Command::new(GDBSERVER);
+        cmd.args([&format!("127.0.0.1:{port}")])
+            .arg(bin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut guard = spawn_retry_busy(&mut cmd, "spawn gdbserver");
         match wait_child_owns_port(&mut guard, port, "gdbserver") {
             Ok(()) => return (guard, port),
             Err(e) => last_err = e,
@@ -247,7 +259,7 @@ fn scenarios_01_02_03_detach_cleanup_bp_watch_and_cli_probe() {
         data[8..16].copy_from_slice(&10_000_000u64.to_le_bytes());
         let attach_bin = dir.join("attach_prog");
         write_exec_elf(&attach_bin, &attach_code, &data);
-        let mut target = ChildGuard(Command::new(&attach_bin).spawn().expect("spawn attach target"));
+        let mut target = spawn_retry_busy(&mut Command::new(&attach_bin), "spawn attach target");
         let pid = target.0.id();
         thread::sleep(Duration::from_millis(20));
         let (_gs, port) = spawn_gdbserver_attach(pid);
