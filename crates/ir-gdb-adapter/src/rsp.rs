@@ -382,6 +382,20 @@ impl RspClient {
             Err(_) => {}
         }
         self.features = feats;
+        // Query initial stop reason before `qXfer:features:read:target.xml`:
+        // GNU gdbserver initializes the active thread's target description on `?`
+        // and aborts in `tdesc_get_features_xml` if `target.xml` is requested first.
+        match self.query("?") {
+            Ok(stop_text) => {
+                if let Ok(StopReply::Signal { thread: Some(tid), .. }) = parse_stop_reply(&stop_text)
+                    && is_valid_rsp_thread_id(&tid)
+                {
+                    self.current_thread = Some(tid);
+                }
+            }
+            Err(e) if self.desynced => return Err(e),
+            Err(_) => {}
+        }
         match self.query("qC") {
             Ok(qc) => {
                 if let Some(tid) = qc.strip_prefix("QC")
@@ -976,7 +990,10 @@ impl RspClient {
         let chunk_len = self.features.packet_size.saturating_sub(32).clamp(16, MAX_MEMORY_CHUNK);
         for _ in 0..MAX_XFER_CHUNKS {
             let cmd = format!("qXfer:{object}:read:{annex}:{offset:x},{chunk_len:x}");
-            let raw = self.exchange_raw(cmd.as_bytes())?;
+            // Expand packet-layer RSP RLE before binary `}` unescaping (matches GDB `remote.c`:
+            // literal `*` bytes in binary replies are escaped as `}\x0a`, while unescaped `*`
+            // is RLE as used by GNU gdbserver in `target.xml`).
+            let raw = self.exchange(cmd.as_bytes())?;
             if raw.is_empty() {
                 return if offset == 0 {
                     Ok(None)
@@ -1231,7 +1248,7 @@ mod tests {
                 let _ = s.flush();
                 if cmd.starts_with("qSupported") {
                     send(s, &frame_packet(b"PacketSize=400"));
-                } else if cmd == "vCont?" {
+                } else if cmd == "vCont?" || cmd == "?" {
                     send(s, &frame_packet(b""));
                 } else if cmd == "qC" {
                     send(s, &frame_packet(b""));
@@ -1299,5 +1316,76 @@ mod tests {
         assert!(err.contains("exceeded maximum console output packets"), "{err}");
         drop(c3);
         let _ = h3.join();
+    }
+
+    #[test]
+    fn negotiate_queries_stop_reason_and_qxfer_expands_rle_before_unescape() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut acc = Vec::new();
+            let mut saw_question = false;
+            let mut read_cmd = |sock: &mut TcpStream| -> Option<String> {
+                let mut buf = [0u8; 256];
+                loop {
+                    if let Some(st) = acc.iter().position(|&b| b == b'$')
+                        && let Some(rel) = acc[st + 1..].iter().position(|&b| b == b'#')
+                    {
+                        let end = st + 1 + rel;
+                        if acc.len() >= end + 3 {
+                            let cmd = String::from_utf8_lossy(&acc[st + 1..end]).into_owned();
+                            acc.drain(..end + 3);
+                            return Some(cmd);
+                        }
+                    }
+                    let n = sock.read(&mut buf).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                }
+            };
+            while let Some(cmd) = read_cmd(&mut s) {
+                let _ = s.write_all(b"+");
+                let _ = s.flush();
+                let reply: Vec<u8> = if cmd.starts_with("qSupported") {
+                    b"PacketSize=400;qXfer:features:read+".to_vec()
+                } else if cmd == "vCont?" || cmd == "qC" {
+                    Vec::new()
+                } else if cmd == "?" {
+                    saw_question = true;
+                    b"T05thread:2a;".to_vec()
+                } else if cmd == "qXfer:features:read:target.xml:0,3e0" {
+                    assert!(saw_question, "stub requires `?` before qXfer:features:read");
+                    // Wire payload after `m` is 7 bytes: ` *"` (6 spaces via RLE, 3 wire bytes)
+                    // + `}\x0a` (escaped literal `*`, 2 wire bytes) + `AB` (2 wire bytes) = 9 expanded bytes.
+                    b"m *\"}\x0aAB".to_vec()
+                } else if cmd == "qXfer:features:read:target.xml:9,3e0" {
+                    // Offset must advance by expanded+unescaped length (9), not raw wire length (7).
+                    b"l</t>".to_vec()
+                } else {
+                    panic!("unexpected RSP command: {cmd:?}");
+                };
+                let frame = frame_packet(&reply);
+                let _ = s.write_all(&frame);
+                let _ = s.flush();
+                if cmd == "qXfer:features:read:target.xml:9,3e0" {
+                    break;
+                }
+            }
+        });
+        let mut client = RspClient::connect(&addr, Duration::from_secs(3)).expect("connect");
+        assert_eq!(client.current_thread.as_deref(), Some("2a"));
+        let xml = client
+            .qxfer_read("features", "target.xml")
+            .expect("qxfer ok")
+            .expect("qxfer data");
+        assert_eq!(xml, b"      *AB</t>");
+        drop(client);
+        handle.join().expect("server thread");
     }
 }

@@ -17,7 +17,7 @@ use ir_protocol::{
     ProbeMode, ProbeSpec, Projection, Recording, ReturnGoal, RunUntil, StopReason, TransferKind,
     Trigger, TruncationReason,
 };
-use object::{Endianness, Object, ObjectSection, ObjectSegment, ObjectSymbol};
+use object::{Endianness, Object, ObjectSegment, ObjectSymbol};
 
 use crate::format::Format;
 
@@ -401,14 +401,22 @@ impl GdbTarget {
                 Ok(off)
             }
             "pe" => {
-                let obj = object::File::parse(&*self.raw_bytes).map_err(|e| e.to_string())?;
-                for sec in obj.sections() {
-                    let Some((file_off, file_sz)) = sec.file_range() else { continue };
-                    let va = sec.address();
-                    let va_end = va.saturating_add(file_sz);
-                    if addr >= va && end <= va_end {
-                        return Ok(file_off + (addr - va));
-                    }
+                if len == 0 {
+                    return Err(format!("PE patch at {addr:#x} must be non-empty"));
+                }
+                // `object` is built without the `pe` feature; resolve contiguous file-backed
+                // PE section offsets via `ir_image::pe::Executable`.
+                let parsed = pe::Executable::load(&self.raw_bytes, Some(self.static_base))?;
+                let in_single_section = parsed
+                    .section_spans()
+                    .into_iter()
+                    .any(|(va, sz)| addr >= va && end <= va.saturating_add(sz));
+                if in_single_section
+                    && let Some(start_off) = parsed.file_offset_of(arch_common::StaticVa(addr))
+                    && let Some(last_off) = parsed.file_offset_of(arch_common::StaticVa(end - 1))
+                    && last_off.0.checked_sub(start_off.0) == Some(len - 1)
+                {
+                    return Ok(start_off.0);
                 }
                 Err(format!("PE patch at {addr:#x} ({len}B) does not lie inside a single file-backed section"))
             }

@@ -891,3 +891,108 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     assert_eq!(read_patch_file(&patch_p).expect("read patch").revision_id, rev.revision_id().to_id_string());
     let _ = THUMB;
 }
+
+/// Regression test for PE revision-aware GDB attach (`GdbTarget::resolve_patch_file_offset`):
+/// `object` is built without the `pe` feature, so attaching a PE target with `revision_id`
+/// must resolve file-backed section offsets via `ir_image::pe::Executable`.
+#[test]
+fn pe_gdb_revision_attach_and_apply_revision() {
+    let _adapter = ensure_gdb_adapter();
+    let dir = TempDir::new("pe-gdb-rev");
+
+    let mut pe = pe_fixture::PeBuilder::new(true);
+    pe.entry = pe_fixture::ENTRY_RVA;
+    let code = vec![0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 7; ret
+    pe.section(".text", pe_fixture::ENTRY_RVA, 0x200, pe_fixture::CODE, code.clone());
+    let pe_bytes = pe.build();
+    let orig_sha1 = sha1_hex(&pe_bytes);
+    let pe_p = dir.join("tiny.exe");
+    fs::write(&pe_p, &pe_bytes).expect("write pe");
+
+    let base = admit(ImageSource::Pe(&pe_bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("admit pe");
+    let entry_va = base.load_base() + u64::from(pe_fixture::ENTRY_RVA);
+
+    // Populate mock stub memory for `.text` with patched byte (7 -> 8).
+    let mut mem = BTreeMap::new();
+    for off in 0..0x200u64 {
+        let b = *code.get(off as usize).unwrap_or(&0);
+        mem.insert(entry_va + off, b);
+    }
+    mem.insert(entry_va + 1, 0x08);
+    // Standard x86-64 GDB `g` register packet (17 * 8 + 7 * 4 = 164 bytes; 256 zero bytes safely covers core).
+    let x86_regs = vec![0u8; 256];
+    let stub = Arc::new(Mutex::new(StubState { mem, regs: x86_regs, ..Default::default() }));
+    let (addr, handle) = spawn_rsp_stub(Arc::clone(&stub));
+
+    let mut mcp = McpClient::start(&["--pe", path_str(&pe_p), "--allow-live-runtime"]);
+    let rev8_created: Value = serde_json::from_str(
+        mcp.tool(
+            "patch_create",
+            json!({"edits": [{"addr": format!("{entry_va:#x}"), "original_hex": "b807000000", "replacement_hex": "b808000000"}]}),
+            false,
+        )["output"]
+            .as_str()
+            .expect("rev8"),
+    )
+    .expect("rev8 json");
+    let rev8_id = rev8_created["revision_id"].as_str().expect("rev8_id").to_owned();
+
+    let rev9_created: Value = serde_json::from_str(
+        mcp.tool(
+            "patch_create",
+            json!({"edits": [{"addr": format!("{entry_va:#x}"), "original_hex": "b807000000", "replacement_hex": "b809000000"}]}),
+            false,
+        )["output"]
+            .as_str()
+            .expect("rev9"),
+    )
+    .expect("rev9 json");
+    let rev9_id = rev9_created["revision_id"].as_str().expect("rev9_id").to_owned();
+
+    // Attach to already-patched PE stub using `revision_id` (exercises PE `resolve_patch_file_offset`).
+    let started: Value = serde_json::from_str(
+        mcp.tool(
+            "runtime_session_start",
+            json!({"backend": "gdb", "gdb_endpoint": addr, "revision_id": rev8_id}),
+            false,
+        )["output"]
+            .as_str()
+            .expect("start"),
+    )
+    .expect("start json");
+    assert_eq!(started["patched"], true, "{started}");
+    assert_eq!(started["revision_id"], rev8_id, "{started}");
+    let sid = started["session_id"].as_u64().expect("sid");
+
+    // Transition rev8 -> rev9 -> base live and verify memory bytes at each step.
+    let to9: Value = serde_json::from_str(
+        mcp.tool(
+            "runtime_session_control",
+            json!({"session_id": sid, "action": "apply_revision", "revision_id": rev9_id}),
+            false,
+        )["output"]
+            .as_str()
+            .expect("to9"),
+    )
+    .expect("to9 json");
+    assert_eq!(to9["revision_id"], rev9_id, "{to9}");
+    assert_eq!(stub.lock().expect("lock").mem[&(entry_va + 1)], 0x09);
+
+    let to_base: Value = serde_json::from_str(
+        mcp.tool(
+            "runtime_session_control",
+            json!({"session_id": sid, "action": "apply_revision", "revision_id": "base"}),
+            false,
+        )["output"]
+            .as_str()
+            .expect("to_base"),
+    )
+    .expect("to_base json");
+    assert_eq!(to_base["revision_id"], "base", "{to_base}");
+    assert_eq!(stub.lock().expect("lock").mem[&(entry_va + 1)], 0x07);
+
+    mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
+    mcp.finish();
+    let _ = handle.join();
+    assert_eq!(sha1_hex(&fs::read(&pe_p).expect("pe")), orig_sha1);
+}
