@@ -105,9 +105,9 @@ pub(crate) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
         push(b, rflags, None);
     } else if code == Code::Popfq {
         let (rflags, next) = pop(b, Width::B64, 0);
-        // Refuse unmodeled user-writable RFLAGS bits (TF=8, AC=18, ID=21) before
+        // Refuse unmodeled user-writable RFLAGS bits (TF=8, NT=14, AC=18, ID=21) before
         // committing RSP or status flags so we never silently drop a CPL3 flag write.
-        let unmodeled = b.bin(Binary::And, rflags, lit(Width::B64, 0x0024_0100));
+        let unmodeled = b.bin(Binary::And, rflags, lit(Width::B64, 0x0024_4100));
         let ok = b.bin(Binary::Eq, unmodeled, lit(Width::B64, 0));
         b.require(ok, TrapReason::Unimplemented);
         // Commit RSP and user-modifiable status/direction flags (ignoring privileged/reserved bits).

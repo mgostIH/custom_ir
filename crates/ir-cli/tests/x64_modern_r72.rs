@@ -176,10 +176,10 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
             String::from_utf8_lossy(&out_ir.stderr)
         );
         if sym == "legacy_misc_fences" || sym == "main" {
-            // Confirm `popfq`'s conditional `0x240100` guard is the ONLY unimplemented trap
+            // Confirm `popfq`'s conditional `0x244100` guard is the ONLY unimplemented trap
             // and has a live continuation (not an unlifted opcode).
             assert!(
-                pseudo_text.contains("0x0000000000240100:bv64"),
+                pseudo_text.contains("0x0000000000244100:bv64"),
                 "expected popfq unmodeled-RFLAGS guard in {sym}:\n{pseudo_text}"
             );
             let ir_val: serde_json::Value = serde_json::from_slice(&out_ir.stdout).expect("ir-json");
@@ -210,10 +210,25 @@ fn x64_sse2_v2_full_and_stripped_zero_unimplemented_and_eval_clean() {
             "stripped pseudo failed on {sym}@{entry_arg}: {}",
             String::from_utf8_lossy(&out_strip.stderr)
         );
-        if sym != "legacy_misc_fences" && sym != "main" {
+        let stripped_text = String::from_utf8_lossy(&out_strip.stdout);
+        if sym == "legacy_misc_fences" || sym == "main" {
+            assert!(
+                stripped_text.contains("0x0000000000244100:bv64"),
+                "expected popfq unmodeled-RFLAGS guard in stripped {sym}@{entry_arg}:\n{stripped_text}"
+            );
+            let unimpl_lines: Vec<_> = stripped_text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && l.contains("trap_exit[unimplemented]"))
+                .collect();
+            assert_eq!(
+                unimpl_lines.len(),
+                1,
+                "expected only the single conditional popfq guard trap in stripped {sym}@{entry_arg}: {unimpl_lines:?}"
+            );
+        } else {
             assert_zero_unimplemented_pseudo(
                 &format!("x64_sse2_v2.stripped.elf:{sym}@{entry_arg} pseudo"),
-                &String::from_utf8_lossy(&out_strip.stdout),
+                &stripped_text,
             );
         }
     }
@@ -720,16 +735,16 @@ fn self_contained_r72_sol_soundness_edge_cases() {
         assert_eq!(got, expected, "upper bits clobbered (mask {mask_keep:#x})");
     }
 
-    // 2. `popfq` with ID=1 (0x200202) traps Unimplemented BEFORE modifying RSP or flags;
-    //    `popfq` with modeled bits (0x00000246) commits RSP and ZF=1/PF=1.
+    // 2. `popfq` with ID=1 (0x200202) or NT=1 (0x4202) traps Unimplemented BEFORE modifying
+    //    RSP or flags; `popfq` with modeled bits (0x00000246) commits RSP and ZF=1/PF=1.
     let popfq = lifter.lift(Window { address: addr, bytes: &[0x9d] }).expect("lift popfq");
-    {
+    for bad_rflags in [0x0020_0202u64, 0x0000_4202u64] {
         let mut host = TinyHost::new();
         host.set_u64(RSP, 0x7000);
         host.set_flag(ZF, false);
-        host.write_bytes(0x7000, &0x0020_0202u64.to_le_bytes());
-        let exit = run_fn(&popfq.function, &mut host).expect("eval popfq ID=1");
-        assert_eq!(exit, Exit::Trap(TrapReason::Unimplemented));
+        host.write_bytes(0x7000, &bad_rflags.to_le_bytes());
+        let exit = run_fn(&popfq.function, &mut host).expect("eval popfq unmodeled bit");
+        assert_eq!(exit, Exit::Trap(TrapReason::Unimplemented), "expected trap for rflags={bad_rflags:#x}");
         assert_eq!(host.regs[&RSP].low_u64(), 0x7000, "RSP must stay uncommitted on trap");
         assert_eq!(host.regs[&ZF].low_u64(), 0, "ZF must stay uncommitted on trap");
     }
