@@ -67,13 +67,13 @@
     <tr><th>MCP transport</th><td>stdio JSON-RPC 2.0</td></tr>
     <tr><th>MCP tools</th><td><strong>64</strong> (43 base/target + 12 writable + 9 runtime)</td></tr>
     <tr><th>Output cap</th><td>64 KiB default (4 MiB max)</td></tr>
-    <tr><th>Showcase demos</th><td><strong>6</strong> runnable (<code>examples/run_all.sh</code>)</td></tr>
+    <tr><th>Showcase demos</th><td><strong>7</strong> runnable (<code>REQUIRE_ALL=1 examples/run_all.sh</code>)</td></tr>
   </tbody>
 </table>
 
 <p>Everything in <code>custom_ir</code> is accessible through one <code>BrokenPipe</code>-safe CLI binary (<code>custom-ir</code>) and an optional stdio JSON-RPC MCP server tailored for interactive agents. MCP is <strong>read-only by default</strong>, binds strictly to startup-declared resources, and rejects mutating or live tools unless explicit flags are passed.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 28 custom-ir CLI commands</a></li><li><a href="#mcp">The 64 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 6 zero-copyright showcase demos</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 28 custom-ir CLI commands</a></li><li><a href="#mcp">The 64 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 7 zero-copyright showcase demos</a></li></ol></nav>
 
 <h2 id="cli">The 28 <code>custom-ir</code> CLI commands</h2>
 <div class="table-scroll">
@@ -109,8 +109,8 @@
   <strong>Security boundary:</strong> MCP startup rejects non-loopback endpoints with numeric <code>SocketAddr</code> checks, binds one immutable startup image, prevents batches from rebinding <code>image_base</code>, and caps response bytes (<code>truncated: true</code> if exceeded; default 64 KiB).
 </div>
 
-<h2 id="demos">The 6 zero-copyright showcase demos</h2>
-<p>Run all six end-to-end with <code>./examples/run_all.sh</code> after building release binaries:</p>
+<h2 id="demos">The 7 zero-copyright showcase demos</h2>
+<p>Run all seven end-to-end with <code>REQUIRE_ALL=1 ./examples/run_all.sh</code> after building release binaries (<code>--require-all</code> fails non-zero if any demo is skipped):</p>
 <ol>
   <li><strong><code>01_incremental_re</code>:</strong> Compile C demo → index → <code>overlay init</code> + <code>import-c</code> + <code>apply-batch</code> + <code>undo</code> → <code>pseudo-json v1</code> verified with <code>accounting_verified == true</code>.</li>
   <li><strong><code>02_mba_verify</code>:</strong> SMT-prove an obfuscated MBA addition matches <code>add %x, %y</code> (<code>PROVED</code>), then verify a 1-bit mutant returns a concrete counterexample.</li>
@@ -118,6 +118,7 @@
   <li><strong><code>04_live_dynamic_loop</code>:</strong> Live <code>ir-linux-adapter</code> <code>ptrace</code> probe with <code>--plan-open</code> followed by clean <code>trace-audit v2</code>.</li>
   <li><strong><code>05_gdb_remote_loop</code>:</strong> Remote GDB RSP probing of <code>qemu-x86_64 -g</code> through pure-Rust <code>ir-gdb-adapter</code> (attested, complete, exited cleanly).</li>
   <li><strong><code>06_mcp_agent_loop</code>:</strong> Scripted stdio JSON-RPC session invoking <code>initialize</code>, <code>tools/list</code>, <code>decompile_pseudo</code>, <code>assumption_add</code>, <code>assumption_list</code>, and <code>overlay_apply_batch</code>.</li>
+  <li><strong><code>07_patch_revision_loop</code>:</strong> End-to-end Stage B↔Stage A loop running <code>patch init/add/verify</code>, <code>compare --base-vs-patch --check-callee-saved</code>, MCP <code>patch_create</code>/<code>patch_apply_inline</code>/<code>decompile_pseudo</code>/<code>eval_function</code>, and live <code>qemu-x86_64 -g</code> GDB <code>apply_revision</code> + revert with byte-identical ELF assertion.</li>
 </ol>
 
       <div class="catlinks"><strong>Categories:</strong> CLI | MCP | JSON-RPC | Examples | Demos</div>

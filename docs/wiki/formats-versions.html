@@ -63,7 +63,7 @@
 
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 68 tree — adds <code>[patch_set]</code> v1)</caption>
+  <caption>All entries in <code>versions.toml</code> (current Round 69 tree — all 12 entries frozen since R68)</caption>
   <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R68</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
@@ -85,7 +85,7 @@
 
 <h2>Cutover &amp; compatibility policy</h2>
 <div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op, and Round 68 added <em>only</em> <code>[patch_set] version = 1</code> for first-class binary patching (leaving V34, QIDX v15, IRPB v7, and the other 10 formats frozen with exact <code>21/21</code> R67↔R68 V34 parity).
+  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op, Round 68 added <em>only</em> <code>[patch_set] version = 1</code> for first-class binary patching, and Round 69 kept all 12 entries 100% frozen with explicit <code>21/21</code> R68↔R69 V34 SHA-256 parity.
 </div>
 
       <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v7</div>
